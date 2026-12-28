@@ -36,9 +36,6 @@ blood run app
 
 You get a small app that runs, a test, and the skills for your coding agent.
 
-> [!NOTE]
-> This repository is private for now. The install works if you have access to it: sign in with the GitHub CLI and run `gh auth setup-git` once.
-
 <details>
 <summary><b>Start with a coding agent</b></summary>
 
