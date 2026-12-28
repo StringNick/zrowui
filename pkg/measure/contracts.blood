@@ -1,0 +1,182 @@
+// P2 opt-in round-trip visual contracts (`Scenario.expect_returns`) and low-noise
+// conflicting hover-style source heuristic (`conflicting-hover-style`).
+// Zero production overhead: runs strictly inside diagnostic/contract modes.
+namespace zrowui_measure
+
+// ---- Opt-in Round-Trip Visual Contract ----
+
+pub struct ReturnBaseline {
+    pub id: str
+    pub path: str
+    pub words: Vec<zrowui_ui.StyleWord>
+    pub text: str
+    pub state_bits: u16
+    pub found: bool
+}
+
+/// Captures resolved visual state of explicitly declared reversible elements before a scenario runs.
+pub fn snapshot_return_baselines<Msg>(sess: zrowui_ui.AppSession<Msg>, ids: [str]) -> Vec<ReturnBaseline> {
+    let out: Vec<ReturnBaseline> = []
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        let slot_opt = sess.reconciler.find_slot_by_test_id(id)
+        let .Some(slot) = slot_opt else {
+            out.push(ReturnBaseline { id: id.clone(), path: id.clone(), words: [], text: "", state_bits: 0u16, found: false })
+            continue
+        }
+        let n = sess.reconciler.nodes[slot.to_u64()]
+        let eff = zrowui_ui.effective_style_of_slot<Msg>(sess.reconciler, sess.engine, slot)
+        out.push(ReturnBaseline {
+            id: id.clone(),
+            path: zrowui_ui.node_path<Msg>(sess.reconciler, slot),
+            words: zrowui_ui.style_compare_words(eff),
+            text: n.text.clone(),
+            state_bits: n.state_bits,
+            found: true,
+        })
+    }
+    out
+}
+
+/// Verifies that after a reversible scenario settles, each declared `expect_returns` element returned to baseline.
+pub fn verify_return_baselines<Msg>(sess: zrowui_ui.AppSession<Msg>, baselines: [ReturnBaseline], scenario_name: str) -> Vec<Diag> {
+    let out: Vec<Diag> = []
+    for i in 0u64..baselines.len() {
+        let b = baselines[i]
+        if !b.found { continue }
+        let .Some(slot) = sess.reconciler.find_slot_by_test_id(b.id) else {
+            let d = Diag.new(.Error, "contract-failed", "contract", b.path,
+                "expected '${b.id}' to return to baseline after '$scenario_name', but it is no longer mounted")
+            d.after = scenario_name.clone()
+            d.hint = "verify that the reversible interaction remounts '${b.id}' or remove it from expect_returns"
+            out.push(move d)
+            continue
+        }
+        let n = sess.reconciler.nodes[slot.to_u64()]
+        let eff = zrowui_ui.effective_style_of_slot<Msg>(sess.reconciler, sess.engine, slot)
+        let now_words = zrowui_ui.style_compare_words(eff)
+        let live_bits = zrowui_ui.slot_live_state_word<Msg>(sess.reconciler, sess.engine, slot)
+        if first_visual_diff(b.words.view_of(), now_words.view_of()) is .Some((pid, was_v, now_v)) {
+            let pname = diag_prop_name(pid)
+            let d = Diag.new(.Error, "contract-failed", "contract", zrowui_ui.node_path<Msg>(sess.reconciler, slot),
+                "round-trip contract failed on '$pname': baseline=${format_prop_value(pid, was_v)}, after='$scenario_name'=${format_prop_value(pid, now_v)}")
+            d.after = scenario_name.clone()
+            d.engine_state = format_engine_state(live_bits)
+            d.cause_candidate = "transient interaction state leaked into base style or persisted after the reversible sequence ended"
+            d.hint = "ensure state mutated during '$scenario_name' resets cleanly when returning to baseline"
+            out.push(move d)
+        } else if n.state_bits != b.state_bits {
+            let d = Diag.new(.Error, "contract-failed", "contract", zrowui_ui.node_path<Msg>(sess.reconciler, slot),
+                "round-trip contract failed on state bits: baseline=[${format_semantic_bits(b.state_bits)}], after=[${format_semantic_bits(n.state_bits)}]")
+            d.after = scenario_name.clone()
+            d.engine_state = format_engine_state(live_bits)
+            d.hint = "reset semantic state bits on the reverse step of '$scenario_name'"
+            out.push(move d)
+        }
+    }
+    out
+}
+
+priv fn first_visual_diff(was: [zrowui_ui.StyleWord], now: [zrowui_ui.StyleWord]) -> Option<(u32, Option<u64>, Option<u64>)> {
+    for i in 0u64..was.len() {
+        let w = was[i]
+        if !is_color_prop(w.id) && w.id != zrowui_core_tree.PROP_OPACITY && w.id != zrowui_core_tree.PROP_FONT_WEIGHT { continue }
+        let cur = find_word_in(now, w.id)
+        if cur != .Some(w.value) { return .Some((w.id, .Some(w.value), cur)) }
+    }
+    for i in 0u64..now.len() {
+        let w = now[i]
+        if !is_color_prop(w.id) && w.id != zrowui_core_tree.PROP_OPACITY && w.id != zrowui_core_tree.PROP_FONT_WEIGHT { continue }
+        if find_word_in(was, w.id).is_none() { return .Some((w.id, .None, .Some(w.value))) }
+    }
+    .None
+}
+
+// ---- Low-Noise Conflicting Hover Visual State Heuristic ----
+// Never warns merely for combining `on_hover` with `.when(.Hovered, ...)`:
+// ONLY warns when hovering actually mutates the node's OWN base style on a visual property
+// (background, color, border color) that its declarative `.Hovered` rule already owns!
+
+priv struct HoverBaseObs {
+    pub unhovered_words: Option<Vec<zrowui_ui.StyleWord>>
+    pub hovered_words: Option<Vec<zrowui_ui.StyleWord>>
+    pub warned: bool
+}
+
+pub struct HoverStyleTracker {
+    obs: Map<u32, HoverBaseObs>
+}
+
+pub fn HoverStyleTracker.new() -> HoverStyleTracker {
+    HoverStyleTracker { obs: Map.new() }
+}
+
+priv fn hover_owned_props<Msg>(n: zrowui_ui.MountedNode<Msg>) -> Vec<u32> {
+    let props: Vec<u32> = []
+    let hover = n.style.get_rare().states.hover
+    if hover.background.is_some() { props.push(zrowui_core_tree.PROP_BACKGROUND) }
+    if hover.text_color.is_some() { props.push(zrowui_core_tree.PROP_TEXT_COLOR) }
+    if hover.border_color.is_some() { props.push(zrowui_core_tree.PROP_BORDER_COLOR) }
+    for i in 0u64..n.rules.len() {
+        let r = n.rules[i]
+        if r.state != .Hovered || !r.group.is_empty() { continue }
+        if r.style.get_background_color().is_some() && !props.contains(zrowui_core_tree.PROP_BACKGROUND) { props.push(zrowui_core_tree.PROP_BACKGROUND) }
+        if r.style.get_text_color().is_some() && !props.contains(zrowui_core_tree.PROP_TEXT_COLOR) { props.push(zrowui_core_tree.PROP_TEXT_COLOR) }
+        if r.style.get_rare().border_color.is_some() && !props.contains(zrowui_core_tree.PROP_BORDER_COLOR) { props.push(zrowui_core_tree.PROP_BORDER_COLOR) }
+    }
+    props
+}
+
+priv fn has_manual_hover_handler<Msg>(n: zrowui_ui.MountedNode<Msg>) -> bool {
+    for i in 0u64..n.handlers.len() {
+        if n.handlers[i].on == .Hover || n.handlers[i].on == .HoverEnd { return true }
+    }
+    false
+}
+
+/// Observes live nodes that declare BOTH `.Hovered` rules and manual `on_hover`/`on_hover_end` handlers
+/// (on the node itself or its direct parent) and warns ONLY when base style mutates on a `.Hovered`-owned property.
+pub fn HoverStyleTracker.observe<Msg>(mut tr: HoverStyleTracker, sess: zrowui_ui.AppSession<Msg>, last_action: str) -> Vec<Diag> {
+    let out: Vec<Diag> = []
+    let r = sess.reconciler
+    for i in 0u64..r.nodes.len() {
+        let n = r.nodes[i]
+        if !n.alive { continue }
+        let owned = hover_owned_props<Msg>(n)
+        if owned.is_empty() { continue }
+        let parent_hover = n.parent != zrowui_core_wire.NONE_INDEX && n.parent.to_u64() < r.nodes.len() && r.nodes[n.parent.to_u64()].alive && has_manual_hover_handler<Msg>(r.nodes[n.parent.to_u64()])
+        if !has_manual_hover_handler<Msg>(n) && !parent_hover { continue }
+        let slot = i.to_u32()
+        let bits = zrowui_ui.slot_live_state_word<Msg>(r, sess.engine, slot)
+        let p_bits = if parent_hover { zrowui_ui.slot_live_state_word<Msg>(r, sess.engine, n.parent) } else { 0u16 }
+        let is_hov = ((bits | p_bits) & zrowui_core_tree.ST_HOVERED) != 0u16
+        let base_w = zrowui_ui.style_compare_words(n.style)
+        let entry = tr.obs.lookup(slot) ?? HoverBaseObs { unhovered_words: .None, hovered_words: .None, warned: false }
+        if entry.warned { continue }
+        if is_hov { entry.hovered_words = .Some(move base_w) } else { entry.unhovered_words = .Some(move base_w) }
+        if entry.unhovered_words is .Some(uw) {
+            if entry.hovered_words is .Some(hw) {
+                for pi in 0u64..owned.len() {
+                    let pid = owned[pi]
+                    let u_val = find_word_in(uw.view_of(), pid)
+                    let h_val = find_word_in(hw.view_of(), pid)
+                    if u_val != h_val {
+                        let pname = diag_prop_name(pid)
+                        let el = zrowui_ui.node_path<Msg>(r, slot)
+                        let d = Diag.new(.Warning, "conflicting-hover-style", "app", el,
+                            "base '$pname' changed between unhovered (${format_prop_value(pid, u_val)}) and hovered (${format_prop_value(pid, h_val)}) while declarative .Hovered also owns '$pname'")
+                        d.after = last_action.clone()
+                        d.engine_state = format_engine_state(bits)
+                        d.cause_candidate = "app writes manual hover visuals into base style while engine also applies declarative .Hovered state styling"
+                        d.hint = "remove manual hover '$pname' from base style and rely solely on declarative .when(.Hovered, ...) / Style.hover_bg(...)"
+                        out.push(move d)
+                        entry.warned = true
+                        break
+                    }
+                }
+            }
+        }
+        tr.obs.insert(slot, move entry)
+    }
+    out
+}

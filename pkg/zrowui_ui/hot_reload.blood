@@ -1,0 +1,338 @@
+namespace zrowui_ui
+
+// Native <100ms Hot-Reload controller for Pure-Blood Mode 2 apps:
+//   - Polls cdylib mtime/size/inode via `std.sys.Fs.lstat`
+//   - Copies updated `.dylib` to a versioned staging path so macOS `dyld` loads the new image
+//   - Opens via `zrowui_ffi_shims.DlHandle`, verifies ABI version, swaps active handle cleanly
+//   - Preserves app `State` across reloads via `@derive(std.Json)` (`std.json.encode`/`decode`)
+//   - Invokes `@export` pure Blood view renderer (`zrowui_hot_view_render`) and measures timings!
+
+pub const HOT_RELOAD_ABI_VERSION: u32 = 1u32
+
+@derive(Eq, Show)
+pub struct HotReloadConfig {
+    pub dylib_path: str
+    pub staging_dir: str
+    pub render_symbol: str
+    pub abi_symbol: str
+    pub expected_abi: u32
+}
+
+pub fn HotReloadConfig.default_for(dylib_path: str, staging_dir: str) -> HotReloadConfig {
+    HotReloadConfig {
+        dylib_path: dylib_path.clone(),
+        staging_dir: staging_dir.clone(),
+        render_symbol: "zrowui_hot_view_render",
+        abi_symbol: "zrowui_hot_abi_version",
+        expected_abi: HOT_RELOAD_ABI_VERSION,
+    }
+}
+
+@derive(Eq, Show)
+pub struct ReloadStats {
+    pub reload_count: u64
+    pub active_generation: u64
+    pub last_copy_ns: u64
+    pub last_dlopen_ns: u64
+    pub last_reload_ns: u64
+    pub last_state_encode_ns: u64
+    pub last_state_decode_ns: u64
+    pub last_view_render_ns: u64
+    pub last_total_ns: u64
+    pub last_error: str
+}
+
+pub fn ReloadStats.zero() -> ReloadStats {
+    ReloadStats {
+        reload_count: 0u64,
+        active_generation: 0u64,
+        last_copy_ns: 0u64,
+        last_dlopen_ns: 0u64,
+        last_reload_ns: 0u64,
+        last_state_encode_ns: 0u64,
+        last_state_decode_ns: 0u64,
+        last_view_render_ns: 0u64,
+        last_total_ns: 0u64,
+        last_error: "",
+    }
+}
+
+@derive(Eq, Show)
+pub enum HotReloadError {
+    MissingLibrary,
+    CopyFailed,
+    DlOpenFailed { message: str },
+    MissingSymbol { symbol: str },
+    AbiMismatch { expected: u32, got: u32 },
+    RenderFailed { code: i64 },
+    StateJsonFailed,
+}
+
+pub linear struct HotReloader {
+    pub config: HotReloadConfig
+    pub handle: Option<zrowui_ffi_shims.DlHandle>
+    pub retired_handles: Vec<zrowui_ffi_shims.DlHandle>
+    pub render_fn_ptr: u64
+    pub last_mtime_ns: i64
+    pub last_size: u64
+    pub last_inode: u64
+    pub last_attempted_mtime_ns: i64
+    pub last_attempted_size: u64
+    pub last_attempted_inode: u64
+    pub has_attempted: bool
+    pub has_loaded: bool
+    pub version_seq: u64
+    pub staged_paths: Vec<str>
+    pub stats: ReloadStats
+    priv scratch: Vec<u8>
+}
+
+const MAX_RETIRED_HANDLES: u64 = 16u64
+
+fn shared_lib_ext() -> str {
+    match std.os.target() {
+        .MacOs => "dylib",
+        .Windows => "dll",
+        _ => "so",
+    }
+}
+
+pub fn HotReloader.new(config: HotReloadConfig) -> HotReloader {
+    let scratch: Vec<u8> = Vec.with_capacity<u8>(65536u64)
+    for _i in 0u64..65536u64 { scratch.push(0u8) }
+    HotReloader {
+        config: config.clone(),
+        handle: .None,
+        retired_handles: Vec.new_linear<zrowui_ffi_shims.DlHandle>(),
+        render_fn_ptr: 0u64,
+        last_mtime_ns: 0i64,
+        last_size: 0u64,
+        last_inode: 0u64,
+        last_attempted_mtime_ns: 0i64,
+        last_attempted_size: 0u64,
+        last_attempted_inode: 0u64,
+        has_attempted: false,
+        has_loaded: false,
+        version_seq: 0u64,
+        staged_paths: [],
+        stats: ReloadStats.zero(),
+        scratch: move scratch,
+    }
+}
+
+pub fn HotReloader.close(move r: HotReloader) needs {
+    zrowui_ffi_shims.DlShimC,
+    std.sys.Fs,
+} {
+    let HotReloader {
+        config: _config,
+        handle,
+        retired_handles,
+        render_fn_ptr: _render_fn_ptr,
+        last_mtime_ns: _last_mtime_ns,
+        last_size: _last_size,
+        last_inode: _last_inode,
+        last_attempted_mtime_ns: _am,
+        last_attempted_size: _as,
+        last_attempted_inode: _ai,
+        has_attempted: _ha,
+        has_loaded: _has_loaded,
+        version_seq: _version_seq,
+        staged_paths,
+        stats: _stats,
+        scratch: _scratch,
+    } = move r
+    match handle {
+        .Some(h) => h.close(),
+        .None => {},
+    }
+    std.Vec.drain_with<zrowui_ffi_shims.DlHandle>(move retired_handles) { move old_h => old_h.close() }
+    for i in 0u64..staged_paths.len() {
+        let _rm = try std.sys.Fs.remove(staged_paths[i])
+    }
+}
+
+/// Checks if the watched library changed on disk since the last load or failed attempt (mtime, length, or inode).
+pub fn HotReloader.poll_changed(r: HotReloader) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(r.config.dylib_path) catch { _ => { return false } }
+    if r.has_attempted {
+        if st.modified.ns == r.last_attempted_mtime_ns && st.len == r.last_attempted_size && st.inode == r.last_attempted_inode {
+            return false
+        }
+    }
+    if !r.has_loaded {
+        return true
+    }
+    st.modified.ns != r.last_mtime_ns || st.len != r.last_size || st.inode != r.last_inode
+}
+
+/// Copies the library to a unique versioned path, opens it via `dlopen`, checks ABI, and swaps live.
+/// Removes the staged copy and records attempted stat on failure so broken builds never spin or leak files.
+pub fn HotReloader.load_now(mut r: HotReloader) needs {
+    std.sys.Fs,
+    zrowui_ffi_shims.DlShimC,
+    zrowui_ffi_shims.ThreadShimC,
+    UiRuntimeC,
+} fails { HotReloadError } {
+    let t0 = zrowui_ffi_shims.monotonic_ns()
+    let st = std.sys.Fs.lstat(r.config.dylib_path) catch {
+        _ => {
+            r.stats.last_error = "missing library: ${r.config.dylib_path}"
+            fail .MissingLibrary
+        }
+    }
+    r.last_attempted_mtime_ns = st.modified.ns
+    r.last_attempted_size = st.len
+    r.last_attempted_inode = st.inode
+    r.has_attempted = true
+
+    std.sys.Fs.make_dir_all(r.config.staging_dir) catch {
+        _ => {
+            r.stats.last_error = "failed to create staging dir: ${r.config.staging_dir}"
+            fail .CopyFailed
+        }
+    }
+
+    let next_gen = r.version_seq + 1u64
+    let ext = shared_lib_ext()
+    let staged = "${r.config.staging_dir}/zrowui_hot_v${next_gen}_${t0}.${ext}"
+    let _copied = std.sys.Fs.copy_file(r.config.dylib_path, staged) catch {
+        _ => {
+            let _rm = try std.sys.Fs.remove(staged)
+            r.stats.last_error = "failed to stage library copy"
+            fail .CopyFailed
+        }
+    }
+    let t1 = zrowui_ffi_shims.monotonic_ns()
+
+    let new_h = zrowui_ffi_shims.DlHandle.open(staged, zrowui_ffi_shims.DL_FLAG_LAZY) catch {
+        err => {
+            let _rm = try std.sys.Fs.remove(staged)
+            r.stats.last_error = err.message.clone()
+            fail .DlOpenFailed { message: err.message }
+        }
+    }
+    let abi_fn = new_h.sym(r.config.abi_symbol)
+    if abi_fn == 0u64 {
+        new_h.close()
+        let _rm = try std.sys.Fs.remove(staged)
+        r.stats.last_error = "missing ABI symbol: ${r.config.abi_symbol}"
+        fail .MissingSymbol { symbol: r.config.abi_symbol.clone() }
+    }
+    let got_abi = UiRuntimeC.dl_call_u32_void(abi_fn)
+    if got_abi != r.config.expected_abi {
+        new_h.close()
+        let _rm = try std.sys.Fs.remove(staged)
+        r.stats.last_error = "ABI mismatch: expected ${r.config.expected_abi}, got ${got_abi}"
+        fail .AbiMismatch { expected: r.config.expected_abi, got: got_abi }
+    }
+    let render_fn = new_h.sym(r.config.render_symbol)
+    if render_fn == 0u64 {
+        new_h.close()
+        let _rm = try std.sys.Fs.remove(staged)
+        r.stats.last_error = "missing render symbol: ${r.config.render_symbol}"
+        fail .MissingSymbol { symbol: r.config.render_symbol.clone() }
+    }
+    let t2 = zrowui_ffi_shims.monotonic_ns()
+
+    // Swap active handle and bound retired handle/staged-file count during long dev sessions.
+    let prev = std.mem.replace<Option<zrowui_ffi_shims.DlHandle>>(mut r.handle, .Some(move new_h))
+    match prev {
+        .Some(old_h) => r.retired_handles.push_linear(move old_h),
+        .None => {},
+    }
+    r.render_fn_ptr = render_fn
+    r.last_mtime_ns = st.modified.ns
+    r.last_size = st.len
+    r.last_inode = st.inode
+    r.has_loaded = true
+    r.version_seq = next_gen
+    r.staged_paths.push(staged)
+    while r.staged_paths.len() > MAX_RETIRED_HANDLES + 1u64 {
+        let old_path = r.staged_paths[0].clone()
+        r.staged_paths = r.staged_paths.slice(1u64, r.staged_paths.len())
+        let _rm = try std.sys.Fs.remove(old_path)
+    }
+
+    r.stats.reload_count += 1u64
+    r.stats.active_generation = next_gen
+    r.stats.last_copy_ns = if t1 >= t0 { t1 - t0 } else { 0u64 }
+    r.stats.last_dlopen_ns = if t2 >= t1 { t2 - t1 } else { 0u64 }
+    r.stats.last_reload_ns = if t2 >= t0 { t2 - t0 } else { 0u64 }
+    r.stats.last_error = ""
+}
+
+/// Calls the active dylib's pure view render entrypoint with JSON-encoded state.
+pub fn HotReloader.invoke_view_json(mut r: HotReloader, state_json: str) -> str needs {
+    UiRuntimeC,
+    zrowui_ffi_shims.ThreadShimC,
+} fails { HotReloadError } {
+    if r.render_fn_ptr == 0u64 {
+        fail .MissingLibrary
+    }
+    let t0 = zrowui_ffi_shims.monotonic_ns()
+    let in_bytes = std.bytes.of_str(state_json)
+    let cap = r.scratch.len()
+    let rc = UiRuntimeC.dl_call_view_render(
+        r.render_fn_ptr,
+        in_bytes.view_of(),
+        mut r.scratch.items.slice_mut(0u64, cap),
+    )
+    if rc < 0i64 {
+        fail .RenderFailed { code: rc }
+    }
+    let need = rc.to_u64()
+    if need > cap {
+        let grown: Vec<u8> = Vec.with_capacity<u8>(need + 1024u64)
+        for _i in 0u64..(need + 1024u64) { grown.push(0u8) }
+        r.scratch = move grown
+        let rc2 = UiRuntimeC.dl_call_view_render(
+            r.render_fn_ptr,
+            in_bytes.view_of(),
+            mut r.scratch.items.slice_mut(0u64, r.scratch.len()),
+        )
+        if rc2 < 0i64 || rc2.to_u64() > r.scratch.len() {
+            fail .RenderFailed { code: rc2 }
+        }
+        need = rc2.to_u64()
+    }
+    let t1 = zrowui_ffi_shims.monotonic_ns()
+    r.stats.last_view_render_ns = if t1 >= t0 { t1 - t0 } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(need)
+    out.push_bytes(r.scratch.items.slice_mut(0u64, need))
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Full state-preserving reload round-trip:
+///   1. Encodes `state` via `@derive(std.Json)`
+///   2. Reloads `.dylib` if changed (or not yet loaded)
+///   3. Calls the new view renderer with the encoded JSON state
+///   4. Decodes and returns the preserved `State` plus rendered `ViewJsonDoc` JSON!
+pub fn HotReloader.reload_if_changed<S: std.Json>(
+    mut r: HotReloader,
+    state: S,
+) -> (bool, S, str) needs {
+    std.sys.Fs,
+    zrowui_ffi_shims.DlShimC,
+    zrowui_ffi_shims.ThreadShimC,
+    UiRuntimeC,
+} fails { HotReloadError } {
+    let t0 = zrowui_ffi_shims.monotonic_ns()
+    let did_reload = false
+    if r.poll_changed() {
+        r.load_now()?
+        did_reload = true
+    }
+    let te0 = zrowui_ffi_shims.monotonic_ns()
+    let encoded = std.json.encode<S>(state)
+    let te1 = zrowui_ffi_shims.monotonic_ns()
+    let view_json = r.invoke_view_json(encoded)?
+    let td0 = zrowui_ffi_shims.monotonic_ns()
+    let restored = std.json.decode<S>(encoded) catch { _ => fail .StateJsonFailed }
+    let td1 = zrowui_ffi_shims.monotonic_ns()
+
+    r.stats.last_state_encode_ns = if te1 >= te0 { te1 - te0 } else { 0u64 }
+    r.stats.last_state_decode_ns = if td1 >= td0 { td1 - td0 } else { 0u64 }
+    r.stats.last_total_ns = if td1 >= t0 { td1 - t0 } else { 0u64 }
+    (did_reload, move restored, view_json)
+}

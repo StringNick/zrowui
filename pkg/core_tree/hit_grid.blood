@@ -1,0 +1,754 @@
+namespace zrowui_core_tree
+
+// Flat 2D screen-space CSR spatial tile grid for O(1) hit-testing on PublishedWindow.
+// Disabled for trees with < 32 live published nodes (falls back to guarded walk_hit).
+// Zero allocations in steady state: all Vec buffers are retained and cleared across rebuilds.
+
+pub const HIT_GRID_MIN_NODES: u64 = 32u64
+pub const HIT_GRID_HI_NODES: u64 = 2048u64
+pub const HIT_GRID_LO_GX: u32 = 32u32
+pub const HIT_GRID_LO_GY: u32 = 16u32
+pub const HIT_GRID_HI_GX: u32 = 64u32
+pub const HIT_GRID_HI_GY: u32 = 32u32
+pub const HIT_GRID_MAX_TILES_PER_ENTRY: u32 = 16u32
+
+pub const HIT_FLAG_TRANSFORM: u32 = 1u32
+pub const HIT_FLAG_RADII: u32 = 2u32
+pub const HIT_FLAG_CLIP: u32 = 4u32
+pub const HIT_FLAG_SLOP: u32 = 8u32
+
+const HIT_PT_AUTO: u8 = 0u8
+const HIT_PT_BOX_NONE: u8 = 1u8
+const HIT_PT_NONE: u8 = 2u8
+const HIT_PT_BOX_ONLY: u8 = 3u8
+const HIT_MIN_OPACITY: f32 = 0.01f32
+const HIT_SNAP_MARGIN: f32 = 1.0f32
+const HIT_UNBOUNDED: f32 = 1.0e30f32
+
+/// Compact 32-byte hit entry stored in descending paint_order inside CSR tile buckets.
+@derive(Copy, Default)
+pub struct HitEntry {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+    pub node_idx: u32
+    pub paint_order: u32
+    pub flags: u32
+    pub aux_idx: u32
+}
+
+/// Rare-path metadata allocated only when `HitEntry.flags != 0`.
+@derive(Copy)
+pub struct HitAux {
+    pub row_x: f32
+    pub row_y: f32
+    pub row_w: f32
+    pub row_h: f32
+    pub radii: [f32; 4]
+    pub slop: [f32; 4]
+    pub border_curve: u8
+    pub mat_idx: u32
+    pub clip_idx: u32
+}
+
+/// Ancestor clip node for rounded or transformed clips (axis-aligned plain clips fold into AABBs).
+@derive(Copy)
+pub struct HitClip {
+    pub parent_clip: u32
+    pub mat_idx: u32
+    pub outer_x: f32
+    pub outer_y: f32
+    pub outer_w: f32
+    pub outer_h: f32
+    pub outer_radii: [f32; 4]
+    pub inner_x: f32
+    pub inner_y: f32
+    pub inner_w: f32
+    pub inner_h: f32
+    pub inner_radii: [f32; 4]
+    pub has_outer_radii: bool
+    pub has_inner_radii: bool
+    pub has_inner: bool
+    pub border_curve: u8
+}
+
+/// Reusable CSR 2D tile grid attached to `PublishedWindow`.
+pub struct HitGrid {
+    pub valid: bool
+    pub root: u32
+    pub gx: u32
+    pub gy: u32
+    pub max_tx: u32
+    pub max_ty: u32
+    pub origin_x: f32
+    pub origin_y: f32
+    pub inv_tw: f32
+    pub inv_th: f32
+    pub entries: Vec<HitEntry>
+    pub aux: Vec<HitAux>
+    pub clips: Vec<HitClip>
+    pub mats: Vec<zrowui_core_anim.Mat>
+    pub tile_off: Vec<u32>
+    pub tile_cursor: Vec<u32>
+    pub tile_items: Vec<u32>
+    pub oversized: Vec<u32>
+    // Scratch DFS stacks retained across builds for zero steady-state allocs.
+    pub stk_node: Vec<u32>
+    pub stk_cx0: Vec<f32>
+    pub stk_cy0: Vec<f32>
+    pub stk_cx1: Vec<f32>
+    pub stk_cy1: Vec<f32>
+    pub stk_mat: Vec<u32>
+    pub stk_clip: Vec<u32>
+    pub stk_depth: Vec<u32>
+}
+
+pub fn HitGrid.new() -> HitGrid {
+    HitGrid {
+        valid: false,
+        root: zrowui_core_wire.NONE_INDEX,
+        gx: 0u32,
+        gy: 0u32,
+        max_tx: 0u32,
+        max_ty: 0u32,
+        origin_x: 0.0f32,
+        origin_y: 0.0f32,
+        inv_tw: 0.0f32,
+        inv_th: 0.0f32,
+        entries: [],
+        aux: [],
+        clips: [],
+        mats: [],
+        tile_off: [],
+        tile_cursor: [],
+        tile_items: [],
+        oversized: [],
+        stk_node: [],
+        stk_cx0: [],
+        stk_cy0: [],
+        stk_cx1: [],
+        stk_cy1: [],
+        stk_mat: [],
+        stk_clip: [],
+        stk_depth: [],
+    }
+}
+
+pub fn HitGrid.invalidate(mut g: HitGrid) {
+    g.valid = false
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn hit_grid_tile_coord(p: f32, origin: f32, inv_step: f32, max_t: u32) -> u32 {
+    let f = (p - origin) * inv_step
+    if f <= 0.0f32 {
+        return 0u32
+    }
+    let mf = max_t.to_f32()
+    if f >= mf {
+        return max_t
+    }
+    f.to_u32()
+}
+
+@inline(always)
+fn grid_any_radius(r: [f32; 4]) -> bool {
+    r[0] > 0.0f32 || r[1] > 0.0f32 || r[2] > 0.0f32 || r[3] > 0.0f32
+}
+
+@inline
+fn grid_fit_radii(raw: [f32; 4], w: f32, h: f32) -> [f32; 4] {
+    if !(w > 0.0f32 && h > 0.0f32) {
+        return [0.0f32; 4]
+    }
+    let r: [f32; 4] = [0.0f32; 4]
+    for i in 0u64..4u64 {
+        let v = raw[i]
+        r[i] = if std.f32.is_finite(v) && v > 0.0f32 { v } else { 0.0f32 }
+    }
+    let k: f32 = 1.0f32
+    let top = r[0] + r[1]
+    if top > w { k = std.f32.min(k, w / top) }
+    let bot = r[3] + r[2]
+    if bot > w { k = std.f32.min(k, w / bot) }
+    let left = r[0] + r[3]
+    if left > h { k = std.f32.min(k, h / left) }
+    let right = r[1] + r[2]
+    if right > h { k = std.f32.min(k, h / right) }
+    if k < 1.0f32 {
+        [r[0] * k, r[1] * k, r[2] * k, r[3] * k]
+    } else {
+        r
+    }
+}
+
+@inline
+fn grid_radii_from_paint(paints: [PaintBlock], ps_u: u64, rtl: bool) -> [f32; 4] {
+    let cs = paints[ps_u].style.corner_set
+    let base = paints[ps_u].style.radius
+    if cs == 0u8 {
+        return [base; 4]
+    }
+    let r: [f32; 4] = [base; 4]
+    for i in 0u64..4u64 {
+        if ((cs >> i.to_u8()) & 1u8) != 0u8 {
+            r[i] = paints[ps_u].style.corner_phys[i]
+        }
+    }
+    let land: [u64; 4] = if rtl { [1u64, 0u64, 2u64, 3u64] } else { [0u64, 1u64, 3u64, 2u64] }
+    for j in 0u64..4u64 {
+        if ((cs >> (4u8 + j.to_u8())) & 1u8) != 0u8 {
+            r[land[j]] = paints[ps_u].style.corner_logical[j]
+        }
+    }
+    r
+}
+
+@inline
+fn grid_has_raw_radii(paints: [PaintBlock], ps_u: u64) -> bool {
+    let cs = paints[ps_u].style.corner_set
+    let base = paints[ps_u].style.radius
+    if cs == 0u8 {
+        return base > 0.0f32 && std.f32.is_finite(base)
+    }
+    if base > 0.0f32 && std.f32.is_finite(base) {
+        return true
+    }
+    let cp = paints[ps_u].style.corner_phys
+    let cl = paints[ps_u].style.corner_logical
+    (cp[0] > 0.0f32) || (cp[1] > 0.0f32) || (cp[2] > 0.0f32) || (cp[3] > 0.0f32)
+        || (cl[0] > 0.0f32) || (cl[1] > 0.0f32) || (cl[2] > 0.0f32) || (cl[3] > 0.0f32)
+}
+
+@inline
+fn grid_project_aabb(mat: zrowui_core_anim.Mat, x0: f32, y0: f32, x1: f32, y1: f32) -> [f32; 4] {
+    let dx0 = x0.to_f64()
+    let dy0 = y0.to_f64()
+    let dx1 = x1.to_f64()
+    let dy1 = y1.to_f64()
+    let corners: [zrowui_core_anim.Point; 4] = [
+        zrowui_core_anim.Point { x: dx0, y: dy0 },
+        zrowui_core_anim.Point { x: dx1, y: dy0 },
+        zrowui_core_anim.Point { x: dx0, y: dy1 },
+        zrowui_core_anim.Point { x: dx1, y: dy1 },
+    ]
+    let lo_x = std.f64.INFINITY
+    let lo_y = std.f64.INFINITY
+    let hi_x = std.f64.NEG_INFINITY
+    let hi_y = std.f64.NEG_INFINITY
+    for i in 0u64..4u64 {
+        let .Some(p) = mat.project(corners[i]) else {
+            return [-HIT_UNBOUNDED, -HIT_UNBOUNDED, HIT_UNBOUNDED, HIT_UNBOUNDED]
+        }
+        if p.x < lo_x { lo_x = p.x }
+        if p.y < lo_y { lo_y = p.y }
+        if p.x > hi_x { hi_x = p.x }
+        if p.y > hi_y { hi_y = p.y }
+    }
+    let rx0 = lo_x.to_f32()
+    let ry0 = lo_y.to_f32()
+    let rx1 = hi_x.to_f32()
+    let ry1 = hi_y.to_f32()
+    if !std.f32.is_finite(rx0) || !std.f32.is_finite(ry0)
+        || !std.f32.is_finite(rx1) || !std.f32.is_finite(ry1)
+    {
+        return [-HIT_UNBOUNDED, -HIT_UNBOUNDED, HIT_UNBOUNDED, HIT_UNBOUNDED]
+    }
+    [rx0, ry0, rx1, ry1]
+}
+
+@derive(Copy, Eq, Show)
+enum GridMatStep {
+    Ok(zrowui_core_anim.Mat),
+    Degenerate,
+    NeedsResources,
+}
+
+@inline
+fn grid_mat_step(
+    g_mats: [zrowui_core_anim.Mat],
+    parent_mat_idx: u32,
+    v: zrowui_core_anim.TransformValues,
+    row: zrowui_core_wire.Rect,
+    res: Option<view ResourceTable>,
+) -> GridMatStep {
+    if !zrowui_core_anim.transform_values_finite(v) {
+        return .Degenerate
+    }
+    let parent_w = if parent_mat_idx == zrowui_core_wire.NONE_INDEX {
+        zrowui_core_anim.Mat.identity_mat()
+    } else {
+        g_mats[parent_mat_idx.to_u64()]
+    }
+    let local = if v.list != 0u64 {
+        let .Some(r) = res else {
+            return .NeedsResources
+        }
+        let rid = ResourceTable.handle_of(v.list)
+        if !r.alive(rid, RES_KIND_TRANSFORM_LIST) {
+            return .Degenerate
+        }
+        zrowui_core_anim.local_transform_with_bytes(v, row.w, row.h, r.entries[rid.index().to_u64()].data.view_of())
+    } else {
+        zrowui_core_anim.local_transform(v, row.w, row.h)
+    }
+    let m = parent_w
+        .mul(zrowui_core_anim.Mat.translation(row.x.to_f64(), row.y.to_f64()))
+        .mul(local)
+        .mul(zrowui_core_anim.Mat.translation(-row.x.to_f64(), -row.y.to_f64()))
+    if !m.is_finite() || m.inverse().is_none() {
+        return .Degenerate
+    }
+    .Ok(m)
+}
+
+@inline(always)
+fn grid_rect_in_window(
+    rects: [zrowui_core_wire.Rect],
+    spaces: [u32],
+    space_off: [zrowui_core_wire.Point],
+    idx: u64,
+) -> zrowui_core_wire.Rect {
+    let r = rects[idx]
+    if idx < spaces.len() {
+        let sp = spaces[idx].to_u64()
+        if sp < space_off.len() {
+            let off = space_off[sp]
+            return zrowui_core_wire.Rect.new(r.x + off.x, r.y + off.y, r.w, r.h)
+        }
+    }
+    r
+}
+
+@overflow(wrap)
+fn grid_clear_counts(mut tile_off: Vec<u32>, need_len: u64) {
+    if tile_off.len() == need_len {
+        for i in 0u64..need_len {
+            tile_off[i] = 0u32
+        }
+    } else {
+        tile_off.clear()
+        tile_off.reserve(need_len)
+        for _i in 0u64..need_len {
+            tile_off.push(0u32)
+        }
+    }
+}
+
+/// Builds the 2D CSR spatial tile index in a single paint-order DFS + 2-pass descending scatter.
+@overflow(wrap)
+pub fn HitGrid.build(
+    mut g: HitGrid,
+    tree: Tree,
+    root: u32,
+    rects: [zrowui_core_wire.Rect],
+    gens: [u32],
+    node_count: u64,
+) {
+    let empty_sp: [u32; 0] = []
+    let empty_off: [zrowui_core_wire.Point; 0] = []
+    g.build_full(tree, .None, root, rects, gens, empty_sp, empty_off, node_count)
+}
+
+/// Builds the 2D CSR spatial tile index with coordinate-space scroll/sticky offsets and optional
+/// `ResourceTable` for resolving `PROP_TRANSFORM_LIST` nodes accurately.
+@overflow(wrap)
+pub fn HitGrid.build_full(
+    mut g: HitGrid,
+    tree: Tree,
+    res: Option<view ResourceTable>,
+    root: u32,
+    rects: [zrowui_core_wire.Rect],
+    gens: [u32],
+    spaces: [u32],
+    space_off: [zrowui_core_wire.Point],
+    node_count: u64,
+) {
+    let none = zrowui_core_wire.NONE_INDEX
+    g.valid = false
+    g.root = root
+    if node_count < HIT_GRID_MIN_NODES || root.to_u64() >= tree.nodes.len() || root.to_u64() >= rects.len() {
+        return
+    }
+    let ru = root.to_u64()
+    if !(tree.nodes[ru].state is .Live) || gens[ru] != tree.nodes[ru].generation {
+        return
+    }
+    let root_rect = grid_rect_in_window(rects, spaces, space_off, ru)
+    if !std.f32.is_finite(root_rect.x) || !std.f32.is_finite(root_rect.y)
+        || !std.f32.is_finite(root_rect.w) || !std.f32.is_finite(root_rect.h)
+        || !(root_rect.w > 0.0f32 && root_rect.h > 0.0f32)
+    {
+        return
+    }
+
+    let gx: u32 = if node_count >= HIT_GRID_HI_NODES { HIT_GRID_HI_GX } else { HIT_GRID_LO_GX }
+    let gy: u32 = if node_count >= HIT_GRID_HI_NODES { HIT_GRID_HI_GY } else { HIT_GRID_LO_GY }
+    g.gx = gx
+    g.gy = gy
+    g.max_tx = gx - 1u32
+    g.max_ty = gy - 1u32
+    g.origin_x = root_rect.x
+    g.origin_y = root_rect.y
+    g.inv_tw = gx.to_f32() / root_rect.w
+    g.inv_th = gy.to_f32() / root_rect.h
+
+    g.entries.clear()
+    g.aux.clear()
+    g.clips.clear()
+    g.mats.clear()
+    g.oversized.clear()
+    g.stk_node.clear()
+    g.stk_cx0.clear()
+    g.stk_cy0.clear()
+    g.stk_cx1.clear()
+    g.stk_cy1.clear()
+    g.stk_mat.clear()
+    g.stk_clip.clear()
+    g.stk_depth.clear()
+
+    let ident_tv = zrowui_core_anim.TransformValues {}
+
+    g.stk_node.push(root)
+    g.stk_cx0.push(-HIT_UNBOUNDED)
+    g.stk_cy0.push(-HIT_UNBOUNDED)
+    g.stk_cx1.push(HIT_UNBOUNDED)
+    g.stk_cy1.push(HIT_UNBOUNDED)
+    g.stk_mat.push(none)
+    g.stk_clip.push(none)
+    g.stk_depth.push(1u32)
+
+    // Pass 1: single pre-order DFS in exact ZOrderForward paint order.
+    while !g.stk_node.is_empty() {
+        let cur = g.stk_node.pop() catch { NotFound => break }
+        let pcx0 = g.stk_cx0.pop() catch { NotFound => -HIT_UNBOUNDED }
+        let pcy0 = g.stk_cy0.pop() catch { NotFound => -HIT_UNBOUNDED }
+        let pcx1 = g.stk_cx1.pop() catch { NotFound => HIT_UNBOUNDED }
+        let pcy1 = g.stk_cy1.pop() catch { NotFound => HIT_UNBOUNDED }
+        let p_mat = g.stk_mat.pop() catch { NotFound => none }
+        let p_clip = g.stk_clip.pop() catch { NotFound => none }
+        let depth = g.stk_depth.pop() catch { NotFound => 1u32 }
+
+        if depth > MAX_LAYOUT_DEPTH {
+            continue
+        }
+        let ci = cur.to_u64()
+        if !(tree.nodes[ci].state is .Live) || tree.nodes[ci].vis.blocked() || tree.nodes[ci].gfx.has(.Hidden) {
+            continue
+        }
+        if cur != root && tree.nodes[ci].kind == zrowui_core_wire.NODE_KIND_WINDOW {
+            continue
+        }
+        let ps = tree.nodes[ci].paint_slot
+        let has_paint = ps != none
+        let ps_u = ps.to_u64()
+        let through = if has_paint { tree.paints[ps_u].style.pass_through } else { HIT_PT_AUTO }
+        if through == HIT_PT_NONE {
+            continue
+        }
+        if has_paint && tree.paints[ps_u].style.opacity < HIT_MIN_OPACITY {
+            continue
+        }
+        let row = if gens[ci] == tree.nodes[ci].generation {
+            grid_rect_in_window(rects, spaces, space_off, ci)
+        } else {
+            zrowui_core_wire.Rect.zero()
+        }
+
+        // Transform composition only when node or ancestor has a non-identity transform.
+        let cur_mat = p_mat
+        if has_paint {
+            let tv = tree.paints[ps_u].style.transform
+            if !zrowui_core_anim.transform_values_same(tv, ident_tv) {
+                match grid_mat_step(g.mats.view_of(), p_mat, tv, row, res) {
+                    .Ok(m) => {
+                        cur_mat = g.mats.len().to_u32()
+                        g.mats.push(m)
+                    },
+                    .Degenerate => { continue },
+                    .NeedsResources => {
+                        g.valid = false
+                        return
+                    },
+                }
+            }
+        }
+        let has_mat = cur_mat != none
+
+        let has_radii = has_paint && grid_has_raw_radii(tree.paints.view_of(), ps_u)
+        let is_root = cur == root
+        let has_slop = !is_root && has_paint && tree.paints[ps_u].style.hit_slop.any()
+        let slop_pts: [f32; 4] = if has_slop { tree.paints[ps_u].style.hit_slop.points() } else { [0.0f32; 4] }
+
+        // Emit self entry if self-targetable (paint_order increases monotonically).
+        let self_ok = through == HIT_PT_AUTO || through == HIT_PT_BOX_ONLY
+        if self_ok && (row.w > 0.0f32 && row.h > 0.0f32 || has_slop) {
+            let lx0 = if has_slop { row.x - slop_pts[1] } else { row.x }
+            let ly0 = if has_slop { row.y - slop_pts[0] } else { row.y }
+            let lx1 = if has_slop { row.x + row.w + slop_pts[3] } else { row.x + row.w }
+            let ly1 = if has_slop { row.y + row.h + slop_pts[2] } else { row.y + row.h }
+            let bb = if has_mat {
+                grid_project_aabb(g.mats[cur_mat.to_u64()], lx0, ly0, lx1, ly1)
+            } else {
+                [lx0, ly0, lx1, ly1]
+            }
+            let cx0 = if bb[0] > pcx0 { bb[0] } else { pcx0 }
+            let cy0 = if bb[1] > pcy0 { bb[1] } else { pcy0 }
+            let cx1 = if bb[2] < pcx1 { bb[2] } else { pcx1 }
+            let cy1 = if bb[3] < pcy1 { bb[3] } else { pcy1 }
+            if cx1 > cx0 && cy1 > cy0 {
+                let flags: u32 = 0u32
+                if has_mat { flags = flags | HIT_FLAG_TRANSFORM }
+                if has_radii { flags = flags | HIT_FLAG_RADII }
+                if p_clip != none { flags = flags | HIT_FLAG_CLIP }
+                if has_slop { flags = flags | HIT_FLAG_SLOP }
+                let aux_idx: u32 = none
+                if flags != 0u32 {
+                    let fitted: [f32; 4] = if has_radii {
+                        grid_fit_radii(
+                            grid_radii_from_paint(tree.paints.view_of(), ps_u, tree.nodes[ci].vis.has(.Rtl)),
+                            row.w,
+                            row.h,
+                        )
+                    } else {
+                        [0.0f32; 4]
+                    }
+                    let curve: u8 = if has_paint { tree.paints[ps_u].style.border_curve } else { 0u8 }
+                    aux_idx = g.aux.len().to_u32()
+                    g.aux.push(HitAux {
+                        row_x: row.x,
+                        row_y: row.y,
+                        row_w: row.w,
+                        row_h: row.h,
+                        radii: fitted,
+                        slop: slop_pts,
+                        border_curve: curve,
+                        mat_idx: cur_mat,
+                        clip_idx: p_clip,
+                    })
+                }
+                let po = g.entries.len().to_u32()
+                g.entries.push(HitEntry {
+                    x0: cx0,
+                    y0: cy0,
+                    x1: cx1,
+                    y1: cy1,
+                    node_idx: cur,
+                    paint_order: po,
+                    flags: flags,
+                    aux_idx: aux_idx,
+                })
+            }
+        }
+
+        // Descend into children only if children-targetable and clip is non-empty.
+        let kids_ok = through == HIT_PT_AUTO || through == HIT_PT_BOX_NONE
+        if !kids_ok {
+            continue
+        }
+        let child_cx0 = pcx0
+        let child_cy0 = pcy0
+        let child_cx1 = pcx1
+        let child_cy1 = pcy1
+        let child_clip = p_clip
+
+        let clips = (has_paint && tree.paints[ps_u].style.clip) || tree.layout.boxes[ci].is_scroll
+        if clips {
+            if !(row.w > 0.0f32 && row.h > 0.0f32) {
+                continue
+            }
+            let outer_fitted: [f32; 4] = if has_radii {
+                grid_fit_radii(
+                    grid_radii_from_paint(tree.paints.view_of(), ps_u, tree.nodes[ci].vis.has(.Rtl)),
+                    row.w,
+                    row.h,
+                )
+            } else {
+                [0.0f32; 4]
+            }
+            let has_outer_r = has_radii && grid_any_radius(outer_fitted)
+
+            let inner_x = row.x
+            let inner_y = row.y
+            let inner_w = row.w
+            let inner_h = row.h
+            let inner_fitted: [f32; 4] = [0.0f32; 4]
+            let has_inner_r = false
+            if has_paint {
+                let bd = tree.paints[ps_u].style.border
+                let bt = bd[0]
+                let br = bd[1]
+                let bb_w = bd[2]
+                let bl = bd[3]
+                inner_x = row.x + bl
+                inner_y = row.y + bt
+                inner_w = row.w - bl - br
+                inner_h = row.h - bt - bb_w
+                if !(inner_w > 0.0f32 && inner_h > 0.0f32) {
+                    continue
+                }
+                if has_radii {
+                    let raw_r = grid_radii_from_paint(tree.paints.view_of(), ps_u, tree.nodes[ci].vis.has(.Rtl))
+                    let ir: [f32; 4] = [
+                        std.f32.max(0.0f32, raw_r[0] - std.f32.max(bl, bt)),
+                        std.f32.max(0.0f32, raw_r[1] - std.f32.max(br, bt)),
+                        std.f32.max(0.0f32, raw_r[2] - std.f32.max(br, bb_w)),
+                        std.f32.max(0.0f32, raw_r[3] - std.f32.max(bl, bb_w)),
+                    ]
+                    inner_fitted = grid_fit_radii(ir, inner_w, inner_h)
+                    has_inner_r = grid_any_radius(inner_fitted)
+                }
+            }
+            let obb = if has_mat {
+                grid_project_aabb(g.mats[cur_mat.to_u64()], row.x, row.y, row.x + row.w, row.y + row.h)
+            } else {
+                [row.x, row.y, row.x + row.w, row.y + row.h]
+            }
+            let ibb = if has_mat {
+                grid_project_aabb(g.mats[cur_mat.to_u64()], inner_x, inner_y, inner_x + inner_w, inner_y + inner_h)
+            } else {
+                [inner_x, inner_y, inner_x + inner_w, inner_y + inner_h]
+            }
+            let ncx0 = std.f32.max(child_cx0, std.f32.max(obb[0], ibb[0]))
+            let ncy0 = std.f32.max(child_cy0, std.f32.max(obb[1], ibb[1]))
+            let ncx1 = std.f32.min(child_cx1, std.f32.min(obb[2], ibb[2]))
+            let ncy1 = std.f32.min(child_cy1, std.f32.min(obb[3], ibb[3]))
+            if !(ncx1 > ncx0 && ncy1 > ncy0) {
+                continue
+            }
+            child_cx0 = ncx0
+            child_cy0 = ncy0
+            child_cx1 = ncx1
+            child_cy1 = ncy1
+            if has_mat || has_outer_r || has_inner_r {
+                let curve: u8 = if has_paint { tree.paints[ps_u].style.border_curve } else { 0u8 }
+                let cid = g.clips.len().to_u32()
+                g.clips.push(HitClip {
+                    parent_clip: p_clip,
+                    mat_idx: cur_mat,
+                    outer_x: row.x,
+                    outer_y: row.y,
+                    outer_w: row.w,
+                    outer_h: row.h,
+                    outer_radii: outer_fitted,
+                    inner_x: inner_x,
+                    inner_y: inner_y,
+                    inner_w: inner_w,
+                    inner_h: inner_h,
+                    inner_radii: inner_fitted,
+                    has_outer_radii: has_outer_r,
+                    has_inner_radii: has_inner_r,
+                    has_inner: has_paint,
+                    border_curve: curve,
+                })
+                child_clip = cid
+            }
+        }
+
+        // Push children in ZOrderBackward so popping visits them in exact ZOrderForward paint order.
+        let order = ZOrderBackward.init(tree.nodes.view_of(), tree.paints.view_of(), cur)
+        while order.next(tree.nodes.view_of(), tree.paints.view_of()) is .Some(c) {
+            if tree.nodes[c.to_u64()].inert_here() {
+                continue
+            }
+            g.stk_node.push(c)
+            g.stk_cx0.push(child_cx0)
+            g.stk_cy0.push(child_cy0)
+            g.stk_cx1.push(child_cx1)
+            g.stk_cy1.push(child_cy1)
+            g.stk_mat.push(cur_mat)
+            g.stk_clip.push(child_clip)
+            g.stk_depth.push(depth + 1u32)
+        }
+    }
+
+    // Pass 2a: count tile occupancies iterating descending paint_order (also fills oversized sorted!).
+    let num_tiles = gx.to_u64() * gy.to_u64()
+    grid_clear_counts(mut g.tile_off, num_tiles + 1u64)
+    let n_entries = g.entries.len()
+    let ei = n_entries
+    while ei != 0u64 {
+        ei -= 1u64
+        let x0 = g.entries[ei].x0
+        let y0 = g.entries[ei].y0
+        let x1 = g.entries[ei].x1
+        let y1 = g.entries[ei].y1
+        let tx0 = hit_grid_tile_coord(x0 - HIT_SNAP_MARGIN, g.origin_x, g.inv_tw, g.max_tx)
+        let ty0 = hit_grid_tile_coord(y0 - HIT_SNAP_MARGIN, g.origin_y, g.inv_th, g.max_ty)
+        let tx1 = hit_grid_tile_coord(x1 + HIT_SNAP_MARGIN, g.origin_x, g.inv_tw, g.max_tx)
+        let ty1 = hit_grid_tile_coord(y1 + HIT_SNAP_MARGIN, g.origin_y, g.inv_th, g.max_ty)
+        let span = (tx1 - tx0 + 1u32) * (ty1 - ty0 + 1u32)
+        if span > HIT_GRID_MAX_TILES_PER_ENTRY {
+            g.oversized.push(ei.to_u32())
+        } else {
+            let ty = ty0
+            while ty <= ty1 {
+                let row_base = ty.to_u64() * gx.to_u64()
+                let tx = tx0
+                while tx <= tx1 {
+                    let t = row_base + tx.to_u64()
+                    g.tile_off[t + 1u64] = g.tile_off[t + 1u64] + 1u32
+                    tx += 1u32
+                }
+                ty += 1u32
+            }
+        }
+    }
+
+    // Prefix sum into CSR offsets and seed cursors.
+    for t in 0u64..num_tiles {
+        g.tile_off[t + 1u64] = g.tile_off[t + 1u64] + g.tile_off[t]
+    }
+    let total_refs = g.tile_off[num_tiles].to_u64()
+    if g.tile_cursor.len() == num_tiles {
+        for t in 0u64..num_tiles {
+            g.tile_cursor[t] = g.tile_off[t]
+        }
+    } else {
+        g.tile_cursor.clear()
+        g.tile_cursor.reserve(num_tiles)
+        for t in 0u64..num_tiles {
+            g.tile_cursor.push(g.tile_off[t])
+        }
+    }
+    if g.tile_items.len() < total_refs {
+        g.tile_items.reserve(total_refs - g.tile_items.len())
+        while g.tile_items.len() < total_refs {
+            g.tile_items.push(0u32)
+        }
+    }
+
+    // Pass 2b: scatter entry indices in descending paint_order so every bucket is pre-sorted.
+    ei = n_entries
+    while ei != 0u64 {
+        ei -= 1u64
+        let x0 = g.entries[ei].x0
+        let y0 = g.entries[ei].y0
+        let x1 = g.entries[ei].x1
+        let y1 = g.entries[ei].y1
+        let tx0 = hit_grid_tile_coord(x0 - HIT_SNAP_MARGIN, g.origin_x, g.inv_tw, g.max_tx)
+        let ty0 = hit_grid_tile_coord(y0 - HIT_SNAP_MARGIN, g.origin_y, g.inv_th, g.max_ty)
+        let tx1 = hit_grid_tile_coord(x1 + HIT_SNAP_MARGIN, g.origin_x, g.inv_tw, g.max_tx)
+        let ty1 = hit_grid_tile_coord(y1 + HIT_SNAP_MARGIN, g.origin_y, g.inv_th, g.max_ty)
+        let span = (tx1 - tx0 + 1u32) * (ty1 - ty0 + 1u32)
+        if span <= HIT_GRID_MAX_TILES_PER_ENTRY {
+            let e_u32 = ei.to_u32()
+            let ty = ty0
+            while ty <= ty1 {
+                let row_base = ty.to_u64() * gx.to_u64()
+                let tx = tx0
+                while tx <= tx1 {
+                    let t = row_base + tx.to_u64()
+                    let dst = g.tile_cursor[t]
+                    g.tile_items[dst.to_u64()] = e_u32
+                    g.tile_cursor[t] = dst + 1u32
+                    tx += 1u32
+                }
+                ty += 1u32
+            }
+        }
+    }
+    g.valid = true
+}

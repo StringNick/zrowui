@@ -1,0 +1,522 @@
+namespace zrowui_text
+
+// Unit, seeded fuzz, and zero-alloc budget tests for B+tree TextBuffer.
+
+priv fn bb(s: str) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() { v.push(s.byte(i)) }
+    v
+}
+
+priv fn assert_buf_eq(b: TextBuffer, want: [u8]) {
+    let got = b.to_owned()
+    assert got.len() == want.len()
+    for i in 0u64..want.len() {
+        assert got[i] == want[i]
+    }
+}
+
+priv fn ref_byte_of_16(s: [u8], off: u32) -> Option<u32> {
+    let u: u32 = 0
+    let i: u64 = 0
+    while (i < s.len()) {
+        if (u == off) { return .Some(i.to_u32()) }
+        let c = s[i]
+        let len: u64 = if (c < 0x80u8) { 1 } else if (c < 0xE0u8) { 2 } else if (c < 0xF0u8) { 3 } else { 4 }
+        let cu: u32 = if (len == 4) { 2 } else { 1 }
+        if (u < off && off < u + cu) { return .None }
+        u += cu
+        i += len
+    }
+    if (u == off) { .Some(s.len().to_u32()) } else { .None }
+}
+
+@overflow(wrap)
+priv fn rng_next(mut state: u64) -> u64 {
+    state = state * 6364136223846793005u64 + 1442695040888963407u64
+    state
+}
+
+priv fn check_buffer_against_ref(b: TextBuffer, ref_bytes: [u8]) {
+    b.validate_tree() catch { _ => assert false }
+    assert b.len8() == ref_bytes.len().to_u32()
+    assert b.len16() == utf16_units(ref_bytes)
+    assert b.line_count() == count_newlines(ref_bytes) + 1
+    assert_buf_eq(b, ref_bytes)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_buffer_queries_zero_alloc(b: TextBuffer) -> u32 {
+    let p1 = (try b.pos_of_utf16(10, .Strict)).ok() ?? Pos { byte: 0, utf16: 0 }
+    let p2 = (try b.pos_of_byte(p1.byte)).ok() ?? Pos { byte: 0, utf16: 0 }
+    let ln = b.line_of_byte(p2.byte)
+    let ls = b.line_start(ln) ?? Pos { byte: 0, utf16: 0 }
+    let ch = b.chunk_at(ls.byte)
+    p2.utf16 + ch.len().to_u32()
+}
+
+test "buffer: surrogate pair edits, invalid UTF-8, size cap" {
+    let b = TextBuffer.from_bytes(1 << 20, bb("a\u{1f600}b").view_of())?
+    assert b.len16() == 4
+    assert (try b.replace_utf16(2, 2, bb("x").view_of())).is_err()
+    assert (try b.replace_utf16(0, 2, bb("").view_of())).is_err()
+    assert (try b.replace_utf16(2, 3, bb("x").view_of())).is_err()
+    assert (try b.replace_utf16(3, 2, bb("x").view_of())).is_err()
+    assert (try b.replace_utf16(0, 5, bb("x").view_of())).is_err()
+    assert (try b.replace_bytes(2, 2, bb("x").view_of())).is_err()
+    assert b.version == 0
+    let .Some(d) = b.replace_utf16(1, 3, bb("!").view_of())? else { assert false; return }
+    assert d == Delta { version: 1, start16: 1, old16: 2, new16: 1, start8: 1, old8: 4, new8: 1 }
+    assert_buf_eq(b, bb("a!b").view_of())
+    let c = TextBuffer.from_bytes(1 << 20, bb("a\u{1f600}b").view_of())?
+    assert c.pos_of_utf16(2, .Down)?.byte == 1
+    assert c.pos_of_utf16(2, .Up)?.byte == 5
+
+    assert (try c.replace_utf16(1, 1, [0xFFu8])).is_err()
+    assert (try c.replace_utf16(1, 1, [0xC0u8, 0x80u8])).is_err()
+    assert (try c.replace_utf16(1, 1, [0xEDu8, 0xA0u8, 0x80u8])).is_err()
+    assert c.version == 0 && c.len8() == 6
+
+    let xs: Vec<u8> = []
+    for _ in 0u64..90u64 { xs.push(0x78u8) }
+    let capped = TextBuffer.from_bytes(100, xs.view_of())?
+    let ys: Vec<u8> = []
+    for _ in 0u64..11u64 { ys.push(0x79u8) }
+    assert (try capped.replace_utf16(0, 0, ys.view_of())).is_err()
+    let y15: Vec<u8> = []
+    for _ in 0u64..15u64 { y15.push(0x79u8) }
+    let _ = capped.replace_utf16(0, 5, y15.view_of())?
+    assert capped.len8() == 100
+    assert (try capped.replace_utf16(0, 0, bb("z").view_of())).is_err()
+    capped.validate_tree()?
+}
+
+test "buffer: seeded random edits vs naive reference on tiny (16, 8) and default (1024, 16) trees" {
+    let pieces: [str; 8] = ["a", "hello ", "\n", "\u{e9}", "\u{65e5}\u{672c}", "\u{1f600}", "e\u{301}", "xyz\n"]
+    // LEAF_CAP bumped from 512 to 1024 to match Zig BufferType(1024, 16) parity.
+    let shapes: [(u32, u32); 2] = [(16u32, 8u32), (1024u32, 16u32)]
+    for sh in shapes {
+        let rng: u64 = 0x123456789ABCDEF0u64 + sh.0.to_u64()
+        let b = TextBuffer.new_with_shape(1 << 20, sh.0, sh.1)
+        let ref_bytes: Vec<u8> = []
+        let version: u64 = 0
+        for it in 0u64..350u64 {
+            let ins: Vec<u8> = []
+            let n_p = rng_next(mut rng) % 4
+            for _ in 0u64..n_p {
+                let p = pieces[(rng_next(mut rng) % 8)]
+                ins.push_str(p)
+            }
+            let len16 = utf16_units(ref_bytes.view_of())
+            let s16 = (rng_next(mut rng) % (len16.to_u64() + 1)).to_u32()
+            let span = (rng_next(mut rng) % 12).to_u32()
+            let e16 = if (s16 + span < len16) { s16 + span } else { len16 }
+            let sb = ref_byte_of_16(ref_bytes.view_of(), s16)
+            let eb = ref_byte_of_16(ref_bytes.view_of(), e16)
+            if (sb.is_none() || eb.is_none()) {
+                assert (try b.replace_utf16(s16, e16, ins.view_of())).is_err()
+                assert b.version == version
+                continue
+            }
+            let .Some(s8) = sb else { assert false; return }
+            let .Some(e8) = eb else { assert false; return }
+            let got = b.replace_utf16(s16, e16, ins.view_of())?
+            if (s16 == e16 && ins.len() == 0) {
+                assert got.is_none()
+            } else {
+                version += 1
+                assert got.is_some()
+                let next_ref: Vec<u8> = []
+                next_ref.push_bytes(ref_bytes.view_of()[0..s8.to_u64()])
+                next_ref.push_bytes(ins.view_of())
+                next_ref.push_bytes(ref_bytes.view_of()[e8.to_u64()..ref_bytes.len()])
+                ref_bytes = next_ref
+            }
+            if (it % 25 == 0) {
+                check_buffer_against_ref(b, ref_bytes.view_of())
+            }
+        }
+        check_buffer_against_ref(b, ref_bytes.view_of())
+        b.relink()
+        check_buffer_against_ref(b, ref_bytes.view_of())
+    }
+}
+
+test "buffer: line index across chunks and zero-alloc queries" {
+    let b = TextBuffer.new_with_shape(1 << 20, 16, 8)
+    let ref_bytes: Vec<u8> = []
+    for i in 0u64..150u64 {
+        ref_bytes.push_str("line $i 日\n")
+    }
+    let _ = b.replace_all(ref_bytes.view_of())?
+    b.validate_tree()?
+    assert b.line_count() == 151
+    let at: u32 = 0
+    for i in 0u32..150u32 {
+        let .Some(ls) = b.line_start(i) else { assert false; return }
+        assert ls.byte == at
+        assert b.line_of_byte(at) == i
+        let end = b.line_end8(i)
+        assert ref_bytes[end.to_u64()] == 0x0Au8
+        at = end + 1
+    }
+    assert b.line_start(150).is_some()
+    assert b.line_start(151).is_none()
+    let q = check_buffer_queries_zero_alloc(b)
+    assert q > 0
+}
+
+test "buffer: multi-leaf delete, finger split/miss/hit, surrogate reject, error ordering" {
+    // 1. Multi-leaf delete spanning 3+ leaves on tiny shape (16, 8)
+    let doc: Vec<u8> = []
+    for i in 0u64..12u64 { doc.push_str("abcd${i % 10}efg\n") }
+    let b = TextBuffer.from_bytes_with_shape(1 << 20, 16, 8, doc.view_of())?
+    assert b.leaf_count >= 5
+    // Delete across at least 3 inner leaves
+    let d1 = b.replace_utf16(18, 66, bb("Z").view_of())?
+    assert d1.is_some()
+    assert !b.finger.valid
+    let want: Vec<u8> = []
+    want.push_bytes(doc.view_of()[0..18])
+    want.push_str("Z")
+    want.push_bytes(doc.view_of()[66..doc.len()])
+    check_buffer_against_ref(b, want.view_of())
+
+    // 2. Consecutive distant edits: finger miss -> update -> hit -> split at finger leaf
+    let b2 = TextBuffer.new_with_shape(1 << 20, 32, 8)
+    let base: Vec<u8> = []
+    for _ in 0u64..12u64 { base.push_str("0123456789abcdef") }
+    let _ = b2.replace_all(base.view_of())?
+    let _ = b2.replace_utf16(4, 4, bb("X").view_of())?
+    // chunk_max=32 with full 32B leaves splits on insert -> invalidates finger; next in-place edit re-arms it
+    assert !b2.finger.valid
+    b2.validate_tree()?
+    let _ = b2.replace_utf16(4, 5, bb("Y").view_of())?
+    assert b2.finger.valid
+    let first_leaf = b2.finger.leaf_id
+    // Hit at same finger leaf
+    let _ = b2.replace_utf16(4, 5, bb("Z").view_of())?
+    assert b2.finger.valid && b2.finger.leaf_id == first_leaf
+    // Distant edit forces finger miss and updates finger to a different leaf
+    let _ = b2.replace_utf16(150, 151, bb("Q").view_of())?
+    assert b2.finger.valid && b2.finger.leaf_id != first_leaf
+    b2.validate_tree()?
+    // Split-triggering insert directly at finger leaf (exceeds chunk_max = 32)
+    let big: Vec<u8> = []
+    for _ in 0u64..40u64 { big.push(0x4Bu8) }
+    let _ = b2.replace_utf16(150, 150, big.view_of())?
+    assert !b2.finger.valid
+    b2.validate_tree()?
+
+    // 3. Surrogate-pair rejection at finger leaf with both marks_valid=true and marks_valid=false
+    let w: Vec<u8> = []
+    for _ in 0u64..20u64 { w.push_str("ab\u{1f600}cd") }
+    let bw = TextBuffer.from_bytes(1 << 20, w.view_of())?
+    // First edit hits leaf and primes finger
+    let _ = bw.replace_bytes(0, 1, bb("A").view_of())?
+    assert bw.finger.valid
+    let bw_lid = bw.finger.leaf_id.to_u64()
+    // Offset 3 is middle of emoji at byte 2..6 (utf16 2..4)
+    assert (try bw.replace_utf16(3, 3, bb("x").view_of())).is_err()
+    assert (try bw.replace_utf16(3, 4, bb("x").view_of())).is_err()
+    // Force marks_valid = false via byte-length-changing replace_bytes
+    let _ = bw.replace_bytes(0, 1, bb("AA").view_of())?
+    assert !bw.leaves[bw_lid].marks_valid
+    assert (try bw.replace_utf16(4, 4, bb("x").view_of())).is_err()
+    bw.validate_tree()?
+
+    // 4. Error ordering on finger hit: TextRange before TextTooLarge before BadUtf8
+    let cap_buf = TextBuffer.from_bytes(12, bb("a\u{1f600}bcde").view_of())?
+    let _ = cap_buf.replace_utf16(0, 1, bb("A").view_of())?
+    assert cap_buf.finger.valid
+    let bad_utf8: [u8; 1] = [0xFFu8]
+    // Invalid surrogate beats BadUtf8 and TextTooLarge
+    let err1 = try cap_buf.replace_utf16(2, 2, [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])
+    assert err1 == .Err(.TextRange)
+    // TextTooLarge beats BadUtf8
+    let err2 = try cap_buf.replace_utf16(0, 0, [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])
+    assert err2 == .Err(.TextTooLarge)
+    // BadUtf8 when range and cap fit
+    let err3 = try cap_buf.replace_utf16(0, 0, bad_utf8)
+    assert err3 == .Err(.BadUtf8)
+    cap_buf.validate_tree()?
+
+    // 5. ASCII -> wide -> ASCII transition preserves correctness
+    let tr = TextBuffer.from_bytes(1 << 20, bb("hello world").view_of())?
+    assert tr.total.bytes == tr.total.utf16
+    assert tr.pos_of_utf16(5, .Strict)?.byte == 5
+    let _ = tr.replace_utf16(5, 6, bb("\u{1f600}").view_of())?
+    assert tr.total.bytes > tr.total.utf16
+    assert (try tr.pos_of_utf16(6, .Strict)).is_err()
+    let _ = tr.replace_utf16(5, 7, bb(" ").view_of())?
+    assert tr.total.bytes == tr.total.utf16
+    assert tr.pos_of_utf16(6, .Strict)?.byte == 6
+    tr.validate_tree()?
+}
+
+test "buffer: SIMD memmove_leaf overlapping forward and backward tail 1..15 and full 0..1024" {
+    let counts: [u64; 22] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 31, 63, 255, 1000]
+    let deltas: [u64; 6] = [1, 3, 7, 15, 16, 24]
+    for cnt in counts {
+        for d in deltas {
+            if (cnt + d > DEFAULT_CHUNK_MAX.to_u64()) { continue }
+            // Forward overlap: dst < src
+            let l_fwd = Leaf.empty()
+            let oracle_fwd: [u8; 1024] = [0u8; 1024]
+            for i in 0u64..1024u64 {
+                let v = ((i * 37u64 + 13u64) & 0xFFu64).to_u8()
+                l_fwd.data[i] = v
+                oracle_fwd[i] = v
+            }
+            let dst_f: u64 = 0
+            let src_f: u64 = d
+            memmove_leaf(mut l_fwd, dst_f, src_f, cnt)
+            for i in 0u64..cnt {
+                oracle_fwd[dst_f + i] = oracle_fwd[src_f + i]
+            }
+            for i in 0u64..1024u64 {
+                assert l_fwd.data[i] == oracle_fwd[i]
+            }
+
+            // Backward overlap: dst > src
+            let l_bwd = Leaf.empty()
+            let oracle_bwd: [u8; 1024] = [0u8; 1024]
+            for i in 0u64..1024u64 {
+                let v = ((i * 53u64 + 7u64) & 0xFFu64).to_u8()
+                l_bwd.data[i] = v
+                oracle_bwd[i] = v
+            }
+            let src_b: u64 = 0
+            let dst_b: u64 = d
+            memmove_leaf(mut l_bwd, dst_b, src_b, cnt)
+            let k = cnt
+            while (k > 0) {
+                k -= 1
+                oracle_bwd[dst_b + k] = oracle_bwd[src_b + k]
+            }
+            for i in 0u64..1024u64 {
+                assert l_bwd.data[i] == oracle_bwd[i]
+            }
+        }
+    }
+    // Full 1024 copy_into_leaf roundtrip
+    let src: Vec<u8> = Vec.with_capacity(1024)
+    for i in 0u64..1024u64 { src.push(((i * 19u64 + 5u64) & 0xFFu64).to_u8()) }
+    let lf = Leaf.empty()
+    copy_into_leaf(mut lf, 0, src.view_of())
+    for i in 0u64..1024u64 { assert lf.data[i] == src[i] }
+}
+
+test "buffer: 4-byte emoji straddling 64B mark boundary with marks_valid true and false" {
+    let offs: [u64; 6] = [61, 62, 63, 125, 126, 127]
+    for off in offs {
+        let doc: Vec<u8> = []
+        for _ in 0u64..off { doc.push(0x61u8) } // 'a'
+        doc.push_str("\u{1f600}") // 4-byte emoji spanning 64B boundary
+        for _ in 0u64..180u64 { doc.push(0x62u8) } // 'b'
+        let b = TextBuffer.from_bytes(1 << 20, doc.view_of())?
+        let emoji16 = off.to_u32()
+        let emoji8 = off.to_u32()
+        let after16 = emoji16 + 2
+        let after8 = emoji8 + 4
+
+        for pass in 0u32..2u32 {
+            let root_id = b.root.to_u64()
+            if (pass == 1u32) {
+                // Force marks_valid = false via non-ASCII byte-length-changing edit at the tail
+                let _ = b.replace_bytes(b.len8(), b.len8(), bb("c").view_of())?
+                assert !b.leaves[root_id].marks_valid
+            } else {
+                // Rebuild marks explicitly so pass 0 tests marks_valid=true even for single-leaf docs
+                let lsum = summarize_bytes(b.leaves[root_id].data[0..b.leaves[root_id].len.to_u64()])
+                refresh_leaf_marks(mut b.leaves[root_id], lsum)
+                assert b.leaves[root_id].marks_valid
+            }
+            // Check exact boundary conversions before, inside, at end, and past the emoji
+            assert b.pos_of_utf16(emoji16, .Strict)?.byte == emoji8
+            assert (try b.pos_of_utf16(emoji16 + 1, .Strict)).is_err()
+            assert b.pos_of_utf16(emoji16 + 1, .Down)? == Pos { byte: emoji8, utf16: emoji16 }
+            assert b.pos_of_utf16(emoji16 + 1, .Up)? == Pos { byte: after8, utf16: after16 }
+            assert b.pos_of_utf16(after16, .Strict)?.byte == after8
+            assert b.pos_of_utf16(after16 + 10, .Strict)?.byte == after8 + 10
+            assert b.pos_of_byte(emoji8)?.utf16 == emoji16
+            assert (try b.pos_of_byte(emoji8 + 1)).is_err()
+            assert (try b.pos_of_byte(emoji8 + 2)).is_err()
+            assert (try b.pos_of_byte(emoji8 + 3)).is_err()
+            assert b.pos_of_byte(after8)?.utf16 == after16
+            assert b.pos_of_byte(after8 + 10)?.utf16 == after16 + 10
+        }
+        b.validate_tree()?
+    }
+}
+
+test "utf8: vector_scan lane_sum does not wrap past 255 newlines or UTF-16 units" {
+    let nl: Vec<u8> = Vec.with_capacity(4096)
+    for _ in 0u64..4096u64 { nl.push(0x0Au8) }
+    let .Some(c1) = utf8_valid_counts(nl.view_of()) else { assert false; return }
+    assert c1.utf16 == 4096u32
+    assert c1.lines == 4096u32
+
+    let em: Vec<u8> = Vec.with_capacity(4096)
+    for _ in 0u64..1024u64 { em.push_str("\u{1f600}") }
+    let .Some(c2) = utf8_valid_counts(em.view_of()) else { assert false; return }
+    assert c2.utf16 == 2048u32
+    assert c2.lines == 0u32
+
+    let mixed: Vec<u8> = Vec.with_capacity(8192)
+    for _ in 0u64..2048u64 { mixed.push_str("\u{1f600}\n") }
+    let .Some(c3) = utf8_valid_counts(mixed.view_of()) else { assert false; return }
+    assert c3.utf16 == 6144u32
+    assert c3.lines == 2048u32
+}
+
+priv fn ref_units_at(s: [u8], target: u32, snap: Snap) -> Option<UnitsAt> {
+    let i: u64 = 0
+    let rem = target
+    while (i < s.len() && is_cont(s[i])) {
+        i += 1
+    }
+    while (i < s.len()) {
+        if (rem == 0u32) {
+            return .Some(UnitsAt { byte: i.to_u32(), units: target })
+        }
+        let c = s[i]
+        let seq_len: u64 = if (c < 0x80u8) { 1 } else if (c < 0xE0u8) { 2 } else if (c < 0xF0u8) { 3 } else { 4 }
+        let cu: u32 = if (seq_len == 4) { 2 } else { 1 }
+        if (rem < cu) {
+            return match snap {
+                .Strict => .None
+                .Down => .Some(UnitsAt { byte: i.to_u32(), units: target - rem })
+                .Up => .Some(UnitsAt { byte: (i + seq_len).to_u32(), units: target - rem + cu })
+            }
+        }
+        rem -= cu
+        i += seq_len
+    }
+    if (rem == 0u32) {
+        .Some(UnitsAt { byte: s.len().to_u32(), units: target })
+    } else {
+        .None
+    }
+}
+
+priv fn check_all_units_against_ref(s: [u8]) {
+    let total = utf16_units(s)
+    for u in 0u32..=(total + 2u32) {
+        assert bytes_for_units(s, u, .Strict) == ref_units_at(s, u, .Strict)
+        assert bytes_for_units(s, u, .Down) == ref_units_at(s, u, .Down)
+        assert bytes_for_units(s, u, .Up) == ref_units_at(s, u, .Up)
+    }
+}
+
+test "utf8: bytes_for_units BMP 16B/64B every bit position, boundary continuations, and emoji straddles" {
+    // 1. Mixed ASCII/Cyrillic/CJK crossing 16-byte and 64-byte boundaries (tests remaining <, ==, > bu and 0..64 SWAR select)
+    let bmp: Vec<u8> = []
+    bmp.push_str("a\u{e9}b\u{65e5}c\u{41f}\u{440}\u{438}de\u{672c}fg\u{e9}\u{65e5}") // crosses 16B with CJK lead at 14/15
+    bmp.push_str("0123456789abcdef")
+    bmp.push_str("\u{65e5}\u{672c}\u{41f}\u{440}xyz\u{e9}\u{e9}\u{65e5}0123456789")
+    bmp.push_str("abcdefghij\u{65e5}\u{672c}\u{65e5}\u{672c}!") // > 64B, multi-byte crossing 64B edge
+    check_all_units_against_ref(bmp.view_of())
+    // Exact 64B BMP slice and tail starting on continuation bytes
+    let exact64 = bmp.view_of()[0..64]
+    check_all_units_against_ref(exact64)
+    let cont_start = bmp.view_of()
+    let ci: u64 = 0
+    while (ci < cont_start.len() && !is_cont(cont_start[ci])) { ci += 1 }
+    assert ci < cont_start.len()
+    check_all_units_against_ref(cont_start[ci..cont_start.len()])
+    // Short (< 16B) and exact 16B slices hitting every bit position 0..15
+    let bmp16 = bb("a\u{e9}\u{65e5}\u{41f}bcdefghi")
+    assert bmp16.len() == 16
+    check_all_units_against_ref(bmp16.view_of())
+    check_all_units_against_ref(bmp16.view_of()[0..13])
+    // Boundary continuation right at byte 16 (3-byte CJK starting at 14 and 15, 2-byte at 15)
+    let cross16_a = bb("0123456789abcd\u{65e5}xy") // CJK at 14..17
+    let cross16_b = bb("0123456789abcde\u{65e5}x") // CJK at 15..18
+    let cross16_c = bb("0123456789abcde\u{e9}xy") // 2-byte at 15..17
+    check_all_units_against_ref(cross16_a.view_of())
+    check_all_units_against_ref(cross16_b.view_of())
+    check_all_units_against_ref(cross16_c.view_of())
+
+    // 2. 4-byte emoji at byte 0, 12, 13 (straddling 16B), 61, 62, 63 (straddling 64B)
+    let e_offs: [u64; 6] = [0, 12, 13, 61, 62, 63]
+    for off in e_offs {
+        let em: Vec<u8> = []
+        for _ in 0u64..off { em.push(0x61u8) }
+        em.push_str("\u{1f600}")
+        for _ in 0u64..20u64 { em.push(0x62u8) }
+        check_all_units_against_ref(em.view_of())
+        // Also exact 64B slice ending inside? No, valid UTF-8: add tail so len >= 64
+        if (em.len() >= 80) {
+            check_all_units_against_ref(em.view_of()[0..80])
+        }
+    }
+
+    // 3. Dense emoji block (tests bytes_for_units_emoji64 4-bit/5-bit lane sums up to uc=16 and pairs)
+    let all_em: Vec<u8> = []
+    for _ in 0u64..20u64 { all_em.push_str("\u{1f600}") }
+    check_all_units_against_ref(all_em.view_of())
+    let alt_em: Vec<u8> = []
+    for _ in 0u64..14u64 { alt_em.push_str("a\u{1f600}") }
+    check_all_units_against_ref(alt_em.view_of())
+    // Dense emoji where first 8 bytes have 2 emojis (4 units) + ASCII mix hitting uc=8..16
+    let dense_mix: Vec<u8> = []
+    for _ in 0u64..6u64 { dense_mix.push_str("abcdefgh") }
+    dense_mix.push_str("\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}")
+    check_all_units_against_ref(dense_mix.view_of())
+    // Remaining > 64 (hits bytes_for_units_slow multi-block loop)
+    let long_mix: Vec<u8> = []
+    for _ in 0u64..40u64 { long_mix.push_str("ab\u{65e5}c\u{1f600}") }
+    check_all_units_against_ref(long_mix.view_of())
+}
+
+test "buffer: leaf_bytes_for_units mark edges, stale tail marks, k>65535, and marks_valid=false" {
+    // Build a multi-mark wide leaf (~700 bytes, n_marks ~10) with CJK + emoji straddling 64B mark boundaries
+    let doc: Vec<u8> = []
+    for i in 0u64..12u64 {
+        doc.push_str("line_${i % 10}_abcd_\u{65e5}\u{672c}_\u{1f600}_xyz_")
+    }
+    while (doc.len() < 700) { doc.push_str("\u{65e5}a") }
+    // Ensure a valid leaf <= 1024B
+    let b = TextBuffer.from_bytes(1 << 20, doc.view_of())?
+    let lid = b.root.to_u64()
+    assert b.leaf_count == 1
+    let sum = summarize_bytes(b.leaves[lid].data[0..b.leaves[lid].len.to_u64()])
+    refresh_leaf_marks(mut b.leaves[lid], sum)
+    assert b.leaves[lid].marks_valid
+    let n_marks = b.leaves[lid].len.to_u64() / MARK_STEP
+    assert n_marks >= 10 && n_marks < 16
+
+    // Poison stale marks strictly past n_marks with 0 to prove valid_mask excludes them!
+    let j = n_marks + 1
+    while (j < MARK_COUNT) {
+        b.leaves[lid].marks[j] = 0u16
+        j += 1
+    }
+
+    // Check k == marks[i] - 1, marks[i], marks[i] + 1 for every mark 1..=n_marks
+    let view = b.leaves[lid].data[0..b.leaves[lid].len.to_u64()]
+    assert leaf_bytes_for_units(b, lid, sum, 0u32, .Strict) == .Some(UnitsAt { byte: 0u32, units: 0u32 })
+    for mi in 1u64..=n_marks {
+        let mk = b.leaves[lid].marks[mi].to_u32()
+        for delta in 0u32..3u32 {
+            let k = mk + delta - 1u32
+            assert leaf_bytes_for_units(b, lid, sum, k, .Strict) == ref_units_at(view, k, .Strict)
+            assert leaf_bytes_for_units(b, lid, sum, k, .Down) == ref_units_at(view, k, .Down)
+            assert leaf_bytes_for_units(b, lid, sum, k, .Up) == ref_units_at(view, k, .Up)
+        }
+    }
+    // Check end of leaf and k > 65535
+    assert leaf_bytes_for_units(b, lid, sum, sum.utf16, .Strict) == .Some(UnitsAt { byte: sum.bytes, units: sum.utf16 })
+    assert leaf_bytes_for_units(b, lid, sum, sum.utf16 + 1u32, .Strict).is_none()
+    assert leaf_bytes_for_units(b, lid, sum, 70000u32, .Strict).is_none()
+
+    // Check marks_valid = false path on exact same mark boundaries
+    b.leaves[lid].marks_valid = false
+    for mi in 1u64..=n_marks {
+        let mk = b.leaves[lid].marks[mi].to_u32()
+        assert leaf_bytes_for_units(b, lid, sum, mk, .Strict) == ref_units_at(view, mk, .Strict)
+        assert leaf_bytes_for_units(b, lid, sum, mk - 1u32, .Down) == ref_units_at(view, mk - 1u32, .Down)
+        assert leaf_bytes_for_units(b, lid, sum, mk - 1u32, .Up) == ref_units_at(view, mk - 1u32, .Up)
+    }
+}

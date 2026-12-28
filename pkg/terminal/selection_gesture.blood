@@ -1,0 +1,377 @@
+// Pure Blood selection gesture state machine over vt.Terminal & vt.Selection.
+// Supports click, double-click (word), triple-click (line), drag, rectangular block, and edge autoscroll.
+namespace zrowui_terminal
+
+pub const GESTURE_REPEAT_INTERVAL_NS: u64 = 500000000u64
+pub const GESTURE_REPEAT_DISTANCE_PTS: f64 = 5.0
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AutoscrollDir {
+    None,
+    Up,
+    Down,
+}
+
+@derive(Copy, Eq, Show)
+pub struct GestureGeometry {
+    pub cols: u64
+    pub rows: u64
+    pub cell_width: u32
+    pub cell_height: u32
+    pub pad_x: u32
+    pub pad_y: u32
+}
+
+pub struct SelectionGesture {
+    pub active: bool
+    pub click_count: u32
+    pub last_press_ns: u64
+    pub has_last_press: bool
+    pub last_press_x: f64
+    pub last_press_y: f64
+    pub anchor_abs_row: u64
+    pub anchor_col: u64
+    pub word_start: vt.AbsPoint
+    pub word_end: vt.AbsPoint
+    pub line_start_row: u64
+    pub line_end_row: u64
+    pub kind: vt.SelectionKind
+    pub dragged: bool
+    pub autoscroll: AutoscrollDir
+    pub rectangle: bool
+}
+
+pub fn SelectionGesture.new() -> SelectionGesture {
+    SelectionGesture {
+        active: false,
+        click_count: 0u32,
+        last_press_ns: 0u64,
+        has_last_press: false,
+        last_press_x: 0.0,
+        last_press_y: 0.0,
+        anchor_abs_row: 0u64,
+        anchor_col: 0u64,
+        word_start: vt.AbsPoint.new(0u64, 0u64),
+        word_end: vt.AbsPoint.new(0u64, 0u64),
+        line_start_row: 0u64,
+        line_end_row: 0u64,
+        kind: .Char,
+        dragged: false,
+        autoscroll: .None,
+        rectangle: false,
+    }
+}
+
+pub fn SelectionGesture.reset(mut g: SelectionGesture) {
+    g.active = false
+    g.click_count = 0u32
+    g.has_last_press = false
+    g.dragged = false
+    g.autoscroll = .None
+    g.rectangle = false
+    g.kind = .Char
+}
+
+fn viewport_to_abs_row(t: vt.Terminal, vp_row: u64) -> u64 {
+    let sb_len = t.scrollback_len()
+    let offset = t.viewport_offset()
+    let base = if sb_len >= offset { sb_len - offset } else { 0u64 }
+    let total = t.total_rows()
+    let abs = base + vp_row
+    if total == 0u64 {
+        0u64
+    } else if abs >= total {
+        total - 1u64
+    } else {
+        abs
+    }
+}
+
+fn row_text_abs(t: vt.Terminal, abs_row: u64) -> str {
+    let sb_len = t.scrollback_len()
+    if abs_row < sb_len {
+        return t.scrollback_row_text(abs_row)
+    }
+    let vp_row = abs_row - sb_len + t.viewport_offset()
+    // When scrolled into history, compute absolute row relative to live screen.
+    if vp_row >= t.rows() {
+        ""
+    } else {
+        t.row_text(vp_row)
+    }
+}
+
+fn cell_is_word_byte(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8)
+        || (b >= 0x61u8 && b <= 0x7au8)
+        || (b >= 0x41u8 && b <= 0x5au8)
+        || b == 0x5fu8
+        || b == 0x2du8
+}
+
+fn word_class_at(t: vt.Terminal, abs_row: u64, col: u64) -> u8 {
+    let sb_len = t.scrollback_len()
+    let cell = if abs_row < sb_len {
+        t.scrollback_cell(abs_row, col)
+    } else {
+        let vp_row = abs_row - sb_len + t.viewport_offset()
+        if vp_row < t.rows() {
+            t.cell(vp_row, col)
+        } else {
+            vt.Cell.empty()
+        }
+    }
+    match cell.content() {
+        .Empty => 0u8,
+        .BgPalette(_) => 0u8,
+        .BgRgb { .. } => 0u8,
+        .Scalar(cp) => {
+            if cp <= 0x20u32 {
+                0u8
+            } else if cp < 0x80u32 {
+                if cell_is_word_byte(cp.to_u8()) { 1u8 } else { 2u8 }
+            } else {
+                1u8
+            }
+        }
+        .Grapheme(_) => 1u8,
+    }
+}
+
+fn word_bounds_at(t: vt.Terminal, abs_row: u64, col: u64) -> (vt.AbsPoint, vt.AbsPoint) {
+    let cols = t.cols()
+    if cols == 0u64 {
+        return (vt.AbsPoint.new(abs_row, 0u64), vt.AbsPoint.new(abs_row, 0u64))
+    }
+    let c = if col >= cols { cols - 1u64 } else { col }
+    let target_cls = word_class_at(t, abs_row, c)
+    let lo = c
+    while lo > 0u64 && word_class_at(t, abs_row, lo - 1u64) == target_cls {
+        lo -= 1u64
+    }
+    let hi = c
+    while hi + 1u64 < cols && word_class_at(t, abs_row, hi + 1u64) == target_cls {
+        hi += 1u64
+    }
+    (vt.AbsPoint.new(abs_row, lo), vt.AbsPoint.new(abs_row, hi))
+}
+
+fn line_bounds_at(t: vt.Terminal, abs_row: u64) -> (u64, u64) {
+    let sb_len = t.scrollback_len()
+    let offset = t.viewport_offset()
+    let base = if sb_len >= offset { sb_len - offset } else { 0u64 }
+    let vp_rows = t.rows()
+    let vp_end = base + vp_rows
+    let total = t.total_rows()
+    if total == 0u64 {
+        return (0u64, 0u64)
+    }
+    let start = abs_row
+    while start > base && start <= vp_end && t.row_wrapped(start - base - 1u64) {
+        start -= 1u64
+    }
+    let end = abs_row
+    while end + 1u64 < total && end >= base && end + 1u64 < vp_end && t.row_wrapped(end - base) {
+        end += 1u64
+    }
+    (start, end)
+}
+
+fn point_before(a: vt.AbsPoint, b: vt.AbsPoint) -> bool {
+    a.abs_row < b.abs_row || (a.abs_row == b.abs_row && a.col < b.col)
+}
+
+fn max_col_idx(t: vt.Terminal) -> u64 {
+    let cols = t.cols()
+    if cols == 0u64 { 0u64 } else { cols - 1u64 }
+}
+
+fn abs_row_of_vp_point(t: vt.Terminal, vp_row: u64, col: u64) -> vt.AbsPoint {
+    let max_c = max_col_idx(t)
+    let c = if col > max_c { max_c } else { col }
+    vt.AbsPoint.new(viewport_to_abs_row(t, vp_row), c)
+}
+
+pub fn SelectionGesture.press(
+    mut g: SelectionGesture,
+    t: vt.Terminal,
+    vp_row: u64,
+    col: u64,
+    px: f64,
+    py: f64,
+    scale: f64,
+    now_ns: u64,
+    rectangle: bool,
+) -> Option<vt.Selection> {
+    let max_dist = GESTURE_REPEAT_DISTANCE_PTS * scale
+    let is_repeat = if g.has_last_press && now_ns >= g.last_press_ns && now_ns - g.last_press_ns <= GESTURE_REPEAT_INTERVAL_NS {
+        let dx = px - g.last_press_x
+        let dy = py - g.last_press_y
+        dx * dx + dy * dy <= max_dist * max_dist
+    } else {
+        false
+    }
+    g.click_count = if is_repeat {
+        if g.click_count >= 3u32 { 1u32 } else { g.click_count + 1u32 }
+    } else {
+        1u32
+    }
+    g.has_last_press = true
+    g.last_press_ns = now_ns
+    g.last_press_x = px
+    g.last_press_y = py
+    g.active = true
+    g.dragged = false
+    g.autoscroll = .None
+    g.rectangle = rectangle
+
+    let pt = abs_row_of_vp_point(t, vp_row, col)
+    g.anchor_abs_row = pt.abs_row
+    g.anchor_col = pt.col
+
+    if g.click_count == 1u32 {
+        g.kind = if rectangle { .Block } else { .Char }
+        .None
+    } else if g.click_count == 2u32 {
+        g.kind = .Word
+        let (ws, we) = word_bounds_at(t, pt.abs_row, pt.col)
+        g.word_start = ws
+        g.word_end = we
+        .Some(vt.Selection { anchor: ws, focus: we, kind: .Word })
+    } else {
+        g.kind = .Line
+        let (ls, le) = line_bounds_at(t, pt.abs_row)
+        g.line_start_row = ls
+        g.line_end_row = le
+        let mc = max_col_idx(t)
+        .Some(vt.Selection {
+            anchor: vt.AbsPoint.new(ls, 0u64),
+            focus: vt.AbsPoint.new(le, mc),
+            kind: .Line,
+        })
+    }
+}
+
+fn autoscroll_for_py(py: f64, geom: GestureGeometry) -> AutoscrollDir {
+    let top = geom.pad_y.to_f64()
+    let bottom = (geom.pad_y + geom.rows.to_u32() * geom.cell_height).to_f64()
+    if py < top {
+        .Up
+    } else if py >= bottom {
+        .Down
+    } else {
+        .None
+    }
+}
+
+pub fn SelectionGesture.drag(
+    mut g: SelectionGesture,
+    t: vt.Terminal,
+    vp_row: u64,
+    col: u64,
+    py: f64,
+    geom: GestureGeometry,
+    rectangle: bool,
+) -> Option<vt.Selection> {
+    if !g.active {
+        return .None
+    }
+    g.dragged = true
+    g.rectangle = rectangle
+    g.autoscroll = autoscroll_for_py(py, geom)
+    let cur = abs_row_of_vp_point(t, vp_row, col)
+    let anchor = vt.AbsPoint.new(g.anchor_abs_row, g.anchor_col)
+
+    if rectangle && g.click_count == 1u32 {
+        g.kind = .Block
+        return .Some(vt.Selection { anchor: anchor, focus: cur, kind: .Block })
+    }
+    if g.click_count == 2u32 {
+        let (cs, ce) = word_bounds_at(t, cur.abs_row, cur.col)
+        if point_before(cs, g.word_start) {
+            return .Some(vt.Selection { anchor: g.word_end, focus: cs, kind: .Word })
+        }
+        return .Some(vt.Selection { anchor: g.word_start, focus: ce, kind: .Word })
+    }
+    if g.click_count >= 3u32 {
+        let (ls, le) = line_bounds_at(t, cur.abs_row)
+        let mc = max_col_idx(t)
+        if ls < g.line_start_row {
+            return .Some(vt.Selection {
+                anchor: vt.AbsPoint.new(g.line_end_row, mc),
+                focus: vt.AbsPoint.new(ls, 0u64),
+                kind: .Line,
+            })
+        }
+        return .Some(vt.Selection {
+            anchor: vt.AbsPoint.new(g.line_start_row, 0u64),
+            focus: vt.AbsPoint.new(le, mc),
+            kind: .Line,
+        })
+    }
+    g.kind = .Char
+    .Some(vt.Selection { anchor: anchor, focus: cur, kind: .Char })
+}
+
+pub fn SelectionGesture.release(mut g: SelectionGesture) {
+    g.active = false
+    g.autoscroll = .None
+    g.rectangle = false
+}
+
+pub fn SelectionGesture.tick_autoscroll(
+    mut g: SelectionGesture,
+    mut t: vt.Terminal,
+    vp_row: u64,
+    col: u64,
+    py: f64,
+    geom: GestureGeometry,
+) -> Option<vt.Selection> {
+    if !g.active || g.autoscroll == .None {
+        return .None
+    }
+    match g.autoscroll {
+        .Up => t.scroll(.Delta(1i64)),
+        .Down => t.scroll(.Delta(-1i64)),
+        .None => { return .None }
+    }
+    let edge_row = match g.autoscroll {
+        .Up => 0u64,
+        .Down => if geom.rows == 0u64 { 0u64 } else { geom.rows - 1u64 },
+        .None => vp_row,
+    }
+    g.drag(t, edge_row, col, py, geom, g.rectangle)
+}
+
+/// Computes the inclusive `[start_col, end_col]` selection range for one visible viewport row.
+pub fn selection_row_range(t: vt.Terminal, sel: vt.Selection, vp_row: u64) -> Option<(u32, u32)> {
+    let cols = t.cols()
+    if cols == 0u64 {
+        return .None
+    }
+    let abs_row = viewport_to_abs_row(t, vp_row)
+    let (lo, hi) = sel.ordered()
+    if abs_row < lo.abs_row || abs_row > hi.abs_row {
+        return .None
+    }
+    let max_c = cols - 1u64
+    if sel.kind == .Block {
+        let c0 = if lo.col < hi.col { lo.col } else { hi.col }
+        let c1 = if lo.col < hi.col { hi.col } else { lo.col }
+        let s = if c0 > max_c { max_c } else { c0 }
+        let e = if c1 > max_c { max_c } else { c1 }
+        return .Some((s.to_u32(), e.to_u32()))
+    }
+    if sel.kind == .Line {
+        return .Some((0u32, max_c.to_u32()))
+    }
+    let start_c = if abs_row == lo.abs_row { lo.col } else { 0u64 }
+    let end_c = if abs_row == hi.abs_row { hi.col } else { max_c }
+    let s = if start_c > max_c { max_c } else { start_c }
+    let e = if end_c > max_c { max_c } else { end_c }
+    if s > e {
+        .None
+    } else {
+        .Some((s.to_u32(), e.to_u32()))
+    }
+}

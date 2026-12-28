@@ -1,0 +1,500 @@
+namespace zrowui_core_tree
+
+// Helper to build a transaction header + 8-word records for tests.
+fn tx_new(payload_len: u32, events_seen: u32) -> Vec<u32> {
+    let w: Vec<u32> = [zrowui_core_wire.ABI_HASH, 0u32, payload_len, events_seen]
+    w
+}
+
+fn tx_push(
+    mut w: Vec<u32>,
+    op: u32,
+    a_idx: u32,
+    a_gen: u32,
+    b_lo: u32,
+    b_hi: u32,
+    c_lo: u32,
+    c_hi: u32,
+    arg: u32,
+) {
+    w.push(op)
+    w.push(a_idx)
+    w.push(a_gen)
+    w.push(b_lo)
+    w.push(b_hi)
+    w.push(c_lo)
+    w.push(c_hi)
+    w.push(arg)
+    w[1] = w[1] + 1u32
+}
+
+fn tx_u64_lo(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+fn tx_u64_hi(v: u64) -> u32 { (v >> 32u64).to_u32() }
+
+fn tx_op_code(op: zrowui_core_wire.WireOp) -> u32 {
+    op.to_u32()
+}
+
+// Hot-query @budget(max_heap_allocs: 0) test wrappers.
+@budget(max_heap_allocs: 0)
+fn probe_hot_tree_queries(t: Tree, h: zrowui_core_wire.Handle, win_idx: u32) -> bool {
+    if !t.is_live(h) { return false }
+    let info = t.info(h) catch { _ => { return false } }
+    let _p = t.prop(h, PROP_WIDTH) catch { _ => 0u64 }
+    let _m = t.prop_mask(h, 0u32) catch { _ => 0u64 }
+    let _hid = t.hidden_within(h.index)
+    let _in = t.inert_within(h.index)
+    let _under = t.under_window(win_idx, h.index)
+    info.kind != 9999u32
+}
+
+@budget(max_heap_allocs: 0)
+fn probe_published_rect(w: PublishedWindow, idx: u32, gen: u32) -> bool {
+    w.rect_of(idx, gen).is_some()
+}
+
+test "tree create insert move remove release and stale handle generation reuse" {
+    let t = Tree.new()
+    let res = ResourceTable.new()
+    let wins = WindowRegistry.new()
+    let sc = TxScratch.new()
+    let empty: Vec<u8> = []
+
+    let w1 = tx_new(0u32, 0u32)
+    let win_h = t.next_create_handle()
+    assert win_h.index == 0u32 && win_h.generation == 1u32
+    tx_push(mut w1, tx_op_code(.Create), 0u32, 1u32, 0u32, 0u32, 0u32, 0u32, zrowui_core_wire.NODE_KIND_WINDOW)
+    tx_push(mut w1, tx_op_code(.Create), 1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32)
+    tx_push(mut w1, tx_op_code(.Create), 2u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32)
+    tx_push(mut w1, tx_op_code(.InsertBefore), 0u32, 1u32, 1u32, 1u32, 0u32, 0u32, 0u32)
+    tx_push(mut w1, tx_op_code(.InsertBefore), 0u32, 1u32, 2u32, 1u32, 1u32, 1u32, 0u32)
+    t.submit(w1.view_of(), empty.view_of(), mut res, mut wins, mut sc, false)?
+    assert t.live == 3u32
+    assert wins.live_count() == 1u32
+    assert wins.list[0].tree_dirty
+
+    let info_win = t.info(zrowui_core_wire.Handle.new(0u32, 1u32))?
+    assert info_win.first.index == 2u32
+    assert info_win.last.index == 1u32
+    assert probe_hot_tree_queries(t, zrowui_core_wire.Handle.new(1u32, 1u32), 0u32)
+
+    // Remove and release node 1, then verify stale handle rejected and slot reused with gen 2.
+    let w2 = tx_new(0u32, 0u32)
+    tx_push(mut w2, tx_op_code(.Remove), 1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+    tx_push(mut w2, tx_op_code(.Release), 1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+    t.submit(w2.view_of(), empty.view_of(), mut res, mut wins, mut sc, false)?
+    assert t.live == 2u32
+    assert !t.is_live(zrowui_core_wire.Handle.new(1u32, 1u32))
+    let stale_ok = try {
+        let _ = t.info(zrowui_core_wire.Handle.new(1u32, 1u32))?
+        true
+    } catch { _ => false }
+    assert !stale_ok
+
+    let next_h = t.next_create_handle()
+    assert next_h.index == 1u32 && next_h.generation == 2u32
+    let w3 = tx_new(0u32, 0u32)
+    tx_push(mut w3, tx_op_code(.Create), 1u32, 2u32, 0u32, 0u32, 0u32, 0u32, 1u32)
+    t.submit(w3.view_of(), empty.view_of(), mut res, mut wins, mut sc, false)?
+    assert t.is_live(zrowui_core_wire.Handle.new(1u32, 2u32))
+    assert !t.is_live(zrowui_core_wire.Handle.new(1u32, 1u32))
+}
+
+test "tree transactional all-or-nothing rollback on bad prop, cycle, busy release, and oob splice" {
+    let t = Tree.new()
+    let res = ResourceTable.new()
+    let wins = WindowRegistry.new()
+    let sc = TxScratch.new()
+    let empty: Vec<u8> = []
+
+    let init = tx_new(0u32, 0u32)
+    tx_push(mut init, tx_op_code(.Create), 0u32, 1u32, 0u32, 0u32, 0u32, 0u32, zrowui_core_wire.NODE_KIND_WINDOW)
+    tx_push(mut init, tx_op_code(.Create), 1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32)
+    tx_push(mut init, tx_op_code(.Create), 2u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32)
+    tx_push(mut init, tx_op_code(.InsertBefore), 0u32, 1u32, 1u32, 1u32, 0u32, 0u32, 0u32)
+    tx_push(mut init, tx_op_code(.InsertBefore), 1u32, 1u32, 2u32, 1u32, 0u32, 0u32, 0u32)
+    t.submit(init.view_of(), empty.view_of(), mut res, mut wins, mut sc, false)?
+    let live_before = t.live
+
+    // 1. Bad retired prop (id 72) rejects preflight before any mutation.
+    let bad_prop = tx_new(0u32, 0u32)
+    tx_push(mut bad_prop, tx_op_code(.Create), 3u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32)
+    tx_push(mut bad_prop, tx_op_code(.SetProp), 1u32, 1u32, 72u32, 0u32, 1u32, 0u32, 0u32)
+    let ok1 = (try t.submit(bad_prop.view_of(), empty.view_of(), mut res, mut wins, mut sc, false)).is_ok()
+    assert !ok1 && sc.failed_item == 1u32 && t.live == live_before
+
+    // 2. Cycle (insert parent 1 under child 2) rolls back preceding valid create & prop write.
+    let cyc = tx_new(0u32, 0u32)
+    let width_bits = std.f32.to_bits(123.0f32).to_u64()
+    tx_push(mut cyc, tx_op_code(.Create), 3u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32)
+    tx_push(mut cyc, tx_op_code(.SetProp), 1u32, 1u32, PROP_WIDTH, 0u32, tx_u64_lo(width_bits), tx_u64_hi(width_bits), 0u32)
+    tx_push(mut cyc, tx_op_code(.InsertBefore), 2u32, 1u32, 1u32, 1u32, 0u32, 0u32, 0u32)
+    let ok2 = (try t.submit(cyc.view_of(), empty.view_of(), mut res, mut wins, mut sc, false)).is_ok()
+    assert !ok2 && sc.failed_item == 2u32 && t.live == live_before
+    assert (t.prop_mask(zrowui_core_wire.Handle.new(1u32, 1u32), 0u32)?) == 0u64
+
+    // 3. Busy release rolls back preceding create.
+    let busy = tx_new(0u32, 0u32)
+    tx_push(mut busy, tx_op_code(.Create), 3u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32)
+    tx_push(mut busy, tx_op_code(.Release), 1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+    let ok3 = (try t.submit(busy.view_of(), empty.view_of(), mut res, mut wins, mut sc, false)).is_ok()
+    assert !ok3 && sc.failed_item == 1u32 && t.live == live_before
+
+    // 4. Out-of-bounds text splice rolls back preceding valid splice on node 2.
+    let hello = std.bytes.of_str("hello")
+    let oob = tx_new(hello.len().to_u32(), 0u32)
+    tx_push(mut oob, tx_op_code(.TextSplice), 2u32, 1u32, 0u32, 0u32, 0u32, hello.len().to_u32(), 0u32)
+    tx_push(mut oob, tx_op_code(.TextSplice), 2u32, 1u32, 99u32, 0u32, 0u32, 0u32, 0u32)
+    let ok4 = (try t.submit(oob.view_of(), hello.view_of(), mut res, mut wins, mut sc, false)).is_ok()
+    assert !ok4 && sc.failed_item == 1u32
+    assert (t.info(zrowui_core_wire.Handle.new(2u32, 1u32))?).text_len == 0u32
+}
+
+test "tree z-order stable merge sort, rtl direction propagation, hidden and inert queries" {
+    let t = Tree.new()
+    let res = ResourceTable.new()
+    let wins = WindowRegistry.new()
+    let sc = TxScratch.new()
+    let empty: Vec<u8> = []
+
+    let w = tx_new(0u32, 0u32)
+    tx_push(mut w, tx_op_code(.Create), 0u32, 1u32, 0u32, 0u32, 0u32, 0u32, zrowui_core_wire.NODE_KIND_WINDOW)
+    tx_push(mut w, tx_op_code(.Create), 1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32)
+    tx_push(mut w, tx_op_code(.Create), 2u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32)
+    tx_push(mut w, tx_op_code(.Create), 3u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32)
+    tx_push(mut w, tx_op_code(.InsertBefore), 0u32, 1u32, 1u32, 1u32, 0u32, 0u32, 0u32)
+    tx_push(mut w, tx_op_code(.InsertBefore), 0u32, 1u32, 2u32, 1u32, 0u32, 0u32, 0u32)
+    tx_push(mut w, tx_op_code(.InsertBefore), 2u32, 1u32, 3u32, 1u32, 0u32, 0u32, 0u32)
+    // z-index: node 1 = 5, node 2 = 1; hidden on node 2 propagates to node 3.
+    tx_push(mut w, tx_op_code(.SetProp), 1u32, 1u32, PROP_Z_INDEX, 0u32, 5u32, 0u32, 0u32)
+    tx_push(mut w, tx_op_code(.SetProp), 2u32, 1u32, PROP_Z_INDEX, 0u32, 1u32, 0u32, 0u32)
+    tx_push(mut w, tx_op_code(.SetProp), 2u32, 1u32, PROP_HIDDEN, 0u32, 1u32, 0u32, 0u32)
+    tx_push(mut w, tx_op_code(.SetProp), 0u32, 1u32, PROP_LAYOUT_DIRECTION, 0u32, 2u32, 0u32, 0u32) // RTL
+    t.submit(w.view_of(), empty.view_of(), mut res, mut wins, mut sc, false)?
+
+    assert t.hidden_within(3u32)
+    assert t.inert_within(3u32) is .Some(.Hidden)
+    assert t.under_window(0u32, 3u32)
+    assert t.nodes[3].vis.has(.Rtl)
+
+    let fwd = ZOrderForward.init(t.nodes.view_of(), t.paints.view_of(), 0u32)
+    let first = fwd.next(t.nodes.view_of(), t.paints.view_of())
+    let second = fwd.next(t.nodes.view_of(), t.paints.view_of())
+    assert first == .Some(2u32) && second == .Some(1u32)
+    let bwd = ZOrderBackward.init(t.nodes.view_of(), t.paints.view_of(), 0u32)
+    assert bwd.next(t.nodes.view_of(), t.paints.view_of()) == .Some(1u32)
+    assert bwd.next(t.nodes.view_of(), t.paints.view_of()) == .Some(2u32)
+
+    // Published window zero-alloc lookup probe.
+    let pw = PublishedWindow.new(0u32, 1u32)
+    let ps = PublishedStats { rebuilds: 0u64, incremental: 0u64, nodes: 0u64, written: 0u64, scroll_writes: 0u64 }
+    pw.publish_full(t, mut ps)
+    assert probe_published_rect(pw, 0u32, 1u32)
+}
+
+test "context census, echo stamp, churn table, and owner guard turn" {
+    let ctx = Context.new()
+    let empty: Vec<u8> = []
+    let w = tx_new(0u32, 0u32)
+    tx_push(mut w, tx_op_code(.Create), 0u32, 1u32, 0u32, 0u32, 0u32, 0u32, zrowui_core_wire.NODE_KIND_WINDOW)
+    tx_push(mut w, tx_op_code(.Create), 1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32)
+    tx_push(mut w, tx_op_code(.InsertBefore), 0u32, 1u32, 1u32, 1u32, 0u32, 0u32, 0u32)
+    tx_push(mut w, tx_op_code(.SetProp), 1u32, 1u32, PROP_HIDDEN, 0u32, 1u32, 0u32, 0u32)
+    ctx.arm_churn()
+    let sub_ok = (try ctx.submit(w.view_of(), empty.view_of())).is_ok()
+    assert sub_ok
+    assert ctx.churn.entries.len() == 2u64
+
+    let rec = node_census_encode(ctx)
+    assert rec.len() == (CENSUS_HEADER_SIZE + CENSUS_ENTRY_SIZE).to_u64()
+    assert std.bytes.load_u32_le(rec.view_of(), 4u64) == 1u32 // 1 window
+    assert std.bytes.load_u32_le(rec.view_of(), 8u64) == 0u32 // 0 outside
+    assert std.bytes.load_u32_le(rec.view_of(), 24u64) == 2u32 // 2 nodes
+    assert std.bytes.load_u32_le(rec.view_of(), 28u64) == 1u32 // 1 style_hidden
+
+    // Echo & OwnerTurn smoke.
+    let e = Echo.new()
+    let target = zrowui_core_wire.Handle.new(1u32, 1u32)
+    e.begin(target, PROP_WIDTH, PROP_HEIGHT)
+    assert e.drops(target, PROP_WIDTH)
+    assert !e.drops(target, PROP_OPACITY)
+    e.ended()
+    let turn = OwnerTurn.new()
+    assert turn.begin_registration() && turn.complete_registration()
+    assert turn.enter()
+    turn.leave()
+    assert turn.trigger(1u32, 0u32)
+    assert turn.next(true).is_some()
+    turn.complete_step()
+    provide { zrowui_ffi_shims.EventRingC } {
+        ctx.close()
+    }
+}
+
+test "is_effect_conflict_prop exact coverage, conflict rejection, and Create+SetProp+TextSplice rollback" {
+    // Verify exact 10-ID coverage of is_effect_conflict_prop over 0..MAX_PROPS.
+    let expected_count: u32 = 0u32
+    for id in 0u32..MAX_PROPS {
+        let exact = id == PROP_WIDE_BACKGROUND
+            || id == PROP_BACKGROUND
+            || id == PROP_BACKGROUND_PAINT
+            || id == PROP_TRANSITION
+            || id == PROP_TRANSITION_LIST
+            || id == PROP_EFFECT
+            || id == PROP_MATERIAL
+            || id == PROP_BLUR
+            || id == PROP_EFFECT_FILTER
+            || id == PROP_EFFECT_BACKDROP_FILTER
+        assert is_effect_conflict_prop(id) == exact
+        if exact { expected_count += 1u32 }
+    }
+    assert expected_count == 10u32
+
+    let t = Tree.new()
+    let res = ResourceTable.new()
+    let wins = WindowRegistry.new()
+    let sc = TxScratch.new()
+    let empty: Vec<u8> = []
+
+    // Build initial window + child + text node.
+    let w0 = tx_new(0u32, 0u32)
+    tx_push(mut w0, tx_op_code(.Create), 0u32, 1u32, 0u32, 0u32, 0u32, 0u32, zrowui_core_wire.NODE_KIND_WINDOW)
+    tx_push(mut w0, tx_op_code(.Create), 1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32)
+    tx_push(mut w0, tx_op_code(.InsertBefore), 0u32, 1u32, 1u32, 1u32, 0u32, 0u32, 0u32)
+    tx_push(mut w0, tx_op_code(.SetProp), 1u32, 1u32, PROP_BACKGROUND, 0u32, 0xFF00_00FFu32, 0u32, 0u32)
+    t.submit(w0.view_of(), empty.view_of(), mut res, mut wins, mut sc, false)?
+    assert t.live == 2u32
+    assert t.side_slots_dirty
+    t.side_slots_dirty = false
+
+    // Overwriting existing PROP_BACKGROUND must NOT dirty side slots.
+    let wp = tx_new(0u32, 0u32)
+    tx_push(mut wp, tx_op_code(.SetProp), 1u32, 1u32, PROP_BACKGROUND, 0u32, 0xFF00_FF00u32, 0u32, 0u32)
+    t.submit(wp.view_of(), empty.view_of(), mut res, mut wins, mut sc, false)?
+    assert !t.side_slots_dirty
+    assert t.prop(zrowui_core_wire.Handle.new(1u32, 1u32), PROP_BACKGROUND)? == 0xFF00_FF00u64
+
+    // Conflicting effect + positive blur in one batch MUST fail and roll back cleanly.
+    // Enable resources and create a valid dummy effect resource first.
+    let dummy_eff: [u8; 16] = [1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let eff_opt = (try res.create(RESOURCE_EFFECT, dummy_eff)).ok()
+    if eff_opt is .Some(eff_id) {
+        let eff_u64 = eff_id.index().to_u64() | (eff_id.generation().to_u64() << 32u64)
+        let eff_lo = (eff_u64 & 0xFFFF_FFFFu64).to_u32()
+        let eff_hi = (eff_u64 >> 32u64).to_u32()
+        let wc = tx_new(0u32, 0u32)
+        tx_push(mut wc, tx_op_code(.SetProp), 1u32, 1u32, PROP_EFFECT, 0u32, eff_lo, eff_hi, 0u32)
+        tx_push(mut wc, tx_op_code(.SetProp), 1u32, 1u32, PROP_BLUR, 0u32, std.f32.to_bits(8.0f32), 0u32, 0u32)
+        assert (try t.submit(wc.view_of(), empty.view_of(), mut res, mut wins, mut sc, true)).is_err()
+        assert t.prop(zrowui_core_wire.Handle.new(1u32, 1u32), PROP_EFFECT)? == 0u64
+        assert t.prop(zrowui_core_wire.Handle.new(1u32, 1u32), PROP_BLUR)? == 0u64
+    }
+
+    // Also test conflicting effect + positive blur directly via direct PaintBlock write + submit
+    // (guarantees check_effect_conflicts runs even without SPIR-V effect resource compilation).
+    let ps1 = t.ensure_paint(1u32)
+    let _ = t.paints[ps1.to_u64()].groups.set(PROP_EFFECT, 0u64)
+    let wb = tx_new(0u32, 0u32)
+    tx_push(mut wb, tx_op_code(.SetProp), 1u32, 1u32, PROP_BLUR, 0u32, std.f32.to_bits(8.0f32), 0u32, 0u32)
+    let blur_conflict = try t.submit(wb.view_of(), empty.view_of(), mut res, mut wins, mut sc, false)
+    assert blur_conflict.is_err()
+    assert sc.failed_item == 0u32
+    assert t.prop(zrowui_core_wire.Handle.new(1u32, 1u32), PROP_BLUR)? == 0u64
+    let _ = t.paints[ps1.to_u64()].groups.unset(PROP_EFFECT)
+    t.paints[ps1.to_u64()].groups.settle(group_of(PROP_EFFECT))
+
+    // Also test wide_background + background conflict directly via check_effect_conflicts.
+    let wbg = tx_new(0u32, 0u32)
+    let _ = t.paints[ps1.to_u64()].groups.set(PROP_WIDE_BACKGROUND, 1u64)
+    tx_push(mut wbg, tx_op_code(.SetProp), 1u32, 1u32, PROP_BACKGROUND, 0u32, 0xFFAA_BBCCu32, 0u32, 0u32)
+    let bg_conflict = try t.submit(wbg.view_of(), empty.view_of(), mut res, mut wins, mut sc, false)
+    assert bg_conflict.is_err()
+    assert sc.failed_item == 0u32
+    assert t.prop(zrowui_core_wire.Handle.new(1u32, 1u32), PROP_BACKGROUND)? == 0xFF00_FF00u64
+    let _ = t.paints[ps1.to_u64()].groups.unset(PROP_WIDE_BACKGROUND)
+    t.paints[ps1.to_u64()].groups.settle(group_of(PROP_WIDE_BACKGROUND))
+
+    // Rollback after Create + SetProp (paint & layout) + TextSplice + failing final record.
+    let hello = std.bytes.of_str("hello")
+    let wt = tx_new(hello.len().to_u32(), 0u32)
+    tx_push(mut wt, tx_op_code(.Create), 2u32, 1u32, 0u32, 0u32, 0u32, 0u32, 2u32)
+    tx_push(mut wt, tx_op_code(.SetProp), 1u32, 1u32, PROP_WIDTH, 0u32, std.f32.to_bits(123.0f32), 0u32, 0u32)
+    tx_push(mut wt, tx_op_code(.SetProp), 1u32, 1u32, PROP_BACKGROUND, 0u32, 0xFF11_2233u32, 0u32, 0u32)
+    tx_push(mut wt, tx_op_code(.TextSplice), 2u32, 1u32, 0u32, 0u32, 0u32, hello.len().to_u32(), 0u32)
+    // Failing final record: stale handle SetProp
+    tx_push(mut wt, tx_op_code(.SetProp), 99u32, 1u32, PROP_WIDTH, 0u32, 0u32, 0u32, 0u32)
+    let rb_res = try t.submit(wt.view_of(), hello.view_of(), mut res, mut wins, mut sc, false)
+    assert rb_res.is_err()
+    assert sc.failed_item == 4u32
+    assert t.live == 2u32
+    assert t.nodes.len() == 2u64
+    assert !t.side_slots_dirty
+    assert t.prop(zrowui_core_wire.Handle.new(1u32, 1u32), PROP_WIDTH)? == 0u64
+    assert t.prop(zrowui_core_wire.Handle.new(1u32, 1u32), PROP_BACKGROUND)? == 0xFF00_FF00u64
+    assert sc.new_vals.is_empty()
+    assert sc.op_mask == 0u32
+}
+
+test "HitGrid resolves PROP_TRANSFORM_LIST with ResourceTable and preserves scroll spaces across publish_full" {
+    let t = Tree.new()
+    let r = ResourceTable.new()
+    let win = WindowRegistry.new()
+    let sc = TxScratch.new()
+
+    // Create a valid TRANSFORM_LIST resource: version=1, count=1, op=TRANSFORM_OP_X(1), val=+50.0f32.
+    let tl_b = std.bytes.Bytes.new()
+    tl_b.push_u32_le(1u32)
+    tl_b.push_u32_le(1u32)
+    tl_b.push_u32_le(zrowui_core_anim.TRANSFORM_OP_X)
+    tl_b.push_u32_le(std.f32.to_bits(50.0f32))
+    let tl_bytes = std.bytes.Bytes.into_vec(move tl_b)
+    let tl_rid = r.create(RES_KIND_TRANSFORM_LIST, tl_bytes.view_of())?
+    let tl_raw = tl_rid.to_u64()
+
+    // Window 0 + 34 children (>= HIT_GRID_MIN_NODES = 32):
+    // node 1 is a scroll container, node 2 is inside it with PROP_TRANSFORM_LIST (+50px X).
+    let w = tx_new(0u32, 0u32)
+    tx_push(mut w, tx_op_code(.Create), 0u32, 1u32, 0u32, 0u32, 0u32, 0u32, zrowui_core_wire.NODE_KIND_WINDOW)
+    for k in 1u32..=34u32 {
+        tx_push(mut w, tx_op_code(.Create), k, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32)
+        if k == 2u32 {
+            tx_push(mut w, tx_op_code(.InsertBefore), 1u32, 1u32, k, 1u32, 0u32, 0u32, 0u32)
+        } else {
+            tx_push(mut w, tx_op_code(.InsertBefore), 0u32, 1u32, k, 1u32, 0u32, 0u32, 0u32)
+        }
+    }
+    tx_push(mut w, tx_op_code(.SetProp), 2u32, 1u32, PROP_TRANSFORM_LIST, 0u32, tx_u64_lo(tl_raw), tx_u64_hi(tl_raw), 0u32)
+    t.submit(w.view_of(), [], mut r, mut win, mut sc, true)?
+
+    t.layout.boxes[0] = ComputedLayout.empty()
+    t.layout.boxes[0].w = 400.0f32
+    t.layout.boxes[0].h = 400.0f32
+    t.layout.boxes[1] = ComputedLayout.empty()
+    t.layout.boxes[1].w = 200.0f32
+    t.layout.boxes[1].h = 200.0f32
+    t.layout.boxes[1].is_scroll = true
+    t.layout.boxes[2] = ComputedLayout.empty()
+    t.layout.boxes[2].x = 10.0f32
+    t.layout.boxes[2].y = 10.0f32
+    t.layout.boxes[2].w = 40.0f32
+    t.layout.boxes[2].h = 40.0f32
+    for k in 3u64..=34u64 {
+        t.layout.boxes[k] = ComputedLayout.empty()
+        t.layout.boxes[k].y = (k * 5u64).to_f32()
+        t.layout.boxes[k].w = 20.0f32
+        t.layout.boxes[k].h = 4.0f32
+    }
+
+    let pw = PublishedWindow.new(0u32, 1u32)
+    let ps = PublishedStats { rebuilds: 0u64, incremental: 0u64, nodes: 0u64, written: 0u64, scroll_writes: 0u64 }
+    // Without ResourceTable, HitGrid refuses to silently drop PROP_TRANSFORM_LIST node -> valid == false.
+    pw.publish_full(t, mut ps)
+    assert !pw.hit_grid.valid
+
+    // With ResourceTable, HitGrid builds cleanly and indexes node 2 at transformed AABB [60..100, 10..50].
+    pw.publish_full_with_resources(t, r, mut ps)
+    assert pw.hit_grid.valid
+    let found2 = false
+    for ei in 0u64..pw.hit_grid.entries.len() {
+        if pw.hit_grid.entries[ei].node_idx == 2u32 {
+            found2 = true
+            assert pw.hit_grid.entries[ei].x0 == 60.0f32 && pw.hit_grid.entries[ei].x1 == 100.0f32
+            assert pw.hit_grid.entries[ei].y0 == 10.0f32 && pw.hit_grid.entries[ei].y1 == 50.0f32
+        }
+    }
+    assert found2
+
+    // Scroll space 1 by (0, -20) using set_space_origin_rebuild -> HitGrid stays valid and shifts node 2 to y=[0..30].
+    let sp1 = pw.own[1]
+    assert sp1 != zrowui_core_wire.NONE_INDEX
+    pw.set_space_origin_rebuild(sp1, 0.0f32, -20.0f32, t, .Some(r), mut ps)
+    assert pw.hit_grid.valid
+    let found2_scrolled = false
+    for ei in 0u64..pw.hit_grid.entries.len() {
+        if pw.hit_grid.entries[ei].node_idx == 2u32 {
+            found2_scrolled = true
+            assert pw.hit_grid.entries[ei].y0 == 0.0f32 && pw.hit_grid.entries[ei].y1 == 30.0f32
+        }
+    }
+    assert found2_scrolled
+
+    // Republishing preserves scroll offset for node 1 and keeps HitGrid valid at scrolled coordinates.
+    pw.publish_full_with_resources(t, r, mut ps)
+    assert pw.hit_grid.valid
+    assert pw.space_at[pw.own[1].to_u64()].y == -20.0f32
+}
+
+test "tree_commit preserves Dirty.layout and side_slots_dirty on batched sparse props and inherits RTL on wire InsertBefore" {
+    let t = Tree.new()
+    let r = ResourceTable.new()
+    let win = WindowRegistry.new()
+    let sc = TxScratch.new()
+
+    let w0 = tx_new(0u32, 0u32)
+    tx_push(mut w0, tx_op_code(.Create), 0u32, 1u32, 0u32, 0u32, 0u32, 0u32, zrowui_core_wire.NODE_KIND_WINDOW)
+    tx_push(mut w0, tx_op_code(.Create), 1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32)
+    tx_push(mut w0, tx_op_code(.InsertBefore), 0u32, 1u32, 1u32, 1u32, 0u32, 0u32, 0u32)
+    t.submit(w0.view_of(), [], mut r, mut win, mut sc, true)?
+
+    t.nodes[1].dirty = zrowui_core_wire.Dirty.none()
+    t.side_slots_dirty = false
+    let serial0 = t.layout_dirty_serial
+
+    // Paint-only PROP_BACKGROUND FIRST, then layout-affecting PROP_FONT_SIZE + PROP_TEXT_FIELD SECOND.
+    let w1 = tx_new(0u32, 0u32)
+    tx_push(mut w1, tx_op_code(.SetProp), 1u32, 1u32, PROP_BACKGROUND, 0u32, 0xFF00_00FFu32, 0u32, 0u32)
+    tx_push(mut w1, tx_op_code(.SetProp), 1u32, 1u32, PROP_FONT_SIZE, 0u32, std.f32.to_bits(20.0f32), 0u32, 0u32)
+    tx_push(mut w1, tx_op_code(.SetProp), 1u32, 1u32, PROP_TEXT_FIELD, 0u32, 1u32, 0u32, 0u32)
+    t.submit(w1.view_of(), [], mut r, mut win, mut sc, true)?
+    assert t.nodes[1].dirty.has_flag(.Measure)
+    assert t.layout_dirty_serial > serial0
+    assert t.side_slots_dirty
+
+    // Wire RTL inheritance: set RTL on node 1 (window 0 remains LTR), then InsertBefore new children under node 1.
+    let w2 = tx_new(0u32, 0u32)
+    tx_push(mut w2, tx_op_code(.SetProp), 1u32, 1u32, PROP_LAYOUT_DIRECTION, 0u32, 2u32, 0u32, 0u32)
+    tx_push(mut w2, tx_op_code(.Create), 2u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32)
+    tx_push(mut w2, tx_op_code(.InsertBefore), 1u32, 1u32, 2u32, 1u32, 0u32, 0u32, 0u32)
+    t.submit(w2.view_of(), [], mut r, mut win, mut sc, true)?
+    assert !t.nodes[0].vis.has(.Rtl)
+    assert t.nodes[1].vis.has(.Rtl)
+    assert t.nodes[2].vis.has(.Rtl)
+
+    let w3 = tx_new(0u32, 0u32)
+    tx_push(mut w3, tx_op_code(.Create), 3u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32)
+    tx_push(mut w3, tx_op_code(.InsertBefore), 1u32, 1u32, 3u32, 1u32, 0u32, 0u32, 0u32)
+    t.submit(w3.view_of(), [], mut r, mut win, mut sc, true)?
+    assert t.nodes[3].vis.has(.Rtl)
+}
+
+test "Tree.ensure_paint and ensure_hi grow tightly and preserve existing entries and free-slot reuse" {
+    let t = Tree.new()
+    for i in 0u32..632u32 {
+        let n = Node.empty()
+        n.state = .Live
+        n.generation = 1u32
+        t.push_node(n)
+        let ps = t.ensure_paint(i)
+        t.paints[ps.to_u64()].style.opacity = (i % 100u32).to_f32()
+        let hs = t.ensure_hi(i)
+        t.his[hs.to_u64()].slots[0] = i.to_u64() + 7u64
+    }
+    // Tight 2x-then-1.25x growth avoids power-of-two doubling (1024) for 632 nodes.
+    assert t.nodes.len() == 632u64 && t.nodes_cap >= 632u64 && t.nodes_cap <= 768u64
+    assert t.paints.len() == 632u64 && t.paint_cap >= 632u64 && t.paint_cap <= 768u64
+    assert t.his.len() == 632u64 && t.hi_cap >= 632u64 && t.hi_cap <= 768u64
+    // All existing entries survived growth intact.
+    for i in 0u32..632u32 {
+        let ps = t.nodes[i.to_u64()].paint_slot.to_u64()
+        assert t.paints[ps].style.opacity == (i % 100u32).to_f32()
+        let hs = t.nodes[i.to_u64()].hi_slot.to_u64()
+        assert t.his[hs].slots[0] == i.to_u64() + 7u64
+    }
+    // Freeing and re-allocating reuses slots without growing further.
+    let cap_before = t.paint_cap
+    t.free_paint(10u32)
+    t.free_hi(10u32)
+    let reused_p = t.ensure_paint(10u32)
+    let reused_h = t.ensure_hi(10u32)
+    assert reused_p == 10u32 && reused_h == 10u32 && t.paint_cap == cap_before
+}

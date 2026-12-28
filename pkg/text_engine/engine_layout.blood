@@ -1,0 +1,1402 @@
+// Line breaking, BiDi visual ordering, justification, truncation, caret stops, and rasterization.
+namespace zrowui_text_engine
+
+fn lower_bound_u32(slice: [u32], target: u32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = slice.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if slice[mid] < target { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn te_run_of(runs: [ItemRun], cp: u32) -> u32 {
+    let lo: u64 = 0
+    let hi: u64 = runs.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if runs[mid].start <= cp { lo = mid } else { hi = mid }
+    }
+    lo.to_u32()
+}
+
+priv fn te_unsafe_at(e: PortableEngine, at: u32) -> bool {
+    if at == 0 || at.to_u64() >= e.cps.len() { return false }
+    e.cp_unsafe[at.to_u64()] != 0u8
+}
+
+priv fn te_run_glyph_range(sg: [SGlyph], r: ItemRun, pa: u32, pb: u32) -> (u64, u64) {
+    let g0 = r.g0.to_u64()
+    let g1 = r.g1.to_u64()
+    if g0 >= g1 { return (g0, g0) }
+    if (r.level & 1u8) == 0u8 {
+        let lo = g0
+        let hi = g1
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if sg[mid].cluster < pa { lo = mid + 1u64 } else { hi = mid }
+        }
+        let start = lo
+        hi = g1
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if sg[mid].cluster < pb { lo = mid + 1u64 } else { hi = mid }
+        }
+        return (start, lo)
+    }
+    let lo = g0
+    let hi = g1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if sg[mid].cluster >= pb { lo = mid + 1u64 } else { hi = mid }
+    }
+    let start = lo
+    hi = g1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if sg[mid].cluster >= pa { lo = mid + 1u64 } else { hi = mid }
+    }
+    (start, lo)
+}
+
+priv fn te_prepare_source(mut e: PortableEngine, a: u32, b: u32, soft_a: bool, soft_b: bool) -> bool needs { HbC } fails { EngineError } {
+    if !(soft_a && te_unsafe_at(e, a)) && !(soft_b && te_unsafe_at(e, b)) {
+        return false
+    }
+    e.line_sg.clear()
+    e.line_runs.clear()
+    let ri = te_run_of(e.runs.view_of(), a).to_u64()
+    while ri < e.runs.len() && e.runs[ri].start < b {
+        let r = e.runs[ri]
+        let s = std.num.max(r.start, a)
+        let end = std.num.min(r.end, b)
+        let g0 = e.line_sg.len().to_u32()
+        let tmp: Vec<SGlyph> = []
+        e.shape_range(r, s, end, mut tmp)?
+        for k in 0u64..tmp.len() { e.line_sg.push(tmp[k]) }
+        let g1 = e.line_sg.len().to_u32()
+        e.line_runs.push(ItemRun { start: s, end, g0, g1, ..r })
+        ri += 1
+    }
+    true
+}
+
+priv fn te_line_levels_of_range(mut e: PortableEngine, a: u32, b: u32, base: u32) {
+    let need = (b - base).to_u64()
+    if e.line_levels.len() < need {
+        e.line_levels.reserve(need - e.line_levels.len())
+        while e.line_levels.len() < need { e.line_levels.push(0) }
+    }
+    if e.line_classes.len() < need {
+        e.line_classes.reserve(need - e.line_classes.len())
+        while e.line_classes.len() < need { e.line_classes.push(.L) }
+    }
+    let off = (a - base).to_u64()
+    let len = (b - a).to_u64()
+    for i in 0u64..len {
+        let cp_idx = a.to_u64() + i
+        e.line_levels[off + i] = e.levels[cp_idx]
+        e.line_classes[off + i] = zrowui_ucd_tables.bidi_class(e.cps[cp_idx])
+    }
+    let para_lvl: u8 = if e.para_rtl[a.to_u64()] { 1 } else { 0 }
+    bidi_line_levels(
+        e.line_classes.items.slice_mut(off, off + len),
+        mut e.line_levels.items.slice_mut(off, off + len),
+        para_lvl,
+    )
+}
+
+priv fn te_pieces_of(mut e: PortableEngine, runs: [ItemRun], a: u32, b: u32, base: u32) {
+    e.pieces.clear()
+    e.piece_levels.clear()
+    let i = a
+    while i < b {
+        let ri = te_run_of(runs, i)
+        let lvl = e.line_levels[(i - base).to_u64()]
+        let j = i + 1
+        while j < b && j < runs[ri.to_u64()].end && e.line_levels[(j - base).to_u64()] == lvl {
+            j += 1
+        }
+        e.pieces.push(LinePiece { start: i, end: j, run: ri, level: lvl })
+        e.piece_levels.push(lvl)
+        i = j
+    }
+    let pn = e.pieces.len()
+    e.piece_order.clear()
+    for _i in 0u64..pn { e.piece_order.push(0) }
+    bidi_reorder(e.piece_levels.view_of(), mut e.piece_order.items.slice_mut(0, pn))
+}
+
+priv fn te_use_face(mut e: PortableEngine, style: u16, slot: u8) {
+    let key = (style.to_u32() << 8) | slot.to_u32()
+    if !e.line_faces.contains(key) {
+        e.line_faces.push(key)
+    }
+}
+
+priv fn te_append_glyph(mut e: PortableEngine, g: SGlyph, fid: u32, pen: f32, style: u16) {
+    let shift = e.styles[style.to_u64()].shift
+    e.glyphs.push(ShapedGlyphOut { id: g.id, font: fid, x: pen + g.xoff, y: -g.yoff - shift })
+    let cluster = if g.cluster == NO_CLUSTER { NO_CLUSTER } else { e.cp_u16[g.cluster.to_u64()] }
+    e.clusters.push(cluster)
+    if e.rich || e.want_visual {
+        let rune = if g.cluster == NO_CLUSTER { ELLIPSIS_CP } else { e.cps[g.cluster.to_u64()] }
+        e.attributes.push(GlyphAttributes { attribute: style.to_u32(), advance: g.adv, rune, cluster })
+    }
+}
+
+priv fn te_prepare_edges(mut e: PortableEngine, a: u32, b: u32) {
+    let n = (b - a).to_u64()
+    e.edge_l.clear()
+    e.edge_r.clear()
+    for _i in 0u64..n {
+        e.edge_l.push(std.f32.INFINITY)
+        e.edge_r.push(-std.f32.INFINITY)
+    }
+}
+
+priv fn te_tab_widths(mut e: PortableEngine, a: u32, b: u32) {
+    if e.tabs.len() == 0 { return }
+    let n = e.cps.len()
+    if e.tab_w.len() < n {
+        e.tab_w.reserve(n - e.tab_w.len())
+        while e.tab_w.len() < n { e.tab_w.push(0.0) }
+    }
+    let ti = lower_bound_u32(e.tabs.view_of(), a)
+    while ti < e.tabs.len() && e.tabs[ti] < b {
+        let t = e.tabs[ti]
+        e.tab_w[t.to_u64()] = te_tab_width(e, te_advance_of(e, a, t))
+        ti += 1
+    }
+}
+
+priv fn te_emit_pieces(mut e: PortableEngine, font: Font, use_line_src: bool, mut pen: f32, base: u32) needs { HbC } fails { EngineError } {
+    for oi in 0u64..e.piece_order.len() {
+        let pi = e.piece_order[oi].to_u64()
+        let pc = e.pieces[pi]
+        let r = if use_line_src { e.line_runs[pc.run.to_u64()] } else { e.runs[pc.run.to_u64()] }
+        let fid = e.style_font_id(font, r.style, r.face)?
+        if e.styles[r.style.to_u64()].inline_width < 0.0 {
+            te_use_face(mut e, r.style, r.face)
+        }
+        let reverse = (r.level & 1) != (pc.level & 1)
+        let rg0 = r.g0.to_u64()
+        let rg1 = r.g1.to_u64()
+        if !use_line_src && e.runs_monotone {
+            let (s0, s1) = te_run_glyph_range(e.sg.view_of(), r, pc.start, pc.end)
+            rg0 = s0
+            rg1 = s1
+        }
+        let glen = rg1 - rg0
+        let glyph_first = e.glyphs.len().to_u32()
+        for k in 0u64..glen {
+            let idx = if reverse { rg0 + glen - 1 - k } else { rg0 + k }
+            let g = if use_line_src { e.line_sg[idx] } else { e.sg[idx] }
+            if g.cluster < pc.start || g.cluster >= pc.end { continue }
+            if te_is_terminator(e.cps[g.cluster.to_u64()]) { continue }
+            let adv = if e.tabs.len() != 0 && e.cps[g.cluster.to_u64()] == 0x09 {
+                e.tab_w[g.cluster.to_u64()]
+            } else {
+                g.adv
+            }
+            let gg = SGlyph { adv, ..g }
+            te_append_glyph(mut e, gg, fid, pen, r.style)
+            let c = (g.cluster - base).to_u64()
+            if pen < e.edge_l[c] { e.edge_l[c] = pen }
+            if pen + adv > e.edge_r[c] { e.edge_r[c] = pen + adv }
+            pen += adv
+        }
+        if e.want_visual {
+            let count = e.glyphs.len().to_u32() - glyph_first
+            if count != 0 {
+                e.visual_runs.push(VisualRun {
+                    line: e.lines.len().to_u32(),
+                    glyph_first,
+                    glyph_count: count,
+                    source_start: e.cp_u16[pc.start.to_u64()],
+                    source_end: e.cp_u16[pc.end.to_u64()],
+                    flags: if (pc.level & 1) == 1 { VISUAL_RTL } else { 0 },
+                    token_start: 0,
+                    token_end: 0,
+                    token_left: 0.0,
+                    token_right: 0.0,
+                })
+            }
+        }
+    }
+}
+
+priv fn te_emit_token(mut e: PortableEngine, font: Font, mut pen: f32, token_face: u8, cut: TruncCut, rtl: bool) -> (f32, f32) needs { HbC } fails { EngineError } {
+    let fid = e.style_font_id(font, 0, token_face)?
+    te_use_face(mut e, 0, token_face)
+    let x0 = pen
+    let glyph_first = e.glyphs.len().to_u32()
+    for i in 0u64..e.token.len() {
+        let g = e.token[i]
+        te_append_glyph(mut e, g, fid, pen, 0)
+        pen += g.adv
+    }
+    let count = e.glyphs.len().to_u32() - glyph_first
+    if e.want_visual && count != 0 && cut.drop_end > cut.ha {
+        e.visual_runs.push(VisualRun {
+            line: e.lines.len().to_u32(),
+            glyph_first,
+            glyph_count: count,
+            source_start: 0xFFFF_FFFF,
+            source_end: 0xFFFF_FFFF,
+            flags: VISUAL_SYNTHETIC | (if rtl { VISUAL_RTL } else { 0 }),
+            token_start: e.cp_u16[cut.ha.to_u64()],
+            token_end: e.cp_u16[cut.drop_end.to_u64()],
+            token_left: x0.to_f64(),
+            token_right: pen.to_f64(),
+        })
+    }
+    (x0, pen)
+}
+
+priv fn te_fill_edges(mut e: PortableEngine, base: u32, a: u32, b: u32) {
+    if b <= a { return }
+    let off = (a - base).to_u64()
+    let len = (b - a).to_u64()
+    for i in 0u64..len {
+        if e.edge_r[off + i] >= e.edge_l[off + i] { continue }
+        if i > 0 {
+            e.edge_l[off + i] = e.edge_l[off + i - 1]
+            e.edge_r[off + i] = e.edge_r[off + i - 1]
+        } else {
+            e.edge_l[off + i] = 0.0
+            e.edge_r[off + i] = 0.0
+        }
+    }
+    let i: u64 = 0
+    while i < len {
+        let j = i + 1
+        while j < len && e.edge_l[off + j] == e.edge_l[off + i] && e.edge_r[off + j] == e.edge_r[off + i] {
+            j += 1
+        }
+        let graphemes: u32 = 0
+        for q in i..j {
+            if e.gstart[a.to_u64() + q] { graphemes += 1 }
+        }
+        if graphemes > 1 {
+            let lo = e.edge_l[off + i]
+            let hi = e.edge_r[off + i]
+            let part = (hi - lo) / graphemes.to_f32()
+            let cp_rtl = (e.levels[a.to_u64() + i] & 1) == 1
+            let g: u32 = 0
+            for q in i..j {
+                if q != i && e.gstart[a.to_u64() + q] { g += 1 }
+                let x = if cp_rtl { hi - part * (g + 1).to_f32() } else { lo + part * g.to_f32() }
+                e.edge_l[off + q] = x
+                e.edge_r[off + q] = x + part
+            }
+        }
+        i = j
+    }
+}
+
+priv fn te_fill_line_edges(mut e: PortableEngine, sp: LineSpan, cut: Option<TruncCut>) {
+    if cut is .Some(c) {
+        te_fill_edges(mut e, sp.a, sp.a, c.ha)
+        if c.hole { te_fill_edges(mut e, sp.a, c.hb, c.z) }
+    } else {
+        te_fill_edges(mut e, sp.a, sp.a, sp.ce)
+    }
+}
+
+priv fn te_grapheme_span(e: PortableEngine, g: u32, base: u32) -> (f32, f32) {
+    let lo = e.edge_l[(g - base).to_u64()]
+    let hi = e.edge_r[(g - base).to_u64()]
+    let q = g + 1
+    while (q - base).to_u64() < e.edge_l.len() && q.to_u64() < e.gstart.len() && !e.gstart[q.to_u64()] {
+        let idx = (q - base).to_u64()
+        if e.edge_l[idx] < lo { lo = e.edge_l[idx] }
+        if e.edge_r[idx] > hi { hi = e.edge_r[idx] }
+        q += 1
+    }
+    (lo, hi)
+}
+
+priv fn te_leading_edge(e: PortableEngine, p: u32, base: u32) -> f32 {
+    let (lo, hi) = te_grapheme_span(e, p, base)
+    if (e.levels[p.to_u64()] & 1) == 1 { hi } else { lo }
+}
+
+priv fn te_trailing_edge(e: PortableEngine, g: u32, base: u32) -> f32 {
+    let (lo, hi) = te_grapheme_span(e, g, base)
+    if (e.levels[g.to_u64()] & 1) == 1 { lo } else { hi }
+}
+
+priv fn te_glyph_cp(e: PortableEngine, i: u64) -> u32 {
+    let u = e.clusters[i]
+    if u == NO_CLUSTER { return NO_CLUSTER }
+    lower_bound_u32(e.cp_u16.view_of(), u).to_u32()
+}
+
+priv fn te_grapheme_start(e: PortableEngine, cp: u32, floor: u32) -> u32 {
+    if cp == NO_CLUSTER { return cp }
+    let q = cp
+    while q > floor && !e.gstart[q.to_u64()] { q -= 1 }
+    q
+}
+
+priv fn te_justifies(e: PortableEngine, c: u32, a: u32, by_spaces: bool, last_g: u32) -> bool {
+    let cp = e.cps[c.to_u64()]
+    if by_spaces { return te_is_space(cp) && cp != 0x09 }
+    let k = (c - a).to_u64()
+    e.gstart[c.to_u64()] && c != last_g && k < e.edge_l.len() && e.edge_r[k] >= e.edge_l[k]
+}
+
+priv fn te_justify_line(mut e: PortableEngine, a: u32, content_end: u32, first_glyph: u64, extra: f32) -> f32 {
+    let len = (content_end - a).to_u64()
+    let need = std.num.max(e.edge_l.len(), len)
+    e.just.clear()
+    for _i in 0u64..need { e.just.push(0.0) }
+    let spaces: u32 = 0
+    for c in a..content_end {
+        let cp = e.cps[c.to_u64()]
+        if te_is_space(cp) && cp != 0x09 { spaces += 1 }
+    }
+    let last_cluster = NO_CLUSTER
+    let gi = e.glyphs.len()
+    while gi > first_glyph {
+        gi -= 1
+        let cp = te_glyph_cp(e, gi)
+        if cp != NO_CLUSTER && cp >= a && cp < content_end {
+            last_cluster = cp
+            break
+        }
+    }
+    let last_g = te_grapheme_start(e, last_cluster, a)
+    let by_spaces = spaces != 0
+    let units: u32 = 0
+    for c in a..content_end {
+        if te_justifies(e, c, a, by_spaces, last_g) { units += 1 }
+    }
+    if units == 0 { return 0.0 }
+    let share = extra / units.to_f32()
+    for c in a..content_end {
+        if te_justifies(e, c, a, by_spaces, last_g) {
+            e.just[(c - a).to_u64()] = share
+        }
+    }
+    let shift: f32 = 0.0
+    let i = first_glyph
+    while i < e.glyphs.len() {
+        let cp = te_glyph_cp(e, i)
+        let j = i
+        while j < e.glyphs.len() && te_glyph_cp(e, j) == cp {
+            let g = e.glyphs[j]
+            e.glyphs[j] = ShapedGlyphOut { x: g.x + shift, ..g }
+            j += 1
+        }
+        if cp != NO_CLUSTER && cp >= a && (cp - a).to_u64() < e.edge_l.len() {
+            let k = (cp - a).to_u64()
+            if e.edge_r[k] >= e.edge_l[k] {
+                e.edge_l[k] += shift
+                e.edge_r[k] += shift
+            }
+            if k < len {
+                e.edge_r[k] += e.just[k]
+                shift += e.just[k]
+            }
+        }
+        i = j
+    }
+    shift
+}
+
+priv fn te_layout_line_ltr_plain(
+    mut e: PortableEngine,
+    font: Font,
+    sp: LineSpan,
+    mut cached_sf: u32,
+    mut cached_fid: u32,
+    mut cached_gen: u64,
+    mut run_hint: u64,
+    mut glyph_hint: u64,
+) -> LineGeom needs { HbC } fails { EngineError } {
+    if sp.a >= sp.ce {
+        return LineGeom { width: 0.0, total: 0.0 }
+    }
+    if (sp.a != sp.block_a && te_unsafe_at(e, sp.a)) || (sp.ce != sp.block_e && te_unsafe_at(e, sp.ce)) {
+        return te_layout_line(mut e, font, sp, .None)?
+    }
+    let trim_end = sp.ce
+    if !e.para.break_spaces {
+        while trim_end > sp.a && te_is_space(e.cps[trim_end.to_u64() - 1u64]) {
+            trim_end -= 1u32
+        }
+    }
+    let pen: f32 = 0.0
+    let trail: f32 = 0.0
+    let tc_cur = NO_CLUSTER
+    let tc_lo = std.f32.INFINITY
+    let tc_hi = -std.f32.INFINITY
+    let is_rich = e.rich
+    let ri: u64 = if run_hint < e.runs.len() && e.runs[run_hint].start <= sp.a && sp.a < e.runs[run_hint].end {
+        run_hint
+    } else if run_hint + 1u64 < e.runs.len() && e.runs[run_hint + 1u64].start <= sp.a && sp.a < e.runs[run_hint + 1u64].end {
+        run_hint + 1u64
+    } else {
+        te_run_of(e.runs.view_of(), sp.a).to_u64()
+    }
+    while ri < e.runs.len() && e.runs[ri].start < sp.ce {
+        let r = e.runs[ri]
+        let pa = if r.start > sp.a { r.start } else { sp.a }
+        let pb = if r.end < sp.ce { r.end } else { sp.ce }
+        let sf_key = (r.style.to_u32() << 8u32) | r.face.to_u32()
+        let fid: u32 = if cached_sf == sf_key && cached_gen == e.font_generation {
+            cached_fid
+        } else {
+            let f = e.style_font_id(font, r.style, r.face)?
+            cached_sf = sf_key
+            cached_fid = f
+            cached_gen = e.font_generation
+            f
+        }
+        if e.styles[r.style.to_u64()].inline_width < 0.0 {
+            te_use_face(mut e, r.style, r.face)
+        }
+        let g0 = r.g0.to_u64()
+        let g1 = r.g1.to_u64()
+        let idx: u64 = if glyph_hint >= g0 && glyph_hint <= g1
+            && (glyph_hint == g0 || e.sg[glyph_hint - 1u64].cluster < pa)
+            && (glyph_hint == g1 || e.sg[glyph_hint].cluster >= pa)
+        {
+            glyph_hint
+        } else {
+            let (s0, _s1) = te_run_glyph_range(e.sg.view_of(), r, pa, pb)
+            s0
+        }
+        let shift = e.styles[r.style.to_u64()].shift
+        while idx < g1 {
+            let g = e.sg[idx]
+            if g.cluster >= pb { break }
+            idx += 1u64
+            let cp = e.cps[g.cluster.to_u64()]
+            if te_is_terminator(cp) { continue }
+            e.glyphs.push(ShapedGlyphOut { id: g.id, font: fid, x: pen + g.xoff, y: -g.yoff - shift })
+            let cluster = e.cp_u16[g.cluster.to_u64()]
+            e.clusters.push(cluster)
+            if is_rich {
+                e.attributes.push(GlyphAttributes { attribute: r.style.to_u32(), advance: g.adv, rune: cp, cluster })
+            }
+            if g.cluster >= trim_end {
+                if g.cluster != tc_cur {
+                    if tc_hi > tc_lo { trail += tc_hi - tc_lo }
+                    tc_cur = g.cluster
+                    tc_lo = pen
+                    tc_hi = pen + g.adv
+                } else {
+                    if pen < tc_lo { tc_lo = pen }
+                    if pen + g.adv > tc_hi { tc_hi = pen + g.adv }
+                }
+            }
+            pen += g.adv
+        }
+        run_hint = ri
+        glyph_hint = idx
+        ri += 1u64
+    }
+    if tc_hi > tc_lo { trail += tc_hi - tc_lo }
+    LineGeom { width: pen - trail, total: pen }
+}
+
+priv fn te_layout_line(mut e: PortableEngine, font: Font, sp: LineSpan, justify: Option<f32>) -> LineGeom needs { HbC } fails { EngineError } {
+    let use_line_src = te_prepare_source(mut e, sp.a, sp.ce, sp.a != sp.block_a, sp.ce != sp.block_e)?
+    te_prepare_edges(mut e, sp.a, sp.ce)
+    te_line_levels_of_range(mut e, sp.a, sp.ce, sp.a)
+    let runs_view = if use_line_src { e.line_runs.view_of() } else { e.runs.view_of() }
+    te_pieces_of(mut e, runs_view, sp.a, sp.ce, sp.a)
+    te_tab_widths(mut e, sp.a, sp.ce)
+    let pen: f32 = 0.0
+    let first_glyph = e.glyphs.len()
+    te_emit_pieces(mut e, font, use_line_src, mut pen, sp.a)?
+    let trail: f32 = 0.0
+    let end = sp.ce
+    if !e.para.break_spaces {
+        while end > sp.a && te_is_space(e.cps[end.to_u64() - 1]) {
+            let c = (end - 1 - sp.a).to_u64()
+            if e.edge_r[c] > e.edge_l[c] {
+                trail += e.edge_r[c] - e.edge_l[c]
+            }
+            end -= 1
+        }
+    }
+    if justify is .Some(room) {
+        let extra = room - (pen - trail)
+        if extra > FIT_SLACK {
+            pen += te_justify_line(mut e, sp.a, end, first_glyph, extra)
+        }
+    }
+    if trail != 0.0 && e.para_rtl[sp.a.to_u64()] {
+        for gi in first_glyph..e.glyphs.len() {
+            let g = e.glyphs[gi]
+            e.glyphs[gi] = ShapedGlyphOut { x: g.x - trail, ..g }
+        }
+    }
+    LineGeom { width: pen - trail, total: pen }
+}
+
+priv fn te_native_cut(e: PortableEngine, mode: TruncateMode, sp: LineSpan, room: f32) -> TruncCut {
+    let z = e.cps.len().to_u32()
+    while z > sp.a && te_is_terminator(e.cps[z.to_u64() - 1]) { z -= 1 }
+    let z_text = z
+    let tail_floor = sp.a
+    let i = z
+    while i > sp.a {
+        if te_is_terminator(e.cps[i.to_u64() - 1]) {
+            tail_floor = i
+            break
+        }
+        i -= 1
+    }
+    let ha = sp.a
+    let hbk = z
+    let head_limit = sp.ce
+    if mode == .End {
+        while ha < head_limit {
+            let nx = te_break_after(e, ha, head_limit)
+            if room <= 0.0 || te_advance_of(e, sp.a, nx) > room + 1e-3 { break }
+            ha = nx
+        }
+        hbk = ha
+        z = ha
+    } else {
+        let used: f32 = 0.0
+        let turn_head = mode == .Middle
+        let head_done = mode == .Start
+        let tail_done = false
+        while !(head_done && tail_done) && room > 0.0 {
+            if turn_head && !head_done {
+                let lim = std.num.min(head_limit, hbk)
+                let nx = te_break_after(e, ha, lim)
+                let w = te_advance_of(e, sp.a, nx) - te_advance_of(e, sp.a, ha)
+                if nx == ha || nx > hbk || used + w > room + 1e-3 {
+                    head_done = true
+                } else {
+                    used += w
+                    ha = nx
+                }
+            } else if !tail_done {
+                let floor = std.num.max(ha, tail_floor)
+                if hbk <= floor {
+                    tail_done = true
+                } else {
+                    let pv = te_break_before(e, hbk, floor)
+                    let w = te_advance_of(e, pv, hbk)
+                    if used + w > room + 1e-3 {
+                        tail_done = true
+                    } else {
+                        used += w
+                        hbk = pv
+                    }
+                }
+            }
+            if mode == .Middle { turn_head = !turn_head || tail_done }
+            if mode == .Middle && head_done && !tail_done { turn_head = false }
+        }
+        if hbk < ha { hbk = ha }
+    }
+    TruncCut {
+        ha,
+        hb: hbk,
+        z,
+        hole: mode != .End,
+        drop_end: if mode != .End { hbk } else { z_text },
+        fitted: false,
+    }
+}
+
+priv fn te_layout_truncated(
+    mut e: PortableEngine,
+    font: Font,
+    opts: ShapeOpts,
+    sp: LineSpan,
+    limit: f32,
+    rtl: bool,
+) -> (LineGeom, TruncCut, (f32, f32)) needs { HbC } fails { EngineError } {
+    let (tok_face, tok_w) = e.shape_token(font, rtl)?
+    let cut = te_native_cut(e, opts.truncate, sp, limit - tok_w)
+    let pen: f32 = 0.0
+    let max_end = std.num.max(cut.z, cut.ha)
+    te_prepare_edges(mut e, sp.a, max_end)
+    te_tab_widths(mut e, sp.a, max_end)
+    let token_x = (0.0f32, 0.0f32)
+    let order: [u8; 3] = if rtl { [1, 2, 0] } else { [0, 2, 1] }
+    for oi in 0u64..3u64 {
+        let which = order[oi]
+        if which == 2 {
+            token_x = te_emit_token(mut e, font, mut pen, tok_face, cut, rtl)?
+            continue
+        }
+        let pa0 = if which == 0 { sp.a } else { cut.hb }
+        let pa1 = if which == 0 { cut.ha } else { cut.z }
+        if pa0 >= pa1 { continue }
+        let use_line_src = te_prepare_source(mut e, pa0, pa1, pa0 != sp.block_a, true)?
+        te_line_levels_of_range(mut e, pa0, pa1, sp.a)
+        let runs_view = if use_line_src { e.line_runs.view_of() } else { e.runs.view_of() }
+        te_pieces_of(mut e, runs_view, pa0, pa1, sp.a)
+        te_emit_pieces(mut e, font, use_line_src, mut pen, sp.a)?
+    }
+    (LineGeom { width: pen, total: pen }, cut, token_x)
+}
+
+priv fn te_caret_line(mut e: PortableEngine, sp: LineSpan, rtl: bool, total: f32, cut: Option<TruncCut>, token_x: (f32, f32)) {
+    let first = e.stops.len().to_u32()
+    let end = if cut is .Some(c) { c.z } else { sp.ce }
+    let token_lead = if rtl { token_x.1 } else { token_x.0 }
+    let line_end: f32 = if rtl { 0.0 } else { total }
+    te_fill_line_edges(mut e, sp, cut)
+    let p = sp.a
+    let prev: Option<u32> = .None
+    while true {
+        let trail: f32 = if prev is .Some(g) {
+            te_trailing_edge(e, g, sp.a)
+        } else if p == end {
+            line_end
+        } else {
+            te_leading_edge(e, p, sp.a)
+        }
+        let lead: f32 = if p == end {
+            if prev.is_some() { trail } else { line_end }
+        } else {
+            te_leading_edge(e, p, sp.a)
+        }
+        if cut is .Some(c) {
+            if !c.hole && p == c.ha {
+                lead = token_lead
+                if prev.is_none() { trail = lead }
+            } else if c.hole && p == c.ha {
+                lead = token_lead
+                trail = token_lead
+            } else if c.hole && p == c.hb {
+                trail = token_lead
+            }
+        }
+        e.stops.push(CaretStop {
+            utf16: e.cp_u16[p.to_u64()],
+            utf8: e.cp_u8[p.to_u64()],
+            lead,
+            trail,
+        })
+        if p == end { break }
+        if cut is .Some(c) && p == c.ha {
+            if !c.hole { break }
+            if c.hb > c.ha {
+                p = c.hb
+                prev = .None
+                continue
+            }
+        }
+        prev = .Some(p)
+        p = te_grapheme_after(e, p, end)
+    }
+    e.clines.push(CaretLine {
+        first,
+        count: e.stops.len().to_u32() - first,
+        rtl,
+        truncated: cut.is_some(),
+    })
+}
+
+priv fn te_visual_line(mut e: PortableEngine, sp: LineSpan, cut: Option<TruncCut>, token_x: (f32, f32)) {
+    let first = e.visual_edges.len().to_u32()
+    let end = if cut is .Some(c) { c.z } else { sp.ce }
+    te_fill_line_edges(mut e, sp, cut)
+    let g = sp.a
+    while g < end {
+        let nx = te_grapheme_after(e, g, end)
+        let kept = if cut is .Some(c) { g < c.ha || g >= c.hb } else { true }
+        if kept {
+            let rtl = (e.line_levels[(g - sp.a).to_u64()] & 1) == 1
+            let (lo, hi) = te_grapheme_span(e, g, sp.a)
+            e.visual_edges.push(VisualEdge { offset: (if rtl { hi } else { lo }).to_f64(), char_index: e.cp_u16[g.to_u64()].to_i64(), leading: 1 })
+            e.visual_edges.push(VisualEdge { offset: (if rtl { lo } else { hi }).to_f64(), char_index: e.cp_u16[nx.to_u64()].to_i64() - 1, leading: 0 })
+        }
+        g = nx
+    }
+    let source_end = e.cp_u16[end.to_u64()]
+    if cut is .Some(c) && c.drop_end > c.ha {
+        let t0 = e.cp_u16[c.ha.to_u64()]
+        let t1 = e.cp_u16[c.drop_end.to_u64()]
+        e.visual_edges.push(VisualEdge { offset: token_x.0.to_f64(), char_index: t0.to_i64(), leading: 1 })
+        e.visual_edges.push(VisualEdge { offset: token_x.1.to_f64(), char_index: t1.to_i64() - 1, leading: 0 })
+        if t1 > source_end { source_end = t1 }
+    }
+    let fidx = first.to_u64()
+    let total_edges = e.visual_edges.len()
+    // Insertion sort line edges by offset ascending.
+    for i in (fidx + 1)..total_edges {
+        let cur = e.visual_edges[i]
+        let j = i
+        while j > fidx && e.visual_edges[j - 1].offset > cur.offset {
+            e.visual_edges[j] = e.visual_edges[j - 1]
+            j -= 1
+        }
+        e.visual_edges[j] = cur
+    }
+    let flags: u32 = 0
+    if cut.is_some() { flags = flags | VISUAL_LINE_TRUNCATED }
+    if sp.ce < sp.e { flags = flags | VISUAL_LINE_HARD_BREAK }
+    if sp.a == end { flags = flags | VISUAL_LINE_EMPTY }
+    let count = (total_edges - fidx).to_u32()
+    e.visual_edge_lines.push(VisualEdgeLine { first, count, source_start: e.cp_u16[sp.a.to_u64()], source_end, flags })
+    let n = e.cps.len().to_u32()
+    let e_end = std.num.min(sp.e, n)
+    e.edge_lines.push(EdgeLine {
+        first,
+        count,
+        utf16_start: e.cp_u16[sp.a.to_u64()].to_i64(),
+        utf16_length: e.cp_u16[e_end.to_u64()].to_i64() - e.cp_u16[sp.a.to_u64()].to_i64(),
+    })
+}
+
+fn te_tab_interval(mut e: PortableEngine, font: Font, tab_size: u8) -> f32 needs { HbC } fails { EngineError } {
+    if tab_size == 0 { return 0.0 }
+    let fid = e.styles[0].faces[0]
+    e.ensure_face(fid)?
+    let .Some(f) = e.faces.remove(fid) else { fail .BadFont }
+    let upem = f.upem
+    let sp_g = f.glyph(0x20)
+    e.faces.insert(fid, move f)
+    let hf = e.style_hb_font(0, 0)?
+    let space = if sp_g is .Some(g) {
+        HbC.font_get_glyph_h_advance(hf, g).to_f32() * (font.size / upem)
+    } else {
+        font.size * 0.25
+    }
+    tab_size.to_f32() * (space + font.letter_spacing)
+}
+
+fn te_trim_lines(mut lines: [TextLine], para: ParagraphOpts, a0: f32, d0: f32, cap0: f32, xh0: f32) -> f32 {
+    if para.box_trim == .None || lines.len() == 0 { return 0.0 }
+    let bits = para.box_trim.to_u8()
+    let over = a0
+    let under = d0
+    if para.box_edge == .CapAlphabetic {
+        over = cap0
+        under = 0.0
+    } else if para.box_edge == .ExAlphabetic {
+        over = xh0
+        under = 0.0
+    }
+    let trim_top: f32 = 0.0
+    if (bits & 1) != 0 {
+        trim_top = std.num.min(std.num.max(lines[0].baseline - over, 0.0), lines[0].height)
+    }
+    let trim_bot: f32 = 0.0
+    let last_i = lines.len() - 1
+    if (bits & 2) != 0 {
+        let last = lines[last_i]
+        let below = (last.top + last.height) - last.baseline
+        let avail = if lines.len() == 1 { std.num.max(last.height - trim_top, 0.0) } else { last.height }
+        trim_bot = std.num.min(std.num.max(below - under, 0.0), avail)
+    }
+    let l0 = lines[0]
+    let dh0 = if lines.len() == 1 { trim_top + trim_bot } else { trim_top }
+    lines[0] = TextLine { baseline: l0.baseline - trim_top, height: l0.height - dh0, ..l0 }
+    for i in 1u64..lines.len() {
+        let li = lines[i]
+        lines[i] = TextLine { top: li.top - trim_top, baseline: li.baseline - trim_top, ..li }
+    }
+    if lines.len() > 1 {
+        let ll = lines[last_i]
+        lines[last_i] = TextLine { height: ll.height - trim_bot, ..ll }
+    }
+    trim_top + trim_bot
+}
+
+pub fn PortableEngine.layout_all(mut e: PortableEngine, font: Font, opts: ShapeOpts, kind: ShapeKind) needs { HbC } fails { EngineError } {
+    let want_caret = kind != .Plain
+    e.want_visual = kind == .Visual
+    e.visual_runs.clear()
+    e.visual_edges.clear()
+    e.visual_edge_lines.clear()
+    e.edge_lines.clear()
+    e.edges_complete = false
+    e.glyphs.clear()
+    e.clusters.clear()
+    e.attributes.clear()
+    e.lines.clear()
+    e.line_ranges.clear()
+    e.stops.clear()
+    e.clines.clear()
+    let n = e.cps.len().to_u32()
+    let boxed = opts.max_width > 0.0 || (opts.ellipsis && opts.max_lines != 0)
+    let box_w = std.num.max(opts.max_width, 0.0)
+    e.para = opts.paragraph
+    e.tab_interval = if e.tabs.len() != 0 { te_tab_interval(mut e, font, opts.paragraph.tab_size)? } else { 0.0 }
+    if e.registry.len() + e.styles.len() + 1 >= MAX_FONTS.to_u64() {
+        bump_font_gen(mut e)
+        e.registry.clear()
+        e.result_valid = false
+    }
+    let spans = std.mem.take(mut e.spans)
+    let used_ends = false
+    if boxed && !opts.min_content && opts.paragraph.wrap == .Greedy && !(opts.ellipsis && opts.max_lines != 0) {
+        if std.mem.replace(mut e.an_ends, .None) is .Some(ends) {
+            ends.break_lines(e, mut spans, opts, box_w)
+            e.an_ends = .Some(move ends)
+            used_ends = true
+        }
+    }
+    if !used_ends {
+        te_break_lines(e, mut spans, opts, boxed, box_w)
+    }
+    e.spans = move spans
+
+    let lb = te_line_base(mut e, font.size, opts.paragraph)?
+    let a0 = lb.ascent
+    let d0 = lb.descent
+    let padding = lb.padding
+    let top: f32 = 0.0
+    let width: f32 = 0.0
+    let last_idx = e.spans.len() - 1
+    let ltr_plain = !want_caret && !e.want_visual && e.all_ltr && e.runs_monotone && e.tabs.len() == 0
+    if ltr_plain {
+        e.glyphs.reserve(e.sg.len())
+        e.clusters.reserve(e.sg.len())
+    }
+    let cached_sf: u32 = 0xFFFF_FFFFu32
+    let cached_fid: u32 = 0u32
+    let cached_gen: u64 = 0u64
+    let run_hint: u64 = 0u64
+    let glyph_hint: u64 = 0u64
+    let fm_key: u32 = 0xFFFF_FFFFu32
+    let fm_a: f32 = 0.0f32
+    let fm_d: f32 = 0.0f32
+    let fm_ymax: f32 = 0.0f32
+    let fm_ymin: f32 = 0.0f32
+    let fm_ink = Ink.zero()
+    let fixed = font.line_height > 0.0
+    for li in 0u64..e.spans.len() {
+        let sp = e.spans[li]
+        let first = e.glyphs.len().to_u32()
+        let rtl = e.para_rtl[sp.a.to_u64()]
+        let limit = te_line_limit(opts, box_w, sp.soft_start)
+        let x: f32 = if sp.soft_start { 0.0 } else { opts.paragraph.indent }
+        let is_last = li == last_idx
+        let more = sp.e < n || sp.ce < sp.e
+        let truncate = is_last
+            && opts.ellipsis
+            && opts.max_lines != 0
+            && e.spans.len() == opts.max_lines.to_u64()
+            && ((more && sp.e < n) || te_width_of(e, sp.a, sp.ce) > limit + 1e-3)
+        e.line_faces.clear()
+        let geom = LineGeom { width: 0.0, total: 0.0 }
+        let cut: Option<TruncCut> = .None
+        let token_x = (0.0f32, 0.0f32)
+        if truncate {
+            let (g, c, tx) = te_layout_truncated(mut e, font, opts, sp, limit, rtl)?
+            geom = g
+            cut = .Some(c)
+            token_x = tx
+        } else {
+            let justify: Option<f32> = if opts.paragraph.justify && boxed && sp.ce < sp.block_e { .Some(limit) } else { .None }
+            if ltr_plain && justify.is_none() {
+                geom = te_layout_line_ltr_plain(mut e, font, sp, mut cached_sf, mut cached_fid, mut cached_gen, mut run_hint, mut glyph_hint)?
+            } else {
+                geom = te_layout_line(mut e, font, sp, justify)?
+            }
+        }
+        let line_a = a0
+        let line_d = d0
+        let over = lb.top
+        let under = lb.bottom
+        let ink = Ink.zero()
+        if e.line_faces.len() == 1u64 && e.line_faces[0] == fm_key {
+            line_a = std.num.max(a0, fm_a)
+            line_d = std.num.max(d0, fm_d)
+            if padding == .Include {
+                if li == 0 { over = std.num.max(over, fm_ymax) }
+                if is_last { under = std.num.max(under, fm_ymin) }
+            }
+            ink = fm_ink
+        } else {
+            let any_face = false
+            for fi in 0u64..e.line_faces.len() {
+                let key = e.line_faces[fi]
+                let style_i = (key >> 8).to_u64()
+                let slot_i = (key & 0xFF).to_u64()
+                let fid = e.styles[style_i].faces[slot_i]
+                e.ensure_face(fid)?
+                let .Some(f) = e.faces.get_view(fid) else { fail .BadFont }
+                let k = e.styles[style_i].size / f.upem
+                let up = e.styles[style_i].shift
+                let box_up = if fixed { 0.0 } else { up }
+                let fa = f.metrics.ascent * k + box_up
+                let fd = f.metrics.descent * k - box_up
+                let fy_max = f.metrics.y_max * k + box_up
+                let fy_min = -f.metrics.y_min * k - box_up
+                line_a = std.num.max(line_a, fa)
+                line_d = std.num.max(line_d, fd)
+                if padding == .Include {
+                    if li == 0 { over = std.num.max(over, fy_max) }
+                    if is_last { under = std.num.max(under, fy_min) }
+                }
+                let il = (f.metrics.x_min * k).floor()
+                let ir = (f.metrics.x_max * k).ceil()
+                let it = (-f.metrics.y_max * k - up).floor()
+                let ib = (-f.metrics.y_min * k - up).ceil()
+                let f_ink = Ink { left: il, right: ir, top: it, bottom: ib }
+                if e.line_faces.len() == 1u64 {
+                    fm_key = key
+                    fm_a = fa
+                    fm_d = fd
+                    fm_ymax = fy_max
+                    fm_ymin = fy_min
+                    fm_ink = f_ink
+                }
+                if !any_face {
+                    ink = f_ink
+                    any_face = true
+                } else {
+                    ink = Ink {
+                        left: std.num.min(ink.left, il),
+                        right: std.num.max(ink.right, ir),
+                        top: std.num.min(ink.top, it),
+                        bottom: std.num.max(ink.bottom, ib),
+                    }
+                }
+            }
+        }
+        let (box_a, box_h) = te_line_extent(lb, font.line_height, line_a, line_d, over, under, li == 0, is_last)
+        let count = e.glyphs.len().to_u32() - first
+        if count == 0 { ink = Ink.zero() }
+        let fitted = if cut is .Some(c) { c.fitted } else { false }
+        e.lines.push(TextLine {
+            first,
+            count,
+            top,
+            baseline: top + box_a,
+            width: geom.width,
+            height: box_h,
+            ink,
+            x,
+            rtl,
+            fitted_ellipsis: fitted,
+        })
+        width = std.num.max(width, x + geom.width)
+        top += box_h
+        if want_caret { te_caret_line(mut e, sp, rtl, geom.total, cut, token_x) }
+        if e.want_visual { te_visual_line(mut e, sp, cut, token_x) }
+        if opts.line_ranges {
+            let end_u = if is_last { e.cp_u16[n.to_u64()] } else { e.cp_u16[sp.e.to_u64()] }
+            e.line_ranges.push(LineRange { start: e.cp_u16[sp.a.to_u64()], end: end_u })
+        }
+    }
+    e.want_visual = false
+    if opts.line_ranges && e.line_ranges.len() != 0 {
+        let r0 = e.line_ranges[0]
+        e.line_ranges[0] = LineRange { start: 0, end: r0.end }
+        for i in 1u64..e.line_ranges.len() {
+            let prev_end = e.line_ranges[i - 1].end
+            let cur = e.line_ranges[i]
+            e.line_ranges[i] = LineRange { start: prev_end, end: cur.end }
+        }
+    }
+    if e.glyphs.len() > opts.glyph_limit.to_u64() {
+        e.glyphs.clear()
+        e.lines.clear()
+        fail .TooBig
+    }
+    if kind == .Visual {
+        let trunc = false
+        for i in 0u64..e.visual_edge_lines.len() {
+            if (e.visual_edge_lines[i].flags & VISUAL_LINE_TRUNCATED) != 0 { trunc = true }
+        }
+        e.edges_complete = !trunc && e.spans[last_idx].e >= n
+    }
+    e.out_width = width
+    e.out_height = top
+    let trimmed = te_trim_lines(mut e.lines.items.slice_mut(0, e.lines.len()), opts.paragraph, a0, d0, lb.cap, lb.xh)
+    e.out_height = std.num.max(e.out_height - trimmed, 0.0)
+}
+
+priv fn te_check_opts(s: str, opts: ShapeOpts) fails { EngineError } {
+    if !opts.attribute_scale.is_finite() || opts.attribute_scale <= 0.0 { fail .BadText }
+    if opts.runs.len() != 0 {
+        if opts.runs.len() > RT_MAX_ENGINE_RUNS { fail .TooBig }
+        let prev: u32 = 0
+        for i in 0u64..opts.runs.len() {
+            let r = opts.runs[i]
+            if r.start < prev || r.start >= r.end || r.mask == 0 || (r.mask & (0xFFFF_FFFF ^ (RT_MASK_ALL | RT_INLINE_OBJECT))) != 0 {
+                fail .BadText
+            }
+            prev = r.end
+            if (r.mask & RT_INLINE_OBJECT) != 0 {
+                if r.mask != RT_INLINE_OBJECT_MASK || !r.spacing.is_finite() || r.spacing < 0.0 {
+                    fail .BadText
+                }
+                continue
+            }
+            if !r.spacing.is_finite() || r.italic > 2 { fail .BadText }
+        }
+    }
+    if !opts.continuation_indent.is_finite() || opts.continuation_indent < 0.0 { fail .BadText }
+    opts.paragraph.check()?
+    if opts.max_width.is_nan() { fail .BadText }
+    let _ = s.len()
+}
+
+pub fn PortableEngine.shape_with_kind(mut e: PortableEngine, s: str, font: Font, opts: ShapeOpts, kind: ShapeKind) -> ShapedResult needs { HbC } fails { EngineError } {
+    if std.os.target() is .Wasm {
+        return wasm_shape(mut e, s, font, opts, kind)?
+    }
+    check_font(font)?
+    if s.len() > 0x7FFF_FFFF { fail .TooBig }
+    te_check_opts(s, opts)?
+    e.analyze(s, font, opts)?
+    e.layout_all(font, opts, kind)?
+    ShapedResult {
+        glyphs: e.glyphs.clone(),
+        attributes: if e.rich || kind == .Visual { e.attributes.clone() } else { [] },
+        lines: e.lines.clone(),
+        width: e.out_width,
+        height: e.out_height,
+        line_ranges: if opts.line_ranges { e.line_ranges.clone() } else { [] },
+        clusters: e.clusters.clone(),
+        caret_lines: e.clines.clone(),
+        caret_stops: e.stops.clone(),
+        fallback: e.fallback,
+        visual_runs: e.visual_runs.clone(),
+        visual_edges: e.visual_edges.clone(),
+        visual_edge_lines: e.visual_edge_lines.clone(),
+        edge_lines: e.edge_lines.clone(),
+        edges_complete: e.edges_complete,
+    }
+}
+
+pub fn PortableEngine.layout_plain(mut e: PortableEngine, s: str, font: Font, opts: ShapeOpts) needs { HbC } fails { EngineError } {
+    check_font(font)?
+    if s.len() > 0x7FFF_FFFF { fail .TooBig }
+    te_check_opts(s, opts)?
+    e.analyze(s, font, opts)?
+    e.layout_all(font, opts, .Plain)?
+}
+
+pub fn PortableEngine.shape(mut e: PortableEngine, s: str, font: Font, opts: ShapeOpts) -> ShapedResult needs { HbC } fails { EngineError } {
+    e.shape_with_kind(s, font, opts, .Plain)?
+}
+
+pub fn PortableEngine.shape_caret(mut e: PortableEngine, s: str, font: Font, opts: ShapeOpts) -> ShapedResult needs { HbC } fails { EngineError } {
+    if opts.min_content { fail .Unsupported }
+    e.shape_with_kind(s, font, opts, .Caret)?
+}
+
+pub fn PortableEngine.shape_visual(mut e: PortableEngine, s: str, font: Font, opts: ShapeOpts) -> ShapedResult needs { HbC } fails { EngineError } {
+    if opts.min_content { fail .Unsupported }
+    e.shape_with_kind(s, font, opts, .Visual)?
+}
+
+pub fn PortableEngine.measure(mut e: PortableEngine, s: str, font: Font, opts: ShapeOpts) -> [f32; 4] needs { HbC } fails { EngineError } {
+    if std.os.target() is .Wasm {
+        let sh = wasm_shape(mut e, s, font, opts, .Plain)?
+        return [sh.width, sh.height, first_baseline(sh.lines.view_of()), last_baseline(sh.lines.view_of())]
+    }
+    if e.try_measure_ascii_plain(s, font, opts)? is .Some(m) {
+        return m
+    }
+    e.ascii_fast_fallbacks += 1u64
+    check_font(font)?
+    if s.len() > 0x7FFF_FFFF { fail .TooBig }
+    te_check_opts(s, opts)?
+    e.analyze(s, font, opts)?
+    e.layout_all(font, opts, .Plain)?
+    [e.out_width, e.out_height, first_baseline(e.lines.view_of()), last_baseline(e.lines.view_of())]
+}
+
+pub fn PortableEngine.word_breaks(mut e: PortableEngine, s: str) -> Vec<u32> needs { HbC } {
+    let out: Vec<u32> = []
+    word_breaks_portable(s, mut out)
+    let has_thai = if e.thai is .Some(t) { t.ready() } else { false }
+    if !has_thai { return out }
+    let cps: Vec<u32> = []
+    let at: Vec<u32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        at.push(i.to_u32())
+        let dec = std.text.decode_char(s, i)
+        let cp: u32 = dec.c
+        cps.push(cp)
+        i += dec.len
+    }
+    at.push(s.len().to_u32())
+    let inner_idx: Vec<u64> = []
+    if std.mem.replace(mut e.thai, .None) is .Some(th) {
+        th.collect_breaks(cps.view_of(), mut inner_idx)
+        e.thai = .Some(move th)
+    }
+    let filtered: Vec<u32> = []
+    for k in 0u64..out.len() {
+        let b = out[k]
+        let ci = lower_bound_u32(at.view_of(), b)
+        let inside = ci > 0 && ci < cps.len() && at[ci] == b && is_thai_sa(cps[ci - 1]) && is_thai_sa(cps[ci])
+        if !inside { filtered.push(b) }
+    }
+    for k in 0u64..inner_idx.len() {
+        filtered.push(at[inner_idx[k]])
+    }
+    filtered.sort()
+    filtered
+}
+
+priv fn cell_metrics_of(f: Face, inst_font_h: u64, size: f32, fallback: u32) -> CellMetrics needs { HbC } {
+    let k = size / f.upem
+    let m = f.metrics
+    let adv: f32 = 0.0
+    let gid: Option<u32> = match f.glyph(0x4D) {
+        .Some(g) => .Some(g)
+        .None => f.glyph(0x30)
+    }
+    if gid is .Some(g) {
+        adv = HbC.font_get_glyph_h_advance(inst_font_h, g).to_f32() * k
+    }
+    CellMetrics {
+        advance: adv,
+        ascent: m.ascent * k,
+        descent: m.descent * k,
+        leading: m.leading * k,
+        underline_position: -m.underline_position * k,
+        underline_thickness: m.underline_thickness * k,
+        strikeout_position: if m.has_os2 { -m.os2_strike_position * k } else { -m.x_height * k * 0.5 },
+        fallback,
+        x_height: m.x_height * k,
+        cap_height: m.cap_height * k,
+        os2_strike_position: m.os2_strike_position * k,
+        os2_strike_size: m.os2_strike_size * k,
+        has_os2_strike: m.has_os2,
+    }
+}
+
+pub fn PortableEngine.cell_metrics(mut e: PortableEngine, font: Font) -> CellMetrics needs { HbC } fails { EngineError } {
+    if std.os.target() is .Wasm {
+        return wasm_cell_metrics(mut e, font)?
+    }
+    check_font(font)?
+    e.sync_provider()
+    let buf: Vec<u32> = Vec.with_capacity(MAX_RESOLVED_FACES)
+    for _i in 0u64..MAX_RESOLVED_FACES { buf.push(0) }
+    let res = te_resolve_faces(mut e, font, mut buf.items.slice_mut(0, MAX_RESOLVED_FACES))?
+    let fid = buf[0]
+    e.ensure_face(fid)?
+    let vars_id = e.intern_vars(font.variations.view_of())?
+    let .Some(f) = e.faces.remove(fid) else { fail .BadFont }
+    let wkey = f.weight_key(font.weight)
+    let hf_res: Result<u64, EngineError> = try {
+        .Ok(f.instance_font(wkey, font.size / font.scale, font.variations.view_of(), vars_id)?)
+    } catch {
+        EngineError.OutOfMemory => .Err(.OutOfMemory)
+        EngineError.BadFont => .Err(.BadFont)
+        EngineError.BadText => .Err(.BadText)
+        EngineError.BadLineHeight => .Err(.BadLineHeight)
+        EngineError.TooBig => .Err(.TooBig)
+        EngineError.Platform => .Err(.Platform)
+        EngineError.Unsupported => .Err(.Unsupported)
+    }
+    let hf = match hf_res {
+        .Ok(h) => h
+        .Err(err) => {
+            e.faces.insert(fid, move f)
+            fail err
+        }
+    }
+    let cm = cell_metrics_of(f, hf, font.size, res.fallback)
+    e.faces.insert(fid, move f)
+    cm
+}
+
+pub fn PortableEngine.font_metrics(mut e: PortableEngine, id: u32) -> CellMetrics needs { HbC } fails { EngineError } {
+    if std.os.target() is .Wasm {
+        return wasm_font_metrics(e, id)?
+    }
+    e.sync_provider()
+    let inst = e.instance(id)?
+    let hf = e.instance_hb_font(inst)?
+    let .Some(f) = e.faces.remove(inst.face) else { fail .BadFont }
+    let cm = cell_metrics_of(f, hf, inst.size, 0)
+    e.faces.insert(inst.face, move f)
+    cm
+}
+
+priv fn te_extents_and_collect(
+    hf: u64,
+    glyph: u32,
+    grow: f32,
+    sz_zoom: f32,
+    upem: f32,
+    size: f32,
+    zoom: f32,
+    dx: f32,
+    slant: f32,
+    is_color: bool,
+    out_len: u64,
+    draw_buf_h: u64,
+    mut op_count: u32,
+) -> Option<(i32, i32, u32, u32)> needs { HbC } fails { EngineError } {
+    let emb: f32 = if grow > 0.0 { grow / sz_zoom } else { 0.0 }
+    if grow > 0.0 && !emb.is_finite() { fail .TooBig }
+    if grow > 0.0 { HbC.font_set_embolden(hf, emb, emb) }
+    defer if grow > 0.0 { HbC.font_set_embolden(hf, 0.0, 0.0) }
+    let ext = HbGlyphExtents.default()
+    if HbC.font_get_glyph_extents(hf, glyph, mut ext) == 0 || ext.width == 0 || ext.height == 0 {
+        return .None
+    }
+    let k64 = size.to_f64() / upem.to_f64() * zoom.to_f64()
+    if !k64.is_finite() || k64 <= 0.0 { fail .TooBig }
+    let slant64 = slant.to_f64()
+    let dx64 = dx.to_f64()
+    let y1 = ext.y_bearing.to_f64() * k64
+    let y0 = (ext.y_bearing.to_i64() + ext.height.to_i64()).to_f64() * k64
+    let rx0 = ext.x_bearing.to_f64() * k64
+    let rx1 = (ext.x_bearing.to_i64() + ext.width.to_i64()).to_f64() * k64
+    let lo_y = std.num.min(y0, y1)
+    let hi_y = std.num.max(y0, y1)
+    let x0 = std.num.min(rx0 + lo_y * slant64, rx0 + hi_y * slant64) + dx64
+    let x1 = std.num.max(rx1 + lo_y * slant64, rx1 + hi_y * slant64) + dx64
+    let left_f = std.num.min(x0, x1).floor()
+    let bottom_f = lo_y.floor()
+    let right_f = std.num.max(x0, x1).ceil()
+    let top_f = hi_y.ceil()
+    if !left_f.is_finite() || !bottom_f.is_finite() || !right_f.is_finite() || !top_f.is_finite() {
+        fail .TooBig
+    }
+    if left_f < -32768.0 || left_f > 32767.0 || top_f < -32768.0 || top_f > 32767.0
+        || right_f < -2147483648.0 || right_f > 2147483647.0
+        || bottom_f < -2147483648.0 || bottom_f > 2147483647.0
+    {
+        fail .TooBig
+    }
+    let left_i = left_f.to_i64()
+    let bottom_i = bottom_f.to_i64()
+    let right_i = right_f.to_i64()
+    let top_i = top_f.to_i64()
+    if right_i <= left_i || top_i <= bottom_i { return .None }
+    let w_i = right_i - left_i
+    let h_i = top_i - bottom_i
+    if w_i > 65535i64 || h_i > 65535i64 { fail .TooBig }
+    let w = w_i.to_u32()
+    let h = h_i.to_u32()
+    let px = w.to_u64() * h.to_u64()
+    if is_color {
+        if px * 4 > out_len || px * 4 > MAX_GLYPH_BITMAP_BYTES { fail .TooBig }
+    } else {
+        if px > out_len || px > MAX_GLYPH_BITMAP_BYTES { fail .TooBig }
+        let drew_ok: i32 = 0
+        let st = HbC.font_draw_glyph_collect(hf, glyph, draw_buf_h, PAINT_MAX_SEGMENTS, mut op_count, mut drew_ok)
+        if st != HB_OK { fail .OutOfMemory }
+    }
+    .Some((left_i.to_i32(), top_i.to_i32(), w, h))
+}
+
+pub fn PortableEngine.raster_glyph(
+    mut e: PortableEngine,
+    id: u32,
+    glyph: u32,
+    dx_in: f32,
+    shade: u8,
+    mode: Smoothing,
+    zoom: f32,
+    mut out: [u8],
+) -> Bitmap needs { HbC } fails { EngineError } {
+    if std.os.target() is .Wasm {
+        return wasm_raster_glyph(e, id, glyph, zoom, mut out)?
+    }
+    if shade >= SHADES || !(dx_in >= 0.0 && dx_in < 1.0) || !(zoom >= MIN_RASTER_ZOOM && zoom <= 4.0) || !zoom.is_finite() {
+        fail .BadText
+    }
+    e.sync_provider()
+    let inst = e.instance(id)?
+    let hf = e.instance_hb_font(inst)?
+    let .Some(f) = e.faces.remove(inst.face) else { fail .BadFont }
+    let gcount = HbC.face_get_glyph_count(f.face_h)
+    let is_color = f.color_glyph(hf, glyph)
+    let color_kind = f.color_kind
+    let upem = f.upem
+    e.faces.insert(inst.face, move f)
+    if glyph >= gcount { fail .BadText }
+    if !(upem > 0.0) || !upem.is_finite() || !(inst.size > 0.0) || !inst.size.is_finite() {
+        fail .BadFont
+    }
+    let sz_zoom = inst.size * zoom
+    if !(sz_zoom > 0.0) || !sz_zoom.is_finite() { fail .TooBig }
+    let shade_eff: u8 = if inst.thicken { SHADES - 1 } else { shade }
+    let grow = if !is_color && (inst.thicken || mode == .Auto) && smoothing_dilates() { smoothing_dilation(shade_eff, sz_zoom) } else { 0.0 }
+    let dx: f32 = if is_color { 0.0 } else { dx_in }
+    let slant: f32 = if !is_color && inst.oblique_synth { OBLIQUE_SLANT } else { 0.0 }
+    if is_color && color_kind == .Svg { fail .Unsupported }
+    let op_count: u32 = 0
+    let .Some((left, top, w, h)) = te_extents_and_collect(
+        hf, glyph, grow, sz_zoom, upem, inst.size, zoom, dx, slant, is_color, out.len(), e.draw_buf_h, mut op_count,
+    )? else {
+        return Bitmap.default()
+    }
+    let px = w.to_u64() * h.to_u64()
+    if is_color {
+        let k = inst.size / upem * zoom
+        try {
+            e.painter.paint(hf, glyph, k, left, top, w, h, mut out[0..(px * 4)])?
+        } catch {
+            PaintError.OutOfMemory => fail .OutOfMemory
+            PaintError.Unsupported => fail .Unsupported
+        }
+        return Bitmap { w: w.to_u16(), h: h.to_u16(), left: left.to_i16(), top: top.to_i16(), color: true }
+    }
+    let k = inst.size / upem * zoom
+    e.raster.reset(w, h)
+    let nops = op_count.to_u64()
+    e.draw_ops.clear()
+    for _i in 0u64..nops { e.draw_ops.push(HbDrawOp.default()) }
+    if nops > 0 {
+        let _ = HbC.draw_buf_copy_ops(e.draw_buf_h, 0, mut e.draw_ops.items.slice_mut(0, nops))
+    }
+    let ox = dx - left.to_f32()
+    let oy = top.to_f32()
+    let lx: f32 = 0.0
+    let ly: f32 = 0.0
+    for i in 0u64..nops {
+        let op = e.draw_ops[i]
+        match op.kind {
+            HB_DRAW_MOVE => {
+                e.raster.move_to((op.x1 + op.y1 * slant) * k + ox, -op.y1 * k + oy)
+                lx = op.x1
+                ly = op.y1
+            }
+            HB_DRAW_LINE => {
+                e.raster.line_to((op.x1 + op.y1 * slant) * k + ox, -op.y1 * k + oy)
+                lx = op.x1
+                ly = op.y1
+            }
+            HB_DRAW_QUAD => {
+                e.raster.quad_to(
+                    (op.x1 + op.y1 * slant) * k + ox, -op.y1 * k + oy,
+                    (op.x2 + op.y2 * slant) * k + ox, -op.y2 * k + oy,
+                )
+                lx = op.x2
+                ly = op.y2
+            }
+            HB_DRAW_CUBIC => {
+                e.raster.cube_to(
+                    (op.x1 + op.y1 * slant) * k + ox, -op.y1 * k + oy,
+                    (op.x2 + op.y2 * slant) * k + ox, -op.y2 * k + oy,
+                    (op.x3 + op.y3 * slant) * k + ox, -op.y3 * k + oy,
+                )
+                lx = op.x3
+                ly = op.y3
+            }
+            _ => { e.raster.close_path() }
+        }
+    }
+    e.raster.mask(mut out[0..px], w.to_u64())
+    if grow > 0.0 {
+        // The outline already carries the weight.
+    } else if inst.thicken || mode == .Auto {
+        shade_coverage(mut out[0..px], shade_eff)
+    } else if mode == .Android {
+        android_coverage(mut out[0..px], shade)
+    }
+    Bitmap { w: w.to_u16(), h: h.to_u16(), left: left.to_i16(), top: top.to_i16(), color: false }
+}

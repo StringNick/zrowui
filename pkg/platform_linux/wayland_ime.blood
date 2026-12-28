@@ -1,0 +1,328 @@
+namespace zrowui_platform_linux
+
+// `zwp_text_input_v3` pure IME state machine (reference: wayland/text_input_state.zig, text_input.zig).
+// Enforces UTF-8 validation, 4000-byte surrounding text caps, secure-field privacy,
+// and exact preedit UTF-16 selection mapping.
+
+pub const IME_BUF_CAP: u64 = 4096u64
+pub const IME_MAX_SURROUNDING: u64 = 4000u64
+
+pub const IME_HINT_NONE: u32 = 0u32
+pub const IME_HINT_HIDDEN_TEXT: u32 = 0x40u32
+pub const IME_HINT_SENSITIVE_DATA: u32 = 0x80u32
+pub const IME_HINT_MULTILINE: u32 = 0x200u32
+pub const IME_PURPOSE_NORMAL: u32 = 0u32
+pub const IME_PURPOSE_PASSWORD: u32 = 8u32
+
+@derive(Copy, Eq, Show)
+pub enum ImeChangeCause {
+    InputMethod,
+    Other,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImeContentType {
+    pub hint: u32
+    pub purpose: u32
+}
+
+pub fn ime_content_type(secure: bool, multiline: bool) -> ImeContentType {
+    if secure {
+        let h = IME_HINT_SENSITIVE_DATA | IME_HINT_HIDDEN_TEXT | (if multiline { IME_HINT_MULTILINE } else { 0u32 })
+        return ImeContentType { hint: h, purpose: IME_PURPOSE_PASSWORD }
+    }
+    ImeContentType {
+        hint: if multiline { IME_HINT_MULTILINE } else { IME_HINT_NONE },
+        purpose: IME_PURPOSE_NORMAL,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImeCursorRect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+/// Converts content-local floating caret rectangle to integer surface-local coordinates.
+pub fn ime_cursor_rect(x: f32, y: f32, w: f32, h: f32, ox: f32, oy: f32) -> Option<ImeCursorRect> {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(w) || !std.f32.is_finite(h) {
+        return .None
+    }
+    if w < 0.0f32 || h < 0.0f32 {
+        return .None
+    }
+    let x0 = std.f64.floor(x.to_f64() + ox.to_f64())
+    let y0 = std.f64.floor(y.to_f64() + oy.to_f64())
+    let x1 = std.f64.ceil(x.to_f64() + ox.to_f64() + w.to_f64())
+    let y1 = std.f64.ceil(y.to_f64() + oy.to_f64() + h.to_f64())
+    let lim = std.i32.MAX.to_f64()
+    if !std.f64.is_finite(x0) || !std.f64.is_finite(y0) || !std.f64.is_finite(x1) || !std.f64.is_finite(y1) {
+        return .None
+    }
+    if x0 < (0.0f64 - lim) || y0 < (0.0f64 - lim) || x1 > lim || y1 > lim {
+        return .None
+    }
+    .Some(ImeCursorRect {
+        x: x0.to_i32(),
+        y: y0.to_i32(),
+        w: (x1 - x0).to_i32(),
+        h: (y1 - y0).to_i32(),
+    })
+}
+
+fn is_utf8_cont(b: u8) -> bool {
+    (b & 0xc0u8) == 0x80u8
+}
+
+@derive(Eq, Show)
+pub struct ImeSurrounding {
+    pub text: str
+    pub cursor: u32
+    pub anchor: u32
+}
+
+pub fn ime_valid_surrounding(s: ImeSurrounding) -> bool {
+    let bytes = std.bytes.of_str(s.text)
+    if bytes.len() > IME_MAX_SURROUNDING {
+        return false
+    }
+    if s.cursor.to_u64() > bytes.len() || s.anchor.to_u64() > bytes.len() {
+        return false
+    }
+    if !bytes_is_valid_utf8(bytes.view_of()) {
+        return false
+    }
+    let c_ok = s.cursor.to_u64() == bytes.len() || !is_utf8_cont(bytes[s.cursor.to_u64()])
+    let a_ok = s.anchor.to_u64() == bytes.len() || !is_utf8_cont(bytes[s.anchor.to_u64()])
+    c_ok && a_ok
+}
+
+/// Converts preedit byte offsets `(begin, end)` to UTF-16 `(loc16, len16)`.
+/// `(-1, -1)` maps to a collapsed caret at the end of `text`.
+pub fn ime_preedit_selection(text: str, begin: i32, end: i32) -> (u32, u32) {
+    let total_u16 = utf16_units_of_utf8(text)
+    if begin == -1i32 && end == -1i32 {
+        return (total_u16, 0u32)
+    }
+    let bytes = std.bytes.of_str(text)
+    let len_u64 = bytes.len()
+    let b0 = if begin < 0i32 { len_u64 } else if begin.to_u64() > len_u64 { len_u64 } else { begin.to_u64() }
+    let e0 = if end < 0i32 { len_u64 } else if end.to_u64() > len_u64 { len_u64 } else { end.to_u64() }
+    while b0 > 0u64 && b0 < len_u64 && is_utf8_cont(bytes[b0]) {
+        b0 -= 1u64
+    }
+    while e0 < len_u64 && is_utf8_cont(bytes[e0]) {
+        e0 += 1u64
+    }
+    let lo = if b0 < e0 { b0 } else { e0 }
+    let hi = if b0 < e0 { e0 } else { b0 }
+    let loc16 = utf16_units_of_utf8(text[0u64..lo].clone())
+    let end16 = utf16_units_of_utf8(text[0u64..hi].clone())
+    (loc16, end16 - loc16)
+}
+
+@derive(Eq, Show)
+pub enum ImeRequest {
+    Enable,
+    Disable,
+    Commit,
+    SetContentType(ImeContentType),
+    SetSurroundingText(ImeSurrounding),
+    SetTextChangeCause(ImeChangeCause),
+    SetCursorRectangle(ImeCursorRect),
+}
+
+@derive(Eq, Show)
+pub enum ImeHostOp {
+    UnmarkPreedit,
+    Replace(str, u32, u32),
+    Mark(str, u32, u32),
+    CommitPreedit,
+}
+
+pub struct ImeState {
+    pub entered_surface: u64
+    pub enabled: bool
+    pub owner: u64
+    pub secure: bool
+    pub serial: u32
+    pub awaiting_serial: bool
+    pub pending_preedit: str
+    pub pending_preedit_begin: i32
+    pub pending_preedit_end: i32
+    pub pending_commit: str
+    pub pending_delete_before: u32
+    pub pending_delete_after: u32
+    pub has_preedit: bool
+    pub has_commit: bool
+    pub has_delete: bool
+    pub showing_preedit: bool
+    pub dropped_invalid: u32
+    pub dropped_secure_deletes: u32
+}
+
+pub fn ImeState.new() -> ImeState {
+    ImeState {
+        entered_surface: 0u64,
+        enabled: false,
+        owner: 0u64,
+        secure: false,
+        serial: 0u32,
+        awaiting_serial: false,
+        pending_preedit: "",
+        pending_preedit_begin: -1i32,
+        pending_preedit_end: -1i32,
+        pending_commit: "",
+        pending_delete_before: 0u32,
+        pending_delete_after: 0u32,
+        has_preedit: false,
+        has_commit: false,
+        has_delete: false,
+        showing_preedit: false,
+        dropped_invalid: 0u32,
+        dropped_secure_deletes: 0u32,
+    }
+}
+
+pub fn ImeState.clear_pending(mut s: ImeState) {
+    s.pending_preedit = ""
+    s.pending_preedit_begin = -1i32
+    s.pending_preedit_end = -1i32
+    s.pending_commit = ""
+    s.pending_delete_before = 0u32
+    s.pending_delete_after = 0u32
+    s.has_preedit = false
+    s.has_commit = false
+    s.has_delete = false
+}
+
+pub fn ImeState.on_enter(mut s: ImeState, surface: u64) {
+    s.entered_surface = surface
+    s.clear_pending()
+}
+
+pub fn ImeState.on_leave(mut s: ImeState, surface: u64, mut ops: Vec<ImeHostOp>) {
+    if s.entered_surface == surface {
+        if s.showing_preedit {
+            ops.push(.CommitPreedit)
+            s.showing_preedit = false
+        }
+        s.entered_surface = 0u64
+        s.enabled = false
+        s.owner = 0u64
+        s.clear_pending()
+    }
+}
+
+pub fn ImeState.on_preedit(mut s: ImeState, text: str, cursor_begin: i32, cursor_end: i32) {
+    if text.len() > IME_BUF_CAP || !bytes_is_valid_utf8(std.bytes.of_str(text).view_of()) {
+        s.dropped_invalid += 1u32
+        return
+    }
+    s.pending_preedit = text.clone()
+    s.pending_preedit_begin = cursor_begin
+    s.pending_preedit_end = cursor_end
+    s.has_preedit = true
+}
+
+pub fn ImeState.on_commit_string(mut s: ImeState, text: str) {
+    if text.len() > IME_BUF_CAP || !bytes_is_valid_utf8(std.bytes.of_str(text).view_of()) {
+        s.dropped_invalid += 1u32
+        return
+    }
+    s.pending_commit = text.clone()
+    s.has_commit = true
+}
+
+pub fn ImeState.on_delete_surrounding(mut s: ImeState, before_bytes: u32, after_bytes: u32) {
+    if s.secure {
+        s.dropped_secure_deletes += 1u32
+        return
+    }
+    s.pending_delete_before = before_bytes
+    s.pending_delete_after = after_bytes
+    s.has_delete = true
+}
+
+@overflow(wrap)
+fn inc_serial(v: u32) -> u32 {
+    v + 1u32
+}
+
+/// Applies `zwp_text_input_v3.done(serial)` in protocol order: unmark -> replace -> mark.
+pub fn ImeState.on_done(mut s: ImeState, done_serial: u32, mut ops: Vec<ImeHostOp>) -> bool {
+    if s.showing_preedit {
+        ops.push(.UnmarkPreedit)
+        s.showing_preedit = false
+    }
+    let del_before = if s.has_delete { s.pending_delete_before } else { 0u32 }
+    let del_after = if s.has_delete { s.pending_delete_after } else { 0u32 }
+    if s.has_commit || del_before > 0u32 || del_after > 0u32 {
+        ops.push(.Replace(s.pending_commit.clone(), del_before, del_after))
+    }
+    if s.has_preedit && !s.pending_preedit.is_empty() {
+        let (loc16, len16) = ime_preedit_selection(s.pending_preedit, s.pending_preedit_begin, s.pending_preedit_end)
+        ops.push(.Mark(s.pending_preedit.clone(), loc16, len16))
+        s.showing_preedit = true
+    }
+    s.clear_pending()
+    let matched = done_serial == s.serial
+    if matched {
+        s.awaiting_serial = false
+    }
+    matched
+}
+
+/// Reconciles focused owner state and emits ordered `zwp_text_input_v3` requests.
+pub fn ImeState.sync(
+    mut s: ImeState,
+    target_surface: u64,
+    owner: u64,
+    secure: bool,
+    multiline: bool,
+    scripted: bool,
+    surrounding: Option<ImeSurrounding>,
+    rect: Option<ImeCursorRect>,
+    mut reqs: Vec<ImeRequest>,
+) {
+    let want_on = !scripted && target_surface != 0u64 && s.entered_surface == target_surface && owner != 0u64
+    if !want_on {
+        if s.enabled {
+            reqs.push(.Disable)
+            reqs.push(.Commit)
+            s.serial = inc_serial(s.serial)
+            s.enabled = false
+            s.owner = 0u64
+            s.secure = false
+            s.awaiting_serial = true
+        }
+        return
+    }
+    if s.enabled && s.owner != owner {
+        reqs.push(.Disable)
+        reqs.push(.Commit)
+        s.serial = inc_serial(s.serial)
+        s.enabled = false
+    }
+    if !s.enabled {
+        reqs.push(.Enable)
+        s.enabled = true
+        s.owner = owner
+        s.secure = secure
+    }
+    reqs.push(.SetContentType(ime_content_type(secure, multiline)))
+    if !secure {
+        if surrounding is .Some(sur) && ime_valid_surrounding(sur) {
+            reqs.push(.SetSurroundingText(sur.clone()))
+        }
+    }
+    if rect is .Some(r) {
+        reqs.push(.SetCursorRectangle(r))
+    }
+    reqs.push(.SetTextChangeCause(.Other))
+    reqs.push(.Commit)
+    s.serial = inc_serial(s.serial)
+    s.awaiting_serial = true
+}

@@ -1,0 +1,1237 @@
+// Text shadows (style v27): hard shadow reuse and blurred tiled coverage masks via MaskTiler.
+// Decoupled from `core/style.PaintStyle`, `core/richtext`, and `core/text_shadow_list`.
+namespace zrowui_render_raster
+
+pub const SHADOW_MAX_DEFS: u64 = 4096u64
+pub const SHADOW_MAX_DEF_BYTES: u64 = 4u64 << 20u64
+pub const SHADOW_REC_BYTES: u64 = 32u64
+pub const SHADOW_MAX_DOWNSAMPLE: u32 = 8u32
+
+@derive(Copy)
+pub enum TextShadowError {
+    Limit
+    AtlasFull
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShadowRecKind {
+    Glyph
+    Tile
+    Fill
+}
+
+@repr(C) @derive(Copy, Eq, Show, Default)
+pub struct ShadowRec {
+    pub kind: u8 = 1u8
+    pub color: u8 = 0u8
+    pub pad: u16 = 0u16
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub u: u32 = 0u32
+    pub v: u32 = 0u32
+    pub gen: u32 = 0u32
+}
+
+@repr(C) @derive(Copy, Eq, Show, Default)
+pub struct ShadowHead {
+    pub sigma_q: u32 = 0u32
+    pub d: u32 = 1u32
+    pub mask_epoch: u32 = 0u32
+    pub color_epoch: u32 = 0u32
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct ShadowKey {
+    pub slot: u32 = 0u32
+    pub gen: u32 = 0u32
+}
+
+struct ShadowDef {
+    head: ShadowHead
+    recs: Vec<ShadowRec>
+    hash: u64 = 0u64
+    gen: u32 = 0u32
+    used: u32 = 0u32
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct ShadowStats {
+    pub defs: u64 = 0u64
+    pub clears: u64 = 0u64
+    pub evicted: u64 = 0u64
+    pub tiles: u64 = 0u64
+    pub deferred: u64 = 0u64
+    pub culled: u64 = 0u64
+    pub hard: u64 = 0u64
+    pub masked: u64 = 0u64
+    pub dropped: u64 = 0u64
+}
+
+pub struct ShadowCache {
+    defs: Vec<ShadowDef>
+    free: Vec<u32>
+    index: Map<u64, u32>
+    pub next_gen: u32 = 1u32
+    pub live: u64 = 0u64
+    pub bytes: u64 = 0u64
+    pub frame: u32 = 1u32
+    pub limit_defs: u64 = 4096u64
+    pub limit_bytes: u64 = 4194304u64
+}
+
+pub fn shadow_cache_new() -> ShadowCache {
+    ShadowCache {
+        defs: Vec.new()
+        free: Vec.new()
+        index: Map.new()
+        next_gen: 1u32
+        live: 0u64
+        bytes: 0u64
+        frame: 1u32
+        limit_defs: SHADOW_MAX_DEFS
+        limit_bytes: SHADOW_MAX_DEF_BYTES
+    }
+}
+
+@overflow(wrap)
+pub fn ShadowCache.begin_frame(mut c: ShadowCache) {
+    c.frame += 1u32
+}
+
+pub fn ShadowCache.clear(mut c: ShadowCache) {
+    c.defs.clear()
+    c.free.clear()
+    c.index.clear()
+    c.live = 0u64
+    c.bytes = 0u64
+}
+
+@overflow(wrap)
+fn shadow_hash_mix(h: u64, v: u64) -> u64 {
+    let x = h ^ v
+    x *= 0xBF58476D1CE4E5B9u64
+    x ^= x >> 30u64
+    x *= 0x94D049BB133111EBu64
+    x ^ (x >> 31u64)
+}
+
+@overflow(wrap)
+fn shadow_hash_of(head: ShadowHead, recs: [ShadowRec]) -> u64 {
+    let h = 0x5AD0u64
+    h = shadow_hash_mix(h, head.sigma_q.to_u64() | (head.d.to_u64() << 32u64))
+    h = shadow_hash_mix(h, head.mask_epoch.to_u64() | (head.color_epoch.to_u64() << 32u64))
+    h = shadow_hash_mix(h, recs.len())
+    for i in 0u64..recs.len() {
+        let r = recs[i]
+        let w0 = r.kind.to_u64() | (r.color.to_u64() << 8u64) | (r.x.to_u32().to_u64() << 32u64)
+        let w1 = r.y.to_u32().to_u64() | (r.w.to_u64() << 32u64)
+        let w2 = r.h.to_u64() | (r.u.to_u64() << 32u64)
+        let w3 = r.v.to_u64() | (r.gen.to_u64() << 32u64)
+        h = shadow_hash_mix(h, w0)
+        h = shadow_hash_mix(h, w1)
+        h = shadow_hash_mix(h, w2)
+        h = shadow_hash_mix(h, w3)
+    }
+    h
+}
+
+fn shadow_same_def(held: ShadowDef, head: ShadowHead, recs: [ShadowRec]) -> bool {
+    if held.head != head || held.recs.len() != recs.len() { return false }
+    for i in 0u64..recs.len() {
+        if held.recs[i] != recs[i] { return false }
+    }
+    true
+}
+
+fn shadow_clone_recs(recs: [ShadowRec]) -> Vec<ShadowRec> {
+    let out: Vec<ShadowRec> = Vec.with_capacity(recs.len())
+    for i in 0u64..recs.len() { out.push(recs[i]) }
+    out
+}
+
+fn shadow_release(mut c: ShadowCache, slot: u32) {
+    let su = slot.to_u64()
+    let sz = c.defs[su].recs.len() * SHADOW_REC_BYTES
+    c.bytes -= sz
+    c.live -= 1u64
+    let _ = c.index.remove(c.defs[su].hash)
+    c.defs[su] = ShadowDef { head: ShadowHead { sigma_q: 0u32, d: 1u32, mask_epoch: 0u32, color_epoch: 0u32 }, recs: Vec.new(), hash: 0u64, gen: 0u32, used: 0u32 }
+    c.free.push(slot)
+}
+
+fn shadow_evict(mut c: ShadowCache, mut stats: ShadowStats, need: u64) -> bool {
+    for k in 0u64..c.defs.len() {
+        if c.defs[k].gen != 0u32 && c.defs[k].used != c.frame {
+            shadow_release(mut c, k.to_u32())
+            stats.evicted += 1u64
+        }
+    }
+    c.live < c.limit_defs && c.bytes + need <= c.limit_bytes
+}
+
+pub fn ShadowCache.define(mut c: ShadowCache, mut stats: ShadowStats, head: ShadowHead, recs: [ShadowRec]) -> ShadowKey fails { TextShadowError } {
+    let hash = shadow_hash_of(head, recs)
+    if c.index.lookup(hash) is .Some(slot) {
+        let su = slot.to_u64()
+        if shadow_same_def(c.defs[su], head, recs) {
+            c.defs[su].used = c.frame
+            return ShadowKey { slot: slot, gen: c.defs[su].gen }
+        }
+        shadow_release(mut c, slot)
+    }
+    let need = recs.len() * SHADOW_REC_BYTES
+    if c.live >= c.limit_defs || c.bytes + need > c.limit_bytes {
+        if !shadow_evict(mut c, mut stats, need) {
+            c.clear()
+            stats.clears += 1u64
+        }
+    }
+    if c.next_gen == 0xFFFFFFFFu32 { fail .Limit }
+    let reuse = !c.free.is_empty()
+    let slot: u32 = if reuse {
+        c.free.pop() catch { NotFound { .. } => c.defs.len().to_u32() }
+    } else {
+        c.defs.len().to_u32()
+    }
+    let gen = c.next_gen
+    c.next_gen += 1u32
+    let def = ShadowDef { head: head, recs: shadow_clone_recs(recs), hash: hash, gen: gen, used: c.frame }
+    if reuse {
+        c.defs[slot.to_u64()] = def
+    } else {
+        c.defs.push(def)
+    }
+    c.index.insert(hash, slot)
+    c.live += 1u64
+    c.bytes += need
+    stats.defs += 1u64
+    ShadowKey { slot: slot, gen: gen }
+}
+
+// ------------------------------------------------------------------ Three-box blur (W3C feGaussianBlur)
+
+/// Box kernel width for Gaussian sigma: floor(sigma * 3 sqrt(2 pi) / 4 + 0.5).
+pub fn shadow_box_size(sigma: f32) -> u32 {
+    if !(sigma > 0.0f32) { return 0u32 }
+    let k = 3.0f64 * std.f64.sqrt(2.0f64 * zrowui_core_anim.PI_F64) / 4.0f64
+    std.f64.floor(sigma.to_f64() * k + 0.5f64).to_u32()
+}
+
+pub fn shadow_box_reach(size: u32) -> u32 {
+    if size <= 1u32 { 0u32 } else { 3u32 * (size / 2u32 + 1u32) }
+}
+
+fn shadow_passes(size: u32) -> [[i32; 2]; 3] {
+    let n = size.to_i32()
+    let half = n / 2i32
+    if (n % 2i32) == 1i32 {
+        [[-half, half], [-half, half], [-half, half]]
+    } else {
+        [[-half, half - 1i32], [-half + 1i32, half], [-half, half]]
+    }
+}
+
+fn shadow_row_pass(src: [f32], mut dst: [f32], row_off: u64, w: u64, lo: i32, hi: i32) {
+    let inv = 1.0f32 / (hi - lo + 1i32).to_f32()
+    let back = (-lo).to_u64()
+    let ahead = hi.to_u64()
+    let sum = 0.0f32
+    let init_end = std.num.min(ahead + 1u64, w)
+    for k in 0u64..init_end { sum += src[row_off + k] }
+    for i in 0u64..w {
+        dst[row_off + i] = sum * inv
+        if i >= back { sum -= src[row_off + i - back] }
+        if i + ahead + 1u64 < w { sum += src[row_off + i + ahead + 1u64] }
+    }
+}
+
+fn shadow_col_pass(src: [f32], mut dst: [f32], w: u64, h: u64, lo: i32, hi: i32, mut run: [f32]) {
+    let inv = 1.0f32 / (hi - lo + 1i32).to_f32()
+    let back = (-lo).to_u64()
+    let ahead = hi.to_u64()
+    for x in 0u64..w { run[x] = 0.0f32 }
+    let init_end = std.num.min(ahead + 1u64, h)
+    for r in 0u64..init_end {
+        let base = r * w
+        for x in 0u64..w { run[x] += src[base + x] }
+    }
+    for i in 0u64..h {
+        let base = i * w
+        for x in 0u64..w { dst[base + x] = run[x] * inv }
+        if i >= back {
+            let sub_base = (i - back) * w
+            for x in 0u64..w { run[x] -= src[sub_base + x] }
+        }
+        if i + ahead + 1u64 < h {
+            let add_base = (i + ahead + 1u64) * w
+            for x in 0u64..w { run[x] += src[add_base + x] }
+        }
+    }
+}
+
+pub fn shadow_blur(mut buf: [f32], mut tmp: [f32], mut run: [f32], w: u64, h: u64, size: u32) {
+    if size <= 1u32 || w == 0u64 || h == 0u64 { return }
+    let ps = shadow_passes(size)
+    // Pass 1..3 rows: buf->tmp->buf->tmp
+    for row in 0u64..h { shadow_row_pass(buf, mut tmp, row * w, w, ps[0][0], ps[0][1]) }
+    for row in 0u64..h { shadow_row_pass(tmp, mut buf, row * w, w, ps[1][0], ps[1][1]) }
+    for row in 0u64..h { shadow_row_pass(buf, mut tmp, row * w, w, ps[2][0], ps[2][1]) }
+    // Pass 1..3 cols: tmp->buf->tmp->buf (result ends in buf)
+    shadow_col_pass(tmp, mut buf, w, h, ps[0][0], ps[0][1], mut run[0u64..w])
+    shadow_col_pass(buf, mut tmp, w, h, ps[1][0], ps[1][1], mut run[0u64..w])
+    shadow_col_pass(tmp, mut buf, w, h, ps[2][0], ps[2][1], mut run[0u64..w])
+}
+
+pub fn shadow_downsample(sigma: f32) -> u32 {
+    let d = 1u32
+    while d < SHADOW_MAX_DOWNSAMPLE && sigma / (d * 2u32).to_f32() >= 2.0f32 {
+        d *= 2u32
+    }
+    d
+}
+
+// ------------------------------------------------------------------ ShadowSpec / ShadowState
+
+@derive(Copy, Eq, Show)
+pub struct ShadowSpec {
+    pub color: zrowui_core_anim.Color = zrowui_core_anim.COLOR_CLEAR
+    pub dx: f32 = 0.0f32
+    pub dy: f32 = 0.0f32
+    pub radius: f32 = 0.0f32
+}
+
+pub fn shadow_spec_casts(s: ShadowSpec) -> bool {
+    s.color.a != 0u8 && std.f32.is_finite(s.dx) && std.f32.is_finite(s.dy) && std.f32.is_finite(s.radius) && s.radius >= 0.0f32
+}
+
+pub fn shadow_color_scaled(c: zrowui_core_anim.Color, ink_a: u8) -> zrowui_core_anim.Color {
+    zrowui_core_anim.Color {
+        r: c.r
+        g: c.g
+        b: c.b
+        a: ((c.a.to_u32() * ink_a.to_u32() + 127u32) / 255u32).to_u8()
+    }
+}
+
+@derive(Copy, Show)
+struct ShadowPrim {
+    kind: ShadowRecKind
+    op: u32
+    index: u32
+    band: u32
+    spec: u32
+    box: [f32; 4]
+}
+
+@derive(Copy, Show)
+struct ShadowTileRef {
+    has_pixels: bool
+    store_idx: u64
+    tile_idx: u64
+    format: RenderImageFormat
+}
+
+pub struct ShadowState {
+    pub cache: ShadowCache
+    pub blank: BlankSet
+    pub marks: bool = false
+    pub bands: Vec<[f32; 2]>
+    pub decos: Vec<[u32; 2]>
+    pub specs: Vec<ShadowSpec>
+    pub cuts: Vec<[u32; 2]>
+    pub current: u32 = 0u32
+    pub since: u64 = 0u64
+    pub per_run: bool = false
+    prims: Vec<ShadowPrim>
+    order: Vec<u32>
+    counts: Vec<u32>
+    recs: Vec<ShadowRec>
+    tile_refs: Vec<ShadowTileRef>
+    acc: Vec<f32>
+    tmp: Vec<f32>
+    run: Vec<f32>
+    win: Vec<u8>
+    pub partial: u64 = 0u64
+    pub stats: ShadowStats
+}
+
+pub fn shadow_state_new() -> ShadowState {
+    ShadowState {
+        cache: shadow_cache_new()
+        blank: blank_set_new()
+        marks: false
+        bands: Vec.new()
+        decos: Vec.new()
+        specs: Vec.new()
+        cuts: Vec.new()
+        current: 0u32
+        since: 0u64
+        per_run: false
+        prims: Vec.new()
+        order: Vec.new()
+        counts: Vec.new()
+        recs: Vec.new()
+        tile_refs: Vec.new()
+        acc: Vec.new()
+        tmp: Vec.new()
+        run: Vec.new()
+        win: Vec.new()
+        partial: 0u64
+        stats: ShadowStats { defs: 0u64, clears: 0u64, evicted: 0u64, tiles: 0u64, deferred: 0u64, culled: 0u64, hard: 0u64, masked: 0u64, dropped: 0u64 }
+    }
+}
+
+pub fn ShadowState.begin(mut s: ShadowState, node: ShadowSpec, per_run: bool) {
+    s.marks = true
+    s.bands.clear()
+    s.decos.clear()
+    s.specs.clear()
+    s.cuts.clear()
+    s.specs.push(node)
+    s.current = 0u32
+    s.since = 0u64
+    s.per_run = per_run
+}
+
+pub fn ShadowState.end(mut s: ShadowState) {
+    s.marks = false
+    s.per_run = false
+}
+
+pub fn ShadowState.use_spec(mut s: ShadowState, want: ShadowSpec, op: u64) {
+    if s.specs[s.current.to_u64()] == want { return }
+    let idx: u32 = s.specs.len().to_u32()
+    for k in 0u64..s.specs.len() {
+        if s.specs[k] == want {
+            idx = k.to_u32()
+            break
+        }
+    }
+    if idx.to_u64() == s.specs.len() {
+        s.specs.push(want)
+    }
+    s.cuts.push([op.to_u32(), idx])
+    s.current = idx
+    s.since = op
+}
+
+pub fn ShadowState.extends(s: ShadowState, op: u64) -> bool {
+    !s.per_run || op >= s.since
+}
+
+pub fn ShadowState.note_band(mut s: ShadowState, top: f32, bottom: f32) {
+    s.bands.push([top, bottom])
+}
+
+pub fn ShadowState.note_decorations(mut s: ShadowState, from: u64, to: u64) {
+    if to > from {
+        s.decos.push([from.to_u32(), to.to_u32()])
+    }
+}
+
+fn shadow_in_decos(decos: [[u32; 2]], k: u64) -> bool {
+    for i in 0u64..decos.len() {
+        if k >= decos[i][0].to_u64() && k < decos[i][1].to_u64() { return true }
+    }
+    false
+}
+
+fn shadow_group_key(prims: [ShadowPrim], ops: [RenderOp], i: u32) -> [u32; 3] {
+    let pr = prims[i.to_u64()]
+    let op = ops[pr.op.to_u64()]
+    [pr.spec, op.transform, op.color.a.to_u32()]
+}
+
+fn shadow_div_floor_i32(a: i32, b: i32) -> i32 {
+    let q = a / b
+    let r = a % b
+    if r != 0i32 && ((r < 0i32) != (b < 0i32)) { q - 1i32 } else { q }
+}
+
+fn shadow_texel(d: i32, x: i32, y: i32, rx0: i32, ry0: i32, rw: u64) -> u64 {
+    if d == 1i32 {
+        return (y - ry0).to_u64() * rw + (x - rx0).to_u64()
+    }
+    let tx = (shadow_div_floor_i32(x, d) - rx0).to_u64()
+    let ty = (shadow_div_floor_i32(y, d) - ry0).to_u64()
+    ty * rw + tx
+}
+
+fn shadow_abs_f32(v: f32) -> f32 {
+    if v < 0.0f32 { -v } else { v }
+}
+
+fn shadow_q64(v: f32) -> i32 fails { TextShadowError } {
+    let r = std.f32.round(v * 64.0f32)
+    if !(shadow_abs_f32(r) < 1073741824.0f32) { fail .Limit }
+    r.to_i32()
+}
+
+fn shadow_add_glyph(mut acc: [f32], atlas: Atlas, rec: ShadowRec, d: i32, px0: i32, py0: i32, px1: i32, py1: i32, rx0: i32, ry0: i32, rw: u64) {
+    let bpp = atlas.opt.bytes_per_pixel.to_u64()
+    let stride = atlas.opt.width.to_u64() * bpp
+    let tw = rec.w & 0xFFFFu32
+    let th = rec.h & 0xFFFFu32
+    let dw = if (rec.w >> 16u32) != 0u32 { rec.w >> 16u32 } else { tw }
+    let dh = if (rec.h >> 16u32) != 0u32 { rec.h >> 16u32 } else { th }
+    let x0 = std.num.max(rec.x, px0)
+    let y0 = std.num.max(rec.y, py0)
+    let x1 = std.num.min(rec.x + dw.to_i32(), px1)
+    let y1 = std.num.min(rec.y + dh.to_i32(), py1)
+    if x0 >= x1 || y0 >= y1 { return }
+    let y = y0
+    while y < y1 {
+        let qy = (y - rec.y).to_u32()
+        let sy = (if dh == th { qy } else { qy * th / dh }).to_u64()
+        let row = (rec.v.to_u64() + sy) * stride
+        let x = x0
+        while x < x1 {
+            let qx = (x - rec.x).to_u32()
+            let sx = (if dw == tw { qx } else { qx * tw / dw }).to_u64()
+            let cov = atlas.pixels[row + (rec.u.to_u64() + sx) * bpp + bpp - 1u64]
+            if cov != 0u8 {
+                let ti = shadow_texel(d, x, y, rx0, ry0, rw)
+                acc[ti] += cov.to_f32() / 255.0f32
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+}
+
+fn shadow_add_tile(mut acc: [f32], gstore: GlyphTextureStore, tref: ShadowTileRef, rec: ShadowRec, d: i32, px0: i32, py0: i32, px1: i32, py1: i32, rx0: i32, ry0: i32, rw: u64) {
+    if !tref.has_pixels { return }
+    let pix = gstore.entries[tref.store_idx].tiles[tref.tile_idx].pixels.view_of()
+    let bpp: u64 = if tref.format == .Rgba8 { 4u64 } else { 1u64 }
+    let x0 = std.num.max(rec.x, px0)
+    let y0 = std.num.max(rec.y, py0)
+    let x1 = std.num.min(rec.x + rec.w.to_i32(), px1)
+    let y1 = std.num.min(rec.y + rec.h.to_i32(), py1)
+    if x0 >= x1 || y0 >= y1 { return }
+    let rw_tile = rec.w.to_u64()
+    let y = y0
+    while y < y1 {
+        let row = (y - rec.y).to_u64() * rw_tile * bpp
+        let x = x0
+        while x < x1 {
+            let cov = pix[row + (x - rec.x).to_u64() * bpp + bpp - 1u64]
+            if cov != 0u8 {
+                let ti = shadow_texel(d, x, y, rx0, ry0, rw)
+                acc[ti] += cov.to_f32() / 255.0f32
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+}
+
+fn shadow_add_fill(mut acc: [f32], rec: ShadowRec, d: i32, px0: i32, py0: i32, px1: i32, py1: i32, rx0: i32, ry0: i32, rw: u64) {
+    let fx0 = rec.x.to_f32() / 64.0f32
+    let fy0 = rec.y.to_f32() / 64.0f32
+    let fx1 = fx0 + rec.w.to_f32() / 64.0f32
+    let fy1 = fy0 + rec.h.to_f32() / 64.0f32
+    let rad = rec.u.to_f32() / 64.0f32
+    let x0 = std.num.max(std.f32.floor(fx0).to_i32(), px0)
+    let y0 = std.num.max(std.f32.floor(fy0).to_i32(), py0)
+    let x1 = std.num.min(std.f32.ceil(fx1).to_i32(), px1)
+    let y1 = std.num.min(std.f32.ceil(fy1).to_i32(), py1)
+    if x0 >= x1 || y0 >= y1 { return }
+    let y = y0
+    while y < y1 {
+        let yf = y.to_f32()
+        let x = x0
+        while x < x1 {
+            let xf = x.to_f32()
+            let cov = std.num.clamp(std.f32.min(xf + 1.0f32, fx1) - std.f32.max(xf, fx0), 0.0f32, 1.0f32)
+                * std.num.clamp(std.f32.min(yf + 1.0f32, fy1) - std.f32.max(yf, fy0), 0.0f32, 1.0f32)
+            if rad > 0.0f32 {
+                let cx = std.num.clamp(xf + 0.5f32, fx0 + rad, fx1 - rad)
+                let cy = std.num.clamp(yf + 0.5f32, fy0 + rad, fy1 - rad)
+                let ddx = xf + 0.5f32 - cx
+                let ddy = yf + 0.5f32 - cy
+                cov = std.f32.min(cov, std.num.clamp(rad + 0.5f32 - std.f32.sqrt(ddx * ddx + ddy * ddy), 0.0f32, 1.0f32))
+            }
+            if cov > 0.0f32 {
+                let ti = shadow_texel(d, x, y, rx0, ry0, rw)
+                acc[ti] += cov
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+}
+
+fn shadow_find_glyph_tile(gstore: GlyphTextureStore, key: u64) -> Option<(u64, u64)> {
+    for ei in 0u64..gstore.entries.len() {
+        let tiles = gstore.entries[ei].tiles.view_of()
+        for ti in 0u64..tiles.len() {
+            if tiles[ti].key == key {
+                return .Some((ei, ti))
+            }
+        }
+    }
+    .None
+}
+
+fn shadow_hard_group(mut s: ShadowState, group: [u32], color: zrowui_core_anim.Color, ox: f32, oy: f32, opacity: f32, mut out: OpList) fails { TextShadowError } {
+    s.stats.hard += 1u64
+    let dx = ox.to_i32()
+    let dy = oy.to_i32()
+    let first_glyph = out.glyphs.len()
+    let has_proto = false
+    let proto_tr: u32 = 0u32
+    let x0 = std.f32.INFINITY
+    let y0 = std.f32.INFINITY
+    let x1 = std.f32.NEG_INFINITY
+    let y1 = std.f32.NEG_INFINITY
+    for gi in 0u64..group.len() {
+        let pr = s.prims[group[gi].to_u64()]
+        let src = out.ops[pr.op.to_u64()]
+        match pr.kind {
+            .Glyph => {
+                let g = out.glyphs[pr.index.to_u64()]
+                let gx64 = g.x.to_i64() + dx.to_i64()
+                let gy64 = g.y.to_i64() + dy.to_i64()
+                if gx64 < -2147483648i64 || gx64 > 2147483647i64 || gy64 < -2147483648i64 || gy64 > 2147483647i64 {
+                    fail .Limit
+                }
+                g.x = gx64.to_i32()
+                g.y = gy64.to_i32()
+                out.glyphs.push(g)
+                if !has_proto {
+                    has_proto = true
+                    proto_tr = src.transform
+                }
+                x0 = std.f32.min(x0, pr.box[0] + ox)
+                y0 = std.f32.min(y0, pr.box[1] + oy)
+                x1 = std.f32.max(x1, pr.box[2] + ox)
+                y1 = std.f32.max(y1, pr.box[3] + oy)
+            }
+            .Tile | .Fill => {
+                let op = src
+                op.rect[0] += ox
+                op.rect[1] += oy
+                op.color = color
+                op.opacity = opacity
+                out.ops.push(op)
+            }
+        }
+    }
+    let n = out.glyphs.len() - first_glyph
+    if n == 0u64 { return }
+    let op = render_op_default(.Glyphs)
+    op.rect = [x0, y0, x1 - x0, y1 - y0]
+    op.color = color
+    op.first = first_glyph.to_u32()
+    op.count = n.to_u32()
+    op.opacity = opacity
+    op.transform = proto_tr
+    out.ops.push(op)
+}
+
+fn shadow_rollback(mut out: OpList, g0: u64, o0: u64, i0: u64, f0: u64) {
+    while out.glyphs.len() > g0 { let _ = out.glyphs.pop() catch { NotFound { .. } => break } }
+    while out.ops.len() > o0 { let _ = out.ops.pop() catch { NotFound { .. } => break } }
+    while out.images.len() > i0 { let _ = out.images.pop() catch { NotFound { .. } => break } }
+    while out.fx.len() > f0 { let _ = out.fx.pop() catch { NotFound { .. } => break } }
+}
+
+@overflow(wrap)
+fn shadow_mask_group(
+    mut s: ShadowState
+    mut mask_atlas: Atlas
+    color_atlas: Atlas
+    gstore: GlyphTextureStore
+    mut vec: VectorState
+    overflow_new: bool
+    mut atlas_dropped: u64
+    zoom_k: f32
+    zoom_matrix: u32
+    opacity: f32
+    group: [u32]
+    color: zrowui_core_anim.Color
+    transform: u32
+    sigma: f32
+    sigma_q: u32
+    ox: f32
+    oy: f32
+    bx: [f32; 4]
+    kz: f32
+    has_cull: bool
+    cull: [f32; 4]
+    mut out: OpList
+) fails { TextShadowError } {
+    let gx0f = std.f32.floor(bx[0])
+    let gy0f = std.f32.floor(bx[1])
+    let lim30 = 1073741824.0f32
+    let lim24 = 16777216.0f32
+    if !(shadow_abs_f32(gx0f) < lim30 && shadow_abs_f32(gy0f) < lim30 && bx[2] - gx0f < lim24 && bx[3] - gy0f < lim24) {
+        fail .Limit
+    }
+    let gx0 = gx0f.to_i32()
+    let gy0 = gy0f.to_i32()
+    let d = shadow_downsample(sigma)
+    let ink_w = bx[2] - gx0f
+    let ink_h = bx[3] - gy0f
+    let size = shadow_box_size(sigma / d.to_f32())
+    let margin = shadow_box_reach(size)
+    if d > 1u32 {
+        let df = d.to_f32()
+        let tw = std.f32.ceil(ink_w / df) + 2.0f32 * margin.to_f32()
+        let th = std.f32.ceil(ink_h / df) + 2.0f32 * margin.to_f32()
+        let tile_f = MASK_TILE.to_f32()
+        if tw > tile_f || th > tile_f {
+            d = 1u32
+            size = shadow_box_size(sigma)
+            margin = shadow_box_reach(size)
+        }
+    }
+    let df = d.to_f32()
+    let m_i = margin.to_i32()
+    let box_w = std.f32.ceil(ink_w / df).to_u32() + 2u32 * margin
+    let box_h = std.f32.ceil(ink_h / df).to_u32() + 2u32 * margin
+    s.recs.clear()
+    s.tile_refs.clear()
+    for gi in 0u64..group.len() {
+        let pr = s.prims[group[gi].to_u64()]
+        match pr.kind {
+            .Glyph => {
+                let g = out.glyphs[pr.index.to_u64()]
+                let rgen = if g.color { color_atlas.row_gen_at(g.ay) } else { mask_atlas.row_gen_at(g.ay) }
+                s.recs.push(ShadowRec {
+                    kind: 1u8
+                    color: if g.color { 1u8 } else { 0u8 }
+                    pad: 0u16
+                    x: g.x - gx0
+                    y: g.y - gy0
+                    w: g.w.to_u32() | (g.dw.to_u32() << 16u32)
+                    h: g.h.to_u32() | (g.dh.to_u32() << 16u32)
+                    u: g.ax.to_u32()
+                    v: g.ay.to_u32()
+                    gen: rgen
+                })
+                s.tile_refs.push(ShadowTileRef { has_pixels: false, store_idx: 0u64, tile_idx: 0u64, format: .R8 })
+            }
+            .Tile => {
+                let im = out.images[pr.index.to_u64()]
+                let op = out.ops[pr.op.to_u64()]
+                if !im.has_pixels { continue }
+                let loc = shadow_find_glyph_tile(gstore, im.key)
+                if loc is .Some((ei, ti)) {
+                    let tx = std.f32.round(op.rect[0]).to_i32()
+                    let ty = std.f32.round(op.rect[1]).to_i32()
+                    let fmt_u: u32 = if im.format == .Rgba8 { 1u32 } else { 0u32 }
+                    s.recs.push(ShadowRec {
+                        kind: 2u8
+                        color: 0u8
+                        pad: 0u16
+                        x: tx - gx0
+                        y: ty - gy0
+                        w: im.w
+                        h: im.h
+                        u: (im.key & 0xFFFFFFFFu64).to_u32()
+                        v: (im.key >> 32u64).to_u32()
+                        gen: fmt_u
+                    })
+                    s.tile_refs.push(ShadowTileRef { has_pixels: true, store_idx: ei, tile_idx: ti, format: im.format })
+                }
+            }
+            .Fill => {
+                let op = out.ops[pr.op.to_u64()]
+                let rad = std.f32.min(op.radii[0], std.f32.min(op.rect[2], op.rect[3]) / 2.0f32)
+                s.recs.push(ShadowRec {
+                    kind: 3u8
+                    color: 0u8
+                    pad: 0u16
+                    x: shadow_q64(op.rect[0] - gx0f)?
+                    y: shadow_q64(op.rect[1] - gy0f)?
+                    w: std.num.max(shadow_q64(op.rect[2])?, 0i32).to_u32()
+                    h: std.num.max(shadow_q64(op.rect[3])?, 0i32).to_u32()
+                    u: std.num.max(shadow_q64(std.f32.max(rad, 0.0f32))?, 0i32).to_u32()
+                    v: 0u32
+                    gen: 0u32
+                })
+                s.tile_refs.push(ShadowTileRef { has_pixels: false, store_idx: 0u64, tile_idx: 0u64, format: .R8 })
+            }
+        }
+    }
+    if s.recs.is_empty() { return }
+    let head = ShadowHead { sigma_q: sigma_q, d: d, mask_epoch: mask_atlas.epoch, color_epoch: color_atlas.epoch }
+    let def = s.cache.define(mut s.stats, head, s.recs.view_of())?
+    let vis_opt: Option<[f64; 4]> = if has_cull && (transform == 0u32 || transform == zoom_matrix) {
+        let base_x = gx0.to_f64() + ox.to_f64()
+        let base_y = gy0.to_f64() + oy.to_f64()
+        let kd = kz.to_f64()
+        let dd = df.to_f64()
+        .Some([
+            (cull[0].to_f64() * kd - base_x) / dd
+            (cull[1].to_f64() * kd - base_y) / dd
+            (cull[2].to_f64() * kd - base_x) / dd
+            (cull[3].to_f64() * kd - base_y) / dd
+        ])
+    } else {
+        .None
+    }
+    let mbox = MaskBox { x0: -m_i, y0: -m_i, x1: -m_i + box_w.to_i32() - 1i32, y1: -m_i + box_h.to_i32() - 1i32 }
+    let grid = mask_grid_of(mbox, vis_opt)
+    if grid.count() == 0u64 {
+        s.stats.culled += 1u64
+        s.partial += 1u64
+        return
+    }
+    if grid.count() > MASK_MAX_VISIBLE_TILES { fail .Limit }
+    if has_cull && grid.count() < mask_grid_of(mbox, .None).count() {
+        s.partial += 1u64
+    }
+    let tiler = mask_tiler_new(false, false, overflow_new, true, vec.atlas_id)
+    let g0 = out.glyphs.len()
+    let o0 = out.ops.len()
+    let i0 = out.images.len()
+    let f0 = out.fx.len()
+    let fx: u32 = 0u32
+    let x0 = std.i64.MAX
+    let y0 = std.i64.MAX
+    let x1 = std.i64.MIN
+    let y1 = std.i64.MIN
+    let base_x = gx0.to_i64() + ox.to_i64()
+    let base_y = gy0.to_i64() + oy.to_i64()
+    let di = d.to_i64()
+    let j = grid.j0
+    while j <= grid.j1 {
+        let i = grid.i0
+        while i <= grid.i1 {
+            let win = grid.window(i, j)
+            let key = vkey_default(def.slot, def.gen, win.w4, win.h4, 0u16, 0u8, 0u8)
+            key.source = TEXT_SHADOW_SOURCE
+            let fetched: PathFetched = match mask_atlas.vlookup(key) {
+                .Some(hit) => if hit.w == 0u16 || hit.h == 0u16 { .Blank } else { .Entry(hit) }
+                .None => {
+                    if vec.textures.find(key) is .Some(kept) {
+                        .Stored(kept)
+                    } else if s.blank.contains(key) {
+                        .Blank
+                    } else if !vec.admit() {
+                        .Deferred
+                    } else {
+                        // Rasterize blurred coverage window.
+                        let rx0 = win.x0 - m_i
+                        let ry0 = win.y0 - m_i
+                        let rw = win.w.to_u64() + 2u64 * margin.to_u64()
+                        let rh = win.h.to_u64() + 2u64 * margin.to_u64()
+                        let area = rw * rh
+                        s.acc.clear()
+                        s.tmp.clear()
+                        for _k in 0u64..area {
+                            s.acc.push(0.0f32)
+                            s.tmp.push(0.0f32)
+                        }
+                        s.run.clear()
+                        for _k in 0u64..rw { s.run.push(0.0f32) }
+                        let px0 = rx0 * d.to_i32()
+                        let py0 = ry0 * d.to_i32()
+                        let px1 = (rx0 + rw.to_i32()) * d.to_i32()
+                        let py1 = (ry0 + rh.to_i32()) * d.to_i32()
+                        for ri in 0u64..s.recs.len() {
+                            let rec = s.recs[ri]
+                            if rec.kind == 1u8 {
+                                if rec.color != 0u8 {
+                                    shadow_add_glyph(mut s.acc.slice_mut(0u64, area), color_atlas, rec, d.to_i32(), px0, py0, px1, py1, rx0, ry0, rw)
+                                } else {
+                                    shadow_add_glyph(mut s.acc.slice_mut(0u64, area), mask_atlas, rec, d.to_i32(), px0, py0, px1, py1, rx0, ry0, rw)
+                                }
+                            } else if rec.kind == 2u8 {
+                                shadow_add_tile(mut s.acc.slice_mut(0u64, area), gstore, s.tile_refs[ri], rec, d.to_i32(), px0, py0, px1, py1, rx0, ry0, rw)
+                            } else {
+                                shadow_add_fill(mut s.acc.slice_mut(0u64, area), rec, d.to_i32(), px0, py0, px1, py1, rx0, ry0, rw)
+                            }
+                        }
+                        let norm = 1.0f32 / (d * d).to_f32()
+                        for k in 0u64..area {
+                            s.acc[k] = std.f32.min(s.acc[k] * norm, 1.0f32)
+                        }
+                        shadow_blur(mut s.acc.slice_mut(0u64, area), mut s.tmp.slice_mut(0u64, area), mut s.run.slice_mut(0u64, rw), rw, rh, size)
+                        let w64 = win.w.to_u64()
+                        let h64 = win.h.to_u64()
+                        let m64 = margin.to_u64()
+                        vec.charge(area - w64 * h64)
+                        vec.charge(w64 * h64)
+                        s.stats.tiles += 1u64
+                        s.win.clear()
+                        for row in 0u64..h64 {
+                            let base = (row + m64) * rw + m64
+                            for col in 0u64..w64 {
+                                let v = std.num.clamp(s.acc[base + col], 0.0f32, 1.0f32)
+                                s.win.push(std.f32.round(v * 255.0f32).to_u8())
+                            }
+                        }
+                        tiler_store_window(tiler, mut mask_atlas, mut s.blank, mut vec.textures, key, win, win.x0, win.y0, win.w.to_u16(), win.h.to_u16(), s.win.slice_mut(0u64, w64 * h64))
+                    }
+                }
+            }
+            let px = base_x + win.x0.to_i64() * di
+            let py = base_y + win.y0.to_i64() * di
+            match fetched {
+                .Entry(e) => {
+                    if px < -2147483648i64 || px > 2147483647i64 || py < -2147483648i64 || py > 2147483647i64 {
+                        shadow_rollback(mut out, g0, o0, i0, f0)
+                        fail .Limit
+                    }
+                    let dw: u16 = if d == 1u32 { 0u16 } else { (e.w.to_u32() * d).to_u16() }
+                    let dh: u16 = if d == 1u32 { 0u16 } else { (e.h.to_u32() * d).to_u16() }
+                    out.glyphs.push(PlacedGlyph {
+                        x: px.to_i32()
+                        y: py.to_i32()
+                        ax: e.x
+                        ay: e.y
+                        w: e.w
+                        h: e.h
+                        color: false
+                        filter_mask: false
+                        dw: dw
+                        dh: dh
+                    })
+                    x0 = std.num.min(x0, px)
+                    y0 = std.num.min(y0, py)
+                    x1 = std.num.max(x1, px + e.w.to_i64() * di)
+                    y1 = std.num.max(y1, py + e.h.to_i64() * di)
+                }
+                .Blank => {}
+                .Deferred => {
+                    s.stats.deferred += 1u64
+                    s.partial += 1u64
+                    vec.budget_deferred = zrowui_core_wire.sat_add_u32(vec.budget_deferred, 1u32)
+                    shadow_rollback(mut out, g0, o0, i0, f0)
+                    return
+                }
+                .Stored(t) => {
+                    let op = vtex_image_op(mut out, t, px, py, color, opacity, mut fx)
+                    op.rect[2] *= df
+                    op.rect[3] *= df
+                    op.transform = transform
+                    out.ops.push(op)
+                }
+                .AtlasFull => {
+                    if !overflow_new {
+                        shadow_rollback(mut out, g0, o0, i0, f0)
+                        fail .AtlasFull
+                    }
+                    atlas_dropped += 1u64
+                    s.stats.dropped += 1u64
+                }
+            }
+            i += 1i32
+        }
+        j += 1i32
+    }
+    let _ = zoom_k
+    s.stats.masked += 1u64
+    let n = out.glyphs.len() - g0
+    if n == 0u64 { return }
+    let op = render_op_default(.Glyphs)
+    op.rect = [x0.to_f32(), y0.to_f32(), (x1 - x0).to_f32(), (y1 - y0).to_f32()]
+    op.color = color
+    op.first = g0.to_u32()
+    op.count = n.to_u32()
+    op.opacity = opacity
+    op.transform = transform
+    out.ops.push(op)
+}
+
+fn shadow_cast_group(
+    mut s: ShadowState
+    mut mask_atlas: Atlas
+    color_atlas: Atlas
+    gstore: GlyphTextureStore
+    mut vec: VectorState
+    overflow_new: bool
+    mut atlas_dropped: u64
+    scale: f32
+    zoom_k: f32
+    zoom_matrix: u32
+    opacity: f32
+    spec: ShadowSpec
+    group: [u32]
+    has_cull: bool
+    cull: [f32; 4]
+    mut out: OpList
+) fails { TextShadowError } {
+    let first = out.ops[s.prims[group[0].to_u64()].op.to_u64()]
+    let transform = first.transform
+    let color = shadow_color_scaled(spec.color, first.color.a)
+    if color.a == 0u8 { return }
+    let kz = if transform != 0u32 { zoom_k } else { 1.0f32 }
+    let unit = scale * kz
+    let ox = std.f32.round(spec.dx * unit)
+    let oy = std.f32.round(spec.dy * unit)
+    let sigma = spec.radius / 2.0f32 * unit
+    let sigma_q = std.f32.min(std.f32.round(sigma * 4.0f32), 1048576.0f32).to_u32()
+    let bx: [f32; 4] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let any_color = false
+    for gi in 0u64..group.len() {
+        let pr = s.prims[group[gi].to_u64()]
+        bx = [
+            std.f32.min(bx[0], pr.box[0])
+            std.f32.min(bx[1], pr.box[1])
+            std.f32.max(bx[2], pr.box[2])
+            std.f32.max(bx[3], pr.box[3])
+        ]
+        match pr.kind {
+            .Glyph => if out.glyphs[pr.index.to_u64()].color { any_color = true }
+            .Tile => if out.images[pr.index.to_u64()].format == .Rgba8 { any_color = true }
+            .Fill => {}
+        }
+    }
+    for k in 0u64..4u64 {
+        if !std.f32.is_finite(bx[k]) { return }
+    }
+    let reach = 3.0f32 * sigma + 2.0f32
+    if has_cull && (transform == 0u32 || transform == zoom_matrix) {
+        let sx0 = (bx[0] + ox - reach) / kz
+        let sy0 = (bx[1] + oy - reach) / kz
+        let sx1 = (bx[2] + ox + reach) / kz
+        let sy1 = (bx[3] + oy + reach) / kz
+        if sx1 < cull[0] || sy1 < cull[1] || sx0 > cull[2] || sy0 > cull[3] {
+            s.stats.culled += 1u64
+            s.partial += 1u64
+            return
+        }
+    }
+    if sigma_q == 0u32 && !any_color {
+        shadow_hard_group(mut s, group, color, ox, oy, opacity, mut out)?
+    } else {
+        shadow_mask_group(mut s, mut mask_atlas, color_atlas, gstore, mut vec, overflow_new, mut atlas_dropped, zoom_k, zoom_matrix, opacity, group, color, transform, sigma, sigma_q, ox, oy, bx, kz, has_cull, cull, mut out)?
+    }
+}
+
+fn shadow_rotate_ops(mut ops: [RenderOp], first: u64, mid: u64) {
+    let n = ops.len()
+    if mid <= first || mid >= n { return }
+    let lo = first
+    let hi = mid - 1u64
+    while lo < hi {
+        let t = ops[lo]
+        ops[lo] = ops[hi]
+        ops[hi] = t
+        lo += 1u64
+        hi -= 1u64
+    }
+    lo = mid
+    hi = n - 1u64
+    while lo < hi {
+        let t = ops[lo]
+        ops[lo] = ops[hi]
+        ops[hi] = t
+        lo += 1u64
+        hi -= 1u64
+    }
+    lo = first
+    hi = n - 1u64
+    while lo < hi {
+        let t = ops[lo]
+        ops[lo] = ops[hi]
+        ops[hi] = t
+        lo += 1u64
+        hi -= 1u64
+    }
+}
+
+/// Casts text shadows for `out.ops[first_op..]` and rotates the shadow ops ahead of the text ops.
+/// Returns the number of shadow ops inserted.
+pub fn shadow_cast(
+    mut s: ShadowState
+    mut mask_atlas: Atlas
+    color_atlas: Atlas
+    gstore: GlyphTextureStore
+    mut vec: VectorState
+    overflow_new: bool
+    mut atlas_dropped: u64
+    scale: f32
+    zoom_k: f32
+    zoom_matrix: u32
+    opacity: f32
+    spec: ShadowSpec
+    extra_list: [ShadowSpec]
+    first_op: u64
+    has_cull: bool
+    cull: [f32; 4]
+    mut out: OpList
+) -> u64 fails { TextShadowError } {
+    let end = out.ops.len()
+    if first_op >= end { return 0u64 }
+    if s.specs.is_empty() { s.specs.push(spec) } else { s.specs[0] = spec }
+    let any = false
+    for i in 0u64..extra_list.len() {
+        if shadow_spec_casts(extra_list[i]) { any = true; break }
+    }
+    if !any {
+        for i in 0u64..s.specs.len() {
+            if shadow_spec_casts(s.specs[i]) { any = true; break }
+        }
+    }
+    if !any { return 0u64 }
+    s.prims.clear()
+    s.bands.sort_by { a, b =>
+        if a[0] < b[0] { .Less } else if a[0] > b[0] { .Greater } else { .Equal }
+    }
+    for k in first_op..end {
+        let op = out.ops[k]
+        match op.kind {
+            .Glyphs => {
+                if op.color.a == 0u8 { continue }
+                for gi in op.first.to_u64()..(op.first.to_u64() + op.count.to_u64()) {
+                    let g = out.glyphs[gi]
+                    if g.w == 0u16 || g.h == 0u16 { continue }
+                    let gx0 = g.x.to_f32()
+                    let gy0 = g.y.to_f32()
+                    s.prims.push(ShadowPrim {
+                        kind: .Glyph
+                        op: k.to_u32()
+                        index: gi.to_u32()
+                        band: 0u32
+                        spec: 0u32
+                        box: [gx0, gy0, gx0 + g.draw_w().to_f32(), gy0 + g.draw_h().to_f32()]
+                    })
+                }
+            }
+            .Image => {
+                if op.first.to_u64() >= out.images.len() || (out.images[op.first.to_u64()].key & GLYPH_KEY_BIT) == 0u64 { continue }
+                if op.color.a == 0u8 { continue }
+                s.prims.push(ShadowPrim {
+                    kind: .Tile
+                    op: k.to_u32()
+                    index: op.first
+                    band: 0u32
+                    spec: 0u32
+                    box: [op.rect[0], op.rect[1], op.rect[0] + op.rect[2], op.rect[1] + op.rect[3]]
+                })
+            }
+            .Fill => {
+                if !shadow_in_decos(s.decos.view_of(), k) || op.color.a == 0u8 || op.fx != 0u32 || op.border_w != 0.0f32 { continue }
+                s.prims.push(ShadowPrim {
+                    kind: .Fill
+                    op: k.to_u32()
+                    index: 0u32
+                    band: 0u32
+                    spec: 0u32
+                    box: [op.rect[0], op.rect[1], op.rect[0] + op.rect[2], op.rect[1] + op.rect[3]]
+                })
+            }
+            _ => {}
+        }
+    }
+    if s.prims.is_empty() { return 0u64 }
+    if !s.cuts.is_empty() {
+        let ci: u64 = 0u64
+        let cur: u32 = 0u32
+        for pi in 0u64..s.prims.len() {
+            while ci < s.cuts.len() && s.cuts[ci][0] <= s.prims[pi].op {
+                cur = s.cuts[ci][1]
+                ci += 1u64
+            }
+            s.prims[pi].spec = cur
+        }
+    }
+    if s.bands.len() > 1u64 {
+        for pi in 0u64..s.prims.len() {
+            let op = out.ops[s.prims[pi].op.to_u64()]
+            let kz = if op.transform != 0u32 { zoom_k } else { 1.0f32 }
+            let cy = (s.prims[pi].box[1] + s.prims[pi].box[3]) / 2.0f32 / kz
+            let lo: u64 = 0u64
+            let hi = s.bands.len()
+            while hi - lo > 1u64 {
+                let mid = (lo + hi) / 2u64
+                if s.bands[mid][0] <= cy { lo = mid } else { hi = mid }
+            }
+            s.prims[pi].band = lo.to_u32()
+        }
+    }
+    let nb = std.num.max(s.bands.len(), 1u64)
+    s.counts.clear()
+    for _i in 0u64..(nb + 1u64) { s.counts.push(0u32) }
+    for pi in 0u64..s.prims.len() {
+        let bi = s.prims[pi].band.to_u64() + 1u64
+        s.counts[bi] += 1u32
+    }
+    for b in 1u64..(nb + 1u64) { s.counts[b] += s.counts[b - 1u64] }
+    s.order.clear()
+    for _i in 0u64..s.prims.len() { s.order.push(0u32) }
+    for pi in 0u64..s.prims.len() {
+        let bi = s.prims[pi].band.to_u64()
+        let dst = s.counts[bi].to_u64()
+        s.order[dst] = pi.to_u32()
+        s.counts[bi] += 1u32
+    }
+    let start: u64 = 0u64
+    let n_ord = s.order.len()
+    while start < n_ord {
+        let band = s.prims[s.order[start].to_u64()].band
+        let stop = start + 1u64
+        while stop < n_ord && s.prims[s.order[stop].to_u64()].band == band {
+            stop += 1u64
+        }
+        let k0 = shadow_group_key(s.prims.view_of(), out.ops.view_of(), s.order[start])
+        let uniform = true
+        for p in (start + 1u64)..stop {
+            if shadow_group_key(s.prims.view_of(), out.ops.view_of(), s.order[p]) != k0 {
+                uniform = false
+                break
+            }
+        }
+        if !uniform {
+            // Stable insertion sort on small per-band slices keeps zero closure capture of `s.prims`.
+            let i = start + 1u64
+            while i < stop {
+                let item = s.order[i]
+                let ki = shadow_group_key(s.prims.view_of(), out.ops.view_of(), item)
+                let j = i
+                while j > start {
+                    let prev = s.order[j - 1u64]
+                    let kp = shadow_group_key(s.prims.view_of(), out.ops.view_of(), prev)
+                    let gt = if kp[0] != ki[0] { kp[0] > ki[0] } else if kp[1] != ki[1] { kp[1] > ki[1] } else if kp[2] != ki[2] { kp[2] > ki[2] } else { prev > item }
+                    if !gt { break }
+                    s.order[j] = prev
+                    j -= 1u64
+                }
+                s.order[j] = item
+                i += 1u64
+            }
+        }
+        let g = start
+        while g < stop {
+            let kg = shadow_group_key(s.prims.view_of(), out.ops.view_of(), s.order[g])
+            let h = g + 1u64
+            while h < stop && shadow_group_key(s.prims.view_of(), out.ops.view_of(), s.order[h]) == kg {
+                h += 1u64
+            }
+            let spec_idx = s.prims[s.order[g].to_u64()].spec
+            // Copy slice out of `s.order` before mutating `s` inside `shadow_cast_group`.
+            let group_buf: Vec<u32> = Vec.with_capacity(h - g)
+            for qi in g..h { group_buf.push(s.order[qi]) }
+            if spec_idx == 0u32 && !extra_list.is_empty() {
+                let rev = extra_list.len()
+                while rev > 0u64 {
+                    rev -= 1u64
+                    let cs = extra_list[rev]
+                    if shadow_spec_casts(cs) {
+                        shadow_cast_group(mut s, mut mask_atlas, color_atlas, gstore, mut vec, overflow_new, mut atlas_dropped, scale, zoom_k, zoom_matrix, opacity, cs, group_buf.view_of(), has_cull, cull, mut out)?
+                    }
+                }
+            } else {
+                let gs = s.specs[spec_idx.to_u64()]
+                if shadow_spec_casts(gs) {
+                    shadow_cast_group(mut s, mut mask_atlas, color_atlas, gstore, mut vec, overflow_new, mut atlas_dropped, scale, zoom_k, zoom_matrix, opacity, gs, group_buf.view_of(), has_cull, cull, mut out)?
+                }
+            }
+            g = h
+        }
+        start = stop
+    }
+    let total_ops = out.ops.len()
+    let inserted = total_ops - end
+    if inserted != 0u64 {
+        shadow_rotate_ops(mut out.ops.slice_mut(0u64, total_ops), first_op, end)
+    }
+    inserted
+}

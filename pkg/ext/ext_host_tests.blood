@@ -1,0 +1,392 @@
+// Tests for ExtensionContext, AttachmentRegistry, change tables, EnvelopeOutbox, request framing,
+// golden wire records, IoTable, RadixIndex/ReplicaState/ComputeService, FakeHost (with all 4 bug
+// fixes), and IntegrationState fair draining & reverse teardown ordering.
+namespace zrowui_ext
+
+fn hex_byte(v: u8) -> (u8, u8) {
+    let digits = std.bytes.of_str("0123456789abcdef")
+    (digits[(v >> 4u8).to_u64()], digits[(v & 0x0fu8).to_u64()])
+}
+
+fn to_hex(bytes: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for i in 0u64..bytes.len() {
+        let (hi, lo) = hex_byte(bytes[i])
+        b.push_byte(hi)
+        b.push_byte(lo)
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+test "contract_and_extension_context_lifecycle" {
+    let _ = check_contract(1u32, 1u64, "zre_term")?
+    let bad_ns: Option<ExtError> = try {
+        check_contract(1u32, 1u64, "bad")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_ns == .Some(.Malformed)
+
+    let owner = 10u64
+    let ctx = ExtensionContext.new(owner, 42u64)
+    let h = ctx.register(owner, 0x100u64)?
+    let _ = ctx.validate(owner, h)?
+
+    // Off-thread access returns Busy.
+    let busy: Option<ExtError> = try {
+        ctx.validate(999u64, h)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert busy == .Some(.Busy)
+
+    // Duplicate registration returns Busy.
+    let dup: Option<ExtError> = try {
+        let _ = ctx.register(owner, 0x200u64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert dup == .Some(.Busy)
+
+    // abort_startup retires handle cleanly.
+    ctx.abort_startup(owner, h)?
+    let stale: Option<ExtError> = try {
+        ctx.validate(owner, h)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert stale == .Some(.StaleHandle)
+}
+
+test "attachment_registry_capacity_tabs_cursors_and_revoke" {
+    let reg = AttachmentRegistry.new(7u64, 1u32)
+    let tokens: Vec<AttachmentToken> = []
+    for i in 0u32..ATTACHMENT_CAPACITY {
+        let tok = reg.attach_with_options(AttachmentNode { index: i + 1u32, generation: 1u32 }, 1u64, i == 0u32)?
+        tokens.push(tok)
+    }
+    assert reg.live_count() == ATTACHMENT_CAPACITY
+    let full: Option<ExtError> = try {
+        let _ = reg.attach(AttachmentNode { index: 999u32, generation: 1u32 }, 1u64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert full == .Some(.Limit)
+
+    // capture_tab + tab_claim + cursor tracking.
+    let t0 = tokens[0]
+    let t1 = tokens[1]
+    assert reg.offers_tab(t0)
+    assert !reg.offers_tab(t1)
+    reg.set_tab_claim(t1, true)?
+    assert reg.offers_tab(t1)
+    reg.set_pointer_cursor(t1, .Text)?
+    assert reg.pointer_cursor(t1) == .Text
+
+    // Detach reuses slot with bumped generation; stale token rejected.
+    let _ = reg.detach(t1)?
+    let t1_new = reg.attach(AttachmentNode { index: 500u32, generation: 1u32 }, 2u64)?
+    assert t1_new.slot == t1.slot && t1_new.generation == t1.generation + 1u32
+    let stale: Option<ExtError> = try {
+        let _ = reg.validate(t1)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert stale == .Some(.StaleHandle)
+
+    // revoke_node removes live entry.
+    assert reg.revoke_node(AttachmentNode { index: 500u32, generation: 1u32 }).is_some()
+    assert reg.live_count() == ATTACHMENT_CAPACITY - 1u32
+}
+
+test "change_tables_coalescing_defer_and_resync" {
+    let reg = AttachmentRegistry.new(10u64, 1u32)
+    let t0 = reg.attach(AttachmentNode { index: 1u32, generation: 1u32 }, 1u64)?
+    let seq = ChangeSequence.new()
+    let act = AttachmentChangeTable.new()
+    act.mark(t0, 0x01u32, seq)?
+    act.mark(t0, 0x04u32, seq)?
+    assert act.pending_count() == 1u64
+    let ch = act.peek_next(reg, seq)
+    assert ch is .Some(c) && c.reasons == 0x05u32
+    if ch is .Some(c) {
+        act.note_deferred(c.token.slot)
+        assert act.pending_count() == 1u64
+        act.commit_delivered(c.token.slot, mut seq)
+    }
+    assert act.pending_count() == 0u64
+
+    // Resource overflow triggers resync record.
+    let rct = ResourceChangeTable.new()
+    for i in 1u64..70u64 {
+        rct.mark(i, 0x02u32, seq)?
+    }
+    assert rct.has_pending()
+    let out: Vec<ResourceChange> = []
+    let _ = rct.deliver_to_vec(mut seq, 128u64, mut out)
+    let saw_resync = false
+    for i in 0u64..out.len() {
+        if out[i].resync {
+            saw_resync = true
+        }
+    }
+    assert saw_resync
+}
+
+test "golden_wire_attachment_and_resource_records" {
+    let ach = AttachmentChange {
+        sequence: 0x0020000000000003u64,
+        token: AttachmentToken {
+            context: 0x0102030405060708u64,
+            registration_generation: 2u32,
+            slot: 255u32,
+            generation: 0xfffffffeu32,
+        },
+        reasons: 0x80000005u32,
+    }
+    let abuf = [0u8; 48]
+    encode_attachment_change_record(0x7a72655f64756d79u64, ach, mut abuf)
+    assert to_hex(abuf) == "0100000005000080796d75645f65727a0300000000002000080706050403020102000000ff000000feffffff00000000"
+
+    let rch = ResourceChange {
+        sequence: 0x0000000000000009u64,
+        resource: 0x1122334455667788u64,
+        reasons: 0x00000003u32,
+        resync: true,
+    }
+    let rbuf = [0u8; 40]
+    encode_resource_change_record(0x7a72655f64756d79u64, rch, mut rbuf)
+    assert read_u32_le(rbuf, 0u64) == zrowui_core_wire.RESOURCE_CHANGE_VERSION
+    assert read_u32_le(rbuf, 4u64) == 3u32
+    assert read_u64_le(rbuf, 8u64) == 0x7a72655f64756d79u64
+    assert read_u64_le(rbuf, 16u64) == 9u64
+    assert read_u64_le(rbuf, 24u64) == 0x1122334455667788u64
+    assert read_u32_le(rbuf, 32u64) == zrowui_core_wire.RESOURCE_CHANGE_FLAG_RESYNC
+    assert read_u32_le(rbuf, 36u64) == 0u32
+}
+
+test "envelope_outbox_chunking_replay_and_request_decode" {
+    let box = EnvelopeOutbox.new()
+    // 0, 1, 215, 216, 217, 3455, 3456 byte chunk boundary checks.
+    let sizes = [0u64, 1u64, 215u64, 216u64, 217u64, 3455u64, 3456u64]
+    let expected = [1u64, 1u64, 1u64, 1u64, 2u64, 16u64, 16u64]
+    for i in 0u64..sizes.len() {
+        let payload: Vec<u8> = Vec.with_capacity(sizes[i])
+        for k in 0u64..sizes[i] {
+            payload.push((k & 0xffu64).to_u8())
+        }
+        let batch = EnvelopeBatch.new(i + 1u64, i + 1u64, .Succeeded, .None, payload.view_of())
+        assert batch.chunk_count() == expected[i]
+    }
+
+    box.begin(1u64)?
+    box.finish(1u64, .Succeeded, .None, std.bytes.of_str("done").view_of())?
+    // Simulate host draining the terminal batch before each replay request.
+    if std.mem.replace(mut box.terminal, .None) is .Some(b) {
+        b.cursor = b.chunk_count()
+        box.terminal = .Some(move b)
+    }
+    // seq 1 was consumed by begin(); finish() produces terminal seq 2.
+    box.resubscribe(2u64)?
+    if std.mem.replace(mut box.terminal, .None) is .Some(b) {
+        b.cursor = b.chunk_count()
+        box.terminal = .Some(move b)
+    }
+    box.resubscribe(2u64)?
+    if std.mem.replace(mut box.terminal, .None) is .Some(b) {
+        b.cursor = b.chunk_count()
+        box.terminal = .Some(move b)
+    }
+    let third: Option<ExtError> = try {
+        box.resubscribe(2u64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert third == .Some(.Limit)
+
+    // Request framing & settle_request_reply.
+    let req_buf: Vec<u8> = Vec.with_capacity(REQUEST_HEADER_SIZE + 3u64)
+    for _i in 0u64..(REQUEST_HEADER_SIZE + 3u64) {
+        req_buf.push(0u8)
+    }
+    let hdr = RequestHeader {
+        version: REQUEST_VERSION,
+        kind: REQUEST_KIND_CALL,
+        extension: 99u64,
+        operation: 5u64,
+        context: 1u64,
+        registration_generation: 1u32,
+        payload_length: 3u32,
+        replay_sequence: 0u64,
+    }
+    encode_request_header(hdr, mut req_buf.items.slice_mut(0u64, REQUEST_HEADER_SIZE))
+    let decoded = decode_request(req_buf.view_of())?
+    assert decoded.header.operation == 5u64 && decoded.payload_len == 3u64
+
+    let reply = RequestReply.new()
+    settle_request_reply(2u32, MAX_REPLY_BYTES.to_u32(), zrowui_abi.EXT_OP_KIND_SUCCEEDED, 0u32, mut reply)
+    assert reply.kind == .Succeeded && reply.refusal == .None && reply.len == 2u64
+}
+
+test "io_table_windowing_cancel_shared_and_unbind" {
+    let backend = IoBackendState.new()
+    let t0 = IoTable.windowed(0u32, 2u32)
+    let t1 = IoTable.windowed(2u32, 2u32)
+    t0.bind()
+    t1.bind()
+    let tok0 = t0.watch(mut backend, .Read, 10i32)?
+    let tok1 = t0.watch(mut backend, .Write, 11i32)?
+    let full: Option<ExtError> = try {
+        let _ = t0.watch(mut backend, .Read, 12i32)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert full == .Some(.Limit)
+
+    t0.arm(mut backend, tok0)?
+    let tok2 = t1.watch(mut backend, .Exit, 222i32)?
+    t1.arm(mut backend, tok2)?
+    let _ = tok1
+
+    // Fire tok0 and verify next_ready observes it.
+    backend.fire(tok0.index)
+    let cursor: u32 = 0u32
+    assert t0.next_ready(mut backend, mut cursor) is .Some(r) && r.token == tok0
+
+    let tables = [move t0, move t1]
+    assert cancel_all_shared(mut tables, mut backend)
+    assert tables[0].is_empty() && tables[1].is_empty()
+    tables[0].unbind(true)
+    tables[1].unbind(true)
+}
+
+test "radix_index_replica_and_compute_service" {
+    let rx = RadixIndex.new(8u64)
+    rx.put(100u64, 1u64)
+    rx.put(200u64, 2u64)
+    rx.put(300u64, 3u64)
+    assert rx.remove(200u64) == .Some(2u64)
+    assert rx.remove(200u64).is_none()
+    assert rx.remove(100u64) == .Some(1u64)
+    assert rx.remove(300u64) == .Some(3u64)
+
+    let rep = ReplicaState.new(1024u64, 256u64)
+    let s1 = ReplicaStamp { document: 1u64, generation: 1u64, epoch: 1u64, revision: 1u64 }
+    assert rep.apply(.Snapshot(.None, s1), std.bytes.of_str("abcdef").view_of()) == .None
+    assert rep.apply(.Delta(s1, 2u64, 1u64, 2u64), std.bytes.of_str("XY").view_of()) == .None
+    assert rep.freshness().stamp is .Some(st) && st.revision == 2u64
+
+    let cfg = ComputeConfig.default()
+    let ch = ComputeHandle { context: 1u64, generation: 1u64 }
+    let svc = ComputeService.new(1u64, ch, cfg, 4u64 * 1024u64 * 1024u64)?
+    let req = ComputeRequest { key: 10u64, generation: 1u64, active: true }
+    let _seq = svc.submit(1u64, ch, req, std.bytes.of_str("in").view_of())?
+    let _ = svc.complete_slot(req.key, .Completed, std.bytes.of_str("out").view_of())
+    let done = svc.drain_done(4u64)
+    assert done.len() == 1u64
+    assert done[0].0.key == req.key && done[0].1 == .Completed
+    svc.stop()
+}
+
+test "fake_host_strict_validation_fixes" {
+    provide { ExtTrampC } {
+        let owner = 55u64
+        let fh = FakeHost.new(0xfeedfaceu64, owner)
+        let h = fh.handle()
+
+        // Fix 1: op_finish enforces kind/refusal pair and rejects mismatch as Malformed.
+        fh.op_begin(owner, h, 1u64)?
+        let bad_pair: Option<ExtError> = try {
+            fh.op_finish(owner, h, 1u64, .Succeeded, .Busy, [])?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert bad_pair == .Some(.Malformed)
+        fh.op_finish(owner, h, 1u64, .Succeeded, .None, std.bytes.of_str("ok").view_of())?
+
+        // Fix 2 & 3: attach_with_options enforces 256-cap, slot reuse & gen bump; clipboard enforces max bytes.
+        let toks: Vec<AttachmentToken> = []
+        for i in 0u32..ATTACHMENT_CAPACITY {
+            toks.push(fh.attach_with_options(owner, h, AttachmentNode { index: i + 10u32, generation: 1u32 }, 1u64, false)?)
+        }
+        let over_cap: Option<ExtError> = try {
+            let _ = fh.attach_with_options(owner, h, AttachmentNode { index: 9999u32, generation: 1u32 }, 1u64, false)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert over_cap == .Some(.Limit)
+
+        let first = toks[0]
+        let _ = fh.detach(owner, h, first)?
+        let reused = fh.attach_with_options(owner, h, AttachmentNode { index: 8888u32, generation: 1u32 }, 2u64, true)?
+        assert reused.slot == first.slot && reused.generation == first.generation + 1u32
+
+        // Clipboard round-trip works in Input phase and rejects in Paint phase.
+        let _ = fh.open_scope(owner, reused, .Input)?
+        fh.clipboard_write(owner, std.bytes.of_str("clip").view_of())?
+        let read = fh.clipboard_read(owner, 64u32)?
+        assert read.len() == 4u64
+        fh.close_scope(owner)
+
+        let _ = fh.open_scope(owner, reused, .Paint)?
+        let wrong_phase: Option<ExtError> = try {
+            fh.clipboard_write(owner, std.bytes.of_str("no").view_of())?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert wrong_phase == .Some(.Busy)
+        fh.close_scope(owner)
+
+        // Wake round-trip through real C11 atomic wake table.
+        let wt = fh.wake_token()
+        assert fh.wake(wt) == .Ok
+        assert fh.drain_wake()
+        assert !fh.drain_wake()
+        fh.close()
+    }
+}
+
+test "integration_fair_flush_and_reverse_teardown" {
+    provide { ExtTrampC, zrowui_core_wire.RingCopyC, zrowui_ffi_shims.EventRingC } {
+        let owner = 7u64
+        let st = IntegrationState.new()
+        for i in 0u64..3u64 {
+            let hdr = ModuleHeader {
+                prefix_size: zrowui_abi.EXT_MODULE_SIZE_1_5.to_u32(),
+                abi_major: zrowui_abi.EXT_ABI_MAJOR,
+                abi_minor: zrowui_abi.EXT_ABI_MINOR,
+                prefix_flags: 0u32,
+                prefix_reserved: 0u32,
+                min_host_minor: 0u16,
+                request_protocol_version: 0u32,
+                extension_id: 100u64 + i,
+                ns: "zre_slot",
+                max_watches: 0u32,
+                hook_mask: HOOK_BIT_CREATE | HOOK_BIT_QUIESCE | HOOK_BIT_RELEASE,
+            }
+            let slot = LoadedSlot.new(owner, 1000u64 + i, i, 0u64, move hdr, 0u32, 0u32)
+            let h = slot.ctx.register(owner, 100u64 + i)?
+            slot.handle = h
+            slot.has_handle = true
+            st.slots.push(move slot)
+        }
+
+        let events = zrowui_core_wire.Events.new()
+        let io_backend = IoBackendState.new()
+        assert finish_all(mut st, owner, mut io_backend, events, 12345u64)
+        assert st.teardown.began.len() == 3u64
+        assert st.teardown.began[0] == 2u8 && st.teardown.began[1] == 1u8 && st.teardown.began[2] == 0u8
+        events.close()
+    }
+}

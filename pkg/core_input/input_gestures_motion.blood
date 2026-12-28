@@ -1,0 +1,1074 @@
+namespace zrowui_core_input
+
+// Swipe, Pinch, Rotate recognizers, 2-finger touch gesture feeder, keyboard paths,
+// and per-frame coalesced move report (`core/input_gestures.zig` bottom half, input v50).
+// Single-pass O(depth) `blocksAncestors` checks.
+
+// ---- Swipe recogniser ----
+
+pub fn swipe_arm(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    deepest: Option<u32>,
+    raw: RawInput,
+) {
+    st.swipe.narmed = 0u64
+    st.swipe.nsamples = 0u64
+    let .Some(c0) = deepest else { return }
+    let scope = top_modal(tree, win, root)
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = c0
+    let steps: u32 = 0u32
+    while c != none && steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        if scope is .Some(m) {
+            if !in_scope(tree, root, m, c) { break }
+        }
+        if swipe_config_of(tree, c).is_some() && st.swipe.narmed < PAN_MAX_ARMED {
+            st.swipe.armed[st.swipe.narmed] = handle_of(tree, c)
+            st.swipe.narmed += 1u64
+        }
+        if node_blocks_ancestors(tree, c) { break }
+        if c == root.index { break }
+        c = tree.nodes[c.to_u64()].parent
+        steps += 1u32
+    }
+    if st.swipe.narmed == 0u64 { return }
+    st.swipe.start_x = raw.x
+    st.swipe.start_y = raw.y
+    st.swipe.add_ptr(st.ts_of(raw.timestamp_ns), raw.x, raw.y)
+}
+
+pub fn swipe_move(mut st: InputState, raw: RawInput) {
+    if st.swipe.narmed == 0u64 { return }
+    st.swipe.add_ptr(st.ts_of(raw.timestamp_ns), raw.x, raw.y)
+}
+
+pub fn swipe_pointer_reset(mut st: InputState) {
+    st.swipe.narmed = 0u64
+    st.swipe.nsamples = 0u64
+}
+
+pub fn swipe_wheel_end(mut st: InputState) {
+    st.swipe.nwheel_armed = 0u64
+    st.swipe.nwheel_samples = 0u64
+}
+
+pub fn swipe_abort(mut st: InputState) {
+    swipe_pointer_reset(mut st)
+    swipe_wheel_end(mut st)
+}
+
+fn try_emit_swipe(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    node: u32,
+    dx: f32,
+    dy: f32,
+    vx: f64,
+    vy: f64,
+    source: u32,
+    wx: f32,
+    wy: f32,
+    mods: u32,
+    ts: u64,
+) -> bool {
+    let .Some(cfg) = swipe_config_of(tree, node) else { return false }
+    if source == 1u32 {
+        if !cfg.wheel { return false }
+        if top_modal(tree, win, root) is .Some(modal) {
+            if !in_scope(tree, root, modal, node) { return false }
+        }
+    }
+    let adx = abs_f32(dx)
+    let ady = abs_f32(dy)
+    let dir: u32 = 0u32
+    let dist: f32 = 0.0f32
+    let speed: f64 = 0.0f64
+    if adx >= ady {
+        dir = if dx < 0.0f32 { zrowui_core_wire.SWIPE_DIR_LEFT } else { zrowui_core_wire.SWIPE_DIR_RIGHT }
+        dist = adx
+        speed = if vx < 0.0f64 { -vx } else { vx }
+    } else {
+        dir = if dy < 0.0f32 { zrowui_core_wire.SWIPE_DIR_UP } else { zrowui_core_wire.SWIPE_DIR_DOWN }
+        dist = ady
+        speed = if vy < 0.0f64 { -vy } else { vy }
+    }
+    if (cfg.dirs.to_u32() & dir) == 0u32 {
+        if adx >= ady && ady >= cfg.min_distance {
+            let alt = if dy < 0.0f32 { zrowui_core_wire.SWIPE_DIR_UP } else { zrowui_core_wire.SWIPE_DIR_DOWN }
+            if (cfg.dirs.to_u32() & alt) != 0u32 {
+                dir = alt
+                dist = ady
+                speed = if vy < 0.0f64 { -vy } else { vy }
+            } else {
+                return false
+            }
+        } else if ady > adx && adx >= cfg.min_distance {
+            let alt = if dx < 0.0f32 { zrowui_core_wire.SWIPE_DIR_LEFT } else { zrowui_core_wire.SWIPE_DIR_RIGHT }
+            if (cfg.dirs.to_u32() & alt) != 0u32 {
+                dir = alt
+                dist = adx
+                speed = if vx < 0.0f64 { -vx } else { vx }
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    if dist < cfg.min_distance || speed < cfg.min_velocity.to_f64() {
+        return false
+    }
+    let h = handle_of(tree, node)
+    let lp = match local_point_with_snap(tree, win, root, node, wx, wy, .None) {
+        .Some(p) => p,
+        .None => [wx, wy],
+    }
+    let trans = if dir == zrowui_core_wire.SWIPE_DIR_LEFT || dir == zrowui_core_wire.SWIPE_DIR_RIGHT { dx } else { dy }
+    let ev = zrowui_core_wire.InputSwipe {
+        target_index: h.index,
+        target_generation: h.generation,
+        direction: dir,
+        source: source,
+        x: lp[0],
+        y: lp[1],
+        vx: vx.to_f32(),
+        vy: vy.to_f32(),
+        modifiers: mods,
+        translation: trans,
+        timestamp_lo: (ts & 0xFFFF_FFFFu64).to_u32(),
+        timestamp_hi: (ts >> 32u64).to_u32(),
+    }
+    let bytes = encode_swipe_buf(ev)
+    let _ = emit_critical_accepted(mut st, EVT_SWIPE, bytes[0u64..48u64])
+    true
+}
+
+pub fn swipe_up(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    raw: RawInput,
+) {
+    if st.swipe.narmed == 0u64 { return }
+    let ts = st.ts_of(raw.timestamp_ns)
+    let dx = raw.x - st.swipe.start_x
+    let dy = raw.y - st.swipe.start_y
+    let vel = st.swipe.pointer_lift_velocity(ts, raw.x, raw.y)
+    for idx in 0u64..st.swipe.narmed {
+        let .Some(i) = st.live_index(tree, win, st.swipe.armed[idx]) else { continue }
+        if try_emit_swipe(mut st, tree, win, root, i, dx, dy, vel[0], vel[1], 0u32, raw.x, raw.y, raw.modifiers, ts) {
+            break
+        }
+    }
+    swipe_pointer_reset(mut st)
+}
+
+fn try_emit_pan_swipe(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    target: u32,
+    vel: [f64; 2],
+    ts: u64,
+    mut lift: PanSwipeEnd,
+) -> bool {
+    for i in 0u64..lift.len {
+        if lift.emitted[i] == target { return false }
+    }
+    let src: u32 = if lift.is_wheel { 1u32 } else { 0u32 }
+    if !try_emit_swipe(mut st, tree, win, root, target, lift.travel[0], lift.travel[1], vel[0], vel[1], src, lift.pos[0], lift.pos[1], lift.modifiers, ts) {
+        return false
+    }
+    if lift.len < 8u64 {
+        lift.emitted[lift.len] = target
+        lift.len += 1u64
+    }
+    true
+}
+
+pub fn swipe_check_pan_end(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    pan_node: u32,
+    vel: [f64; 2],
+    ts: u64,
+    mut lift: PanSwipeEnd,
+) {
+    if try_emit_pan_swipe(mut st, tree, win, root, pan_node, vel, ts, mut lift) {
+        return
+    }
+    let count = if lift.is_wheel { st.swipe.nwheel_armed } else { st.swipe.narmed }
+    for idx in 0u64..count {
+        let h = if lift.is_wheel { st.swipe.wheel_armed[idx] } else { st.swipe.armed[idx] }
+        let .Some(i) = st.live_index(tree, win, h) else { continue }
+        if i == pan_node { continue }
+        if are_simultaneous(tree, pan_node, i) || !ancestor_blocked(tree, root, .Some(pan_node), i) {
+            if try_emit_pan_swipe(mut st, tree, win, root, i, vel, ts, mut lift) {
+                break
+            }
+        }
+    }
+}
+
+pub fn swipe_wheel_begin(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    deepest: Option<u32>,
+    x: f32,
+    y: f32,
+) {
+    swipe_wheel_end(mut st)
+    st.swipe.wheel_consuming_momentum = false
+    st.swipe.wheel_dx = 0.0f32
+    st.swipe.wheel_dy = 0.0f32
+    st.swipe.wheel_x = x
+    st.swipe.wheel_y = y
+    let .Some(c0) = deepest else { return }
+    let scope = top_modal(tree, win, root)
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = c0
+    let steps: u32 = 0u32
+    while c != none && steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        if scope is .Some(m) {
+            if !in_scope(tree, root, m, c) { break }
+        }
+        if swipe_config_of(tree, c) is .Some(cfg) {
+            if cfg.wheel && st.swipe.nwheel_armed < PAN_MAX_ARMED {
+                st.swipe.wheel_armed[st.swipe.nwheel_armed] = handle_of(tree, c)
+                st.swipe.nwheel_armed += 1u64
+            }
+        }
+        if node_blocks_ancestors(tree, c) { break }
+        if c == root.index { break }
+        c = tree.nodes[c.to_u64()].parent
+        steps += 1u32
+    }
+}
+
+pub fn swipe_wheel_route(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    mods: u32,
+    phase: u32,
+    momentum: u32,
+    ts: u64,
+) -> bool {
+    if phase == 0u32 && momentum == 0u32 { return false }
+    if momentum != 0u32 {
+        if st.swipe.wheel_consuming_momentum {
+            if momentum == 5u32 || momentum == 6u32 {
+                st.swipe.wheel_consuming_momentum = false
+            }
+            return true
+        }
+        return false
+    }
+    st.swipe.wheel_consuming_momentum = false
+    if phase == 1u32 || st.swipe.nwheel_armed == 0u64 { return false }
+    let stamp = st.ts_of(ts)
+    st.swipe.wheel_dx += -dx
+    st.swipe.wheel_dy += -dy
+    st.swipe.add_wheel(stamp, st.swipe.wheel_dx, st.swipe.wheel_dy)
+    if phase == 5u32 {
+        let vel = pan_velocity_of(st.swipe.wheel_samples[0u64..st.swipe.nwheel_samples])
+        let fired = false
+        for idx in 0u64..st.swipe.nwheel_armed {
+            let .Some(i) = st.live_index(tree, win, st.swipe.wheel_armed[idx]) else { continue }
+            if try_emit_swipe(mut st, tree, win, root, i, st.swipe.wheel_dx, st.swipe.wheel_dy, vel[0], vel[1], 1u32, x, y, mods, stamp) {
+                fired = true
+                break
+            }
+        }
+        swipe_wheel_end(mut st)
+        if fired { st.swipe.wheel_consuming_momentum = true }
+        return fired
+    }
+    if phase == 6u32 {
+        swipe_wheel_end(mut st)
+    }
+    false
+}
+
+// ---- Pinch & Rotate target discovery & key ownership ----
+
+pub fn find_pinch_target(
+    st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    x: f32,
+    y: f32,
+) -> Option<u32> {
+    let top = top_modal(tree, win, root)
+    let hr = hit_scoped(tree, win, root, top, x, y, st.default_continuous, st.scroll_pins.view_of())
+    if hr.blocked { return .None }
+    let .Some(c0) = hr.deepest else { return .None }
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = c0
+    let steps: u32 = 0u32
+    while c != none && steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        if top is .Some(m) {
+            if !in_scope(tree, root, m, c) { break }
+        }
+        if pinch_config_of(tree, c).is_some() { return .Some(c) }
+        if node_blocks_ancestors(tree, c) { break }
+        if c == root.index { break }
+        c = tree.nodes[c.to_u64()].parent
+        steps += 1u32
+    }
+    .None
+}
+
+pub fn inner_pinch_before(
+    st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    x: f32,
+    y: f32,
+    pz_node: u32,
+) -> bool {
+    let .Some(p) = find_pinch_target(st, tree, win, root, x, y) else { return false }
+    if p == pz_node { return false }
+    !are_simultaneous(tree, p, pz_node)
+}
+
+pub fn find_rotate_target(
+    st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    x: f32,
+    y: f32,
+) -> Option<u32> {
+    let top = top_modal(tree, win, root)
+    let hr = hit_scoped(tree, win, root, top, x, y, st.default_continuous, st.scroll_pins.view_of())
+    if hr.blocked { return .None }
+    let .Some(c0) = hr.deepest else { return .None }
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = c0
+    let steps: u32 = 0u32
+    while c != none && steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        if top is .Some(m) {
+            if !in_scope(tree, root, m, c) { break }
+        }
+        if rotate_config_of(tree, c).is_some() { return .Some(c) }
+        if node_blocks_ancestors(tree, c) { break }
+        if c == root.index { break }
+        c = tree.nodes[c.to_u64()].parent
+        steps += 1u32
+    }
+    .None
+}
+
+pub fn owns_gesture_key(st: InputState, code: u32) -> bool {
+    (st.has_gesture_key[0] && st.gesture_keys[0] == code)
+        || (st.has_gesture_key[1] && st.gesture_keys[1] == code)
+}
+
+pub fn accept_gesture_key_up(mut st: InputState, code: u32, ts: u64, mods: u32) -> Option<GestureKind> {
+    for i in 0u64..2u64 {
+        if !st.has_gesture_key[i] || st.gesture_keys[i] != code { continue }
+        st.has_gesture_key[i] = false
+        let is_pinch = i == 0u64
+        let active = if is_pinch {
+            st.pinch.active && st.pinch.source == zrowui_core_wire.PINCH_SOURCE_KEY
+        } else {
+            st.rotate.active && st.rotate.source == zrowui_core_wire.PINCH_SOURCE_KEY
+        }
+        if !active { return .None }
+        st.has_gesture_end[i] = true
+        st.gesture_ends[i] = GestureTerminal { ts: ts, mods: mods }
+        return .Some(if is_pinch { .Pinch } else { .Rotate })
+    }
+    .None
+}
+
+pub fn accept_trackpad_end(mut st: InputState, kind: GestureKind, ts: u64, mods: u32) -> bool {
+    let i = if kind is .Pinch { 0u64 } else { 1u64 }
+    if st.has_gesture_end[i] { return false }
+    let active = if kind is .Pinch {
+        st.pinch.active && st.pinch.source == zrowui_core_wire.PINCH_SOURCE_TRACKPAD
+    } else {
+        st.rotate.active && st.rotate.source == zrowui_core_wire.PINCH_SOURCE_TRACKPAD
+    }
+    if !active { return false }
+    st.has_gesture_end[i] = true
+    st.gesture_ends[i] = GestureTerminal { ts: ts, mods: mods }
+    true
+}
+
+pub fn settle_gesture_end(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    kind: GestureKind,
+    release: bool,
+) {
+    let i = if kind is .Pinch { 0u64 } else { 1u64 }
+    if !st.has_gesture_end[i] { return }
+    let end = st.gesture_ends[i]
+    let ts = st.ts_of(end.ts)
+    match kind {
+        .Pinch => pinch_finish(mut st, tree, win, st.root, ts, release, end.mods, false),
+        .Rotate => rotate_finish(mut st, tree, win, st.root, ts, release, end.mods, false),
+    }
+}
+
+fn build_pinch_payload(st: PinchState, phase: u32, vel: f64, mods: u32, flags: u32, ts: u64) -> zrowui_core_wire.InputPinch {
+    zrowui_core_wire.InputPinch {
+        target_index: st.node.index,
+        target_generation: st.node.generation,
+        phase: phase,
+        source: st.source,
+        scale: st.shown_scale.to_f32(),
+        velocity: vel.to_f32(),
+        focal_x: st.focal_local[0],
+        focal_y: st.focal_local[1],
+        window_x: st.window_pos[0],
+        window_y: st.window_pos[1],
+        modifiers: mods,
+        flags: flags,
+        timestamp_lo: (ts & 0xFFFF_FFFFu64).to_u32(),
+        timestamp_hi: (ts >> 32u64).to_u32(),
+    }
+}
+
+fn active_pinch_config(
+    st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+) -> Option<PinchCfg> {
+    let .Some(node) = st.live_index(tree, win, st.pinch.node) else { return .None }
+    let .Some(cfg) = pinch_config_of(tree, node) else { return .None }
+    if cfg.scale_opt() == st.pinch.cfg.scale_opt()
+        && cfg.focal_x_opt() == st.pinch.cfg.focal_x_opt()
+        && cfg.focal_y_opt() == st.pinch.cfg.focal_y_opt()
+    {
+        .Some(cfg)
+    } else {
+        .None
+    }
+}
+
+fn apply_pinch_delta(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    x: f32,
+    y: f32,
+    mag: f32,
+    mods: u32,
+    ts: u64,
+) {
+    let factor = 1.0f64 + mag.to_f64()
+    if factor <= 0.0f64 || !std.f64.is_finite(factor) { return }
+    let .Some(cfg) = active_pinch_config(st, tree, win) else { return }
+    st.pinch.cfg = cfg
+    let next_raw = st.pinch.raw_scale * factor
+    st.pinch.raw_scale = if next_raw < 1e-4f64 { 1e-4f64 } else { next_raw }
+    st.pinch.shown_scale = pinch_apply_rubber_band(st.pinch.raw_scale, cfg.bounds[0].to_f64(), cfg.bounds[1].to_f64(), cfg.rubber.to_f64())
+    st.pinch.window_pos = [x, y]
+    st.pinch.focal_local = match local_point_with_snap(tree, win, root, st.pinch.node.index, x, y, .None) {
+        .Some(p) => p,
+        .None => [x, y],
+    }
+    st.pinch.add_sample(ts, st.pinch.shown_scale)
+    let vel = st.pinch.velocity()
+    if st.has_motion_graph {
+        pinch_write_values(mut st.motion, cfg, st.pinch.shown_scale, vel, st.pinch.focal_local)
+    }
+    if st.pinch.has_start_seq && cfg.move_events {
+        st.pinch.has_pending_move = true
+        st.pinch.pending_move = build_pinch_payload(st.pinch, zrowui_abi.INPUT_PAN_PHASE_MOVE, vel, mods, 0u32, ts)
+    } else {
+        st.pinch.has_pending_move = false
+    }
+    st.bars_changed = true
+}
+
+fn pinch_finish(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    ts: u64,
+    release: bool,
+    mods: u32,
+    closing: bool,
+) {
+    st.has_gesture_end[0] = false
+    if !st.pinch.active { return }
+    let _ = root
+    let current: Option<PinchCfg> = if release { active_pinch_config(st, tree, win) } else { .None }
+    let ended = st.pinch
+    st.pinch = PinchState.new()
+    let cfg = match current { .Some(c) => c, .None => ended.cfg }
+    let vel = ended.velocity()
+    if ended.nsamples > 0u64 && ts > ended.samples[ended.nsamples - 1u64].t + PAN_VELOCITY_WINDOW_NS {
+        vel = 0.0f64
+    }
+    if st.has_motion_graph {
+        if pan_shown_of(st.motion, ended.cfg.scale_opt()) is .Some(v) {
+            ended.shown_scale = v
+        }
+        if current.is_some() {
+            pinch_release_scale(mut st.motion, cfg, ended.shown_scale, vel, st.reduced_motion)
+        } else {
+            pinch_hold(mut st.motion, ended.cfg, false)
+        }
+    }
+    if ended.has_pending_move && !closing && cfg.move_events {
+        let pm_bytes = encode_pinch_buf(ended.pending_move)
+        let _ = emit_critical_accepted(mut st, EVT_PINCH, pm_bytes[0u64..56u64])
+    }
+    if ended.has_start_seq {
+        let flags = if current.is_none() { zrowui_core_wire.PINCH_FLAG_CANCELLED } else { 0u32 }
+        let ev = build_pinch_payload(ended, zrowui_abi.INPUT_PAN_PHASE_END, vel, mods, flags, ts)
+        let bytes = encode_pinch_buf(ev)
+        emit_gesture_end(mut st, ended.start_seq, EVT_PINCH, bytes[0u64..56u64], closing)
+    }
+    st.bars_changed = true
+}
+
+pub fn pinch_step(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    x: f32,
+    y: f32,
+    magnification: f32,
+    mods: u32,
+    phase: u32,
+    source: u32,
+    ts_in: u64,
+) -> bool {
+    let ts = st.ts_of(ts_in)
+    if phase == 1u32 || st.has_gesture_end[0] { return false }
+    let single = phase == 0u32 && source == zrowui_core_wire.PINCH_SOURCE_TRACKPAD && !st.displaced_trackpad[0] && !st.pinch.active
+    if phase == 0u32 && !single { return false }
+    if phase != 2u32 && !single && (!st.pinch.active || source != st.pinch.source) { return false }
+    if phase == 2u32 || single {
+        if source == zrowui_core_wire.PINCH_SOURCE_TRACKPAD && phase == 2u32 {
+            st.displaced_trackpad[0] = false
+        }
+        let .Some(target) = find_pinch_target(st, tree, win, root, x, y) else { return false }
+        let .Some(cfg) = pinch_config_of(tree, target) else { return false }
+        if st.pinch.active {
+            if st.pinch.source == zrowui_core_wire.PINCH_SOURCE_TRACKPAD {
+                st.displaced_trackpad[0] = true
+            }
+            pinch_finish(mut st, tree, win, root, ts, false, mods, false)
+        }
+        let handles: [Option<zrowui_core_anim.Handle>; 3] = [cfg.scale_opt(), cfg.focal_x_opt(), cfg.focal_y_opt()]
+        if !gesture_sources_available(st.has_motion_graph, st.motion, handles) { return false }
+        let h = handle_of(tree, target)
+        let local = match local_point_with_snap(tree, win, root, target, x, y, .None) {
+            .Some(p) => p,
+            .None => [x, y],
+        }
+        let ps = PinchState.new()
+        ps.active = true
+        ps.node = h
+        ps.cfg = cfg
+        ps.source = source
+        if source == zrowui_core_wire.PINCH_SOURCE_TRACKPAD { st.displaced_trackpad[0] = false }
+        ps.focal_local = local
+        ps.window_pos = [x, y]
+        ps.raw_scale = if st.has_motion_graph { pan_shown_of(st.motion, cfg.scale_opt()) ?? 1.0f64 } else { 1.0f64 }
+        ps.shown_scale = ps.raw_scale
+        if st.has_motion_graph { pinch_hold(mut st.motion, cfg, true) }
+        ps.add_sample(ts, ps.shown_scale)
+        st.pinch = ps
+        if cfg.events {
+            let ev = build_pinch_payload(st.pinch, zrowui_abi.INPUT_PAN_PHASE_START, 0.0f64, mods, 0u32, ts)
+            let bytes = encode_pinch_buf(ev)
+            if emit_gesture_start(mut st, EVT_PINCH, bytes[0u64..56u64]) is .Some(seq) {
+                st.pinch.has_start_seq = true
+                st.pinch.start_seq = seq
+            }
+        }
+        if magnification != 0.0f32 {
+            apply_pinch_delta(mut st, tree, win, root, x, y, magnification, mods, ts)
+        }
+        if single {
+            pinch_finish(mut st, tree, win, root, ts, true, mods, false)
+        }
+        return true
+    }
+    if active_pinch_config(st, tree, win).is_none() {
+        if source == zrowui_core_wire.PINCH_SOURCE_TRACKPAD && phase != 5u32 && phase != 6u32 {
+            st.displaced_trackpad[0] = true
+        }
+        pinch_finish(mut st, tree, win, root, ts, false, mods, false)
+        return false
+    }
+    if phase == 5u32 || phase == 6u32 {
+        if source == zrowui_core_wire.PINCH_SOURCE_TRACKPAD {
+            st.displaced_trackpad[0] = false
+        }
+        if magnification != 0.0f32 && phase == 5u32 {
+            apply_pinch_delta(mut st, tree, win, root, x, y, magnification, mods, ts)
+        }
+        pinch_finish(mut st, tree, win, root, ts, phase == 5u32, mods, false)
+        return true
+    }
+    apply_pinch_delta(mut st, tree, win, root, x, y, magnification, mods, ts)
+    true
+}
+
+fn build_rotate_payload(st: RotateState, phase: u32, vel: f64, mods: u32, flags: u32, ts: u64) -> zrowui_core_wire.InputRotate {
+    zrowui_core_wire.InputRotate {
+        target_index: st.node.index,
+        target_generation: st.node.generation,
+        phase: phase,
+        source: st.source,
+        rotation: st.rot.to_f32(),
+        velocity: vel.to_f32(),
+        focal_x: st.focal_local[0],
+        focal_y: st.focal_local[1],
+        modifiers: mods,
+        flags: flags,
+        timestamp_lo: (ts & 0xFFFF_FFFFu64).to_u32(),
+        timestamp_hi: (ts >> 32u64).to_u32(),
+    }
+}
+
+fn active_rotate_config(
+    st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+) -> Option<RotateCfg> {
+    let .Some(node) = st.live_index(tree, win, st.rotate.node) else { return .None }
+    let .Some(cfg) = rotate_config_of(tree, node) else { return .None }
+    if cfg.rotation_opt() == st.rotate.cfg.rotation_opt() { .Some(cfg) } else { .None }
+}
+
+fn apply_rotate_delta(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    x: f32,
+    y: f32,
+    delta_rad: f32,
+    mods: u32,
+    ts: u64,
+) {
+    if !std.f32.is_finite(delta_rad) { return }
+    let .Some(cfg) = active_rotate_config(st, tree, win) else { return }
+    st.rotate.cfg = cfg
+    st.rotate.rot += delta_rad.to_f64()
+    st.rotate.focal_local = match local_point_with_snap(tree, win, root, st.rotate.node.index, x, y, .None) {
+        .Some(p) => p,
+        .None => [x, y],
+    }
+    st.rotate.add_sample(ts, st.rotate.rot)
+    let vel = st.rotate.velocity()
+    if st.has_motion_graph {
+        rotate_write_value(mut st.motion, cfg, st.rotate.rot, vel)
+    }
+    if st.rotate.has_start_seq && cfg.move_events {
+        st.rotate.has_pending_move = true
+        st.rotate.pending_move = build_rotate_payload(st.rotate, zrowui_abi.INPUT_PAN_PHASE_MOVE, vel, mods, 0u32, ts)
+    } else {
+        st.rotate.has_pending_move = false
+    }
+    st.bars_changed = true
+}
+
+fn rotate_finish(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    ts: u64,
+    release: bool,
+    mods: u32,
+    closing: bool,
+) {
+    st.has_gesture_end[1] = false
+    if !st.rotate.active { return }
+    let _ = root
+    let current: Option<RotateCfg> = if release { active_rotate_config(st, tree, win) } else { .None }
+    let ended = st.rotate
+    st.rotate = RotateState.new()
+    let cfg = match current { .Some(c) => c, .None => ended.cfg }
+    let vel = ended.velocity()
+    if ended.nsamples > 0u64 && ts > ended.samples[ended.nsamples - 1u64].t + PAN_VELOCITY_WINDOW_NS {
+        vel = 0.0f64
+    }
+    if st.has_motion_graph {
+        if pan_shown_of(st.motion, ended.cfg.rotation_opt()) is .Some(v) {
+            ended.rot = v
+        }
+        if current.is_some() {
+            rotate_release(mut st.motion, cfg, ended.rot, vel, st.reduced_motion)
+        } else {
+            rotate_hold(mut st.motion, ended.cfg, false)
+        }
+    }
+    if ended.has_pending_move && !closing && cfg.move_events {
+        let pm_bytes = encode_rotate_buf(ended.pending_move)
+        let _ = emit_critical_accepted(mut st, EVT_ROTATE, pm_bytes[0u64..48u64])
+    }
+    if ended.has_start_seq {
+        let flags = if current.is_none() { zrowui_core_wire.PINCH_FLAG_CANCELLED } else { 0u32 }
+        let ev = build_rotate_payload(ended, zrowui_abi.INPUT_PAN_PHASE_END, vel, mods, flags, ts)
+        let bytes = encode_rotate_buf(ev)
+        emit_gesture_end(mut st, ended.start_seq, EVT_ROTATE, bytes[0u64..48u64], closing)
+    }
+    st.bars_changed = true
+}
+
+pub fn rotate_step(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    x: f32,
+    y: f32,
+    delta_rad: f32,
+    mods: u32,
+    phase: u32,
+    source: u32,
+    ts_in: u64,
+) -> bool {
+    let ts = st.ts_of(ts_in)
+    if phase == 1u32 || st.has_gesture_end[1] { return false }
+    let single = phase == 0u32 && source == zrowui_core_wire.PINCH_SOURCE_TRACKPAD && !st.displaced_trackpad[1] && !st.rotate.active
+    if phase == 0u32 && !single { return false }
+    if phase != 2u32 && !single && (!st.rotate.active || source != st.rotate.source) { return false }
+    if phase == 2u32 || single {
+        if source == zrowui_core_wire.PINCH_SOURCE_TRACKPAD && phase == 2u32 {
+            st.displaced_trackpad[1] = false
+        }
+        let .Some(target) = find_rotate_target(st, tree, win, root, x, y) else { return false }
+        let .Some(cfg) = rotate_config_of(tree, target) else { return false }
+        if st.rotate.active {
+            if st.rotate.source == zrowui_core_wire.PINCH_SOURCE_TRACKPAD {
+                st.displaced_trackpad[1] = true
+            }
+            rotate_finish(mut st, tree, win, root, ts, false, mods, false)
+        }
+        let handles: [Option<zrowui_core_anim.Handle>; 1] = [cfg.rotation_opt()]
+        if !gesture_sources_available(st.has_motion_graph, st.motion, handles) { return false }
+        let h = handle_of(tree, target)
+        let local = match local_point_with_snap(tree, win, root, target, x, y, .None) {
+            .Some(p) => p,
+            .None => [x, y],
+        }
+        let rs = RotateState.new()
+        rs.active = true
+        rs.node = h
+        rs.cfg = cfg
+        rs.source = source
+        if source == zrowui_core_wire.PINCH_SOURCE_TRACKPAD { st.displaced_trackpad[1] = false }
+        rs.focal_local = local
+        rs.rot = if st.has_motion_graph { pan_shown_of(st.motion, cfg.rotation_opt()) ?? 0.0f64 } else { 0.0f64 }
+        if st.has_motion_graph { rotate_hold(mut st.motion, cfg, true) }
+        rs.add_sample(ts, rs.rot)
+        st.rotate = rs
+        if cfg.events {
+            let ev = build_rotate_payload(st.rotate, zrowui_abi.INPUT_PAN_PHASE_START, 0.0f64, mods, 0u32, ts)
+            let bytes = encode_rotate_buf(ev)
+            if emit_gesture_start(mut st, EVT_ROTATE, bytes[0u64..48u64]) is .Some(seq) {
+                st.rotate.has_start_seq = true
+                st.rotate.start_seq = seq
+            }
+        }
+        if delta_rad != 0.0f32 {
+            apply_rotate_delta(mut st, tree, win, root, x, y, delta_rad, mods, ts)
+        }
+        if single {
+            rotate_finish(mut st, tree, win, root, ts, true, mods, false)
+        }
+        return true
+    }
+    if active_rotate_config(st, tree, win).is_none() {
+        if source == zrowui_core_wire.PINCH_SOURCE_TRACKPAD && phase != 5u32 && phase != 6u32 {
+            st.displaced_trackpad[1] = true
+        }
+        rotate_finish(mut st, tree, win, root, ts, false, mods, false)
+        return false
+    }
+    if phase == 5u32 || phase == 6u32 {
+        if source == zrowui_core_wire.PINCH_SOURCE_TRACKPAD {
+            st.displaced_trackpad[1] = false
+        }
+        if delta_rad != 0.0f32 && phase == 5u32 {
+            apply_rotate_delta(mut st, tree, win, root, x, y, delta_rad, mods, ts)
+        }
+        rotate_finish(mut st, tree, win, root, ts, phase == 5u32, mods, false)
+        return true
+    }
+    apply_rotate_delta(mut st, tree, win, root, x, y, delta_rad, mods, ts)
+    true
+}
+
+pub fn gesture_touch_begin(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    mx: f32,
+    my: f32,
+    mods: u32,
+    ts: u64,
+) {
+    if !tree.is_live(st.root) { return }
+    let root = st.root
+    let _ = pinch_step(mut st, tree, win, root, mx, my, 0.0f32, mods, 2u32, zrowui_core_wire.PINCH_SOURCE_TOUCH, ts)
+    let _ = rotate_step(mut st, tree, win, root, mx, my, 0.0f32, mods, 2u32, zrowui_core_wire.PINCH_SOURCE_TOUCH, ts)
+}
+
+pub fn gesture_touch_update(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    mx: f32,
+    my: f32,
+    mag: f32,
+    drot: f32,
+    mods: u32,
+    ts: u64,
+) {
+    if !tree.is_live(st.root) { return }
+    let root = st.root
+    if st.pinch.active && st.pinch.source == zrowui_core_wire.PINCH_SOURCE_TOUCH {
+        let _ = pinch_step(mut st, tree, win, root, mx, my, mag, mods, 3u32, zrowui_core_wire.PINCH_SOURCE_TOUCH, ts)
+    }
+    if st.rotate.active && st.rotate.source == zrowui_core_wire.PINCH_SOURCE_TOUCH {
+        let _ = rotate_step(mut st, tree, win, root, mx, my, drot, mods, 3u32, zrowui_core_wire.PINCH_SOURCE_TOUCH, ts)
+    }
+}
+
+pub fn gesture_touch_end(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    cancelled: bool,
+    mx: f32,
+    my: f32,
+    mods: u32,
+    ts: u64,
+) {
+    if !tree.is_live(st.root) { return }
+    let root = st.root
+    let ph = if cancelled { 6u32 } else { 5u32 }
+    if st.pinch.active && st.pinch.source == zrowui_core_wire.PINCH_SOURCE_TOUCH {
+        let _ = pinch_step(mut st, tree, win, root, mx, my, 0.0f32, mods, ph, zrowui_core_wire.PINCH_SOURCE_TOUCH, ts)
+    }
+    if st.rotate.active && st.rotate.source == zrowui_core_wire.PINCH_SOURCE_TOUCH {
+        let _ = rotate_step(mut st, tree, win, root, mx, my, 0.0f32, mods, ph, zrowui_core_wire.PINCH_SOURCE_TOUCH, ts)
+    }
+}
+
+pub fn pinch_abort(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    ts: u64,
+) {
+    if st.pinch.active && st.pinch.source == zrowui_core_wire.PINCH_SOURCE_TRACKPAD && !st.has_gesture_end[0] {
+        st.displaced_trackpad[0] = true
+    }
+    if st.pinch.active {
+        pinch_finish(mut st, tree, win, root, ts, false, st.modifiers, false)
+    }
+}
+
+pub fn rotate_abort(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    ts: u64,
+) {
+    if st.rotate.active && st.rotate.source == zrowui_core_wire.PINCH_SOURCE_TRACKPAD && !st.has_gesture_end[1] {
+        st.displaced_trackpad[1] = true
+    }
+    if st.rotate.active {
+        rotate_finish(mut st, tree, win, root, ts, false, st.modifiers, false)
+    }
+}
+
+pub fn retire_pinch_and_rotate(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    ts: u64,
+) {
+    pinch_finish(mut st, tree, win, st.root, ts, false, st.modifiers, true)
+    rotate_finish(mut st, tree, win, st.root, ts, false, st.modifiers, true)
+}
+
+pub fn pinch_key(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    raw: RawInput,
+) -> bool {
+    let ts = st.ts_of(raw.timestamp_ns)
+    if raw.no_keycode || !(raw.kind is .KeyDown) { return false }
+    let owned = st.has_gesture_key[0] && st.gesture_keys[0] == raw.keycode
+    if !owned && (st.has_gesture_key[0] || raw.repeat || owns_gesture_key(st, raw.keycode) || held_index(st, raw.keycode).is_some()) {
+        return false
+    }
+    if owned && (!st.pinch.active || st.pinch.source != zrowui_core_wire.PINCH_SOURCE_KEY) { return true }
+    if owned && st.live_index(tree, win, st.focus) != st.live_index(tree, win, st.pinch.node) { return true }
+    let non_shift = zrowui_core_wire.INPUT_MOD_CONTROL | zrowui_core_wire.INPUT_MOD_ALT | zrowui_core_wire.INPUT_MOD_META
+    if (raw.modifiers & non_shift) != 0u32 { return owned }
+    let .Some(f) = st.live_index(tree, win, st.focus) else { return owned }
+    let .Some(cfg) = pinch_config_of(tree, f) else { return owned }
+    if !cfg.keys { return owned }
+    let mult: f64 = if key_bytes_eq(raw.key, raw.key_len, "+") || key_bytes_eq(raw.key, raw.key_len, "=") {
+        1.25f64
+    } else if key_bytes_eq(raw.key, raw.key_len, "-") || key_bytes_eq(raw.key, raw.key_len, "_") {
+        0.8f64
+    } else if key_bytes_eq(raw.key, raw.key_len, "0") {
+        0.0f64
+    } else {
+        return owned
+    }
+    let r = match rect_of(tree, win, f) { .Some(rr) => rr, .None => zrowui_core_wire.Rect.zero() }
+    let cx = r.x + r.w * 0.5f32
+    let cy = r.y + r.h * 0.5f32
+    if !owned {
+        let mag = if mult == 0.0f64 {
+            let cur = if st.has_motion_graph { pan_shown_of(st.motion, cfg.scale_opt()) ?? 1.0f64 } else { 1.0f64 }
+            let target = std.num.clamp(1.0f64, cfg.bounds[0].to_f64(), cfg.bounds[1].to_f64())
+            (target / std.f64.max(cur, 1e-4f64) - 1.0f64).to_f32()
+        } else {
+            (mult - 1.0f64).to_f32()
+        }
+        if !pinch_step(mut st, tree, win, root, cx, cy, mag, raw.modifiers, 2u32, zrowui_core_wire.PINCH_SOURCE_KEY, ts) {
+            return false
+        }
+        st.has_gesture_key[0] = true
+        st.gesture_keys[0] = raw.keycode
+        return true
+    }
+    let mag = if mult == 0.0f64 {
+        let target = std.num.clamp(1.0f64, cfg.bounds[0].to_f64(), cfg.bounds[1].to_f64())
+        (target / std.f64.max(st.pinch.raw_scale, 1e-4f64) - 1.0f64).to_f32()
+    } else {
+        (mult - 1.0f64).to_f32()
+    }
+    let _ = pinch_step(mut st, tree, win, root, cx, cy, mag, raw.modifiers, 3u32, zrowui_core_wire.PINCH_SOURCE_KEY, ts)
+    true
+}
+
+pub fn rotate_key(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    raw: RawInput,
+) -> bool {
+    let ts = st.ts_of(raw.timestamp_ns)
+    if raw.no_keycode || !(raw.kind is .KeyDown) { return false }
+    let owned = st.has_gesture_key[1] && st.gesture_keys[1] == raw.keycode
+    if !owned && (st.has_gesture_key[1] || raw.repeat || owns_gesture_key(st, raw.keycode) || held_index(st, raw.keycode).is_some()) {
+        return false
+    }
+    if owned && (!st.rotate.active || st.rotate.source != zrowui_core_wire.PINCH_SOURCE_KEY) { return true }
+    if owned && st.live_index(tree, win, st.focus) != st.live_index(tree, win, st.rotate.node) { return true }
+    let non_shift = zrowui_core_wire.INPUT_MOD_CONTROL | zrowui_core_wire.INPUT_MOD_ALT | zrowui_core_wire.INPUT_MOD_META
+    if (raw.modifiers & non_shift) != 0u32 { return owned }
+    let .Some(f) = st.live_index(tree, win, st.focus) else { return owned }
+    let .Some(cfg) = rotate_config_of(tree, f) else { return owned }
+    if !cfg.keys { return owned }
+    let sign: f32 = if key_bytes_eq(raw.key, raw.key_len, "]") {
+        1.0f32
+    } else if key_bytes_eq(raw.key, raw.key_len, "[") {
+        -1.0f32
+    } else {
+        return owned
+    }
+    let mult = if (raw.modifiers & zrowui_core_wire.INPUT_MOD_SHIFT) != 0u32 { 4.0f32 } else { 1.0f32 }
+    let step = cfg.key_step * sign * mult
+    let r = match rect_of(tree, win, f) { .Some(rr) => rr, .None => zrowui_core_wire.Rect.zero() }
+    let cx = r.x + r.w * 0.5f32
+    let cy = r.y + r.h * 0.5f32
+    if owned {
+        let _ = rotate_step(mut st, tree, win, root, cx, cy, step, raw.modifiers, 3u32, zrowui_core_wire.PINCH_SOURCE_KEY, ts)
+        return true
+    }
+    if !rotate_step(mut st, tree, win, root, cx, cy, step, raw.modifiers, 2u32, zrowui_core_wire.PINCH_SOURCE_KEY, ts) {
+        return false
+    }
+    st.has_gesture_key[1] = true
+    st.gesture_keys[1] = raw.keycode
+    true
+}
+
+/// Flushes per-frame coalesced move events for pan, pinch, and rotate (`<= 1` event/frame each).
+pub fn gesture_report(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+) -> bool {
+    let owed = pan_report(mut st, tree, win)
+    if !tree.is_live(st.root) { return owed }
+    if st.pinch.active && st.pinch.has_pending_move {
+        if st.live_index(tree, win, st.pinch.node).is_none() {
+            st.pinch.has_pending_move = false
+        } else if st.stopped || !st.pending.is_empty() {
+            owed = true
+        } else {
+            let bytes = encode_pinch_buf(st.pinch.pending_move)
+            if st.events.emit_critical(EVT_PINCH, bytes[0u64..56u64]).is_some() {
+                st.stats.events_emitted += 1u32
+                st.pinch.has_pending_move = false
+            } else {
+                owed = true
+            }
+        }
+    }
+    if st.rotate.active && st.rotate.has_pending_move {
+        if st.live_index(tree, win, st.rotate.node).is_none() {
+            st.rotate.has_pending_move = false
+        } else if st.stopped || !st.pending.is_empty() {
+            owed = true
+        } else {
+            let bytes = encode_rotate_buf(st.rotate.pending_move)
+            if st.events.emit_critical(EVT_ROTATE, bytes[0u64..48u64]).is_some() {
+                st.stats.events_emitted += 1u32
+                st.rotate.has_pending_move = false
+            } else {
+                owed = true
+            }
+        }
+    }
+    owed
+}
+
+pub fn has_gesture_moves(st: InputState) -> bool {
+    if st.pinch.active && st.pinch.has_pending_move { return true }
+    if st.rotate.active && st.rotate.has_pending_move { return true }
+    for i in 0u64..PAN_MAX_SLOTS {
+        if st.pan.slots[i].active && st.pan.slots[i].has_pending_move { return true }
+    }
+    false
+}

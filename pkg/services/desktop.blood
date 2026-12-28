@@ -1,0 +1,536 @@
+namespace zrowui_services
+
+// Desktop settings state encapsulated in `DesktopStore` (LX12a, `services/desktop.zig`).
+// Replaces all 4 mutable globals (`mutex`, `state`, `fonts_epoch_now`, `reduce_motion`) with
+// `Shared<Mutex<DesktopState>>` and lock-free `Shared<Atomic<...>>` mirrors.
+
+pub const DESKTOP_MAX_FONT_FAMILY: u64 = 128u64
+pub const DESKTOP_MAX_TEXT_SIZE: f32 = 1024.0f32
+pub const DESKTOP_MAX_TOKEN: u64 = 512u64
+pub const DESKTOP_MAX_LAYOUT: u64 = 128u64
+pub const DESKTOP_MAX_CURSOR_THEME: u64 = 64u64
+pub const DESKTOP_MAX_CURSOR_SIZE: u32 = 256u32
+pub const DESKTOP_MAX_DOUBLE_CLICK_MS: u32 = 5000u32
+
+@derive(Copy, Eq, Show)
+pub enum DesktopSource {
+    None,
+    Portal,
+    GtkTheme,
+}
+
+pub fn DesktopSource.as_str(s: DesktopSource) -> str {
+    match s {
+        .None => "none",
+        .Portal => "portal",
+        .GtkTheme => "gtk_theme",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TokenOrigin {
+    None,
+    Launch,
+    Activate,
+    Open,
+    CommandLine,
+    Action,
+    Notification,
+}
+
+pub fn TokenOrigin.as_str(o: TokenOrigin) -> str {
+    match o {
+        .None => "none",
+        .Launch => "launch",
+        .Activate => "activate",
+        .Open => "open",
+        .CommandLine => "command_line",
+        .Action => "action",
+        .Notification => "notification",
+    }
+}
+
+@derive(Eq, Show)
+pub struct DesktopFont {
+    pub family: str
+    pub size: f32
+    pub size_px: bool
+    pub weight: u16
+    pub italic: bool
+}
+
+pub fn DesktopFont.clone_val(f: DesktopFont) -> DesktopFont {
+    DesktopFont {
+        family: f.family.clone(),
+        size: f.size,
+        size_px: f.size_px,
+        weight: f.weight,
+        italic: f.italic,
+    }
+}
+
+/// Converts Pango points (1/72 in at 96 dpi) or CSS px to layout text size, or `.None`.
+pub fn DesktopFont.text_size(f: DesktopFont) -> Option<f32> {
+    if f.size <= 0.0f32 {
+        return .None
+    }
+    let v = if f.size_px { f.size } else { f.size * (96.0f32 / 72.0f32) }
+    if v <= DESKTOP_MAX_TEXT_SIZE { .Some(v) } else { .None }
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct A11yStats {
+    pub enabled: bool
+    pub registered_objects: u32
+    pub diff_checks: u64
+    pub events_emitted: u64
+    pub announcements_emitted: u64
+    pub actions_accepted: u64
+    pub actions_refused: u64
+}
+
+pub struct DesktopState {
+    pub source: DesktopSource
+    pub ui_font: Option<DesktopFont>
+    pub monospace_font: Option<DesktopFont>
+    pub primary_paste: Option<bool>
+    pub button_layout: str
+    pub token: str
+    pub token_origin: TokenOrigin
+    pub fonts_epoch: u32
+    pub cursor_theme: str
+    pub cursor_size: u32
+    pub double_click_ms: u32
+    pub a11y: A11yStats
+}
+
+pub fn DesktopState.new() -> DesktopState {
+    DesktopState {
+        source: .None,
+        ui_font: .None,
+        monospace_font: .None,
+        primary_paste: .None,
+        button_layout: "",
+        token: "",
+        token_origin: .None,
+        fonts_epoch: 0u32,
+        cursor_theme: "",
+        cursor_size: 0u32,
+        double_click_ms: 0u32,
+        a11y: A11yStats {
+            enabled: false,
+            registered_objects: 0u32,
+            diff_checks: 0u64,
+            events_emitted: 0u64,
+            announcements_emitted: 0u64,
+            actions_accepted: 0u64,
+            actions_refused: 0u64,
+        },
+    }
+}
+
+pub fn DesktopState.clone_snapshot(s: DesktopState) -> DesktopState {
+    let ui_f: Option<DesktopFont> = match s.ui_font {
+        .Some(f) => Option.Some(f.clone_val()),
+        .None => Option.None,
+    }
+    let mono_f: Option<DesktopFont> = match s.monospace_font {
+        .Some(f) => Option.Some(f.clone_val()),
+        .None => Option.None,
+    }
+    DesktopState {
+        source: s.source,
+        ui_font: ui_f,
+        monospace_font: mono_f,
+        primary_paste: s.primary_paste,
+        button_layout: s.button_layout.clone(),
+        token: s.token.clone(),
+        token_origin: s.token_origin,
+        fonts_epoch: s.fonts_epoch,
+        cursor_theme: s.cursor_theme.clone(),
+        cursor_size: s.cursor_size,
+        double_click_ms: s.double_click_ms,
+        a11y: s.a11y,
+    }
+}
+
+fn desktop_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn desktop_eq_ci(a: [u8], b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if desktop_ascii_lower(a[i]) != desktop_ascii_lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+fn desktop_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+fn desktop_trim_bytes(b: [u8]) -> [u8] {
+    let lo: u64 = 0u64
+    let hi: u64 = b.len()
+    while lo < hi && desktop_is_ws(b[lo]) { lo += 1u64 }
+    while hi > lo && desktop_is_ws(b[hi - 1u64]) { hi -= 1u64 }
+    b[lo..hi]
+}
+
+fn desktop_trim_end(b: [u8]) -> [u8] {
+    let hi: u64 = b.len()
+    while hi > 0u64 && desktop_is_ws(b[hi - 1u64]) { hi -= 1u64 }
+    b[0u64..hi]
+}
+
+fn desktop_find_byte(b: [u8], needle: u8) -> Option<u64> {
+    for i in 0u64..b.len() {
+        if b[i] == needle { return .Some(i) }
+    }
+    .None
+}
+
+fn desktop_rfind_byte(b: [u8], needle: u8) -> Option<u64> {
+    let i = b.len()
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == needle { return .Some(i) }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+struct StyleWordMatch {
+    has_weight: bool
+    weight: u16
+    italic: bool
+}
+
+fn desktop_style_word(tok: [u8]) -> Option<StyleWordMatch> {
+    if desktop_eq_ci(tok, "thin") { return .Some(StyleWordMatch { has_weight: true, weight: 100u16, italic: false }) }
+    if desktop_eq_ci(tok, "ultra-light") || desktop_eq_ci(tok, "extra-light") { return .Some(StyleWordMatch { has_weight: true, weight: 200u16, italic: false }) }
+    if desktop_eq_ci(tok, "light") { return .Some(StyleWordMatch { has_weight: true, weight: 300u16, italic: false }) }
+    if desktop_eq_ci(tok, "semi-light") || desktop_eq_ci(tok, "demi-light") { return .Some(StyleWordMatch { has_weight: true, weight: 350u16, italic: false }) }
+    if desktop_eq_ci(tok, "book") { return .Some(StyleWordMatch { has_weight: true, weight: 380u16, italic: false }) }
+    if desktop_eq_ci(tok, "regular") { return .Some(StyleWordMatch { has_weight: true, weight: 400u16, italic: false }) }
+    if desktop_eq_ci(tok, "medium") { return .Some(StyleWordMatch { has_weight: true, weight: 500u16, italic: false }) }
+    if desktop_eq_ci(tok, "semi-bold") || desktop_eq_ci(tok, "demi-bold") { return .Some(StyleWordMatch { has_weight: true, weight: 600u16, italic: false }) }
+    if desktop_eq_ci(tok, "bold") { return .Some(StyleWordMatch { has_weight: true, weight: 700u16, italic: false }) }
+    if desktop_eq_ci(tok, "ultra-bold") || desktop_eq_ci(tok, "extra-bold") { return .Some(StyleWordMatch { has_weight: true, weight: 800u16, italic: false }) }
+    if desktop_eq_ci(tok, "heavy") || desktop_eq_ci(tok, "black") { return .Some(StyleWordMatch { has_weight: true, weight: 900u16, italic: false }) }
+    if desktop_eq_ci(tok, "ultra-heavy") || desktop_eq_ci(tok, "extra-heavy") { return .Some(StyleWordMatch { has_weight: true, weight: 1000u16, italic: false }) }
+    if desktop_eq_ci(tok, "italic") || desktop_eq_ci(tok, "oblique") { return .Some(StyleWordMatch { has_weight: false, weight: 400u16, italic: true }) }
+    if desktop_eq_ci(tok, "normal") || desktop_eq_ci(tok, "roman") || desktop_eq_ci(tok, "small-caps")
+        || desktop_eq_ci(tok, "condensed") || desktop_eq_ci(tok, "semi-condensed")
+        || desktop_eq_ci(tok, "expanded") || desktop_eq_ci(tok, "semi-expanded")
+    {
+        return .Some(StyleWordMatch { has_weight: false, weight: 400u16, italic: false })
+    }
+    .None
+}
+
+fn desktop_parse_size(tok: [u8]) -> Option<(f32, bool)> {
+    let n = tok.len()
+    let is_px = n >= 2u64
+        && desktop_ascii_lower(tok[n - 2u64]) == 112u8
+        && desktop_ascii_lower(tok[n - 1u64]) == 120u8
+    let digits = if is_px { tok[0u64..(n - 2u64)] } else { tok }
+    if digits.is_empty() { return .None }
+    for i in 0u64..digits.len() {
+        let c = digits[i]
+        let ok = (c >= 48u8 && c <= 57u8) || c == 46u8
+        if !ok { return .None }
+    }
+    let s = std.text.from_utf8_slice(digits) catch { std.Malformed => return .None }
+    let vf = std.num.parse_f64(s) catch { std.Malformed => return .None }
+    let v = vf.to_f32()
+    if !std.f32.is_finite(v) || v <= 0.0f32 || v > 1000.0f32 { return .None }
+    .Some((v, is_px))
+}
+
+/// Parses a Pango font description (`"Cantarell 11"`, `"Source Code Pro Semi-Bold Italic 10.5"`).
+pub fn parse_desktop_font(desc: [u8]) -> Option<DesktopFont> {
+    if !zrowui_core_wire.is_valid_utf8(desc) { return .None }
+    let rest = desktop_trim_bytes(desc)
+    if desktop_find_byte(rest, 64u8) is .Some(at) {
+        rest = desktop_trim_end(rest[0u64..at])
+    }
+    let size: f32 = 0.0f32
+    let size_px = false
+    let weight: u16 = 400u16
+    let italic = false
+    if desktop_rfind_byte(rest, 32u8) is .Some(sp) {
+        if desktop_parse_size(rest[(sp + 1u64)..rest.len()]) is .Some((sz, px)) {
+            size = sz
+            size_px = px
+            rest = desktop_trim_end(rest[0u64..sp])
+        }
+    } else if desktop_parse_size(rest) is .Some((sz, px)) {
+        size = sz
+        size_px = px
+        rest = rest[0u64..0u64]
+    }
+    loop () {
+        let .Some(sp) = desktop_rfind_byte(rest, 32u8) else { break () }
+        let .Some(w) = desktop_style_word(rest[(sp + 1u64)..rest.len()]) else { break () }
+        if w.has_weight { weight = w.weight }
+        if w.italic { italic = true }
+        rest = desktop_trim_end(rest[0u64..sp])
+    }
+    let first = match desktop_find_byte(rest, 44u8) {
+        .Some(comma) => desktop_trim_bytes(rest[0u64..comma]),
+        .None => desktop_trim_bytes(rest),
+    }
+    if first.is_empty() && size == 0.0f32 { return .None }
+    if first.len() > DESKTOP_MAX_FONT_FAMILY { return .None }
+    let fam = std.text.from_utf8_slice(first) catch { std.Malformed => return .None }
+    .Some(DesktopFont {
+        family: fam,
+        size: size,
+        size_px: size_px,
+        weight: weight,
+        italic: italic,
+    })
+}
+
+pub fn parse_desktop_font_str(desc: str) -> Option<DesktopFont> {
+    let b = std.bytes.of_str(desc)
+    parse_desktop_font(b.view_of())
+}
+
+pub fn desktop_set_cursor_theme(mut s: DesktopState, theme: [u8]) {
+    let has_bad = false
+    for i in 0u64..theme.len() {
+        if theme[i] == 47u8 || theme[i] == 0u8 { has_bad = true }
+    }
+    if theme.len() <= DESKTOP_MAX_CURSOR_THEME && !has_bad && zrowui_core_wire.is_valid_utf8(theme) {
+        s.cursor_theme = (try std.text.from_utf8_slice(theme)).ok() ?? ""
+    } else {
+        s.cursor_theme = ""
+    }
+}
+
+pub fn desktop_cursor_size_of(v: i32) -> u32 {
+    if v > 0i32 && v.to_u32() <= DESKTOP_MAX_CURSOR_SIZE { v.to_u32() } else { 0u32 }
+}
+
+pub fn desktop_double_click_of(v: i32) -> u32 {
+    if v > 0i32 && v.to_u32() <= DESKTOP_MAX_DOUBLE_CLICK_MS { v.to_u32() } else { 0u32 }
+}
+
+pub fn desktop_set_button_layout(mut s: DesktopState, layout: [u8]) {
+    if layout.len() <= DESKTOP_MAX_LAYOUT && zrowui_core_wire.is_valid_utf8(layout) {
+        s.button_layout = (try std.text.from_utf8_slice(layout)).ok() ?? ""
+    } else {
+        s.button_layout = ""
+    }
+}
+
+pub fn desktop_set_token(mut s: DesktopState, tok: [u8], origin: TokenOrigin) {
+    if tok.is_empty() || tok.len() > DESKTOP_MAX_TOKEN || !zrowui_core_wire.is_valid_utf8(tok) {
+        return
+    }
+    for i in 0u64..tok.len() {
+        if tok[i] == 0u8 { return }
+    }
+    s.token = std.text.from_utf8_slice(tok) catch { std.Malformed => return }
+    s.token_origin = origin
+}
+
+pub fn desktop_set_a11y(mut s: DesktopState, stats: A11yStats) {
+    s.a11y = stats
+}
+
+fn desktop_push_f32_compact(mut out: std.bytes.Bytes, v: f32) {
+    let iv = v.to_i64()
+    if iv.to_f32() == v {
+        out.push_i64(iv)
+    } else {
+        let s = std.text.show(v.to_f64())
+        // Strip trailing fractional zeroes after decimal point when safe.
+        out.push_str(s)
+    }
+}
+
+fn desktop_write_font_json(mut out: std.bytes.Bytes, fo: Option<DesktopFont>) {
+    let .Some(f) = fo else {
+        out.push_str("null")
+        return
+    }
+    out.push_str("{\"family\":")
+    std.json.push_str(mut out, f.family)
+    out.push_str(",\"size\":")
+    desktop_push_f32_compact(mut out, f.size)
+    out.push_str(",\"sizeUnit\":\"")
+    out.push_str(if f.size_px { "px" } else { "pt" })
+    out.push_str("\",\"weight\":")
+    out.push_u64(f.weight.to_u64())
+    out.push_str(",\"italic\":")
+    out.push_str(if f.italic { "true" } else { "false" })
+    out.push_byte(125u8)
+}
+
+/// Emits the JSON object returned by `zrowui_platform_test_desktop`.
+pub fn desktop_write_json(mut out: std.bytes.Bytes, s: DesktopState) {
+    out.push_str("{\"source\":\"")
+    out.push_str(s.source.as_str())
+    out.push_str("\",\"uiFont\":")
+    desktop_write_font_json(mut out, s.ui_font)
+    out.push_str(",\"monospaceFont\":")
+    desktop_write_font_json(mut out, s.monospace_font)
+    out.push_str(",\"primaryPaste\":")
+    match s.primary_paste {
+        .Some(p) => out.push_str(if p { "true" } else { "false" }),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"buttonLayout\":")
+    std.json.push_str(mut out, s.button_layout)
+    out.push_str(",\"activationToken\":")
+    std.json.push_str(mut out, s.token)
+    out.push_str(",\"activationOrigin\":\"")
+    out.push_str(s.token_origin.as_str())
+    out.push_str("\",\"fontsEpoch\":")
+    out.push_u64(s.fonts_epoch.to_u64())
+    out.push_str(",\"cursorTheme\":")
+    std.json.push_str(mut out, s.cursor_theme)
+    out.push_str(",\"cursorSize\":")
+    out.push_u64(s.cursor_size.to_u64())
+    out.push_str(",\"doubleClickMs\":")
+    out.push_u64(s.double_click_ms.to_u64())
+    out.push_str(",\"a11y\":{\"enabled\":")
+    out.push_str(if s.a11y.enabled { "true" } else { "false" })
+    out.push_str(",\"registeredObjects\":")
+    out.push_u64(s.a11y.registered_objects.to_u64())
+    out.push_str(",\"diffChecks\":")
+    out.push_u64(s.a11y.diff_checks)
+    out.push_str(",\"eventsEmitted\":")
+    out.push_u64(s.a11y.events_emitted)
+    out.push_str(",\"announcementsEmitted\":")
+    out.push_u64(s.a11y.announcements_emitted)
+    out.push_str(",\"actionsAccepted\":")
+    out.push_u64(s.a11y.actions_accepted)
+    out.push_str(",\"actionsRefused\":")
+    out.push_u64(s.a11y.actions_refused)
+    out.push_str("}}")
+}
+
+/// Thread-safe, process-isolated store replacing all `services/desktop.zig` globals.
+pub linear struct DesktopStore {
+    inner: std.sync.Shared<std.sync.Mutex<DesktopState>>
+    fonts_epoch_a: std.sync.Shared<std.sync.Atomic<u32>>
+    reduce_motion_a: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+fn atomic_load_u32(a: std.sync.Atomic<u32>) -> u32 { a.load(.Acquire) }
+fn atomic_store_u32(a: std.sync.Atomic<u32>, v: u32) { a.store(v, .Release) }
+fn atomic_load_bool(a: std.sync.Atomic<bool>) -> bool { a.load(.Acquire) }
+fn atomic_store_bool(a: std.sync.Atomic<bool>, v: bool) { a.store(v, .Release) }
+
+pub fn DesktopStore.new() -> DesktopStore {
+    DesktopStore {
+        inner: std.sync.Shared.new_mutex(DesktopState.new()),
+        fonts_epoch_a: std.sync.Shared.new_atomic(0u32),
+        reduce_motion_a: std.sync.Shared.new_atomic(false),
+    }
+}
+
+pub fn DesktopStore.share(d: DesktopStore) -> DesktopStore {
+    DesktopStore {
+        inner: d.inner.share(),
+        fonts_epoch_a: d.fonts_epoch_a.share(),
+        reduce_motion_a: d.reduce_motion_a.share(),
+    }
+}
+
+pub fn DesktopStore.close(move d: DesktopStore) {
+    let DesktopStore { inner, fonts_epoch_a, reduce_motion_a } = move d
+    std.sync.Shared.release_mutex(move inner)
+    std.sync.Shared.release_atomic(move fonts_epoch_a)
+    std.sync.Shared.release_atomic(move reduce_motion_a)
+}
+
+pub fn DesktopStore.fonts_epoch(d: DesktopStore) -> u32 {
+    d.fonts_epoch_a.with { a => atomic_load_u32(a) }
+}
+
+pub fn DesktopStore.reduced_motion(d: DesktopStore) -> bool {
+    d.reduce_motion_a.with { a => atomic_load_bool(a) }
+}
+
+pub fn DesktopStore.set_reduced_motion(d: DesktopStore, on: bool) {
+    d.reduce_motion_a.with { a => atomic_store_bool(a, on) }
+}
+
+pub fn DesktopStore.snapshot(d: DesktopStore) -> DesktopState {
+    d.inner.with_mutex { s => s.clone_snapshot() }
+}
+
+pub fn DesktopStore.primary_paste(d: DesktopStore) -> bool {
+    d.inner.with_mutex { s => s.primary_paste ?? true }
+}
+
+pub fn DesktopStore.update(d: DesktopStore, f: |mut DesktopState| -> () from { f }) {
+    let ep = d.inner.with_mutex { mut s =>
+        f(mut s)
+        s.fonts_epoch
+    }
+    d.fonts_epoch_a.with { a => atomic_store_u32(a, ep) }
+}
+
+pub fn DesktopStore.set_ui_font(d: DesktopStore, desc: [u8]) {
+    let parsed = parse_desktop_font(desc)
+    let ep = d.inner.with_mutex { mut s =>
+        s.ui_font = parsed
+        s.fonts_epoch = zrowui_core_wire.wrap_add_u32(s.fonts_epoch, 1u32)
+        s.fonts_epoch
+    }
+    d.fonts_epoch_a.with { a => atomic_store_u32(a, ep) }
+}
+
+pub fn DesktopStore.set_monospace_font(d: DesktopStore, desc: [u8]) {
+    let parsed = parse_desktop_font(desc)
+    let ep = d.inner.with_mutex { mut s =>
+        s.monospace_font = parsed
+        s.fonts_epoch = zrowui_core_wire.wrap_add_u32(s.fonts_epoch, 1u32)
+        s.fonts_epoch
+    }
+    d.fonts_epoch_a.with { a => atomic_store_u32(a, ep) }
+}
+
+pub fn DesktopStore.take_token(d: DesktopStore) -> Option<str> {
+    d.inner.with_mutex { mut s =>
+        if s.token.is_empty() {
+            return .None
+        }
+        let out = s.token.clone()
+        s.token = ""
+        s.token_origin = .None
+        .Some(out)
+    }
+}
+
+/// Resets desktop settings while preserving the single-use launch activation token.
+pub fn DesktopStore.reset_settings(d: DesktopStore) {
+    let ep = d.inner.with_mutex { mut s =>
+        let keep_tok = s.token.clone()
+        let keep_orig = s.token_origin
+        let before = s.fonts_epoch
+        s = DesktopState.new()
+        s.token = keep_tok
+        s.token_origin = keep_orig
+        s.fonts_epoch = zrowui_core_wire.wrap_add_u32(before, 1u32)
+        s.fonts_epoch
+    }
+    d.fonts_epoch_a.with { a => atomic_store_u32(a, ep) }
+}
+
+pub fn DesktopStore.reset(d: DesktopStore) {
+    let ep = d.inner.with_mutex { mut s =>
+        let before = s.fonts_epoch
+        s = DesktopState.new()
+        s.fonts_epoch = zrowui_core_wire.wrap_add_u32(before, 1u32)
+        s.fonts_epoch
+    }
+    d.fonts_epoch_a.with { a => atomic_store_u32(a, ep) }
+}

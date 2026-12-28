@@ -1,0 +1,358 @@
+// Interaction lifecycle invariant checker: detects stuck hover, stuck pressed, invalid capture,
+// invalid focus/focus-visible/focus-within, stationary-cursor hover drift after layout,
+// state-bit / group-style desync, stale text-input target, and settled hit/layout geometry mismatch.
+// Clearly distinguishes engine invariant violations (`owner: "engine"`) from app bugs (`owner: "app"`).
+// Zero production overhead: called strictly inside diagnostic, audit, and fuzz passes.
+namespace zrowui_measure
+
+priv fn engine_node_path<Msg>(sess: zrowui_ui.AppSession<Msg>, h: zrowui_core_wire.Handle) -> str {
+    if slot_of_handle<Msg>(sess.reconciler, h) is .Some(slot) {
+        return zrowui_ui.node_path<Msg>(sess.reconciler, slot)
+    }
+    "node#${h.index}g${h.generation}"
+}
+
+priv fn engine_idx_path<Msg>(sess: zrowui_ui.AppSession<Msg>, idx: u32) -> str {
+    for i in 0u64..sess.reconciler.nodes.len() {
+        let n = sess.reconciler.nodes[i]
+        if n.alive && n.handle.index == idx { return zrowui_ui.node_path<Msg>(sess.reconciler, i.to_u32()) }
+    }
+    "node#$idx"
+}
+
+priv fn node_is_blocked_or_hidden(tree: zrowui_core_tree.Tree, h: zrowui_core_wire.Handle) -> bool {
+    if !tree.is_live(h) { return true }
+    let cur = h.index
+    let guard = 0u32
+    while cur != zrowui_core_wire.NONE_INDEX && cur.to_u64() < tree.nodes.len() && guard < 256u32 {
+        let n = tree.nodes[cur.to_u64()]
+        if n.vis.blocked() || n.gfx.has(.Hidden) { return true }
+        if n.paint_slot != zrowui_core_wire.NONE_INDEX && n.paint_slot.to_u64() < tree.paints.len() {
+            if tree.paints[n.paint_slot.to_u64()].style.hidden { return true }
+        }
+        cur = n.parent
+        guard += 1u32
+    }
+    false
+}
+
+priv fn node_is_disabled_in_ui<Msg>(sess: zrowui_ui.AppSession<Msg>, h: zrowui_core_wire.Handle) -> bool {
+    if slot_of_handle<Msg>(sess.reconciler, h) is .Some(slot) {
+        return sess.reconciler.nodes[slot.to_u64()].disabled
+    }
+    false
+}
+
+priv fn is_ancestor_or_self(tree: zrowui_core_tree.Tree, descendant: zrowui_core_wire.Handle, candidate_idx: u32) -> bool {
+    if descendant.generation == 0u32 || !tree.is_live(descendant) { return false }
+    let cur = descendant.index
+    let guard = 0u32
+    while cur != zrowui_core_wire.NONE_INDEX && cur.to_u64() < tree.nodes.len() && guard < 256u32 {
+        if cur == candidate_idx { return true }
+        cur = tree.nodes[cur.to_u64()].parent
+        guard += 1u32
+    }
+    false
+}
+
+/// Checks all interaction lifecycle invariants on a settled (or post-step) `AppSession`.
+/// `settled` should be `true` when no animation/scroll/pending transition is in flight.
+pub fn check_interaction_invariants<Msg>(mut sess: zrowui_ui.AppSession<Msg>, settled: bool, last_action: str) -> Vec<Diag> {
+    let out: Vec<Diag> = []
+    let input_slot: Option<u64> = .None
+    for i in 0u64..sess.engine.inputs.len() {
+        if sess.engine.inputs[i].root == sess.win { input_slot = .Some(i); break }
+    }
+    let .Some(islot) = input_slot else { return out }
+    let stationary_probe = settled
+        && sess.engine.inputs[islot].state.have_pos
+        && !sess.engine.inputs[islot].state.hover_fill_off
+        && sess.engine.inputs[islot].state.held == 0u32
+        && sess.engine.inputs[islot].state.capture.generation == 0u32
+        && sess.engine.inputs[islot].state.passing.generation == 0u32
+    let probe_x = sess.engine.inputs[islot].state.last_x
+    let probe_y = sess.engine.inputs[islot].state.last_y
+    // Keyboard-only layouts may defer publication until the next hit. Use its normal
+    // read barrier; never mark a clean snapshot dirty to make a mismatch go away.
+    if settled && !stationary_probe { let _ = sess.engine.ensure_published(sess.win) }
+    let stationary_hit: Option<u32> = if stationary_probe { sess.engine.hit_test_scoped(sess.win, probe_x, probe_y) } else { .None }
+    let tree = sess.engine.ctx.tree
+    let st = sess.engine.inputs[islot].state
+
+    // 1. Focus validity: focus must never point to a dead, hidden, inert, leaving, disabled, or non-focusable node.
+    if st.focus.generation != 0u32 {
+        let dead = !tree.is_live(st.focus)
+        let blocked = !dead && node_is_blocked_or_hidden(tree, st.focus)
+        let dis = !dead && node_is_disabled_in_ui<Msg>(sess, st.focus)
+        let focusable = !dead && zrowui_core_input.has_flag(tree, st.focus.index, .Focusable)
+        if dead || blocked || dis || !focusable {
+            let el = engine_node_path<Msg>(sess, st.focus)
+            let reason = if dead { "unmounted/dead handle" } else if blocked { "hidden, inert, or leaving node" } else if dis { "disabled node" } else { "non-focusable node" }
+            let d = Diag.new(.Error, "engine-focus-invalid", "engine", el,
+                "live focus points to $reason (${st.focus.index}#${st.focus.generation})")
+            d.after = last_action.clone()
+            d.engine_state = "focused=true, focusVisible=${st.focus_visible}"
+            d.cause_candidate = "engine did not drop focus when node became $reason"
+            d.hint = "ensure drop_inert_focus runs after style/visibility/removal updates and sync_states refreshes state bits"
+            out.push(move d)
+        }
+    } else if st.focus_visible {
+        let d = Diag.new(.Error, "engine-focus-visible-invalid", "engine", "window",
+            "focus_visible is true while live focus is empty")
+        d.after = last_action.clone()
+        d.engine_state = "focused=false, focusVisible=true"
+        d.cause_candidate = "focus was cleared without resetting focus_visible"
+        d.hint = "clear focus_visible whenever focus becomes empty"
+        out.push(move d)
+    }
+
+    // 2. Capture validity: capture must not linger when no buttons are held or on a dead/hidden/inert/disabled node.
+    if st.capture.generation != 0u32 {
+        let dead = !tree.is_live(st.capture)
+        let blocked = !dead && node_is_blocked_or_hidden(tree, st.capture)
+        let dis = !dead && node_is_disabled_in_ui<Msg>(sess, st.capture)
+        if st.held == 0u32 || dead || blocked || dis {
+            let el = engine_node_path<Msg>(sess, st.capture)
+            let why = if st.held == 0u32 { "held button mask is 0" } else if dead { "node was unmounted" } else if blocked { "node became hidden/inert/leaving" } else { "node became disabled" }
+            let d = Diag.new(.Error, "engine-capture-invalid", "engine", el,
+                "stale pointer capture on '$el' ($why)")
+            d.after = last_action.clone()
+            d.engine_state = "held=${st.held}, capture=${st.capture.index}#${st.capture.generation}"
+            d.cause_candidate = "pointer capture was not released after pointer up, cancel, or target removal"
+            d.hint = "clear capture when held == 0 or target becomes non-interactive"
+            out.push(move d)
+        }
+    }
+
+    // 3. Press validity: press_node must not linger when held == 0 or on dead/hidden/inert/disabled node.
+    if st.press_node.generation != 0u32 {
+        let dead = !tree.is_live(st.press_node)
+        let blocked = !dead && node_is_blocked_or_hidden(tree, st.press_node)
+        let dis = !dead && node_is_disabled_in_ui<Msg>(sess, st.press_node)
+        if (st.held & 1u32) == 0u32 || dead || blocked || dis {
+            let el = engine_node_path<Msg>(sess, st.press_node)
+            let why = if (st.held & 1u32) == 0u32 { "primary button is not held" } else if dead { "node was unmounted" } else if blocked { "node became hidden/inert/leaving" } else { "node became disabled" }
+            let d = Diag.new(.Error, "engine-press-stuck", "engine", el,
+                "stale press_node on '$el' ($why)")
+            d.after = last_action.clone()
+            d.engine_state = "held=${st.held}, pressed=true"
+            d.cause_candidate = "press_node was not cleared after release, cancel, or target removal"
+            d.hint = "clear press_node on button release, pointer cancel, or node unmount/disable"
+            out.push(move d)
+        }
+    }
+
+    // 4. Hover validity: hover / deepest / hover_chain must not hold dead/hidden/inert/disabled handles or linger when !have_pos / hover_fill_off.
+    if (!st.have_pos || st.hover_fill_off) && (st.hover.generation != 0u32 || st.deepest.generation != 0u32) {
+        let h = if st.hover.generation != 0u32 { st.hover } else { st.deepest }
+        let el = engine_node_path<Msg>(sess, h)
+        let d = Diag.new(.Error, "engine-hover-invalid", "engine", el,
+            "hover target '$el' remained set while have_pos=${st.have_pos}, hover_fill_off=${st.hover_fill_off}")
+        d.after = last_action.clone()
+        d.engine_state = "have_pos=${st.have_pos}, hover_fill_off=${st.hover_fill_off}"
+        d.cause_candidate = "pointer exit or window cancel left stale hover/deepest handle in InputState"
+        d.hint = "clear hover_chain, deepest, and hover on PointerExit and Window PointerCancel"
+        out.push(move d)
+    } else if st.hover.generation != 0u32 {
+        let dead = !tree.is_live(st.hover)
+        let blocked = !dead && node_is_blocked_or_hidden(tree, st.hover)
+        let dis = !dead && node_is_disabled_in_ui<Msg>(sess, st.hover)
+        if dead || blocked || dis {
+            let el = engine_node_path<Msg>(sess, st.hover)
+            let why = if dead { "unmounted node" } else if blocked { "hidden/inert/leaving node" } else { "disabled node" }
+            let d = Diag.new(.Error, "engine-hover-invalid", "engine", el,
+                "hover handle points to $why '$el'")
+            d.after = last_action.clone()
+            d.engine_state = "hovered=true"
+            d.cause_candidate = "hover target was not retested after DOM removal/visibility/disabled change"
+            d.hint = "retest pointer and sync_states after layout/tree mutations"
+            out.push(move d)
+        }
+    }
+
+    // 5. Stationary-cursor hover drift after layout change (when settled and not dragging/scrolling).
+    if stationary_probe {
+        let hit_now = stationary_hit
+        let cur_deep: Option<u32> = if st.deepest.generation != 0u32 && tree.is_live(st.deepest) { .Some(st.deepest.index) } else { .None }
+        if hit_now != cur_deep {
+            let was_name = match cur_deep { .Some(i) => engine_idx_path<Msg>(sess, i), .None => "<none>" }
+            let now_name = match hit_now { .Some(i) => engine_idx_path<Msg>(sess, i), .None => "<none>" }
+            let d = Diag.new(.Error, "engine-stale-hover-after-layout", "engine", was_name,
+                "stationary pointer at (${st.last_x}, ${st.last_y}) hits '$now_name' but InputState.deepest is still '$was_name'")
+            d.after = last_action.clone()
+            d.engine_state = "hovered=${cur_deep.is_some()}, pointer=(${st.last_x}, ${st.last_y})"
+            d.cause_candidate = "layout or overlay geometry changed under a stationary pointer without retesting hover"
+            d.hint = "call settle_input_after_layout / retest after layout updates"
+            out.push(move d)
+        }
+    }
+
+    // 6. Per-node native state-bit consistency (`ST_HOVERED`, `ST_PRESSED`, `ST_FOCUSED`, `ST_FOCUS_VISIBLE`, `ST_FOCUS_WITHIN`).
+    let press_active = (st.held & 1u32) != 0u32 && st.press_node.generation != 0u32 && tree.is_live(st.press_node)
+    let kpress_active = st.key_press.generation != 0u32 && st.key_press == st.focus && tree.is_live(st.key_press)
+    for si in 0u64..tree.stated_nodes.len() {
+        let nidx = tree.stated_nodes[si]
+        if nidx.to_u64() >= tree.nodes.len() || !(tree.nodes[nidx.to_u64()].state is .Live) { continue }
+        let ps = tree.nodes[nidx.to_u64()].paint_slot
+        if ps == zrowui_core_wire.NONE_INDEX || ps.to_u64() >= tree.paints.len() { continue }
+        let sslot = tree.paints[ps.to_u64()].state_slot
+        if sslot == zrowui_core_wire.NONE_INDEX || sslot.to_u64() >= tree.node_states.len() { continue }
+        let nat = tree.node_states[sslot.to_u64()].native
+        let exp_foc = st.focus.generation != 0u32 && tree.is_live(st.focus) && st.focus.index == nidx
+        let exp_fvis = exp_foc && st.focus_visible
+        let exp_fw = is_ancestor_or_self(tree, st.focus, nidx)
+        let got_foc = (nat & zrowui_core_tree.ST_FOCUSED) != 0u16
+        let got_fvis = (nat & zrowui_core_tree.ST_FOCUS_VISIBLE) != 0u16
+        let got_fw = (nat & zrowui_core_tree.ST_FOCUS_WITHIN) != 0u16
+        let got_prs = (nat & zrowui_core_tree.ST_PRESSED) != 0u16
+        let got_hov = (nat & zrowui_core_tree.ST_HOVERED) != 0u16
+        if got_foc != exp_foc || got_fvis != exp_fvis {
+            let el = engine_idx_path<Msg>(sess, nidx)
+            let d = Diag.new(.Error, "engine-state-bit-desync", "engine", el,
+                "native focus bits on '$el' were (focused=$got_foc, focusVisible=$got_fvis) but InputState expects (focused=$exp_foc, focusVisible=$exp_fvis)")
+            d.after = last_action.clone()
+            d.engine_state = format_engine_state(nat)
+            d.cause_candidate = "sync_states did not run after focus changed"
+            d.hint = "call sync_states after every focus mutation"
+            out.push(move d)
+        } else if got_fw != exp_fw {
+            let el = engine_idx_path<Msg>(sess, nidx)
+            let d = Diag.new(.Error, "engine-focus-within-desync", "engine", el,
+                "native FocusWithin on '$el' was $got_fw but expected $exp_fw")
+            d.after = last_action.clone()
+            d.engine_state = format_engine_state(nat)
+            d.cause_candidate = "ancestor FocusWithin bits were not refreshed after focus or tree change"
+            d.hint = "call sync_states and sync_interaction_styles after focus or reparenting changes"
+            out.push(move d)
+        }
+        if got_prs && !press_active && !kpress_active {
+            let el = engine_idx_path<Msg>(sess, nidx)
+            let d = Diag.new(.Error, "engine-press-stuck", "engine", el,
+                "native ST_PRESSED bit remained set on '$el' with no active pointer or keyboard press")
+            d.after = last_action.clone()
+            d.engine_state = format_engine_state(nat)
+            d.cause_candidate = "ST_PRESSED was not cleared after pointer up/cancel or node removal"
+            d.hint = "call sync_states after press release or cancel"
+            out.push(move d)
+        }
+        if got_hov && (!st.have_pos || st.hover_fill_off) {
+            let el = engine_idx_path<Msg>(sess, nidx)
+            let d = Diag.new(.Error, "engine-hover-invalid", "engine", el,
+                "native ST_HOVERED bit remained set on '$el' while have_pos=${st.have_pos}, hover_fill_off=${st.hover_fill_off}")
+            d.after = last_action.clone()
+            d.engine_state = format_engine_state(nat)
+            d.cause_candidate = "ST_HOVERED was not cleared on PointerExit or Window Cancel"
+            d.hint = "call sync_states after pointer leave or cancel"
+            out.push(move d)
+        }
+        if out.len() >= 16u64 { break }
+    }
+
+    // 7. Reconciler stateful-slot sync: mounted style words must match effective_style for current live state (including group states).
+    if settled && out.len() < 16u64 {
+        let sslots = sess.reconciler.extras.stateful_slots.items_view()
+        for i in 0u64..sslots.len() {
+            let slot = sslots[i]
+            if slot.to_u64() >= sess.reconciler.nodes.len() || !sess.reconciler.nodes[slot.to_u64()].alive { continue }
+            let mn = sess.reconciler.nodes[slot.to_u64()]
+            if !tree.is_live(mn.handle) { continue }
+            let exp_eff = zrowui_ui.effective_style_of_slot<Msg>(sess.reconciler, sess.engine, slot)
+            // prop_words applies the explicit icon tint after resolving state rules.
+            let exp_words = zrowui_ui.style_compare_words(exp_eff)
+            if mn.vector_tint is .Some(c) {
+                exp_words = [w for w in exp_words if w.id != zrowui_core_tree.PROP_TINT]
+                exp_words.push(zrowui_ui.StyleWord { id: zrowui_core_tree.PROP_TINT, value: c.to_word().to_u64() })
+            }
+            // Verify every color/opacity property set by `exp_eff` matches the mounted `mn.words`.
+            for wi in 0u64..exp_words.len() {
+                let ew = exp_words[wi]
+                if !is_color_prop(ew.id) && ew.id != zrowui_core_tree.PROP_OPACITY { continue }
+                let got = find_word_in(mn.words.view_of(), ew.id)
+                if got != .Some(ew.value) {
+                    let el = zrowui_ui.node_path<Msg>(sess.reconciler, slot)
+                    let pname = diag_prop_name(ew.id)
+                    let d = Diag.new(.Error, "engine-state-bit-desync", "engine", el,
+                        "mounted interactive $pname (${format_prop_value(ew.id, got)}) disagrees with resolved state style (${format_prop_value(ew.id, .Some(ew.value))})")
+                    d.after = last_action.clone()
+                    d.engine_state = format_engine_state(zrowui_ui.slot_live_state_word<Msg>(sess.reconciler, sess.engine, slot))
+                    d.cause_candidate = "Reconciler.sync_interaction_styles did not refresh this stateful or group-styled node"
+                    d.hint = "ensure state_changes bumps on every state transition and sync_interaction_styles runs before paint"
+                    out.push(move d)
+                    break
+                }
+            }
+            if out.len() >= 16u64 { break }
+        }
+    }
+
+    // 8. TextField focus target consistency (stale text input target).
+    let live_f = sess.engine.live_focus(sess.win)
+    let flist = sess.reconciler.extras.acts.fields.list.view_of()
+    for e in 0u64..flist.len() {
+        let entry = flist[e]
+        let .Some(fi) = sess.engine.field_of(entry.leaf) else { continue }
+        let f_focused = sess.engine.fields[fi].focused
+        if entry.node.generation == 0u32 || !tree.is_live(entry.node) {
+            if f_focused {
+                let d = Diag.new(.Error, "engine-stale-text-target", "engine", "field#$e",
+                    "TextField #$e is marked focused while its node handle is dead")
+                d.after = last_action.clone()
+                d.cause_candidate = "TextField focus flag was not cleared when field node unmounted"
+                d.hint = "sync field focused flags against live_focus on unmount and frame begin"
+                out.push(move d)
+            }
+            continue
+        }
+        let should_focus = live_f == .Some(entry.node)
+        if f_focused != should_focus && settled {
+            let el = engine_node_path<Msg>(sess, entry.node)
+            let d = Diag.new(.Error, "engine-stale-text-target", "engine", el,
+                "TextField '$el' has focused=$f_focused but engine live_focus match is $should_focus")
+            d.after = last_action.clone()
+            d.cause_candidate = "TextField focus state drifted from engine live_focus"
+            d.hint = "sync TextField.focused with engine.live_focus(win) after focus changes"
+            out.push(move d)
+        }
+    }
+
+    // 9. Hit-testing vs displayed geometry mismatch at rest (PublishedWindow vs layout boxes).
+    if settled && out.len() < 16u64 {
+        let pslot_opt = sess.engine.find_published_slot(sess.win)
+        if pslot_opt is .Some(pslot) {
+            let pubw = sess.engine.ctx.published[pslot]
+            if pubw.valid {
+                for i in 0u64..sess.reconciler.nodes.len() {
+                    let n = sess.reconciler.nodes[i]
+                    if !n.alive || n.disabled || !tree.is_live(n.handle) { continue }
+                    let is_inter = n.clickable || n.kind == .Button || n.kind == .TextInput
+                    if !is_inter || node_is_blocked_or_hidden(tree, n.handle) { continue }
+                    let idx = n.handle.index.to_u64()
+                    if idx >= pubw.rect.len() || idx >= tree.layout.boxes.len() { continue }
+                    let lb = tree.layout.boxes[idx]
+                    let .Some(pr) = pubw.rect_of(n.handle.index, n.handle.generation) else { continue }
+                    let dw = std.f32.abs(lb.w - pr.w)
+                    let dh = std.f32.abs(lb.h - pr.h)
+                    if lb.w > 0.0f32 && lb.h > 0.0f32 && (dw > 1.5f32 || dh > 1.5f32) {
+                        let el = zrowui_ui.node_path<Msg>(sess.reconciler, i.to_u32())
+                        let d = Diag.new(.Error, "engine-hit-geometry-mismatch", "engine", el,
+                            "published hit-test size (${pr.w}x${pr.h}) differs from laid-out size (${lb.w}x${lb.h}) at rest")
+                        d.after = last_action.clone()
+                        d.cause_candidate = "PublishedWindow was not republished after layout changed"
+                        d.hint = "call mark_published_dirty / ensure_published after layout mutations"
+                        out.push(move d)
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+priv fn find_word_in(words: [zrowui_ui.StyleWord], id: u32) -> Option<u64> {
+    for i in 0u64..words.len() {
+        if words[i].id == id { return .Some(words[i].value) }
+    }
+    .None
+}

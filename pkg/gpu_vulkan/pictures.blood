@@ -1,0 +1,868 @@
+// Vulkan picture texture cache wrapper over zrowui_gpu_core.PictureCache (ports zrowui gpu/vulkan/pictures.zig).
+namespace zrowui_gpu_vulkan
+
+pub const PIC_FIRST_POOL_SETS: u32 = 16u32
+
+@derive(Copy, Eq, Show, Default)
+pub struct VkImageRec {
+    pub image: u64
+    pub view: u64
+    pub has_alloc: bool
+    pub alloc: MemAllocation
+    pub w: u32
+    pub h: u32
+}
+
+pub fn VkImageRec.empty() -> VkImageRec {
+    VkImageRec {
+        image: 0u64,
+        view: 0u64,
+        has_alloc: false,
+        alloc: MemAllocation { memory: 0u64, offset: 0u64, size: 0u64, block: 0u32 },
+        w: 0u32,
+        h: 0u32,
+    }
+}
+
+pub fn vk_image_to_rec(img: VkImage) -> VkImageRec {
+    VkImageRec {
+        image: img.image,
+        view: img.view,
+        has_alloc: img.has_alloc,
+        alloc: img.alloc,
+        w: img.w,
+        h: img.h,
+    }
+}
+
+pub fn vk_rec_to_image(r: VkImageRec) -> VkImage {
+    VkImage {
+        image: r.image,
+        view: r.view,
+        has_alloc: r.has_alloc,
+        alloc: r.alloc,
+        w: r.w,
+        h: r.h,
+    }
+}
+
+/// Maps bytes-per-pixel (1 = R8 mask, 4 = RGBA8) to its Vulkan texel format (`0` if unsupported).
+pub fn picture_vk_format(bpp: u32) -> i32 {
+    if bpp == 1u32 {
+        zrowui_vulkan_gen.VK_FORMAT_R8_UNORM.raw
+    } else if bpp == 4u32 {
+        zrowui_vulkan_gen.VK_FORMAT_R8G8B8A8_UNORM.raw
+    } else {
+        0i32
+    }
+}
+
+/// Pure validated staging upload plan for a decoded picture's base level and mip chain.
+@derive(Copy, Eq, Show)
+pub struct ImageUploadPlan {
+    pub key: u64
+    pub w: u32
+    pub h: u32
+    pub bpp: u32
+    pub vk_format: i32
+    pub base_bytes: u64
+    pub total_levels: u32
+    pub want_levels: u32
+    pub staging_bytes: u64
+}
+
+/// Validates `im` and plans its base upload and mip chain (0 GPU calls; used by both runtime and tests).
+pub fn plan_image_upload(im: zrowui_gpu_core.ImageRef, need_levels: u32) -> Option<ImageUploadPlan> {
+    let bpp = zrowui_gpu_core.picture_format_bpp(im.format)
+    if im.key == 0u64 || im.w == 0u32 || im.h == 0u32 || im.pixels == 0u64 || bpp == 0u32 {
+        return .None
+    }
+    if im.w > zrowui_gpu_core.IMAGE_MAX_SIDE || im.h > zrowui_gpu_core.IMAGE_MAX_SIDE {
+        return .None
+    }
+    let vk_format = picture_vk_format(bpp)
+    if vk_format == 0i32 {
+        return .None
+    }
+    let base_bytes = im.w.to_u64() * im.h.to_u64() * bpp.to_u64()
+    let total_levels = zrowui_gpu_core.picture_level_count(im.w, im.h)
+    let want_levels = zrowui_gpu_core.picture_levels_wanted(total_levels, if need_levels == 0u32 { 1u32 } else { need_levels })
+    let staging_bytes = if base_bytes < 4u64 { 4u64 } else { base_bytes }
+    .Some(ImageUploadPlan {
+        key: im.key,
+        w: im.w,
+        h: im.h,
+        bpp: bpp,
+        vk_format: vk_format,
+        base_bytes: base_bytes,
+        total_levels: total_levels,
+        want_levels: want_levels,
+        staging_bytes: staging_bytes,
+    })
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct PictureExtra {
+    pub set: u64
+    pub gen: u32
+}
+
+/// Per-frame transient descriptor pools for `halve` and FX6a compute passes.
+pub struct ComputeSets {
+    pub pools: Vec<u64>
+    pub current: u64
+}
+
+pub fn ComputeSets.new() -> ComputeSets {
+    ComputeSets { pools: [], current: 0u64 }
+}
+
+pub fn ComputeSets.reset(mut s: ComputeSets, dev: u64) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    for pool in s.pools {
+        check_vk(VkDlBridgeC.reset_desc_pool(dev, pool), .FrameFailed)?
+    }
+    s.current = 0u64
+}
+
+pub fn ComputeSets.deinit(mut s: ComputeSets, dev: u64) needs { VkDlBridgeC } {
+    for pool in s.pools {
+        VkDlBridgeC.destroy_desc_pool(dev, pool)
+    }
+    s.pools.clear()
+    s.current = 0u64
+}
+
+pub fn ComputeSets.alloc(mut s: ComputeSets, dev: u64, image_pass_layout: u64) -> u64 needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let layouts: [u64; 1] = [image_pass_layout]
+    let out_sets: [u64; 1] = [0u64]
+    loop {
+        if s.current == s.pools.len() {
+            let shift = if s.pools.len() < 16u64 { s.pools.len().to_u32() } else { 16u32 }
+            let n = PIC_FIRST_POOL_SETS << shift
+            let types: [u32; 2] = [
+                zrowui_vulkan_gen.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE.raw.to_u32(),
+                zrowui_vulkan_gen.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE.raw.to_u32(),
+            ]
+            let counts: [u32; 2] = [n, n]
+            let pool: u64 = 0u64
+            check_vk(VkDlBridgeC.make_desc_pool(dev, n, types, counts, 2u32, mut pool), .Resource)?
+            s.pools.push(pool)
+        }
+        let r = VkDlBridgeC.alloc_desc_sets(dev, s.pools[s.current], layouts, 1u32, mut out_sets)
+        if r == 0i32 {
+            return out_sets[0u64]
+        }
+        if r != zrowui_vulkan_gen.VK_ERROR_OUT_OF_POOL_MEMORY.raw
+            && r != zrowui_vulkan_gen.VK_ERROR_FRAGMENTED_POOL.raw
+        {
+            check_vk(r, .Resource)?
+            fail .Resource
+        }
+        s.current += 1u64
+    }
+}
+
+/// Device-wide picture cache state wrapping `zrowui_gpu_core.PictureCache`.
+pub struct Pictures {
+    pub cache: zrowui_gpu_core.PictureCache
+    pub fault_mask: u32
+    pub failed_keys: Vec<u64>
+    pub frame_failures: u64
+    pub set_pools: Vec<u64>
+    pub free_sets: Vec<u64>
+    pub next_pool_sets: u32
+    pub images: Vec<VkImageRec>
+    pub free_images: Vec<u64>
+    pub extras: Vec<PictureExtra>
+    pub live_map: Map<u64, u64>
+}
+
+pub fn Pictures.new() -> Pictures {
+    Pictures {
+        cache: zrowui_gpu_core.PictureCache.new(zrowui_gpu_core.IMAGE_FRAME_BUDGET),
+        fault_mask: 0u32,
+        failed_keys: [],
+        frame_failures: 0u64,
+        set_pools: [],
+        free_sets: [],
+        next_pool_sets: PIC_FIRST_POOL_SETS,
+        images: [],
+        free_images: [],
+        extras: [],
+        live_map: Map.new(),
+    }
+}
+
+pub fn Pictures.take_fault(mut p: Pictures, bit: u32) -> bool {
+    let hit = (p.fault_mask & bit) != 0u32
+    p.fault_mask = p.fault_mask & ~bit
+    hit
+}
+
+pub fn Pictures.frame_failed(mut p: Pictures, keys: [u64]) {
+    p.frame_failures += 1u64
+    for k in keys {
+        p.failed_keys.push(k)
+    }
+}
+
+pub fn Pictures.take_failed(mut p: Pictures) {
+    if p.failed_keys.len() == 0u64 {
+        return
+    }
+    p.cache.queue_drop(p.failed_keys.view_of())
+    p.failed_keys.clear()
+}
+
+pub fn Pictures.recycle_set(mut p: Pictures, set: u64) {
+    if set != 0u64 {
+        p.free_sets.push(set)
+    }
+}
+
+pub fn Pictures.alloc_set(mut p: Pictures, dev: u64, set1_layout: u64) -> u64 needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if p.free_sets.len() > 0u64 {
+        let s = p.free_sets.pop() catch { NotFound => 0u64 }
+        if s != 0u64 {
+            return s
+        }
+    }
+    let layouts: [u64; 1] = [set1_layout]
+    let out_sets: [u64; 1] = [0u64]
+    if p.set_pools.len() > 0u64 {
+        let last = p.set_pools[p.set_pools.len() - 1u64]
+        let r = VkDlBridgeC.alloc_desc_sets(dev, last, layouts, 1u32, mut out_sets)
+        if r == 0i32 {
+            return out_sets[0u64]
+        }
+        if r != zrowui_vulkan_gen.VK_ERROR_OUT_OF_POOL_MEMORY.raw
+            && r != zrowui_vulkan_gen.VK_ERROR_FRAGMENTED_POOL.raw
+        {
+            check_vk(r, .Resource)?
+            fail .Resource
+        }
+    }
+    let n = p.next_pool_sets
+    let types: [u32; 2] = [
+        zrowui_vulkan_gen.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE.raw.to_u32(),
+        zrowui_vulkan_gen.VK_DESCRIPTOR_TYPE_SAMPLER.raw.to_u32(),
+    ]
+    let counts: [u32; 2] = [n * IMAGE_LEVELS, n]
+    let pool: u64 = 0u64
+    check_vk(VkDlBridgeC.make_desc_pool(dev, n, types, counts, 2u32, mut pool), .Resource)?
+    p.set_pools.push(pool)
+    let doubled = n.to_u64() * 2u64
+    p.next_pool_sets = if doubled > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { doubled.to_u32() }
+    check_vk(VkDlBridgeC.alloc_desc_sets(dev, pool, layouts, 1u32, mut out_sets), .Resource)?
+    out_sets[0u64]
+}
+
+pub fn Pictures.stats(p: Pictures) -> zrowui_gpu_core.ImageStats {
+    let k = p.cache.counters
+    zrowui_gpu_core.ImageStats {
+        textures: p.cache.count(),
+        bytes: p.cache.bytes,
+        uploads: k.uploads,
+        upload_bytes: k.upload_bytes,
+        evictions: k.evictions,
+        failed: k.failed,
+        hits: k.hits,
+        frames: p.cache.frame,
+        levels: k.levels,
+        deferred: k.deferred,
+        last_deferred: k.last_deferred,
+        forgotten: k.forgotten,
+        rolled_back: k.rolled_back,
+        dropped: k.dropped,
+        frame_failures: p.frame_failures,
+    }
+}
+
+pub fn Pictures.set_limits(mut p: Pictures, budget: u64, idle: u32, frame_budget: u64) {
+    p.cache.set_limits(budget, idle, frame_budget)
+}
+
+pub fn Pictures.destroy_pools(mut p: Pictures, dev: u64) needs { VkDlBridgeC } {
+    for pool in p.set_pools {
+        VkDlBridgeC.destroy_desc_pool(dev, pool)
+    }
+    p.set_pools.clear()
+    p.free_sets.clear()
+    p.failed_keys.clear()
+}
+
+/// Records compute level-halving jobs (`halve.comp`) into `cb` ahead of the render pass.
+pub fn record_halve_jobs(
+    dev: u64,
+    layouts: Layouts,
+    halve_pipe: u64,
+    mut sets: ComputeSets,
+    cb: u64,
+    jobs: [zrowui_gpu_core.LevelJob],
+    images: [VkImageRec],
+) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if jobs.len() == 0u64 {
+        return
+    }
+    let made: Vec<u64> = Vec.with_capacity(jobs.len())
+    for j in jobs {
+        if j.src_tex == 0u64 || j.dst_tex == 0u64 || j.src_tex > images.len() || j.dst_tex > images.len() {
+            fail .FrameFailed
+        }
+        let set = sets.alloc(dev, layouts.image_pass)?
+        let src_view = images[j.src_tex - 1u64].view
+        let dst_view = images[j.dst_tex - 1u64].view
+        VkDlBridgeC.update_desc_image_pair(
+            dev, set,
+            src_view, zrowui_vulkan_gen.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL.raw,
+            dst_view, zrowui_vulkan_gen.VK_IMAGE_LAYOUT_GENERAL.raw,
+        )
+        made.push(set)
+    }
+    for j in jobs {
+        VkDlBridgeC.cmd_image_barrier(
+            dev, cb,
+            zrowui_vulkan_gen.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            zrowui_vulkan_gen.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0u32,
+            zrowui_vulkan_gen.VK_ACCESS_SHADER_WRITE_BIT,
+            zrowui_vulkan_gen.VK_IMAGE_LAYOUT_UNDEFINED.raw,
+            zrowui_vulkan_gen.VK_IMAGE_LAYOUT_GENERAL.raw,
+            images[j.dst_tex - 1u64].image,
+        )
+    }
+    VkDlBridgeC.cmd_bind_pipeline(dev, cb, zrowui_vulkan_gen.VK_PIPELINE_BIND_POINT_COMPUTE.raw, halve_pipe)
+    for i in 0u64..jobs.len() {
+        let j = jobs[i]
+        let one: [u64; 1] = [made[i]]
+        VkDlBridgeC.cmd_bind_desc_sets(dev, cb, zrowui_vulkan_gen.VK_PIPELINE_BIND_POINT_COMPUTE.raw, layouts.halve_layout, 0u32, one, 1u32)
+        VkDlBridgeC.cmd_dispatch(dev, cb, (j.w + 7u32) / 8u32, (j.h + 7u32) / 8u32, 1u32)
+        VkDlBridgeC.cmd_image_barrier(
+            dev, cb,
+            zrowui_vulkan_gen.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            zrowui_vulkan_gen.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | zrowui_vulkan_gen.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            zrowui_vulkan_gen.VK_ACCESS_SHADER_WRITE_BIT,
+            zrowui_vulkan_gen.VK_ACCESS_SHADER_READ_BIT,
+            zrowui_vulkan_gen.VK_IMAGE_LAYOUT_GENERAL.raw,
+            zrowui_vulkan_gen.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL.raw,
+            images[j.dst_tex - 1u64].image,
+        )
+    }
+}
+
+/// Allocates a 1-based texture handle in `Core.pics.images`.
+fn Core.pics_store_tex(mut c: Core, rec: VkImageRec) -> u64 {
+    if c.pics.free_images.len() > 0u64 {
+        let id = c.pics.free_images.pop() catch { _ => 0u64 }
+        if id != 0u64 && id <= c.pics.images.len() {
+            c.pics.images[id - 1u64] = rec
+            return id
+        }
+    }
+    c.pics.images.push(rec)
+    c.pics.images.len()
+}
+
+fn Core.pics_tex_bytes(c: Core, tex_id: u64) -> u64 {
+    if tex_id == 0u64 || tex_id > c.pics.images.len() {
+        return 0u64
+    }
+    let rec = c.pics.images[tex_id - 1u64]
+    if rec.has_alloc { rec.alloc.size } else { 0u64 }
+}
+
+fn Core.pics_retire_tex(mut c: Core, tex_id: u64) {
+    if tex_id == 0u64 || tex_id > c.pics.images.len() {
+        return
+    }
+    let rec = c.pics.images[tex_id - 1u64]
+    if rec.image != 0u64 {
+        c.retire_now(DeadItem.image(vk_rec_to_image(rec)))
+    }
+    c.pics.images[tex_id - 1u64] = VkImageRec.empty()
+    c.pics.free_images.push(tex_id)
+}
+
+fn Core.pics_retire_extra(mut c: Core, slot: u64) {
+    if slot >= c.pics.extras.len() {
+        return
+    }
+    let ex = c.pics.extras[slot]
+    if ex.set != 0u64 {
+        c.retire_now(DeadItem.simple(.PictureSet, ex.set))
+    }
+    c.pics.extras[slot] = PictureExtra { set: 0u64, gen: 0u32 }
+}
+
+fn Core.pics_destroy_slot_vk(mut c: Core, slot: u64) {
+    let e = c.pics.cache.entries[slot]
+    for lvl in 0u32..e.have {
+        c.pics_retire_tex(e.levels[lvl.to_u64()])
+    }
+    c.pics_retire_extra(slot)
+    c.pics.cache.entries[slot] = zrowui_gpu_core.PictureEntry.empty()
+    c.pics.cache.free_slots.push(slot)
+}
+
+fn Core.pics_destroy_live_slot_vk(mut c: Core, slot: u64) needs { VkDlBridgeC } {
+    let e = c.pics.cache.entries[slot]
+    if e.extra != std.u64.MAX && e.have > 0u32 && !c.dead && !c.lost {
+        let tex_id = e.levels[0u64]
+        if tex_id != 0u64 && tex_id <= c.pics.images.len() {
+            let cb_r = c.ensure_upload_cb() catch { _ => 0u64 }
+            if cb_r != 0u64 {
+                VkDlBridgeC.cmd_release_live(c.dev, cb_r, c.pics.images[tex_id - 1u64].image, c.queue_family)
+            }
+        }
+    }
+    c.pics_destroy_slot_vk(slot)
+}
+
+fn Core.pics_drop_key_vk(mut c: Core, key: u64) -> bool {
+    let removed = c.pics.cache.key_map.remove(key)
+    let .Some(slot) = removed else {
+        return false
+    }
+    let eb = c.pics.cache.entries[slot].bytes
+    c.pics.cache.bytes = if c.pics.cache.bytes > eb { c.pics.cache.bytes - eb } else { 0u64 }
+    if c.pics.cache.entries[slot].users != 0u32 {
+        c.pics.cache.entries[slot].retired = true
+        return true
+    }
+    c.pics_destroy_slot_vk(slot)
+    true
+}
+
+fn Core.pics_drop_live_vk(mut c: Core, ptr: u64) -> bool needs { VkDlBridgeC } {
+    let removed = c.pics.live_map.remove(ptr)
+    let .Some(slot) = removed else {
+        return false
+    }
+    let eb = c.pics.cache.entries[slot].bytes
+    c.pics.cache.bytes = if c.pics.cache.bytes > eb { c.pics.cache.bytes - eb } else { 0u64 }
+    if c.pics.cache.entries[slot].users != 0u32 {
+        c.pics.cache.entries[slot].retired = true
+        return true
+    }
+    c.pics_destroy_live_slot_vk(slot)
+    true
+}
+
+fn Core.pics_drop_queued_vk(mut c: Core) {
+    c.pics.take_failed()
+    let n = c.pics.cache.drops.len()
+    for i in 0u64..n {
+        let k = c.pics.cache.drops[i]
+        if c.pics_drop_key_vk(k) {
+            c.pics.cache.counters.dropped += 1u64
+        }
+    }
+    c.pics.cache.drops.clear()
+}
+
+fn Core.pics_make_base_vk(mut c: Core, im: zrowui_gpu_core.ImageRef, bpp: u32) -> Option<u64> needs { VkDlBridgeC } {
+    let fmt = picture_vk_format(bpp)
+    if fmt == 0i32 || im.pixels == 0u64 {
+        return .None
+    }
+    let usage = zrowui_vulkan_gen.VK_IMAGE_USAGE_SAMPLED_BIT | zrowui_vulkan_gen.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    let img = c.make_image(im.w, im.h, fmt, usage) catch { _ => { return .None } }
+    let up_ok = try {
+        c.record_upload_from_ptr(img, im.w, im.h, bpp, im.pixels)?
+        true
+    } catch { _ => false }
+    if !up_ok {
+        c.free_image(img)
+        return .None
+    }
+    .Some(c.pics_store_tex(vk_image_to_rec(img)))
+}
+
+fn Core.pics_make_level_vk(mut c: Core, format_raw: u32, w: u32, h: u32) -> Option<u64> needs { VkDlBridgeC } {
+    let bpp = zrowui_gpu_core.picture_format_bpp(format_raw)
+    let fmt = picture_vk_format(bpp)
+    if fmt == 0i32 {
+        return .None
+    }
+    let usage = zrowui_vulkan_gen.VK_IMAGE_USAGE_SAMPLED_BIT | zrowui_vulkan_gen.VK_IMAGE_USAGE_STORAGE_BIT
+    let img = c.make_image(w, h, fmt, usage) catch { _ => { return .None } }
+    .Some(c.pics_store_tex(vk_image_to_rec(img)))
+}
+
+fn Core.pics_alloc_slot_vk(mut c: Core, move e: zrowui_gpu_core.PictureEntry) -> u64 {
+    if c.pics.cache.free_slots.len() > 0u64 {
+        let slot = c.pics.cache.free_slots.pop() catch { _ => 0u64 }
+        c.pics.cache.entries[slot] = e
+        if slot < c.pics.extras.len() {
+            c.pics.extras[slot] = PictureExtra { set: 0u64, gen: 0u32 }
+        }
+        slot
+    } else {
+        let slot = c.pics.cache.entries.len()
+        c.pics.cache.entries.push(e)
+        c.pics.extras.push(PictureExtra { set: 0u64, gen: 0u32 })
+        slot
+    }
+}
+
+@overflow(wrap)
+fn Core.pics_make_levels_vk(mut c: Core, slot: u64, need: u32) -> bool needs { VkDlBridgeC } {
+    let e = c.pics.cache.entries[slot]
+    let want = zrowui_gpu_core.picture_levels_wanted(e.total, need)
+    let bpp = zrowui_gpu_core.picture_format_bpp(e.format_raw).to_u64()
+    while c.pics.cache.entries[slot].have < want {
+        let cur = c.pics.cache.entries[slot]
+        let sz = zrowui_gpu_core.picture_level_size(cur.w, cur.h, cur.have)
+        let .Some(tex_id) = c.pics_make_level_vk(cur.format_raw, sz[0u64], sz[1u64]) else {
+            return false
+        }
+        let src_tex = cur.levels[(cur.have - 1u32).to_u64()]
+        c.pics.cache.jobs.push(zrowui_gpu_core.LevelJob { src_tex: src_tex, dst_tex: tex_id, w: sz[0u64], h: sz[1u64] })
+        let updated = c.pics.cache.entries[slot]
+        updated.levels[updated.have.to_u64()] = tex_id
+        updated.have += 1u32
+        updated.gen = updated.gen + 1u32
+        let n = c.pics_tex_bytes(tex_id)
+        updated.bytes += n
+        if !updated.retired {
+            c.pics.cache.bytes += n
+        }
+        c.pics.cache.entries[slot] = updated
+        c.pics.cache.frame_bytes += sz[0u64].to_u64() * sz[1u64].to_u64() * bpp
+        c.pics.cache.counters.levels += 1u64
+    }
+    true
+}
+
+/// A live picture has an entry for each buffer that the camera goes round with, so a buffer is taken over once. `extra` is the number of the
+/// picture that was read from it last. Kept in `c.pics.live_map` separate from hashed `key_map` keys.
+fn Core.pics_live_vk(mut c: Core, im: zrowui_gpu_core.ImageRef, idx: u64) needs { VkDlBridgeC } {
+    let found = c.pics.live_map.lookup(im.pixels)
+    let slot: u64 = 0u64
+    if found is .Some(s) { slot = s } else {
+        c.pics.cache.counters.failed += 1u64
+        if im.pixels == 0u64 { return }
+        let img = c.import_live(im.pixels, im.w, im.h) catch { _ => { return } }
+        c.pics.cache.counters.failed -= 1u64
+        let entry = zrowui_gpu_core.PictureEntry.empty()
+        entry.alive = true
+        entry.key = im.pixels
+        entry.w = im.w
+        entry.h = im.h
+        entry.format_raw = im.format
+        entry.bytes = img.alloc.size
+        entry.levels[0u64] = c.pics_store_tex(vk_image_to_rec(img))
+        entry.have = 1u32
+        entry.total = 1u32
+        entry.extra = std.u64.MAX
+        slot = c.pics_alloc_slot_vk(move entry)
+        c.pics.live_map.insert(im.pixels, slot)
+        c.pics.cache.bytes += img.alloc.size
+    }
+    if c.pics.cache.entries[slot].extra != im.reserved.to_u64() {
+        let cb = c.ensure_upload_cb() catch { _ => { return } }
+        let tex = c.pics.cache.entries[slot].levels[0u64]
+        if c.pics.cache.entries[slot].extra != std.u64.MAX {
+            VkDlBridgeC.cmd_release_live(c.dev, cb, c.pics.images[tex - 1u64].image, c.queue_family)
+        }
+        VkDlBridgeC.cmd_acquire_live(c.dev, cb, c.pics.images[tex - 1u64].image, c.queue_family)
+        c.pics.cache.entries[slot].extra = im.reserved.to_u64()
+    }
+    c.pics.cache.entries[slot].used = c.pics.cache.frame
+    c.pics.cache.out[idx] = .Picture { slot: slot }
+}
+
+fn Core.pics_request_image_vk(mut c: Core, images: [zrowui_gpu_core.ImageRef], image: u32, levels: u32) needs { VkDlBridgeC } {
+    let img_len = images.len()
+    if image == 0u32 || image.to_u64() > img_len {
+        return
+    }
+    let idx = (image - 1u32).to_u64()
+    let im = images[idx]
+    if im.format == zrowui_gpu_core.IMAGE_LIVE { c.pics_live_vk(im, idx); return }
+    let slot: u64 = 0u64
+    let created = false
+    let existing = c.pics.cache.key_map.lookup(im.key)
+    if existing is .Some(hit_slot) {
+        c.pics.cache.counters.hits += 1u64
+        let hit = c.pics.cache.entries[hit_slot]
+        if hit.have < zrowui_gpu_core.picture_levels_wanted(hit.total, levels) && c.pics.cache.frame_bytes >= c.pics.cache.frame_budget {
+            c.pics.cache.out[idx] = .Deferred
+            c.pics.cache.counters.deferred += 1u64
+            return
+        }
+        slot = hit_slot
+    } else {
+        let .Some(up) = plan_image_upload(im, levels) else {
+            c.pics.cache.out[idx] = .Failed
+            c.pics.cache.counters.failed += 1u64
+            return
+        }
+        if c.pics.cache.frame_bytes >= c.pics.cache.frame_budget {
+            c.pics.cache.out[idx] = .Deferred
+            c.pics.cache.counters.deferred += 1u64
+            return
+        }
+        let .Some(base_tex) = c.pics_make_base_vk(im, up.bpp) else {
+            c.pics.cache.out[idx] = .Failed
+            c.pics.cache.counters.failed += 1u64
+            return
+        }
+        let entry = zrowui_gpu_core.PictureEntry.empty()
+        entry.alive = true
+        entry.key = im.key
+        entry.w = im.w
+        entry.h = im.h
+        entry.format_raw = im.format
+        entry.levels[0u64] = base_tex
+        entry.have = 1u32
+        entry.total = up.total_levels
+        entry.bytes = c.pics_tex_bytes(base_tex)
+        slot = c.pics_alloc_slot_vk(move entry)
+        c.pics.cache.key_map.insert(im.key, slot)
+        c.pics.cache.bytes += c.pics.cache.entries[slot].bytes
+        c.pics.cache.counters.uploads += 1u64
+        c.pics.cache.counters.upload_bytes += up.base_bytes
+        c.pics.cache.frame_bytes += up.base_bytes
+        created = true
+    }
+    let cur = c.pics.cache.entries[slot]
+    let want = zrowui_gpu_core.picture_levels_wanted(cur.total, levels)
+    if (created || cur.have < want) && cur.mark != c.pics.cache.frame {
+        let have_before = if created { 1u32 } else { cur.have }
+        c.pics.cache.changes.push(zrowui_gpu_core.PictureChange { key: im.key, slot: slot, have_before: have_before })
+        c.pics.cache.entries[slot].mark = c.pics.cache.frame
+    }
+    if !c.pics_make_levels_vk(slot, levels) {
+        c.pics.cache.out[idx] = .Failed
+        c.pics.cache.counters.failed += 1u64
+        return
+    }
+    c.pics.cache.entries[slot].used = c.pics.cache.frame
+    c.pics.cache.out[idx] = .Picture { slot: slot }
+}
+
+fn Core.pics_evict_vk(mut c: Core) needs { VkDlBridgeC } {
+    if c.pics.cache.key_map.len() == 0u64 && c.pics.live_map.len() == 0u64 {
+        return
+    }
+    if (c.pics.cache.frame % zrowui_gpu_core.PICTURE_IDLE_SCAN_EVERY) == 0u64 {
+        c.pics.cache.scratch.clear()
+        let live_scratch: Vec<u64> = Vec.new()
+        let n = c.pics.cache.entries.len()
+        for i in 0u64..n {
+            let e = c.pics.cache.entries[i]
+            if e.alive && !e.retired && (c.pics.cache.frame - e.used) >= c.pics.cache.idle.to_u64() {
+                if e.format_raw == zrowui_gpu_core.IMAGE_LIVE {
+                    live_scratch.push(e.key)
+                } else {
+                    c.pics.cache.scratch.push(e.key)
+                }
+            }
+        }
+        let ns = c.pics.cache.scratch.len()
+        for i in 0u64..ns {
+            let k = c.pics.cache.scratch[i]
+            if c.pics_drop_key_vk(k) {
+                c.pics.cache.counters.evictions += 1u64
+            }
+        }
+        for lk in live_scratch {
+            if c.pics_drop_live_vk(lk) {
+                c.pics.cache.counters.evictions += 1u64
+            }
+        }
+    }
+    while c.pics.cache.bytes > c.pics.cache.budget {
+        let found = false
+        let oldest_key: u64 = 0u64
+        let oldest_live = false
+        let oldest_used: u64 = std.u64.MAX
+        let n = c.pics.cache.entries.len()
+        for i in 0u64..n {
+            let e = c.pics.cache.entries[i]
+            if e.alive && !e.retired && e.used < c.pics.cache.frame && e.used < oldest_used {
+                oldest_used = e.used
+                oldest_key = e.key
+                oldest_live = e.format_raw == zrowui_gpu_core.IMAGE_LIVE
+                found = true
+            }
+        }
+        if !found {
+            return
+        }
+        if oldest_live {
+            let _ = c.pics_drop_live_vk(oldest_key)
+        } else {
+            let _ = c.pics_drop_key_vk(oldest_key)
+        }
+        c.pics.cache.counters.evictions += 1u64
+    }
+}
+
+/// Resolves all picture images referenced by `batches` and `shades`, staging uploads into `c.uploads`
+/// and queuing mip-level halving jobs in `c.pics.cache.jobs`.
+pub fn Core.pics_resolve_frame_vk(
+    mut c: Core,
+    batches: [zrowui_gpu_core.Batch],
+    images: [zrowui_gpu_core.ImageRef],
+    shades: [zrowui_gpu_core.Shade],
+) needs { VkDlBridgeC } {
+    c.pics_drop_queued_vk()
+    c.pics.cache.frame += 1u64
+    c.pics.cache.frame_bytes = 0u64
+    c.pics.cache.out.clear()
+    c.pics.cache.jobs.clear()
+    c.pics.cache.fresh.clear()
+    c.pics.cache.changes.clear()
+    let prev_def = c.pics.cache.counters.deferred
+    for _i in 0u64..images.len() {
+        c.pics.cache.out.push(.Failed)
+    }
+    for bt in batches {
+        if bt.count != 0u32 && bt.image != 0u32 {
+            c.pics_request_image_vk(images, bt.image, bt.levels)
+        }
+    }
+    for sh in shades {
+        if sh.images[0u64] != 0u32 {
+            c.pics_request_image_vk(images, sh.images[0u64], 1u32)
+        }
+        if sh.images[1u64] != 0u32 {
+            c.pics_request_image_vk(images, sh.images[1u64], 1u32)
+        }
+    }
+    c.pics.cache.counters.last_deferred = c.pics.cache.counters.deferred - prev_def
+    let n_ch = c.pics.cache.changes.len()
+    for i in 0u64..n_ch {
+        let ch = c.pics.cache.changes[i]
+        let e = c.pics.cache.entries[ch.slot]
+        if e.have > ch.have_before {
+            c.pics.cache.fresh.push(ch)
+        }
+    }
+    c.pics_evict_vk()
+}
+
+@overflow(wrap)
+pub fn Core.pics_rollback_vk(mut c: Core, leave_out: bool) {
+    let n = c.pics.cache.fresh.len()
+    for i in 0u64..n {
+        let ch = c.pics.cache.fresh[i]
+        let e = c.pics.cache.entries[ch.slot]
+        while e.have > ch.have_before {
+            e.have -= 1u32
+            let tex_id = e.levels[e.have.to_u64()]
+            let bytes = c.pics_tex_bytes(tex_id)
+            e.bytes -= bytes
+            if !e.retired {
+                c.pics.cache.bytes -= bytes
+            }
+            c.pics_retire_tex(tex_id)
+        }
+        e.gen = e.gen + 1u32
+        c.pics.cache.entries[ch.slot] = e
+        c.pics.cache.counters.rolled_back += 1u64
+        if leave_out {
+            for j in 0u64..c.pics.cache.out.len() {
+                if c.pics.cache.out[j] is .Picture { slot: s } {
+                    if s == ch.slot {
+                        c.pics.cache.out[j] = .Failed
+                    }
+                }
+            }
+        }
+    }
+    c.pics.cache.fresh.clear()
+    c.pics.cache.jobs.clear()
+}
+
+pub fn Core.pics_take_vk(mut c: Core, slot: u64) {
+    if slot < c.pics.cache.entries.len() {
+        c.pics.cache.entries[slot].users += 1u32
+    }
+}
+
+pub fn Core.pics_release_vk(mut c: Core, slot: u64) needs { VkDlBridgeC } {
+    if slot >= c.pics.cache.entries.len() {
+        return
+    }
+    if c.pics.cache.entries[slot].users > 0u32 {
+        c.pics.cache.entries[slot].users -= 1u32
+    }
+    if c.pics.cache.entries[slot].retired && c.pics.cache.entries[slot].users == 0u32 {
+        if c.pics.cache.entries[slot].format_raw == zrowui_gpu_core.IMAGE_LIVE {
+            c.pics_destroy_live_slot_vk(slot)
+        } else {
+            c.pics_destroy_slot_vk(slot)
+        }
+    }
+}
+
+/// Returns the descriptor set 1 matching `slot`'s current mip level generation (retiring any stale set).
+pub fn Core.pics_set_of_vk(mut c: Core, slot: u64) -> u64 needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if slot >= c.pics.cache.entries.len() || slot >= c.pics.extras.len() {
+        fail .FrameFailed
+    }
+    let e = c.pics.cache.entries[slot]
+    let ex = c.pics.extras[slot]
+    if ex.set != 0u64 && ex.gen == e.gen {
+        return ex.set
+    }
+    let set = c.pics.alloc_set(c.dev, c.layouts.set1)?
+    let views: Vec<u64> = Vec.with_capacity(IMAGE_LEVELS.to_u64())
+    for k in 0u32..IMAGE_LEVELS {
+        let tex_id = e.level(k)
+        if tex_id == 0u64 || tex_id > c.pics.images.len() {
+            c.pics.recycle_set(set)
+            fail .FrameFailed
+        }
+        views.push(c.pics.images[tex_id - 1u64].view)
+    }
+    VkDlBridgeC.update_desc_set1_levels(
+        c.dev,
+        set,
+        views.view_of(),
+        zrowui_vulkan_gen.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL.raw,
+    )
+    if ex.set != 0u64 {
+        c.retire_now(DeadItem.simple(.PictureSet, ex.set))
+    }
+    c.pics.extras[slot] = PictureExtra { set: set, gen: e.gen }
+    set
+}
+
+/// Releases all live picture images/sets into the graveyard during device teardown.
+pub fn Core.pics_deinit_vk(mut c: Core) {
+    let n = c.pics.cache.entries.len()
+    for i in 0u64..n {
+        let e = c.pics.cache.entries[i]
+        if e.alive {
+            for lvl in 0u32..e.have {
+                c.pics_retire_tex(e.levels[lvl.to_u64()])
+            }
+            c.pics_retire_extra(i)
+            c.pics.cache.entries[i] = zrowui_gpu_core.PictureEntry.empty()
+        }
+    }
+    c.pics.cache.free_slots.clear()
+    c.pics.cache.key_map = Map.new()
+    c.pics.live_map = Map.new()
+    c.pics.cache.bytes = 0u64
+    c.pics.cache.out.clear()
+    c.pics.cache.jobs.clear()
+    c.pics.cache.fresh.clear()
+    c.pics.cache.changes.clear()
+    c.pics.cache.drops.clear()
+    c.pics.cache.scratch.clear()
+    c.pics.extras.clear()
+    for i in 0u64..c.pics.images.len() {
+        let rec = c.pics.images[i]
+        if rec.image != 0u64 {
+            c.retire_now(DeadItem.image(vk_rec_to_image(rec)))
+            c.pics.images[i] = VkImageRec.empty()
+        }
+    }
+    c.pics.images.clear()
+    c.pics.free_images.clear()
+}

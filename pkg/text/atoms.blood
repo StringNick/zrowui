@@ -1,0 +1,412 @@
+namespace zrowui_text
+
+// Inline atoms of a native text field: non-editable U+FFFC placeholders backed by a deduped table.
+
+/// U+FFFC OBJECT REPLACEMENT CHARACTER.
+pub const OBJECT_CHAR: u32 = 0xFFFC
+/// UTF-8 encoding of U+FFFC (3 bytes).
+pub const OBJECT_UTF8: [u8; 3] = [0xEFu8, 0xBFu8, 0xBCu8]
+pub const OBJECT_LEN: u32 = 3
+
+pub const MAX_LIVE_ATOMS: u32 = 512
+pub const MAX_ATOM_ENTRIES: u32 = 2048
+pub const MAX_ATOM_POOL_BYTES: u32 = 1 << 20
+pub const MAX_ATOM_ID_BYTES: u32 = 256
+pub const MAX_ATOM_LABEL_BYTES: u32 = 512
+pub const MAX_EDIT_ATOMS: u32 = MAX_LIVE_ATOMS
+
+pub const ATOM_STYLE_BACKGROUND: u32 = 1
+pub const ATOM_STYLE_COLOR: u32 = 2
+pub const ATOM_STYLE_RADIUS: u32 = 4
+pub const ATOM_STYLE_ALL: u32 = ATOM_STYLE_BACKGROUND | ATOM_STYLE_COLOR | ATOM_STYLE_RADIUS
+
+pub const ATOM_RECORD_BYTES: u64 = 24
+
+/// Recoverable atom errors.
+@derive(Copy, Eq, Show)
+pub enum AtomError {
+    AtomLimit
+    AtomMismatch
+}
+
+/// Straight sRGB chip style (`r | g<<8 | b<<16 | a<<24`); absent flags use field default.
+@derive(Copy, Eq, Default, Show)
+pub struct AtomStyle {
+    pub flags: u32
+    pub background: u32
+    pub color: u32
+    pub radius: f32
+}
+
+/// Borrowed atom payload.
+@derive(Copy)
+pub struct Atom {
+    pub id: [u8]
+    pub label: [u8]
+    pub style: AtomStyle
+}
+
+/// Owned atom payload (for tests and round-trips).
+pub struct OwnedAtom {
+    pub id: Vec<u8>
+    pub label: Vec<u8>
+    pub style: AtomStyle
+}
+
+/// Table entry indexing into `AtomTable.pool`.
+@derive(Copy, Eq, Default)
+priv struct AtomEntry {
+    id_off: u32
+    id_len: u32
+    label_off: u32
+    label_len: u32
+    style: AtomStyle
+}
+
+/// Live atom in the text buffer, sorted by U+FFFC byte offset.
+@derive(Copy, Eq, Default, Show)
+pub struct Placed {
+    pub serial: u32
+    pub at8: u32
+}
+
+priv fn same_style(a: AtomStyle, b: AtomStyle) -> bool {
+    a.flags == b.flags
+        && a.background == b.background
+        && a.color == b.color
+        && std.f32.to_bits(a.radius) == std.f32.to_bits(b.radius)
+}
+
+priv fn is_finite_f32(x: f32) -> bool {
+    (std.f32.to_bits(x) & 0x7F800000u32) != 0x7F800000u32
+}
+
+priv fn slice_eq(a: [u8], b: [u8]) -> bool {
+    if (a.len() != b.len()) { return false }
+    for i in 0u64..a.len() {
+        if (a[i] != b[i]) { return false }
+    }
+    true
+}
+
+/// Validates atom bounds, UTF-8 validity, label restrictions, and style flags.
+pub fn validate_atom(a: Atom) fails { AtomError } {
+    if (a.id.len() == 0 || a.id.len() > MAX_ATOM_ID_BYTES.to_u64() || a.label.len() == 0 || a.label.len() > MAX_ATOM_LABEL_BYTES.to_u64()) {
+        fail .AtomMismatch
+    }
+    if (!utf8_valid(a.id) || !utf8_valid(a.label)) {
+        fail .AtomMismatch
+    }
+    if (next_object(a.label, 0).is_some()) {
+        fail .AtomMismatch
+    }
+    for b in a.label {
+        if (b == 0x0Au8) { fail .AtomMismatch }
+    }
+    let s = a.style
+    if ((s.flags & ~ATOM_STYLE_ALL) != 0) { fail .AtomMismatch }
+    if ((s.flags & ATOM_STYLE_BACKGROUND) == 0 && s.background != 0) { fail .AtomMismatch }
+    if ((s.flags & ATOM_STYLE_COLOR) == 0 && s.color != 0) { fail .AtomMismatch }
+    if (!is_finite_f32(s.radius) || s.radius < 0.0 || s.radius > 256.0 || ((s.flags & ATOM_STYLE_RADIUS) == 0 && s.radius != 0.0)) {
+        fail .AtomMismatch
+    }
+}
+
+/// Byte offset of the first U+FFFC in `s` at or after `at`.
+pub fn next_object(s: [u8], at: u64) -> Option<u64> {
+    let n = s.len()
+    let i = at
+    while (i + 3 <= n) {
+        if (s[i] == 0xEFu8 && s[i + 1] == 0xBFu8 && s[i + 2] == 0xBCu8) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Counts U+FFFC placeholders in `s`.
+pub fn count_objects(s: [u8]) -> u32 {
+    let n: u32 = 0
+    let at: u64 = 0
+    while next_object(s, at) is .Some(i) {
+        n += 1
+        at = i + OBJECT_LEN.to_u64()
+    }
+    n
+}
+
+/// Copies `s` without any U+FFFC placeholder bytes into `out`.
+pub fn strip_objects(s: [u8], mut out: Vec<u8>) {
+    out.clear()
+    let at: u64 = 0
+    while next_object(s, at) is .Some(i) {
+        out.push_bytes(s[at..i])
+        at = i + OBJECT_LEN.to_u64()
+    }
+    out.push_bytes(s[at..s.len()])
+}
+
+/// Deduplicated atom payload table and sorted live atom placements for one field.
+pub struct AtomTable {
+    entries: Vec<AtomEntry>
+    pool: Vec<u8>
+    pub live: Vec<Placed>
+    pub epoch: u32
+}
+
+pub fn AtomTable.new() -> AtomTable {
+    AtomTable {
+        entries: []
+        pool: []
+        live: []
+        epoch: 0
+    }
+}
+
+pub fn AtomTable.entry_count(t: AtomTable) -> u64 {
+    t.entries.len()
+}
+
+pub fn AtomTable.atom(t: AtomTable, serial: u32) -> Atom from { t } {
+    let e = t.entries[serial.to_u64()]
+    let id_off = e.id_off.to_u64()
+    let id_end = id_off + e.id_len.to_u64()
+    let lbl_off = e.label_off.to_u64()
+    let lbl_end = lbl_off + e.label_len.to_u64()
+    let p = t.pool.view_of()
+    Atom {
+        id: p[id_off..id_end]
+        label: p[lbl_off..lbl_end]
+        style: e.style
+    }
+}
+
+pub fn AtomTable.lower_bound(t: AtomTable, at8: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = t.live.len()
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2
+        if (t.live[mid].at8 < at8) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn AtomTable.live_at(t: AtomTable, at8: u32) -> Option<Placed> {
+    let i = t.lower_bound(at8)
+    if (i < t.live.len() && t.live[i].at8 == at8) {
+        return .Some(t.live[i])
+    }
+    .None
+}
+
+pub fn AtomTable.live_in(t: AtomTable, s: u32, e: u32) -> [Placed] from { t } {
+    let a = t.lower_bound(s)
+    let b = t.lower_bound(e)
+    t.live.view_of()[a..b]
+}
+
+priv fn find_entry(t: AtomTable, a: Atom) -> Option<u32> {
+    let p = t.pool.view_of()
+    let i: u64 = 0
+    while (i < t.entries.len()) {
+        let e = t.entries[i]
+        if (e.id_len.to_u64() == a.id.len() && e.label_len.to_u64() == a.label.len() && same_style(e.style, a.style)) {
+            let io = e.id_off.to_u64()
+            let lo = e.label_off.to_u64()
+            if (slice_eq(p[io..(io + e.id_len.to_u64())], a.id) && slice_eq(p[lo..(lo + e.label_len.to_u64())], a.label)) {
+                return .Some(i.to_u32())
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn AtomTable.can_add(t: AtomTable, a: Atom) -> bool {
+    if (find_entry(t, a).is_some()) { return true }
+    t.entries.len() < MAX_ATOM_ENTRIES.to_u64() && (t.pool.len() + a.id.len() + a.label.len()) <= MAX_ATOM_POOL_BYTES.to_u64()
+}
+
+pub fn AtomTable.fits(t: AtomTable, items: [Atom]) -> bool {
+    let entries = t.entries.len()
+    let bytes = t.pool.len()
+    for a in items {
+        if (find_entry(t, a).is_some()) { continue }
+        entries += 1
+        bytes += a.id.len() + a.label.len()
+    }
+    entries <= MAX_ATOM_ENTRIES.to_u64() && bytes <= MAX_ATOM_POOL_BYTES.to_u64()
+}
+
+pub fn AtomTable.add(mut t: AtomTable, a: Atom) -> u32 fails { AtomError } {
+    validate_atom(a)?
+    if find_entry(t, a) is .Some(s) { return s }
+    if (!t.can_add(a)) { fail .AtomLimit }
+    let id_off = t.pool.len().to_u32()
+    t.pool.push_bytes(a.id)
+    let label_off = t.pool.len().to_u32()
+    t.pool.push_bytes(a.label)
+    t.entries.push(AtomEntry {
+        id_off: id_off
+        id_len: a.id.len().to_u32()
+        label_off: label_off
+        label_len: a.label.len().to_u32()
+        style: a.style
+    })
+    (t.entries.len() - 1).to_u32()
+}
+
+/// Checks atom count cap for replacing `[s, e)` with `ins` new atoms.
+pub fn AtomTable.check_edit(t: AtomTable, s: u32, e: u32, ins: u32) fails { AtomError } {
+    let removed = t.lower_bound(e) - t.lower_bound(s)
+    let after = t.live.len() - removed + ins.to_u64()
+    if (after > MAX_LIVE_ATOMS.to_u64() || ins > MAX_EDIT_ATOMS) {
+        fail .AtomLimit
+    }
+}
+
+/// Replaces atoms in `[s, e)` with `ins` serials positioned at `s + ins_at[i]` after a `new_len` replacement.
+pub fn AtomTable.apply_edit(mut t: AtomTable, s: u32, e: u32, new_len: u32, ins: [u32], ins_at: [u32]) {
+    let a = t.lower_bound(s)
+    let b = t.lower_bound(e)
+    let delta: i64 = new_len.to_i64() - (e - s).to_i64()
+    let next_live: Vec<Placed> = Vec.with_capacity(t.live.len() - (b - a) + ins.len())
+    let i: u64 = 0
+    while (i < a) {
+        next_live.push(t.live[i])
+        i += 1
+    }
+    let j: u64 = 0
+    while (j < ins.len()) {
+        next_live.push(Placed { serial: ins[j], at8: s + ins_at[j] })
+        j += 1
+    }
+    let k = b
+    while (k < t.live.len()) {
+        let p = t.live[k]
+        next_live.push(Placed { serial: p.serial, at8: (p.at8.to_i64() + delta).to_u32() })
+        k += 1
+    }
+    t.live = next_live
+}
+
+/// Retains only entries where `used[i]` is true and writes `old -> new` indices into `remap`.
+@overflow(wrap)
+pub fn AtomTable.compact(mut t: AtomTable, used: [bool], mut remap: [u32]) {
+    let new_entries: Vec<AtomEntry> = []
+    let new_pool: Vec<u8> = []
+    let old_pool = t.pool.view_of()
+    let i: u64 = 0
+    while (i < t.entries.len()) {
+        if (!used[i]) {
+            i += 1
+            continue
+        }
+        let e = t.entries[i]
+        remap[i] = new_entries.len().to_u32()
+        let id_off = new_pool.len().to_u32()
+        let io = e.id_off.to_u64()
+        new_pool.push_bytes(old_pool[io..(io + e.id_len.to_u64())])
+        let label_off = new_pool.len().to_u32()
+        let lo = e.label_off.to_u64()
+        new_pool.push_bytes(old_pool[lo..(lo + e.label_len.to_u64())])
+        new_entries.push(AtomEntry {
+            id_off: id_off
+            id_len: e.id_len
+            label_off: label_off
+            label_len: e.label_len
+            style: e.style
+        })
+        i += 1
+    }
+    t.entries = new_entries
+    t.pool = new_pool
+    for p in mut t.live {
+        p.serial = remap[p.serial.to_u64()]
+    }
+    t.epoch = t.epoch + 1
+}
+
+/// Restores `live` from parallel arrays of serials and byte offsets.
+pub fn AtomTable.restore(mut t: AtomTable, serials: [u32], at8: [u32]) {
+    t.live.clear()
+    let n = if (serials.len() < at8.len()) { serials.len() } else { at8.len() }
+    for i in 0u64..n {
+        t.live.push(Placed { serial: serials[i], at8: at8[i] })
+    }
+}
+
+// Wire encoding/decoding (little-endian u32 words).
+
+pub fn encoded_atoms_len(atoms: [Atom]) -> u64 {
+    let n: u64 = 4
+    for a in atoms {
+        n += ATOM_RECORD_BYTES + a.id.len() + a.label.len()
+    }
+    n
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 24) & 0xFF).to_u8())
+}
+
+priv fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1].to_u32() << 8)
+        | (b[at + 2].to_u32() << 16)
+        | (b[at + 3].to_u32() << 24)
+}
+
+/// Encodes an atom list to little-endian wire format.
+pub fn encode_atom_list(atoms: [Atom], mut out: Vec<u8>) {
+    push_u32_le(mut out, atoms.len().to_u32())
+    for a in atoms {
+        push_u32_le(mut out, a.style.flags)
+        push_u32_le(mut out, a.style.background)
+        push_u32_le(mut out, a.style.color)
+        push_u32_le(mut out, std.f32.to_bits(a.style.radius))
+        push_u32_le(mut out, a.id.len().to_u32())
+        push_u32_le(mut out, a.label.len().to_u32())
+        out.push_bytes(a.id)
+        out.push_bytes(a.label)
+    }
+}
+
+/// Decodes a wire-encoded atom list strictly (rejecting trailing bytes).
+pub fn decode_atom_list(bytes: [u8], mut out: Vec<Atom>) fails { AtomError } {
+    out.clear()
+    if (bytes.len() < 4) { fail .AtomMismatch }
+    let count = read_u32_le(bytes, 0)
+    if (count > MAX_EDIT_ATOMS) { fail .AtomLimit }
+    let at: u64 = 4
+    let i: u32 = 0
+    while (i < count) {
+        if (bytes.len() - at < ATOM_RECORD_BYTES) { fail .AtomMismatch }
+        let style = AtomStyle {
+            flags: read_u32_le(bytes, at)
+            background: read_u32_le(bytes, at + 4)
+            color: read_u32_le(bytes, at + 8)
+            radius: std.f32.from_bits(read_u32_le(bytes, at + 12))
+        }
+        let id_len = read_u32_le(bytes, at + 16).to_u64()
+        let label_len = read_u32_le(bytes, at + 20).to_u64()
+        at += ATOM_RECORD_BYTES
+        if (id_len > MAX_ATOM_ID_BYTES.to_u64() || label_len > MAX_ATOM_LABEL_BYTES.to_u64() || bytes.len() - at < id_len + label_len) {
+            fail .AtomMismatch
+        }
+        let a = Atom {
+            id: bytes[at..(at + id_len)]
+            label: bytes[(at + id_len)..(at + id_len + label_len)]
+            style: style
+        }
+        at += id_len + label_len
+        validate_atom(a)?
+        out.push(a)
+        i += 1
+    }
+    if (at != bytes.len()) { fail .AtomMismatch }
+}

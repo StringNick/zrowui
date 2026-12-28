@@ -1,0 +1,555 @@
+// Self-contained tests for multi-frame APNG and Animated WebP decoding.
+// Covers dispose NONE/BACKGROUND/PREVIOUS, blend SOURCE/OVER, sub-rects, delays,
+// loop counts, default-image skipping, ALPH+VP8 wrapping, and malformed/bomb rejections.
+namespace zrowui_image.tests
+
+priv fn put_u16_be(mut dst: Vec<u8>, v: u16) {
+    dst.push(((v >> 8u16) & 0xffu16).to_u8())
+    dst.push((v & 0xffu16).to_u8())
+}
+
+priv fn put_u32_be(mut dst: Vec<u8>, v: u32) {
+    dst.push(((v >> 24u32) & 0xffu32).to_u8())
+    dst.push(((v >> 16u32) & 0xffu32).to_u8())
+    dst.push(((v >> 8u32) & 0xffu32).to_u8())
+    dst.push((v & 0xffu32).to_u8())
+}
+
+priv fn put_u16_le(mut dst: Vec<u8>, v: u16) {
+    dst.push((v & 0xffu16).to_u8())
+    dst.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn put_u24_le(mut dst: Vec<u8>, v: u32) {
+    dst.push((v & 0xffu32).to_u8())
+    dst.push(((v >> 8u32) & 0xffu32).to_u8())
+    dst.push(((v >> 16u32) & 0xffu32).to_u8())
+}
+
+priv fn put_u32_le(mut dst: Vec<u8>, v: u32) {
+    dst.push((v & 0xffu32).to_u8())
+    dst.push(((v >> 8u32) & 0xffu32).to_u8())
+    dst.push(((v >> 16u32) & 0xffu32).to_u8())
+    dst.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn write_png_chunk(mut out: Vec<u8>, tag: [u8], body: [u8]) {
+    put_u32_be(mut out, body.len().to_u32())
+    let crc_start = out.len()
+    out.push_bytes(tag)
+    out.push_bytes(body)
+    let crc = std.hash.crc32(out.view_of()[crc_start..out.len()])
+    put_u32_be(mut out, crc)
+}
+
+priv fn extract_png_idat(png: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 8u64
+    while i + 12u64 <= png.len() {
+        let len = std.bytes.load_u32_be(png, i).to_u64()
+        let tag = png[i + 4u64..i + 8u64]
+        if std.bytes.eq(tag, b"IDAT") {
+            out.push_bytes(png[i + 8u64..i + 8u64 + len])
+        }
+        i += 12u64 + len
+    }
+    move out
+}
+
+priv fn solid_rgba(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4u64)
+    for _i in 0u64..(w.to_u64() * h.to_u64()) {
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(a)
+    }
+    move out
+}
+
+priv fn encode_png_idat(w: u32, h: u32, rgba: [u8]) -> Vec<u8> {
+    // Emit valid uncompressed zlib stream (RFC 1950 + RFC 1951 stored block) for exact RGBA8 PNG scanlines
+    // so every APNG test frame is guaranteed bit_depth=8, color_type=6 regardless of encoder optimizations.
+    let row_bytes = w.to_u64() * 4u64
+    let raw_len = (row_bytes + 1u64) * h.to_u64()
+    let raw: Vec<u8> = Vec.with_capacity_u8(raw_len)
+    for y in 0u64..h.to_u64() {
+        raw.push(0u8) // filter type None
+        let s = y * row_bytes
+        raw.push_bytes(rgba[s..s + row_bytes])
+    }
+    let z: Vec<u8> = Vec.with_capacity_u8(raw_len + 11u64)
+    z.push(0x78u8)
+    z.push(0x01u8)
+    let pos: u64 = 0u64
+    while pos < raw_len {
+        let rem = raw_len - pos
+        let blk = std.num.min(rem, 65535u64)
+        let is_final = if pos + blk >= raw_len { 1u8 } else { 0u8 }
+        z.push(is_final)
+        let blen = blk.to_u16()
+        let nlen = blen ^ 0xffffu16
+        put_u16_le(mut z, blen)
+        put_u16_le(mut z, nlen)
+        z.push_bytes(raw.view_of()[pos..pos + blk])
+        pos += blk
+    }
+    // Adler-32 checksum (big-endian).
+    let s1: u32 = 1u32
+    let s2: u32 = 0u32
+    let rv = raw.view_of()
+    for i in 0u64..raw_len {
+        s1 = (s1 + rv[i].to_u32()) % 65521u32
+        s2 = (s2 + s1) % 65521u32
+    }
+    put_u32_be(mut z, (s2 << 16u32) | s1)
+    move z
+}
+
+priv fn make_fctl_body(seq: u32, w: u32, h: u32, x: u32, y: u32, num: u16, den: u16, disp: u8, blend: u8) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(26u64)
+    put_u32_be(mut b, seq)
+    put_u32_be(mut b, w)
+    put_u32_be(mut b, h)
+    put_u32_be(mut b, x)
+    put_u32_be(mut b, y)
+    put_u16_be(mut b, num)
+    put_u16_be(mut b, den)
+    b.push(disp)
+    b.push(blend)
+    move b
+}
+
+priv fn make_fdat_body(seq: u32, idat: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(4u64 + idat.len())
+    put_u32_be(mut b, seq)
+    b.push_bytes(idat)
+    move b
+}
+
+priv fn frame_px(img: view zrowui_image.DecodedImage, frame: u32, x: u32, y: u32) -> [u8; 4] {
+    let fbytes = img.width.to_u64() * img.height.to_u64() * 4u64
+    let o = frame.to_u64() * fbytes + (y.to_u64() * img.width.to_u64() + x.to_u64()) * 4u64
+    [img.pixels[o], img.pixels[o + 1u64], img.pixels[o + 2u64], img.pixels[o + 3u64]]
+}
+
+priv fn near4(a: [u8; 4], b: [u8; 4], tol: i32) -> bool {
+    for c in 0u64..4u64 {
+        let d = a[c].to_i32() - b[c].to_i32()
+        let ad = if d >= 0i32 { d } else { -d }
+        if ad > tol { return false }
+    }
+    true
+}
+
+priv fn make_ihdr_body(w: u32, h: u32) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(13u64)
+    put_u32_be(mut b, w)
+    put_u32_be(mut b, h)
+    b.push(8u8); b.push(6u8); b.push(0u8); b.push(0u8); b.push(0u8)
+    move b
+}
+
+priv fn make_actl_body(num_frames: u32, num_plays: u32) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(8u64)
+    put_u32_be(mut b, num_frames)
+    put_u32_be(mut b, num_plays)
+    move b
+}
+
+test "apng: 4-frame dispose NONE/BACKGROUND/PREVIOUS, blend SOURCE/OVER, delays, loops" {
+    let none = std.sync.Atomic.new<u32>(0u32)
+    // Canvas 4x4:
+    // Frame 0: full 4x4 red (255,0,0,255), delay 1/2s = 500ms, DISPOSE_NONE, BLEND_SOURCE.
+    // Frame 1: 2x2 sub-rect at (1,1) semi-transparent blue (0,0,255,128), delay 25/0 -> 250ms, DISPOSE_PREVIOUS, BLEND_OVER.
+    // Frame 2: 2x2 sub-rect at (0,0) green (0,255,0,255), delay 0/100 -> clamped 100ms, DISPOSE_BACKGROUND, BLEND_SOURCE.
+    // Frame 3: 1x1 sub-rect at (3,3) yellow (255,255,0,255), delay 50/1000 -> 50ms, DISPOSE_NONE, BLEND_SOURCE.
+    let f0 = solid_rgba(4u32, 4u32, 255u8, 0u8, 0u8, 255u8)
+    let f1 = solid_rgba(2u32, 2u32, 0u8, 0u8, 255u8, 128u8)
+    let f2 = solid_rgba(2u32, 2u32, 0u8, 255u8, 0u8, 255u8)
+    let f3 = solid_rgba(1u32, 1u32, 255u8, 255u8, 0u8, 255u8)
+    let i0 = encode_png_idat(4u32, 4u32, f0.view_of())
+    let i1 = encode_png_idat(2u32, 2u32, f1.view_of())
+    let i2 = encode_png_idat(2u32, 2u32, f2.view_of())
+    let i3 = encode_png_idat(1u32, 1u32, f3.view_of())
+
+    let apng: Vec<u8> = []
+    apng.push_bytes(b"\x89PNG\r\n\x1a\n")
+    write_png_chunk(mut apng, b"IHDR", make_ihdr_body(4u32, 4u32).view_of())
+    write_png_chunk(mut apng, b"acTL", make_actl_body(4u32, 3u32).view_of())
+    write_png_chunk(mut apng, b"fcTL", make_fctl_body(0u32, 4u32, 4u32, 0u32, 0u32, 1u16, 2u16, 0u8, 0u8).view_of())
+    write_png_chunk(mut apng, b"IDAT", i0.view_of())
+    write_png_chunk(mut apng, b"fcTL", make_fctl_body(1u32, 2u32, 2u32, 1u32, 1u32, 25u16, 0u16, 2u8, 1u8).view_of())
+    write_png_chunk(mut apng, b"fdAT", make_fdat_body(2u32, i1.view_of()).view_of())
+    write_png_chunk(mut apng, b"fcTL", make_fctl_body(3u32, 2u32, 2u32, 0u32, 0u32, 0u16, 100u16, 1u8, 0u8).view_of())
+    write_png_chunk(mut apng, b"fdAT", make_fdat_body(4u32, i2.view_of()).view_of())
+    write_png_chunk(mut apng, b"fcTL", make_fctl_body(5u32, 1u32, 1u32, 3u32, 3u32, 50u16, 1000u16, 0u8, 0u8).view_of())
+    write_png_chunk(mut apng, b"fdAT", make_fdat_body(6u32, i3.view_of()).view_of())
+    let empty: [u8; 0] = []
+    write_png_chunk(mut apng, b"IEND", empty[0u64..0u64])
+
+    assert zrowui_image.is_apng(apng.view_of())
+    let d = zrowui_image.decode_animated(apng.view_of(), zrowui_image.MAX_IMAGE_BYTES, none)?
+    assert d.width == 4u32 && d.height == 4u32
+    assert d.frames == 4u32 && d.loops == 3u32
+    assert (d.flags & zrowui_image.INFO_FLAG_ANIMATED) != 0u32
+    assert d.delays.len() == 4u64
+    assert d.delays[0] == 500u32
+    assert d.delays[1] == 250u32
+    assert d.delays[2] == 100u32
+    assert d.delays[3] == 50u32
+
+    // Frame 0: solid red everywhere.
+    assert near4(frame_px(d, 0u32, 0u32, 0u32), [255u8, 0u8, 0u8, 255u8], 0i32)
+    assert near4(frame_px(d, 0u32, 2u32, 2u32), [255u8, 0u8, 0u8, 255u8], 0i32)
+    // Frame 1: (0,0) still red; (1,1) is blue 50% OVER red -> (~127,0,128,255).
+    assert near4(frame_px(d, 1u32, 0u32, 0u32), [255u8, 0u8, 0u8, 255u8], 0i32)
+    assert near4(frame_px(d, 1u32, 1u32, 1u32), [127u8, 0u8, 128u8, 255u8], 1i32)
+    // Frame 2: frame 1 was DISPOSE_PREVIOUS -> (2,2) restored to red! (0,0) is green!
+    assert near4(frame_px(d, 2u32, 0u32, 0u32), [0u8, 255u8, 0u8, 255u8], 0i32)
+    assert near4(frame_px(d, 2u32, 2u32, 2u32), [255u8, 0u8, 0u8, 255u8], 0i32)
+    // Frame 3: frame 2 was DISPOSE_BACKGROUND -> (0,0) cleared to transparent (0,0,0,0); (2,2) red; (3,3) yellow!
+    assert near4(frame_px(d, 3u32, 0u32, 0u32), [0u8, 0u8, 0u8, 0u8], 0i32)
+    assert near4(frame_px(d, 3u32, 2u32, 2u32), [255u8, 0u8, 0u8, 255u8], 0i32)
+    assert near4(frame_px(d, 3u32, 3u32, 3u32), [255u8, 255u8, 0u8, 255u8], 0i32)
+}
+
+test "apng: default image skipped when no fcTL precedes IDAT + malformed refusals" {
+    let none = std.sync.Atomic.new<u32>(0u32)
+    let def_idat = encode_png_idat(2u32, 2u32, solid_rgba(2u32, 2u32, 99u8, 99u8, 99u8, 255u8).view_of())
+    let f0_idat = encode_png_idat(2u32, 2u32, solid_rgba(2u32, 2u32, 0u8, 0u8, 255u8, 255u8).view_of())
+    let f1_idat = encode_png_idat(1u32, 1u32, solid_rgba(1u32, 1u32, 255u8, 0u8, 0u8, 255u8).view_of())
+    let empty: [u8; 0] = []
+
+    let apng: Vec<u8> = []
+    apng.push_bytes(b"\x89PNG\r\n\x1a\n")
+    write_png_chunk(mut apng, b"IHDR", make_ihdr_body(2u32, 2u32).view_of())
+    write_png_chunk(mut apng, b"acTL", make_actl_body(2u32, 0u32).view_of())
+    write_png_chunk(mut apng, b"IDAT", def_idat.view_of())
+    // Frame 0 uses DISPOSE_PREVIOUS -> APNG spec treats as DISPOSE_BACKGROUND.
+    write_png_chunk(mut apng, b"fcTL", make_fctl_body(0u32, 2u32, 2u32, 0u32, 0u32, 100u16, 1000u16, 2u8, 0u8).view_of())
+    write_png_chunk(mut apng, b"fdAT", make_fdat_body(1u32, f0_idat.view_of()).view_of())
+    write_png_chunk(mut apng, b"fcTL", make_fctl_body(2u32, 1u32, 1u32, 0u32, 0u32, 200u16, 1000u16, 0u8, 0u8).view_of())
+    write_png_chunk(mut apng, b"fdAT", make_fdat_body(3u32, f1_idat.view_of()).view_of())
+    write_png_chunk(mut apng, b"IEND", empty[0u64..0u64])
+
+    let d = zrowui_image.decode_animated(apng.view_of(), zrowui_image.MAX_IMAGE_BYTES, none)?
+    assert d.frames == 2u32 && d.loops == 0u32
+    assert near4(frame_px(d, 0u32, 0u32, 0u32), [0u8, 0u8, 255u8, 255u8], 0i32)
+    // Frame 0 disposed to background -> (1,1) in frame 1 is transparent, (0,0) is red.
+    assert near4(frame_px(d, 1u32, 0u32, 0u32), [255u8, 0u8, 0u8, 255u8], 0i32)
+    assert near4(frame_px(d, 1u32, 1u32, 1u32), [0u8, 0u8, 0u8, 0u8], 0i32)
+
+    // Refusal 1: sequence number gap.
+    let bad_seq: Vec<u8> = []
+    bad_seq.push_bytes(b"\x89PNG\r\n\x1a\n")
+    write_png_chunk(mut bad_seq, b"IHDR", make_ihdr_body(2u32, 2u32).view_of())
+    write_png_chunk(mut bad_seq, b"acTL", make_actl_body(1u32, 0u32).view_of())
+    write_png_chunk(mut bad_seq, b"fcTL", make_fctl_body(0u32, 2u32, 2u32, 0u32, 0u32, 100u16, 1000u16, 0u8, 0u8).view_of())
+    write_png_chunk(mut bad_seq, b"IDAT", f0_idat.view_of())
+    write_png_chunk(mut bad_seq, b"fcTL", make_fctl_body(5u32, 2u32, 2u32, 0u32, 0u32, 100u16, 1000u16, 0u8, 0u8).view_of())
+    write_png_chunk(mut bad_seq, b"fdAT", make_fdat_body(6u32, f0_idat.view_of()).view_of())
+    write_png_chunk(mut bad_seq, b"IEND", empty[0u64..0u64])
+    let r_seq = try { let _ = zrowui_image.decode_animated(bad_seq.view_of(), zrowui_image.MAX_IMAGE_BYTES, none)?; false } catch { e => e == .Malformed }
+    assert r_seq
+
+    // Refusal 2: out-of-bounds fcTL rect.
+    let bad_rect: Vec<u8> = []
+    bad_rect.push_bytes(b"\x89PNG\r\n\x1a\n")
+    write_png_chunk(mut bad_rect, b"IHDR", make_ihdr_body(2u32, 2u32).view_of())
+    write_png_chunk(mut bad_rect, b"acTL", make_actl_body(1u32, 0u32).view_of())
+    write_png_chunk(mut bad_rect, b"IDAT", def_idat.view_of())
+    write_png_chunk(mut bad_rect, b"fcTL", make_fctl_body(0u32, 2u32, 2u32, 1u32, 0u32, 100u16, 1000u16, 0u8, 0u8).view_of())
+    write_png_chunk(mut bad_rect, b"fdAT", make_fdat_body(1u32, f0_idat.view_of()).view_of())
+    write_png_chunk(mut bad_rect, b"IEND", empty[0u64..0u64])
+    let r_rect = try { let _ = zrowui_image.decode_animated(bad_rect.view_of(), zrowui_image.MAX_IMAGE_BYTES, none)?; false } catch { e => e == .Malformed }
+    assert r_rect
+
+    // Refusal 3: acTL num_frames == 0 and invalid dispose_op == 3.
+    let bad_zero: Vec<u8> = []
+    bad_zero.push_bytes(b"\x89PNG\r\n\x1a\n")
+    write_png_chunk(mut bad_zero, b"IHDR", make_ihdr_body(2u32, 2u32).view_of())
+    write_png_chunk(mut bad_zero, b"acTL", make_actl_body(0u32, 0u32).view_of())
+    write_png_chunk(mut bad_zero, b"IDAT", def_idat.view_of())
+    write_png_chunk(mut bad_zero, b"IEND", empty[0u64..0u64])
+    let r_zero = try { let _ = zrowui_image.decode_animated(bad_zero.view_of(), zrowui_image.MAX_IMAGE_BYTES, none)?; false } catch { e => e == .Malformed }
+    assert r_zero
+
+    let bad_disp: Vec<u8> = []
+    bad_disp.push_bytes(b"\x89PNG\r\n\x1a\n")
+    write_png_chunk(mut bad_disp, b"IHDR", make_ihdr_body(2u32, 2u32).view_of())
+    write_png_chunk(mut bad_disp, b"acTL", make_actl_body(1u32, 0u32).view_of())
+    write_png_chunk(mut bad_disp, b"fcTL", make_fctl_body(0u32, 2u32, 2u32, 0u32, 0u32, 100u16, 1000u16, 3u8, 0u8).view_of())
+    write_png_chunk(mut bad_disp, b"IDAT", def_idat.view_of())
+    write_png_chunk(mut bad_disp, b"IEND", empty[0u64..0u64])
+    let r_disp = try { let _ = zrowui_image.decode_animated(bad_disp.view_of(), zrowui_image.MAX_IMAGE_BYTES, none)?; false } catch { e => e == .Malformed }
+    assert r_disp
+}
+
+priv fn write_riff_chunk(mut out: Vec<u8>, tag: [u8], body: [u8]) {
+    out.push_bytes(tag)
+    put_u32_le(mut out, body.len().to_u32())
+    out.push_bytes(body)
+    if (body.len() & 1u64) != 0u64 {
+        out.push(0u8)
+    }
+}
+
+priv fn extract_webp_image_chunk(webp: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let i: u64 = 12u64
+    let end = webp.len()
+    while i + 8u64 <= end {
+        let tag = webp[i..i + 4u64]
+        let sz = std.bytes.load_u32_le(webp, i + 4u64).to_u64()
+        let next = i + 8u64 + sz + (sz & 1u64)
+        if std.bytes.eq(tag, b"VP8 ") || std.bytes.eq(tag, b"VP8L") {
+            let t: Vec<u8> = []
+            t.push_bytes(tag)
+            let b: Vec<u8> = []
+            b.push_bytes(webp[i + 8u64..i + 8u64 + sz])
+            return (move t, move b)
+        }
+        i = next
+    }
+    ([], [])
+}
+
+priv fn encode_webp_chunk(w: u32, h: u32, rgba: [u8]) -> (Vec<u8>, Vec<u8>) fails { image.Error } {
+    let img = image.Image { w, h, pixels: rgba.to_vec() }
+    let encoded = image.webp_encode(img)?
+    extract_webp_image_chunk(encoded.view_of())
+}
+
+priv fn make_anmf_body(x: u32, y: u32, w: u32, h: u32, dur_ms: u32, flags: u8, tag: [u8], payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(16u64 + 8u64 + payload.len() + 1u64)
+    put_u24_le(mut out, x / 2u32)
+    put_u24_le(mut out, y / 2u32)
+    put_u24_le(mut out, w - 1u32)
+    put_u24_le(mut out, h - 1u32)
+    put_u24_le(mut out, dur_ms)
+    out.push(flags)
+    write_riff_chunk(mut out, tag, payload)
+    move out
+}
+
+priv fn build_anim_webp(cw: u32, ch: u32, bg_r: u8, bg_g: u8, bg_b: u8, bg_a: u8, loops: u16, frames: [Vec<u8>]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    let vp8x: Vec<u8> = []
+    vp8x.push(0x12u8) // ALPHA | ANIMATION
+    vp8x.push(0u8); vp8x.push(0u8); vp8x.push(0u8)
+    put_u24_le(mut vp8x, cw - 1u32)
+    put_u24_le(mut vp8x, ch - 1u32)
+    write_riff_chunk(mut body, b"VP8X", vp8x.view_of())
+    let anim: Vec<u8> = []
+    // BGRA byte order.
+    anim.push(bg_b); anim.push(bg_g); anim.push(bg_r); anim.push(bg_a)
+    put_u16_le(mut anim, loops)
+    write_riff_chunk(mut body, b"ANIM", anim.view_of())
+    for i in 0u64..frames.len() {
+        write_riff_chunk(mut body, b"ANMF", frames[i].view_of())
+    }
+    let out: Vec<u8> = Vec.with_capacity(12u64 + body.len())
+    out.push_bytes(b"RIFF")
+    put_u32_le(mut out, (4u64 + body.len()).to_u32())
+    out.push_bytes(b"WEBP")
+    out.push_bytes(body.view_of())
+    move out
+}
+
+test "webp_anim: 3-frame sub-rects, blend SOURCE vs OVER, dispose BG, loops & refusals" {
+    let none = std.sync.Atomic.new<u32>(0u32)
+    // Canvas 8x8, ANIM background = solid purple (128, 0, 128, 255), loop_count = 2.
+    // Frame 0: full 8x8 red (255,0,0,255), dur 250ms, flags = 0x02 (NO_BLEND=SOURCE, DISPOSE_NONE).
+    // Frame 1: 4x4 at (2,2) semi-transparent blue (0,0,255,128), dur 0ms (-> clamped 100ms), flags = 0x01 (BLEND=OVER, DISPOSE_BG!).
+    // Frame 2: 2x2 at (0,0) green (0,255,0,255), dur 400ms, flags = 0x02 (SOURCE, DISPOSE_NONE).
+    let (t0, b0) = encode_webp_chunk(8u32, 8u32, solid_rgba(8u32, 8u32, 255u8, 0u8, 0u8, 255u8).view_of()) catch { _ => { assert(false); return } }
+    let (t1, b1) = encode_webp_chunk(4u32, 4u32, solid_rgba(4u32, 4u32, 0u8, 0u8, 255u8, 128u8).view_of()) catch { _ => { assert(false); return } }
+    let (t2, b2) = encode_webp_chunk(2u32, 2u32, solid_rgba(2u32, 2u32, 0u8, 255u8, 0u8, 255u8).view_of()) catch { _ => { assert(false); return } }
+
+    let fr0 = make_anmf_body(0u32, 0u32, 8u32, 8u32, 250u32, 0x02u8, t0.view_of(), b0.view_of())
+    let fr1 = make_anmf_body(2u32, 2u32, 4u32, 4u32, 0u32, 0x01u8, t1.view_of(), b1.view_of())
+    let fr2 = make_anmf_body(0u32, 0u32, 2u32, 2u32, 400u32, 0x02u8, t2.view_of(), b2.view_of())
+    let webp = build_anim_webp(8u32, 8u32, 128u8, 0u8, 128u8, 255u8, 2u16, [fr0, fr1, fr2])
+
+    assert zrowui_image.is_animated_webp(webp.view_of())
+    let d = zrowui_image.decode_animated(webp.view_of(), zrowui_image.MAX_IMAGE_BYTES, none)?
+    assert d.width == 8u32 && d.height == 8u32
+    assert d.frames == 3u32 && d.loops == 2u32
+    assert (d.flags & zrowui_image.INFO_FLAG_ANIMATED) != 0u32
+    assert d.delays[0] == 250u32
+    assert d.delays[1] == 100u32
+    assert d.delays[2] == 400u32
+
+    // Frame 0: solid red.
+    assert near4(frame_px(d, 0u32, 0u32, 0u32), [255u8, 0u8, 0u8, 255u8], 1i32)
+    // Frame 1: (0,0) still red, (3,3) is blue 50% OVER red -> (~127, 0, 128, 255).
+    assert near4(frame_px(d, 1u32, 0u32, 0u32), [255u8, 0u8, 0u8, 255u8], 1i32)
+    assert near4(frame_px(d, 1u32, 3u32, 3u32), [127u8, 0u8, 128u8, 255u8], 2i32)
+    // Frame 2: frame 1 disposed to transparent black (0,0,0,0) per RFC 9649 §2.7.2.2 at (2..6,2..6); (0,0) green; (7,7) red!
+    assert near4(frame_px(d, 2u32, 0u32, 0u32), [0u8, 255u8, 0u8, 255u8], 1i32)
+    assert near4(frame_px(d, 2u32, 3u32, 3u32), [0u8, 0u8, 0u8, 0u8], 0i32)
+    assert near4(frame_px(d, 2u32, 7u32, 7u32), [255u8, 0u8, 0u8, 255u8], 1i32)
+
+    // Refusal 1: out-of-bounds ANMF rect.
+    let bad_fr = make_anmf_body(4u32, 0u32, 8u32, 8u32, 100u32, 0u8, t0.view_of(), b0.view_of())
+    let bad_webp = build_anim_webp(8u32, 8u32, 0u8, 0u8, 0u8, 0u8, 0u16, [bad_fr])
+    let r_oob = try { let _ = zrowui_image.decode_animated(bad_webp.view_of(), zrowui_image.MAX_IMAGE_BYTES, none)?; false } catch { e => e == .Malformed }
+    assert r_oob
+
+    // Refusal 2: ANMF without ANIM.
+    let no_anim_body: Vec<u8> = []
+    let vp8x: Vec<u8> = [0x02u8, 0u8, 0u8, 0u8]
+    put_u24_le(mut vp8x, 7u32); put_u24_le(mut vp8x, 7u32)
+    write_riff_chunk(mut no_anim_body, b"VP8X", vp8x.view_of())
+    write_riff_chunk(mut no_anim_body, b"ANMF", make_anmf_body(0u32, 0u32, 8u32, 8u32, 100u32, 0u8, t0.view_of(), b0.view_of()).view_of())
+    let no_anim: Vec<u8> = []
+    no_anim.push_bytes(b"RIFF")
+    put_u32_le(mut no_anim, (4u64 + no_anim_body.len()).to_u32())
+    no_anim.push_bytes(b"WEBP")
+    no_anim.push_bytes(no_anim_body.view_of())
+    let r_na = try { let _ = zrowui_image.decode_animated(no_anim.view_of(), zrowui_image.MAX_IMAGE_BYTES, none)?; false } catch { e => e == .Malformed }
+    assert r_na
+}
+
+test "webp_anim: ALPH + VP8 lossy frame embedded inside ANMF" {
+    provide { std.sys.Host } {
+        let none = std.sync.Atomic.new<u32>(0u32)
+        // odd-17x15.webp is a real lossy VP8 bitstream (17x15 = 255 pixels).
+        let base_vp8 = std.sys.Fs.read("pkg/image/fixtures/odd-17x15.webp")?
+        let (vt, vb) = extract_webp_image_chunk(base_vp8.view_of())
+        assert std.bytes.eq(vt.view_of(), b"VP8 ") && vb.len() > 10u64
+        // 17x15 uncompressed ALPH chunk: 1 header byte (0 = raw uncompressed) + 255 alpha bytes = 128 (~50% opaque).
+        let alph_body: Vec<u8> = Vec.with_capacity(256u64)
+        alph_body.push(0u8)
+        for _i in 0u64..255u64 { alph_body.push(128u8) }
+        let anmf: Vec<u8> = []
+        put_u24_le(mut anmf, 0u32); put_u24_le(mut anmf, 0u32)
+        put_u24_le(mut anmf, 16u32); put_u24_le(mut anmf, 14u32)
+        put_u24_le(mut anmf, 150u32)
+        anmf.push(0x02u8) // SOURCE
+        write_riff_chunk(mut anmf, b"ALPH", alph_body.view_of())
+        write_riff_chunk(mut anmf, vt.view_of(), vb.view_of())
+        let webp = build_anim_webp(17u32, 15u32, 0u8, 0u8, 0u8, 0u8, 0u16, [anmf.clone(), anmf])
+        let d = zrowui_image.decode_animated(webp.view_of(), zrowui_image.MAX_IMAGE_BYTES, none)?
+        assert d.width == 17u32 && d.height == 15u32 && d.frames == 2u32
+        assert d.delays[0] == 150u32 && d.delays[1] == 150u32
+        // Every pixel has premultiplied alpha = 128.
+        assert frame_px(d, 0u32, 4u32, 2u32)[3] == 128u8
+        assert frame_px(d, 1u32, 8u32, 7u32)[3] == 128u8
+    }
+}
+
+test "image decode: still decode() handles Animated WebP first frame" {
+    let none = std.sync.Atomic.new<u32>(0u32)
+    let (t0, b0) = encode_webp_chunk(4u32, 4u32, solid_rgba(4u32, 4u32, 200u8, 100u8, 50u8, 255u8).view_of()) catch { _ => { assert(false); return } }
+    let (t1, b1) = encode_webp_chunk(4u32, 4u32, solid_rgba(4u32, 4u32, 0u8, 0u8, 255u8, 255u8).view_of()) catch { _ => { assert(false); return } }
+    let fr0 = make_anmf_body(0u32, 0u32, 4u32, 4u32, 100u32, 0x02u8, t0.view_of(), b0.view_of())
+    let fr1 = make_anmf_body(0u32, 0u32, 4u32, 4u32, 100u32, 0x02u8, t1.view_of(), b1.view_of())
+    let webp = build_anim_webp(4u32, 4u32, 0u8, 0u8, 0u8, 0u8, 0u16, [fr0, fr1])
+    let img = zrowui_image.decode(webp.view_of(), zrowui_image.MAX_IMAGE_BYTES, none)?
+    assert img.width == 4u32 && img.height == 4u32 && img.frames == 1u32
+    assert near4(frame_px(img, 0u32, 1u32, 1u32), [200u8, 100u8, 50u8, 255u8], 2i32)
+}
+
+test "gif: walk_complete rejects truncated multi-frame GIF & disposal Unspecified does not inherit" {
+    provide { std.sys.Host } {
+        let none = std.sync.Atomic.new<u32>(0u32)
+        let three = std.sys.Fs.read("pkg/image/fixtures/anim/three.gif")?
+        assert zrowui_image.walk_complete(.Gif, three.view_of())
+        // Strip trailer byte 0x3B -> must be rejected as incomplete!
+        assert !zrowui_image.walk_complete(.Gif, three.view_of()[0u64..three.len() - 1u64])
+        // Truncate right after frame 0 -> must be rejected!
+        assert !zrowui_image.walk_complete(.Gif, three.view_of()[0u64..three.len() / 2u64])
+
+        // Construct minimal 2x2 3-frame GIF89a with 2-color GCT (0=red, 1=green), LZW min_code_size=2.
+        // Frame 0: GCE disposal=2 (Background), full 2x2 index 0 (red).
+        // Frame 1: GCE disposal=0 (Unspecified -> MUST behave as Keep, NOT inherit Background!), full 2x2 index 1 (green).
+        // Frame 2: NO GCE, 1x1 at (0,0) index 0 (red) -> (1,1) MUST stay green!
+        let g2: Vec<u8> = [
+            0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x39u8, 0x61u8,
+            2u8, 0u8, 2u8, 0u8, 0x80u8, 0u8, 0u8,
+            255u8, 0u8, 0u8, 0u8, 255u8, 0u8,
+            // Frame 0: disposal=2 (Background)
+            0x21u8, 0xF9u8, 4u8, 0x08u8, 10u8, 0u8, 0u8, 0u8,
+            0x2Cu8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 2u8, 0u8, 0u8,
+            2u8, 4u8, 0x04u8, 0x41u8, 0x10u8, 0x05u8, 0u8,
+            // Frame 1: disposal=0 (Unspecified -> Keep!)
+            0x21u8, 0xF9u8, 4u8, 0x00u8, 10u8, 0u8, 0u8, 0u8,
+            0x2Cu8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 2u8, 0u8, 0u8,
+            2u8, 4u8, 0x0Cu8, 0xC3u8, 0x30u8, 0x05u8, 0u8,
+            // Frame 2: no GCE, 1x1 red at (0,0)
+            0x2Cu8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8,
+            2u8, 2u8, 0x44u8, 0x01u8, 0u8,
+            0x3Bu8,
+        ]
+        assert zrowui_image.walk_complete(.Gif, g2.view_of())
+        let d = zrowui_image.decode_animated(g2.view_of(), zrowui_image.MAX_IMAGE_BYTES, none)?
+        assert d.frames == 3u32
+        assert near4(frame_px(d, 0u32, 1u32, 1u32), [255u8, 0u8, 0u8, 255u8], 0i32)
+        assert near4(frame_px(d, 1u32, 1u32, 1u32), [0u8, 255u8, 0u8, 255u8], 0i32)
+        // Frame 2 MUST keep green at (1,1) because frame 1 had disposal=Unspecified (not inherited Background!).
+        assert near4(frame_px(d, 2u32, 0u32, 0u32), [255u8, 0u8, 0u8, 255u8], 0i32)
+        assert near4(frame_px(d, 2u32, 1u32, 1u32), [0u8, 255u8, 0u8, 255u8], 0i32)
+    }
+}
+
+test "png16: decode_png16_rgba16le rejects bad chunk CRC and bad Adler-32" {
+    provide { std.sys.Host } {
+        let none = std.sync.Atomic.new<u32>(0u32)
+        let ok = std.sys.Fs.read("pkg/image/fixtures/colour/png-rgb16-untagged.png")?
+        let p = zrowui_image.plan(ok.view_of())?
+        let _ = zrowui_image.decode_png16_rgba16le(ok.view_of(), p.header.width, p.header.height, none)?
+        // Flip one byte in IHDR CRC (byte 29..33).
+        let bad_crc = ok.clone()
+        bad_crc[32] = bad_crc[32] ^ 0xFFu8
+        let rejected_crc = try {
+            let _ = zrowui_image.decode_png16_rgba16le(bad_crc.view_of(), p.header.width, p.header.height, none)?
+            false
+        } catch {
+            e => e == .Malformed
+        }
+        assert rejected_crc
+        // Flip last byte of IDAT zlib payload (Adler-32) and repair chunk CRC so only Adler-32 fails.
+        let bad_adler = ok.clone()
+        let pos: u64 = 8u64
+        while pos + 12u64 <= bad_adler.len() {
+            let clen = std.bytes.load_u32_be(bad_adler.view_of(), pos).to_u64()
+            if std.bytes.eq(bad_adler.view_of()[pos + 4u64..pos + 8u64], b"IDAT") {
+                let last_b = pos + 8u64 + clen - 1u64
+                bad_adler[last_b] = bad_adler[last_b] ^ 0xFFu8
+                let new_crc = std.hash.crc32(bad_adler.view_of()[pos + 4u64..pos + 8u64 + clen])
+                let bv = bad_adler.view_of_mut()
+                std.bytes.store_u32_be_slice(mut bv, pos + 8u64 + clen, new_crc)
+                break
+            }
+            pos += 12u64 + clen
+        }
+        let rejected_adler = try {
+            let _ = zrowui_image.decode_png16_rgba16le(bad_adler.view_of(), p.header.width, p.header.height, none)?
+            false
+        } catch {
+            e => e == .Malformed
+        }
+        assert rejected_adler
+    }
+}
+
+test "apng: applies gAMA colour transform to animated frames" {
+    let none = std.sync.Atomic.new<u32>(0u32)
+    // Mid-grey (128,128,128,255) with gAMA=1.0 (100000 -> linear gamma encoded to sRGB ~188).
+    let i0 = encode_png_idat(2u32, 2u32, solid_rgba(2u32, 2u32, 128u8, 128u8, 128u8, 255u8).view_of())
+    let apng: Vec<u8> = []
+    apng.push_bytes(b"\x89PNG\r\n\x1a\n")
+    write_png_chunk(mut apng, b"IHDR", make_ihdr_body(2u32, 2u32).view_of())
+    let gama: Vec<u8> = []
+    put_u32_be(mut gama, 100000u32)
+    write_png_chunk(mut apng, b"gAMA", gama.view_of())
+    write_png_chunk(mut apng, b"acTL", make_actl_body(1u32, 0u32).view_of())
+    write_png_chunk(mut apng, b"fcTL", make_fctl_body(0u32, 2u32, 2u32, 0u32, 0u32, 10u16, 100u16, 0u8, 0u8).view_of())
+    write_png_chunk(mut apng, b"IDAT", i0.view_of())
+    let empty: [u8; 0] = []
+    write_png_chunk(mut apng, b"IEND", empty[0u64..0u64])
+    let d = zrowui_image.decode_animated(apng.view_of(), zrowui_image.MAX_IMAGE_BYTES, none)?
+    let px = frame_px(d, 0u32, 0u32, 0u32)
+    assert px[0] > 175u8 && px[0] < 200u8
+}

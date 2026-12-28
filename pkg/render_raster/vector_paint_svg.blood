@@ -1,0 +1,524 @@
+// Pure-CPU SVG v2/v3 tiled painting with currentColor R8 template reuse and fair turn admission.
+namespace zrowui_render_raster
+
+@derive(Copy, Eq, Show)
+pub struct SvgTileKey {
+    pub resource: [u32; 2]
+    pub size: [u32; 2]
+    pub insets: [u8; 4]
+    pub tint: u32
+    pub has_tint: bool
+    pub has_trim: bool
+    pub trim_start: u16
+    pub trim_length: u32
+    pub grid: [i32; 4]
+}
+
+pub struct SvgTileProgress {
+    pub has_key: bool = false
+    pub key: SvgTileKey
+    pub cursor: u64 = 0u64
+    blanks: Vec<bool>
+}
+
+pub fn svg_tile_progress_new() -> SvgTileProgress {
+    SvgTileProgress {
+        has_key: false
+        key: SvgTileKey {
+            resource: [0u32, 0u32]
+            size: [0u32, 0u32]
+            insets: [0u8, 0u8, 0u8, 0u8]
+            tint: 0u32
+            has_tint: false
+            has_trim: false
+            trim_start: 0u16
+            trim_length: 65536u32
+            grid: [0i32, -1i32, 0i32, -1i32]
+        }
+        cursor: 0u64
+        blanks: Vec.new()
+    }
+}
+
+pub fn SvgTileProgress.ensure(mut p: SvgTileProgress, key: SvgTileKey, count: u64) {
+    if p.has_key && p.key == key && p.blanks.len() == count {
+        return
+    }
+    p.has_key = true
+    p.key = key
+    p.cursor = 0u64
+    p.blanks.clear()
+    for _i in 0u64..count { p.blanks.push(false) }
+}
+
+pub fn SvgTileProgress.contains(p: SvgTileProgress, idx: u64) -> bool {
+    idx < p.blanks.len() && p.blanks[idx]
+}
+
+pub fn SvgTileProgress.has_for(p: SvgTileProgress, key: SvgTileKey, idx: u64) -> bool {
+    p.has_key && p.key == key && p.contains(idx)
+}
+
+pub fn SvgTileProgress.note(mut p: SvgTileProgress, idx: u64) {
+    if idx < p.blanks.len() {
+        p.blanks[idx] = true
+    }
+}
+
+@derive(Copy, Show)
+pub enum SvgDestResult {
+    Empty
+    Invalid
+    Rect([f64; 4])
+}
+
+pub fn svg_destination(vb: [f64; 4], box: [f32; 4], scale: f32, snap: bool) -> SvgDestResult {
+    if !(std.f32.is_finite(scale) && scale > 0.0f32) { return .Invalid }
+    let k = scale.to_f64()
+    let bw = box[2].to_f64() / k
+    let bh = box[3].to_f64() / k
+    let fit = std.f64.min(bw / vb[2], bh / vb[3])
+    if !(std.f64.is_finite(fit) && fit > 0.0f64) { return .Invalid }
+    let dw = vb[2] * fit
+    let dh = vb[3] * fit
+    let x = box[0].to_f64() / k + (bw - dw) / 2.0f64
+    let y = box[1].to_f64() / k + (bh - dh) / 2.0f64
+    let units = if snap { 1.0f64 } else { 256.0f64 }
+    let dst: [f64; 4] = [x * k, y * k, (x + dw) * k, (y + dh) * k]
+    for i in 0u64..4u64 {
+        let n = std.f64.round(dst[i] * units) / units
+        if !std.f64.is_finite(n) || svg_abs_f64(n) >= 1e9f64 { return .Invalid }
+        dst[i] = n
+    }
+    if !(dst[2] > dst[0] && dst[3] > dst[1]) { return .Empty }
+    .Rect(dst)
+}
+
+fn svg_template_key(base_key: VKey, single_layer: bool, tile: u32) -> VKey {
+    let k = base_key
+    k.layer = if single_layer { 2u8 } else { 3u8 }
+    k.svg_tint = 0u32
+    k.tile = tile
+    k
+}
+
+@derive(Copy)
+enum SvgTemplateHit {
+    Atlas(AtlasEntry)
+    Stored(VectorTileInfo)
+}
+
+fn find_svg_template_tile(has_mask: bool, mask_atlas: Atlas, textures: VectorTextureStore, base_key: VKey, tint: Option<u32>, tile: u32) -> Option<SvgTemplateHit> {
+    if !has_mask { return .None }
+    let .Some(t) = tint else { return .None }
+    let k0 = svg_template_key(base_key, true, tile)
+    if mask_atlas.vlookup_ro(k0) is .Some(hit) { return .Some(.Atlas(hit)) }
+    if textures.find_ro(k0) is .Some(kept) { return .Some(.Stored(kept)) }
+    if (t >> 24u32) == 255u32 {
+        let k1 = svg_template_key(base_key, false, tile)
+        if mask_atlas.vlookup_ro(k1) is .Some(hit) { return .Some(.Atlas(hit)) }
+        if textures.find_ro(k1) is .Some(kept) { return .Some(.Stored(kept)) }
+    }
+    .None
+}
+
+fn emit_svg_glyph(mut out: OpList, e: AtlasEntry, x: i32, y: i32, opacity: f32, filtered: bool) {
+    let px = x + e.left.to_i32()
+    let py = y - e.top.to_i32()
+    let first = out.glyphs.len().to_u32()
+    out.glyphs.push(PlacedGlyph {
+        x: px
+        y: py
+        ax: e.x
+        ay: e.y
+        w: e.w
+        h: e.h
+        color: true
+        filter_mask: filtered
+        dw: 0u16
+        dh: 0u16
+    })
+    let op = render_op_default(.Glyphs)
+    op.rect = [px.to_f32(), py.to_f32(), e.w.to_f32(), e.h.to_f32()]
+    op.color = zrowui_core_anim.Color { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
+    op.first = first
+    op.count = 1u32
+    op.opacity = opacity
+    out.ops.push(op)
+}
+
+fn emit_stored_svg(mut out: OpList, t: VectorTileInfo, x: i32, y: i32, color: zrowui_core_anim.Color, opacity: f32) {
+    let fx: u32 = 0u32
+    let op = vtex_image_op(mut out, t, x.to_i64() + t.left.to_i64(), y.to_i64() - t.top.to_i64(), color, opacity, mut fx)
+    out.ops.push(op)
+}
+
+fn note_svg_turn(mut st: VectorState, node: [u32; 2]) {
+    if st.has_svg_served {
+        if st.svg_served != node {
+            if !st.has_svg_next {
+                st.has_svg_next = true
+                st.svg_next = node
+            }
+        } else if !st.has_svg_fallback {
+            st.has_svg_fallback = true
+            st.svg_fallback = node
+        }
+    } else if !st.has_svg_fallback {
+        st.has_svg_fallback = true
+        st.svg_fallback = node
+    }
+}
+
+/// Paints an SVG v2/v3 buffer into the color atlas (and optionally R8 template `mask_atlas`).
+@overflow(wrap)
+pub fn paint_svg_view_masked(
+    mut st: VectorState
+    mut atlas: Atlas
+    has_mask: bool
+    mut mask_atlas: Atlas
+    bytes: [u8]
+    v: VectorView
+    box: [f32; 4]
+    scale: f32
+    mut out: OpList
+    opacity: f32
+    area: CanvasPaintView
+    mut progress: SvgTileProgress
+) fails { VectorPaintError } {
+    if !zrowui_core_anim.vector_is_svg(bytes) { return }
+    for i in 0u64..4u64 {
+        if !std.f32.is_finite(box[i]) || vp_abs_f32(box[i]) >= 1e9f32 { return }
+    }
+    let vb = zrowui_core_anim.svg_view_box(bytes)
+    if !(box[2] > 0.0f32 && box[3] > 0.0f32) { return }
+    let edges = match svg_destination(vb, box, scale, v.pixel_snap) {
+        .Empty => return
+        .Invalid => {
+            st.skipped += 1u64
+            canvas_refuse_path(mut st.canvas, area, v.handle, 0u32, .Precision, MASK_LIMIT_PX)?
+            return
+        }
+        .Rect(r) => r
+    }
+    let dst: [f64; 4] = [std.f64.floor(edges[0]), std.f64.floor(edges[1]), std.f64.ceil(edges[2]), std.f64.ceil(edges[3])]
+    let insets: [u8; 4] = [0u8; 4]
+    for i in 0u64..4u64 {
+        insets[i] = (svg_abs_f64(edges[i] - dst[i]) * 256.0f64).to_u8()
+    }
+    let width = dst[2] - dst[0]
+    let height = dst[3] - dst[1]
+    if width > MASK_LIMIT_PX || height > MASK_LIMIT_PX {
+        st.skipped += 1u64
+        canvas_refuse_path(mut st.canvas, area, v.handle, 0u32, .Precision, std.f64.max(width, height))?
+        return
+    }
+    let fw = edges[2] - edges[0]
+    let fh = edges[3] - edges[1]
+    let fit = std.f64.min(fw / vb[2], fh / vb[3])
+    let tx = (edges[0] - dst[0]) + (fw - vb[2] * fit) / 2.0f64 - vb[0] * fit
+    let ty = (edges[1] - dst[1]) + (fh - vb[3] * fit) / 2.0f64 - vb[1] * fit
+    if !(std.f64.is_finite(fit) && fit > 0.0f64 && std.f64.is_finite(tx) && std.f64.is_finite(ty)) {
+        st.skipped += 1u64
+        canvas_refuse_path(mut st.canvas, area, v.handle, 0u32, .Precision, MASK_LIMIT_PX)?
+        return
+    }
+    let w = width.to_u32()
+    let h = height.to_u32()
+    let ix = dst[0].to_i32()
+    let iy = dst[1].to_i32()
+    let vis_opt: Option<[f64; 4]> = if area.has_visible {
+        .Some([
+            area.visible[0] - dst[0] - 2.0f64
+            area.visible[1] - dst[1] - 2.0f64
+            area.visible[2] - dst[0] + 2.0f64
+            area.visible[3] - dst[1] + 2.0f64
+        ])
+    } else {
+        .None
+    }
+    let grid = mask_grid_of(MaskBox { x0: 0i32, y0: 0i32, x1: (w - 1u32).to_i32(), y1: (h - 1u32).to_i32() }, vis_opt)
+    if grid.count() > MASK_MAX_VISIBLE_TILES {
+        st.skipped += 1u64
+        canvas_refuse_path(mut st.canvas, area, v.handle, 0u32, .VisibleTiles, grid.count().to_f64())?
+        return
+    }
+    let has_trim = v.has_trim && v.trim.length < TRIM_PHASE_SCALE
+    let filtered = vp_rotated(area)
+    let base_key = VKey {
+        res: v.handle.index
+        gen: v.handle.generation
+        w4: (w & 0xFFFFu32).to_u16()
+        h4: (h & 0xFFFFu32).to_u16()
+        size_hi: (w >> 16u32) | ((h >> 16u32) << 16u32)
+        scale_milli: 0u16
+        layer: if v.tint.is_some() { 1u8 } else { 0u8 }
+        frac: if filtered { 1u8 } else { 0u8 }
+        source: SVG_TILE_SOURCE
+        svg_tint: match v.tint { .Some(tw) => tw, .None => 0u32 }
+        svg_insets: insets
+        trim_start: if has_trim { v.trim.start } else { 0u16 }
+        trim_length: if has_trim { v.trim.length } else { TRIM_PHASE_SCALE }
+        morph: 0u16
+        morph_easing: 0u8
+        tile: 0u32
+    }
+    let failure_key = base_key
+    failure_key.layer = 0u8
+    failure_key.svg_tint = 0u32
+    if svg_has_refusal(st, failure_key) {
+        st.skipped += 1u64
+        canvas_refuse_path(mut st.canvas, area, v.handle, 0u32, .Precision, MASK_LIMIT_PX)?
+        return
+    }
+    if grid.count() == 0u64 { return }
+    let color_prog = SvgTileKey {
+        resource: [v.handle.index, v.handle.generation]
+        size: [w, h]
+        insets: insets
+        tint: match v.tint { .Some(tw) => tw, .None => 0u32 }
+        has_tint: v.tint.is_some()
+        has_trim: has_trim
+        trim_start: if has_trim { v.trim.start } else { 0u16 }
+        trim_length: if has_trim { v.trim.length } else { TRIM_PHASE_SCALE }
+        grid: [grid.i0, grid.i1, grid.j0, grid.j1]
+    }
+    let tpl_prog = color_prog
+    tpl_prog.tint = 0xFFFFFFFFu32
+    tpl_prog.has_tint = true
+    let columns = (grid.i1 - grid.i0 + 1i32).to_u64()
+    if st.has_svg_target && st.svg_target == area.node {
+        st.svg_target_seen = true
+    }
+    let needs_prepare = false
+    let any_tpl_hit = false
+    let scan_y = grid.j0
+    while scan_y <= grid.j1 && !needs_prepare {
+        let scan_x = grid.i0
+        while scan_x <= grid.i1 {
+            let win = grid.window(scan_x, scan_y)
+            let tile_id = win.w4.to_u32() | (win.h4.to_u32() << 16u32)
+            if find_svg_template_tile(has_mask, mask_atlas, st.textures, base_key, v.tint, tile_id).is_some() {
+                any_tpl_hit = true
+            } else {
+                let key = base_key
+                key.tile = tile_id
+                let tile_idx = (scan_y - grid.j0).to_u64() * columns + (scan_x - grid.i0).to_u64()
+                if has_mask && v.tint.is_some() && progress.has_for(tpl_prog, tile_idx) {
+                    any_tpl_hit = true
+                } else if atlas.vlookup_ro(key).is_none() && !st.textures.contains(key) && !progress.has_for(color_prog, tile_idx) {
+                    needs_prepare = true
+                    break
+                }
+            }
+            scan_x += 1i32
+        }
+        scan_y += 1i32
+    }
+    let can_take_turn = st.canvas.strict || !st.has_svg_target || st.svg_target_seen
+    let has_prepared = false
+    let prepared = SvgPrepared {
+        bytes: Vec.new()
+        is_v3: false
+        sec: zrowui_core_anim.SvgSections { gradients_at: 0u64, clips_at: 0u64, groups_at: 0u64, ops_at: 0u64, layers_at: 0u64 }
+        fit: [1.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64]
+        layers: Vec.new()
+        clips: Vec.new()
+        points: 0u64
+        work: 0u64
+    }
+    if needs_prepare && can_take_turn && st.frame_bytes < st.limit && st.svg_work < SVG_WORK_LIMIT {
+        st.svg_prepares += 1u64
+        let tr = SvgTransform {
+            s: fit
+            tx: tx
+            ty: ty
+            scale: scale.to_f64()
+            has_trim: has_trim
+            trim: if has_trim { v.trim } else { TrimWindow { start: 0u16, length: 65536u32 } }
+        }
+        let prep_res: Result<SvgPrepared, u8> = try {
+            .Ok(st.svg.prepare(bytes, tr)?)
+        } catch {
+            RasterError.Limit => .Err(0u8)
+        }
+        match prep_res {
+            .Ok(p) => {
+                st.svg_work += p.work
+                prepared = p
+                has_prepared = true
+            }
+            .Err(_) => {
+                svg_note_refusal(mut st, failure_key)
+                st.svg_work = SVG_WORK_LIMIT
+                st.skipped += 1u64
+                canvas_refuse_path(mut st.canvas, area, v.handle, 0u32, .Precision, MASK_LIMIT_PX)?
+                return
+            }
+        }
+    }
+    let use_template = if has_prepared { has_mask && prepared.is_template_eligible(v.tint) } else { any_tpl_hit }
+    progress.ensure(if use_template { tpl_prog } else { color_prog }, grid.count())
+    // Draw all warm hits regardless of admission turn.
+    let j = grid.j0
+    while j <= grid.j1 {
+        let i = grid.i0
+        while i <= grid.i1 {
+            let win = grid.window(i, j)
+            let tile_id = win.w4.to_u32() | (win.h4.to_u32() << 16u32)
+            if find_svg_template_tile(has_mask, mask_atlas, st.textures, base_key, v.tint, tile_id) is .Some(thit) {
+                st.hits += 1u64
+                let tc = vector_unpack_color(v.tint ?? 0u32)
+                match thit {
+                    .Atlas(hit) => vp_emit_mask(mut out, hit, (ix + win.x0 + hit.left.to_i32()).to_i64(), (iy + win.y0 - hit.top.to_i32()).to_i64(), tc, opacity, filtered)
+                    .Stored(kept) => emit_stored_svg(mut out, kept, ix + win.x0, iy + win.y0, tc, opacity)
+                }
+            } else {
+                let key = base_key
+                key.tile = tile_id
+                match atlas.vlookup(key) {
+                    .Some(hit) => {
+                        st.hits += 1u64
+                        emit_svg_glyph(mut out, hit, ix + win.x0, iy + win.y0, opacity, filtered)
+                    }
+                    .None => {
+                        if st.textures.find(key) is .Some(kept) {
+                            st.hits += 1u64
+                            let white = zrowui_core_anim.Color { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
+                            emit_stored_svg(mut out, kept, ix + win.x0, iy + win.y0, white, opacity)
+                        }
+                    }
+                }
+            }
+            i += 1i32
+        }
+        j += 1i32
+    }
+    let count = grid.count()
+    let start = progress.cursor % count
+    let alpha_buf: Vec<u8> = Vec.new()
+    for offset in 0u64..count {
+        let index = (start + offset) % count
+        let col_i = grid.i0 + (index % columns).to_i32()
+        let row_j = grid.j0 + (index / columns).to_i32()
+        let win = grid.window(col_i, row_j)
+        let tile_id = win.w4.to_u32() | (win.h4.to_u32() << 16u32)
+        if find_svg_template_tile(has_mask, mask_atlas, st.textures, base_key, v.tint, tile_id).is_some() {
+            continue
+        }
+        let key = base_key
+        key.tile = tile_id
+        if atlas.vlookup_ro(key).is_some() || st.textures.contains(key) || progress.contains(index) {
+            continue
+        }
+        let waiting_turn = !st.canvas.strict && st.has_svg_target && !st.svg_target_seen
+        let work = if has_prepared { 2u64 * prepared.points } else { 0u64 }
+        if waiting_turn || !has_prepared || st.frame_bytes >= st.limit || st.svg_work + work > SVG_WORK_LIMIT {
+            progress.cursor = index
+            st.skipped += 1u64
+            st.budget_skipped += 1u64
+            st.budget_deferred = zrowui_core_wire.sat_add_u32(st.budget_deferred, 1u32)
+            st.vector_deferred = zrowui_core_wire.sat_add_u32(st.vector_deferred, 1u32)
+            note_svg_turn(mut st, area.node)
+            return
+        }
+        if !st.has_svg_served {
+            st.has_svg_served = true
+            st.svg_served = area.node
+        }
+        st.svg_work += work
+        let pad: u64 = if filtered { 2u64 } else { 0u64 }
+        st.frame_bytes += (win.w.to_u64() + pad) * (win.h.to_u64() + pad) * (if use_template { 1u64 } else { 4u64 })
+        let raster_tint: Option<u32> = if use_template { .Some(0xFFFFFFFFu32) } else { v.tint }
+        let vp: [i32; 4] = [win.x0, win.y0, win.x0 + win.w.to_i32(), win.y0 + win.h.to_i32()]
+        let fm_res: Result<Option<VectorMaskMeta>, u8> = try {
+            .Ok(st.svg.full_mask(prepared, vp, raster_tint)?)
+        } catch {
+            RasterError.Limit => .Err(0u8)
+        }
+        let raw_opt = match fm_res {
+            .Err(_) => {
+                st.skipped += 1u64
+                canvas_refuse_path(mut st.canvas, area, v.handle, 0u32, .Precision, MASK_LIMIT_PX)?
+                return
+            }
+            .Ok(m) => m
+        }
+        st.misses += 1u64
+        let .Some(raw) = raw_opt else {
+            progress.note(index)
+            continue
+        }
+        let (mask, in_pix) = if filtered {
+            st.svg.filter_gutter(raw, st.svg.rgba.view_of(), vp, w.to_i32(), h.to_i32())
+        } else {
+            (raw, false)
+        }
+        let src_pix = if in_pix { st.svg.pix.view_of() } else { st.svg.rgba.view_of() }
+        let px_len = mask.w.to_u64() * mask.h.to_u64()
+        let left = (mask.x0 - win.x0).to_i16()
+        let top = (win.y0 - mask.y0).to_i16()
+        if use_template {
+            let tpl_key = svg_template_key(base_key, prepared.layer_count() == 1u64, tile_id)
+            alpha_buf.clear()
+            for pi in 0u64..px_len {
+                alpha_buf.push(src_pix[pi * 4u64 + 3u64])
+            }
+            let tc = vector_unpack_color(v.tint ?? 0u32)
+            let ins_res: Result<AtlasEntry, u8> = try {
+                .Ok(mask_atlas.vinsert(tpl_key, mask.w, mask.h, left, top, alpha_buf.view_of())?)
+            } catch {
+                AtlasError.Full => .Err(0u8)
+            }
+            match ins_res {
+                .Ok(made) => vp_emit_mask(mut out, made, (ix + win.x0 + made.left.to_i32()).to_i64(), (iy + win.y0 - made.top.to_i32()).to_i64(), tc, opacity, filtered)
+                .Err(_) => {
+                    if st.textures.put(tpl_key, mask.w, mask.h, left, top, alpha_buf.view_of(), false) is .Some(kept) {
+                        emit_stored_svg(mut out, kept, ix + win.x0, iy + win.y0, tc, opacity)
+                    } else {
+                        st.skipped += 1u64
+                        st.atlas_skipped += 1u64
+                        st.atlas_full = zrowui_core_wire.sat_add_u32(st.atlas_full, 1u32)
+                    }
+                }
+            }
+        } else {
+            let slice_rgba = src_pix[0u64..(px_len * 4u64)]
+            let ins_res: Result<AtlasEntry, u8> = try {
+                .Ok(atlas.vinsert(key, mask.w, mask.h, left, top, slice_rgba)?)
+            } catch {
+                AtlasError.Full => .Err(0u8)
+            }
+            match ins_res {
+                .Ok(made) => emit_svg_glyph(mut out, made, ix + win.x0, iy + win.y0, opacity, filtered)
+                .Err(_) => {
+                    if st.textures.put(key, mask.w, mask.h, left, top, slice_rgba, true) is .Some(kept) {
+                        let white = zrowui_core_anim.Color { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
+                        emit_stored_svg(mut out, kept, ix + win.x0, iy + win.y0, white, opacity)
+                    } else {
+                        st.skipped += 1u64
+                        st.atlas_skipped += 1u64
+                        st.atlas_full = zrowui_core_wire.sat_add_u32(st.atlas_full, 1u32)
+                    }
+                }
+            }
+        }
+    }
+    progress.cursor = 0u64
+}
+
+pub fn paint_svg_view(
+    mut st: VectorState
+    mut atlas: Atlas
+    bytes: [u8]
+    v: VectorView
+    box: [f32; 4]
+    scale: f32
+    mut out: OpList
+    opacity: f32
+    area: CanvasPaintView
+    mut progress: SvgTileProgress
+) fails { VectorPaintError } {
+    let dummy_mask = atlas_new(AtlasOptions { width: 16u16, init_height: 16u16, max_height: 16u16, bytes_per_pixel: 1u8 })
+    paint_svg_view_masked(mut st, mut atlas, false, mut dummy_mask, bytes, v, box, scale, mut out, opacity, area, mut progress)?
+}

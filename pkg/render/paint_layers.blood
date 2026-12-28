@@ -1,0 +1,387 @@
+// Effect layers of the tree walk (`render/paint_extent.zig` planCut/openLayer/openGroup/composite/ownerExtent):
+// what a blur, material or isolation owner draws into, how its layer is cut and reduced to the frame's budgets, and what
+// is dropped (the effect alone, never the frame) when it does not fit.
+namespace zrowui_render
+
+/// Largest margin (device pixels) added around culling and clip tests.
+pub const CULL_PAD: f32 = 2.0f32
+/// A subtree whose composed opacity is at or below this paints nothing.
+pub const OPACITY_CUTOFF: f32 = 0.001f32
+
+@derive(Copy, Eq, Show)
+pub enum LayerShape {
+    Layer
+    Material
+    Group
+}
+
+@derive(Copy, Show)
+pub struct LayerCut {
+    pub x0: f32
+    pub y0: f32
+    pub w: u32
+    pub h: u32
+    pub kernel: zrowui_render_raster.Kernel
+    pub tiled: bool
+}
+
+@derive(Copy, Show)
+pub enum LayerPlanned {
+    Cut(LayerCut)
+    Invisible
+    Dropped(EffectCause)
+}
+
+fn grown_ext(e: [f32; 4], d: f32) -> [f32; 4] {
+    [e[0] - d, e[1] - d, e[2] + d, e[3] + d]
+}
+
+fn ext_finite(e: [f32; 4]) -> bool {
+    e[0].is_finite() && e[1].is_finite() && e[2].is_finite() && e[3].is_finite()
+}
+
+/// Plans the layer of an owner at device (`x`, `y`) whose source is `ext` (points, the owner's space). Only what the target
+/// and the clips show, grown by the kernel's reach, is kept; a layer over a budget doubles its downsample until it fits,
+/// and is dropped with its cause when it never does. The budgets are spent in tree order.
+pub fn plan_layer_cut(
+    mut p: Painter,
+    count: u64,
+    shape: LayerShape,
+    sigma: f32,
+    x: f32,
+    y: f32,
+    ext: [f32; 4],
+    clip: [f32; 4],
+    target_w: u32,
+    target_h: u32,
+) -> LayerPlanned {
+    if !p.allow_effects {
+        return .Dropped(.Count)
+    }
+    let material = shape is .Material
+    let group = shape is .Group
+    if count >= zrowui_render_raster.MAX_EFFECTS.to_u64() {
+        return .Dropped(.Count)
+    }
+    if material && p.effect_splits >= zrowui_render_raster.MAX_SPLITS {
+        return .Dropped(.Count)
+    }
+    let k0 = zrowui_render_raster.effect_kernel(if group { 0.0f32 } else { sigma }) catch {
+        _ => return .Dropped(.Sigma)
+    }
+    let max_d = if group { 1u32 } else { zrowui_render_raster.MAX_DOWNSAMPLE }
+    let target: [f32; 4] = [0.0f32, 0.0f32, target_w.to_f32(), target_h.to_f32()]
+    let clip_g = grown_ext(clip, 1.0f32)
+    let shown = ext_intersect(clip_g, target)
+    let reads = ext_intersect(clip_g, grown_ext(target, zrowui_render_raster.CANVAS_PAD.to_f32()))
+    if !(shown[2] > shown[0] && shown[3] > shown[1]) {
+        return .Invisible
+    }
+    let k = p.scale
+    let cause: EffectCause = .Source
+    let d = k0.downsample
+    while d <= max_d {
+        let kr = zrowui_render_raster.effect_kernel_at(k0.sigma, d)
+        let pad = if group { 0.0f32 } else { kr.padding.to_f32() }
+        let df = d.to_f32()
+        let x0 = std.f32.floor(x + ext[0] * k - pad)
+        let y0 = std.f32.floor(y + ext[1] * k - pad)
+        let x1 = std.f32.ceil(x + ext[2] * k + pad)
+        let y1 = std.f32.ceil(y + ext[3] * k + pad)
+        if !ext_finite([x0, y0, x1, y1]) {
+            return .Dropped(.Geometry)
+        }
+        let reach: [f32; 4] = if material {
+            [
+                std.f32.floor(x + ext[0] * k),
+                std.f32.floor(y + ext[1] * k),
+                std.f32.ceil(x + ext[2] * k),
+                std.f32.ceil(y + ext[3] * k),
+            ]
+        } else {
+            [x0, y0, x1, y1]
+        }
+        if reach[2] <= reads[0] || reach[3] <= reads[1] || reach[0] >= reads[2] || reach[1] >= reads[3] {
+            return .Invisible
+        }
+        let lo_x = shown[0] - pad
+        let lo_y = shown[1] - pad
+        let hi_x = shown[2] + pad
+        let hi_y = shown[3] + pad
+        if x1 <= lo_x || y1 <= lo_y || x0 >= hi_x || y0 >= hi_y {
+            return .Invisible
+        }
+        if x0 < lo_x { x0 += std.f32.floor((lo_x - x0) / df) * df }
+        if y0 < lo_y { y0 += std.f32.floor((lo_y - y0) / df) * df }
+        x1 = std.f32.min(x1, std.f32.ceil(hi_x))
+        y1 = std.f32.min(y1, std.f32.ceil(hi_y))
+        if x1 <= x0 || y1 <= y0 {
+            return .Invisible
+        }
+        let side = zrowui_render_raster.MAX_LAYER_SIDE.to_f32()
+        if x1 - x0 > side || y1 - y0 > side {
+            return .Dropped(.Source)
+        }
+        let w = ((x1 - x0).to_u32() + d - 1u32) / d * d
+        let h = ((y1 - y0).to_u32() + d - 1u32) / d * d
+        let cost_opt = if group {
+            zrowui_render_raster.effect_group_cost(w, h, false, d, 0u32, false)
+        } else {
+            zrowui_render_raster.effect_layer_cost(material, w, h, d, kr.radius)
+        }
+        if cost_opt is .Some(cost) {
+            if p.effect_bytes + cost.bytes > zrowui_render_raster.EFFECT_FRAME_BYTES {
+                cause = .Scratch
+            } else if p.effect_samples + cost.samples > zrowui_render_raster.EFFECT_MAX_SAMPLES {
+                cause = .Samples
+            } else {
+                p.effect_bytes += cost.bytes
+                p.effect_samples += cost.samples
+                p.effect_count += 1u64
+                p.work.effect_layers += 1u64
+                if material { p.effect_splits += 1u32 }
+                return .Cut(LayerCut {
+                    x0: x0, y0: y0, w: w, h: h, kernel: kr,
+                    tiled: zrowui_render_raster.effect_tiled(material || group, w, h),
+                })
+            }
+        } else {
+            cause = .Source
+        }
+        d *= 2u32
+    }
+    .Dropped(cause)
+}
+
+/// Appends the effect of `cut` (its source starts at the next op) and its synthetic picture; returns its index.
+pub fn open_layer(mut out: zrowui_render_raster.OpList, shape: LayerShape, tint: u32, cut: LayerCut) -> u64 {
+    let index = out.effects.len()
+    let d = cut.kernel.downsample
+    let group = shape is .Group
+    out.images.push(zrowui_render_raster.ImageRef {
+        key: 0u64,
+        w: if group { cut.w } else { (cut.w + d - 1u32) / d },
+        h: if group { cut.h } else { (cut.h + d - 1u32) / d },
+        has_pixels: false,
+        format: .Rgba8,
+        reserved: 0u32,
+    })
+    let first = out.ops.len().to_u32()
+    out.effects.push(zrowui_render_raster.RenderEffect {
+        first: first,
+        end: first,
+        image: out.images.len().to_u32(),
+        kind: match shape {
+            .Layer => zrowui_render_raster.EFFECT_KIND_LAYER,
+            .Material => zrowui_render_raster.EFFECT_KIND_MATERIAL,
+            .Group => zrowui_render_raster.EFFECT_KIND_GROUP,
+        },
+        x: cut.x0.to_i32(),
+        y: cut.y0.to_i32(),
+        w: cut.w,
+        h: cut.h,
+        downsample: d,
+        radius: cut.kernel.radius,
+        sigma: cut.kernel.sigma,
+        tint: tint,
+        shade: if group { zrowui_render_raster.EFFECT_NO_SHADE } else { 0u32 },
+    })
+    index
+}
+
+/// Ends the source of layer `index` at the ops emitted so far.
+pub fn close_layer(mut out: zrowui_render_raster.OpList, index: u64) {
+    out.effects[index].end = out.ops.len().to_u32()
+}
+
+/// The composite of layer `index`: its picture over `rect` (device pixels) with fitted corner radii `radii`.
+pub fn composite_layer(
+    mut out: zrowui_render_raster.OpList,
+    cut: LayerCut,
+    index: u64,
+    rect: [f32; 4],
+    radii: [f32; 4],
+    continuous: bool,
+    opacity: f32,
+) {
+    let w = cut.w.to_f32()
+    let h = cut.h.to_f32()
+    let fx = zrowui_render_raster.render_fx_default()
+    fx.uv = [(rect[0] - cut.x0) / w, (rect[1] - cut.y0) / h, rect[2] / w, rect[3] / h]
+    let op = zrowui_render_raster.render_op_default(.Image)
+    op.rect = rect
+    op.radii = radii
+    op.continuous = continuous
+    op.first = out.effects[index].image - 1u32
+    op.fx = out.add_fx(fx)
+    op.opacity = opacity
+    out.ops.push(op)
+}
+
+pub fn drop_effect(mut p: Painter, ctx: zrowui_core_tree.Context, idx: u32, cause: EffectCause) {
+    p.work.effect_drops += 1u64
+    p.effect_drops.push(EffectDropRecord {
+        node: idx,
+        generation: ctx.tree.nodes[idx.to_u64()].generation,
+        cause: cause,
+    })
+}
+
+/// Whether `idx` asks for an effect layer. Reads style flags only, so it holds for a tree built through the direct path too.
+@inline
+pub fn is_effect_owner(ctx: zrowui_core_tree.Context, idx: u32, blur: f32) -> bool {
+    if blur > 0.0f32 {
+        return true
+    }
+    let ps = ctx.tree.nodes[idx.to_u64()].paint_slot
+    if ps == zrowui_core_wire.NONE_INDEX {
+        return false
+    }
+    let i = ps.to_u64()
+    ctx.tree.paints[i].style.material
+        || ctx.tree.paints[i].style.isolate
+        || ctx.tree.paints[i].style.effect
+        || ctx.tree.paints[i].groups.has_effect_filters()
+}
+
+/// Whether an effect owner other than `idx` is in its subtree: an isolation above it is that owner's backdrop boundary.
+pub fn owner_below(ctx: zrowui_core_tree.Context, anim_store: RenderAnimStore, animated: bool, idx: u32) -> bool {
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = ctx.tree.nodes[idx.to_u64()].first
+    while c != none {
+        let ci = c.to_u64()
+        if !ctx.tree.nodes[ci].out_of_tree() {
+            let ps = ctx.tree.nodes[ci].paint_slot
+            if ps != none {
+                let blur = ctx.tree.paints[ps.to_u64()].style.blur
+                if animated && anim_store.anim_ready(ctx.tree.paints[ps.to_u64()].anim_slot) {
+                    blur = anim_store.anims[ctx.tree.paints[ps.to_u64()].anim_slot.to_u64()].shown.blur
+                }
+                if is_effect_owner(ctx, c, blur) {
+                    return true
+                }
+            }
+            if ctx.tree.nodes[ci].first != none && owner_below(ctx, anim_store, animated, c) {
+                return true
+            }
+        }
+        c = ctx.tree.nodes[ci].next
+    }
+    false
+}
+
+/// How far (points) a node's own ink reaches past its box: outer shadows, outline, text bearings, decorations and shadow.
+/// Without its transform, in the node's own space.
+pub fn node_ink(ctx: zrowui_core_tree.Context, idx: u32, st: zrowui_core_tree.PaintStyle, w: f32, h: f32) -> [f32; 4] {
+    let e: [f32; 4] = [0.0f32, 0.0f32, w, h]
+    if st.has_shadow || node_has_shadow_list(ctx, idx) {
+        let list = node_shadows(ctx, idx, st)
+        for i in 0u64..list.count.to_u64() {
+            let s = list.items[i]
+            if s.inset || s.color.a == 0u8 {
+                continue
+            }
+            let reach = 1.5f32 * s.blur + std.f32.max(s.spread, 0.0f32)
+            if reach.is_finite() {
+                e = ext_join(e, [s.dx - reach, s.dy - reach, w + s.dx + reach, h + s.dy + reach])
+            }
+        }
+    }
+    if st.outline_width > 0.0f32 && st.outline_color.a != 0u8 {
+        let reach = st.outline_offset + st.outline_width + 1.0f32
+        if reach > 0.0f32 && reach.is_finite() {
+            e = ext_join(e, [-reach, -reach, w + reach, h + reach])
+        }
+    }
+    if node_has_text(ctx, idx) {
+        let pad = st.font_size + text_shadow_reach(st)
+        e = ext_join(e, [-pad, -pad, w + pad, h + pad + decoration_reach(st)])
+    }
+    e
+}
+
+/// Bounding box of `e` through the node's own transform over its box, without its translation (which counts in the parent).
+fn mapped_ext(e: [f32; 4], tr: zrowui_core_anim.TransformValues, w: f32, h: f32) -> [f32; 4] {
+    if !ext_finite(e) {
+        return ext_unbounded()
+    }
+    let v = tr
+    v.translate = [0.0f32, 0.0f32]
+    if v.list != 0u64 {
+        return ext_unbounded()
+    }
+    let px_x = (v.origin_units & zrowui_core_tree.ORIGIN_UNIT_PX_X) != 0u32
+    let px_y = (v.origin_units & zrowui_core_tree.ORIGIN_UNIT_PX_Y) != 0u32
+    let ox = if px_x { v.origin[0].to_f64() } else { v.origin[0].to_f64() * w.to_f64() }
+    let oy = if px_y { v.origin[1].to_f64() } else { v.origin[1].to_f64() * h.to_f64() }
+    let m = zrowui_core_anim.Mat.translation(ox, oy)
+        .mul(zrowui_core_anim.local_transform(v, w, h))
+        .mul(zrowui_core_anim.Mat.translation(-ox, -oy))
+    let out: [f32; 4] = [std.f32.INFINITY, std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY]
+    let xs: [f32; 4] = [e[0], e[2], e[2], e[0]]
+    let ys: [f32; 4] = [e[1], e[1], e[3], e[3]]
+    for i in 0u64..4u64 {
+        let cx = xs[i].to_f64()
+        let cy = ys[i].to_f64()
+        let q = m.v[6] * cx + m.v[7] * cy + m.v[8]
+        if !(q > 0.0f64) {
+            return ext_unbounded()
+        }
+        let px = ((m.v[0] * cx + m.v[1] * cy + m.v[2]) / q).to_f32()
+        let py = ((m.v[3] * cx + m.v[4] * cy + m.v[5]) / q).to_f32()
+        out = ext_join(out, [px, py, px, py])
+    }
+    out
+}
+
+/// The area owner `idx`'s subtree can draw in, in points of its own space (its own translation left out). `root` is true for
+/// the owner itself: its own blur's halo is the layer's padding, a descendant's is part of the source.
+pub fn owner_extent(
+    ctx: zrowui_core_tree.Context,
+    anim_store: RenderAnimStore,
+    animated: bool,
+    idx: u32,
+    root: bool,
+    scale: f32,
+) -> [f32; 4] {
+    let none = zrowui_core_wire.NONE_INDEX
+    let b = displayed_box_ctx(ctx, anim_store, animated, idx)
+    let st = displayed_style(ctx, anim_store, animated, idx)
+    let e = node_ink(ctx, idx, st, b[2], b[3])
+    if !(st.clip || st.scroll != 0u16) {
+        let c = ctx.tree.nodes[idx.to_u64()].first
+        while c != none {
+            if !ctx.tree.nodes[c.to_u64()].out_of_tree() {
+                let cb = displayed_box_ctx(ctx, anim_store, animated, c)
+                let tr = displayed_transform(ctx, anim_store, c, animated)
+                let ce = owner_extent(ctx, anim_store, animated, c, false, scale)
+                let dx = cb[0] + tr.translate[0]
+                let dy = cb[1] + tr.translate[1]
+                e = ext_join(e, [ce[0] + dx, ce[1] + dy, ce[2] + dx, ce[3] + dy])
+            }
+            c = ctx.tree.nodes[c.to_u64()].next
+        }
+    }
+    if root {
+        return e
+    }
+    if st.blur > 0.0f32 {
+        e = grown_ext(e, blur_halo(st.blur, scale))
+    }
+    if style_has_transform(st.transform) && !translation_only(st.transform) {
+        e = mapped_ext(e, st.transform, b[2], b[3])
+    }
+    e
+}
+
+/// How far (points) the composite of a blur owner reaches past its source at device scale `scale`.
+pub fn blur_halo(blur: f32, scale: f32) -> f32 {
+    let kr = zrowui_render_raster.effect_kernel(blur / 2.0f32 * scale) catch { _ => return 0.0f32 }
+    (kr.padding + kr.downsample).to_f32() / scale
+}
+
+/// Whether `m` maps device pixels by a pure translation.
+pub fn world_translates(m: zrowui_core_anim.Mat) -> bool {
+    m.v[0] == 1.0f64 && m.v[1] == 0.0f64 && m.v[3] == 0.0f64 && m.v[4] == 1.0f64
+        && m.v[6] == 0.0f64 && m.v[7] == 0.0f64 && m.v[8] == 1.0f64
+}

@@ -1,0 +1,368 @@
+// Android audio backend (service 12) over NDK AAudio + RT-safe 16-voice software PCM16 mixer.
+// Ports zrowui packages/native/src/platform/android/audio.zig.
+// Reuses zrowui_services.audio_parse_wav and implements zrowui_services.AudioBackend.
+namespace zrowui_platform_android
+
+pub const AUDIO_MAX_PLAYERS: u64 = 16u64
+pub const AUDIO_MAX_COMPLETIONS: u64 = 64u64
+pub const AUDIO_OP_VOLUME: u32 = 5u32
+pub const AUDIO_OP_PAN: u32 = 6u32
+pub const AUDIO_OP_LOOP: u32 = 7u32
+
+pub struct Voice {
+    pub occupied: bool
+    pub playing: bool
+    pub looping: bool
+    pub volume: f32
+    pub pan: f32
+    pub handle: u64
+    pub generation: u64
+    pub user: u64
+    pub pcm: Vec<i16>
+    pub frame_count: u64
+    pub channels: u8
+    pub sample_rate: u32
+    pub pos_fp: u64
+}
+
+pub fn Voice.empty() -> Voice {
+    Voice {
+        occupied: false,
+        playing: false,
+        looping: false,
+        volume: 1.0f32,
+        pan: 0.0f32,
+        handle: 0u64,
+        generation: 0u64,
+        user: 0u64,
+        pcm: [],
+        frame_count: 0u64,
+        channels: 1u8,
+        sample_rate: 48000u32,
+        pos_fp: 0u64,
+    }
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct CompletionEvent {
+    pub handle: u64
+    pub generation: u64
+    pub kind: u32
+    pub user: u64
+}
+
+pub struct Mixer {
+    pub voices: Vec<Voice>
+    pub completions: Vec<CompletionEvent>
+    pub stream_handle: u64
+    pub stream_rate: u32
+    pub stream_channels: u32
+    pub stream_broken: bool
+    pub wake_count: u32
+}
+
+pub fn Mixer.new() -> Mixer {
+    let voices: Vec<Voice> = Vec.with_capacity<Voice>(AUDIO_MAX_PLAYERS)
+    for _i in 0u64..AUDIO_MAX_PLAYERS {
+        voices.push(Voice.empty())
+    }
+    Mixer {
+        voices: move voices,
+        completions: [],
+        stream_handle: 0u64,
+        stream_rate: 48000u32,
+        stream_channels: 2u32,
+        stream_broken: false,
+        wake_count: 0u32,
+    }
+}
+
+fn load_i16_le(bytes: [u8], at: u64) -> i16 {
+    let lo = bytes[at].to_u16()
+    let hi = bytes[at + 1u64].to_u16()
+    (lo | (hi << 8u16)).to_i16()
+}
+
+pub fn Mixer.alloc_voice(mut m: Mixer, wav_bytes: [u8]) -> u64 fails { zrowui_services.AudioError } {
+    let clip = zrowui_services.audio_parse_wav(wav_bytes)?
+    let sample_count = clip.pcm_len / 2u64
+    let pcm: Vec<i16> = Vec.with_capacity<i16>(sample_count)
+    for i in 0u64..sample_count {
+        pcm.push(load_i16_le(wav_bytes, clip.pcm_offset + i * 2u64))
+    }
+    for i in 0u64..m.voices.len() {
+        if !m.voices[i].occupied {
+            m.voices[i] = Voice {
+                occupied: true,
+                playing: false,
+                looping: false,
+                volume: 1.0f32,
+                pan: 0.0f32,
+                handle: 0u64,
+                generation: 0u64,
+                user: 0u64,
+                pcm: move pcm,
+                frame_count: sample_count / clip.channels.to_u64(),
+                channels: clip.channels,
+                sample_rate: clip.sample_rate,
+                pos_fp: 0u64,
+            }
+            return i + 1u64
+        }
+    }
+    fail .Limit
+}
+
+pub fn Mixer.free_voice(mut m: Mixer, voice_id: u64) {
+    if voice_id == 0u64 || voice_id > m.voices.len() { return }
+    m.voices[voice_id - 1u64] = Voice.empty()
+}
+
+pub fn Mixer.has_occupied_voices(m: Mixer) -> bool {
+    for i in 0u64..m.voices.len() {
+        if m.voices[i].occupied { return true }
+    }
+    false
+}
+
+pub fn Mixer.purge_user(mut m: Mixer, user: u64) -> bool {
+    let kept: Vec<CompletionEvent> = []
+    for i in 0u64..m.completions.len() {
+        if m.completions[i].user != user {
+            kept.push(m.completions[i])
+        }
+    }
+    m.completions = move kept
+    m.has_occupied_voices()
+}
+
+pub fn Mixer.start_voice(mut m: Mixer, voice_id: u64, handle: u64, generation: u64, user: u64) -> i32 {
+    if voice_id == 0u64 || voice_id > m.voices.len() { return -1i32 }
+    let idx = voice_id - 1u64
+    if !m.voices[idx].occupied { return -1i32 }
+    let end_fp = m.voices[idx].frame_count << 32u64
+    if m.voices[idx].pos_fp >= end_fp {
+        m.voices[idx].pos_fp = 0u64
+    }
+    m.voices[idx].handle = handle
+    m.voices[idx].generation = generation
+    m.voices[idx].user = user
+    m.voices[idx].playing = true
+    0i32
+}
+
+pub fn Mixer.pause_voice(mut m: Mixer, voice_id: u64) {
+    if voice_id == 0u64 || voice_id > m.voices.len() { return }
+    if m.voices[voice_id - 1u64].occupied {
+        m.voices[voice_id - 1u64].playing = false
+    }
+}
+
+pub fn Mixer.stop_voice(mut m: Mixer, voice_id: u64) {
+    if voice_id == 0u64 || voice_id > m.voices.len() { return }
+    let idx = voice_id - 1u64
+    if m.voices[idx].occupied {
+        m.voices[idx].playing = false
+        m.voices[idx].pos_fp = 0u64
+        m.voices[idx].user = 0u64
+    }
+}
+
+pub fn Mixer.set_voice(mut m: Mixer, voice_id: u64, op: u32, value: f32) {
+    if voice_id == 0u64 || voice_id > m.voices.len() { return }
+    let idx = voice_id - 1u64
+    if !m.voices[idx].occupied { return }
+    match op {
+        5u32 => m.voices[idx].volume = std.num.clamp<f32>(value, 0.0f32, 1.0f32),
+        6u32 => m.voices[idx].pan = std.num.clamp<f32>(value, -1.0f32, 1.0f32),
+        7u32 => m.voices[idx].looping = value != 0.0f32,
+        _ => {},
+    }
+}
+
+fn Mixer.push_completion(mut m: Mixer, ev: CompletionEvent) {
+    if m.completions.len() >= AUDIO_MAX_COMPLETIONS { return }
+    m.completions.push(ev)
+}
+
+pub fn Mixer.drain_completions(mut m: Mixer) -> Vec<CompletionEvent> {
+    let out: Vec<CompletionEvent> = []
+    for i in 0u64..m.completions.len() {
+        out.push(m.completions[i])
+    }
+    m.completions.clear()
+    out
+}
+
+/// RT-safe software mixer pass with linear interpolation resampling, pan, volume, and loop.
+@overflow(wrap)
+pub fn Mixer.render_mix(
+    mut m: Mixer,
+    mut out_pcm: [i16],
+    out_frames: u64,
+    device_rate_in: u32,
+    device_channels_in: u32,
+) -> bool {
+    let device_rate: u32 = if device_rate_in == 0u32 { 48000u32 } else { device_rate_in }
+    let device_channels: u64 = if device_channels_in == 0u32 { 2u64 } else { device_channels_in.to_u64() }
+    let total_samples = if out_pcm.len() < out_frames * device_channels {
+        out_pcm.len()
+    } else {
+        out_frames * device_channels
+    }
+    for i in 0u64..total_samples {
+        out_pcm[i] = 0i16
+    }
+    if out_frames == 0u64 {
+        return false
+    }
+    let mix_l: Vec<f32> = Vec.with_capacity<f32>(out_frames)
+    let mix_r: Vec<f32> = Vec.with_capacity<f32>(out_frames)
+    for _i in 0u64..out_frames {
+        mix_l.push(0.0f32)
+        mix_r.push(0.0f32)
+    }
+
+    let emitted = false
+    for vi in 0u64..m.voices.len() {
+        if !m.voices[vi].occupied || !m.voices[vi].playing {
+            continue
+        }
+        let fc = m.voices[vi].frame_count
+        let end_fp = fc << 32u64
+        let step_fp = (m.voices[vi].sample_rate.to_u64() << 32u64) / device_rate.to_u64()
+        if fc == 0u64 {
+            m.voices[vi].playing = false
+            m.push_completion(CompletionEvent {
+                handle: m.voices[vi].handle,
+                generation: m.voices[vi].generation,
+                kind: 1u32,
+                user: m.voices[vi].user,
+            })
+            emitted = true
+            continue
+        }
+        if m.voices[vi].volume == 0.0f32 {
+            let adv = step_fp * out_frames
+            m.voices[vi].pos_fp = m.voices[vi].pos_fp + adv
+            if m.voices[vi].pos_fp >= end_fp {
+                if m.voices[vi].looping {
+                    m.voices[vi].pos_fp = m.voices[vi].pos_fp % end_fp
+                } else {
+                    m.voices[vi].pos_fp = end_fp
+                    m.voices[vi].playing = false
+                    m.push_completion(CompletionEvent {
+                        handle: m.voices[vi].handle,
+                        generation: m.voices[vi].generation,
+                        kind: 1u32,
+                        user: m.voices[vi].user,
+                    })
+                    emitted = true
+                }
+            }
+            continue
+        }
+        let pan = std.num.clamp<f32>(m.voices[vi].pan, -1.0f32, 1.0f32)
+        let gl_mul = if 1.0f32 - pan < 1.0f32 { 1.0f32 - pan } else { 1.0f32 }
+        let gr_mul = if 1.0f32 + pan < 1.0f32 { 1.0f32 + pan } else { 1.0f32 }
+        let gain_l = m.voices[vi].volume * gl_mul
+        let gain_r = m.voices[vi].volume * gr_mul
+        let looping = m.voices[vi].looping
+        let ch = m.voices[vi].channels
+
+        for f in 0u64..out_frames {
+            if m.voices[vi].pos_fp >= end_fp {
+                if looping {
+                    m.voices[vi].pos_fp = m.voices[vi].pos_fp % end_fp
+                } else {
+                    m.voices[vi].playing = false
+                    m.push_completion(CompletionEvent {
+                        handle: m.voices[vi].handle,
+                        generation: m.voices[vi].generation,
+                        kind: 1u32,
+                        user: m.voices[vi].user,
+                    })
+                    emitted = true
+                    break
+                }
+            }
+            let idx = m.voices[vi].pos_fp >> 32u64
+            let next_idx = if idx + 1u64 < fc { idx + 1u64 } else if looping { 0u64 } else { idx }
+            let frac = (m.voices[vi].pos_fp & 0xFFFF_FFFFu64).to_f32() / 4294967296.0f32
+            let s_l: f32 = 0.0f32
+            let s_r: f32 = 0.0f32
+            if ch == 1u8 {
+                let s0 = m.voices[vi].pcm[idx].to_f32()
+                let s1 = m.voices[vi].pcm[next_idx].to_f32()
+                let mono = s0 + (s1 - s0) * frac
+                s_l = mono
+                s_r = mono
+            } else {
+                let l0 = m.voices[vi].pcm[idx * 2u64].to_f32()
+                let r0 = m.voices[vi].pcm[idx * 2u64 + 1u64].to_f32()
+                let l1 = m.voices[vi].pcm[next_idx * 2u64].to_f32()
+                let r1 = m.voices[vi].pcm[next_idx * 2u64 + 1u64].to_f32()
+                s_l = l0 + (l1 - l0) * frac
+                s_r = r0 + (r1 - r0) * frac
+            }
+            mix_l[f] = mix_l[f] + s_l * gain_l
+            mix_r[f] = mix_r[f] + s_r * gain_r
+            m.voices[vi].pos_fp = m.voices[vi].pos_fp + step_fp
+            if !looping && m.voices[vi].pos_fp >= end_fp {
+                m.voices[vi].playing = false
+                m.push_completion(CompletionEvent {
+                    handle: m.voices[vi].handle,
+                    generation: m.voices[vi].generation,
+                    kind: 1u32,
+                    user: m.voices[vi].user,
+                })
+                emitted = true
+                break
+            }
+        }
+    }
+
+    for f in 0u64..out_frames {
+        let out_idx = f * device_channels
+        if device_channels == 1u64 {
+            let mono = std.num.clamp<f32>(std.f32.round((mix_l[f] + mix_r[f]) * 0.5f32), -32768.0f32, 32767.0f32)
+            if out_idx < total_samples {
+                out_pcm[out_idx] = mono.to_i16()
+            }
+        } else if out_idx + 1u64 < total_samples {
+            let l = std.num.clamp<f32>(std.f32.round(mix_l[f]), -32768.0f32, 32767.0f32)
+            let r = std.num.clamp<f32>(std.f32.round(mix_r[f]), -32768.0f32, 32767.0f32)
+            out_pcm[out_idx] = l.to_i16()
+            out_pcm[out_idx + 1u64] = r.to_i16()
+        }
+    }
+    if emitted {
+        m.wake_count += 1u32
+    }
+    emitted
+}
+
+impl zrowui_services.AudioBackend for Mixer {
+    fn create(mut b: Mixer, wav: [u8]) -> (i32, u64) {
+        let id = b.alloc_voice(wav) catch {
+            zrowui_services.AudioError.Limit => return (-3i32, 0u64),
+            _ => return (-1i32, 0u64),
+        }
+        (0i32, id)
+    }
+    fn play(mut b: Mixer, native: u64, handle: u64, generation: u64) -> i32 {
+        b.start_voice(native, handle, generation, 0u64)
+    }
+    fn pause(mut b: Mixer, native: u64) {
+        b.pause_voice(native)
+    }
+    fn stop(mut b: Mixer, native: u64) {
+        b.stop_voice(native)
+    }
+    fn set(mut b: Mixer, native: u64, op: u32, value: f32) {
+        b.set_voice(native, op, value)
+    }
+    fn free(mut b: Mixer, native: u64) {
+        b.free_voice(native)
+    }
+}

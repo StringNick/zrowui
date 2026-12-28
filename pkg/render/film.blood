@@ -1,0 +1,214 @@
+// Bounded window frame ring for inspector film capture (`render/film.zig`).
+// Reuses `zrowui_render_raster.FilmSnapshot` and `encode_paint_trace`.
+namespace zrowui_render
+
+pub const FILM_MAX_FRAMES: u32 = zrowui_abi.INSPECT_INSPECT_FILM_MAX_FRAMES
+pub const FILM_BYTE_CAP: u64 = 64u64 << 20u64
+pub const FILM_FRAME_OPS_CAP: u64 = 6u64 << 20u64
+pub const FILM_DEFAULT_SIDE: u32 = 256u32
+pub const FILM_MIN_SIDE: u32 = 16u32
+pub const FILM_MAX_SIDE: u32 = 512u32
+
+pub struct FilmFrame {
+    pub seq: u64
+    pub time_ns: u64
+    pub w_px: u32
+    pub h_px: u32
+    pub scale: f32
+    pub ops: Vec<u8>
+    pub ops_skipped: bool
+    pub nodes: Vec<u32>
+    pub has_geometry: bool
+    pub geometry: zrowui_render_raster.FilmSnapshot
+    pub pixels: Vec<u8>
+    pub pw: u32
+    pub ph: u32
+}
+
+pub fn FilmFrame.byte_size(f: FilmFrame) -> u64 {
+    f.ops.len()
+        + f.nodes.len() * 4u64
+        + f.pixels.len()
+        + if f.has_geometry { f.geometry.byte_len() } else { 0u64 }
+}
+
+pub struct Film {
+    pub armed: bool
+    pub want_ops: bool
+    pub want_pixels: bool
+    pub diagnostics: bool
+    pub geometry: zrowui_render_raster.FilmCapture
+    pub pending_count: u64
+    pub capacity: u32
+    pub side: u32
+    pub frames: Vec<FilmFrame>
+    pub held: u64
+    pub dropped: u64
+    pub trace: PaintTrace
+    pub pending: Vec<u8>
+    pub pending_valid: bool
+    pub pending_skipped: bool
+    pub pending_w: u32
+    pub pending_h: u32
+    pub pending_scale: f32
+}
+
+pub fn Film.new() -> Film {
+    Film {
+        armed: false,
+        want_ops: false,
+        want_pixels: false,
+        diagnostics: false,
+        geometry: zrowui_render_raster.FilmCapture.new(),
+        pending_count: 0u64,
+        capacity: 0u32,
+        side: FILM_DEFAULT_SIDE,
+        frames: [],
+        held: 0u64,
+        dropped: 0u64,
+        trace: PaintTrace.new(),
+        pending: [],
+        pending_valid: false,
+        pending_skipped: false,
+        pending_w: 0u32,
+        pending_h: 0u32,
+        pending_scale: 1.0f32,
+    }
+}
+
+pub fn Film.drop_all(mut f: Film) {
+    f.frames.clear()
+    f.held = 0u64
+    f.pending_valid = false
+}
+
+pub fn Film.arm_options(mut f: Film, capacity: u32, want_ops: bool, want_pixels: bool, side: u32, diagnostics: bool) -> bool {
+    if diagnostics && !want_ops {
+        return false
+    }
+    if capacity == 0u32 || capacity > FILM_MAX_FRAMES || (!want_ops && !want_pixels) {
+        return false
+    }
+    f.drop_all()
+    f.diagnostics = diagnostics
+    f.dropped = 0u64
+    f.armed = true
+    f.capacity = capacity
+    f.want_ops = want_ops
+    f.want_pixels = want_pixels
+    f.side = if side == 0u32 { FILM_DEFAULT_SIDE } else { std.num.clamp(side, FILM_MIN_SIDE, FILM_MAX_SIDE) }
+    true
+}
+
+pub fn Film.arm(mut f: Film, capacity: u32, want_ops: bool, want_pixels: bool, side: u32) -> bool {
+    f.arm_options(capacity, want_ops, want_pixels, side, false)
+}
+
+pub fn Film.disarm(mut f: Film) {
+    f.armed = false
+    f.diagnostics = false
+    f.geometry = zrowui_render_raster.FilmCapture.new()
+    f.drop_all()
+    f.trace.clear()
+}
+
+pub fn Film.clear(mut f: Film) {
+    f.drop_all()
+    f.dropped = 0u64
+}
+
+pub fn Film.begin_prepare(mut f: Film) -> bool {
+    f.pending_valid = false
+    if !f.armed || !f.want_ops {
+        return false
+    }
+    f.trace.clear()
+    if f.diagnostics {
+        f.geometry.reset(true)
+    }
+    true
+}
+
+pub fn Film.captured(
+    mut f: Film,
+    ctx: zrowui_core_tree.Context,
+    list: zrowui_render_raster.OpList,
+    w_px: u32,
+    h_px: u32,
+    scale: f32,
+) {
+    f.pending_valid = false
+    f.pending_skipped = false
+    let need = paint_trace_required(list, f.trace)
+    f.pending_w = w_px
+    f.pending_h = h_px
+    f.pending_scale = scale
+    f.pending_count = list.ops.len()
+    if need > FILM_FRAME_OPS_CAP || (f.diagnostics && f.geometry.secret) {
+        f.pending_skipped = true
+        f.pending_valid = true
+        f.pending.clear()
+        return
+    }
+    f.pending.clear()
+    for _i in 0u64..need {
+        f.pending.push(0u8)
+    }
+    encode_paint_trace(ctx, list, f.trace, w_px, h_px, scale, mut f.pending.items.slice_mut(0u64, f.pending.len()))
+    f.pending_valid = true
+}
+
+pub fn Film.commit(mut f: Film, ctx: zrowui_core_tree.Context, seq: u64, time_ns: u64) {
+    if !f.armed || (!f.pending_valid && !f.want_pixels) {
+        return
+    }
+    let nodes: Vec<u32> = []
+    for i in 0u64..ctx.tree.nodes.len() {
+        let n = ctx.tree.nodes[i]
+        if n.state is .Live {
+            nodes.push(i.to_u32())
+            nodes.push(n.generation)
+            nodes.push(if n.gfx.has(.Hidden) { 1u32 } else { 0u32 })
+        }
+    }
+    let empty_codes: [u8; 0] = []
+    let geo = zrowui_render_raster.FilmSnapshot { boxes: [], scrolls: [], cache: [] }
+    let has_geo = false
+    if f.diagnostics && !f.pending_skipped {
+        if f.geometry.snapshot(empty_codes) is .Some(snap) {
+            geo = snap
+            has_geo = true
+        }
+    }
+    let fr = FilmFrame {
+        seq: seq,
+        time_ns: time_ns,
+        w_px: f.pending_w,
+        h_px: f.pending_h,
+        scale: f.pending_scale,
+        ops: std.mem.take(mut f.pending),
+        ops_skipped: f.pending_skipped,
+        nodes: nodes,
+        has_geometry: has_geo,
+        geometry: geo,
+        pixels: [],
+        pw: 0u32,
+        ph: 0u32,
+    }
+    let sz = fr.byte_size()
+    while !f.frames.is_empty() && (f.frames.len() >= f.capacity.to_u64() || f.held + sz > FILM_BYTE_CAP) {
+        let oldest = f.frames[0].byte_size()
+        let next_frames: Vec<FilmFrame> = []
+        let old_f = std.mem.take(mut f.frames)
+        for i in 1u64..old_f.len() {
+            next_frames.push(old_f[i].clone())
+        }
+        f.frames = move next_frames
+        if f.held >= oldest { f.held -= oldest } else { f.held = 0u64 }
+        f.dropped += 1u64
+    }
+    f.held += sz
+    f.frames.push(move fr)
+    f.pending_valid = false
+    f.pending_skipped = false
+}

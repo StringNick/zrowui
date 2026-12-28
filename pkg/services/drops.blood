@@ -1,0 +1,380 @@
+namespace zrowui_services
+
+// Portable drop queue of service 10 v2 (`services/drops.zig`):
+// - Strict admission against `DND_MAX_PENDING` (counting queued + untaken completed results),
+//   `REQ_MAX_RESULT_BYTES`, wire validity, and live window status.
+// - Converting drops (TIFF-to-PNG and incoming file promises) stay FIFO in queue order.
+// - Custom accept types stored cleanly as `Vec<str>` (zero raw C pointers).
+// - Temp promise dir cleanup delegated through `DropsFsPort` (zero direct `Libc` dependency).
+
+pub const DROPS_MAX_CUSTOM_TARGETS: u64 = 256u64
+
+pub trait DropsFsPort {
+    fn remove_dir(mut fs: Self, dir: str)
+}
+
+pub struct RecordingDropsFs {
+    pub removed: Vec<str>
+}
+
+pub fn RecordingDropsFs.new() -> RecordingDropsFs {
+    RecordingDropsFs { removed: [] }
+}
+
+impl DropsFsPort for RecordingDropsFs {
+    fn remove_dir(mut fs: RecordingDropsFs, dir: str) {
+        fs.removed.push(dir.clone())
+    }
+}
+
+pub struct CustomDropEntry {
+    pub node_index: u32
+    pub node_generation: u32
+    pub types: Vec<str>
+}
+
+pub struct DropPromiseDir {
+    pub ticket: u64
+    pub dir: str
+}
+
+pub struct DropsService {
+    pub queue: DndQueue
+    pub waiter: u64
+    pub inflight: Vec<u64>
+    pub conversions: u32
+    pub custom_entries: Vec<CustomDropEntry>
+    pub active_custom_union: Vec<str>
+    pub promise_dirs: Vec<DropPromiseDir>
+}
+
+pub fn DropsService.new() -> DropsService {
+    let inflight: Vec<u64> = Vec.with_capacity<u64>(DND_MAX_PENDING)
+    for _i in 0u64..DND_MAX_PENDING { inflight.push(0u64) }
+    DropsService {
+        queue: DndQueue.new(),
+        waiter: 0u64,
+        inflight: move inflight,
+        conversions: 0u32,
+        custom_entries: [],
+        active_custom_union: [],
+        promise_dirs: [],
+    }
+}
+
+/// Checks whether a window `(window_index, window_generation)` is live in `windows`.
+pub fn drops_window_live(windows: zrowui_core_tree.WindowRegistry, window_index: u32, window_generation: u32) -> bool {
+    let .Some(slot) = windows.find(window_index, window_generation) else { return false }
+    let e = windows.list[slot]
+    !e.closed && !e.released
+}
+
+pub fn DropsService.pending(mut d: DropsService, r: zrowui_core_wire.Requests) -> u64 {
+    let count = d.queue.count()
+    for i in 0u64..d.inflight.len() {
+        let id = d.inflight[i]
+        if id != 0u64 && !r.result_pending(id) { d.inflight[i] = 0u64 }
+        if d.inflight[i] != 0u64 { count += 1u64 }
+    }
+    count
+}
+
+fn drops_owe(d: DropsService, r: zrowui_core_wire.Requests) {
+    if d.waiter != 0u64 { r.unpark(d.waiter) }
+}
+
+pub fn DropsService.admit(
+    mut d: DropsService,
+    r: zrowui_core_wire.Requests,
+    windows: zrowui_core_tree.WindowRegistry,
+    bytes: [u8],
+) -> Option<zrowui_core_tree.DndResult> {
+    if d.pending(r) >= DND_MAX_PENDING || bytes.len() > zrowui_core_wire.REQ_MAX_RESULT_BYTES {
+        return .None
+    }
+    let .Some(p) = (try zrowui_core_tree.dnd_check_result(bytes, true)).ok() else { return .None }
+    if !drops_window_live(windows, p.window_index, p.window_generation) { return .None }
+    .Some(p)
+}
+
+pub fn DropsService.push(mut d: DropsService, r: zrowui_core_wire.Requests, bytes: [u8]) -> bool {
+    d.queue.push(bytes) catch { _ => return false }
+    drops_owe(d, r)
+    true
+}
+
+pub fn DropsService.can_convert(d: DropsService, n: u32) -> bool {
+    n <= DND_MAX_CONVERSIONS - d.conversions
+}
+
+pub fn DropsService.push_converting(mut d: DropsService, bytes: [u8]) -> Option<u64> {
+    let .Some(ticket) = (try d.queue.push_pending(bytes)).ok() else { return .None }
+    .Some(ticket)
+}
+
+pub fn DropsService.last_bytes_view(d: DropsService) -> Option<view Vec<u8>> {
+    if d.queue.items.is_empty() { return .None }
+    if d.queue.items.get_view(d.queue.items.len() - 1u64) is .Some(e) {
+        return .Some(e.bytes)
+    }
+    .None
+}
+
+pub fn DropsService.began(mut d: DropsService) {
+    d.conversions += 1u32
+}
+
+pub fn DropsService.abandon(mut d: DropsService) {
+    d.queue.remove_last()
+}
+
+pub fn DropsService.converting(d: DropsService, r: zrowui_core_wire.Requests) {
+    drops_owe(d, r)
+}
+
+fn drops_ended(mut d: DropsService) {
+    if d.conversions > 0u32 { d.conversions -= 1u32 }
+}
+
+pub fn DropsService.converted(mut d: DropsService, ticket: u64, index: u32, body: [u8]) {
+    drops_ended(mut d)
+    let _ = d.queue.complete(ticket, index, body)
+}
+
+pub fn DropsService.convert_failed(mut d: DropsService, ticket: u64, index: u32, status: i32) {
+    drops_ended(mut d)
+    d.queue.fail_item(ticket, index, status)
+}
+
+pub fn DropsService.track_promise_dir(mut d: DropsService, ticket: u64, dir: str) {
+    d.promise_dirs.push(DropPromiseDir { ticket: ticket, dir: dir.clone() })
+}
+
+fn drops_delete_promise_dir<F: DropsFsPort>(mut d: DropsService, mut fs: F, ticket: u64) {
+    let kept: Vec<DropPromiseDir> = []
+    for i in 0u64..d.promise_dirs.len() {
+        let pd = d.promise_dirs[i]
+        if pd.ticket == ticket {
+            DropsFsPort.remove_dir(mut fs, pd.dir)
+        } else {
+            kept.push(DropPromiseDir { ticket: pd.ticket, dir: pd.dir.clone() })
+        }
+    }
+    d.promise_dirs = move kept
+}
+
+fn drops_detach_promise_dir(mut d: DropsService, ticket: u64) {
+    let kept: Vec<DropPromiseDir> = []
+    for i in 0u64..d.promise_dirs.len() {
+        let pd = d.promise_dirs[i]
+        if pd.ticket != ticket {
+            kept.push(DropPromiseDir { ticket: pd.ticket, dir: pd.dir.clone() })
+        }
+    }
+    d.promise_dirs = move kept
+}
+
+pub fn DropsService.promise_received(mut d: DropsService, r: zrowui_core_wire.Requests, ticket: u64, index: u32, path: [u8]) {
+    let _ = d.queue.complete_promise(ticket, index, path)
+    drops_owe(d, r)
+}
+
+pub fn DropsService.promise_failed<F: DropsFsPort>(
+    mut d: DropsService,
+    r: zrowui_core_wire.Requests,
+    mut fs: F,
+    ticket: u64,
+    status: i32,
+) {
+    d.queue.fail(ticket, status)
+    drops_delete_promise_dir(mut d, mut fs, ticket)
+    drops_owe(d, r)
+}
+
+pub fn DropsService.query_custom(d: DropsService, node_index: u32, node_generation: u32) -> Option<Vec<str>> {
+    for i in 0u64..d.custom_entries.len() {
+        let e = d.custom_entries[i]
+        if e.node_index == node_index && e.node_generation == node_generation {
+            return .Some(e.types.clone())
+        }
+    }
+    .None
+}
+
+fn drops_rebuild_custom_union(mut d: DropsService) {
+    let union: Vec<str> = []
+    for i in 0u64..d.custom_entries.len() {
+        let entry = d.custom_entries[i]
+        for j in 0u64..entry.types.len() {
+            let t = entry.types[j]
+            let exists = false
+            for k in 0u64..union.len() {
+                if union[k] == t { exists = true; break () }
+            }
+            if !exists { union.push(t.clone()) }
+        }
+    }
+    d.active_custom_union = move union
+}
+
+fn drops_prune_dead_custom(mut d: DropsService, tree: zrowui_core_tree.Tree) {
+    let kept: Vec<CustomDropEntry> = []
+    for i in 0u64..d.custom_entries.len() {
+        let e = d.custom_entries[i]
+        let dead = if e.node_index.to_u64() < tree.nodes.len() {
+            let n = tree.nodes[e.node_index.to_u64()]
+            n.state == .Free && n.generation > e.node_generation
+        } else {
+            false
+        }
+        if !dead {
+            kept.push(CustomDropEntry {
+                node_index: e.node_index,
+                node_generation: e.node_generation,
+                types: e.types.clone(),
+            })
+        }
+    }
+    d.custom_entries = move kept
+}
+
+pub fn DropsService.set_custom_accept(
+    mut d: DropsService,
+    r: zrowui_core_wire.Requests,
+    tree: zrowui_core_tree.Tree,
+    view: zrowui_core_wire.RequestView,
+) -> i32 {
+    let parsed = dnd_parse_custom_accept(view.args.view_of(), view.payload.view_of()) catch {
+        _ => return zrowui_core_wire.STATUS_INVALID_ARG.code(),
+    }
+    drops_prune_dead_custom(mut d, tree)
+    let empty: Vec<u8> = []
+    if !parsed.has_types {
+        let kept: Vec<CustomDropEntry> = []
+        for i in 0u64..d.custom_entries.len() {
+            let e = d.custom_entries[i]
+            if e.node_index != parsed.node_index || e.node_generation != parsed.node_generation {
+                kept.push(CustomDropEntry {
+                    node_index: e.node_index,
+                    node_generation: e.node_generation,
+                    types: e.types.clone(),
+                })
+            }
+        }
+        d.custom_entries = move kept
+        drops_rebuild_custom_union(mut d)
+        let _ = r.complete(view.id, zrowui_core_wire.STATUS_OK.code(), empty.view_of())
+        return zrowui_core_wire.STATUS_OK.code()
+    }
+    for i in 0u64..d.custom_entries.len() {
+        if d.custom_entries[i].node_index == parsed.node_index
+            && d.custom_entries[i].node_generation == parsed.node_generation
+        {
+            d.custom_entries[i].types = move parsed.types
+            drops_rebuild_custom_union(mut d)
+            let _ = r.complete(view.id, zrowui_core_wire.STATUS_OK.code(), empty.view_of())
+            return zrowui_core_wire.STATUS_OK.code()
+        }
+    }
+    if d.custom_entries.len() >= DROPS_MAX_CUSTOM_TARGETS {
+        return zrowui_core_wire.STATUS_LIMIT.code()
+    }
+    d.custom_entries.push(CustomDropEntry {
+        node_index: parsed.node_index,
+        node_generation: parsed.node_generation,
+        types: move parsed.types,
+    })
+    drops_rebuild_custom_union(mut d)
+    let _ = r.complete(view.id, zrowui_core_wire.STATUS_OK.code(), empty.view_of())
+    zrowui_core_wire.STATUS_OK.code()
+}
+
+pub fn DropsService.flush<F: DropsFsPort>(
+    mut d: DropsService,
+    r: zrowui_core_wire.Requests,
+    windows: zrowui_core_tree.WindowRegistry,
+    mut fs: F,
+) {
+    loop () {
+        let head_opt = d.queue.head_view()
+        let .Some(hv) = head_opt else { break () }
+        let bytes = hv.bytes.clone()
+        let ticket = hv.ticket
+        let outstanding = hv.outstanding
+        let failure = hv.failure
+        let parsed = zrowui_core_tree.dnd_check_result(bytes.view_of(), true) catch { _ => break () }
+        if !drops_window_live(windows, parsed.window_index, parsed.window_generation) {
+            d.queue.remove_front()
+            continue
+        }
+        if outstanding != 0u32 && failure == 0i32 { break () }
+        if d.waiter == 0u64 { break () }
+        let waiter = d.waiter
+        d.waiter = 0u64
+        if failure != 0i32 {
+            if ticket != 0u64 { drops_delete_promise_dir(mut d, mut fs, ticket) }
+            let empty: Vec<u8> = []
+            let _ = r.complete(waiter, failure, empty.view_of())
+            d.queue.remove_front()
+            break ()
+        }
+        let _ = d.pending(r)
+        r.bind_result_window(waiter, zrowui_core_wire.ResultWindow {
+            registration: 0u64,
+            index: parsed.window_index,
+            generation: parsed.window_generation,
+        })
+        let (rc, final_st) = r.complete_final(waiter, zrowui_core_wire.STATUS_OK.code(), bytes.view_of())
+        if rc == zrowui_core_wire.STATUS_OK.code() && final_st == zrowui_core_wire.STATUS_OK.code() {
+            if ticket != 0u64 { drops_detach_promise_dir(mut d, ticket) }
+            for i in 0u64..d.inflight.len() {
+                if d.inflight[i] == 0u64 { d.inflight[i] = waiter; break () }
+            }
+            d.queue.remove_front()
+        }
+        break ()
+    }
+}
+
+pub fn DropsService.cancel(mut d: DropsService, r: zrowui_core_wire.Requests, id: u64) {
+    if d.waiter != id || id == 0u64 { return }
+    d.waiter = 0u64
+    let empty: Vec<u8> = []
+    let _ = r.complete(id, zrowui_core_wire.STATUS_CANCELED.code(), empty.view_of())
+}
+
+pub fn DropsService.begin(
+    mut d: DropsService,
+    r: zrowui_core_wire.Requests,
+    view: zrowui_core_wire.RequestView,
+    stopping: bool,
+    available: bool,
+) -> i32 {
+    if view.flags != 0u32 || !view.payload.is_empty() || view.op.to_u32() != DND_OP_NEXT_DROP {
+        return zrowui_core_wire.STATUS_INVALID_ARG.code()
+    }
+    dnd_parse_args(view.args.view_of()) catch { _ => return zrowui_core_wire.STATUS_INVALID_ARG.code() }
+    if stopping { return zrowui_core_wire.STATUS_SHUTDOWN.code() }
+    if !available { return zrowui_core_wire.STATUS_UNAVAILABLE.code() }
+    if d.waiter != 0u64 { return zrowui_core_wire.STATUS_BUSY.code() }
+    d.waiter = view.id
+    let _ = r.park(view.id)
+    zrowui_core_wire.STATUS_OK.code()
+}
+
+pub fn DropsService.end<F: DropsFsPort>(mut d: DropsService, r: zrowui_core_wire.Requests, mut fs: F) {
+    if d.waiter != 0u64 {
+        let empty: Vec<u8> = []
+        let _ = r.complete(d.waiter, zrowui_core_wire.STATUS_SHUTDOWN.code(), empty.view_of())
+    }
+    d.waiter = 0u64
+    for i in 0u64..d.inflight.len() { d.inflight[i] = 0u64 }
+    d.queue.clear()
+    d.conversions = 0u32
+    for i in 0u64..d.promise_dirs.len() {
+        DropsFsPort.remove_dir(mut fs, d.promise_dirs[i].dir)
+    }
+    d.promise_dirs.clear()
+    d.custom_entries.clear()
+    d.active_custom_union.clear()
+}

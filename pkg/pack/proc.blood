@@ -1,0 +1,291 @@
+namespace zrowui_pack
+
+// Host process execution (`std.sys.spawn_io`), filesystem helpers, SHA-256, and private temp dirs.
+
+@derive(Eq, Show)
+pub struct CmdResult {
+    pub exit_code: i32
+    pub stdout: str
+    pub stderr: str
+}
+
+pub fn run_cmd(program: str, args: [str], cwd: str) -> CmdResult needs { std.sys.Process } fails { PackError } {
+    let cmd = std.sys.command(program)
+    for i in 0u64..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    if cwd.len() > 0u64 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => { fail pack_err(.Process, "failed to spawn $program: $e") }
+    }
+    child.close_stdin()
+    let out = child.close() catch {
+        e => { fail pack_err(.Process, "failed waiting for $program: $e") }
+    }
+    let code: i32 = match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => -number.to_i32()
+        .Unknown => -1i32
+    }
+    CmdResult { exit_code: code, stdout: out.stdout, stderr: out.stderr }
+}
+
+fn is_ascii_eq_ci(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() { return false }
+    for i in 0u64..ab.len() {
+        let ca = ab[i]
+        let cb = bb[i]
+        if ca >= 0x41u8 && ca <= 0x5au8 { ca = ca + 32u8 }
+        if cb >= 0x41u8 && cb <= 0x5au8 { cb = cb + 32u8 }
+        if ca != cb { return false }
+    }
+    true
+}
+
+fn redact_header_value(hdr: str) -> str {
+    let hb = std.bytes.of_str(hdr)
+    let colon: Option<u64> = .None
+    for i in 0u64..hb.len() {
+        if hb[i] == 0x3au8 { colon = .Some(i); break }
+    }
+    let .Some(idx) = colon else { return hdr.clone() }
+    let name = hdr[0u64..idx].trim()
+    if is_ascii_eq_ci(name, "authorization") || is_ascii_eq_ci(name, "x-amz-security-token") || is_ascii_eq_ci(name, "proxy-authorization") {
+        return "$name: <redacted>"
+    }
+    hdr.clone()
+}
+
+pub fn format_cmd_line(program: str, args: [str]) -> str {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str(program)
+    let redact_next = false
+    let redact_hdr_next = false
+    for i in 0u64..args.len() {
+        let a = args[i]
+        b.push_byte(0x20u8)
+        if redact_next {
+            b.push_str("<redacted>")
+            redact_next = false
+            continue
+        }
+        if redact_hdr_next {
+            b.push_str(redact_header_value(a))
+            redact_hdr_next = false
+            continue
+        }
+        if a == "--password" || a == "--ks-pass" || a == "--key-pass" || a == "--storepass" || a == "--keypass" {
+            b.push_str(a)
+            redact_next = true
+        } else if a.starts_with("--password=") {
+            b.push_str("--password=<redacted>")
+        } else if a.starts_with("--ks-pass=") {
+            b.push_str("--ks-pass=<redacted>")
+        } else if a.starts_with("--key-pass=") {
+            b.push_str("--key-pass=<redacted>")
+        } else if a == "-H" || a == "--header" {
+            b.push_str(a)
+            redact_hdr_next = true
+        } else {
+            b.push_str(a)
+        }
+    }
+    b.to_str() catch { std.Malformed => program.clone() }
+}
+
+pub fn run_cmd_checked(program: str, args: [str], cwd: str) -> CmdResult needs { std.sys.Process } fails { PackError } {
+    let res = run_cmd(program, args, cwd)?
+    if res.exit_code != 0i32 {
+        let line = format_cmd_line(program, args)
+        let detail = if res.stderr.trim().len() > 0u64 {
+            res.stderr.trim()
+        } else {
+            res.stdout.trim()
+        }
+        fail pack_err(.Process, "command failed (exit ${res.exit_code}): $line\n$detail")
+    }
+    res
+}
+
+pub fn path_basename(path: str) -> str {
+    let trimmed = path.clone()
+    while trimmed.len() > 1u64 && trimmed.ends_with("/") {
+        trimmed = trimmed[0u64..(trimmed.len() - 1u64)].clone()
+    }
+    let b = std.bytes.of_str(trimmed)
+    let last_slash: Option<u64> = .None
+    for i in 0u64..b.len() {
+        if b[i] == 0x2fu8 {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) => {
+            let start = idx + 1u64
+            if start >= trimmed.len() { "" } else { trimmed[start..trimmed.len()].clone() }
+        }
+        .None => trimmed
+    }
+}
+
+pub fn path_dirname(path: str) -> str {
+    std.path.parent(path) catch { NotFound => "." }
+}
+
+pub fn resolve_config_path(base_dir: str, rel: str) -> str {
+    if rel.len() == 0u64 { return "" }
+    if rel.starts_with("/") { return rel.clone() }
+    if base_dir.len() == 0u64 || base_dir == "." { return rel.clone() }
+    std.path.join(base_dir, rel)
+}
+
+fn try_write_temp_and_rename(cand: str, path: str, bytes: [u8], mode: u32) -> bool needs { std.sys.Fs } fails { PackError } {
+    let os_p = std.path.OsPath.from_str(cand)
+    let fd = std.sys.Fs.open_mode_os(os_p, .CreateNew, mode) catch {
+        std.sys.IoError { kind: .Exists, .. } => { return false }
+        e => { fail io_err("open temp $cand", e) }
+    }
+    let write_res = try {
+        std.sys.Fs.write_all(fd, bytes) catch { e => { fail io_err("write $cand", e) } }
+    }
+    let close_res = try {
+        std.sys.Fs.close(move fd) catch { e => { fail io_err("close $cand", e) } }
+    }
+    if write_res.is_err() || close_res.is_err() {
+        std.sys.Fs.remove(cand) catch { _ => {} }
+        write_res?
+        close_res?
+    }
+    std.sys.Fs.rename(cand, path) catch {
+        e => {
+            std.sys.Fs.remove(cand) catch { _ => {} }
+            fail io_err("rename $cand -> $path", e)
+        }
+    }
+    true
+}
+
+pub fn write_file_mode(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { PackError } {
+    let parent = path_dirname(path)
+    if parent.len() > 0u64 && parent != "." {
+        std.sys.Fs.make_dir_all(parent) catch { e => { fail io_err("mkdir $parent", e) } }
+    }
+    for attempt in 0u64..128u64 {
+        let cand = "$path.zrowui-tmp-$attempt"
+        if try_write_temp_and_rename(cand, path, bytes, mode)? {
+            return
+        }
+    }
+    fail pack_err(.Io, "failed to create unique temp file for $path")
+}
+
+pub fn copy_file_mode(src: str, dst: str, executable: bool) needs { std.sys.Fs } fails { PackError } {
+    let data = std.sys.Fs.read(src) catch { e => { fail io_err("read $src", e) } }
+    let mode: u32 = if executable { 0o755u32 } else { 0o644u32 }
+    write_file_mode(dst, data.view_of(), mode)?
+}
+
+pub fn copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { PackError } {
+    let st = std.sys.Fs.lstat(src) catch { e => { fail io_err("lstat $src", e) } }
+    match st.kind {
+        .Dir => {
+            std.sys.Fs.make_dir_all(dst) catch { e => { fail io_err("mkdir $dst", e) } }
+            let entries = std.sys.Fs.list(src) catch { e => { fail io_err("list $src", e) } }
+            for i in 0u64..entries.len() {
+                let name = entries[i].name
+                let c_src = std.path.join(src, name)
+                let c_dst = std.path.join(dst, name)
+                copy_tree(c_src, c_dst)?
+            }
+        }
+        .Symlink => {
+            let parent = path_dirname(dst)
+            if parent.len() > 0u64 && parent != "." {
+                std.sys.Fs.make_dir_all(parent) catch { e => { fail io_err("mkdir $parent", e) } }
+            }
+            let target = std.sys.Fs.read_link(src) catch { e => { fail io_err("read_link $src", e) } }
+            let dst_exists = try {
+                let _ = std.sys.Fs.lstat(dst)?
+                true
+            } catch {
+                std.sys.IoError { kind: .NotFound, .. } => false
+                e => { fail io_err("lstat $dst", e) }
+            }
+            if dst_exists {
+                std.sys.Fs.remove_tree(dst) catch { e => { fail io_err("remove $dst", e) } }
+            }
+            std.sys.Fs.symlink(target, dst) catch { e => { fail io_err("symlink $dst -> $target", e) } }
+        }
+        .File => {
+            let exec = (st.mode & 0o111u16) != 0u16
+            copy_file_mode(src, dst, exec)?
+        }
+        .Other => {
+            fail pack_err(.Io, "unsupported file kind at $src")
+        }
+    }
+}
+
+pub fn sha256_bytes_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    std.enc.hex_32(digest)
+}
+
+pub fn sha256_file_stream(path: str) -> ([u8; 32], u64) needs { std.sys.Fs } fails { PackError } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => { fail io_err("open $path", e) } }
+    let hasher = std.crypto.Sha256.new()
+    let total: u64 = 0u64
+    let buf = std.bytes.Bytes.with_capacity(65_536u64)
+    let res = try {
+        loop {
+            buf.clear()
+            let n = std.sys.Fs.read_some(fd, mut buf) catch { e => { fail io_err("read $path", e) } }
+            if n == 0u64 { break }
+            hasher.update(buf.view_of())
+            total += n
+        }
+    }
+    std.sys.Fs.close(move fd) catch { e => { fail io_err("close $path", e) } }
+    res?
+    (hasher.finish(), total)
+}
+
+pub fn sha256_file_hex(path: str) -> str needs { std.sys.Fs } fails { PackError } {
+    let pair = sha256_file_stream(path)?
+    std.enc.hex_32(pair.0)
+}
+
+pub fn create_private_temp_dir(prefix: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { PackError } {
+    let base = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => if v.len() > 0u64 { v } else { "/tmp" }
+        .None => "/tmp"
+    }
+    while base.len() > 1u64 && base.ends_with("/") {
+        base = base[0u64..(base.len() - 1u64)].clone()
+    }
+    let pid = std.sys.Process.pid()
+    let base_ns = std.time.wall_ns()
+    for attempt in 0u64..64u64 {
+        let stamp = base_ns + attempt.to_i64()
+        let dir = "$base/$prefix-$pid-$stamp"
+        let created = try {
+            std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false
+            e => { fail io_err("create temp dir $dir", e) }
+        }
+        if created { return dir }
+    }
+    fail pack_err(.Io, "failed to create unique private temp dir under $base")
+}
+
+pub fn json_escape_str(s: str) -> str {
+    let w = std.json.Writer.with_capacity(s.len() + 8u64)
+    w.str(s)
+    w.finish()
+}

@@ -1,0 +1,1113 @@
+// Exact SVG v2/v3 geometry pipeline: f64 flattening, trim, dash, bbox, stroker, and prepare.
+// SVG v3 path geometry, stroking, and CPU rasterization.
+namespace zrowui_render_raster
+
+pub const SVG_MAX_POINTS: u64 = 1u64 << 20u64
+const SVG_MAX_DASH_PIECES: u64 = 1u64 << 16u64
+
+@derive(Copy, Show, Default)
+struct SvgPt {
+    x: f64 = 0.0f64
+    y: f64 = 0.0f64
+}
+
+@derive(Copy, Show)
+pub struct SvgTransform {
+    pub s: f64 = 1.0f64
+    pub tx: f64 = 0.0f64
+    pub ty: f64 = 0.0f64
+    pub scale: f64 = 1.0f64
+    pub has_trim: bool = false
+    pub trim: TrimWindow
+}
+
+pub fn svg_transform_simple(s: f64, tx: f64, ty: f64, scale: f64) -> SvgTransform {
+    SvgTransform {
+        s: s
+        tx: tx
+        ty: ty
+        scale: scale
+        has_trim: false
+        trim: TrimWindow { start: 0u16, length: 65536u32 }
+    }
+}
+
+// ------------------------------------------------------------ SVG v3 readers over validated buffer
+
+@derive(Copy, Show)
+struct SvgGradStop {
+    offset: f64
+    color: [f64; 4]
+    current_color: bool
+}
+
+@derive(Copy, Show)
+struct SvgGradient {
+    kind: zrowui_core_anim.SvgGradKind
+    units: zrowui_core_anim.SvgGradUnits
+    spread: zrowui_core_anim.SvgSpread
+    stop_count: u32
+    coords: [f64; 6]
+    transform: [f64; 6]
+    stops_at: u64
+}
+
+@derive(Copy, Show)
+struct SvgClipShape {
+    rule: zrowui_core_anim.VectorRule
+    shape_clip: Option<u32>
+    count: u32
+    transform: [f64; 6]
+    body_start: u64
+    body_end: u64
+}
+
+@derive(Copy, Show)
+struct SvgClipPath {
+    shape_count: u32
+    parent_clip: Option<u32>
+    shapes_at: u64
+}
+
+@derive(Copy, Show)
+struct SvgGroup {
+    opacity: f64
+    clip_index: Option<u32>
+}
+
+fn svg_cmd_operands(code: u32) -> u64 {
+    match code {
+        0u32 => 2u64
+        1u32 => 2u64
+        2u32 => 4u64
+        3u32 => 6u64
+        _ => 0u64
+    }
+}
+
+fn svg_skip_cmds(b: [u8], at_in: u64, count: u32) -> u64 {
+    let at = at_in
+    for _i in 0u32..count {
+        let k = svg_cmd_operands(zrowui_core_anim.read_u32_le(b, at))
+        at += 4u64 + 8u64 * k
+    }
+    at
+}
+
+fn svg_read_gradient(b: [u8], sec: zrowui_core_anim.SvgSections, index: u32) -> SvgGradient {
+    let at = sec.gradients_at
+    for _i in 0u32..index {
+        let ns = zrowui_core_anim.read_u32_le(b, at + 4u64)
+        at += zrowui_core_anim.SVG_V3_GRAD_SIZE + ns.to_u64() * zrowui_core_anim.SVG_V3_STOP_SIZE
+    }
+    let kind = if b[at] == 0u8 { zrowui_core_anim.SvgGradKind.Linear } else { zrowui_core_anim.SvgGradKind.Radial }
+    let units = if b[at + 1u64] == 0u8 { zrowui_core_anim.SvgGradUnits.ObjectBoundingBox } else { zrowui_core_anim.SvgGradUnits.UserSpaceOnUse }
+    let spread = match b[at + 2u64] {
+        0u8 => zrowui_core_anim.SvgSpread.Pad
+        1u8 => zrowui_core_anim.SvgSpread.Reflect
+        _ => zrowui_core_anim.SvgSpread.Repeat
+    }
+    let ns = zrowui_core_anim.read_u32_le(b, at + 4u64)
+    let coords: [f64; 6] = [0.0f64; 6]
+    let tr: [f64; 6] = [0.0f64; 6]
+    for i in 0u64..6u64 {
+        coords[i] = zrowui_core_anim.read_f64_le(b, at + 8u64 + 8u64 * i)
+        tr[i] = zrowui_core_anim.read_f64_le(b, at + 56u64 + 8u64 * i)
+    }
+    SvgGradient {
+        kind: kind
+        units: units
+        spread: spread
+        stop_count: ns
+        coords: coords
+        transform: tr
+        stops_at: at + zrowui_core_anim.SVG_V3_GRAD_SIZE
+    }
+}
+
+fn svg_read_stop(b: [u8], stops_at: u64, index: u32) -> SvgGradStop {
+    let at = stops_at + index.to_u64() * zrowui_core_anim.SVG_V3_STOP_SIZE
+    SvgGradStop {
+        offset: zrowui_core_anim.read_f64_le(b, at)
+        color: [
+            zrowui_core_anim.read_f64_le(b, at + 8u64)
+            zrowui_core_anim.read_f64_le(b, at + 16u64)
+            zrowui_core_anim.read_f64_le(b, at + 24u64)
+            zrowui_core_anim.read_f64_le(b, at + 32u64)
+        ]
+        current_color: (zrowui_core_anim.read_u32_le(b, at + 40u64) & 1u32) != 0u32
+    }
+}
+
+fn svg_read_clip(b: [u8], sec: zrowui_core_anim.SvgSections, index: u32) -> SvgClipPath {
+    let at = sec.clips_at
+    for _i in 0u32..index {
+        let nsh = zrowui_core_anim.read_u32_le(b, at)
+        at += zrowui_core_anim.SVG_V3_CLIP_HEADER_SIZE
+        for _j in 0u32..nsh {
+            let cnt = zrowui_core_anim.read_u32_le(b, at + 8u64)
+            at = svg_skip_cmds(b, at + zrowui_core_anim.SVG_V3_CLIP_SHAPE_SIZE, cnt)
+        }
+    }
+    let nsh = zrowui_core_anim.read_u32_le(b, at)
+    let p_raw = zrowui_core_anim.read_u32_le(b, at + 4u64)
+    SvgClipPath {
+        shape_count: nsh
+        parent_clip: if p_raw == zrowui_core_anim.SVG_NONE_INDEX { .None } else { .Some(p_raw) }
+        shapes_at: at + zrowui_core_anim.SVG_V3_CLIP_HEADER_SIZE
+    }
+}
+
+fn svg_read_clip_shape(b: [u8], at: u64) -> SvgClipShape {
+    let rule = if b[at] == 0u8 { zrowui_core_anim.VectorRule.Nonzero } else { zrowui_core_anim.VectorRule.EvenOdd }
+    let sc_raw = zrowui_core_anim.read_u32_le(b, at + 4u64)
+    let cnt = zrowui_core_anim.read_u32_le(b, at + 8u64)
+    let tr: [f64; 6] = [0.0f64; 6]
+    for i in 0u64..6u64 {
+        tr[i] = zrowui_core_anim.read_f64_le(b, at + 16u64 + 8u64 * i)
+    }
+    let body_start = at + zrowui_core_anim.SVG_V3_CLIP_SHAPE_SIZE
+    let body_end = svg_skip_cmds(b, body_start, cnt)
+    SvgClipShape {
+        rule: rule
+        shape_clip: if sc_raw == zrowui_core_anim.SVG_NONE_INDEX { .None } else { .Some(sc_raw) }
+        count: cnt
+        transform: tr
+        body_start: body_start
+        body_end: body_end
+    }
+}
+
+fn svg_read_group(b: [u8], sec: zrowui_core_anim.SvgSections, index: u32) -> SvgGroup {
+    let at = sec.groups_at + index.to_u64() * zrowui_core_anim.SVG_V3_GROUP_SIZE
+    let c_raw = zrowui_core_anim.read_u32_le(b, at + 8u64)
+    SvgGroup {
+        opacity: zrowui_core_anim.read_f64_le(b, at)
+        clip_index: if c_raw == zrowui_core_anim.SVG_NONE_INDEX { .None } else { .Some(c_raw) }
+    }
+}
+
+fn svg_read_dash(b: [u8], layer: zrowui_core_anim.SvgLayer, index: u32) -> f64 {
+    zrowui_core_anim.read_f64_le(b, layer.dash_start + index.to_u64() * 8u64)
+}
+
+fn svg_apply_pt(m: [f64; 6], p: SvgPt) -> SvgPt {
+    let (x, y) = zrowui_core_anim.svg_apply(m, p.x, p.y)
+    SvgPt { x: x, y: y }
+}
+
+fn svg_abs_f64(v: f64) -> f64 {
+    if v < 0.0f64 { -v } else { v }
+}
+
+// ------------------------------------------------------------------ SvgFlat
+
+struct SvgFlat {
+    pts: Vec<SvgPt>
+    starts: Vec<u64>
+    closed: Vec<bool>
+    begin: u64 = 0u64
+    building: bool = false
+    limit: u64 = 1048576u64
+}
+
+fn svg_flat_new() -> SvgFlat {
+    SvgFlat {
+        pts: Vec.new()
+        starts: Vec.new()
+        closed: Vec.new()
+        begin: 0u64
+        building: false
+        limit: SVG_MAX_POINTS
+    }
+}
+
+fn SvgFlat.reset(mut f: SvgFlat) {
+    f.pts.clear()
+    f.starts.clear()
+    f.closed.clear()
+    f.begin = 0u64
+    f.building = false
+}
+
+fn SvgFlat.add(mut f: SvgFlat, p: SvgPt) fails { RasterError } {
+    if f.pts.len() >= f.limit || !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) {
+        fail .Limit
+    }
+    f.pts.push(p)
+}
+
+fn SvgFlat.end(mut f: SvgFlat, is_closed: bool) {
+    if !f.building { return }
+    f.building = false
+    if f.pts.len() - f.begin < 2u64 {
+        while f.pts.len() > f.begin {
+            let _ = f.pts.pop() catch { NotFound { .. } => break }
+        }
+        return
+    }
+    f.starts.push(f.begin)
+    f.closed.push(is_closed)
+}
+
+fn SvgFlat.start(mut f: SvgFlat, p: SvgPt) fails { RasterError } {
+    f.end(false)
+    f.begin = f.pts.len()
+    f.building = true
+    f.add(p)?
+}
+
+fn SvgFlat.poly_range(f: SvgFlat, i: u64) -> (u64, u64) {
+    let s = f.starts[i]
+    let e = if i + 1u64 < f.starts.len() { f.starts[i + 1u64] } else { f.pts.len() }
+    (s, e)
+}
+
+fn svg_steps(a: SvgPt, b: SvgPt, c: SvgPt, d: SvgPt) -> u64 {
+    let dx = std.f64.max(svg_abs_f64(a.x - 2.0f64 * b.x + c.x), svg_abs_f64(b.x - 2.0f64 * c.x + d.x))
+    let dy = std.f64.max(svg_abs_f64(a.y - 2.0f64 * b.y + c.y), svg_abs_f64(b.y - 2.0f64 * c.y + d.y))
+    let dd = std.f64.hypot(dx, dy)
+    if !(dd >= 0.0f64) { return 1u64 }
+    let v = std.f64.max(1.0f64, std.f64.min(std.f64.ceil(std.f64.sqrt(7.5f64 * dd)), 1000.0f64))
+    v.to_u64()
+}
+
+fn svg_bezier(a: SvgPt, b: SvgPt, c: SvgPt, d: SvgPt, t: f64) -> SvgPt {
+    let u = 1.0f64 - t
+    let k0 = u * u * u
+    let k1 = 3.0f64 * u * u * t
+    let k2 = 3.0f64 * u * t * t
+    let k3 = t * t * t
+    SvgPt {
+        x: k0 * a.x + k1 * b.x + k2 * c.x + k3 * d.x
+        y: k0 * a.y + k1 * b.y + k2 * c.y + k3 * d.y
+    }
+}
+
+fn svg_flatten_cmds(mut f: SvgFlat, bytes: [u8], body_start: u64, count: u32, m: [f64; 6], device: bool) fails { RasterError } {
+    f.reset()
+    let pen = SvgPt { x: 0.0f64, y: 0.0f64 }
+    let origin = pen
+    let at = body_start
+    for _i in 0u32..count {
+        let code = zrowui_core_anim.read_u32_le(bytes, at)
+        let k = svg_cmd_operands(code)
+        let p0 = if k >= 2u64 { zrowui_core_anim.read_f64_le(bytes, at + 4u64) } else { 0.0f64 }
+        let p1 = if k >= 2u64 { zrowui_core_anim.read_f64_le(bytes, at + 12u64) } else { 0.0f64 }
+        let p2 = if k >= 4u64 { zrowui_core_anim.read_f64_le(bytes, at + 20u64) } else { 0.0f64 }
+        let p3 = if k >= 4u64 { zrowui_core_anim.read_f64_le(bytes, at + 28u64) } else { 0.0f64 }
+        let p4 = if k >= 6u64 { zrowui_core_anim.read_f64_le(bytes, at + 36u64) } else { 0.0f64 }
+        let p5 = if k >= 6u64 { zrowui_core_anim.read_f64_le(bytes, at + 44u64) } else { 0.0f64 }
+        at += 4u64 + 8u64 * k
+        match code {
+            0u32 => {
+                pen = SvgPt { x: p0, y: p1 }
+                origin = pen
+                f.start(if device { svg_apply_pt(m, pen) } else { pen })?
+            }
+            1u32 => {
+                if !f.building { f.start(if device { svg_apply_pt(m, pen) } else { pen })? }
+                pen = SvgPt { x: p0, y: p1 }
+                f.add(if device { svg_apply_pt(m, pen) } else { pen })?
+            }
+            2u32 => {
+                if !f.building { f.start(if device { svg_apply_pt(m, pen) } else { pen })? }
+                let q = SvgPt { x: p0, y: p1 }
+                let d = SvgPt { x: p2, y: p3 }
+                let b = SvgPt { x: pen.x + 2.0f64 / 3.0f64 * (q.x - pen.x), y: pen.y + 2.0f64 / 3.0f64 * (q.y - pen.y) }
+                let c = SvgPt { x: d.x + 2.0f64 / 3.0f64 * (q.x - d.x), y: d.y + 2.0f64 / 3.0f64 * (q.y - d.y) }
+                let n = svg_steps(svg_apply_pt(m, pen), svg_apply_pt(m, b), svg_apply_pt(m, c), svg_apply_pt(m, d))
+                let nf = n.to_f64()
+                for s in 1u64..n {
+                    let pt = svg_bezier(pen, b, c, d, s.to_f64() / nf)
+                    f.add(if device { svg_apply_pt(m, pt) } else { pt })?
+                }
+                f.add(if device { svg_apply_pt(m, d) } else { d })?
+                pen = d
+            }
+            3u32 => {
+                if !f.building { f.start(if device { svg_apply_pt(m, pen) } else { pen })? }
+                let b = SvgPt { x: p0, y: p1 }
+                let c = SvgPt { x: p2, y: p3 }
+                let d = SvgPt { x: p4, y: p5 }
+                let n = svg_steps(svg_apply_pt(m, pen), svg_apply_pt(m, b), svg_apply_pt(m, c), svg_apply_pt(m, d))
+                let nf = n.to_f64()
+                for s in 1u64..n {
+                    let pt = svg_bezier(pen, b, c, d, s.to_f64() / nf)
+                    f.add(if device { svg_apply_pt(m, pt) } else { pt })?
+                }
+                f.add(if device { svg_apply_pt(m, d) } else { d })?
+                pen = d
+            }
+            _ => {
+                if f.building && f.pts.len() - f.begin == 1u64 {
+                    let fp = f.pts[f.begin]
+                    f.add(fp)?
+                }
+                f.end(true)
+                pen = origin
+            }
+        }
+    }
+    f.end(false)
+}
+
+fn svg_seg_len(a: SvgPt, b: SvgPt) -> f64 {
+    std.f64.hypot(b.x - a.x, b.y - a.y)
+}
+
+fn svg_lerp_pt(a: SvgPt, b: SvgPt, s: f64, l: f64) -> SvgPt {
+    let t = s / l
+    SvgPt { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
+}
+
+fn svg_trim_range(mut dst: SvgFlat, src: SvgFlat, lo: f64, hi: f64) fails { RasterError } {
+    let distance = 0.0f64
+    for i in 0u64..src.closed.len() {
+        let is_closed = src.closed[i]
+        let (s, e) = src.poly_range(i)
+        let n = e - s
+        let segs = if is_closed { n } else { n - 1u64 }
+        for j in 0u64..segs {
+            if distance >= hi { return }
+            let a = src.pts[s + j]
+            let b = src.pts[s + ((j + 1u64) % n)]
+            let length = svg_seg_len(a, b)
+            let base = distance
+            distance += length
+            if length == 0.0f64 || distance <= lo { continue }
+            let first = if lo > base { svg_lerp_pt(a, b, lo - base, length) } else { a }
+            let need_start = if !dst.building {
+                true
+            } else {
+                let last = dst.pts[dst.pts.len() - 1u64]
+                last.x != first.x || last.y != first.y
+            }
+            if need_start { dst.start(first)? }
+            dst.add(if hi < distance { svg_lerp_pt(a, b, hi - base, length) } else { b })?
+        }
+    }
+}
+
+fn svg_trim_flat(mut dst: SvgFlat, src: SvgFlat, window: TrimWindow) fails { RasterError } {
+    dst.reset()
+    if window.length == 0u32 { return }
+    let total = 0.0f64
+    for i in 0u64..src.closed.len() {
+        let (s, e) = src.poly_range(i)
+        for j in (s + 1u64)..e {
+            total += svg_seg_len(src.pts[j - 1u64], src.pts[j])
+        }
+        if src.closed[i] {
+            total += svg_seg_len(src.pts[e - 1u64], src.pts[s])
+        }
+    }
+    if !std.f64.is_finite(total) { fail .Limit }
+    if total == 0.0f64 { return }
+    let unit = total / TRIM_PHASE_SCALE.to_f64()
+    let start = unit * window.start.to_f64()
+    let end = start + unit * window.length.to_f64()
+    svg_trim_range(mut dst, src, start, std.f64.min(end, total))?
+    if end > total {
+        svg_trim_range(mut dst, src, 0.0f64, end - total)?
+    }
+    dst.end(false)
+}
+
+fn svg_dash_open(mut dst: SvgFlat, p: SvgPt, mut made: u64, mut open: bool) fails { RasterError } {
+    made += 1u64
+    if made > SVG_MAX_DASH_PIECES || dst.pts.len() >= dst.limit || !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) {
+        fail .Limit
+    }
+    dst.starts.push(dst.pts.len())
+    dst.closed.push(false)
+    dst.pts.push(p)
+    open = true
+}
+
+fn svg_dash_add(mut dst: SvgFlat, p: SvgPt) fails { RasterError } {
+    let last = dst.pts[dst.pts.len() - 1u64]
+    if last.x != p.x || last.y != p.y {
+        if dst.pts.len() >= dst.limit || !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) {
+            fail .Limit
+        }
+        dst.pts.push(p)
+    }
+}
+
+fn svg_dash_close(mut dst: SvgFlat, mut open: bool, dot: bool) fails { RasterError } {
+    open = false
+    let begin = dst.starts[dst.starts.len() - 1u64]
+    if dst.pts.len() - begin > 1u64 { return }
+    if dot {
+        if dst.pts.len() >= dst.limit { fail .Limit }
+        let fp = dst.pts[begin]
+        dst.pts.push(fp)
+        return
+    }
+    while dst.pts.len() > begin {
+        let _ = dst.pts.pop() catch { NotFound { .. } => break }
+    }
+    let _ = dst.starts.pop() catch { NotFound { .. } => 0u64 }
+    let _ = dst.closed.pop() catch { NotFound { .. } => false }
+}
+
+fn svg_dash_flat(mut dst: SvgFlat, src: SvgFlat, bytes: [u8], layer: zrowui_core_anim.SvgLayer, scale: f64, dots: bool) fails { RasterError } {
+    dst.reset()
+    let dn = layer.dash_count.to_u64()
+    if dn == 0u64 { return }
+    let m = if (dn % 2u64) == 1u64 { 2u64 * dn } else { dn }
+    if m > 64u64 { fail .Limit }
+    let pat: [f64; 64] = [0.0f64; 64]
+    let period = 0.0f64
+    for i in 0u64..m {
+        pat[i] = svg_read_dash(bytes, layer, (i % dn).to_u32()) * scale
+        period += pat[i]
+    }
+    if !(period > 0.0f64) || !std.f64.is_finite(period) { return }
+    let phase0 = fmod_pos_f64(layer.dash_offset * scale, period)
+    if phase0 >= period || phase0 < 0.0f64 { phase0 = 0.0f64 }
+    let made: u64 = 0u64
+    for k in 0u64..src.starts.len() {
+        let (s0, e0) = src.poly_range(k)
+        let n = e0 - s0
+        let is_closed = src.closed[k]
+        let idx: u64 = 0u64
+        let rem = pat[0]
+        let phase = phase0
+        while phase > 0.0f64 && phase >= rem {
+            phase -= rem
+            idx = (idx + 1u64) % m
+            rem = pat[idx]
+        }
+        rem -= phase
+        let begins_on = (idx % 2u64) == 0u64 && rem > 0.0f64
+        let first = dst.starts.len()
+        let open = false
+        let segs = if is_closed { n } else { n - 1u64 }
+        for j in 0u64..segs {
+            let a = src.pts[s0 + j]
+            let b = src.pts[s0 + ((j + 1u64) % n)]
+            let l = svg_seg_len(a, b)
+            if !(l > 0.0f64) { continue }
+            let pos = 0.0f64
+            while true {
+                let on = (idx % 2u64) == 0u64
+                let avail = l - pos
+                if rem > avail {
+                    if on {
+                        if !open { svg_dash_open(mut dst, svg_lerp_pt(a, b, pos, l), mut made, mut open)? }
+                        svg_dash_add(mut dst, b)?
+                    }
+                    rem -= avail
+                    break
+                }
+                let e = pos + rem
+                if on {
+                    if !open { svg_dash_open(mut dst, svg_lerp_pt(a, b, pos, l), mut made, mut open)? }
+                    svg_dash_add(mut dst, if e >= l { b } else { svg_lerp_pt(a, b, e, l) })?
+                    svg_dash_close(mut dst, mut open, dots && pat[idx] == 0.0f64)?
+                }
+                pos = e
+                idx = (idx + 1u64) % m
+                rem = pat[idx]
+            }
+        }
+        if open {
+            let pieces = dst.starts.len() - first
+            let last_begin = dst.starts[dst.starts.len() - 1u64]
+            let started = dst.pts.len() - last_begin > 1u64
+            if !started {
+                svg_dash_close(mut dst, mut open, false)?
+            } else if is_closed && begins_on && pieces == 1u64 {
+                dst.closed[first] = true
+                open = false
+            } else if is_closed && begins_on {
+                // Stitch the trailing open dash onto the opening dash of the closed subpath.
+                let a0 = dst.starts[first]
+                let a1 = dst.starts[first + 1u64]
+                let drop_n = a1 - a0
+                for i in (a0 + 1u64)..a1 {
+                    if dst.pts.len() >= dst.limit { fail .Limit }
+                    let pt = dst.pts[i]
+                    dst.pts.push(pt)
+                }
+                let new_pts_len = dst.pts.len() - drop_n
+                for i in a0..new_pts_len {
+                    dst.pts[i] = dst.pts[i + drop_n]
+                }
+                while dst.pts.len() > new_pts_len {
+                    let _ = dst.pts.pop() catch { NotFound { .. } => break }
+                }
+                for i in first..(dst.starts.len() - 1u64) {
+                    dst.starts[i] = dst.starts[i + 1u64] - drop_n
+                    dst.closed[i] = dst.closed[i + 1u64]
+                }
+                let _ = dst.starts.pop() catch { NotFound { .. } => 0u64 }
+                let _ = dst.closed.pop() catch { NotFound { .. } => false }
+                open = false
+            } else {
+                svg_dash_close(mut dst, mut open, false)?
+            }
+        }
+    }
+}
+
+fn svg_quad_extremum(p0: f64, p1: f64, p2: f64) -> Option<f64> {
+    let den = p0 - 2.0f64 * p1 + p2
+    if svg_abs_f64(den) < 1e-12f64 { return .None }
+    let t = (p0 - p1) / den
+    if t > 0.0f64 && t < 1.0f64 {
+        .Some((1.0f64 - t) * (1.0f64 - t) * p0 + 2.0f64 * (1.0f64 - t) * t * p1 + t * t * p2)
+    } else {
+        .None
+    }
+}
+
+fn svg_cubic_eval(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> Option<f64> {
+    if !(t > 0.0f64 && t < 1.0f64) { return .None }
+    let u = 1.0f64 - t
+    .Some(u * u * u * p0 + 3.0f64 * u * u * t * p1 + 3.0f64 * u * t * t * p2 + t * t * t * p3)
+}
+
+fn svg_cubic_extrema(p0: f64, p1: f64, p2: f64, p3: f64) -> [Option<f64>; 2] {
+    let out: [Option<f64>; 2] = [.None, .None]
+    let v0 = p1 - p0
+    let v1 = p2 - p1
+    let v2 = p3 - p2
+    let a = v0 - 2.0f64 * v1 + v2
+    let b = v1 - v0
+    let c = v0
+    if svg_abs_f64(a) < 1e-12f64 {
+        if svg_abs_f64(b) >= 1e-12f64 {
+            out[0] = svg_cubic_eval(p0, p1, p2, p3, -c / (2.0f64 * b))
+        }
+        return out
+    }
+    let disc = b * b - a * c
+    if disc < 0.0f64 { return out }
+    let s = std.f64.sqrt(disc)
+    out[0] = svg_cubic_eval(p0, p1, p2, p3, (-b - s) / a)
+    out[1] = svg_cubic_eval(p0, p1, p2, p3, (-b + s) / a)
+    out
+}
+
+fn svg_command_bbox(bytes: [u8], body_start: u64, count: u32) -> Option<[f64; 4]> {
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    let has = false
+    let cur = SvgPt { x: 0.0f64, y: 0.0f64 }
+    let start = cur
+    let at = body_start
+    for _i in 0u32..count {
+        let code = zrowui_core_anim.read_u32_le(bytes, at)
+        let k = svg_cmd_operands(code)
+        let p0 = if k >= 2u64 { zrowui_core_anim.read_f64_le(bytes, at + 4u64) } else { 0.0f64 }
+        let p1 = if k >= 2u64 { zrowui_core_anim.read_f64_le(bytes, at + 12u64) } else { 0.0f64 }
+        let p2 = if k >= 4u64 { zrowui_core_anim.read_f64_le(bytes, at + 20u64) } else { 0.0f64 }
+        let p3 = if k >= 4u64 { zrowui_core_anim.read_f64_le(bytes, at + 28u64) } else { 0.0f64 }
+        let p4 = if k >= 6u64 { zrowui_core_anim.read_f64_le(bytes, at + 36u64) } else { 0.0f64 }
+        let p5 = if k >= 6u64 { zrowui_core_anim.read_f64_le(bytes, at + 44u64) } else { 0.0f64 }
+        at += 4u64 + 8u64 * k
+        match code {
+            0u32 => {
+                cur = SvgPt { x: p0, y: p1 }
+                start = cur
+                min_x = std.f64.min(min_x, cur.x)
+                min_y = std.f64.min(min_y, cur.y)
+                max_x = std.f64.max(max_x, cur.x)
+                max_y = std.f64.max(max_y, cur.y)
+                has = true
+            }
+            1u32 => {
+                cur = SvgPt { x: p0, y: p1 }
+                min_x = std.f64.min(min_x, cur.x)
+                min_y = std.f64.min(min_y, cur.y)
+                max_x = std.f64.max(max_x, cur.x)
+                max_y = std.f64.max(max_y, cur.y)
+                has = true
+            }
+            2u32 => {
+                if svg_quad_extremum(cur.x, p0, p2) is .Some(x) {
+                    min_x = std.f64.min(min_x, x)
+                    max_x = std.f64.max(max_x, x)
+                }
+                if svg_quad_extremum(cur.y, p1, p3) is .Some(y) {
+                    min_y = std.f64.min(min_y, y)
+                    max_y = std.f64.max(max_y, y)
+                }
+                cur = SvgPt { x: p2, y: p3 }
+                min_x = std.f64.min(min_x, cur.x)
+                min_y = std.f64.min(min_y, cur.y)
+                max_x = std.f64.max(max_x, cur.x)
+                max_y = std.f64.max(max_y, cur.y)
+                has = true
+            }
+            3u32 => {
+                let xs = svg_cubic_extrema(cur.x, p0, p2, p4)
+                let ys = svg_cubic_extrema(cur.y, p1, p3, p5)
+                for j in 0u64..2u64 {
+                    if xs[j] is .Some(x) {
+                        min_x = std.f64.min(min_x, x)
+                        max_x = std.f64.max(max_x, x)
+                    }
+                    if ys[j] is .Some(y) {
+                        min_y = std.f64.min(min_y, y)
+                        max_y = std.f64.max(max_y, y)
+                    }
+                }
+                cur = SvgPt { x: p4, y: p5 }
+                min_x = std.f64.min(min_x, cur.x)
+                min_y = std.f64.min(min_y, cur.y)
+                max_x = std.f64.max(max_x, cur.x)
+                max_y = std.f64.max(max_y, cur.y)
+                has = true
+            }
+            _ => { cur = start }
+        }
+    }
+    if !has { return .None }
+    .Some([min_x, min_y, max_x - min_x, max_y - min_y])
+}
+
+// ------------------------------------------------------------------ SvgStroker
+
+struct SvgStroker {
+    hw: f64
+    cap: zrowui_core_anim.VectorCap
+    join: zrowui_core_anim.VectorJoin
+    miter: f64
+    tol: f64
+    pts: Vec<SvgPt>
+}
+
+fn svg_unit(a: SvgPt, b: SvgPt) -> Option<SvgPt> {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let l = std.f64.sqrt(dx * dx + dy * dy)
+    if !(l > 0.0f64) { return .None }
+    .Some(SvgPt { x: dx / l, y: dy / l })
+}
+
+fn svg_stroker_full(out: SvgFlat) -> bool {
+    out.pts.len() >= 2u64 * SVG_MAX_POINTS
+}
+
+fn svg_stroker_finish(mut out: SvgFlat) {
+    let begin = out.begin
+    out.end(true)
+    let n = out.pts.len() - begin
+    if n < 2u64 { return }
+    let area = 0.0f64
+    let a = out.pts[begin + n - 1u64]
+    for i in 0u64..n {
+        let b = out.pts[begin + i]
+        area += a.x * b.y - b.x * a.y
+        a = b
+    }
+    if area < 0.0f64 {
+        let lo: u64 = 0u64
+        while lo * 2u64 + 1u64 < n {
+            let hi = n - 1u64 - lo
+            let tmp = out.pts[begin + lo]
+            out.pts[begin + lo] = out.pts[begin + hi]
+            out.pts[begin + hi] = tmp
+            lo += 1u64
+        }
+    }
+}
+
+fn svg_stroker_poly(mut out: SvgFlat, pts: [SvgPt]) fails { RasterError } {
+    if svg_stroker_full(out) { fail .Limit }
+    out.start(pts[0])?
+    for i in 1u64..pts.len() {
+        out.add(pts[i])?
+    }
+    svg_stroker_finish(mut out)
+}
+
+fn svg_stroker_segment(mut out: SvgFlat, st: SvgStroker, a: SvgPt, b: SvgPt) fails { RasterError } {
+    let .Some(d) = svg_unit(a, b) else { return }
+    let n = SvgPt { x: -d.y * st.hw, y: d.x * st.hw }
+    let quad = [
+        SvgPt { x: a.x + n.x, y: a.y + n.y }
+        SvgPt { x: b.x + n.x, y: b.y + n.y }
+        SvgPt { x: b.x - n.x, y: b.y - n.y }
+        SvgPt { x: a.x - n.x, y: a.y - n.y }
+    ]
+    svg_stroker_poly(mut out, quad)?
+}
+
+fn svg_stroker_wedge(mut out: SvgFlat, st: SvgStroker, c: SvgPt, from: SvgPt, sweep: f64) fails { RasterError } {
+    if svg_stroker_full(out) { fail .Limit }
+    let step = 2.0f64 * std.f64.acos(std.f64.max(1.0f64 - st.tol / st.hw, -1.0f64))
+    let abs_sw = svg_abs_f64(sweep)
+    let n: u64 = if step > 0.0f64 {
+        std.f64.max(1.0f64, std.f64.min(std.f64.ceil(abs_sw / step), 256.0f64)).to_u64()
+    } else {
+        1u64
+    }
+    let a0 = std.f64.atan2(from.y, from.x)
+    let is_full = abs_sw >= 2.0f64 * std.f64.PI
+    // Keep full round point extrema on the stroke bounds (4 equal quadrants).
+    if is_full {
+        let base = std.num.max(n, 16u64)
+        n = (base + 3u64) & (0xffffffffffffffffu64 ^ 3u64)
+    }
+    let a = abs_sw / n.to_f64()
+    let sin_a = std.f64.sin(a)
+    let r = if !is_full && svg_abs_f64(sin_a) > 1e-12f64 && a > 1e-12f64 {
+        st.hw * std.f64.sqrt(a / sin_a)
+    } else {
+        st.hw
+    }
+    if is_full {
+        out.start(SvgPt { x: c.x + from.x * r / st.hw, y: c.y + from.y * r / st.hw })?
+    } else {
+        out.start(c)?
+        out.add(SvgPt { x: c.x + from.x, y: c.y + from.y })?
+    }
+    let nf = n.to_f64()
+    for k in 1u64..n {
+        let angle = a0 + sweep * k.to_f64() / nf
+        let (sa, ca) = std.f64.sin_cos(angle)
+        out.add(SvgPt { x: c.x + ca * r, y: c.y + sa * r })?
+    }
+    if !is_full {
+        let (sa, ca) = std.f64.sin_cos(a0 + sweep)
+        out.add(SvgPt { x: c.x + ca * st.hw, y: c.y + sa * st.hw })?
+    }
+    svg_stroker_finish(mut out)
+}
+
+fn svg_stroker_join(mut out: SvgFlat, st: SvgStroker, a: SvgPt, p: SvgPt, b: SvgPt) fails { RasterError } {
+    let .Some(d0) = svg_unit(a, p) else { return }
+    let .Some(d1) = svg_unit(p, b) else { return }
+    let cross = d0.x * d1.y - d0.y * d1.x
+    let dot = d0.x * d1.x + d0.y * d1.y
+    if svg_abs_f64(cross) < 1e-12f64 && dot > 0.0f64 { return }
+    let side = if cross > 0.0f64 { -st.hw } else { st.hw }
+    let n0 = SvgPt { x: -d0.y * side, y: d0.x * side }
+    let n1 = SvgPt { x: -d1.y * side, y: d1.x * side }
+    let o0 = SvgPt { x: p.x + n0.x, y: p.y + n0.y }
+    let o1 = SvgPt { x: p.x + n1.x, y: p.y + n1.y }
+    let bevel = [p, o0, o1]
+    match st.join {
+        .Bevel => svg_stroker_poly(mut out, bevel)?
+        .Round => {
+            let turn = std.f64.atan2(svg_abs_f64(cross), dot)
+            if st.hw * (1.0f64 - std.f64.cos(turn / 2.0f64)) < st.tol {
+                svg_stroker_poly(mut out, bevel)?
+                return
+            }
+            let sw = std.f64.atan2(n0.x * n1.y - n0.y * n1.x, n0.x * n1.x + n0.y * n1.y)
+            svg_stroker_wedge(mut out, st, p, n0, sw)?
+        }
+        .Miter => {
+            let cos_half = std.f64.sqrt(std.f64.max((1.0f64 + dot) / 2.0f64, 0.0f64))
+            if cos_half * st.miter < 1.0f64 {
+                svg_stroker_poly(mut out, bevel)?
+                return
+            }
+            let .Some(u) = svg_unit(SvgPt { x: 0.0f64, y: 0.0f64 }, SvgPt { x: n0.x + n1.x, y: n0.y + n1.y }) else {
+                svg_stroker_poly(mut out, bevel)?
+                return
+            }
+            let l = st.hw / cos_half
+            let quad = [p, o0, SvgPt { x: p.x + u.x * l, y: p.y + u.y * l }, o1]
+            svg_stroker_poly(mut out, quad)?
+        }
+    }
+}
+
+fn svg_stroker_cap(mut out: SvgFlat, st: SvgStroker, p: SvgPt, prev: SvgPt) fails { RasterError } {
+    let .Some(d) = svg_unit(prev, p) else { return }
+    let n = SvgPt { x: d.y * st.hw, y: -d.x * st.hw }
+    match st.cap {
+        .Butt => {}
+        .Round => svg_stroker_wedge(mut out, st, p, n, std.f64.PI)?
+        .Square => {
+            let e = SvgPt { x: d.x * st.hw, y: d.y * st.hw }
+            let quad = [
+                SvgPt { x: p.x + n.x, y: p.y + n.y }
+                SvgPt { x: p.x + n.x + e.x, y: p.y + n.y + e.y }
+                SvgPt { x: p.x - n.x + e.x, y: p.y - n.y + e.y }
+                SvgPt { x: p.x - n.x, y: p.y - n.y }
+            ]
+            svg_stroker_poly(mut out, quad)?
+        }
+    }
+}
+
+fn svg_stroker_point(mut out: SvgFlat, st: SvgStroker, p: SvgPt) fails { RasterError } {
+    match st.cap {
+        .Butt => {}
+        .Round => svg_stroker_wedge(mut out, st, p, SvgPt { x: st.hw, y: 0.0f64 }, 2.0f64 * std.f64.PI)?
+        .Square => {
+            let h = st.hw
+            let quad = [
+                SvgPt { x: p.x - h, y: p.y - h }
+                SvgPt { x: p.x + h, y: p.y - h }
+                SvgPt { x: p.x + h, y: p.y + h }
+                SvgPt { x: p.x - h, y: p.y + h }
+            ]
+            svg_stroker_poly(mut out, quad)?
+        }
+    }
+}
+
+fn svg_stroker_run(mut out: SvgFlat, mut st: SvgStroker, f: SvgFlat) fails { RasterError } {
+    for i in 0u64..f.starts.len() {
+        let is_closed = f.closed[i]
+        let (s0, e0) = f.poly_range(i)
+        st.pts.clear()
+        for j in s0..e0 {
+            let p = f.pts[j]
+            if st.pts.is_empty() {
+                st.pts.push(p)
+            } else {
+                let prev = st.pts[st.pts.len() - 1u64]
+                if prev.x != p.x || prev.y != p.y { st.pts.push(p) }
+            }
+        }
+        if is_closed && st.pts.len() > 1u64 {
+            let a = st.pts[0]
+            let b = st.pts[st.pts.len() - 1u64]
+            if a.x == b.x && a.y == b.y {
+                let _ = st.pts.pop() catch { NotFound { .. } => SvgPt { x: 0.0f64, y: 0.0f64 } }
+            }
+        }
+        let n = st.pts.len()
+        if n == 1u64 {
+            svg_stroker_point(mut out, st, st.pts[0])?
+            continue
+        }
+        let segs = if is_closed { n } else { n - 1u64 }
+        for k in 0u64..segs {
+            svg_stroker_segment(mut out, st, st.pts[k], st.pts[(k + 1u64) % n])?
+        }
+        if is_closed {
+            for k in 0u64..n {
+                svg_stroker_join(mut out, st, st.pts[(k + n - 1u64) % n], st.pts[k], st.pts[(k + 1u64) % n])?
+            }
+        } else {
+            for k in 1u64..(n - 1u64) {
+                svg_stroker_join(mut out, st, st.pts[k - 1u64], st.pts[k], st.pts[k + 1u64])?
+            }
+            svg_stroker_cap(mut out, st, st.pts[0], st.pts[1])?
+            svg_stroker_cap(mut out, st, st.pts[n - 1u64], st.pts[n - 2u64])?
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Prepared & SvgRaster
+
+struct SvgPreparedLayer {
+    flat: SvgFlat
+    layer: zrowui_core_anim.SvgLayer
+    bbox: Option<[f64; 4]>
+}
+
+struct SvgPreparedClipShape {
+    flat: SvgFlat
+    shape: SvgClipShape
+}
+
+struct SvgPreparedClip {
+    clip: SvgClipPath
+    shapes: Vec<SvgPreparedClipShape>
+}
+
+pub struct SvgPrepared {
+    pub bytes: Vec<u8>
+    pub is_v3: bool = false
+    pub sec: zrowui_core_anim.SvgSections
+    pub fit: [f64; 6] = [1.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64]
+    layers: Vec<SvgPreparedLayer>
+    clips: Vec<SvgPreparedClip>
+    pub points: u64 = 0u64
+    pub work: u64 = 0u64
+}
+
+pub fn SvgPrepared.layer_count(p: SvgPrepared) -> u64 {
+    p.layers.len()
+}
+
+pub fn SvgPrepared.is_template_eligible(p: SvgPrepared, tint: Option<u32>) -> bool {
+    let .Some(t) = tint else { return false }
+    if p.is_v3 && zrowui_core_anim.svg_group_count(p.bytes.view_of()) > 0u32 {
+        return false
+    }
+    if p.layers.is_empty() {
+        return false
+    }
+    if p.layers.len() > 1u64 && (t >> 24u32) != 255u32 {
+        return false
+    }
+    for i in 0u64..p.layers.len() {
+        let l = p.layers[i].layer
+        if !l.current_color || l.gradient_index.is_some() || l.paint_color[3] != 1.0f64 {
+            return false
+        }
+    }
+    true
+}
+
+pub struct SvgRaster {
+    pub z: Rasterizer
+    flat: SvgFlat
+    outline: SvgFlat
+    pub pix: Vec<u8>
+    pub rgba: Vec<u8>
+    pub masks: u64 = 0u64
+}
+
+pub fn svg_raster_new() -> SvgRaster {
+    SvgRaster {
+        z: rasterizer_new()
+        flat: svg_flat_new()
+        outline: svg_flat_new()
+        pix: Vec.new()
+        rgba: Vec.new()
+        masks: 0u64
+    }
+}
+
+fn svg_check_pt_range(f: SvgFlat) fails { RasterError } {
+    let lim = (1i64 << 24i64).to_f64()
+    for i in 0u64..f.pts.len() {
+        let p = f.pts[i]
+        if !(p.x > -lim && p.x < lim && p.y > -lim && p.y < lim) {
+            fail .Limit
+        }
+    }
+}
+
+pub fn SvgRaster.prepare(mut r: SvgRaster, bytes: [u8], t: SvgTransform) -> SvgPrepared fails { RasterError } {
+    let is_v3 = zrowui_core_anim.svg_is_v3(bytes)
+    let sec = zrowui_core_anim.svg_sections(bytes)
+    let fit: [f64; 6] = [t.s, 0.0f64, 0.0f64, t.s, t.tx, t.ty]
+    let owned_bytes: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        owned_bytes.push(bytes[i])
+    }
+    let result = SvgPrepared {
+        bytes: owned_bytes
+        is_v3: is_v3
+        sec: sec
+        fit: fit
+        layers: Vec.new()
+        clips: Vec.new()
+        points: 0u64
+        work: 0u64
+    }
+    if is_v3 {
+        let n_clips = zrowui_core_anim.svg_clip_count(bytes)
+        for ci in 0u32..n_clips {
+            let cp = svg_read_clip(bytes, sec, ci)
+            let pclip = SvgPreparedClip { clip: cp, shapes: Vec.new() }
+            let sat = cp.shapes_at
+            for _si in 0u32..cp.shape_count {
+                let sh = svg_read_clip_shape(bytes, sat)
+                sat = sh.body_end
+                let ctm = zrowui_core_anim.svg_multiply(fit, sh.transform)
+                for k in 0u64..6u64 {
+                    if !std.f64.is_finite(ctm[k]) { fail .Limit }
+                }
+                r.flat.limit = std.num.min(SVG_MAX_POINTS - result.points, SVG_MAX_POINTS - result.work)
+                svg_flatten_cmds(mut r.flat, bytes, sh.body_start, sh.count, ctm, true)?
+                result.work += r.flat.pts.len()
+                svg_check_pt_range(r.flat)?
+                result.points += r.flat.pts.len()
+                let taken = std.mem.replace(mut r.flat, svg_flat_new())
+                pclip.shapes.push(SvgPreparedClipShape { flat: taken, shape: sh })
+            }
+            result.clips.push(pclip)
+        }
+    }
+    let n_layers = zrowui_core_anim.svg_layer_count(bytes)
+    let lat = sec.layers_at
+    for _li in 0u32..n_layers {
+        let (layer, next_at) = zrowui_core_anim.svg_layer_at(bytes, is_v3, lat)
+        lat = next_at
+        let m = layer.transform
+        let ctm: [f64; 6] = [
+            t.s * m[0]
+            t.s * m[1]
+            t.s * m[2]
+            t.s * m[3]
+            t.s * m[4] + t.tx
+            t.s * m[5] + t.ty
+        ]
+        for k in 0u64..6u64 {
+            if !std.f64.is_finite(ctm[k]) { fail .Limit }
+        }
+        let stroked = layer.kind == .Stroke
+        let scale = zrowui_core_anim.svg_stretch(ctm)
+        if !std.f64.is_finite(scale) { fail .Limit }
+        let skip_stroke = stroked && (layer.width == 0.0f64 || (if layer.non_scaling_stroke { !(t.scale > 0.0f64) } else { scale == 0.0f64 }))
+        r.flat.reset()
+        if !skip_stroke {
+            r.flat.limit = std.num.min(SVG_MAX_POINTS - result.points, SVG_MAX_POINTS - result.work)
+            svg_flatten_cmds(mut r.flat, bytes, layer.body_start, layer.count, ctm, !stroked || layer.non_scaling_stroke)?
+            if stroked {
+                if t.has_trim && t.trim.length < TRIM_PHASE_SCALE {
+                    result.work += r.flat.pts.len()
+                    r.outline.limit = std.num.min(SVG_MAX_POINTS - result.points, SVG_MAX_POINTS - result.work)
+                    svg_trim_flat(mut r.outline, r.flat, t.trim)?
+                    std.mem.swap(mut r.flat, mut r.outline)
+                    r.outline.reset()
+                }
+                if layer.dash_count > 0u32 {
+                    let dash_scale = if layer.non_scaling_stroke { t.scale } else { 1.0f64 }
+                    let spent_flatten = result.work + r.flat.pts.len()
+                    if spent_flatten > SVG_MAX_POINTS { fail .Limit }
+                    r.outline.limit = std.num.min(SVG_MAX_POINTS - result.points, SVG_MAX_POINTS - spent_flatten)
+                    svg_dash_flat(mut r.outline, r.flat, bytes, layer, dash_scale, layer.cap != .Butt)?
+                    result.work = spent_flatten
+                    std.mem.swap(mut r.flat, mut r.outline)
+                    r.outline.reset()
+                }
+                let needed = result.points + 2u64 * r.flat.pts.len()
+                let spent = result.work + 2u64 * r.flat.pts.len()
+                if needed > SVG_MAX_POINTS || spent > SVG_MAX_POINTS { fail .Limit }
+                r.outline.limit = std.num.min(SVG_MAX_POINTS - needed, SVG_MAX_POINTS - spent)
+                let hw = if layer.non_scaling_stroke { layer.width * t.scale / 2.0f64 } else { layer.width / 2.0f64 }
+                let tol = if layer.non_scaling_stroke { 0.1f64 } else { 0.1f64 / scale }
+                let stroker = SvgStroker {
+                    hw: hw
+                    cap: layer.cap
+                    join: layer.join
+                    miter: layer.miter_limit
+                    tol: tol
+                    pts: Vec.new()
+                }
+                svg_stroker_run(mut r.outline, mut stroker, r.flat)?
+                result.work = spent + r.outline.pts.len()
+                if !layer.non_scaling_stroke {
+                    for i in 0u64..r.outline.pts.len() {
+                        r.outline.pts[i] = svg_apply_pt(ctm, r.outline.pts[i])
+                    }
+                }
+                std.mem.swap(mut r.flat, mut r.outline)
+                r.outline.reset()
+            } else {
+                result.work += r.flat.pts.len()
+            }
+        }
+        svg_check_pt_range(r.flat)?
+        result.points += r.flat.pts.len()
+        let bbox: Option<[f64; 4]> = match layer.gradient_index {
+            .Some(gi) => {
+                let g = svg_read_gradient(bytes, sec, gi)
+                if g.units == .ObjectBoundingBox { svg_command_bbox(bytes, layer.body_start, layer.count) } else { .None }
+            }
+            .None => .None
+        }
+        let taken = std.mem.replace(mut r.flat, svg_flat_new())
+        result.layers.push(SvgPreparedLayer { flat: taken, layer: layer, bbox: bbox })
+    }
+    result
+}

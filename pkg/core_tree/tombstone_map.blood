@@ -1,0 +1,494 @@
+namespace zrowui_core_tree
+
+/// Open-addressed hash map with explicit tombstone tracking and bounded in-place rehash (`core/tombstone_map.zig`).
+/// Avoids free-slot exhaustion under steady-size churn: when removals `dead` reach one quarter of non-live
+/// slots (`dead >= (capacity - count) / 4`), `settle()` rebuilds in place with zero allocation, restoring O(1) misses.
+/// Stored as flat parallel `Vec` arrays (never `Vec<Option<Struct>>`).
+pub const SLOT_EMPTY: u8 = 0u8
+pub const SLOT_LIVE: u8 = 1u8
+pub const SLOT_TOMB: u8 = 2u8
+priv const SLOT_REHASH: u8 = 3u8
+
+/// Returns true when tombstones (or upper bound `dead`) require a rehash.
+pub fn tombstone_due(tombstones: u64, capacity: u64, live_count: u64) -> bool {
+    if tombstones == 0u64 || capacity <= live_count {
+        return false
+    }
+    let free = capacity - live_count
+    let thresh = std.num.min(free, std.num.max(2u64, free / 4u64))
+    tombstones >= thresh
+}
+
+@overflow(wrap)
+fn hash_u64_mix(k: u64) -> u64 {
+    let x = k
+    x = (x ^ (x >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    x = (x ^ (x >> 27u64)) * 0x94D049BB133111EBu64
+    x ^ (x >> 31u64)
+}
+
+/// Steady-size churn-safe map from `u64` keys to `u64` values (indices, handles, epochs, stamps).
+pub struct TombstoneMapU64 {
+    pub states: Vec<u8>
+    pub keys: Vec<u64>
+    pub vals: Vec<u64>
+    pub count: u64
+    pub dead: u64
+    pub rehashes: u64
+}
+
+pub fn TombstoneMapU64.new() -> TombstoneMapU64 {
+    TombstoneMapU64 {
+        states: [],
+        keys: [],
+        vals: [],
+        count: 0u64,
+        dead: 0u64,
+        rehashes: 0u64,
+    }
+}
+
+pub fn TombstoneMapU64.with_capacity(min_entries: u64) -> TombstoneMapU64 {
+    let m = TombstoneMapU64.new()
+    if min_entries > 0u64 {
+        m.ensure_capacity(min_entries)
+    }
+    m
+}
+
+pub fn TombstoneMapU64.len(m: TombstoneMapU64) -> u64 {
+    m.count
+}
+
+pub fn TombstoneMapU64.capacity(m: TombstoneMapU64) -> u64 {
+    m.states.len()
+}
+
+pub fn TombstoneMapU64.clear(mut m: TombstoneMapU64) {
+    let cap = m.states.len()
+    for i in 0u64..cap {
+        m.states[i] = SLOT_EMPTY
+    }
+    m.count = 0u64
+    m.dead = 0u64
+}
+
+pub fn TombstoneMapU64.free_slots(m: TombstoneMapU64) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..m.states.len() {
+        if m.states[i] == SLOT_EMPTY {
+            n += 1u64
+        }
+    }
+    n
+}
+
+pub fn TombstoneMapU64.tombstones(m: TombstoneMapU64) -> u64 {
+    let cap = m.states.len()
+    let free = m.free_slots()
+    if cap >= m.count + free {
+        cap - m.count - free
+    } else {
+        0u64
+    }
+}
+
+@overflow(wrap)
+fn TombstoneMapU64.find_slot(m: TombstoneMapU64, key: u64) -> Option<u64> {
+    let cap = m.states.len()
+    if cap == 0u64 {
+        return .None
+    }
+    let mask = cap - 1u64
+    let idx = hash_u64_mix(key) & mask
+    for _step in 0u64..cap {
+        let st = m.states[idx]
+        if st == SLOT_EMPTY {
+            return .None
+        }
+        if st == SLOT_LIVE && m.keys[idx] == key {
+            return .Some(idx)
+        }
+        idx = (idx + 1u64) & mask
+    }
+    .None
+}
+
+pub fn TombstoneMapU64.get(m: TombstoneMapU64, key: u64) -> Option<u64> {
+    let .Some(idx) = m.find_slot(key) else {
+        return .None
+    }
+    .Some(m.vals[idx])
+}
+
+pub fn TombstoneMapU64.contains(m: TombstoneMapU64, key: u64) -> bool {
+    m.find_slot(key).is_some()
+}
+
+/// Removes `key`, returning the removed value if present. Never rehashes and never allocates.
+pub fn TombstoneMapU64.remove(mut m: TombstoneMapU64, key: u64) -> Option<u64> {
+    let .Some(idx) = m.find_slot(key) else {
+        return .None
+    }
+    let old = m.vals[idx]
+    m.states[idx] = SLOT_TOMB
+    m.count -= 1u64
+    m.dead += 1u64
+    .Some(old)
+}
+
+fn next_pow2_min8(n: u64) -> u64 {
+    let c: u64 = 8u64
+    while c < n {
+        if c >= (1u64 << 62u64) {
+            return c
+        }
+        c = c << 1u64
+    }
+    c
+}
+
+/// Rebuilds into a new table of `new_cap` (power of two >= 8), clearing all tombstones.
+@overflow(wrap)
+fn TombstoneMapU64.rebuild(mut m: TombstoneMapU64, new_cap: u64) {
+    let old_states = std.mem.take(mut m.states)
+    let old_keys = std.mem.take(mut m.keys)
+    let old_vals = std.mem.take(mut m.vals)
+    let cap = next_pow2_min8(new_cap)
+    m.states = Vec.with_capacity<u8>(cap)
+    m.keys = Vec.with_capacity<u64>(cap)
+    m.vals = Vec.with_capacity<u64>(cap)
+    for _i in 0u64..cap {
+        m.states.push(SLOT_EMPTY)
+        m.keys.push(0u64)
+        m.vals.push(0u64)
+    }
+    let mask = cap - 1u64
+    let live: u64 = 0u64
+    for i in 0u64..old_states.len() {
+        if old_states[i] == SLOT_LIVE {
+            let k = old_keys[i]
+            let v = old_vals[i]
+            let idx = hash_u64_mix(k) & mask
+            while m.states[idx] == SLOT_LIVE {
+                idx = (idx + 1u64) & mask
+            }
+            m.states[idx] = SLOT_LIVE
+            m.keys[idx] = k
+            m.vals[idx] = v
+            live += 1u64
+        }
+    }
+    m.count = live
+    m.dead = 0u64
+    m.rehashes += 1u64
+}
+
+/// Rehashes in place with zero heap allocation when tombstones reached `tombstone_due`.
+/// Returns true if it rehashed.
+@overflow(wrap)
+pub fn TombstoneMapU64.settle(mut m: TombstoneMapU64) -> bool {
+    let cap = m.states.len()
+    if cap == 0u64 || !tombstone_due(m.dead, cap, m.count) {
+        return false
+    }
+    let mask = cap - 1u64
+    for i in 0u64..cap {
+        if m.states[i] == SLOT_LIVE {
+            m.states[i] = SLOT_REHASH
+        } else {
+            m.states[i] = SLOT_EMPTY
+        }
+    }
+    for i in 0u64..cap {
+        if m.states[i] != SLOT_REHASH {
+            continue
+        }
+        let k = m.keys[i]
+        let v = m.vals[i]
+        m.states[i] = SLOT_EMPTY
+        loop {
+            let idx = hash_u64_mix(k) & mask
+            while m.states[idx] == SLOT_LIVE {
+                idx = (idx + 1u64) & mask
+            }
+            if m.states[idx] == SLOT_EMPTY {
+                m.states[idx] = SLOT_LIVE
+                m.keys[idx] = k
+                m.vals[idx] = v
+                break
+            }
+            let next_k = m.keys[idx]
+            let next_v = m.vals[idx]
+            m.states[idx] = SLOT_LIVE
+            m.keys[idx] = k
+            m.vals[idx] = v
+            k = next_k
+            v = next_v
+        }
+    }
+    m.dead = 0u64
+    m.rehashes += 1u64
+    true
+}
+
+pub fn TombstoneMapU64.ensure_capacity(mut m: TombstoneMapU64, total_live: u64) {
+    let cap = m.states.len()
+    // Keep load factor <= 75% (cap * 3 / 4 >= total_live).
+    let need = (total_live * 4u64 + 2u64) / 3u64
+    if need < 8u64 {
+        need = 8u64
+    }
+    if cap == 0u64 || cap < need {
+        let target = next_pow2_min8(need)
+        if cap * 2u64 > target {
+            target = cap * 2u64
+        }
+        m.rebuild(target)
+    } else {
+        let _ = m.settle()
+    }
+}
+
+/// Inserts or replaces `(key, value)` and returns the previous value if `key` was live.
+@overflow(wrap)
+pub fn TombstoneMapU64.put(mut m: TombstoneMapU64, key: u64, value: u64) -> Option<u64> {
+    let _ = m.settle()
+    if m.states.len() == 0u64 || (m.count + 1u64) * 4u64 > m.states.len() * 3u64 {
+        let grow = if m.states.len() == 0u64 { 8u64 } else { m.states.len() * 2u64 }
+        m.rebuild(grow)
+    }
+    m.put_assume_capacity(key, value)
+}
+
+/// Inserts or replaces without rehashing or growing (caller ensures spare capacity).
+@overflow(wrap)
+pub fn TombstoneMapU64.put_assume_capacity(mut m: TombstoneMapU64, key: u64, value: u64) -> Option<u64> {
+    let cap = m.states.len()
+    let mask = cap - 1u64
+    let idx = hash_u64_mix(key) & mask
+    let first_tomb = cap
+    for _step in 0u64..cap {
+        let st = m.states[idx]
+        if st == SLOT_EMPTY {
+            let dst = if first_tomb < cap {
+                if m.dead > 0u64 { m.dead -= 1u64 }
+                first_tomb
+            } else {
+                idx
+            }
+            m.states[dst] = SLOT_LIVE
+            m.keys[dst] = key
+            m.vals[dst] = value
+            m.count += 1u64
+            return .None
+        }
+        if st == SLOT_TOMB {
+            if first_tomb == cap {
+                first_tomb = idx
+            }
+        } else if m.keys[idx] == key {
+            let old = m.vals[idx]
+            m.vals[idx] = value
+            return .Some(old)
+        }
+        idx = (idx + 1u64) & mask
+    }
+    if first_tomb < cap {
+        if m.dead > 0u64 { m.dead -= 1u64 }
+        m.states[first_tomb] = SLOT_LIVE
+        m.keys[first_tomb] = key
+        m.vals[first_tomb] = value
+        m.count += 1u64
+    }
+    .None
+}
+
+/// Steady-size churn-safe map from `u64` keys to `u32` values (flat slots, zero `Option<Struct>`).
+pub struct TombstoneMapU32 {
+    pub states: Vec<u8>
+    pub keys: Vec<u64>
+    pub vals: Vec<u32>
+    pub count: u64
+    pub dead: u64
+    pub rehashes: u64
+}
+
+pub fn TombstoneMapU32.new() -> TombstoneMapU32 {
+    TombstoneMapU32 {
+        states: [],
+        keys: [],
+        vals: [],
+        count: 0u64,
+        dead: 0u64,
+        rehashes: 0u64,
+    }
+}
+
+pub fn TombstoneMapU32.len(m: TombstoneMapU32) -> u64 { m.count }
+pub fn TombstoneMapU32.capacity(m: TombstoneMapU32) -> u64 { m.states.len() }
+
+pub fn TombstoneMapU32.clear(mut m: TombstoneMapU32) {
+    for i in 0u64..m.states.len() {
+        m.states[i] = SLOT_EMPTY
+    }
+    m.count = 0u64
+    m.dead = 0u64
+}
+
+@overflow(wrap)
+fn TombstoneMapU32.find_slot(m: TombstoneMapU32, key: u64) -> Option<u64> {
+    let cap = m.states.len()
+    if cap == 0u64 {
+        return .None
+    }
+    let mask = cap - 1u64
+    let idx = hash_u64_mix(key) & mask
+    for _step in 0u64..cap {
+        let st = m.states[idx]
+        if st == SLOT_EMPTY { return .None }
+        if st == SLOT_LIVE && m.keys[idx] == key { return .Some(idx) }
+        idx = (idx + 1u64) & mask
+    }
+    .None
+}
+
+pub fn TombstoneMapU32.get(m: TombstoneMapU32, key: u64) -> Option<u32> {
+    let .Some(idx) = m.find_slot(key) else { return .None }
+    .Some(m.vals[idx])
+}
+
+pub fn TombstoneMapU32.remove(mut m: TombstoneMapU32, key: u64) -> Option<u32> {
+    let .Some(idx) = m.find_slot(key) else { return .None }
+    let old = m.vals[idx]
+    m.states[idx] = SLOT_TOMB
+    m.count -= 1u64
+    m.dead += 1u64
+    .Some(old)
+}
+
+@overflow(wrap)
+pub fn TombstoneMapU32.settle(mut m: TombstoneMapU32) -> bool {
+    let cap = m.states.len()
+    if cap == 0u64 || !tombstone_due(m.dead, cap, m.count) {
+        return false
+    }
+    let mask = cap - 1u64
+    for i in 0u64..cap {
+        if m.states[i] == SLOT_LIVE {
+            m.states[i] = SLOT_REHASH
+        } else {
+            m.states[i] = SLOT_EMPTY
+        }
+    }
+    for i in 0u64..cap {
+        if m.states[i] != SLOT_REHASH {
+            continue
+        }
+        let k = m.keys[i]
+        let v = m.vals[i]
+        m.states[i] = SLOT_EMPTY
+        loop {
+            let idx = hash_u64_mix(k) & mask
+            while m.states[idx] == SLOT_LIVE {
+                idx = (idx + 1u64) & mask
+            }
+            if m.states[idx] == SLOT_EMPTY {
+                m.states[idx] = SLOT_LIVE
+                m.keys[idx] = k
+                m.vals[idx] = v
+                break
+            }
+            let next_k = m.keys[idx]
+            let next_v = m.vals[idx]
+            m.states[idx] = SLOT_LIVE
+            m.keys[idx] = k
+            m.vals[idx] = v
+            k = next_k
+            v = next_v
+        }
+    }
+    m.dead = 0u64
+    m.rehashes += 1u64
+    true
+}
+
+@overflow(wrap)
+fn TombstoneMapU32.rebuild(mut m: TombstoneMapU32, new_cap: u64) {
+    let old_states = std.mem.take(mut m.states)
+    let old_keys = std.mem.take(mut m.keys)
+    let old_vals = std.mem.take(mut m.vals)
+    let cap = next_pow2_min8(new_cap)
+    m.states = Vec.with_capacity<u8>(cap)
+    m.keys = Vec.with_capacity<u64>(cap)
+    m.vals = Vec.with_capacity<u32>(cap)
+    for _i in 0u64..cap {
+        m.states.push(SLOT_EMPTY)
+        m.keys.push(0u64)
+        m.vals.push(0u32)
+    }
+    let mask = cap - 1u64
+    let live: u64 = 0u64
+    for i in 0u64..old_states.len() {
+        if old_states[i] == SLOT_LIVE {
+            let k = old_keys[i]
+            let v = old_vals[i]
+            let idx = hash_u64_mix(k) & mask
+            while m.states[idx] == SLOT_LIVE {
+                idx = (idx + 1u64) & mask
+            }
+            m.states[idx] = SLOT_LIVE
+            m.keys[idx] = k
+            m.vals[idx] = v
+            live += 1u64
+        }
+    }
+    m.count = live
+    m.dead = 0u64
+    m.rehashes += 1u64
+}
+
+@overflow(wrap)
+pub fn TombstoneMapU32.put(mut m: TombstoneMapU32, key: u64, value: u32) -> Option<u32> {
+    let _ = m.settle()
+    if m.states.len() == 0u64 || (m.count + 1u64) * 4u64 > m.states.len() * 3u64 {
+        let grow = if m.states.len() == 0u64 { 8u64 } else { m.states.len() * 2u64 }
+        m.rebuild(grow)
+    }
+    let cap = m.states.len()
+    let mask = cap - 1u64
+    let idx = hash_u64_mix(key) & mask
+    let first_tomb = cap
+    for _step in 0u64..cap {
+        let st = m.states[idx]
+        if st == SLOT_EMPTY {
+            let dst = if first_tomb < cap {
+                if m.dead > 0u64 { m.dead -= 1u64 }
+                first_tomb
+            } else {
+                idx
+            }
+            m.states[dst] = SLOT_LIVE
+            m.keys[dst] = key
+            m.vals[dst] = value
+            m.count += 1u64
+            return .None
+        }
+        if st == SLOT_TOMB {
+            if first_tomb == cap { first_tomb = idx }
+        } else if m.keys[idx] == key {
+            let old = m.vals[idx]
+            m.vals[idx] = value
+            return .Some(old)
+        }
+        idx = (idx + 1u64) & mask
+    }
+    if first_tomb < cap {
+        if m.dead > 0u64 { m.dead -= 1u64 }
+        m.states[first_tomb] = SLOT_LIVE
+        m.keys[first_tomb] = key
+        m.vals[first_tomb] = value
+        m.count += 1u64
+    }
+    .None
+}

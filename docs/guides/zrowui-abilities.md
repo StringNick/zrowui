@@ -1,0 +1,53 @@
+The camera, the microphone, the location and the photos belong to the person who holds the phone. An app has to say why it wants them, and it has to work when the answer is no.
+
+## Say why
+
+List what you need in `zrowui.pack.json`, with a reason. The phone shows this sentence when it asks.
+
+```json
+"mobile": { "uses": { "camera": "Reads the code that pairs this phone." } }
+```
+
+Without the entry every request is answered `Unavailable`. The log says which entry is missing.
+
+## Show the camera
+
+`camera_view` is a view like any other. It can have round corners, and other views can lie over it. The camera runs while it is on the screen, and the permission is asked for by itself.
+
+```blood app/guide_examples/device.blood#camera-view
+```
+
+The answers arrive in `system`. With `codes: true` a QR code comes as `Code`.
+
+```blood app/guide_examples/device.blood#camera-update
+```
+
+`desk.ask` always works this way. You ask, the app goes on, and the answer comes later.
+
+## When the answer is no
+
+| State | What to do |
+| --- | --- |
+| `Unasked` | say what it is for, then ask |
+| `Allowed`, `Limited` | go on. `Limited` means some photos, or only roughly where |
+| `Blocked` | only the settings can change it, so offer a button that opens them |
+| `Forbidden`, `Unavailable` | do not show the feature |
+
+Ask at the moment when the reason is clear, not when the app starts.
+
+## More to ask for
+
+| You want | Ask |
+| --- | --- |
+| A photo from the library | `PickPhoto`, no permission needed |
+| A photo with the camera screen of the phone | `TakePhoto` |
+| A sound recording | `RecordSound` |
+| Speech as text | `Listen` |
+| Where the phone is, once | `Locate` |
+
+## Test the no
+
+`PretendHost` answers like a phone, so you can test what happens when somebody refuses:
+
+```blood app/guide_examples/guide_tests.blood#pretend
+```

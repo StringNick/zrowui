@@ -1,0 +1,271 @@
+// iOS CFRunLoop owner loop and UI-thread handoff state machine.
+// Ports zrowui packages/native/src/platform/ios/loop.zig.
+namespace zrowui_platform_ios
+
+@derive(Copy, Eq, Show)
+pub struct TriggerEvent {
+    pub ctx_id: u64
+    pub reason: zrowui_core_wire.LoopReason
+    pub arg: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoopError {
+    Busy,
+    NotMain,
+    Limit,
+}
+
+@derive(Copy, Eq, Show)
+pub struct LoopResult {
+    pub reason: zrowui_core_wire.LoopReason
+    pub signal: u32
+    pub worker_state: zrowui_core_wire.WorkerState
+    pub grace_expired: bool
+    pub wake_signals: u32
+    pub drain_runs: u32
+    pub off_main_calls: u32
+}
+
+pub struct IosLoop {
+    pub ctx_id: u64
+    pub grace_ms: u32
+    pub deadline_ms: u32
+    pub phase: zrowui_core_wire.LifecyclePhase
+    pub reason: zrowui_core_wire.LoopReason
+    pub signal: u32
+    pub grace_expired: bool
+    pub ui_registered: bool
+    pub serving: bool
+    pub ready_pending: bool
+    pub ready: bool
+    pub stopped: bool
+    pub done: bool
+    pub worker_state: zrowui_core_wire.WorkerState
+    pub wake_signals: u32
+    pub drain_runs: u32
+    pub off_main_calls: u32
+    pub reload_gen: u32
+    pub triggers: Vec<TriggerEvent>
+}
+
+pub fn IosLoop.new() -> IosLoop {
+    IosLoop {
+        ctx_id: 0u64,
+        grace_ms: 0u32,
+        deadline_ms: 0u32,
+        phase: .Running,
+        reason: .None,
+        signal: 0u32,
+        grace_expired: false,
+        ui_registered: false,
+        serving: false,
+        ready_pending: false,
+        ready: false,
+        stopped: false,
+        done: false,
+        worker_state: .None,
+        wake_signals: 0u32,
+        drain_runs: 0u32,
+        off_main_calls: 0u32,
+        reload_gen: 0u32,
+        triggers: [],
+    }
+}
+
+pub fn IosLoop.set_main_thread(mut l: IosLoop) needs { IosC } {
+    l.ui_registered = true
+    let _ = IosC.loop_register_main(1u64)
+}
+
+pub fn IosLoop.wake(mut l: IosLoop) -> bool needs { IosC } {
+    if !l.serving || l.done {
+        return false
+    }
+    l.wake_signals += 1u32
+    IosC.loop_wake() != 0i32
+}
+
+pub fn IosLoop.after(ms: u32, is_main: bool) -> bool needs { IosC } {
+    if !is_main {
+        return false
+    }
+    IosC.loop_after(ms) != 0i32
+}
+
+pub fn IosLoop.after_cancel(is_main: bool) needs { IosC } {
+    if !is_main {
+        return
+    }
+    IosC.loop_after_cancel()
+}
+
+pub fn IosLoop.prewarm(is_main: bool) -> u32 fails { LoopError } {
+    if !is_main {
+        fail .NotMain
+    }
+    0u32
+}
+
+pub fn IosLoop.request_reload(mut l: IosLoop, generation: u32) needs { IosC } {
+    l.reload_gen = generation
+    l.enqueue_trigger(0u64, .Reload, generation)
+}
+
+pub fn IosLoop.take_reload(mut l: IosLoop) -> u32 {
+    let g = l.reload_gen
+    l.reload_gen = 0u32
+    g
+}
+
+pub fn IosLoop.enqueue_trigger(mut l: IosLoop, ctx_id: u64, reason: zrowui_core_wire.LoopReason, arg: u32) needs { IosC } {
+    if l.done {
+        return
+    }
+    if ctx_id != 0u64 && l.ctx_id != 0u64 && ctx_id != l.ctx_id {
+        return
+    }
+    l.triggers.push(TriggerEvent { ctx_id: ctx_id, reason: reason, arg: arg })
+    let _ = IosC.loop_wake()
+}
+
+pub fn IosLoop.request_stop(mut l: IosLoop, ctx_id: u64) needs { IosC } {
+    l.enqueue_trigger(ctx_id, .StopRequested, 0u32)
+}
+
+pub fn IosLoop.start_run(mut l: IosLoop, ctx_id: u64, deadline_ms: u32, grace_ms: u32, handoff: bool) needs { IosC } fails { LoopError } {
+    if l.serving {
+        fail .Busy
+    }
+    l.ctx_id = ctx_id
+    l.deadline_ms = deadline_ms
+    l.grace_ms = grace_ms
+    l.phase = .Running
+    l.reason = .None
+    l.signal = 0u32
+    l.grace_expired = false
+    l.ready_pending = handoff
+    l.ready = false
+    l.stopped = false
+    l.done = false
+    l.serving = true
+    l.triggers.clear()
+    let _ = IosC.loop_register_main(ctx_id)
+    if deadline_ms > 0u32 {
+        IosC.loop_deadline_arm(deadline_ms)
+    }
+    if handoff {
+        let _ = IosC.loop_wake()
+    } else {
+        l.run_on_ready()
+    }
+}
+
+pub fn IosLoop.run_on_ready(mut l: IosLoop) needs { IosC } {
+    if l.ready || l.stopped || l.done {
+        return
+    }
+    l.ready_pending = false
+    l.ready = true
+    if l.worker_state == .ExitedClean {
+        l.enqueue_trigger(l.ctx_id, .WorkerExitClean, 0u32)
+    } else if l.worker_state == .ExitedUnexpected {
+        l.enqueue_trigger(l.ctx_id, .WorkerExitUnexpected, 0u32)
+    }
+    if l.reload_gen != 0u32 {
+        l.enqueue_trigger(0u64, .Reload, l.reload_gen)
+    }
+    l.apply_pending_triggers()
+}
+
+pub fn IosLoop.on_wake(mut l: IosLoop, is_main: bool) needs { IosC } {
+    if !is_main {
+        l.off_main_calls += 1u32
+        return
+    }
+    if l.ready_pending && !l.ready && !l.stopped && !l.done {
+        l.run_on_ready()
+    }
+    if !l.stopped && !l.done {
+        l.apply_pending_triggers()
+        if !l.stopped && !l.done {
+            l.drain_runs += 1u32
+            l.apply_pending_triggers()
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn IosLoop.apply_pending_triggers(mut l: IosLoop) needs { IosC } {
+    while !l.done && l.triggers.len() > 0u64 {
+        let ev = l.triggers[0u64]
+        let rest: Vec<TriggerEvent> = Vec.with_capacity<TriggerEvent>(l.triggers.len() - 1u64)
+        for i in 1u64..l.triggers.len() {
+            rest.push(l.triggers[i])
+        }
+        l.triggers = move rest
+        if ev.ctx_id != 0u64 && ev.ctx_id != l.ctx_id {
+            continue
+        }
+        let action = l.step_lifecycle(ev.reason, ev.arg)
+        match action {
+            .None => {},
+            .Leave => {
+                l.finish_stop()
+                return
+            },
+            .BeginStop => {
+                l.phase = .Stopping
+                if l.grace_ms == 0u32 {
+                    l.finish_stop()
+                    return
+                }
+                IosC.loop_deadline_arm(l.grace_ms)
+            },
+        }
+    }
+}
+
+fn IosLoop.step_lifecycle(mut l: IosLoop, reason: zrowui_core_wire.LoopReason, arg: u32) -> zrowui_core_wire.LifecycleAction {
+    if l.phase == .Done {
+        return .None
+    }
+    if l.reason == .None {
+        l.reason = reason
+        l.signal = arg
+    }
+    if reason == .GraceElapsed {
+        l.grace_expired = true
+        return .Leave
+    }
+    if reason == .WorkerExitClean || reason == .WorkerExitUnexpected {
+        return .Leave
+    }
+    if l.phase == .Running {
+        if l.worker_state == .Running {
+            return .BeginStop
+        }
+        return .Leave
+    }
+    .None
+}
+
+pub fn IosLoop.finish_stop(mut l: IosLoop) -> LoopResult needs { IosC } {
+    if !l.done {
+        l.stopped = true
+        IosC.loop_deadline_cancel()
+        IosC.loop_after_cancel()
+        l.serving = false
+        l.phase = .Done
+        l.done = true
+    }
+    LoopResult {
+        reason: l.reason,
+        signal: l.signal,
+        worker_state: l.worker_state,
+        grace_expired: l.grace_expired,
+        wake_signals: l.wake_signals,
+        drain_runs: l.drain_runs,
+        off_main_calls: l.off_main_calls,
+    }
+}

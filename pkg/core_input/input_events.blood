@@ -1,0 +1,783 @@
+namespace zrowui_core_input
+
+// Pure in-memory input event queue + wire flush adapter.
+// Enables zero-FFI deterministic execution and `@budget(max_heap_allocs: 0)` hot-path tests
+// while flushing losslessly into `zrowui_core_wire.Events` at the C/runtime boundary.
+
+pub const EVENT_MAX_PAYLOAD: u64 = zrowui_core_wire.EVENT_MAX_PAYLOAD
+pub const PENDING_PRESS_UNIT: u16 = 0xFFFFu16
+
+// Canonical wire event types (matching `core/wire.zig` and `zrowui_abi`).
+pub const EVT_PRESS: u16 = zrowui_core_wire.EVENT_TYPE_PRESS
+pub const EVT_POINTER_MOVE: u16 = zrowui_core_wire.EVENT_TYPE_POINTER_MOVE
+pub const EVT_POINTER_DOWN: u16 = zrowui_core_wire.EVENT_TYPE_POINTER_DOWN
+pub const EVT_POINTER_UP: u16 = zrowui_core_wire.EVENT_TYPE_POINTER_UP
+pub const EVT_POINTER_ENTER: u16 = zrowui_core_wire.EVENT_TYPE_POINTER_ENTER
+pub const EVT_POINTER_LEAVE: u16 = zrowui_core_wire.EVENT_TYPE_POINTER_LEAVE
+pub const EVT_KEY_DOWN: u16 = zrowui_core_wire.EVENT_TYPE_KEY_DOWN
+pub const EVT_KEY_UP: u16 = zrowui_core_wire.EVENT_TYPE_KEY_UP
+pub const EVT_FOCUS: u16 = zrowui_core_wire.EVENT_TYPE_FOCUS
+pub const EVT_BLUR: u16 = zrowui_core_wire.EVENT_TYPE_BLUR
+pub const EVT_INPUT_RESET: u16 = zrowui_core_wire.EVENT_TYPE_INPUT_RESET
+pub const EVT_PRESS_OUTSIDE: u16 = zrowui_core_wire.EVENT_TYPE_PRESS_OUTSIDE
+pub const EVT_INNER_STOP: u16 = zrowui_abi.INPUT_INPUT_TYPE_INNER_STOP.to_u16()
+pub const EVT_LINK_PRESS: u16 = zrowui_abi.INPUT_INPUT_TYPE_LINK_PRESS.to_u16()
+pub const EVT_WHEEL: u16 = zrowui_abi.INPUT_INPUT_TYPE_WHEEL.to_u16()
+pub const EVT_MAGNIFY: u16 = zrowui_abi.INPUT_INPUT_TYPE_MAGNIFY.to_u16()
+pub const EVT_SPLIT: u16 = zrowui_abi.INPUT_INPUT_TYPE_SPLIT.to_u16()
+pub const EVT_PAN_ZOOM: u16 = zrowui_abi.INPUT_INPUT_TYPE_PAN_ZOOM.to_u16()
+pub const EVT_TEXT_SELECTION: u16 = zrowui_abi.INPUT_INPUT_TYPE_TEXT_SELECTION.to_u16()
+pub const EVT_TEXT_RUN_PRESS: u16 = zrowui_abi.INPUT_INPUT_TYPE_TEXT_RUN_PRESS.to_u16()
+pub const EVT_FOCUS_DROPPED: u16 = zrowui_abi.INPUT_INPUT_TYPE_FOCUS_DROPPED.to_u16()
+pub const EVT_TEXT_RUN_CANCEL: u16 = zrowui_abi.INPUT_INPUT_TYPE_TEXT_RUN_CANCEL.to_u16()
+pub const EVT_TEXT_RUN_TOOLTIP: u16 = zrowui_abi.INPUT_INPUT_TYPE_TEXT_RUN_TOOLTIP.to_u16()
+pub const EVT_PAN: u16 = zrowui_abi.INPUT_INPUT_TYPE_PAN.to_u16()
+pub const EVT_PINCH: u16 = zrowui_abi.INPUT_INPUT_TYPE_PINCH.to_u16()
+pub const EVT_ROTATE: u16 = zrowui_abi.INPUT_INPUT_TYPE_ROTATE.to_u16()
+pub const EVT_SWIPE: u16 = zrowui_abi.INPUT_INPUT_TYPE_SWIPE.to_u16()
+pub const EVT_TOUCH: u16 = zrowui_abi.INPUT_INPUT_TYPE_TOUCH.to_u16()
+pub const EVT_DOUBLE_PRESS: u16 = zrowui_abi.INPUT_INPUT_TYPE_DOUBLE_PRESS.to_u16()
+pub const EVT_RESPONDER_TERMINATE: u16 = zrowui_abi.INPUT_INPUT_TYPE_RESPONDER_TERMINATE.to_u16()
+pub const EVT_DRAG_ENTER: u16 = zrowui_core_wire.EVENT_TYPE_DRAG_ENTER
+pub const EVT_DRAG_OVER: u16 = zrowui_core_wire.EVENT_TYPE_DRAG_OVER
+pub const EVT_DRAG_LEAVE: u16 = zrowui_abi.PLATFORM_EVENT_TYPE_DRAG_LEAVE.to_u16()
+
+// Input event flag constants (matching `core/wire.zig`).
+pub const INPUT_POINTER_FLAG_CANCELLED: u32 = 1u32
+pub const INPUT_POINTER_FLAG_NATIVE_TEXT: u32 = 2u32
+pub const INPUT_KEY_FLAG_REPEAT: u32 = 1u32
+pub const INPUT_KEY_FLAG_FROM_TEXT_FIELD: u32 = 2u32
+pub const INPUT_KEY_FLAG_NATIVE_TEXT: u32 = 4u32
+pub const INPUT_KEY_FLAG_CANCELLED: u32 = 8u32
+pub const INPUT_WHEEL_FLAG_PRECISE: u32 = 1u32
+pub const INPUT_WHEEL_FLAG_CONSUMED: u32 = 2u32
+pub const INPUT_SELECTION_FLAG_DRAGGING: u32 = 1u32
+pub const INPUT_STOP_NONE: u32 = 0xFFFF_FFFFu32
+pub const INNER_STOPS_MAX: u32 = 1024u32
+pub const INPUT_STATE_STOPPED: u32 = 1u32
+pub const INPUT_STATE_CAPTURED: u32 = 2u32
+
+pub const POINTER_TYPE_MOUSE: u32 = 0u32
+pub const POINTER_TYPE_TOUCH: u32 = 1u32
+pub const POINTER_TYPE_PEN: u32 = 2u32
+
+pub const DND_FLAG_DROPPED: u32 = 1u32
+
+@derive(Copy, Eq, Show)
+pub enum EventDeliveryKind {
+    Critical,
+    PointerMove,
+    DragOver,
+    GestureStart,
+    GestureEnd,
+    ReportPress,
+}
+
+/// One encoded wire event stored in `InputEventQueue` (zero heap alloc per fixed-size payload).
+@derive(Copy, Eq, Show)
+pub struct InputEventRecord {
+    pub event_type: u16
+    pub kind: EventDeliveryKind
+    pub seq: u64
+    pub start_seq: u64
+    pub len: u32
+    pub bytes: [u8; 256]
+}
+
+pub fn InputEventRecord.empty() -> InputEventRecord {
+    InputEventRecord {
+        event_type: 0u16,
+        kind: .Critical,
+        seq: 0u64,
+        start_seq: 0u64,
+        len: 0u32,
+        bytes: [0u8; 256],
+    }
+}
+
+pub fn put_u16_le(mut buf: [u8], at: u64, v: u16) {
+    buf[at] = (v & 0xFFu16).to_u8()
+    buf[at + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+pub fn put_u32_le(mut buf: [u8], at: u64, v: u32) {
+    buf[at] = (v & 0xFFu32).to_u8()
+    buf[at + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[at + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[at + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+pub fn put_i32_le(mut buf: [u8], at: u64, v: i32) {
+    put_u32_le(mut buf, at, v.to_u32())
+}
+
+pub fn put_f32_le(mut buf: [u8], at: u64, v: f32) {
+    put_u32_le(mut buf, at, std.f32.to_bits(v))
+}
+
+pub fn get_u32_le(buf: [u8], at: u64) -> u32 {
+    buf[at].to_u32()
+        | (buf[at + 1u64].to_u32() << 8u32)
+        | (buf[at + 2u64].to_u32() << 16u32)
+        | (buf[at + 3u64].to_u32() << 24u32)
+}
+
+pub fn get_f32_le(buf: [u8], at: u64) -> f32 {
+    std.f32.from_bits(get_u32_le(buf, at))
+}
+
+/// Pure in-memory event queue / coalescer used by `InputState`.
+/// Supports optional simulated capacity cap (`max_critical`) to deterministically test overflow/reset.
+pub struct InputEventQueue {
+    pub items: Vec<InputEventRecord>
+    pub next_seq: u64
+    pub max_critical: u64
+    pub closed: bool
+    pub has_move_slot: bool
+    pub move_slot_idx: u64
+    pub has_drag_slot: bool
+    pub drag_slot_idx: u64
+    pub has_wheel_slot: bool
+    pub wheel_slot_idx: u64
+    pub has_magnify_slot: bool
+    pub magnify_slot_idx: u64
+}
+
+pub fn InputEventQueue.new() -> InputEventQueue {
+    InputEventQueue {
+        items: [],
+        next_seq: 1u64,
+        max_critical: 0u64, // 0 = unbounded in headless mode
+        closed: false,
+        has_move_slot: false,
+        move_slot_idx: 0u64,
+        has_drag_slot: false,
+        drag_slot_idx: 0u64,
+        has_wheel_slot: false,
+        wheel_slot_idx: 0u64,
+        has_magnify_slot: false,
+        magnify_slot_idx: 0u64,
+    }
+}
+
+pub fn InputEventQueue.clear(mut q: InputEventQueue) {
+    q.items.clear()
+    q.has_move_slot = false
+    q.has_drag_slot = false
+    q.has_wheel_slot = false
+    q.has_magnify_slot = false
+}
+
+fn copy_payload(mut dst: [u8; 256], src: [u8]) -> u32 {
+    let n = if src.len() < 256u64 { src.len() } else { 256u64 }
+    for i in 0u64..n {
+        dst[i] = src[i]
+    }
+    n.to_u32()
+}
+
+/// Returns `.Some(seq)` on success, `.None` when simulated queue is full or closed.
+pub fn InputEventQueue.emit_critical(mut q: InputEventQueue, event_type: u16, payload: [u8]) -> Option<u64> {
+    if q.closed {
+        return .None
+    }
+    if q.max_critical != 0u64 && q.items.len() >= q.max_critical {
+        return .None
+    }
+    let seq = q.next_seq
+    q.next_seq += 1u64
+    let rec = InputEventRecord.empty()
+    rec.event_type = event_type
+    rec.kind = .Critical
+    rec.seq = seq
+    rec.len = copy_payload(mut rec.bytes, payload)
+    q.items.push(rec)
+    .Some(seq)
+}
+
+pub fn InputEventQueue.begin_gesture(mut q: InputEventQueue, event_type: u16, payload: [u8]) -> Option<u64> {
+    if q.closed {
+        return .None
+    }
+    if q.max_critical != 0u64 && q.items.len() >= q.max_critical {
+        return .None
+    }
+    let seq = q.next_seq
+    q.next_seq += 1u64
+    let rec = InputEventRecord.empty()
+    rec.event_type = event_type
+    rec.kind = .GestureStart
+    rec.seq = seq
+    rec.start_seq = seq
+    rec.len = copy_payload(mut rec.bytes, payload)
+    q.items.push(rec)
+    .Some(seq)
+}
+
+pub fn InputEventQueue.commit_gesture_end(mut q: InputEventQueue, start_seq: u64, event_type: u16, payload: [u8]) -> Option<u64> {
+    if q.closed {
+        return .None
+    }
+    let seq = q.next_seq
+    q.next_seq += 1u64
+    let rec = InputEventRecord.empty()
+    rec.event_type = event_type
+    rec.kind = .GestureEnd
+    rec.seq = seq
+    rec.start_seq = start_seq
+    rec.len = copy_payload(mut rec.bytes, payload)
+    q.items.push(rec)
+    .Some(seq)
+}
+
+pub fn InputEventQueue.emit_pointer_move(mut q: InputEventQueue, payload: [u8]) -> Option<u64> {
+    if q.closed {
+        return .None
+    }
+    let seq = q.next_seq
+    q.next_seq += 1u64
+    if q.has_move_slot && q.move_slot_idx < q.items.len() {
+        let idx = q.move_slot_idx
+        q.items[idx].seq = seq
+        q.items[idx].len = copy_payload(mut q.items[idx].bytes, payload)
+        return .Some(seq)
+    }
+    let rec = InputEventRecord.empty()
+    rec.event_type = EVT_POINTER_MOVE
+    rec.kind = .PointerMove
+    rec.seq = seq
+    rec.len = copy_payload(mut rec.bytes, payload)
+    q.move_slot_idx = q.items.len()
+    q.has_move_slot = true
+    q.items.push(rec)
+    .Some(seq)
+}
+
+pub fn InputEventQueue.emit_drag_over(mut q: InputEventQueue, payload: [u8]) -> Option<u64> {
+    if q.closed {
+        return .None
+    }
+    let seq = q.next_seq
+    q.next_seq += 1u64
+    if q.has_drag_slot && q.drag_slot_idx < q.items.len() {
+        let idx = q.drag_slot_idx
+        q.items[idx].seq = seq
+        q.items[idx].len = copy_payload(mut q.items[idx].bytes, payload)
+        return .Some(seq)
+    }
+    let rec = InputEventRecord.empty()
+    rec.event_type = EVT_DRAG_OVER
+    rec.kind = .DragOver
+    rec.seq = seq
+    rec.len = copy_payload(mut rec.bytes, payload)
+    q.drag_slot_idx = q.items.len()
+    q.has_drag_slot = true
+    q.items.push(rec)
+    .Some(seq)
+}
+
+/// Merges two steady `InputWheel` payloads if target, modifiers, flags, and phases match.
+pub fn merge_wheel_payload(mut old_buf: [u8; 256], new_buf: [u8]) -> bool {
+    if new_buf.len() < 60u64 {
+        return false
+    }
+    let same = get_u32_le(old_buf, 0u64) == get_u32_le(new_buf, 0u64)
+        && get_u32_le(old_buf, 4u64) == get_u32_le(new_buf, 4u64)
+        && get_u32_le(old_buf, 32u64) == get_u32_le(new_buf, 32u64)
+        && get_u32_le(old_buf, 36u64) == get_u32_le(new_buf, 36u64)
+        && get_u32_le(old_buf, 40u64) == get_u32_le(new_buf, 40u64)
+        && get_u32_le(old_buf, 44u64) == get_u32_le(new_buf, 44u64)
+    if !same {
+        return false
+    }
+    let dx = get_f32_le(old_buf, 24u64) + get_f32_le(new_buf, 24u64)
+    let dy = get_f32_le(old_buf, 28u64) + get_f32_le(new_buf, 28u64)
+    let ca = get_u32_le(old_buf, 56u64)
+    let cb = get_u32_le(new_buf, 56u64)
+    if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) || ca == std.u32.MAX || cb > std.u32.MAX - ca {
+        return false
+    }
+    let _ = copy_payload(mut old_buf, new_buf)
+    put_f32_le(mut old_buf, 24u64, dx)
+    put_f32_le(mut old_buf, 28u64, dy)
+    put_u32_le(mut old_buf, 56u64, ca + cb)
+    true
+}
+
+/// Merges two steady `InputMagnify` payloads by composing scale factors `(1+a)*(1+b)-1`.
+pub fn merge_magnify_payload(mut old_buf: [u8; 256], new_buf: [u8]) -> bool {
+    if new_buf.len() < 48u64 {
+        return false
+    }
+    let same = get_u32_le(old_buf, 0u64) == get_u32_le(new_buf, 0u64)
+        && get_u32_le(old_buf, 4u64) == get_u32_le(new_buf, 4u64)
+        && get_u32_le(old_buf, 28u64) == get_u32_le(new_buf, 28u64)
+        && get_u32_le(old_buf, 32u64) == get_u32_le(new_buf, 32u64)
+    if !same {
+        return false
+    }
+    let m = (1.0f32 + get_f32_le(old_buf, 24u64)) * (1.0f32 + get_f32_le(new_buf, 24u64)) - 1.0f32
+    let ca = get_u32_le(old_buf, 44u64)
+    let cb = get_u32_le(new_buf, 44u64)
+    if !std.f32.is_finite(m) || ca == std.u32.MAX || cb > std.u32.MAX - ca {
+        return false
+    }
+    let _ = copy_payload(mut old_buf, new_buf)
+    put_f32_le(mut old_buf, 24u64, m)
+    put_u32_le(mut old_buf, 44u64, ca + cb)
+    true
+}
+
+pub fn InputEventQueue.emit_wheel(mut q: InputEventQueue, payload: [u8], steady: bool) -> Option<u64> {
+    if q.closed {
+        return .None
+    }
+    if steady && q.has_wheel_slot && q.wheel_slot_idx < q.items.len() {
+        let idx = q.wheel_slot_idx
+        if q.items[idx].event_type == EVT_WHEEL && merge_wheel_payload(mut q.items[idx].bytes, payload) {
+            let seq = q.next_seq
+            q.next_seq += 1u64
+            q.items[idx].seq = seq
+            return .Some(seq)
+        }
+    }
+    q.has_wheel_slot = false
+    let res = q.emit_critical(EVT_WHEEL, payload)
+    if steady && res.is_some() {
+        q.has_wheel_slot = true
+        q.wheel_slot_idx = q.items.len() - 1u64
+    }
+    res
+}
+
+pub fn InputEventQueue.emit_magnify(mut q: InputEventQueue, payload: [u8], steady: bool) -> Option<u64> {
+    if q.closed {
+        return .None
+    }
+    if steady && q.has_magnify_slot && q.magnify_slot_idx < q.items.len() {
+        let idx = q.magnify_slot_idx
+        if q.items[idx].event_type == EVT_MAGNIFY && merge_magnify_payload(mut q.items[idx].bytes, payload) {
+            let seq = q.next_seq
+            q.next_seq += 1u64
+            q.items[idx].seq = seq
+            return .Some(seq)
+        }
+    }
+    q.has_magnify_slot = false
+    let res = q.emit_critical(EVT_MAGNIFY, payload)
+    if steady && res.is_some() {
+        q.has_magnify_slot = true
+        q.magnify_slot_idx = q.items.len() - 1u64
+    }
+    res
+}
+
+/// Flushes queued pure events into the FFI-backed `zrowui_core_wire.Events` stream.
+pub fn InputEventQueue.flush_to_wire(
+    mut q: InputEventQueue,
+    wire_events: zrowui_core_wire.Events,
+    window_slot: u32,
+) -> u64 needs { zrowui_core_wire.RingCopyC, zrowui_ffi_shims.EventRingC } fails { zrowui_core_wire.WireError } {
+    let sent: u64 = 0u64
+    let n = q.items.len()
+    for i in 0u64..n {
+        let rlen = q.items[i].len.to_u64()
+        let slice = q.items[i].bytes[0u64..rlen]
+        match q.items[i].kind {
+            .Critical | .ReportPress => {
+                let _ = wire_events.emit_critical(q.items[i].event_type, slice)?
+            },
+            .PointerMove => {
+                let _ = wire_events.emit_pointer_move(window_slot, slice)?
+            },
+            .DragOver => {
+                let _ = wire_events.emit_drag_over(window_slot, slice)?
+            },
+            .GestureStart => {
+                let _ = wire_events.begin_gesture(q.items[i].event_type, slice)?
+            },
+            .GestureEnd => {
+                let _ = wire_events.commit_gesture_end(q.items[i].start_seq, slice)?
+            },
+        }
+        sent += 1u64
+    }
+    q.clear()
+    sent
+}
+
+// ---- Little-endian payload encoders matching `core/wire.zig` exact byte layouts ----
+// Zero-allocation `encode_*_buf` helpers return stack arrays; `encode_*` wrap them into `Vec<u8>`.
+
+fn vec_from_slice(src: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    for i in 0u64..src.len() { b.push(src[i]) }
+    b
+}
+
+pub fn encode_pointer_buf(p: zrowui_core_wire.InputPointer) -> [u8; 76] {
+    let s: [u8; 76] = [0u8; 76]
+    put_u32_le(mut s, 0u64, p.target_index)
+    put_u32_le(mut s, 4u64, p.target_generation)
+    put_f32_le(mut s, 8u64, p.local_x)
+    put_f32_le(mut s, 12u64, p.local_y)
+    put_f32_le(mut s, 16u64, p.window_x)
+    put_f32_le(mut s, 20u64, p.window_y)
+    put_u32_le(mut s, 24u64, p.button)
+    put_u32_le(mut s, 28u64, p.modifiers)
+    put_u32_le(mut s, 32u64, p.timestamp_lo)
+    put_u32_le(mut s, 36u64, p.timestamp_hi)
+    put_u32_le(mut s, 40u64, p.pointer)
+    put_f32_le(mut s, 44u64, p.box_x)
+    put_f32_le(mut s, 48u64, p.box_y)
+    put_f32_le(mut s, 52u64, p.box_w)
+    put_f32_le(mut s, 56u64, p.box_h)
+    put_u32_le(mut s, 60u64, p.click_count)
+    put_u32_le(mut s, 64u64, p.flags)
+    put_u32_le(mut s, 68u64, p.text_offset)
+    put_u32_le(mut s, 72u64, p.pointer_type)
+    s
+}
+
+pub fn encode_pointer(p: zrowui_core_wire.InputPointer) -> Vec<u8> {
+    let s = encode_pointer_buf(p)
+    vec_from_slice(s[0u64..76u64])
+}
+
+pub fn encode_key_buf(k: zrowui_core_wire.InputKey) -> [u8; 68] {
+    let s: [u8; 68] = [0u8; 68]
+    put_u32_le(mut s, 0u64, k.target_index)
+    put_u32_le(mut s, 4u64, k.target_generation)
+    put_u32_le(mut s, 8u64, k.modifiers)
+    put_u32_le(mut s, 12u64, k.flags)
+    put_u32_le(mut s, 16u64, k.timestamp_lo)
+    put_u32_le(mut s, 20u64, k.timestamp_hi)
+    put_u32_le(mut s, 24u64, k.keycode)
+    put_u32_le(mut s, 28u64, k.key_len)
+    for i in 0u64..32u64 { s[32u64 + i] = k.key[i] }
+    put_u32_le(mut s, 64u64, k.code)
+    s
+}
+
+pub fn encode_key(k: zrowui_core_wire.InputKey) -> Vec<u8> {
+    let s = encode_key_buf(k)
+    vec_from_slice(s[0u64..68u64])
+}
+
+pub fn encode_focus_buf(f: zrowui_core_wire.InputFocus) -> [u8; 24] {
+    let s: [u8; 24] = [0u8; 24]
+    put_u32_le(mut s, 0u64, f.target_index)
+    put_u32_le(mut s, 4u64, f.target_generation)
+    put_u32_le(mut s, 8u64, f.reason)
+    put_u32_le(mut s, 12u64, f.timestamp_lo)
+    put_u32_le(mut s, 16u64, f.timestamp_hi)
+    put_u32_le(mut s, 20u64, f.focus_gen)
+    s
+}
+
+pub fn encode_focus(f: zrowui_core_wire.InputFocus) -> Vec<u8> {
+    let s = encode_focus_buf(f)
+    vec_from_slice(s[0u64..24u64])
+}
+
+pub fn encode_stop_buf(st: zrowui_core_wire.InputStop) -> [u8; 24] {
+    let s: [u8; 24] = [0u8; 24]
+    put_u32_le(mut s, 0u64, st.target_index)
+    put_u32_le(mut s, 4u64, st.target_generation)
+    put_u32_le(mut s, 8u64, st.stop)
+    put_u32_le(mut s, 12u64, st.reason)
+    put_u32_le(mut s, 16u64, st.timestamp_lo)
+    put_u32_le(mut s, 20u64, st.timestamp_hi)
+    s
+}
+
+pub fn encode_stop(st: zrowui_core_wire.InputStop) -> Vec<u8> {
+    let s = encode_stop_buf(st)
+    vec_from_slice(s[0u64..24u64])
+}
+
+pub fn encode_selection_buf(sel: zrowui_core_wire.InputSelection) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    put_u32_le(mut s, 0u64, sel.target_index)
+    put_u32_le(mut s, 4u64, sel.target_generation)
+    put_u32_le(mut s, 8u64, sel.start)
+    put_u32_le(mut s, 12u64, sel.end)
+    put_u32_le(mut s, 16u64, sel.flags)
+    put_u32_le(mut s, 20u64, sel.timestamp_lo)
+    put_u32_le(mut s, 24u64, sel.timestamp_hi)
+    put_u32_le(mut s, 28u64, sel.reserved)
+    s
+}
+
+pub fn encode_selection(sel: zrowui_core_wire.InputSelection) -> Vec<u8> {
+    let s = encode_selection_buf(sel)
+    vec_from_slice(s[0u64..32u64])
+}
+
+pub fn encode_text_run_press_buf(p: zrowui_core_wire.InputTextRunPress) -> [u8; 48] {
+    let s: [u8; 48] = [0u8; 48]
+    put_u32_le(mut s, 0u64, p.owner_index)
+    put_u32_le(mut s, 4u64, p.owner_generation)
+    put_u32_le(mut s, 8u64, p.child_index)
+    put_u32_le(mut s, 12u64, p.child_generation)
+    put_u32_le(mut s, 16u64, p.revision)
+    put_u32_le(mut s, 20u64, p.id)
+    put_u32_le(mut s, 24u64, p.source)
+    put_u32_le(mut s, 28u64, p.modifiers)
+    put_u32_le(mut s, 32u64, p.text_offset)
+    put_u32_le(mut s, 36u64, p.timestamp_lo)
+    put_u32_le(mut s, 40u64, p.timestamp_hi)
+    put_u32_le(mut s, 44u64, p.identity_generation)
+    s
+}
+
+pub fn encode_text_run_press(p: zrowui_core_wire.InputTextRunPress) -> Vec<u8> {
+    let s = encode_text_run_press_buf(p)
+    vec_from_slice(s[0u64..48u64])
+}
+
+pub fn encode_text_run_cancel_buf(p: zrowui_core_wire.InputTextRunCancel) -> [u8; 48] {
+    let s: [u8; 48] = [0u8; 48]
+    put_u32_le(mut s, 0u64, p.owner_index)
+    put_u32_le(mut s, 4u64, p.owner_generation)
+    put_u32_le(mut s, 8u64, p.child_index)
+    put_u32_le(mut s, 12u64, p.child_generation)
+    put_u32_le(mut s, 16u64, p.revision)
+    put_u32_le(mut s, 20u64, p.id)
+    put_u32_le(mut s, 24u64, p.identity_generation)
+    put_u32_le(mut s, 28u64, p.revision_now)
+    put_u32_le(mut s, 32u64, p.source)
+    put_u32_le(mut s, 36u64, p.reason)
+    put_u32_le(mut s, 40u64, p.timestamp_lo)
+    put_u32_le(mut s, 44u64, p.timestamp_hi)
+    s
+}
+
+pub fn encode_text_run_cancel(p: zrowui_core_wire.InputTextRunCancel) -> Vec<u8> {
+    let s = encode_text_run_cancel_buf(p)
+    vec_from_slice(s[0u64..48u64])
+}
+
+pub fn encode_text_run_tooltip_buf(t: zrowui_core_wire.InputTextRunTooltip) -> [u8; 52] {
+    let s: [u8; 52] = [0u8; 52]
+    put_u32_le(mut s, 0u64, t.owner_index)
+    put_u32_le(mut s, 4u64, t.owner_generation)
+    put_u32_le(mut s, 8u64, t.child_index)
+    put_u32_le(mut s, 12u64, t.child_generation)
+    put_u32_le(mut s, 16u64, t.revision)
+    put_u32_le(mut s, 20u64, t.id)
+    put_u32_le(mut s, 24u64, t.identity_generation)
+    put_u32_le(mut s, 28u64, t.source)
+    put_u32_le(mut s, 32u64, t.active)
+    put_f32_le(mut s, 36u64, t.x)
+    put_f32_le(mut s, 40u64, t.y)
+    put_f32_le(mut s, 44u64, t.width)
+    put_f32_le(mut s, 48u64, t.height)
+    s
+}
+
+pub fn encode_text_run_tooltip(t: zrowui_core_wire.InputTextRunTooltip) -> Vec<u8> {
+    let s = encode_text_run_tooltip_buf(t)
+    vec_from_slice(s[0u64..52u64])
+}
+
+pub fn encode_wheel_buf(w: zrowui_core_wire.InputWheel) -> [u8; 60] {
+    let s: [u8; 60] = [0u8; 60]
+    put_u32_le(mut s, 0u64, w.target_index)
+    put_u32_le(mut s, 4u64, w.target_generation)
+    put_f32_le(mut s, 8u64, w.local_x)
+    put_f32_le(mut s, 12u64, w.local_y)
+    put_f32_le(mut s, 16u64, w.window_x)
+    put_f32_le(mut s, 20u64, w.window_y)
+    put_f32_le(mut s, 24u64, w.dx)
+    put_f32_le(mut s, 28u64, w.dy)
+    put_u32_le(mut s, 32u64, w.modifiers)
+    put_u32_le(mut s, 36u64, w.flags)
+    put_u32_le(mut s, 40u64, w.phase)
+    put_u32_le(mut s, 44u64, w.momentum_phase)
+    put_u32_le(mut s, 48u64, w.timestamp_lo)
+    put_u32_le(mut s, 52u64, w.timestamp_hi)
+    put_u32_le(mut s, 56u64, w.count)
+    s
+}
+
+pub fn encode_wheel(w: zrowui_core_wire.InputWheel) -> Vec<u8> {
+    let s = encode_wheel_buf(w)
+    vec_from_slice(s[0u64..60u64])
+}
+
+pub fn encode_magnify_buf(m: zrowui_core_wire.InputMagnify) -> [u8; 48] {
+    let s: [u8; 48] = [0u8; 48]
+    put_u32_le(mut s, 0u64, m.target_index)
+    put_u32_le(mut s, 4u64, m.target_generation)
+    put_f32_le(mut s, 8u64, m.local_x)
+    put_f32_le(mut s, 12u64, m.local_y)
+    put_f32_le(mut s, 16u64, m.window_x)
+    put_f32_le(mut s, 20u64, m.window_y)
+    put_f32_le(mut s, 24u64, m.magnification)
+    put_u32_le(mut s, 28u64, m.modifiers)
+    put_u32_le(mut s, 32u64, m.phase)
+    put_u32_le(mut s, 36u64, m.timestamp_lo)
+    put_u32_le(mut s, 40u64, m.timestamp_hi)
+    put_u32_le(mut s, 44u64, m.count)
+    s
+}
+
+pub fn encode_magnify(m: zrowui_core_wire.InputMagnify) -> Vec<u8> {
+    let s = encode_magnify_buf(m)
+    vec_from_slice(s[0u64..48u64])
+}
+
+pub fn encode_pan_buf(p: zrowui_core_wire.InputPan) -> [u8; 48] {
+    let s: [u8; 48] = [0u8; 48]
+    put_u32_le(mut s, 0u64, p.target_index)
+    put_u32_le(mut s, 4u64, p.target_generation)
+    put_u32_le(mut s, 8u64, p.phase)
+    put_i32_le(mut s, 12u64, p.snap_index)
+    put_f32_le(mut s, 16u64, p.value_x)
+    put_f32_le(mut s, 20u64, p.value_y)
+    put_f32_le(mut s, 24u64, p.velocity_x)
+    put_f32_le(mut s, 28u64, p.velocity_y)
+    put_f32_le(mut s, 32u64, p.translation_x)
+    put_f32_le(mut s, 36u64, p.translation_y)
+    put_u32_le(mut s, 40u64, p.timestamp_lo)
+    put_u32_le(mut s, 44u64, p.timestamp_hi)
+    s
+}
+
+pub fn encode_pan(p: zrowui_core_wire.InputPan) -> Vec<u8> {
+    let s = encode_pan_buf(p)
+    vec_from_slice(s[0u64..48u64])
+}
+
+pub fn encode_pinch_buf(p: zrowui_core_wire.InputPinch) -> [u8; 56] {
+    let s: [u8; 56] = [0u8; 56]
+    put_u32_le(mut s, 0u64, p.target_index)
+    put_u32_le(mut s, 4u64, p.target_generation)
+    put_u32_le(mut s, 8u64, p.phase)
+    put_u32_le(mut s, 12u64, p.source)
+    put_f32_le(mut s, 16u64, p.scale)
+    put_f32_le(mut s, 20u64, p.velocity)
+    put_f32_le(mut s, 24u64, p.focal_x)
+    put_f32_le(mut s, 28u64, p.focal_y)
+    put_f32_le(mut s, 32u64, p.window_x)
+    put_f32_le(mut s, 36u64, p.window_y)
+    put_u32_le(mut s, 40u64, p.modifiers)
+    put_u32_le(mut s, 44u64, p.flags)
+    put_u32_le(mut s, 48u64, p.timestamp_lo)
+    put_u32_le(mut s, 52u64, p.timestamp_hi)
+    s
+}
+
+pub fn encode_pinch(p: zrowui_core_wire.InputPinch) -> Vec<u8> {
+    let s = encode_pinch_buf(p)
+    vec_from_slice(s[0u64..56u64])
+}
+
+pub fn encode_rotate_buf(r: zrowui_core_wire.InputRotate) -> [u8; 48] {
+    let s: [u8; 48] = [0u8; 48]
+    put_u32_le(mut s, 0u64, r.target_index)
+    put_u32_le(mut s, 4u64, r.target_generation)
+    put_u32_le(mut s, 8u64, r.phase)
+    put_u32_le(mut s, 12u64, r.source)
+    put_f32_le(mut s, 16u64, r.rotation)
+    put_f32_le(mut s, 20u64, r.velocity)
+    put_f32_le(mut s, 24u64, r.focal_x)
+    put_f32_le(mut s, 28u64, r.focal_y)
+    put_u32_le(mut s, 32u64, r.modifiers)
+    put_u32_le(mut s, 36u64, r.flags)
+    put_u32_le(mut s, 40u64, r.timestamp_lo)
+    put_u32_le(mut s, 44u64, r.timestamp_hi)
+    s
+}
+
+pub fn encode_rotate(r: zrowui_core_wire.InputRotate) -> Vec<u8> {
+    let s = encode_rotate_buf(r)
+    vec_from_slice(s[0u64..48u64])
+}
+
+pub fn encode_swipe_buf(sw: zrowui_core_wire.InputSwipe) -> [u8; 48] {
+    let s: [u8; 48] = [0u8; 48]
+    put_u32_le(mut s, 0u64, sw.target_index)
+    put_u32_le(mut s, 4u64, sw.target_generation)
+    put_u32_le(mut s, 8u64, sw.direction)
+    put_u32_le(mut s, 12u64, sw.source)
+    put_f32_le(mut s, 16u64, sw.x)
+    put_f32_le(mut s, 20u64, sw.y)
+    put_f32_le(mut s, 24u64, sw.vx)
+    put_f32_le(mut s, 28u64, sw.vy)
+    put_u32_le(mut s, 32u64, sw.modifiers)
+    put_f32_le(mut s, 36u64, sw.translation)
+    put_u32_le(mut s, 40u64, sw.timestamp_lo)
+    put_u32_le(mut s, 44u64, sw.timestamp_hi)
+    s
+}
+
+pub fn encode_swipe(sw: zrowui_core_wire.InputSwipe) -> Vec<u8> {
+    let s = encode_swipe_buf(sw)
+    vec_from_slice(s[0u64..48u64])
+}
+
+pub fn encode_split_buf(sp: zrowui_core_wire.InputSplit) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    put_u32_le(mut s, 0u64, sp.target_index)
+    put_u32_le(mut s, 4u64, sp.target_generation)
+    put_u32_le(mut s, 8u64, sp.phase)
+    put_u32_le(mut s, 12u64, sp.reason)
+    put_f32_le(mut s, 16u64, sp.size)
+    put_u32_le(mut s, 20u64, sp.flags)
+    put_u32_le(mut s, 24u64, sp.timestamp_lo)
+    put_u32_le(mut s, 28u64, sp.timestamp_hi)
+    s
+}
+
+pub fn encode_split(sp: zrowui_core_wire.InputSplit) -> Vec<u8> {
+    let s = encode_split_buf(sp)
+    vec_from_slice(s[0u64..32u64])
+}
+
+pub fn encode_pan_zoom_buf(pz: zrowui_core_wire.InputPanZoom) -> [u8; 40] {
+    let s: [u8; 40] = [0u8; 40]
+    put_u32_le(mut s, 0u64, pz.target_index)
+    put_u32_le(mut s, 4u64, pz.target_generation)
+    put_u32_le(mut s, 8u64, pz.phase)
+    put_u32_le(mut s, 12u64, pz.reason)
+    put_f32_le(mut s, 16u64, pz.scale)
+    put_f32_le(mut s, 20u64, pz.x)
+    put_f32_le(mut s, 24u64, pz.y)
+    put_u32_le(mut s, 28u64, pz.flags)
+    put_u32_le(mut s, 32u64, pz.timestamp_lo)
+    put_u32_le(mut s, 36u64, pz.timestamp_hi)
+    s
+}
+
+pub fn encode_pan_zoom(pz: zrowui_core_wire.InputPanZoom) -> Vec<u8> {
+    let s = encode_pan_zoom_buf(pz)
+    vec_from_slice(s[0u64..40u64])
+}
+
+pub fn encode_responder_terminate_buf(t: zrowui_core_wire.InputResponderTerminate) -> [u8; 16] {
+    let s: [u8; 16] = [0u8; 16]
+    put_u32_le(mut s, 0u64, t.target_index)
+    put_u32_le(mut s, 4u64, t.target_generation)
+    put_u32_le(mut s, 8u64, t.timestamp_lo)
+    put_u32_le(mut s, 12u64, t.timestamp_hi)
+    s
+}
+
+pub fn encode_responder_terminate(t: zrowui_core_wire.InputResponderTerminate) -> Vec<u8> {
+    let s = encode_responder_terminate_buf(t)
+    vec_from_slice(s[0u64..16u64])
+}
+
+pub fn encode_reset_buf(ts: u64) -> [u8; 8] {
+    let s: [u8; 8] = [0u8; 8]
+    put_u32_le(mut s, 0u64, (ts & 0xFFFF_FFFFu64).to_u32())
+    put_u32_le(mut s, 4u64, (ts >> 32u64).to_u32())
+    s
+}
+
+pub fn encode_reset(ts: u64) -> Vec<u8> {
+    let s = encode_reset_buf(ts)
+    vec_from_slice(s[0u64..8u64])
+}

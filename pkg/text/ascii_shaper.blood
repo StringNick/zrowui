@@ -1,0 +1,1081 @@
+namespace zrowui_text
+
+// Printable-ASCII OpenType fast-path prover (GSUB/GPOS/GDEF).
+// Replaces Zig u128 bitset with std.BitSet128 wrapper (`Set128`).
+// Fix over Zig: `has_class_def` is set only when GDEF GlyphClassDef offset != 0 (matching ascii_gsub.zig).
+
+pub const ASCII_FIRST: u8 = 0x20u8
+pub const ASCII_COUNT: u64 = 0x7F - 0x20
+pub const DEFAULT_SHAPER_READS: u64 = 1 << 19
+pub const DEFAULT_SHAPER_TABLES_BYTES: u64 = 12 << 20
+
+@derive(Copy, Eq, Show)
+pub enum ShaperError {
+    Unsupported
+}
+
+/// 95-bit printable ASCII character set backed by `std.BitSet128`.
+@derive(Copy, Eq, Default)
+pub struct Set128 {
+    pub inner: std.BitSet128
+}
+
+pub fn Set128.empty() -> Set128 {
+    Set128 { inner: std.BitSet128.empty() }
+}
+
+pub fn Set128.is_empty(s: Set128) -> bool {
+    s.inner.is_empty()
+}
+
+pub fn Set128.from_bit(idx: u64) -> Set128 {
+    let inner = std.BitSet128.empty()
+    let _ = inner.set(idx)
+    Set128 { inner: inner }
+}
+
+pub fn Set128.has_bit(s: Set128, idx: u64) -> bool {
+    s.inner.get(idx)
+}
+
+pub fn Set128.has_char(s: Set128, c: u8) -> bool {
+    s.inner.get((c - ASCII_FIRST).to_u64())
+}
+
+pub fn Set128.union(a: Set128, b: Set128) -> Set128 {
+    Set128 { inner: std.BitSet128.union(a.inner, b.inner) }
+}
+
+pub fn Set128.intersection(a: Set128, b: Set128) -> Set128 {
+    Set128 { inner: std.BitSet128.intersection(a.inner, b.inner) }
+}
+
+pub fn Set128.difference(a: Set128, b: Set128) -> Set128 {
+    Set128 { inner: std.BitSet128.difference(a.inner, b.inner) }
+}
+
+pub fn Set128.intersects(a: Set128, b: Set128) -> bool {
+    !std.BitSet128.intersection(a.inner, b.inner).is_empty()
+}
+
+pub fn Set128.count_ones(s: Set128) -> u64 {
+    s.inner.count_ones()
+}
+
+pub fn Set128.next_bit(s: Set128) -> Option<u64> {
+    let pair = s.inner.bits()
+    if (pair.0 != 0) {
+        return .Some(std.u64.trailing_zeros(pair.0))
+    }
+    if (pair.1 != 0) {
+        return .Some(64 + std.u64.trailing_zeros(pair.1))
+    }
+    .None
+}
+
+pub fn Set128.clear_bit(mut s: Set128, idx: u64) {
+    let _ = s.inner.clear(idx)
+}
+
+pub fn Set128.set_bit(mut s: Set128, idx: u64) {
+    let _ = s.inner.set(idx)
+}
+
+pub fn is_printable_ascii(s: [u8]) -> bool {
+    for c in s {
+        if (c < ASCII_FIRST || c >= 0x7Fu8) { return false }
+    }
+    true
+}
+
+pub fn ascii_char_set(s: [u8]) -> Set128 {
+    let m = Set128.empty()
+    for c in s {
+        m.set_bit((c - ASCII_FIRST).to_u64())
+    }
+    m
+}
+
+@derive(Copy)
+pub struct FontTables {
+    pub gsub: [u8]
+    pub gpos: [u8]
+    pub gdef: [u8]
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShaperLimits {
+    pub reads: u64
+    pub patterns: u64
+    pub sets: u64
+    pub char_cost: u64
+    pub tables_bytes: u64
+}
+
+pub fn ShaperLimits.default() -> ShaperLimits {
+    ShaperLimits {
+        reads: DEFAULT_SHAPER_READS
+        patterns: 1 << 12
+        sets: 1 << 14
+        char_cost: 1 << 12
+        tables_bytes: DEFAULT_SHAPER_TABLES_BYTES
+    }
+}
+
+pub fn ShaperLimits.tables_fit(limits: ShaperLimits, sizes: [u64]) -> bool {
+    let total: u64 = 0
+    for n in sizes {
+        total = std.u64.saturating_add(total, n)
+    }
+    total <= limits.tables_bytes
+}
+
+@derive(Copy, Eq, Default, Show)
+pub struct ShaperStats {
+    pub reads: u64
+    pub patterns: u64
+    pub sets: u64
+    pub scratch_peak: u64
+    pub char_cost: u64
+}
+
+@derive(Copy, Eq)
+priv struct PatternRec {
+    skip: Set128
+    at: u32
+    back: u32
+    input: u32
+    ahead: u32
+    ch: u8
+    kern: bool
+}
+
+/// Owned plan describing what OpenType lookups could touch printable ASCII text.
+pub struct AsciiPlan {
+    pub always: Set128
+    pub single: Set128
+    pub singles_inert: bool
+    pat_starts: [u32; 96]
+    patterns: Vec<PatternRec>
+    set_store: Vec<Set128>
+    pub kerns: bool
+}
+
+priv fn pat_matches_at(p: PatternRec, sets: [Set128], s: [u8], i: u64) -> bool {
+    let nb = p.back.to_u64()
+    let ni = p.input.to_u64()
+    let na = p.ahead.to_u64()
+    if (i < nb || s.len() - i < ni + na) { return false }
+    let at = p.at.to_u64()
+    for k in 0u64..nb {
+        if (!sets[at + k].has_char(s[i - 1 - k])) { return false }
+    }
+    let in_at = at + nb
+    for k in 0u64..ni {
+        if (!sets[in_at + k].has_char(s[i + k])) { return false }
+    }
+    let ah_at = in_at + ni
+    for k in 0u64..na {
+        if (!sets[ah_at + k].has_char(s[i + ni + k])) { return false }
+    }
+    true
+}
+
+pub fn AsciiPlan.blocked(p: AsciiPlan) -> Set128 {
+    if (p.singles_inert) { p.always } else { Set128.union(p.always, p.single) }
+}
+
+pub fn AsciiPlan.inert(p: AsciiPlan, s: [u8]) -> bool {
+    let mask = ascii_char_set(s)
+    if (Set128.intersects(mask, p.blocked())) { return false }
+    let sets = p.set_store.view_of()
+    for i in 0u64..s.len() {
+        let ci = (s[i] - ASCII_FIRST).to_u64()
+        let lo = p.pat_starts[ci].to_u64()
+        let hi = p.pat_starts[ci + 1].to_u64()
+        let pi = lo
+        while (pi < hi) {
+            let pat = p.patterns[pi]
+            if (Set128.intersects(pat.skip, mask) || pat_matches_at(pat, sets, s, i)) {
+                return false
+            }
+            pi += 1
+        }
+    }
+    true
+}
+
+pub fn AsciiPlan.kern_only(p: AsciiPlan, s: [u8]) -> bool {
+    let mask = ascii_char_set(s)
+    if (Set128.intersects(mask, p.blocked())) { return false }
+    let sets = p.set_store.view_of()
+    for i in 0u64..s.len() {
+        let ci = (s[i] - ASCII_FIRST).to_u64()
+        let lo = p.pat_starts[ci].to_u64()
+        let hi = p.pat_starts[ci + 1].to_u64()
+        let pi = lo
+        while (pi < hi) {
+            let pat = p.patterns[pi]
+            if (!pat.kern && (Set128.intersects(pat.skip, mask) || pat_matches_at(pat, sets, s, i))) {
+                return false
+            }
+            pi += 1
+        }
+    }
+    true
+}
+
+pub fn AsciiPlan.kern_seconds(p: AsciiPlan, c: u8) -> Set128 {
+    let m = Set128.empty()
+    let ci = (c - ASCII_FIRST).to_u64()
+    let lo = p.pat_starts[ci].to_u64()
+    let hi = p.pat_starts[ci + 1].to_u64()
+    let pi = lo
+    while (pi < hi) {
+        let pat = p.patterns[pi]
+        if (pat.kern) {
+            m = Set128.union(m, p.set_store[(pat.at + pat.back + 1).to_u64()])
+        }
+        pi += 1
+    }
+    m
+}
+
+pub struct ShaperProbe {
+    pub chars: Vec<u8>
+    pub ends: Vec<u8>
+}
+
+pub fn AsciiPlan.probe(p: AsciiPlan) -> ShaperProbe {
+    let chars: Vec<u8> = []
+    let ends: Vec<u8> = []
+    let start: u64 = 0
+    for i in 0u64..ASCII_COUNT {
+        let c = (ASCII_FIRST.to_u64() + i).to_u8()
+        let one: [u8; 1] = [c]
+        if (!p.inert(one)) { continue }
+        chars.push(c)
+        let n = chars.len()
+        if (n - 1 > start && !p.inert(chars.view_of()[start..n])) {
+            ends.push((n - 1).to_u8())
+            start = n - 1
+        }
+    }
+    if (chars.len() > start) {
+        ends.push(chars.len().to_u8())
+    }
+    ShaperProbe { chars: chars, ends: ends }
+}
+
+const OFF_BY_DEFAULT_TAGS: [u32; 63] = [
+    0x61616C74, 0x61667263, 0x63327063, 0x63327363, 0x63617365, 0x63706374, 0x63737768, 0x646C6967,
+    0x646E6F6D, 0x65787074, 0x66726163, 0x66776964, 0x68616C74, 0x68697374, 0x686B6E61, 0x686C6967,
+    0x686E676C, 0x686F6A6F, 0x68776964, 0x6974616C, 0x6A703034, 0x6A703738, 0x6A703833, 0x6A703930,
+    0x6C6E756D, 0x6D67726B, 0x6E616C74, 0x6E6C636B, 0x6E756D72, 0x6F6E756D, 0x6F72646E, 0x6F726E6D,
+    0x70616C74, 0x70636170, 0x706B6E61, 0x706E756D, 0x70776964, 0x71776964, 0x72756279, 0x73616C74,
+    0x73696E66, 0x736D6370, 0x736D706C, 0x73737479, 0x73756273, 0x73757073, 0x73777368, 0x7469746C,
+    0x746E616D, 0x746E756D, 0x74726164, 0x74776964, 0x756E6963, 0x76616C74, 0x76657274, 0x7668616C,
+    0x766B6E61, 0x766B726E, 0x7670616C, 0x76727432, 0x76727472, 0x7A65726F, 0x00000000
+]
+
+pub fn tag_be(b: [u8]) -> u32 {
+    (b[0].to_u32() << 24) | (b[1].to_u32() << 16) | (b[2].to_u32() << 8) | b[3].to_u32()
+}
+
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= 0x30u8 && c <= 0x39u8
+}
+
+/// Whether an OpenType feature tag is considered applied by default for horizontal text.
+pub fn applied_tag(tag: [u8]) -> bool {
+    let t0 = tag[0]
+    let t1 = tag[1]
+    let t2 = tag[2]
+    let t3 = tag[3]
+    if (((t0 == 0x63u8 && t1 == 0x76u8) || (t0 == 0x73u8 && t1 == 0x73u8)) && is_ascii_digit(t2) && is_ascii_digit(t3)) {
+        let n = (t2 - 0x30u8) * 10u8 + (t3 - 0x30u8)
+        if (t0 == 0x63u8 && n >= 1u8) { return false }
+        if (t0 == 0x73u8 && n >= 1u8 && n <= 20u8) { return false }
+    }
+    let val = tag_be(tag)
+    for i in 0u64..62 {
+        if (OFF_BY_DEFAULT_TAGS[i] == val) { return false }
+    }
+    true
+}
+
+priv fn rd_u16(b: [u8], off: u64, mut reads: u64, max_reads: u64) -> u16 fails { ShaperError } {
+    reads += 1
+    if (reads > max_reads || off > b.len() || b.len() - off < 2) { fail .Unsupported }
+    (b[off].to_u16() << 8) | b[off + 1].to_u16()
+}
+
+priv fn rd_u32(b: [u8], off: u64, mut reads: u64, max_reads: u64) -> u32 fails { ShaperError } {
+    reads += 1
+    if (reads > max_reads || off > b.len() || b.len() - off < 4) { fail .Unsupported }
+    (b[off].to_u32() << 24) | (b[off + 1].to_u32() << 16) | (b[off + 2].to_u32() << 8) | b[off + 3].to_u32()
+}
+
+priv fn rd_check(b: [u8], off: u64, n: u64, mut reads: u64, max_reads: u64) fails { ShaperError } {
+    reads += 1
+    if (reads > max_reads || off > b.len() || b.len() - off < n) { fail .Unsupported }
+}
+
+priv struct PlanBuilder {
+    glyphs: [u16; 95]
+    limits: ShaperLimits
+    stats: ShaperStats
+    always: Set128
+    single: Set128
+    by_glyph: [u16; 95]
+    by_glyph_set: [Set128; 95]
+    distinct: u64
+    recs: Vec<PatternRec>
+    sets: Vec<Set128>
+    scratch: Vec<Set128>
+    cost: [u64; 95]
+    cls: [u16; 95]
+    attach: [u16; 95]
+    has_class_def: bool
+    mark_sets_off: u64
+}
+
+priv fn pb_lower_bound(b: PlanBuilder, g: u16) -> u64 {
+    let lo: u64 = 0
+    let hi = b.distinct
+    while (lo < hi) {
+        let mid = (lo + hi) / 2
+        if (b.by_glyph[mid] < g) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn pb_glyph_set(b: PlanBuilder, g: u16) -> Set128 {
+    let i = pb_lower_bound(b, g)
+    if (i < b.distinct && b.by_glyph[i] == g) { b.by_glyph_set[i] } else { Set128.empty() }
+}
+
+priv fn pb_index_glyphs(mut b: PlanBuilder) {
+    let order: Vec<u16> = Vec.with_capacity(ASCII_COUNT)
+    for i in 0u64..ASCII_COUNT {
+        let g = b.glyphs[i]
+        if (g != 0) { order.push(g) }
+    }
+    order.sort()
+    b.distinct = 0
+    for g in order {
+        if (b.distinct == 0 || b.by_glyph[b.distinct - 1] != g) {
+            b.by_glyph[b.distinct] = g
+            b.by_glyph_set[b.distinct] = Set128.empty()
+            b.distinct += 1
+        }
+    }
+    for ci in 0u64..ASCII_COUNT {
+        let g = b.glyphs[ci]
+        if (g != 0) {
+            let idx = pb_lower_bound(b, g)
+            b.by_glyph_set[idx].set_bit(ci)
+        }
+    }
+}
+
+priv fn pb_cov_set(mut b: PlanBuilder, bytes: [u8], off: u64) -> Set128 fails { ShaperError } {
+    let m = Set128.empty()
+    let fmt = rd_u16(bytes, off, mut b.stats.reads, b.limits.reads)?
+    if (fmt == 1u16) {
+        let n = rd_u16(bytes, off + 2, mut b.stats.reads, b.limits.reads)?.to_u64()
+        for k in 0u64..n {
+            let g = rd_u16(bytes, off + 4 + 2 * k, mut b.stats.reads, b.limits.reads)?
+            m = Set128.union(m, pb_glyph_set(b, g))
+        }
+    } else if (fmt == 2u16) {
+        let n = rd_u16(bytes, off + 2, mut b.stats.reads, b.limits.reads)?.to_u64()
+        for k in 0u64..n {
+            let rec = off + 4 + 6 * k
+            let lo = rd_u16(bytes, rec, mut b.stats.reads, b.limits.reads)?
+            let hi = rd_u16(bytes, rec + 2, mut b.stats.reads, b.limits.reads)?
+            let _ = rd_u16(bytes, rec + 4, mut b.stats.reads, b.limits.reads)?
+            if (hi < lo) { fail .Unsupported }
+            let i = pb_lower_bound(b, lo)
+            while (i < b.distinct && b.by_glyph[i] <= hi) {
+                m = Set128.union(m, b.by_glyph_set[i])
+                i += 1
+            }
+        }
+    } else {
+        fail .Unsupported
+    }
+    m
+}
+
+priv fn pb_classes(mut b: PlanBuilder, bytes: [u8], off: u64) -> [u16; 95] fails { ShaperError } {
+    let out: [u16; 95] = [0u16; 95]
+    let seen = Set128.empty()
+    let fmt = rd_u16(bytes, off, mut b.stats.reads, b.limits.reads)?
+    if (fmt == 1u16) {
+        let start = rd_u16(bytes, off + 2, mut b.stats.reads, b.limits.reads)?.to_u32()
+        let n = rd_u16(bytes, off + 4, mut b.stats.reads, b.limits.reads)?.to_u32()
+        for ci in 0u64..ASCII_COUNT {
+            let cg = b.glyphs[ci].to_u32()
+            if (cg != 0 && cg >= start && cg - start < n) {
+                out[ci] = rd_u16(bytes, off + 6 + 2 * (cg - start).to_u64(), mut b.stats.reads, b.limits.reads)?
+            }
+        }
+    } else if (fmt == 2u16) {
+        let n = rd_u16(bytes, off + 2, mut b.stats.reads, b.limits.reads)?.to_u64()
+        let prev_hi: u32 = 0
+        for k in 0u64..n {
+            let rec = off + 4 + 6 * k
+            let lo = rd_u16(bytes, rec, mut b.stats.reads, b.limits.reads)?
+            let hi = rd_u16(bytes, rec + 2, mut b.stats.reads, b.limits.reads)?
+            let v = rd_u16(bytes, rec + 4, mut b.stats.reads, b.limits.reads)?
+            if (hi < lo) { fail .Unsupported }
+            if (k != 0 && lo.to_u32() <= prev_hi) { fail .Unsupported }
+            prev_hi = hi.to_u32()
+            let i = pb_lower_bound(b, lo)
+            while (i < b.distinct && b.by_glyph[i] <= hi) {
+                let chars = b.by_glyph_set[i]
+                while chars.next_bit() is .Some(ci) {
+                    if (seen.has_bit(ci) && out[ci] != v) { fail .Unsupported }
+                    seen.set_bit(ci)
+                    out[ci] = v
+                    chars.clear_bit(ci)
+                }
+                i += 1
+            }
+        }
+    } else {
+        fail .Unsupported
+    }
+    out
+}
+
+priv fn class_set_of(cls: [u16; 95], k: u16) -> Set128 {
+    let m = Set128.empty()
+    for i in 0u64..ASCII_COUNT {
+        if (cls[i] == k) { m.set_bit(i) }
+    }
+    m
+}
+
+priv fn pb_gdef(mut b: PlanBuilder, gdef: [u8]) fails { ShaperError } {
+    if (gdef.len() == 0) { return }
+    let major = rd_u16(gdef, 0, mut b.stats.reads, b.limits.reads)?
+    let minor = rd_u16(gdef, 2, mut b.stats.reads, b.limits.reads)?
+    if (major != 1u16) { fail .Unsupported }
+    let class_off = rd_u16(gdef, 4, mut b.stats.reads, b.limits.reads)?.to_u64()
+    if (class_off != 0) {
+        b.cls = pb_classes(mut b, gdef, class_off)?
+        b.has_class_def = true
+    }
+    let attach_off = rd_u16(gdef, 10, mut b.stats.reads, b.limits.reads)?.to_u64()
+    if (attach_off != 0) {
+        b.attach = pb_classes(mut b, gdef, attach_off)?
+    }
+    if (minor >= 2u16) {
+        let sets_off = rd_u16(gdef, 12, mut b.stats.reads, b.limits.reads)?.to_u64()
+        if (sets_off != 0) {
+            b.mark_sets_off = sets_off
+            if (rd_u16(gdef, sets_off, mut b.stats.reads, b.limits.reads)? != 1u16) { fail .Unsupported }
+        }
+    }
+}
+
+priv fn pb_skipped(mut b: PlanBuilder, gdef: [u8], flag: u16, mark_set: u16) -> Set128 fails { ShaperError } {
+    let m = Set128.empty()
+    let has_filter = (flag & 0x10u16) != 0
+    let filter_set = Set128.empty()
+    if (has_filter && b.mark_sets_off != 0) {
+        let n = rd_u16(gdef, b.mark_sets_off + 2, mut b.stats.reads, b.limits.reads)?
+        if (mark_set >= n) { fail .Unsupported }
+        let off = b.mark_sets_off + rd_u32(gdef, b.mark_sets_off + 4 + 4 * mark_set.to_u64(), mut b.stats.reads, b.limits.reads)?.to_u64()
+        filter_set = pb_cov_set(mut b, gdef, off)?
+    }
+    let attach_cls = flag >> 8
+    for i in 0u64..ASCII_COUNT {
+        let c = b.cls[i]
+        // Fixed over Zig: treat missing GlyphClassDef (class_off == 0) conservatively just like ascii_gsub.zig.
+        if ((flag & 0x02u16) != 0 && (c == 1u16 || !b.has_class_def)) {
+            m.set_bit(i)
+        }
+        if ((flag & 0x04u16) != 0 && (c == 2u16 || !b.has_class_def)) {
+            m.set_bit(i)
+        }
+        if (c == 3u16 || (!b.has_class_def && (flag & 0xFF18u16) != 0)) {
+            if ((flag & 0x08u16) != 0) { m.set_bit(i) }
+            if (has_filter && !filter_set.has_bit(i)) { m.set_bit(i) }
+            if (attach_cls != 0 && b.attach[i] != attach_cls) { m.set_bit(i) }
+        }
+    }
+    m
+}
+
+priv fn pb_push_scratch(mut b: PlanBuilder, s: Set128) fails { ShaperError } {
+    let lim = if (b.limits.sets < std.u64.MAX) { b.limits.sets + 1 } else { b.limits.sets }
+    let cap = if (lim < b.limits.char_cost) { lim } else { b.limits.char_cost }
+    if (b.scratch.len() + 1 >= cap) { fail .Unsupported }
+    b.scratch.push(s)
+    if (b.scratch.len() > b.stats.scratch_peak) {
+        b.stats.scratch_peak = b.scratch.len()
+    }
+}
+
+priv fn pb_keep(mut b: PlanBuilder, chars: Set128, nb: u64, ni: u64, na: u64, skip: Set128, kern: bool) fails { ShaperError } {
+    let len = nb + ni + na
+    if (chars.is_empty()) { return }
+    let n = chars.count_ones()
+    if (len > b.limits.sets - b.stats.sets || n > b.limits.patterns - b.stats.patterns) {
+        fail .Unsupported
+    }
+    let tmp = chars
+    while tmp.next_bit() is .Some(ci) {
+        if (1 + len > b.limits.char_cost - b.cost[ci]) { fail .Unsupported }
+        tmp.clear_bit(ci)
+    }
+    let at = b.sets.len().to_u32()
+    for s in b.scratch { b.sets.push(s) }
+    b.stats.sets += len
+    b.stats.patterns += n
+    let tmp2 = chars
+    while tmp2.next_bit() is .Some(ci) {
+        b.cost[ci] += 1 + len
+        if (b.cost[ci] > b.stats.char_cost) { b.stats.char_cost = b.cost[ci] }
+        b.recs.push(PatternRec {
+            skip: skip
+            at: at
+            back: nb.to_u32()
+            input: ni.to_u32()
+            ahead: na.to_u32()
+            ch: (ASCII_FIRST.to_u64() + ci).to_u8()
+            kern: kern
+        })
+        tmp2.clear_bit(ci)
+    }
+}
+
+priv fn pb_sequence(mut b: PlanBuilder, bytes: [u8], at: u64, n: u64, cls_opt: Option<[u16; 95]>) -> bool fails { ShaperError } {
+    rd_check(bytes, at, 2 * n, mut b.stats.reads, b.limits.reads)?
+    for k in 0u64..n {
+        let v = rd_u16(bytes, at + 2 * k, mut b.stats.reads, b.limits.reads)?
+        let s = match cls_opt {
+            .Some(cd) => class_set_of(cd, v)
+            .None => pb_glyph_set(b, v)
+        }
+        if (s.is_empty()) { return false }
+        pb_push_scratch(mut b, s)?
+    }
+    true
+}
+
+priv fn pb_coverages(mut b: PlanBuilder, bytes: [u8], base: u64, at: u64, n: u64) -> bool fails { ShaperError } {
+    rd_check(bytes, at, 2 * n, mut b.stats.reads, b.limits.reads)?
+    for k in 0u64..n {
+        let off = base + rd_u16(bytes, at + 2 * k, mut b.stats.reads, b.limits.reads)?.to_u64()
+        let s = pb_cov_set(mut b, bytes, off)?
+        if (s.is_empty()) { return false }
+        pb_push_scratch(mut b, s)?
+    }
+    true
+}
+
+priv fn pb_ligatures(mut b: PlanBuilder, bytes: [u8], st: u64, skip: Set128) fails { ShaperError } {
+    if (rd_u16(bytes, st, mut b.stats.reads, b.limits.reads)? != 1u16) { fail .Unsupported }
+    let cov_off = st + rd_u16(bytes, st + 2, mut b.stats.reads, b.limits.reads)?.to_u64()
+    let nsets = rd_u16(bytes, st + 4, mut b.stats.reads, b.limits.reads)?.to_u64()
+    let entries = pb_cov_entries(mut b, bytes, cov_off)?
+    for ent in entries {
+        let idx = ent.1
+        if (idx >= nsets) { fail .Unsupported }
+        let set_off = st + rd_u16(bytes, st + 6 + 2 * idx, mut b.stats.reads, b.limits.reads)?.to_u64()
+        let nlig = rd_u16(bytes, set_off, mut b.stats.reads, b.limits.reads)?.to_u64()
+        for k in 0u64..nlig {
+            let lig = set_off + rd_u16(bytes, set_off + 2 + 2 * k, mut b.stats.reads, b.limits.reads)?.to_u64()
+            let comps = rd_u16(bytes, lig + 2, mut b.stats.reads, b.limits.reads)?.to_u64()
+            if (comps == 0) { fail .Unsupported }
+            b.scratch.clear()
+            pb_push_scratch(mut b, ent.0)?
+            if (pb_sequence(mut b, bytes, lig + 4, comps - 1, .None)?) {
+                pb_keep(mut b, ent.0, 0, comps, 0, skip, false)?
+            }
+        }
+    }
+}
+
+priv fn pb_cov_entries(mut b: PlanBuilder, bytes: [u8], off: u64) -> Vec<(Set128, u64)> fails { ShaperError } {
+    let out: Vec<(Set128, u64)> = []
+    let fmt = rd_u16(bytes, off, mut b.stats.reads, b.limits.reads)?
+    if (fmt == 1u16) {
+        let n = rd_u16(bytes, off + 2, mut b.stats.reads, b.limits.reads)?.to_u64()
+        for k in 0u64..n {
+            let g = rd_u16(bytes, off + 4 + 2 * k, mut b.stats.reads, b.limits.reads)?
+            let chars = pb_glyph_set(b, g)
+            if (!chars.is_empty()) { out.push((chars, k)) }
+        }
+    } else if (fmt == 2u16) {
+        let n = rd_u16(bytes, off + 2, mut b.stats.reads, b.limits.reads)?.to_u64()
+        for k in 0u64..n {
+            let rec = off + 4 + 6 * k
+            let lo = rd_u16(bytes, rec, mut b.stats.reads, b.limits.reads)?
+            let hi = rd_u16(bytes, rec + 2, mut b.stats.reads, b.limits.reads)?
+            let start_idx = rd_u16(bytes, rec + 4, mut b.stats.reads, b.limits.reads)?.to_u64()
+            if (hi < lo) { fail .Unsupported }
+            let i = pb_lower_bound(b, lo)
+            while (i < b.distinct && b.by_glyph[i] <= hi) {
+                out.push((b.by_glyph_set[i], start_idx + (b.by_glyph[i] - lo).to_u64()))
+                i += 1
+            }
+        }
+    } else {
+        fail .Unsupported
+    }
+    out
+}
+
+priv fn pb_class_def_at(mut b: PlanBuilder, bytes: [u8], st: u64, at: u64) -> [u16; 95] fails { ShaperError } {
+    let off = rd_u16(bytes, at, mut b.stats.reads, b.limits.reads)?.to_u64()
+    if (off == 0) { return [0u16; 95] }
+    pb_classes(mut b, bytes, st + off)?
+}
+
+priv fn pb_rule_set(
+    mut b: PlanBuilder
+    bytes: [u8]
+    set_off: u64
+    chain: bool
+    chars: Set128
+    back_cls: Option<[u16; 95]>
+    in_cls: Option<[u16; 95]>
+    ahead_cls: Option<[u16; 95]>
+    skip: Set128
+) fails { ShaperError } {
+    let nrules = rd_u16(bytes, set_off, mut b.stats.reads, b.limits.reads)?.to_u64()
+    for k in 0u64..nrules {
+        b.scratch.clear()
+        let at = set_off + rd_u16(bytes, set_off + 2 + 2 * k, mut b.stats.reads, b.limits.reads)?.to_u64()
+        let nb: u64 = 0
+        if (chain) {
+            nb = rd_u16(bytes, at, mut b.stats.reads, b.limits.reads)?.to_u64()
+            if (!pb_sequence(mut b, bytes, at + 2, nb, back_cls)?) { continue }
+            at += 2 + 2 * nb
+        }
+        let ni = rd_u16(bytes, at, mut b.stats.reads, b.limits.reads)?.to_u64()
+        if (ni == 0) { fail .Unsupported }
+        pb_push_scratch(mut b, chars)?
+        let seq_at = if (chain) { at + 2 } else { at + 4 }
+        if (!pb_sequence(mut b, bytes, seq_at, ni - 1, in_cls)?) { continue }
+        let na: u64 = 0
+        if (chain) {
+            let la = seq_at + 2 * (ni - 1)
+            na = rd_u16(bytes, la, mut b.stats.reads, b.limits.reads)?.to_u64()
+            if (!pb_sequence(mut b, bytes, la + 2, na, ahead_cls)?) { continue }
+        }
+        pb_keep(mut b, chars, nb, ni, na, skip, false)?
+    }
+}
+
+priv fn pb_context(mut b: PlanBuilder, bytes: [u8], st: u64, chain: bool, skip: Set128) fails { ShaperError } {
+    let fmt = rd_u16(bytes, st, mut b.stats.reads, b.limits.reads)?
+    if (fmt == 1u16) {
+        let cov_off = st + rd_u16(bytes, st + 2, mut b.stats.reads, b.limits.reads)?.to_u64()
+        let nsets = rd_u16(bytes, st + 4, mut b.stats.reads, b.limits.reads)?.to_u64()
+        let entries = pb_cov_entries(mut b, bytes, cov_off)?
+        for ent in entries {
+            if (ent.1 >= nsets) { fail .Unsupported }
+            let set_off = rd_u16(bytes, st + 6 + 2 * ent.1, mut b.stats.reads, b.limits.reads)?.to_u64()
+            if (set_off == 0) { continue }
+            pb_rule_set(mut b, bytes, st + set_off, chain, ent.0, .None, .None, .None, skip)?
+        }
+    } else if (fmt == 2u16) {
+        let cov = pb_cov_set(mut b, bytes, st + rd_u16(bytes, st + 2, mut b.stats.reads, b.limits.reads)?.to_u64())?
+        let back_cls: [u16; 95] = [0u16; 95]
+        let in_cls: [u16; 95] = [0u16; 95]
+        let ahead_cls: [u16; 95] = [0u16; 95]
+        let sets_at: u64 = 0
+        if (chain) {
+            back_cls = pb_class_def_at(mut b, bytes, st, st + 4)?
+            in_cls = pb_class_def_at(mut b, bytes, st, st + 6)?
+            ahead_cls = pb_class_def_at(mut b, bytes, st, st + 8)?
+            sets_at = st + 10
+        } else {
+            in_cls = pb_class_def_at(mut b, bytes, st, st + 4)?
+            sets_at = st + 6
+        }
+        let nsets = rd_u16(bytes, sets_at, mut b.stats.reads, b.limits.reads)?.to_u64()
+        let rest = cov
+        while rest.next_bit() is .Some(ci) {
+            let k = in_cls[ci]
+            let chars = Set128.intersection(cov, class_set_of(in_cls, k))
+            rest = Set128.difference(rest, chars)
+            if (k.to_u64() >= nsets) { continue }
+            let set_off = rd_u16(bytes, sets_at + 2 + 2 * k.to_u64(), mut b.stats.reads, b.limits.reads)?.to_u64()
+            if (set_off == 0) { continue }
+            pb_rule_set(mut b, bytes, st + set_off, chain, chars, .Some(back_cls), .Some(in_cls), .Some(ahead_cls), skip)?
+        }
+    } else if (fmt == 3u16) {
+        b.scratch.clear()
+        if (chain) {
+            let nb = rd_u16(bytes, st + 2, mut b.stats.reads, b.limits.reads)?.to_u64()
+            let in_at = st + 4 + 2 * nb
+            let ni = rd_u16(bytes, in_at, mut b.stats.reads, b.limits.reads)?.to_u64()
+            let ah_at = in_at + 2 + 2 * ni
+            let na = rd_u16(bytes, ah_at, mut b.stats.reads, b.limits.reads)?.to_u64()
+            if (ni == 0) { fail .Unsupported }
+            if (!pb_coverages(mut b, bytes, st, st + 4, nb)?) { return }
+            if (!pb_coverages(mut b, bytes, st, in_at + 2, ni)?) { return }
+            if (!pb_coverages(mut b, bytes, st, ah_at + 2, na)?) { return }
+            let first_in = b.scratch[nb]
+            pb_keep(mut b, first_in, nb, ni, na, skip, false)?
+        } else {
+            let ni = rd_u16(bytes, st + 2, mut b.stats.reads, b.limits.reads)?.to_u64()
+            if (ni == 0) { fail .Unsupported }
+            if (!pb_coverages(mut b, bytes, st, st + 6, ni)?) { return }
+            let first_in = b.scratch[0]
+            pb_keep(mut b, first_in, 0, ni, 0, skip, false)?
+        }
+    } else {
+        fail .Unsupported
+    }
+}
+
+priv fn pb_reverse_chain(mut b: PlanBuilder, bytes: [u8], st: u64, skip: Set128) fails { ShaperError } {
+    if (rd_u16(bytes, st, mut b.stats.reads, b.limits.reads)? != 1u16) { fail .Unsupported }
+    let input = pb_cov_set(mut b, bytes, st + rd_u16(bytes, st + 2, mut b.stats.reads, b.limits.reads)?.to_u64())?
+    let nb = rd_u16(bytes, st + 4, mut b.stats.reads, b.limits.reads)?.to_u64()
+    let na_at = st + 6 + 2 * nb
+    let na = rd_u16(bytes, na_at, mut b.stats.reads, b.limits.reads)?.to_u64()
+    if (input.is_empty()) { return }
+    b.scratch.clear()
+    if (!pb_coverages(mut b, bytes, st, st + 6, nb)?) { return }
+    pb_push_scratch(mut b, input)?
+    if (!pb_coverages(mut b, bytes, st, na_at + 2, na)?) { return }
+    pb_keep(mut b, input, nb, 1, na, skip, false)?
+}
+
+priv fn value_size(format: u16) -> u64 fails { ShaperError } {
+    if ((format & 0xFF00u16) != 0) { fail .Unsupported }
+    2 * std.u32.popcount(format.to_u32()).to_u64()
+}
+
+priv fn value_non_zero(mut b: PlanBuilder, bytes: [u8], at: u64, format: u16) -> bool fails { ShaperError } {
+    let sz = value_size(format)?
+    rd_check(bytes, at, sz, mut b.stats.reads, b.limits.reads)?
+    for k in 0u64..sz {
+        if (bytes[at + k] != 0) { return true }
+    }
+    false
+}
+
+priv fn kern_formats(vf1: u16, vf2: u16) -> bool {
+    vf2 == 0 && (vf1 & ~(0x0004u16 | 0x0040u16)) == 0
+}
+
+priv fn pb_single_pos(mut b: PlanBuilder, bytes: [u8], st: u64) fails { ShaperError } {
+    let fmt = rd_u16(bytes, st, mut b.stats.reads, b.limits.reads)?
+    let vf = rd_u16(bytes, st + 4, mut b.stats.reads, b.limits.reads)?
+    let cov_off = st + rd_u16(bytes, st + 2, mut b.stats.reads, b.limits.reads)?.to_u64()
+    if (fmt == 1u16) {
+        if (value_non_zero(mut b, bytes, st + 6, vf)?) {
+            let cs = pb_cov_set(mut b, bytes, cov_off)?
+            b.single = Set128.union(b.single, cs)
+        }
+    } else if (fmt == 2u16) {
+        let n = rd_u16(bytes, st + 6, mut b.stats.reads, b.limits.reads)?.to_u64()
+        let sz = value_size(vf)?
+        let entries = pb_cov_entries(mut b, bytes, cov_off)?
+        for ent in entries {
+            if (ent.1 >= n) { fail .Unsupported }
+            if (value_non_zero(mut b, bytes, st + 8 + sz * ent.1, vf)?) {
+                b.single = Set128.union(b.single, ent.0)
+            }
+        }
+    } else {
+        fail .Unsupported
+    }
+}
+
+priv fn pb_pair_keep(mut b: PlanBuilder, chars: Set128, second: Set128, skip: Set128, kern: bool) fails { ShaperError } {
+    if (second.is_empty()) { return }
+    b.scratch.clear()
+    pb_push_scratch(mut b, chars)?
+    pb_push_scratch(mut b, second)?
+    pb_keep(mut b, chars, 0, 2, 0, skip, kern && skip.is_empty())?
+}
+
+priv fn pb_pair_pos(mut b: PlanBuilder, bytes: [u8], st: u64, skip: Set128) fails { ShaperError } {
+    let fmt = rd_u16(bytes, st, mut b.stats.reads, b.limits.reads)?
+    let vf1 = rd_u16(bytes, st + 4, mut b.stats.reads, b.limits.reads)?
+    let vf2 = rd_u16(bytes, st + 6, mut b.stats.reads, b.limits.reads)?
+    let s1 = value_size(vf1)?
+    let s2 = value_size(vf2)?
+    let cov_off = st + rd_u16(bytes, st + 2, mut b.stats.reads, b.limits.reads)?.to_u64()
+    let is_kern = kern_formats(vf1, vf2)
+    if (fmt == 1u16) {
+        let nsets = rd_u16(bytes, st + 8, mut b.stats.reads, b.limits.reads)?.to_u64()
+        let entries = pb_cov_entries(mut b, bytes, cov_off)?
+        for ent in entries {
+            if (ent.1 >= nsets) { fail .Unsupported }
+            let set_off = st + rd_u16(bytes, st + 10 + 2 * ent.1, mut b.stats.reads, b.limits.reads)?.to_u64()
+            let n = rd_u16(bytes, set_off, mut b.stats.reads, b.limits.reads)?.to_u64()
+            let rec_sz = 2 + s1 + s2
+            let second = Set128.empty()
+            for k in 0u64..n {
+                let rec = set_off + 2 + rec_sz * k
+                let g = rd_u16(bytes, rec, mut b.stats.reads, b.limits.reads)?
+                let nz1 = value_non_zero(mut b, bytes, rec + 2, vf1)?
+                let nz2 = value_non_zero(mut b, bytes, rec + 2 + s1, vf2)?
+                if (!nz1 && !nz2) { continue }
+                second = Set128.union(second, pb_glyph_set(b, g))
+            }
+            pb_pair_keep(mut b, ent.0, second, skip, is_kern)?
+        }
+    } else if (fmt == 2u16) {
+        let covset = pb_cov_set(mut b, bytes, cov_off)?
+        let cls1 = pb_class_def_at(mut b, bytes, st, st + 8)?
+        let cls2 = pb_class_def_at(mut b, bytes, st, st + 10)?
+        let n1 = rd_u16(bytes, st + 12, mut b.stats.reads, b.limits.reads)?.to_u64()
+        let n2 = rd_u16(bytes, st + 14, mut b.stats.reads, b.limits.reads)?.to_u64()
+        let rec_sz = s1 + s2
+        let rest = covset
+        while rest.next_bit() is .Some(ci) {
+            let k1 = cls1[ci]
+            let chars = Set128.intersection(covset, class_set_of(cls1, k1))
+            rest = Set128.difference(rest, chars)
+            if (k1.to_u64() >= n1) { fail .Unsupported }
+            let second = Set128.empty()
+            for k2 in 0u64..n2 {
+                let rec = st + 16 + rec_sz * (k1.to_u64() * n2 + k2)
+                let nz1 = value_non_zero(mut b, bytes, rec, vf1)?
+                let nz2 = value_non_zero(mut b, bytes, rec + s1, vf2)?
+                if (!nz1 && !nz2) { continue }
+                second = Set128.union(second, class_set_of(cls2, k2.to_u16()))
+            }
+            pb_pair_keep(mut b, chars, second, skip, is_kern)?
+        }
+    } else {
+        fail .Unsupported
+    }
+}
+
+priv fn pb_subtable(mut b: PlanBuilder, bytes: [u8], st: u64, t: u16, is_gpos: bool, skip: Set128) fails { ShaperError } {
+    if (!is_gpos) {
+        if (t == 1u16 || t == 2u16 || t == 3u16) {
+            let cov = st + rd_u16(bytes, st + 2, mut b.stats.reads, b.limits.reads)?.to_u64()
+            b.single = Set128.union(b.single, pb_cov_set(mut b, bytes, cov)?)
+        } else if (t == 4u16) {
+            pb_ligatures(mut b, bytes, st, skip)?
+        } else if (t == 5u16) {
+            pb_context(mut b, bytes, st, false, skip)?
+        } else if (t == 6u16) {
+            pb_context(mut b, bytes, st, true, skip)?
+        } else if (t == 8u16) {
+            pb_reverse_chain(mut b, bytes, st, skip)?
+        } else {
+            fail .Unsupported
+        }
+    } else {
+        if (t == 1u16) {
+            pb_single_pos(mut b, bytes, st)?
+        } else if (t == 2u16) {
+            pb_pair_pos(mut b, bytes, st, skip)?
+        } else if (t >= 3u16 && t <= 6u16) {
+            let cov = st + rd_u16(bytes, st + 2, mut b.stats.reads, b.limits.reads)?.to_u64()
+            b.always = Set128.union(b.always, pb_cov_set(mut b, bytes, cov)?)
+        } else if (t == 7u16) {
+            pb_context(mut b, bytes, st, false, skip)?
+        } else if (t == 8u16) {
+            pb_context(mut b, bytes, st, true, skip)?
+        } else {
+            fail .Unsupported
+        }
+    }
+}
+
+priv fn pb_required(mut b: PlanBuilder, bytes: [u8], ls: u64, mut applied: [bool]) fails { ShaperError } {
+    let req = rd_u16(bytes, ls + 2, mut b.stats.reads, b.limits.reads)?
+    if (req == 0xFFFFu16) { return }
+    if (req.to_u64() >= applied.len()) { fail .Unsupported }
+    applied[req.to_u64()] = true
+}
+
+priv fn pb_mark_lookups(mut b: PlanBuilder, bytes: [u8], feat: u64, mut use_lk: [bool]) fails { ShaperError } {
+    let n = rd_u16(bytes, feat + 2, mut b.stats.reads, b.limits.reads)?.to_u64()
+    for k in 0u64..n {
+        let li = rd_u16(bytes, feat + 4 + 2 * k, mut b.stats.reads, b.limits.reads)?.to_u64()
+        if (li >= use_lk.len()) { fail .Unsupported }
+        use_lk[li] = true
+    }
+}
+
+priv fn pb_table(mut b: PlanBuilder, bytes: [u8], gdef: [u8], is_gpos: bool) fails { ShaperError } {
+    if (bytes.len() == 0) { return }
+    let major = rd_u16(bytes, 0, mut b.stats.reads, b.limits.reads)?
+    let minor = rd_u16(bytes, 2, mut b.stats.reads, b.limits.reads)?
+    if (major != 1u16) { fail .Unsupported }
+    let scripts = rd_u16(bytes, 4, mut b.stats.reads, b.limits.reads)?.to_u64()
+    let features = rd_u16(bytes, 6, mut b.stats.reads, b.limits.reads)?.to_u64()
+    let lookups = rd_u16(bytes, 8, mut b.stats.reads, b.limits.reads)?.to_u64()
+    if (features == 0 || lookups == 0) { return }
+    let nfeatures = rd_u16(bytes, features, mut b.stats.reads, b.limits.reads)?.to_u64()
+    let nlookups = rd_u16(bytes, lookups, mut b.stats.reads, b.limits.reads)?.to_u64()
+    let use_lk: Vec<bool> = Vec.with_capacity(nlookups)
+    for _ in 0u64..nlookups { use_lk.push(false) }
+    let applied: Vec<bool> = Vec.with_capacity(nfeatures)
+    for i in 0u64..nfeatures {
+        let rec = features + 2 + 6 * i
+        rd_check(bytes, rec, 4, mut b.stats.reads, b.limits.reads)?
+        applied.push(applied_tag(bytes[rec..(rec + 4)]))
+    }
+    if (scripts != 0) {
+        let nscripts = rd_u16(bytes, scripts, mut b.stats.reads, b.limits.reads)?.to_u64()
+        for si in 0u64..nscripts {
+            let script = scripts + rd_u16(bytes, scripts + 2 + 6 * si + 4, mut b.stats.reads, b.limits.reads)?.to_u64()
+            let def_off = rd_u16(bytes, script, mut b.stats.reads, b.limits.reads)?.to_u64()
+            if (def_off != 0) {
+                pb_required(mut b, bytes, script + def_off, mut applied.slice_mut(0, nfeatures))?
+            }
+            let nlang = rd_u16(bytes, script + 2, mut b.stats.reads, b.limits.reads)?.to_u64()
+            for li in 0u64..nlang {
+                let ls = script + rd_u16(bytes, script + 4 + 6 * li + 4, mut b.stats.reads, b.limits.reads)?.to_u64()
+                pb_required(mut b, bytes, ls, mut applied.slice_mut(0, nfeatures))?
+            }
+        }
+    }
+    for i in 0u64..nfeatures {
+        if (applied[i]) {
+            let feat = features + rd_u16(bytes, features + 2 + 6 * i + 4, mut b.stats.reads, b.limits.reads)?.to_u64()
+            pb_mark_lookups(mut b, bytes, feat, mut use_lk.slice_mut(0, nlookups))?
+        }
+    }
+    if (minor >= 1u16) {
+        let variations = rd_u32(bytes, 10, mut b.stats.reads, b.limits.reads)?.to_u64()
+        if (variations != 0) {
+            let nrec = rd_u32(bytes, variations + 4, mut b.stats.reads, b.limits.reads)?.to_u64()
+            for k in 0u64..nrec {
+                let subst_off = rd_u32(bytes, variations + 8 + 8 * k + 4, mut b.stats.reads, b.limits.reads)?.to_u64()
+                if (subst_off == 0) { continue }
+                let subst = variations + subst_off
+                let n = rd_u16(bytes, subst + 4, mut b.stats.reads, b.limits.reads)?.to_u64()
+                for j in 0u64..n {
+                    let idx = rd_u16(bytes, subst + 6 + 6 * j, mut b.stats.reads, b.limits.reads)?.to_u64()
+                    let alt = rd_u32(bytes, subst + 6 + 6 * j + 2, mut b.stats.reads, b.limits.reads)?.to_u64()
+                    if (idx >= nfeatures) { fail .Unsupported }
+                    if (applied[idx]) {
+                        pb_mark_lookups(mut b, bytes, subst + alt, mut use_lk.slice_mut(0, nlookups))?
+                    }
+                }
+            }
+        }
+    }
+    let ext: u16 = if (is_gpos) { 9u16 } else { 7u16 }
+    for li in 0u64..nlookups {
+        if (!use_lk[li]) { continue }
+        let lk = lookups + rd_u16(bytes, lookups + 2 + 2 * li, mut b.stats.reads, b.limits.reads)?.to_u64()
+        let ltype = rd_u16(bytes, lk, mut b.stats.reads, b.limits.reads)?
+        let flag = rd_u16(bytes, lk + 2, mut b.stats.reads, b.limits.reads)?
+        let n = rd_u16(bytes, lk + 4, mut b.stats.reads, b.limits.reads)?.to_u64()
+        let mark_set: u16 = if ((flag & 0x10u16) != 0) {
+            rd_u16(bytes, lk + 6 + 2 * n, mut b.stats.reads, b.limits.reads)?
+        } else {
+            0u16
+        }
+        let skip = pb_skipped(mut b, gdef, flag, mark_set)?
+        for k in 0u64..n {
+            let st = lk + rd_u16(bytes, lk + 6 + 2 * k, mut b.stats.reads, b.limits.reads)?.to_u64()
+            let t = ltype
+            if (t == ext) {
+                if (rd_u16(bytes, st, mut b.stats.reads, b.limits.reads)? != 1u16) { fail .Unsupported }
+                t = rd_u16(bytes, st + 2, mut b.stats.reads, b.limits.reads)?
+                if (t == ext) { fail .Unsupported }
+                st += rd_u32(bytes, st + 4, mut b.stats.reads, b.limits.reads)?.to_u64()
+            }
+            pb_subtable(mut b, bytes, st, t, is_gpos, skip)?
+        }
+    }
+}
+
+/// Builds an `AsciiPlan` within `limits`, filling `stats` even on refusal.
+pub fn build_ascii_plan_limited(tables: FontTables, glyphs: [u16; 95], limits: ShaperLimits, mut stats: ShaperStats) -> AsciiPlan fails { ShaperError } {
+    stats = ShaperStats { reads: 0, patterns: 0, sets: 0, scratch_peak: 0, char_cost: 0 }
+    let sizes: [u64; 3] = [tables.gsub.len(), tables.gpos.len(), tables.gdef.len()]
+    if (!limits.tables_fit(sizes)) { fail .Unsupported }
+    let b = PlanBuilder {
+        glyphs: glyphs
+        limits: limits
+        stats: stats
+        always: Set128.empty()
+        single: Set128.empty()
+        by_glyph: [0u16; 95]
+        by_glyph_set: [Set128.empty(); 95]
+        distinct: 0
+        recs: []
+        sets: []
+        scratch: []
+        cost: [0u64; 95]
+        cls: [0u16; 95]
+        attach: [0u16; 95]
+        has_class_def: false
+        mark_sets_off: 0
+    }
+    pb_index_glyphs(mut b)
+    for i in 0u64..ASCII_COUNT {
+        if (glyphs[i] == 0) { b.always.set_bit(i) }
+    }
+    match (try pb_gdef(mut b, tables.gdef)) {
+        .Ok(_) => ()
+        .Err(e) => {
+            stats = b.stats
+            fail e
+        }
+    }
+    match (try pb_table(mut b, tables.gsub, tables.gdef, false)) {
+        .Ok(_) => ()
+        .Err(e) => {
+            stats = b.stats
+            fail e
+        }
+    }
+    match (try pb_table(mut b, tables.gpos, tables.gdef, true)) {
+        .Ok(_) => ()
+        .Err(e) => {
+            stats = b.stats
+            fail e
+        }
+    }
+    stats = b.stats
+    let counts: [u32; 95] = [0u32; 95]
+    for rec in b.recs {
+        counts[(rec.ch - ASCII_FIRST).to_u64()] += 1
+    }
+    let starts: [u32; 96] = [0u32; 96]
+    let fill: [u32; 95] = [0u32; 95]
+    for i in 0u64..ASCII_COUNT {
+        fill[i] = starts[i]
+        starts[i + 1] = starts[i] + counts[i]
+    }
+    let grouped: Vec<PatternRec> = Vec.with_capacity(b.recs.len())
+    let empty_rec = PatternRec { skip: Set128.empty(), at: 0, back: 0, input: 0, ahead: 0, ch: 0, kern: false }
+    for _ in 0u64..b.recs.len() { grouped.push(empty_rec) }
+    let kerns = false
+    for rec in b.recs {
+        let ci = (rec.ch - ASCII_FIRST).to_u64()
+        let dst = fill[ci].to_u64()
+        grouped[dst] = rec
+        fill[ci] += 1
+        if (rec.kern) { kerns = true }
+    }
+    AsciiPlan {
+        always: b.always
+        single: b.single
+        singles_inert: false
+        pat_starts: starts
+        patterns: grouped
+        set_store: b.sets
+        kerns: kerns
+    }
+}
+
+/// Builds an `AsciiPlan` with default limits.
+pub fn build_ascii_plan(tables: FontTables, glyphs: [u16; 95]) -> AsciiPlan fails { ShaperError } {
+    let stats = ShaperStats { reads: 0, patterns: 0, sets: 0, scratch_peak: 0, char_cost: 0 }
+    build_ascii_plan_limited(tables, glyphs, ShaperLimits.default(), mut stats)?
+}

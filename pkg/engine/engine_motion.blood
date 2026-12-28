@@ -1,0 +1,315 @@
+// The motion clock of the engine: every frame of a window steps its motion between layout and paint (`renderer.zig` `prepareFrame`).
+//
+// Which time a frame is drawn at:
+//   * a window layer is presented on the machine's monotonic clock;
+//   * an offscreen frame steps nothing: it shows what the window shows, or the committed look when no frame was timed yet;
+//   * after `set_frame_time(ns)` every frame, of either kind, is drawn at that time. Tests and recorders call it before each frame,
+//     so the same script gives the same pixels. The frozen test clock (`clock_freeze_at`, `clock_advance`) does the same.
+namespace zrowui_engine
+
+pub struct WindowMotion {
+    pub root: zrowui_core_wire.Handle
+    pub clock: zrowui_render.SurfaceClock
+}
+
+pub struct MotionHost {
+    pub windows: Vec<WindowMotion>
+    pub next_surface: u32
+    /// The time of the next frames, when a test or a recorder drives the clock.
+    pub fixed_ns: Option<u64>
+    /// Width and height in points of the last layout, negative before any.
+    pub laid: [f32; 2]
+    /// Places in `ResourceTable.transition_lists` that `clear_layout_transition` and released nodes gave back.
+    pub free_lists: Vec<u32>
+    /// Scratch of `reflow_motion`.
+    pub pins: Vec<zrowui_layout.SizePin>
+    pub closing: Vec<zrowui_render.Closing>
+}
+
+pub fn MotionHost.new() -> MotionHost {
+    MotionHost { windows: [], next_surface: 1u32, fixed_ns: .None, laid: [-1.0f32, -1.0f32], free_lists: [], pins: [], closing: [] }
+}
+
+/// Draws the next frames at `ns`. The time never goes back: an earlier one draws at the latest time seen.
+pub fn EngineContext.set_frame_time(mut e: EngineContext, ns: u64) {
+    e.motion_host.fixed_ns = .Some(ns)
+}
+
+/// Returns to the default clock: offscreen frames step nothing, presented ones follow the machine's clock.
+pub fn EngineContext.clear_frame_time(mut e: EngineContext) {
+    e.motion_host.fixed_ns = .None
+}
+
+/// Whether the last frame of `root` left something moving.
+pub fn EngineContext.is_animating(e: EngineContext, root: zrowui_core_wire.Handle) -> bool {
+    for i in 0u64..e.motion_host.windows.len() {
+        if e.motion_host.windows[i].root == root { return e.motion_host.windows[i].clock.active }
+    }
+    false
+}
+
+/// Whether anything under `root` is on its way, whichever frame showed it last.
+pub fn EngineContext.motion_in_flight(e: EngineContext, root: zrowui_core_wire.Handle) -> bool {
+    if e.is_animating(root) { return true }
+    for i in 0u64..e.ctx.tree.anim_active.len() {
+        if zrowui_render.motion_under_root(e.ctx.tree, root.index, e.ctx.tree.anim_active[i]) { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+fn motion_window_slot(mut e: EngineContext, root: zrowui_core_wire.Handle) -> u64 {
+    let k = 0u64
+    while k < e.motion_host.windows.len() {
+        if e.motion_host.windows[k].root == root { return k }
+        // A window that is gone wants no frames and gives its place back.
+        if !e.ctx.tree.is_live(e.motion_host.windows[k].root) {
+            e.motion_host.windows[k] = WindowMotion { root: root, clock: zrowui_render.SurfaceClock.new() }
+            return k
+        }
+        k += 1u64
+    }
+    e.motion_host.windows.push(WindowMotion { root: root, clock: zrowui_render.SurfaceClock.new() })
+    k
+}
+
+fn motion_window_known(e: EngineContext, root: zrowui_core_wire.Handle) -> bool {
+    for i in 0u64..e.motion_host.windows.len() {
+        if e.motion_host.windows[i].root == root { return true }
+    }
+    false
+}
+
+/// Lays the styles of the states nodes are in now, before the motion step compares them with what is shown.
+fn settle_states(mut e: EngineContext) {
+    for i in 0u64..e.ctx.tree.stated_nodes.len() {
+        let nu = e.ctx.tree.stated_nodes[i].to_u64()
+        let sem = e.ctx.tree.nodes[nu].sem_slot
+        let bits = if sem == zrowui_core_wire.NONE_INDEX || sem.to_u64() >= e.sem_blocks.len() {
+            0u16
+        } else {
+            zrowui_core_tree.state_semantic_bits(e.sem_blocks[sem.to_u64()].states)
+        }
+        let s = e.ctx.tree.paints[e.ctx.tree.nodes[nu].paint_slot.to_u64()].state_slot.to_u64()
+        e.ctx.tree.node_states[s].semantic = bits
+    }
+    let _ = zrowui_core_tree.states_settle(mut e.ctx)
+}
+
+/// Steps the motion of `root` for the frame about to be painted; returns whether its paint reads the shown values
+/// (`PaintEnv.animated`). Sets the renderer's wish for another frame.
+@overflow(wrap)
+fn begin_motion_frame(
+    mut e: EngineContext,
+    root: zrowui_core_wire.Handle,
+    w_px: u32,
+    h_px: u32,
+    scale: f32,
+    presents: bool,
+) -> bool needs { zrowui_ffi_shims.ThreadShimC } {
+    if !e.ctx.tree.stated_nodes.is_empty() { settle_states(mut e) }
+    e.ctx.tree.append_now = 0u64
+    if !zrowui_render.motion_registered(e.ctx.tree) && e.motion_host.windows.is_empty() {
+        e.renderer.needs_frame = false
+        return false
+    }
+    let fixed: Option<u64> = if e.motion_host.fixed_ns.is_none() && e.ctx.clock.is_virtual() {
+        .Some(e.ctx.clock.now_with_real(0u64))
+    } else {
+        e.motion_host.fixed_ns
+    }
+    if fixed.is_none() && !presents {
+        // Without a clock nothing can leave slowly: a window no timed frame has drawn drops what was removed at once.
+        if e.ctx.tree.departures_active != 0u64 && !motion_window_known(e, root) {
+            zrowui_render.depart_end_under(mut e.ctx.tree, root)
+            release_departed(mut e)
+        }
+        return zrowui_render.motion_on_screen(e.ctx, e.renderer.anim_store)
+    }
+    let now = fixed ?? e.ctx.clock.now()
+    let slot = motion_window_slot(mut e, root)
+    let view: [f32; 3] = [w_px.to_f32() / scale, h_px.to_f32() / scale, scale]
+    let id = e.motion_host.next_surface
+    if e.motion_host.windows[slot].clock.frames.id == 0u32 { e.motion_host.next_surface = id + 1u32 }
+    let still = e.is_reduced_motion()
+    // A presented frame learns here that a leave is over; its room goes in the next one.
+    let hid = !e.ctx.tree.leaves.is_empty() && zrowui_render.leave_settle(mut e.ctx, root, .Some(now), still)
+    let clk = e.motion_host.windows[slot].clock.begin(id, view, e.motion_host.laid, now, still)
+    e.renderer.anim_store.laid = e.layout.stats.laid
+    let animated = zrowui_render.step_surface_motion(
+        mut e.ctx, mut e.renderer.anim_store, root, clk, mut e.motion_host.windows[slot].clock,
+    )
+    let appearing = !e.ctx.tree.append_nodes.is_empty() && e.ctx.tree.append_step(now, still, mut e.renderer.painter.append_units)
+    if appearing || hid { e.motion_host.windows[slot].clock.active = true }
+    reflow_motion(mut e, root)
+    release_departed(mut e)
+    let wants = false
+    for i in 0u64..e.motion_host.windows.len() {
+        if e.motion_host.windows[i].clock.active && e.ctx.tree.is_live(e.motion_host.windows[i].root) { wants = true }
+    }
+    e.renderer.needs_frame = wants
+    animated || appearing
+}
+
+/// Before a layout: the nodes whose leave is over at the time of the coming frame are out of it. Without a clock a window no timed frame
+/// has drawn hides them at once, a presented one asks in `begin_motion_frame`.
+fn settle_leaves(mut e: EngineContext, root: zrowui_core_wire.Handle) {
+    if e.ctx.tree.leaves.is_empty() { return }
+    let now: Option<u64> = if e.motion_host.fixed_ns.is_none() && e.ctx.clock.is_virtual() {
+        .Some(e.ctx.clock.now_with_real(0u64))
+    } else {
+        e.motion_host.fixed_ns
+    }
+    if now.is_none() && motion_window_known(e, root) { return }
+    let still = e.is_reduced_motion()
+    let _ = zrowui_render.leave_settle(mut e.ctx, root, now, still)
+}
+
+fn size_share(shown: f32, whole: f32) -> f32 { if whole > 0.0f32 { std.f32.clamp(shown / whole, 0.0f32, 1.0f32) } else { 0.0f32 } }
+
+/// How much of its room a node takes up that opens from nothing (`EnterMotion.collapsed`); 1 for any other.
+fn entered_share(e: EngineContext, node: u32, a: zrowui_core_anim.AnimState) -> f32 {
+    if (a.enter_groups & MOTION_SIZE) == 0u16 { return 1.0f32 }
+    let n = e.ctx.tree.nodes[node.to_u64()]
+    let collapse = match zrowui_core_tree.enter_decode(e.ctx.tree.paints[n.paint_slot.to_u64()].groups) { .Some(sp) => sp.collapse, .None => false }
+    if !collapse { return 1.0f32 }
+    if zrowui_render.lays_in_row(e.ctx.tree, n.parent) { size_share(a.shown.w, a.target.w) } else { size_share(a.shown.h, a.target.h) }
+}
+
+/// While a node's size is on its way, what lies around it follows the size it shows (`layout/reflow.zig`): a second layout with the
+/// shown sizes pinned gives this frame's boxes; the layout itself stays.
+fn reflow_motion(mut e: EngineContext, root: zrowui_core_wire.Handle) {
+    e.renderer.anim_store.displayed_lay_active = false
+    let pins = std.mem.take(mut e.motion_host.pins)
+    pins.clear()
+    for i in 0u64..e.ctx.tree.anim_active.len() {
+        let node = e.ctx.tree.anim_active[i]
+        let ps = e.ctx.tree.nodes[node.to_u64()].paint_slot
+        if ps == zrowui_core_wire.NONE_INDEX || e.ctx.tree.nodes[node.to_u64()].vis.has(.Released)
+            || e.ctx.tree.paints[ps.to_u64()].departure != zrowui_core_wire.NONE_INDEX { continue }
+        let slot = e.ctx.tree.paints[ps.to_u64()].anim_slot
+        if !e.renderer.anim_store.anim_ready(slot) { continue }
+        let a = e.renderer.anim_store.anims[slot.to_u64()]
+        if (a.moving & MOTION_SIZE) == 0u16 { continue }
+        pins.push(zrowui_layout.SizePin {
+            node: node,
+            w: a.shown.w,
+            h: a.shown.h,
+            moves_position: (a.moving & MOTION_POSITION) != 0u16 || zrowui_core_anim.anim_spec_moves(
+                zrowui_render.motion_timing_at(e.ctx, zrowui_render.motion_source_of(e.ctx, ps.to_u64()), 0u64).spec, 0u64,
+            ),
+            shown_x: a.shown.x,
+            shown_y: a.shown.y,
+            open: entered_share(e, node, a),
+            closing: false,
+            record: zrowui_core_wire.NONE_INDEX,
+        })
+    }
+    let closing = std.mem.take(mut e.motion_host.closing)
+    closing.clear()
+    zrowui_render.closing_nodes(e.ctx.tree, root.index, mut closing)
+    for i in 0u64..closing.len() {
+        let c = closing[i]
+        let slot = e.ctx.tree.paints[e.ctx.tree.nodes[c.node.to_u64()].paint_slot.to_u64()].anim_slot
+        if !e.renderer.anim_store.anim_has(slot) { continue }
+        let a = e.renderer.anim_store.anims[slot.to_u64()]
+        let parent = if c.record == zrowui_core_wire.NONE_INDEX { e.ctx.tree.nodes[c.node.to_u64()].parent } else { e.ctx.tree.departures[c.record.to_u64()].parent }
+        let row = zrowui_render.lays_in_row(e.ctx.tree, parent)
+        pins.push(zrowui_layout.SizePin {
+            node: c.node, w: a.shown.w, h: a.shown.h, moves_position: false, shown_x: a.shown.x, shown_y: a.shown.y,
+            open: if row { size_share(a.shown.w, c.laid[0]) } else { size_share(a.shown.h, c.laid[1]) },
+            closing: true, record: c.record,
+        })
+    }
+    e.motion_host.closing = move closing
+    if !pins.is_empty() && e.motion_host.laid[0] >= 0.0f32 {
+        let w = e.motion_host.laid[0]
+        let h = e.motion_host.laid[1]
+        let n = e.scrolls.len()
+        // The callers have taken `text_ctx` for the frame; the texts the last layout shaped are all in `text_leaves`.
+        let shaped = !e.text_leaves.is_empty()
+        // A layout that cannot be done leaves the boxes of the last one: the neighbours then move at once.
+        let _ = try {
+            if shaped {
+                let m = LeafTextMeasurer { leaves: std.mem.take(mut e.text_leaves), scale: e.scale }
+                let failed: Option<zrowui_layout.LayoutError> = try {
+                    zrowui_layout.reflow_run<LeafTextMeasurer>(mut e.layout, mut e.ctx, mut e.scrolls.items.slice_mut(0u64, n), root, w, h, m, true, pins.view_of(), true)?
+                    .None
+                } catch { err => .Some(err) }
+                e.text_leaves = std.mem.take(mut m.leaves)
+                if failed is .Some(err) { fail err }
+            } else {
+                let m = DefaultLeafMeasurer { char_w: 8.0f32, line_h: 18.0f32 }
+                zrowui_layout.reflow_run<DefaultLeafMeasurer>(mut e.layout, mut e.ctx, mut e.scrolls.items.slice_mut(0u64, n), root, w, h, m, true, pins.view_of(), true)?
+            }
+            true
+        } catch { _ => false }
+        if e.layout.displayed.active {
+            e.renderer.anim_store.displayed_lay_boxes.clear()
+            for i in 0u64..e.layout.displayed.rects.len() {
+                e.renderer.anim_store.displayed_lay_boxes.push(e.layout.displayed.rects[i])
+            }
+            e.renderer.anim_store.displayed_lay_active = true
+        }
+    }
+    e.motion_host.pins = move pins
+}
+
+/// Called after a layout ran: transition nodes seen for the first time start from this layout.
+fn motion_laid_out(mut e: EngineContext, root: zrowui_core_wire.Handle, w_pt: f32, h_pt: f32) {
+    e.motion_host.laid = [w_pt, h_pt]
+    e.renderer.anim_store.displayed_lay_active = false
+    zrowui_render.animate_seed(mut e.ctx, mut e.renderer.anim_store, root)
+}
+
+/// Releases the subtrees the direct path removed with an exit, once they have left the screen.
+fn release_departed(mut e: EngineContext) {
+    let k = 0u64
+    while e.ctx.tree.departures_owed != 0u64 && k < e.ctx.tree.departures.len() {
+        let d = e.ctx.tree.departures[k]
+        if !d.ended || d.seq != zrowui_core_tree.DEPART_SEQ_DIRECT { k += 1u64; continue }
+        let _ = e.ctx.tree.depart_remove_at(k.to_u32()) // the last record takes this place: look at it next
+        if e.ctx.tree.nodes[d.node.to_u64()].generation == d.node_generation {
+            release_subtree(mut e, d.node)
+        }
+    }
+}
+
+/// Frees a detached node and everything under it.
+fn release_subtree(mut e: EngineContext, top: u32) {
+    let none = zrowui_core_wire.NONE_INDEX
+    let x = top
+    loop {
+        while e.ctx.tree.nodes[x.to_u64()].first != none { x = e.ctx.tree.nodes[x.to_u64()].first }
+        let parent = e.ctx.tree.nodes[x.to_u64()].parent
+        if parent != none { e.ctx.tree.unlink(x) }
+        release_node_direct(mut e, x)
+        if x == top { return }
+        x = parent
+    }
+}
+
+/// Reports the wire departures that are over (`exit_done`: node, generation, seq), oldest first. One the stream refuses, because it
+/// is full, waits for the next call.
+pub fn EngineContext.flush_departures(mut e: EngineContext) needs { zrowui_core_wire.RingCopyC, zrowui_ffi_shims.EventRingC } {
+    let k = 0u64
+    while e.ctx.tree.departures_owed != 0u64 && k < e.ctx.tree.departures.len() {
+        let d = e.ctx.tree.departures[k]
+        if !d.ended || d.seq == zrowui_core_tree.DEPART_SEQ_DIRECT { k += 1u64; continue }
+        let bytes: Vec<u8> = Vec.with_capacity_u8(zrowui_core_tree.DEPARTURE_PAYLOAD_BYTES)
+        let words: [u32; 3] = [d.node, d.node_generation, d.seq]
+        for w in 0u64..3u64 {
+            for b in 0u32..4u32 { bytes.push(((words[w] >> (b * 8u32)) & 0xFFu32).to_u8()) }
+        }
+        let refused = try {
+            let _ = e.ctx.events.emit_critical_reserving(
+                zrowui_core_wire.EVENT_TYPE_EXIT_DONE, bytes.view_of(),
+                zrowui_core_wire.EVENT_INPUT_RESERVE_ITEMS, zrowui_core_wire.EVENT_INPUT_RESERVE_BYTES,
+            )?
+            false
+        } catch { err => err == .QueueFull }
+        if refused { return }
+        let _ = e.ctx.tree.depart_remove_at(k.to_u32())
+        e.ctx.tree.depart_drop_state(d.node, d.node_generation)
+    }
+}

@@ -1,0 +1,1357 @@
+// Motion graph program executor (`core/motion/program.zig`).
+// Supports `run`, `sequence`, `parallel`, `delay`, `loop`, reduced-motion transitions, and SoA fast pools.
+namespace zrowui_core_anim
+
+pub const PROG_FLAG_STOP_TOGETHER: u8 = 1u8
+pub const PROG_FLAG_RESET: u8 = 1u8
+pub const PROG_FLAG_NEVER_REDUCE: u8 = 2u8
+
+@derive(Copy, Eq, Show)
+pub enum ProgramNodeKind {
+    Run
+    Sequence
+    Parallel
+    Delay
+    Loop
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProgramPhase {
+    Idle
+    Active
+    Done
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReduceMode {
+    System
+    Always
+    Never
+}
+
+@derive(Copy, Eq, Show)
+pub enum SoaKind {
+    None
+    Timing
+    Spring
+}
+
+@derive(Copy, Show)
+pub struct DriverSpec {
+    pub kind: DriverKind
+    pub to: MotionOperand
+    pub duration_ns: u64
+    pub delay_ns: u64
+    pub ease: MotionEasing
+    pub stops_off: u32
+    pub stops_len: u32
+    pub m: f64
+    pub k: f64
+    pub c: f64
+    pub v0: Option<f64>
+    pub rest_x: f64
+    pub rest_v: f64
+    pub overshoot: bool
+    pub decel: f64
+    pub has_clamp: bool
+    pub clamp_lo: f64
+    pub clamp_hi: f64
+    pub bounce: f64
+    pub restitution: f64
+    pub min_v: f64
+    pub max_v: f64
+    pub wake_frame: bool
+}
+
+pub fn driver_spec_default() -> DriverSpec {
+    DriverSpec {
+        kind: .Timing, to: motion_operand_const(0.0f64)
+        duration_ns: 0u64, delay_ns: 0u64, ease: motion_easing_linear()
+        stops_off: 0u32, stops_len: 0u32
+        m: 1.0f64, k: 100.0f64, c: 10.0f64, v0: .None
+        rest_x: 0.001f64, rest_v: 0.001f64, overshoot: false
+        decel: 0.998f64, has_clamp: false, clamp_lo: 0.0f64, clamp_hi: 0.0f64
+        bounce: 0.0f64, restitution: 0.0f64
+        min_v: std.f64.NEG_INFINITY, max_v: std.f64.INFINITY, wake_frame: false
+    }
+}
+
+@derive(Copy, Show)
+pub struct ProgramNode {
+    pub kind: ProgramNodeKind
+    pub flags: u8
+    pub child_count: u16
+    pub parent: u32
+    pub first: u32
+    pub next: u32
+    pub size: u32
+    pub value: Handle
+    pub spec: DriverSpec
+    pub delay_ns: u64
+    pub iterations: i32
+    pub phase: ProgramPhase
+    pub finished: bool
+    pub interrupted: bool
+    pub start_ns: u64
+    pub end_ns: u64
+    pub cur: u32
+    pub remaining: u32
+    pub iter: u32
+    pub driver: Driver
+    pub hold: f64
+    pub resting: bool
+    pub held: bool
+    pub soa_kind: SoaKind
+    pub soa_idx: u32
+    pub track_to: f64
+    pub reset_x: f64
+    pub restart_ns: Option<u64>
+}
+
+pub fn program_node_new(kind: ProgramNodeKind, flags: u8, child_count: u16) -> ProgramNode {
+    ProgramNode {
+        kind: kind, flags: flags, child_count: child_count
+        parent: MOTION_NONE, first: MOTION_NONE, next: MOTION_NONE, size: 1u32
+        value: Handle { index: 0u32, generation: 0u32 }
+        spec: driver_spec_default()
+        delay_ns: 0u64, iterations: -1i32
+        phase: .Idle, finished: true, interrupted: false
+        start_ns: 0u64, end_ns: 0u64, cur: MOTION_NONE
+        remaining: 0u32, iter: 0u32
+        driver: Driver {
+            start_ns: 0u64, origin_ns: 0u64, wake_ns: 0u64
+            payload: .Timing(timing_driver_init(0.0f64, 0.0f64, 0u64, motion_easing_linear()))
+        }
+        hold: 0.0f64, resting: false, held: false
+        soa_kind: .None, soa_idx: MOTION_NONE
+        track_to: 0.0f64, reset_x: 0.0f64, restart_ns: .None
+    }
+}
+
+@derive(Copy, Show)
+pub struct ValueStart {
+    pub index: u32
+    pub generation: u32
+    pub x: f64
+}
+
+pub struct MotionRun {
+    pub id: u32
+    pub live: bool
+    pub pending: bool
+    pub staged: bool
+    pub in_dirty: bool
+    pub held: bool
+    pub tracks_derived: bool
+    pub fast_only: bool
+    pub reduce_mode: ReduceMode
+    pub fast_leaf: u32
+    pub boundary_ns: u64
+    pub nodes: Vec<ProgramNode>
+    pub stops: Vec<f32>
+    pub values: Vec<ValueStart>
+    pub last_leaf: u32
+    pub last_x: f64
+    pub last_v: f64
+    pub active_pos: u32
+    pub next_free: u32
+}
+
+pub fn motion_run_new() -> MotionRun {
+    MotionRun {
+        id: 0u32, live: false, pending: false, staged: false
+        in_dirty: false, held: false, tracks_derived: false, fast_only: false
+        reduce_mode: .System, fast_leaf: MOTION_NONE, boundary_ns: 0u64
+        nodes: Vec.new(), stops: Vec.new(), values: Vec.new()
+        last_leaf: MOTION_NONE, last_x: 0.0f64, last_v: 0.0f64
+        active_pos: MOTION_NONE, next_free: MOTION_NONE
+    }
+}
+
+pub fn motion_run_clear(mut r: MotionRun) {
+    r.nodes.clear()
+    r.stops.clear()
+    r.values.clear()
+    r.live = false
+    r.pending = false
+    r.staged = false
+    r.in_dirty = false
+    r.held = false
+    r.tracks_derived = false
+    r.fast_only = false
+    r.fast_leaf = MOTION_NONE
+    r.boundary_ns = 0u64
+    r.reduce_mode = .System
+    r.last_leaf = MOTION_NONE
+    r.last_x = 0.0f64
+    r.last_v = 0.0f64
+    r.active_pos = MOTION_NONE
+}
+
+pub fn motion_program_take_slot(mut g: MotionGraph) -> u32 {
+    if g.runs_free != MOTION_NONE {
+        let f = g.runs_free
+        g.runs_free = g.runs[f.to_u64()].next_free
+        motion_run_clear(mut g.runs[f.to_u64()])
+        g.runs[f.to_u64()].staged = true
+        return f
+    }
+    let slot = g.runs.len().to_u32()
+    let r = motion_run_new()
+    r.staged = true
+    g.runs.push(r)
+    slot
+}
+
+pub fn motion_program_drop_staged(mut g: MotionGraph, slot: u32) {
+    let ri = slot.to_u64()
+    motion_run_clear(mut g.runs[ri])
+    g.runs[ri].next_free = g.runs_free
+    g.runs_free = slot
+}
+
+pub fn motion_program_slot_of(g: MotionGraph, id: u32) -> Option<u32> {
+    g.run_ids.lookup(id)
+}
+
+fn mp_cancel_pending_on(mut g: MotionGraph, index: u32, except: u32) {
+    let r = g.values[index.to_u64()].refs_head
+    while r != MOTION_NONE {
+        let next = g.refs[r.to_u64()].next
+        let run = g.refs[r.to_u64()].run
+        if run != except && g.runs[run.to_u64()].live && g.runs[run.to_u64()].pending {
+            motion_program_cancel(mut g, run, false)
+        }
+        r = next
+    }
+}
+
+pub fn motion_program_activate(mut g: MotionGraph, slot: u32) {
+    let ri = slot.to_u64()
+    let nvals = g.runs[ri].values.len()
+    for k in 0u64..nvals {
+        let vs = g.runs[ri].values[k]
+        if motion_graph_index_of(g, Handle { index: vs.index, generation: vs.generation }) is .Some(i) {
+            mp_cancel_pending_on(mut g, i, slot)
+        }
+    }
+    g.runs[ri].staged = false
+    g.runs[ri].live = true
+    g.runs[ri].pending = true
+    g.runs[ri].active_pos = g.active.len().to_u32()
+    g.active.push(slot)
+    g.run_ids.insert(g.runs[ri].id, slot)
+    for k in 0u64..nvals {
+        let vi = g.runs[ri].values[k].index
+        motion_graph_add_ref(mut g, vi, slot)
+    }
+    g.fast_all = false
+    g.stats.programs = g.active.len().to_u32()
+    if !g.in_tick { g.commit_touched = true }
+}
+
+fn mp_record_sample(mut g: MotionGraph, slot: u32, n: u32, vi: u32, vel: f64) {
+    let ri = slot.to_u64()
+    g.runs[ri].last_leaf = n
+    g.runs[ri].last_x = motion_graph_value_at(g, vi)
+    g.runs[ri].last_v = vel
+}
+
+fn mp_done(mut g: MotionGraph, slot: u32, n: u32, at: u64, finished: bool) -> u64 {
+    let ri = slot.to_u64()
+    let ni = n.to_u64()
+    g.runs[ri].nodes[ni].phase = .Done
+    g.runs[ri].nodes[ni].finished = finished
+    g.runs[ri].nodes[ni].end_ns = at
+    at
+}
+
+fn mp_build_driver(g: MotionGraph, slot: u32, spec: DriverSpec, x: f64, v: f64, to: f64, start: u64, origin: u64, waking: bool) -> Driver {
+    let wake_ns = if waking && spec.wake_frame { MOTION_FRAME_WAKE_NS } else { 0u64 }
+    match spec.kind {
+        .Timing => {
+            let empty_stops: [f32; 0] = []
+            let sl = if spec.stops_len != 0u32 {
+                let s0 = spec.stops_off.to_u64()
+                g.runs[slot.to_u64()].stops[s0..(s0 + spec.stops_len.to_u64())]
+            } else {
+                empty_stops[0u64..0u64]
+            }
+            let ez = motion_easing_sanitize(spec.ease, sl)
+            let target = if std.f64.is_finite(to) { to } else { x }
+            Driver {
+                start_ns: start, origin_ns: origin, wake_ns: wake_ns
+                payload: .Timing(timing_driver_init(x, target, spec.duration_ns, ez))
+            }
+        }
+        .Spring => {
+            let v0 = match spec.v0 { .Some(vv) => vv, .None => v }
+            Driver {
+                start_ns: start, origin_ns: origin, wake_ns: wake_ns
+                payload: .Spring(spring_driver_init(x, v0, to, spec.m, spec.k, spec.c, spec.rest_x, spec.rest_v, spec.overshoot))
+            }
+        }
+        .Decay => {
+            let v0 = match spec.v0 { .Some(vv) => vv, .None => v / 1000.0f64 }
+            Driver {
+                start_ns: start, origin_ns: start, wake_ns: 0u64
+                payload: .Decay(decay_driver_init(x, v0, spec.decel, spec.has_clamp, spec.clamp_lo, spec.clamp_hi, spec.bounce))
+            }
+        }
+        .Slosh => {
+            let v0 = match spec.v0 { .Some(vv) => vv, .None => v }
+            Driver {
+                start_ns: start, origin_ns: origin, wake_ns: 0u64
+                payload: .Slosh(slosh_driver_init(x, v0, to, spec.k, spec.c, spec.restitution, spec.min_v, spec.max_v))
+            }
+        }
+        .FollowLerp => {
+            Driver {
+                start_ns: start, origin_ns: origin, wake_ns: 0u64
+                payload: .FollowLerp(follow_lerp_init(x, to, spec.c))
+            }
+        }
+    }
+}
+
+fn mp_soa_add(mut g: MotionGraph, slot: u32, n: u32, vi: u32, end_ns: u64) {
+    let ri = slot.to_u64()
+    let ni = n.to_u64()
+    let drv = g.runs[ri].nodes[ni].driver
+    let hold = g.runs[ri].nodes[ni].hold
+    match drv.payload {
+        .Timing(tm) => {
+            if tm.easing.kind == .Sampled { return }
+            let idx = g.active_timings.len().to_u32()
+            g.active_timings.push(ActiveTiming {
+                run: slot, node: n, vi: vi, origin_ns: drv.origin_ns, end_ns: end_ns
+                hold: hold, from: tm.from, span: tm.span
+                inv_dur: tm.inv_dur, inv_dur_s: tm.inv_dur_s, easing: tm.easing
+            })
+            g.runs[ri].nodes[ni].soa_kind = .Timing
+            g.runs[ri].nodes[ni].soa_idx = idx
+        }
+        .Spring(sp) => {
+            let idx = g.active_springs.len().to_u32()
+            g.active_springs.push(ActiveSpring {
+                run: slot, node: n, vi: vi, origin_ns: drv.origin_ns, end_ns: end_ns
+                hold: hold, spring: sp
+            })
+            g.runs[ri].nodes[ni].soa_kind = .Spring
+            g.runs[ri].nodes[ni].soa_idx = idx
+        }
+        _ => {}
+    }
+}
+
+fn mp_soa_remove(mut g: MotionGraph, slot: u32, n: u32) {
+    let ri = slot.to_u64()
+    let ni = n.to_u64()
+    let sk = g.runs[ri].nodes[ni].soa_kind
+    let idx = g.runs[ri].nodes[ni].soa_idx.to_u64()
+    match sk {
+        .None => return
+        .Timing => {
+            let last = g.active_timings.len() - 1u64
+            if idx != last {
+                let sw = g.active_timings[last]
+                g.active_timings[idx] = sw
+                g.runs[sw.run.to_u64()].nodes[sw.node.to_u64()].soa_idx = idx.to_u32()
+            }
+            let _ = g.active_timings.pop() catch { NotFound => ActiveTiming { run: 0u32, node: 0u32, vi: 0u32, origin_ns: 0u64, end_ns: 0u64, hold: 0.0f64, from: 0.0f64, span: 0.0f64, inv_dur: 0.0f64, inv_dur_s: 0.0f64, easing: motion_easing_linear() } }
+        }
+        .Spring => {
+            let last = g.active_springs.len() - 1u64
+            if idx != last {
+                let sw = g.active_springs[last]
+                g.active_springs[idx] = sw
+                g.runs[sw.run.to_u64()].nodes[sw.node.to_u64()].soa_idx = idx.to_u32()
+            }
+            let _ = g.active_springs.pop() catch { NotFound => ActiveSpring { run: 0u32, node: 0u32, vi: 0u32, origin_ns: 0u64, end_ns: 0u64, hold: 0.0f64, spring: spring_driver_init(0.0f64, 0.0f64, 0.0f64, 1.0f64, 100.0f64, 10.0f64, 0.001f64, 0.001f64, false) } }
+        }
+    }
+    g.runs[ri].nodes[ni].soa_kind = .None
+    g.runs[ri].nodes[ni].soa_idx = MOTION_NONE
+}
+
+fn mp_release_driver(mut g: MotionGraph, slot: u32, n: u32) {
+    mp_soa_remove(mut g, slot, n)
+    let ri = slot.to_u64()
+    g.runs[ri].fast_only = false
+    g.runs[ri].fast_leaf = MOTION_NONE
+    g.fast_all = false
+    let handle = g.runs[ri].nodes[n.to_u64()].value
+    let .Some(vi) = motion_graph_index_of(g, handle) else { return }
+    let vii = vi.to_u64()
+    if g.values[vii].driver_run == slot && g.values[vii].driver_leaf == n {
+        g.values[vii].driver_run = MOTION_NONE
+        g.values[vii].driver_leaf = MOTION_NONE
+        if g.stats.drivers > 0u32 { g.stats.drivers -= 1u32 }
+        motion_graph_mark_peek(mut g, vi)
+    }
+}
+
+fn mp_refresh_owned_sample(mut g: MotionGraph, slot: u32, n: u32) {
+    let ri = slot.to_u64()
+    if n == MOTION_NONE || g.runs[ri].last_leaf != n { return }
+    let .Some(vi) = motion_graph_index_of(g, g.runs[ri].nodes[n.to_u64()].value) else { return }
+    let vs = g.values[vi.to_u64()]
+    if vs.driver_run == slot && vs.driver_leaf == n {
+        g.runs[ri].last_x = motion_graph_value_at(g, vi)
+    }
+}
+
+fn mp_interrupt_leaf(mut g: MotionGraph, slot: u32, n: u32, at: u64) {
+    let ri = slot.to_u64()
+    let ni = n.to_u64()
+    if g.runs[ri].nodes[ni].phase != .Active || g.runs[ri].nodes[ni].interrupted { return }
+    mp_refresh_owned_sample(mut g, slot, n)
+    g.runs[ri].nodes[ni].interrupted = true
+    g.runs[ri].nodes[ni].end_ns = at
+    mp_release_driver(mut g, slot, n)
+    if !g.runs[ri].in_dirty {
+        g.runs[ri].in_dirty = true
+        g.dirty_runs.push(slot)
+    }
+}
+
+fn mp_snapshot(mut g: MotionGraph, slot: u32, n: u32) {
+    let ri = slot.to_u64()
+    let start = n.to_u64() + 1u64
+    let end = n.to_u64() + g.runs[ri].nodes[n.to_u64()].size.to_u64()
+    for k in start..end {
+        if g.runs[ri].nodes[k].kind != .Run { continue }
+        if motion_graph_index_of(g, g.runs[ri].nodes[k].value) is .Some(i) {
+            g.runs[ri].nodes[k].reset_x = g.values[i.to_u64()].cur
+        }
+    }
+}
+
+fn mp_restore(mut g: MotionGraph, slot: u32, n: u32) {
+    let ri = slot.to_u64()
+    let start = n.to_u64() + 1u64
+    let end = n.to_u64() + g.runs[ri].nodes[n.to_u64()].size.to_u64()
+    for k in start..end {
+        if g.runs[ri].nodes[k].kind != .Run { continue }
+        let val = g.runs[ri].nodes[k].value
+        let rx = g.runs[ri].nodes[k].reset_x
+        if motion_graph_index_of(g, val) is .Some(i) {
+            motion_graph_write_state(mut g, i, rx, 0.0f64)
+        }
+    }
+}
+
+fn mp_start_leaf(mut g: MotionGraph, slot: u32, n: u32, t0: u64) {
+    let ri = slot.to_u64()
+    let ni = n.to_u64()
+    let handle = g.runs[ri].nodes[ni].value
+    let .Some(vi) = motion_graph_index_of(g, handle) else {
+        let _ = mp_done(mut g, slot, n, t0, false)
+        return
+    }
+    if motion_graph_source_held(g, vi) {
+        let _ = mp_done(mut g, slot, n, t0, false)
+        return
+    }
+    let dr = g.values[vi.to_u64()].driver_run
+    let dl = g.values[vi.to_u64()].driver_leaf
+    if dr == slot && dl != n {
+        mp_interrupt_leaf(mut g, slot, dl, t0)
+    }
+    motion_graph_interrupt_value(mut g, vi, slot)
+    let spec = g.runs[ri].nodes[ni].spec
+    let x = g.values[vi.to_u64()].cur
+    let v = g.values[vi.to_u64()].vel
+    let .Some(to) = motion_graph_operand(g, spec.to) else {
+        let _ = mp_done(mut g, slot, n, t0, false)
+        return
+    }
+    let drv = mp_build_driver(g, slot, spec, x, v, to, t0, sat_add_u64(t0, spec.delay_ns), true)
+    g.runs[ri].nodes[ni].hold = x
+    g.runs[ri].nodes[ni].track_to = to
+    g.runs[ri].nodes[ni].resting = false
+    g.runs[ri].nodes[ni].driver = drv
+    g.values[vi.to_u64()].driver_run = slot
+    g.values[vi.to_u64()].driver_leaf = n
+    g.stats.drivers += 1u32
+}
+
+fn mp_start_node(mut g: MotionGraph, slot: u32, n: u32, t0: u64) {
+    let ri = slot.to_u64()
+    let ni = n.to_u64()
+    g.runs[ri].nodes[ni].phase = .Active
+    g.runs[ri].nodes[ni].finished = true
+    g.runs[ri].nodes[ni].interrupted = false
+    g.runs[ri].nodes[ni].start_ns = t0
+    let kind = g.runs[ri].nodes[ni].kind
+    match kind {
+        .Run => mp_start_leaf(mut g, slot, n, t0)
+        .Sequence => {
+            let first = g.runs[ri].nodes[ni].first
+            g.runs[ri].nodes[ni].cur = first
+            if first == MOTION_NONE {
+                let _ = mp_done(mut g, slot, n, t0, true)
+            } else {
+                mp_start_node(mut g, slot, first, t0)
+            }
+        }
+        .Parallel => {
+            let cc = g.runs[ri].nodes[ni].child_count.to_u32()
+            let first = g.runs[ri].nodes[ni].first
+            g.runs[ri].nodes[ni].remaining = cc
+            g.runs[ri].nodes[ni].end_ns = t0
+            if first == MOTION_NONE {
+                let _ = mp_done(mut g, slot, n, t0, true)
+                return
+            }
+            let c = first
+            while c != MOTION_NONE {
+                let nxt = g.runs[ri].nodes[c.to_u64()].next
+                mp_start_node(mut g, slot, c, t0)
+                c = nxt
+            }
+        }
+        .Delay => {
+            let del = g.runs[ri].nodes[ni].delay_ns
+            g.runs[ri].nodes[ni].end_ns = sat_add_u64(t0, del)
+        }
+        .Loop => {
+            g.runs[ri].nodes[ni].iter = 0u32
+            g.runs[ri].nodes[ni].restart_ns = .None
+            g.runs[ri].nodes[ni].held = false
+            let iters = g.runs[ri].nodes[ni].iterations
+            let first = g.runs[ri].nodes[ni].first
+            if iters == 0i32 || first == MOTION_NONE {
+                let _ = mp_done(mut g, slot, n, t0, true)
+                return
+            }
+            if (g.runs[ri].nodes[ni].flags & PROG_FLAG_RESET) != 0u8 || iters < 0i32 {
+                mp_snapshot(mut g, slot, n)
+            }
+            mp_start_node(mut g, slot, first, t0)
+        }
+    }
+}
+
+fn mp_stop_node(mut g: MotionGraph, slot: u32, n: u32, at: u64) {
+    let ri = slot.to_u64()
+    let end = n.to_u64() + g.runs[ri].nodes[n.to_u64()].size.to_u64()
+    for k in n.to_u64()..end {
+        if g.runs[ri].nodes[k].phase != .Active { continue }
+        if g.runs[ri].nodes[k].kind == .Run {
+            mp_refresh_owned_sample(mut g, slot, k.to_u32())
+            mp_release_driver(mut g, slot, k.to_u32())
+        }
+        g.runs[ri].nodes[k].phase = .Done
+        g.runs[ri].nodes[k].finished = false
+        g.runs[ri].nodes[k].end_ns = at
+    }
+}
+
+fn mp_leaf_reduced(g: MotionGraph, slot: u32, n: u32) -> bool {
+    let r_mode = g.runs[slot.to_u64()].reduce_mode
+    if r_mode == .Always { return true }
+    if r_mode == .Never || !g.last_reduced { return false }
+    let cur = n
+    while cur != MOTION_NONE {
+        if (g.runs[slot.to_u64()].nodes[cur.to_u64()].flags & PROG_FLAG_NEVER_REDUCE) != 0u8 {
+            return false
+        }
+        cur = g.runs[slot.to_u64()].nodes[cur.to_u64()].parent
+    }
+    true
+}
+
+fn mp_snapped_target(spec: DriverSpec, to: f64) -> f64 {
+    if spec.kind == .Slosh { std.f64.clamp(to, spec.min_v, spec.max_v) } else { to }
+}
+
+fn mp_advance_leaf(mut g: MotionGraph, slot: u32, n: u32, now: u64) -> Option<u64> {
+    let ri = slot.to_u64()
+    let ni = n.to_u64()
+    if g.runs[ri].nodes[ni].interrupted {
+        return .Some(mp_done(mut g, slot, n, g.runs[ri].nodes[ni].end_ns, false))
+    }
+    let handle = g.runs[ri].nodes[ni].value
+    let .Some(vi) = motion_graph_index_of(g, handle) else {
+        mp_release_driver(mut g, slot, n)
+        return .Some(mp_done(mut g, slot, n, now, false))
+    }
+    let spec = g.runs[ri].nodes[ni].spec
+    let tracking = spec.to.value.is_some()
+    if tracking {
+        let .Some(to) = motion_graph_operand(g, spec.to) else {
+            mp_release_driver(mut g, slot, n)
+            return .Some(mp_done(mut g, slot, n, now, false))
+        }
+        let same_to = std.f64.to_bits(to) == std.f64.to_bits(g.runs[ri].nodes[ni].track_to)
+        if g.runs[ri].nodes[ni].resting && same_to {
+            return .None
+        }
+        if !same_to {
+            if mp_leaf_reduced(g, slot, n) {
+                let snapped = mp_snapped_target(spec, to)
+                motion_graph_write_state(mut g, vi, snapped, 0.0f64)
+                let drv = mp_build_driver(g, slot, spec, snapped, 0.0f64, snapped, now, now, false)
+                g.runs[ri].nodes[ni].track_to = to
+                g.runs[ri].nodes[ni].resting = true
+                g.runs[ri].nodes[ni].hold = snapped
+                g.runs[ri].nodes[ni].driver = drv
+                mp_record_sample(mut g, slot, n, vi, 0.0f64)
+                return .None
+            }
+            let was_resting = g.runs[ri].nodes[ni].resting
+            let drv = g.runs[ri].nodes[ni].driver
+            match spec.kind {
+                .Slosh => {
+                    if drv.payload is .Slosh(sl) {
+                        let cur_sl = sl
+                        if was_resting { slosh_driver_wake(mut cur_sl, to) } else { cur_sl.to = to }
+                        drv.payload = .Slosh(cur_sl)
+                        g.runs[ri].nodes[ni].driver = drv
+                    }
+                    g.runs[ri].nodes[ni].track_to = to
+                    g.runs[ri].nodes[ni].resting = false
+                }
+                .FollowLerp => {
+                    if drv.payload is .FollowLerp(fl) {
+                        let cur_fl = fl
+                        if was_resting { follow_lerp_wake(mut cur_fl, to) } else { cur_fl.to = to }
+                        drv.payload = .FollowLerp(cur_fl)
+                        g.runs[ri].nodes[ni].driver = drv
+                    }
+                    g.runs[ri].nodes[ni].track_to = to
+                    g.runs[ri].nodes[ni].resting = false
+                }
+                _ => {
+                    let hold = g.runs[ri].nodes[ni].hold
+                    let (ax, av) = if now >= drv.origin_ns {
+                        let sl_stops: [f32; 0] = []
+                        let smp = driver_at(mut drv, sl_stops[0u64..0u64], now, hold)
+                        (smp.x, smp.v)
+                    } else {
+                        (hold, 0.0f64)
+                    }
+                    let waking = was_resting && spec.wake_frame
+                    let next_drv = mp_build_driver(g, slot, spec, ax, av, to, now, now, waking)
+                    g.runs[ri].nodes[ni].driver = next_drv
+                    g.runs[ri].nodes[ni].track_to = to
+                    g.runs[ri].nodes[ni].resting = false
+                    g.runs[ri].nodes[ni].hold = ax
+                }
+            }
+        }
+    }
+    let drv = g.runs[ri].nodes[ni].driver
+    let hold = g.runs[ri].nodes[ni].hold
+    let empty_stops: [f32; 0] = []
+    let smp = if spec.stops_len != 0u32 {
+        let s0 = spec.stops_off.to_u64()
+        driver_at(mut drv, g.runs[ri].stops[s0..(s0 + spec.stops_len.to_u64())], now, hold)
+    } else {
+        driver_at(mut drv, empty_stops[0u64..0u64], now, hold)
+    }
+    g.runs[ri].nodes[ni].driver = drv
+    motion_graph_write_state(mut g, vi, smp.x, smp.v)
+    mp_record_sample(mut g, slot, n, vi, smp.v)
+    if !smp.done {
+        if driver_end_ns(drv) is .Some(end_ns) {
+            motion_graph_note_due(mut g, end_ns)
+            if !tracking && !spec.wake_frame && g.runs[ri].nodes[ni].soa_kind == .None {
+                mp_soa_add(mut g, slot, n, vi, end_ns)
+            }
+        } else {
+            motion_graph_note_due(mut g, sat_add_u64(now, MOTION_FRAME_WAKE_NS))
+        }
+        return .None
+    }
+    if tracking {
+        g.runs[ri].nodes[ni].resting = true
+        motion_graph_mark_peek(mut g, vi)
+        return .None
+    }
+    let end_ns = match driver_end_ns(drv) { .Some(e) => e, .None => now }
+    mp_release_driver(mut g, slot, n)
+    .Some(mp_done(mut g, slot, n, end_ns, true))
+}
+
+fn mp_advance_node(mut g: MotionGraph, slot: u32, n: u32, now: u64) -> Option<u64> {
+    let ri = slot.to_u64()
+    let ni = n.to_u64()
+    match g.runs[ri].nodes[ni].phase {
+        .Done => return .Some(g.runs[ri].nodes[ni].end_ns)
+        .Idle => return .None
+        .Active => {}
+    }
+    match g.runs[ri].nodes[ni].kind {
+        .Run => mp_advance_leaf(mut g, slot, n, now)
+        .Delay => {
+            let end_ns = g.runs[ri].nodes[ni].end_ns
+            if now >= end_ns {
+                .Some(mp_done(mut g, slot, n, end_ns, true))
+            } else {
+                motion_graph_note_due(mut g, end_ns)
+                .None
+            }
+        }
+        .Sequence => {
+            loop {
+                let cur = g.runs[ri].nodes[ni].cur
+                let .Some(e) = mp_advance_node(mut g, slot, cur, now) else { break .None }
+                if !g.runs[ri].nodes[cur.to_u64()].finished {
+                    break .Some(mp_done(mut g, slot, n, e, false))
+                }
+                let nxt = g.runs[ri].nodes[cur.to_u64()].next
+                if nxt == MOTION_NONE {
+                    break .Some(mp_done(mut g, slot, n, e, true))
+                }
+                g.runs[ri].nodes[ni].cur = nxt
+                mp_start_node(mut g, slot, nxt, e)
+            }
+        }
+        .Parallel => {
+            let stop_together = (g.runs[ri].nodes[ni].flags & PROG_FLAG_STOP_TOGETHER) != 0u8
+            let all_done = true
+            let all_finished = true
+            let end = g.runs[ri].nodes[ni].start_ns
+            let c = g.runs[ri].nodes[ni].first
+            while c != MOTION_NONE {
+                let nxt = g.runs[ri].nodes[c.to_u64()].next
+                let res = mp_advance_node(mut g, slot, c, now)
+                if res is .Some(e) {
+                    if e > end { end = e }
+                    if !g.runs[ri].nodes[c.to_u64()].finished {
+                        all_finished = false
+                        if stop_together {
+                            let o = g.runs[ri].nodes[ni].first
+                            while o != MOTION_NONE {
+                                let onxt = g.runs[ri].nodes[o.to_u64()].next
+                                if g.runs[ri].nodes[o.to_u64()].phase == .Active {
+                                    mp_stop_node(mut g, slot, o, e)
+                                }
+                                o = onxt
+                            }
+                            return .Some(mp_done(mut g, slot, n, e, false))
+                        }
+                    }
+                } else {
+                    all_done = false
+                }
+                c = nxt
+            }
+            if !all_done { .None } else { .Some(mp_done(mut g, slot, n, end, all_finished)) }
+        }
+        .Loop => {
+            if g.runs[ri].nodes[ni].held { return .None }
+            loop {
+                let child = g.runs[ri].nodes[ni].first
+                if g.runs[ri].nodes[ni].restart_ns is .Some(at) {
+                    g.runs[ri].nodes[ni].restart_ns = .None
+                    if (g.runs[ri].nodes[ni].flags & PROG_FLAG_RESET) != 0u8 {
+                        mp_restore(mut g, slot, n)
+                    }
+                    mp_start_node(mut g, slot, child, at)
+                }
+                let .Some(e) = mp_advance_node(mut g, slot, child, now) else { break .None }
+                if !g.runs[ri].nodes[child.to_u64()].finished {
+                    break .Some(mp_done(mut g, slot, n, e, false))
+                }
+                if g.runs[ri].nodes[ni].iter < std.u32.MAX {
+                    g.runs[ri].nodes[ni].iter += 1u32
+                }
+                let iters = g.runs[ri].nodes[ni].iterations
+                if iters >= 0i32 && g.runs[ri].nodes[ni].iter >= iters.to_u32() {
+                    break .Some(mp_done(mut g, slot, n, e, true))
+                }
+                if e == g.runs[ri].nodes[child.to_u64()].start_ns {
+                    g.runs[ri].nodes[ni].restart_ns = .Some(e)
+                    break .None
+                }
+                if (g.runs[ri].nodes[ni].flags & PROG_FLAG_RESET) != 0u8 {
+                    mp_restore(mut g, slot, n)
+                }
+                mp_start_node(mut g, slot, child, e)
+                continue()
+            }
+        }
+    }
+}
+
+fn mp_refresh_run_fast_cache(mut g: MotionGraph, slot: u32) {
+    let ri = slot.to_u64()
+    let min_end = std.u64.MAX
+    let leaf_idx = MOTION_NONE
+    let leaf_count: u32 = 0u32
+    let fast = true
+    for k in 0u64..g.runs[ri].nodes.len() {
+        let nd = g.runs[ri].nodes[k]
+        if nd.phase != .Active { continue }
+        match nd.kind {
+            .Run => {
+                if nd.interrupted || nd.resting || nd.soa_kind == .None {
+                    fast = false
+                    break
+                }
+                let .Some(e) = driver_end_ns(nd.driver) else {
+                    fast = false
+                    break
+                }
+                if e < min_end { min_end = e }
+                leaf_idx = k.to_u32()
+                leaf_count += 1u32
+            }
+            .Delay => { fast = false; break }
+            .Loop => { if nd.held { fast = false; break } }
+            _ => {}
+        }
+    }
+    g.runs[ri].fast_only = fast && leaf_count != 0u32
+    g.runs[ri].fast_leaf = if g.runs[ri].fast_only && leaf_count == 1u32 { leaf_idx } else { MOTION_NONE }
+    g.runs[ri].boundary_ns = min_end
+}
+
+pub fn motion_program_finish_run(mut g: MotionGraph, slot: u32, finished: bool) {
+    let ri = slot.to_u64()
+    if !g.runs[ri].live { return }
+    g.ends.push(MotionEnd {
+        run: g.runs[ri].id
+        finished: finished
+        value: g.runs[ri].last_x
+        velocity: g.runs[ri].last_v
+    })
+    for k in 0u64..g.runs[ri].nodes.len() {
+        if g.runs[ri].nodes[k].kind == .Run && g.runs[ri].nodes[k].phase == .Active {
+            mp_release_driver(mut g, slot, k.to_u32())
+        }
+    }
+    let nvals = g.runs[ri].values.len()
+    for k in 0u64..nvals {
+        let vs = g.runs[ri].values[k]
+        if motion_graph_index_of(g, Handle { index: vs.index, generation: vs.generation }) is .Some(i) {
+            motion_graph_remove_ref(mut g, i, slot)
+        }
+    }
+    let _ = g.run_ids.remove(g.runs[ri].id)
+    let pos = g.runs[ri].active_pos.to_u64()
+    let last_active = g.active.len() - 1u64
+    if pos < last_active {
+        let sw = g.active[last_active]
+        g.active[pos] = sw
+        g.runs[sw.to_u64()].active_pos = pos.to_u32()
+    }
+    let _ = g.active.pop() catch { NotFound => 0u32 }
+    if g.runs[ri].in_dirty {
+        for k in 0u64..g.dirty_runs.len() {
+            if g.dirty_runs[k] == slot {
+                vec_swap_remove_u32(mut g.dirty_runs, k)
+                break
+            }
+        }
+    }
+    motion_run_clear(mut g.runs[ri])
+    g.runs[ri].next_free = g.runs_free
+    g.runs_free = slot
+    g.fast_all = false
+    g.stats.programs = g.active.len().to_u32()
+    if !g.in_tick { g.commit_touched = true }
+}
+
+pub fn motion_program_start_run(mut g: MotionGraph, slot: u32, now: u64) {
+    let ri = slot.to_u64()
+    if !g.runs[ri].live { return }
+    g.runs[ri].pending = false
+    for k in 0u64..g.runs[ri].values.len() {
+        let vs = g.runs[ri].values[k]
+        g.runs[ri].values[k].x = match motion_graph_index_of(g, Handle { index: vs.index, generation: vs.generation }) {
+            .Some(i) => g.values[i.to_u64()].cur
+            .None => 0.0f64
+        }
+    }
+    if g.runs[ri].nodes.len() == 0u64 {
+        motion_program_finish_run(mut g, slot, true)
+        return
+    }
+    let rm = g.runs[ri].reduce_mode
+    if rm == .Always || (rm == .System && g.last_reduced && mp_run_has_motion(g, slot)) {
+        motion_program_reduce_run(mut g, slot, now)
+        return
+    }
+    mp_start_node(mut g, slot, 0u32, now)
+    motion_program_advance_run(mut g, slot, now)
+}
+
+pub fn motion_program_advance_run(mut g: MotionGraph, slot: u32, now: u64) {
+    let ri = slot.to_u64()
+    g.runs[ri].in_dirty = false
+    if !g.runs[ri].live || g.runs[ri].pending || g.runs[ri].held { return }
+    if mp_advance_node(mut g, slot, 0u32, now).is_some() {
+        let fin = g.runs[ri].nodes[0].finished
+        motion_program_finish_run(mut g, slot, fin)
+    } else {
+        mp_refresh_run_fast_cache(mut g, slot)
+    }
+}
+
+pub fn motion_program_leaf_moving(g: MotionGraph, slot: u32, n: u32) -> bool {
+    if slot.to_u64() >= g.runs.len() { return false }
+    let ri = slot.to_u64()
+    if !g.runs[ri].live || n.to_u64() >= g.runs[ri].nodes.len() { return false }
+    let nd = g.runs[ri].nodes[n.to_u64()]
+    nd.phase == .Active && !nd.interrupted && !nd.resting
+}
+
+fn mp_waits_on(g: MotionGraph, slot: u32, vi: u32) -> bool {
+    let ri = slot.to_u64()
+    for k in 0u64..g.runs[ri].nodes.len() {
+        let nd = g.runs[ri].nodes[k]
+        if nd.kind != .Run || nd.value.index != vi { continue }
+        if nd.phase == .Idle { return true }
+        let p = nd.parent
+        while p != MOTION_NONE {
+            let anc = g.runs[ri].nodes[p.to_u64()]
+            if anc.kind == .Loop && anc.phase == .Active { return true }
+            p = anc.parent
+        }
+    }
+    false
+}
+
+pub fn motion_program_interrupt(mut g: MotionGraph, slot: u32, vi: u32) {
+    let ri = slot.to_u64()
+    if !g.runs[ri].live { return }
+    if g.runs[ri].pending || g.runs[ri].held {
+        motion_program_cancel(mut g, slot, false)
+        return
+    }
+    if g.values[vi.to_u64()].driver_run == slot {
+        let leaf = g.values[vi.to_u64()].driver_leaf
+        mp_interrupt_leaf(mut g, slot, leaf, g.now)
+        return
+    }
+    if mp_waits_on(g, slot, vi) {
+        motion_program_cancel(mut g, slot, false)
+    }
+}
+
+pub fn motion_program_cancel(mut g: MotionGraph, slot: u32, reset: bool) {
+    let ri = slot.to_u64()
+    if !g.runs[ri].live { return }
+    let pending = g.runs[ri].pending
+    if g.runs[ri].nodes.len() != 0u64 && !pending {
+        mp_stop_node(mut g, slot, 0u32, g.now)
+    }
+    if reset && !pending {
+        for k in 0u64..g.runs[ri].values.len() {
+            let vs = g.runs[ri].values[k]
+            if motion_graph_index_of(g, Handle { index: vs.index, generation: vs.generation }) is .Some(i) {
+                motion_graph_write_state(mut g, i, vs.x, 0.0f64)
+            }
+        }
+    }
+    if pending && g.runs[ri].values.len() != 0u64 {
+        let vs = g.runs[ri].values[0]
+        if motion_graph_index_of(g, Handle { index: vs.index, generation: vs.generation }) is .Some(i) {
+            g.runs[ri].last_x = motion_graph_value_at(g, i)
+        }
+    }
+    motion_program_finish_run(mut g, slot, false)
+}
+
+fn mp_step_timing_soa(mut g: MotionGraph, at: ActiveTiming, now: u64) {
+    if now < at.origin_ns {
+        motion_graph_write_state(mut g, at.vi, at.hold, 0.0f64)
+        mp_record_sample(mut g, at.run, at.node, at.vi, 0.0f64)
+        return
+    }
+    let u = (now - at.origin_ns).to_f64() * at.inv_dur
+    let empty: [f32; 0] = []
+    let x = at.from + at.span * motion_easing_apply(at.easing, empty[0u64..0u64], u)
+    let v = at.span * motion_easing_slope(at.easing, empty[0u64..0u64], u) * at.inv_dur_s
+    motion_graph_write_state(mut g, at.vi, x, v)
+    mp_record_sample(mut g, at.run, at.node, at.vi, if std.f64.is_finite(v) { v } else { 0.0f64 })
+}
+
+fn mp_step_spring_soa(mut g: MotionGraph, sp: ActiveSpring, now: u64) {
+    if now < sp.origin_ns {
+        motion_graph_write_state(mut g, sp.vi, sp.hold, 0.0f64)
+        mp_record_sample(mut g, sp.run, sp.node, sp.vi, 0.0f64)
+        return
+    }
+    let (sx, sv) = spring_driver_state(sp.spring, now - sp.origin_ns)
+    if !std.f64.is_finite(sx) || !std.f64.is_finite(sv) {
+        motion_graph_write_state(mut g, sp.vi, sp.spring.to, 0.0f64)
+        mp_record_sample(mut g, sp.run, sp.node, sp.vi, 0.0f64)
+        return
+    }
+    motion_graph_write_state(mut g, sp.vi, sx, sv)
+    mp_record_sample(mut g, sp.run, sp.node, sp.vi, sv)
+}
+
+pub fn motion_program_step_all_soa(mut g: MotionGraph, now: u64) {
+    let min_due = std.u64.MAX
+    for k in 0u64..g.active_timings.len() {
+        let at = g.active_timings[k]
+        if at.end_ns < min_due { min_due = at.end_ns }
+        mp_step_timing_soa(mut g, at, now)
+    }
+    for k in 0u64..g.active_springs.len() {
+        let sp = g.active_springs[k]
+        if sp.end_ns < min_due { min_due = sp.end_ns }
+        mp_step_spring_soa(mut g, sp, now)
+    }
+    if min_due != std.u64.MAX {
+        motion_graph_note_due(mut g, min_due)
+    }
+}
+
+fn mp_step_soa_node(mut g: MotionGraph, kind: SoaKind, idx: u32, now: u64) {
+    match kind {
+        .None => {}
+        .Timing => {
+            let at = g.active_timings[idx.to_u64()]
+            motion_graph_note_due(mut g, at.end_ns)
+            mp_step_timing_soa(mut g, at, now)
+        }
+        .Spring => {
+            let sp = g.active_springs[idx.to_u64()]
+            motion_graph_note_due(mut g, sp.end_ns)
+            mp_step_spring_soa(mut g, sp, now)
+        }
+    }
+}
+
+pub fn motion_program_step_run_fast(mut g: MotionGraph, slot: u32, now: u64) {
+    let ri = slot.to_u64()
+    g.runs[ri].in_dirty = false
+    let fl = g.runs[ri].fast_leaf
+    if fl != MOTION_NONE {
+        let nd = g.runs[ri].nodes[fl.to_u64()]
+        mp_step_soa_node(mut g, nd.soa_kind, nd.soa_idx, now)
+        return
+    }
+    for k in 0u64..g.runs[ri].nodes.len() {
+        let nd = g.runs[ri].nodes[k]
+        if nd.phase == .Active && nd.soa_kind != .None {
+            mp_step_soa_node(mut g, nd.soa_kind, nd.soa_idx, now)
+        }
+    }
+}
+
+@derive(Copy, Eq)
+enum ReduceRes { Done, Held, Active }
+
+fn mp_has_never(g: MotionGraph, slot: u32, from_n: u32) -> bool {
+    let ri = slot.to_u64()
+    let end = from_n.to_u64() + g.runs[ri].nodes[from_n.to_u64()].size.to_u64()
+    for k in from_n.to_u64()..end {
+        if (g.runs[ri].nodes[k].flags & PROG_FLAG_NEVER_REDUCE) != 0u8 { return true }
+    }
+    false
+}
+
+fn mp_has_never_sibling_after(g: MotionGraph, slot: u32, after_n: u32) -> bool {
+    let c = g.runs[slot.to_u64()].nodes[after_n.to_u64()].next
+    while c != MOTION_NONE {
+        if mp_has_never(g, slot, c) { return true }
+        c = g.runs[slot.to_u64()].nodes[c.to_u64()].next
+    }
+    false
+}
+
+fn mp_reset_subtree_idle(mut g: MotionGraph, slot: u32, from: u64, end_i: u64) {
+    let ri = slot.to_u64()
+    for k in from..end_i {
+        if g.runs[ri].nodes[k].kind == .Run && g.runs[ri].nodes[k].phase == .Active {
+            mp_release_driver(mut g, slot, k.to_u32())
+        }
+        g.runs[ri].nodes[k].phase = .Idle
+        g.runs[ri].nodes[k].finished = true
+        g.runs[ri].nodes[k].interrupted = false
+        g.runs[ri].nodes[k].cur = MOTION_NONE
+        g.runs[ri].nodes[k].remaining = 0u32
+        g.runs[ri].nodes[k].iter = 0u32
+        g.runs[ri].nodes[k].resting = false
+        g.runs[ri].nodes[k].held = false
+        g.runs[ri].nodes[k].restart_ns = .None
+    }
+}
+
+fn mp_reduce_leaf(mut g: MotionGraph, slot: u32, n: u32, now: u64) -> ReduceRes {
+    let ri = slot.to_u64()
+    let ni = n.to_u64()
+    let was_active = g.runs[ri].nodes[ni].phase == .Active
+    let interrupted = g.runs[ri].nodes[ni].interrupted
+    let end_at = g.runs[ri].nodes[ni].end_ns
+    let handle = g.runs[ri].nodes[ni].value
+    let spec = g.runs[ri].nodes[ni].spec
+    let hold = g.runs[ri].nodes[ni].hold
+    let drv = g.runs[ri].nodes[ni].driver
+    let tracking = spec.to.value.is_some()
+    if interrupted {
+        if was_active { mp_release_driver(mut g, slot, n) }
+        let _ = mp_done(mut g, slot, n, end_at, false)
+        return .Done
+    }
+    let .Some(vi) = motion_graph_index_of(g, handle) else {
+        if was_active { mp_release_driver(mut g, slot, n) }
+        let _ = mp_done(mut g, slot, n, now, false)
+        return .Done
+    }
+    if !was_active && motion_graph_source_held(g, vi) {
+        let _ = mp_done(mut g, slot, n, now, false)
+        return .Done
+    }
+    if !tracking && was_active { mp_release_driver(mut g, slot, n) }
+    match spec.kind {
+        .Decay => {
+            let x = if was_active {
+                let empty: Vec<f32> = Vec.new()
+                driver_at(mut drv, empty.view_of(), now, hold).x
+            } else {
+                let cur = g.values[vi.to_u64()].cur
+                if spec.has_clamp { std.f64.clamp(cur, spec.clamp_lo, spec.clamp_hi) } else { cur }
+            }
+            motion_graph_write_state(mut g, vi, x, 0.0f64)
+        }
+        _ => {
+            let .Some(to) = motion_graph_operand(g, spec.to) else {
+                if tracking && was_active { mp_release_driver(mut g, slot, n) }
+                let _ = mp_done(mut g, slot, n, now, false)
+                return .Done
+            }
+            let snapped = mp_snapped_target(spec, to)
+            motion_graph_write_state(mut g, vi, snapped, 0.0f64)
+            if tracking {
+                mp_soa_remove(mut g, slot, n)
+                let dr = g.values[vi.to_u64()].driver_run
+                let dl = g.values[vi.to_u64()].driver_leaf
+                if dr == slot && dl != n { mp_interrupt_leaf(mut g, slot, dl, now) }
+                motion_graph_interrupt_value(mut g, vi, slot)
+                let next_drv = mp_build_driver(g, slot, spec, snapped, 0.0f64, snapped, now, now, false)
+                g.runs[ri].nodes[ni].phase = .Active
+                g.runs[ri].nodes[ni].finished = true
+                g.runs[ri].nodes[ni].interrupted = false
+                g.runs[ri].nodes[ni].start_ns = now
+                g.runs[ri].nodes[ni].hold = snapped
+                g.runs[ri].nodes[ni].track_to = to
+                g.runs[ri].nodes[ni].resting = true
+                g.runs[ri].nodes[ni].driver = next_drv
+                g.values[vi.to_u64()].driver_run = slot
+                g.values[vi.to_u64()].driver_leaf = n
+                mp_record_sample(mut g, slot, n, vi, 0.0f64)
+                return .Active
+            }
+        }
+    }
+    mp_record_sample(mut g, slot, n, vi, 0.0f64)
+    let _ = mp_done(mut g, slot, n, now, true)
+    .Done
+}
+
+fn mp_reduce_node(mut g: MotionGraph, slot: u32, n: u32, now: u64, never_inh: bool, keep_delay: bool) -> ReduceRes {
+    let ri = slot.to_u64()
+    let ni = n.to_u64()
+    if g.runs[ri].nodes[ni].phase == .Done { return .Done }
+    if g.runs[ri].nodes[ni].held { return .Held }
+    let never = never_inh || (g.runs[ri].nodes[ni].flags & PROG_FLAG_NEVER_REDUCE) != 0u8
+    if never {
+        if g.runs[ri].nodes[ni].phase == .Idle { mp_start_node(mut g, slot, n, now) }
+        return if mp_advance_node(mut g, slot, n, now).is_some() { .Done } else { .Active }
+    }
+    match g.runs[ri].nodes[ni].kind {
+        .Run => mp_reduce_leaf(mut g, slot, n, now)
+        .Delay => {
+            if keep_delay {
+                if g.runs[ri].nodes[ni].phase == .Idle { mp_start_node(mut g, slot, n, now) }
+                return if mp_advance_node(mut g, slot, n, now).is_some() { .Done } else { .Active }
+            }
+            let _ = mp_done(mut g, slot, n, now, true)
+            .Done
+        }
+        .Sequence => {
+            let cur = if g.runs[ri].nodes[ni].phase == .Idle { g.runs[ri].nodes[ni].first } else { g.runs[ri].nodes[ni].cur }
+            if g.runs[ri].nodes[ni].phase == .Idle {
+                g.runs[ri].nodes[ni].phase = .Active
+                g.runs[ri].nodes[ni].start_ns = now
+                g.runs[ri].nodes[ni].finished = true
+                g.runs[ri].nodes[ni].interrupted = false
+                g.runs[ri].nodes[ni].cur = cur
+            }
+            while cur != MOTION_NONE {
+                g.runs[ri].nodes[ni].cur = cur
+                let keep = g.runs[ri].nodes[cur.to_u64()].kind == .Delay && mp_has_never_sibling_after(g, slot, cur)
+                match mp_reduce_node(mut g, slot, cur, now, false, keep) {
+                    .Active => return .Active
+                    .Held => return .Held
+                    .Done => {}
+                }
+                if !g.runs[ri].nodes[cur.to_u64()].finished {
+                    let _ = mp_done(mut g, slot, n, now, false)
+                    return .Done
+                }
+                cur = g.runs[ri].nodes[cur.to_u64()].next
+            }
+            let _ = mp_done(mut g, slot, n, now, true)
+            .Done
+        }
+        .Parallel => {
+            let stop_together = (g.runs[ri].nodes[ni].flags & PROG_FLAG_STOP_TOGETHER) != 0u8
+            if g.runs[ri].nodes[ni].phase == .Idle {
+                g.runs[ri].nodes[ni].phase = .Active
+                g.runs[ri].nodes[ni].start_ns = now
+                g.runs[ri].nodes[ni].finished = true
+                g.runs[ri].nodes[ni].interrupted = false
+                g.runs[ri].nodes[ni].remaining = g.runs[ri].nodes[ni].child_count.to_u32()
+            }
+            let any_active = false
+            let any_held = false
+            let all_fin = true
+            let c = g.runs[ri].nodes[ni].first
+            while c != MOTION_NONE {
+                let nxt = g.runs[ri].nodes[c.to_u64()].next
+                match mp_reduce_node(mut g, slot, c, now, false, false) {
+                    .Active => any_active = true
+                    .Held => any_held = true
+                    .Done => {
+                        if !g.runs[ri].nodes[c.to_u64()].finished {
+                            all_fin = false
+                            if stop_together {
+                                let o = g.runs[ri].nodes[ni].first
+                                while o != MOTION_NONE {
+                                    let onxt = g.runs[ri].nodes[o.to_u64()].next
+                                    if g.runs[ri].nodes[o.to_u64()].phase == .Active {
+                                        mp_stop_node(mut g, slot, o, now)
+                                    }
+                                    o = onxt
+                                }
+                                let _ = mp_done(mut g, slot, n, now, false)
+                                return .Done
+                            }
+                        }
+                    }
+                }
+                c = nxt
+            }
+            if any_active { return .Active }
+            if any_held { return .Held }
+            let _ = mp_done(mut g, slot, n, now, all_fin)
+            .Done
+        }
+        .Loop => {
+            let iters = g.runs[ri].nodes[ni].iterations
+            let first = g.runs[ri].nodes[ni].first
+            if iters == 0i32 || first == MOTION_NONE {
+                let _ = mp_done(mut g, slot, n, now, true)
+                return .Done
+            }
+            if mp_has_never(g, slot, n) {
+                if g.runs[ri].nodes[ni].phase == .Idle { mp_start_node(mut g, slot, n, now) }
+                return if mp_advance_node(mut g, slot, n, now).is_some() { .Done } else { .Active }
+            }
+            let size = g.runs[ri].nodes[ni].size.to_u64()
+            if iters < 0i32 {
+                if g.runs[ri].nodes[ni].phase == .Idle {
+                    mp_snapshot(mut g, slot, n)
+                    g.runs[ri].nodes[ni].phase = .Active
+                    g.runs[ri].nodes[ni].start_ns = now
+                }
+                mp_reset_subtree_idle(mut g, slot, ni + 1u64, ni + size)
+                for k in (ni + 1u64)..(ni + size) {
+                    if g.runs[ri].nodes[k].kind != .Run { continue }
+                    let val = g.runs[ri].nodes[k].value
+                    let rx = g.runs[ri].nodes[k].reset_x
+                    if motion_graph_index_of(g, val) is .Some(vi) {
+                        motion_graph_write_state(mut g, vi, rx, 0.0f64)
+                    }
+                }
+                g.runs[ri].nodes[ni].phase = .Active
+                g.runs[ri].nodes[ni].held = true
+                g.runs[ri].nodes[ni].restart_ns = .None
+                return .Held
+            }
+            for k in (ni + 1u64)..(ni + size) {
+                let lf = g.runs[ri].nodes[k]
+                if lf.kind == .Run && lf.phase == .Active && lf.spec.kind == .Decay {
+                    if motion_graph_index_of(g, lf.value) is .Some(vi) {
+                        let drv = lf.driver
+                        let empty: Vec<f32> = Vec.new()
+                        let x = driver_at(mut drv, empty.view_of(), now, lf.hold).x
+                        motion_graph_write_state(mut g, vi, x, 0.0f64)
+                    }
+                }
+            }
+            mp_reset_subtree_idle(mut g, slot, ni + 1u64, ni + size)
+            g.runs[ri].nodes[ni].phase = .Active
+            g.runs[ri].nodes[ni].iter = iters.to_u32()
+            let _ = mp_reduce_node(mut g, slot, first, now, false, false)
+            let fin = g.runs[ri].nodes[first.to_u64()].finished
+            let _ = mp_done(mut g, slot, n, now, fin)
+            .Done
+        }
+    }
+}
+
+pub fn motion_program_reduce_run(mut g: MotionGraph, slot: u32, now: u64) {
+    let ri = slot.to_u64()
+    if !g.runs[ri].live || g.runs[ri].held || g.runs[ri].reduce_mode == .Never { return }
+    g.runs[ri].in_dirty = false
+    if g.runs[ri].nodes.len() == 0u64 {
+        motion_program_finish_run(mut g, slot, true)
+        return
+    }
+    match mp_reduce_node(mut g, slot, 0u32, now, false, false) {
+        .Done => {
+            let fin = g.runs[ri].nodes[0].finished
+            motion_program_finish_run(mut g, slot, fin)
+        }
+        .Held => g.runs[ri].held = true
+        .Active => {}
+    }
+}
+
+fn mp_run_has_motion(g: MotionGraph, slot: u32) -> bool {
+    let ri = slot.to_u64()
+    for k in 0u64..g.runs[ri].nodes.len() {
+        let nd = g.runs[ri].nodes[k]
+        if (nd.flags & PROG_FLAG_NEVER_REDUCE) != 0u8 { continue }
+        match nd.kind {
+            .Loop => { if nd.iterations < 0i32 { return true } }
+            .Run => {
+                match nd.spec.kind {
+                    .Timing => { if nd.spec.duration_ns > 0u64 { return true } }
+                    .Decay => {
+                        match nd.spec.v0 {
+                            .None => return true
+                            .Some(v0) => if v0 != 0.0f64 { return true }
+                        }
+                    }
+                    _ => return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub fn motion_program_collect_due(mut g: MotionGraph, slot: u32) {
+    let ri = slot.to_u64()
+    if !g.runs[ri].live || g.runs[ri].pending || g.runs[ri].held { return }
+    for k in 0u64..g.runs[ri].nodes.len() {
+        let nd = g.runs[ri].nodes[k]
+        if nd.phase != .Active || nd.held { continue }
+        match nd.kind {
+            .Delay => motion_graph_note_due(mut g, nd.end_ns)
+            .Run => {
+                if !nd.interrupted && !nd.resting {
+                    if driver_end_ns(nd.driver) is .Some(e) {
+                        motion_graph_note_due(mut g, e)
+                    } else {
+                        motion_graph_note_due(mut g, sat_add_u64(g.now, MOTION_FRAME_WAKE_NS))
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}

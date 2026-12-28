@@ -1,0 +1,726 @@
+// Pointer, wheel, link hover/click, selection gesture, copy/paste, and scrollback actions.
+namespace zrowui_terminal
+
+pub const NOTCH_ROWS: f32 = 3.0f32
+pub const NOTCH_POINTS: f32 = 40.0f32
+pub const PUMP_BUDGET_BYTES: u64 = 262144u64
+pub const STREAM_PIECE_BYTES: u64 = 3072u64
+pub const RECORD_OVERHEAD: u64 = 64u64
+pub const RECEIPT_BYTES: u64 = 24u64
+
+pub const MOD_SHIFT: u32 = 1u32
+pub const MOD_CTRL: u32 = 2u32
+pub const MOD_ALT: u32 = 4u32
+pub const MOD_META: u32 = 8u32
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ScrollAction {
+    PageUp,
+    PageDown,
+    ToTop,
+    ToBottom,
+    PrevPrompt,
+    NextPrompt,
+}
+
+fn clamp_cell(device: f32, cell_px: u32, count: u32) -> u32 {
+    let denom = if cell_px == 0u32 { 1.0f32 } else { cell_px.to_f32() }
+    let at = std.f32.floor(device / denom)
+    if at <= 0.0f32 {
+        return 0u32
+    }
+    let top = (if count == 0u32 { 0u32 } else { count - 1u32 }).to_f32()
+    if at > top { top.to_u32() } else { at.to_u32() }
+}
+
+pub fn pointer_cell_at(grid: ViewGrid, x: f32, y: f32) -> CellPos {
+    let px = x * grid.scale - grid.pad_x.to_f32()
+    let py = y * grid.scale - grid.pad_y.to_f32()
+    CellPos {
+        column: clamp_cell(px, grid.cell_width, grid.cols),
+        row: clamp_cell(py, grid.cell_height, grid.rows),
+    }
+}
+
+fn left_half_col(term: vt.Terminal, col: u32, row: u32) -> u32 {
+    if col == 0u32 {
+        return 0u32
+    }
+    let w = term.cell(row.to_u64(), col.to_u64()).width()
+    if w == .WideTail { col - 1u32 } else { col }
+}
+
+fn full_width_col(term: vt.Terminal, cols: u32, col: u32, row: u32) -> u32 {
+    let w = term.cell(row.to_u64(), col.to_u64()).width()
+    if w == .Wide && col + 1u32 < cols { col + 1u32 } else { col }
+}
+
+fn hyperlink_span(term: vt.Terminal, cols: u32, col: u32, row: u32, uri: str) -> LinkHover {
+    let first = col
+    while first > 0u32 {
+        if term.hyperlink_at(row.to_u64(), (first - 1u32).to_u64()) is .Some(h) && h.uri == uri {
+            first -= 1u32
+        } else {
+            break
+        }
+    }
+    let last = col
+    while last + 1u32 < cols {
+        if term.hyperlink_at(row.to_u64(), (last + 1u32).to_u64()) is .Some(h) && h.uri == uri {
+            last += 1u32
+        } else {
+            break
+        }
+    }
+    LinkHover { row: row, first: first, last: last }
+}
+
+pub struct DetectedLink {
+    pub kind: LinkKind
+    pub text: str
+    pub hover: LinkHover
+}
+
+pub fn detect_link_at(term: vt.Terminal, cols: u32, col_at: u32, row: u32, want_path: bool) -> Option<DetectedLink> {
+    let col = left_half_col(term, col_at, row)
+    if term.hyperlink_at(row.to_u64(), col.to_u64()) is .Some(h) && h.uri.len() > 0u64 {
+        let hover = hyperlink_span(term, cols, col, row, h.uri)
+        return .Some(DetectedLink { kind: .Url, text: h.uri, hover: hover })
+    }
+    let runes: Vec<u32> = []
+    let rcols: Vec<u16> = []
+    let r64 = row.to_u64()
+    for x in 0u32..cols {
+        if runes.len() >= MAX_ROW_RUNES {
+            break
+        }
+        let cell = term.cell(r64, x.to_u64())
+        let w = cell.width()
+        if w == .WideTail || w == .WideHead {
+            continue
+        }
+        match cell.content() {
+            .Empty => {
+                runes.push(0x20u32)
+                rcols.push(x.to_u16())
+            }
+            .BgPalette(_) => {
+                runes.push(0x20u32)
+                rcols.push(x.to_u16())
+            }
+            .BgRgb { .. } => {
+                runes.push(0x20u32)
+                rcols.push(x.to_u16())
+            }
+            .Scalar(cp) => {
+                runes.push(if cp <= 0x10ffffu32 { cp } else { 0xfffdu32 })
+                rcols.push(x.to_u16())
+            }
+            .Grapheme(_) => {
+                let gs = term.grapheme_at(r64, x.to_u64())
+                let at: u64 = 0u64
+                while at < gs.len() && runes.len() < MAX_ROW_RUNES {
+                    let d = std.text.decode_char(gs, at)
+                    let cp: u32 = d.c
+                    runes.push(cp)
+                    rcols.push(x.to_u16())
+                    at += d.len
+                }
+            }
+        }
+    }
+    let .Some(found) = link_at(runes.view_of(), rcols.view_of(), col.to_u16(), want_path) else {
+        return .None
+    }
+    let text = ""
+    let end = found.start + found.len
+    for i in found.start..end {
+        text.push(std.text.from_scalar(runes[i]))
+    }
+    let last_col = full_width_col(term, cols, rcols[end - 1u64].to_u32(), row)
+    .Some(DetectedLink {
+        kind: found.kind,
+        text: text,
+        hover: LinkHover {
+            row: row,
+            first: rcols[found.start].to_u32(),
+            last: last_col,
+        },
+    })
+}
+
+fn emit_link_event(mut entry: TerminalEntry, kind: LinkKind, text: str) {
+    let raw = std.bytes.of_str(text)
+    let p = utf8_prefix_len(raw.view_of(), LINK_TEXT_BYTES)
+    let hdr = [0u8; 8]
+    zrowui_ext.write_u32_le(mut hdr, 0u64, if kind == .Url { 0u32 } else { 1u32 })
+    zrowui_ext.write_u32_le(mut hdr, 4u64, p.len.to_u32())
+    let flags = if p.truncated { EVENT_FLAG_TRUNCATED } else { 0u32 }
+    entry.accept_two(.Link, flags, hdr, raw.view_of()[0u64..p.len])
+}
+
+pub fn emit_paste_status(mut entry: TerminalEntry, status: u32, sent: u64, total: u64) {
+    let buf = [0u8; 24]
+    zrowui_ext.write_u32_le(mut buf, 0u64, status)
+    zrowui_ext.write_u64_le(mut buf, 8u64, sent)
+    zrowui_ext.write_u64_le(mut buf, 16u64, total)
+    entry.accept_event(.PasteStatus, 0u32, buf)
+}
+
+pub fn emit_paste_confirm(mut entry: TerminalEntry, raw: [u8]) {
+    let p = utf8_prefix_len(raw, PASTE_PREVIEW_BYTES)
+    let hdr = [0u8; 16]
+    zrowui_ext.write_u64_le(mut hdr, 0u64, raw.len())
+    zrowui_ext.write_u32_le(mut hdr, 8u64, p.len.to_u32())
+    let flags = if p.truncated { EVENT_FLAG_TRUNCATED } else { 0u32 }
+    entry.accept_two(.PasteConfirm, flags, hdr, raw[0u64..p.len])
+}
+
+fn release_held_paste_replies(mut entry: TerminalEntry) {
+    if entry.pty is .Some(_) {
+        let .Some(s) = std.mem.replace(mut entry.pty, .None) else {
+            return
+        }
+        s.release_held_replies()
+        entry.pty = .Some(move s)
+    }
+}
+
+pub fn pump_paste(mut entry: TerminalEntry, mut pool: PtyPool) needs { pty.PtySys, std.os.Libc } {
+    if entry.paste.phase != .Sending {
+        return
+    }
+    let taken_total: u64 = 0u64
+    let stale = false
+    let prog = PasteProgress { sent: 0u64, total: 0u64, done: false }
+    while taken_total < PUMP_BUDGET_BYTES {
+        let rem_len = entry.paste.remaining().len()
+        if rem_len == 0u64 {
+            prog = entry.paste.advance(0u64)
+            break
+        }
+        let taken: u64 = 0u64
+        if entry.pty is .Some(_) {
+            let .Some(s) = std.mem.replace(mut entry.pty, .None) else {
+                stale = true
+                break
+            }
+            if s.phase != .Running || s.input_ended {
+                entry.pty = .Some(move s)
+                stale = true
+                break
+            }
+            let n = s.outbound.push_partial(entry.paste.remaining())
+            if n > 0u64 {
+                let st = s.flush_pending(mut pool)
+                if st == .Failed {
+                    entry.pty = .Some(move s)
+                    stale = true
+                    break
+                }
+            }
+            entry.pty = .Some(move s)
+            taken = n
+        } else {
+            let room = entry.events.room()
+            if room <= RECORD_OVERHEAD + RECEIPT_BYTES {
+                break
+            }
+            let avail = room - RECORD_OVERHEAD - RECEIPT_BYTES
+            let cap1 = if rem_len < STREAM_PIECE_BYTES { rem_len } else { STREAM_PIECE_BYTES }
+            let n = if cap1 < avail { cap1 } else { avail }
+            if n == 0u64 || !entry.events.can_take_keeping(n + RECORD_OVERHEAD, 1u64, RECEIPT_BYTES) {
+                break
+            }
+            entry.accept_event(.Input, 0u32, entry.paste.remaining()[0u64..n])
+            taken = n
+        }
+        if taken == 0u64 {
+            break
+        }
+        taken_total += taken
+        prog = entry.paste.advance(taken)
+        if prog.done {
+            break
+        }
+    }
+    if stale {
+        let sent = entry.paste.sent
+        let total = entry.paste.encoded.len()
+        entry.paste.reset()
+        emit_paste_status(mut entry, PASTE_STATUS_DROPPED, sent, total)
+        entry.count_input_dropped()
+        release_held_paste_replies(mut entry)
+        return
+    }
+    if prog.done {
+        release_held_paste_replies(mut entry)
+        emit_paste_status(mut entry, PASTE_STATUS_SENT, prog.sent, prog.total)
+    } else if taken_total > 0u64 {
+        emit_paste_status(mut entry, PASTE_STATUS_SENDING, prog.sent, prog.total)
+    }
+}
+
+pub fn reset_for_send(mut entry: TerminalEntry) {
+    entry.vt.scroll_bottom()
+    entry.vt.term.clear_selection()
+}
+
+pub fn start_paste_bytes(mut v: View, mut entry: TerminalEntry, mut pool: PtyPool, data: [u8]) -> bool needs { pty.PtySys, std.os.Libc } {
+    let bracketed = entry.vt.bracketed_paste()
+    let emit = entry.policy.paste == .Emit
+    let start: PasteStart = entry.paste.clipboard_start(data, emit, bracketed) catch {
+        _ => { return false }
+    }
+    match start {
+        .None => false,
+        .Sending => {
+            reset_for_send(mut entry)
+            pump_paste(mut entry, mut pool)
+            v.repaint = true
+            true
+        }
+        .Held => {
+            emit_paste_confirm(mut entry, data)
+            v.repaint = true
+            true
+        }
+    }
+}
+
+pub fn select_all_view(mut v: View, mut entry: TerminalEntry) -> bool {
+    entry.vt.select_all()
+    v.repaint = true
+    true
+}
+
+pub fn scroll_action_view(mut v: View, mut entry: TerminalEntry, action: ScrollAction) -> bool {
+    if entry.vt.is_alt_screen() {
+        return false
+    }
+    let page = if v.applied.rows > 1u32 { (v.applied.rows - 1u32).to_i32() } else { 1i32 }
+    match action {
+        .PageUp => entry.vt.scroll_rows_wire(0i32 - page),
+        .PageDown => entry.vt.scroll_rows_wire(page),
+        .ToTop => entry.vt.scroll_top(),
+        .ToBottom => entry.vt.scroll_bottom(),
+        .PrevPrompt => entry.vt.scroll_prompt(-1i32),
+        .NextPrompt => entry.vt.scroll_prompt(1i32),
+    }
+    v.ptr.has_hover_cell = false
+    v.repaint = true
+    true
+}
+
+pub fn update_hover(mut v: View, entry: TerminalEntry, grid: ViewGrid, cell: CellPos, mods: u32) {
+    if !v.ptr.inside || (mods & MOD_META) == 0u32 || v.ptr.selecting || v.ptr.reporting {
+        v.ptr.has_hover = false
+        v.ptr.has_hover_cell = false
+        v.ptr.hover_due = false
+        v.ptr.cursor = .Text
+        return
+    }
+    let want_path = entry.policy.links == .Emit
+    let cache_hit = !v.ptr.hover_due
+        && v.ptr.hover_revision == entry.revision
+        && v.ptr.hover_cols == grid.cols
+        && v.ptr.hover_want_path == want_path
+        && v.ptr.has_hover_cell
+        && v.ptr.hover_cell == cell
+    if !cache_hit {
+        match detect_link_at(entry.vt.term, grid.cols, cell.column, cell.row, want_path) {
+            .Some(found) => {
+                v.ptr.has_hover = true
+                v.ptr.hover = found.hover
+            }
+            .None => {
+                v.ptr.has_hover = false
+            }
+        }
+        v.ptr.has_hover_cell = true
+        v.ptr.hover_cell = cell
+        v.ptr.hover_revision = entry.revision
+        v.ptr.hover_cols = grid.cols
+        v.ptr.hover_want_path = want_path
+    }
+    v.ptr.hover_due = false
+    v.ptr.cursor = if v.ptr.has_hover { .Pointer } else { .Text }
+}
+
+pub fn modifiers_changed(mut v: View, entry: TerminalEntry, mods: u32) {
+    if v.ptr.modifiers == mods && !v.ptr.hover_due {
+        return
+    }
+    v.ptr.modifiers = mods
+    if !v.ptr.inside {
+        v.ptr.hover_due = false
+        return
+    }
+    let .Some(grid) = v.pointer_grid() else {
+        v.ptr.hover_due = false
+        return
+    }
+    update_hover(mut v, entry, grid, pointer_cell_at(grid, v.ptr.pointer_x, v.ptr.pointer_y), mods)
+}
+
+fn clamp_px_u32(v: f32) -> u32 {
+    if !v.is_finite() || v <= 0.0f32 {
+        return 0u32
+    }
+    if v >= 65535.0f32 {
+        return 65535u32
+    }
+    v.to_u32()
+}
+
+fn mouse_button_of(ev: zrowui_ext.PointerEvent) -> vt.MouseButton {
+    if ev.phase == 1u32 && ev.buttons == 0u32 {
+        return .None
+    }
+    match ev.button {
+        0u32 => .Left,
+        1u32 => .Right,
+        2u32 => .Middle,
+        _ => .None,
+    }
+}
+
+fn report_mouse_event(
+    mut v: View,
+    mut entry: TerminalEntry,
+    mut pool: PtyPool,
+    ev: zrowui_ext.PointerEvent,
+    grid: ViewGrid,
+    cell: CellPos,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    let action: vt.MouseAction = match ev.phase {
+        0u32 => .Press,
+        1u32 => .Move,
+        _ => .Release,
+    }
+    if ev.phase == 0u32 {
+        v.ptr.reporting = true
+    } else if ev.phase == 2u32 && ev.buttons == 0u32 {
+        v.ptr.reporting = false
+    } else if ev.phase == 3u32 {
+        v.ptr.reporting = false
+    }
+    if action == .Move && v.ptr.has_last_mouse
+        && v.ptr.last_mouse_col == cell.column.to_i64()
+        && v.ptr.last_mouse_row == cell.row.to_i64()
+        && entry.vt.term.modes().mouse_encoding != .SgrPixel
+    {
+        return false
+    }
+    v.ptr.has_last_mouse = true
+    v.ptr.last_mouse_col = cell.column.to_i64()
+    v.ptr.last_mouse_row = cell.row.to_i64()
+
+    let mev = vt.MouseEvent {
+        button: mouse_button_of(ev),
+        action: action,
+        mods: key_mods_from_ui(ev.modifiers),
+        col: cell.column.to_u64(),
+        row: cell.row.to_u64(),
+        px_x: clamp_px_u32(ev.local.x * grid.scale),
+        px_y: clamp_px_u32(ev.local.y * grid.scale),
+    }
+    let bytes = entry.vt.encode_mouse_bytes(mev)
+    if bytes.len() > 0u64 {
+        try {
+            entry.send_input_bytes(mut pool, bytes.view_of())?
+        } catch {
+            _ => entry.count_input_dropped(),
+        }
+        return true
+    }
+    ev.phase != 1u32
+}
+
+pub fn handle_pointer_event(
+    mut v: View,
+    mut entry: TerminalEntry,
+    mut pool: PtyPool,
+    ev: zrowui_ext.PointerEvent,
+    now_ns: u64,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    let .Some(grid) = v.pointer_grid() else {
+        return false
+    }
+    v.ptr.pointer_x = ev.local.x
+    v.ptr.pointer_y = ev.local.y
+    let cell = pointer_cell_at(grid, ev.local.x, ev.local.y)
+    let is_leave = ev.crossing == 2u32
+    if v.ptr.link_press {
+        v.ptr.link_press = ev.phase != 2u32 && ev.phase != 3u32
+        if is_leave {
+            v.ptr.inside = false
+            update_hover(mut v, entry, grid, cell, ev.modifiers)
+            v.ptr.has_last_mouse = false
+        }
+        return true
+    }
+    v.ptr.inside = !is_leave
+    v.ptr.modifiers = ev.modifiers
+    if v.ptr.inside && (ev.modifiers & MOD_META) != 0u32 && !v.ptr.selecting && !v.ptr.reporting && ev.phase == 0u32 && ev.button == 0u32 {
+        let want_path = entry.policy.links == .Emit
+        if detect_link_at(entry.vt.term, grid.cols, cell.column, cell.row, want_path) is .Some(found) {
+            v.ptr.has_hover = true
+            v.ptr.hover = found.hover
+            v.ptr.has_hover_cell = true
+            v.ptr.hover_cell = cell
+            v.ptr.hover_revision = entry.revision
+            v.ptr.hover_cols = grid.cols
+            v.ptr.hover_want_path = want_path
+            v.ptr.hover_due = false
+            v.ptr.cursor = .Pointer
+            v.ptr.link_press = true
+            emit_link_event(mut entry, found.kind, found.text)
+            return true
+        }
+    } else {
+        update_hover(mut v, entry, grid, cell, ev.modifiers)
+    }
+
+    let shift_bypass = entry.vt.shift_bypasses_mouse((ev.modifiers & MOD_SHIFT) != 0u32)
+    let track = entry.vt.mouse_tracking_active() && !shift_bypass
+    let handled = if (track && !v.ptr.selecting) || v.ptr.reporting {
+        report_mouse_event(mut v, mut entry, mut pool, ev, grid, cell)
+    } else {
+        let geom = GestureGeometry {
+            cols: grid.cols.to_u64(),
+            rows: grid.rows.to_u64(),
+            cell_width: grid.cell_width,
+            cell_height: grid.cell_height,
+            pad_x: grid.pad_x,
+            pad_y: grid.pad_y,
+        }
+        let px = (ev.local.x * grid.scale).to_f64()
+        let py = (ev.local.y * grid.scale).to_f64()
+        if ev.phase == 0u32 {
+            if ev.button == 1u32 && entry.policy.right_click != .ContextMenu {
+                v.repaint = true
+                true
+            } else if ev.button != 0u32 {
+                false
+            } else {
+                v.ptr.selecting = true
+                let rect = (ev.modifiers & MOD_ALT) != 0u32
+                v.ptr.rectangle = rect
+                let sel_opt = v.ptr.gesture.press(entry.vt.term, cell.row.to_u64(), cell.column.to_u64(), px, py, grid.scale.to_f64(), now_ns, rect)
+                match sel_opt {
+                    .Some(sel) => entry.vt.term.set_selection(sel),
+                    .None => entry.vt.term.clear_selection(),
+                }
+                v.repaint = true
+                true
+            }
+        } else if ev.phase == 1u32 {
+            if !v.ptr.selecting {
+                false
+            } else {
+                let rect = (ev.modifiers & MOD_ALT) != 0u32
+                v.ptr.rectangle = rect
+                if v.ptr.gesture.drag(entry.vt.term, cell.row.to_u64(), cell.column.to_u64(), py, geom, rect) is .Some(sel) {
+                    entry.vt.term.set_selection(sel)
+                }
+                v.ptr.ticking = v.ptr.gesture.autoscroll != .None
+                v.repaint = true
+                true
+            }
+        } else if ev.phase == 2u32 {
+            if !v.ptr.selecting || ev.button != 0u32 {
+                false
+            } else {
+                v.ptr.selecting = false
+                v.ptr.ticking = false
+                v.ptr.rectangle = false
+                v.ptr.gesture.release()
+                v.repaint = true
+                true
+            }
+        } else {
+            v.ptr.selecting = false
+            v.ptr.ticking = false
+            v.ptr.rectangle = false
+            v.ptr.gesture.reset()
+            true
+        }
+    }
+    if is_leave {
+        v.ptr.has_last_mouse = false
+    }
+    handled
+}
+
+pub fn tick_autoscroll(mut v: View, mut entry: TerminalEntry) {
+    if !v.ptr.ticking {
+        return
+    }
+    let .Some(grid) = v.pointer_grid() else {
+        v.ptr.ticking = false
+        return
+    }
+    let cell = pointer_cell_at(grid, v.ptr.pointer_x, v.ptr.pointer_y)
+    let geom = GestureGeometry {
+        cols: grid.cols.to_u64(),
+        rows: grid.rows.to_u64(),
+        cell_width: grid.cell_width,
+        cell_height: grid.cell_height,
+        pad_x: grid.pad_x,
+        pad_y: grid.pad_y,
+    }
+    let py = (v.ptr.pointer_y * grid.scale).to_f64()
+    if v.ptr.gesture.tick_autoscroll(mut entry.vt.term, cell.row.to_u64(), cell.column.to_u64(), py, geom) is .Some(sel) {
+        entry.vt.term.set_selection(sel)
+    }
+    v.ptr.has_hover_cell = false
+    v.ptr.ticking = v.ptr.gesture.autoscroll != .None
+    v.repaint = true
+}
+
+pub fn handle_wheel(
+    mut v: View,
+    mut entry: TerminalEntry,
+    mut pool: PtyPool,
+    ev: zrowui_ext.ScrollEvent,
+    now_ns: u64,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    let .Some(grid) = v.pointer_grid() else {
+        return false
+    }
+    if !ev.delta.y.is_finite() {
+        return true
+    }
+    if (ev.modifiers & MOD_META) != 0u32 {
+        if entry.policy.zoom == .Off {
+            return true
+        }
+        let steps: i32 = if !ev.precise {
+            if ev.delta.y < 0.0f32 { 1i32 } else if ev.delta.y > 0.0f32 { -1i32 } else { 0i32 }
+        } else {
+            if !v.ptr.zoomed.is_finite() {
+                v.ptr.zoomed = 0.0f32
+            }
+            v.ptr.zoomed -= ev.delta.y
+            let raw_steps = v.ptr.zoomed / NOTCH_POINTS
+            if !raw_steps.is_finite() {
+                v.ptr.zoomed = 0.0f32
+                return true
+            }
+            let max_s = MAX_ZOOM_STEPS.to_f32()
+            let whole = if raw_steps >= max_s {
+                v.ptr.zoomed = 0.0f32
+                MAX_ZOOM_STEPS
+            } else if raw_steps <= (0.0f32 - max_s) {
+                v.ptr.zoomed = 0.0f32
+                0i32 - MAX_ZOOM_STEPS
+            } else {
+                let w = raw_steps.to_i32()
+                v.ptr.zoomed -= w.to_f32() * NOTCH_POINTS
+                w
+            }
+            whole
+        }
+        if steps != 0i32 {
+            if entry.policy.zoom == .Emit {
+                let buf = [0u8; 4]
+                zrowui_ext.write_i32_le(mut buf, 0u64, steps)
+                entry.accept_event(.Zoom, 0u32, buf)
+            } else {
+                v.zoom_by(steps)
+            }
+        }
+        return true
+    }
+    let ch = grid.cell_height.to_f32() / grid.scale
+    if !(ch > 0.0f32) || !ch.is_finite() {
+        return true
+    }
+    if !v.ptr.scrolled.is_finite() {
+        v.ptr.scrolled = 0.0f32
+    }
+    let dy = if ev.precise { ev.delta.y } else { ev.delta.y / NOTCH_POINTS * NOTCH_ROWS * ch }
+    if !dy.is_finite() {
+        return true
+    }
+    v.ptr.scrolled += dy
+    let raw_rows = v.ptr.scrolled / ch
+    if !raw_rows.is_finite() {
+        v.ptr.scrolled = 0.0f32
+        return true
+    }
+    let max_wheel_rows: i32 = 64i32
+    let max_wheel_f = max_wheel_rows.to_f32()
+    let rows: i32 = if raw_rows >= max_wheel_f {
+        v.ptr.scrolled = 0.0f32
+        max_wheel_rows
+    } else if raw_rows <= (0.0f32 - max_wheel_f) {
+        v.ptr.scrolled = 0.0f32
+        0i32 - max_wheel_rows
+    } else {
+        let r = raw_rows.to_i32()
+        v.ptr.scrolled -= r.to_f32() * ch
+        r
+    }
+    if rows == 0i32 {
+        return true
+    }
+    let shift_bypass = entry.vt.shift_bypasses_mouse((ev.modifiers & MOD_SHIFT) != 0u32)
+    let takes_mouse = entry.vt.mouse_tracking_active() && !shift_bypass
+    let alt_arrows = !takes_mouse && entry.vt.is_alt_screen() && entry.vt.alt_scroll()
+    if !takes_mouse && !alt_arrows {
+        if entry.policy.scroll == .Emit {
+            let buf = [0u8; 4]
+            zrowui_ext.write_i32_le(mut buf, 0u64, rows)
+            entry.accept_event(.Scroll, 0u32, buf)
+            return true
+        }
+        entry.vt.scroll_rows_wire(rows)
+        v.ptr.has_hover_cell = false
+        v.repaint = true
+        return true
+    }
+    let count = if rows < 0i32 { (0i32 - rows).to_u32() } else { rows.to_u32() }
+    if takes_mouse {
+        let cell = pointer_cell_at(grid, ev.local.x, ev.local.y)
+        let btn: vt.MouseButton = if rows > 0i32 { .WheelDown } else { .WheelUp }
+        for _ in 0u32..count {
+            let bytes = entry.vt.encode_mouse_bytes(vt.MouseEvent {
+                button: btn,
+                action: .Press,
+                mods: key_mods_from_ui(ev.modifiers),
+                col: cell.column.to_u64(),
+                row: cell.row.to_u64(),
+                px_x: clamp_px_u32(ev.local.x * grid.scale),
+                px_y: clamp_px_u32(ev.local.y * grid.scale),
+            })
+            if bytes.len() > 0u64 {
+                try {
+                    entry.send_input_bytes(mut pool, bytes.view_of())?
+                } catch {
+                    _ => entry.count_input_dropped(),
+                }
+            }
+        }
+    } else {
+        let key: vt.Key = if rows > 0i32 { .Down } else { .Up }
+        let opt_alt: vt.OptionAsAlt = if entry.option_as_alt { .Both } else { .None }
+        for _ in 0u32..count {
+            let bytes = entry.vt.encode_key_bytes(vt.KeyEvent {
+                key: key,
+                mods: vt.KeyMods.none(),
+                action: .Press,
+            }, opt_alt)
+            if bytes.len() > 0u64 {
+                try {
+                    entry.send_input_bytes(mut pool, bytes.view_of())?
+                } catch {
+                    _ => entry.count_input_dropped(),
+                }
+            }
+        }
+        v.restart_blink(now_ns)
+    }
+    true
+}

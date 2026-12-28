@@ -1,0 +1,561 @@
+namespace zrowui_core_wire
+
+pub const QUEUE_MAX_TXNS: u32 = MAX_QUEUE_TXNS
+pub const QUEUE_MAX_BYTES: u64 = MAX_QUEUE_BYTES
+
+/// Consistent `(apply_total_ns, tree_applied_seq)` snapshot read under the queue mutex.
+@derive(Copy, Eq, Show, Default)
+pub struct ApplyState {
+    pub total_ns: u64
+    pub seq: u64
+}
+
+/// Outcome returned by `drain_budgeted` (`core/queue.zig` `DrainResult`).
+@derive(Copy, Eq, Show, Default)
+pub struct DrainResult {
+    pub processed: u32
+    pub remaining: bool
+    pub budget_exhausted: bool
+    pub elapsed_ns: u64
+    pub max_transaction_ns: u64
+    pub overruns: u32
+}
+
+/// Outcome of applying one queued transaction inside `Queue.drain_budgeted`.
+@derive(Copy, Eq, Show)
+pub enum TxApplyOutcome {
+    Ok,
+    /// Head awaits window cleanup: keep exact head/sequence, emit no ack, do not fail-stop.
+    CleanupBlocked,
+    /// Transaction rejected: ack with `(status, failed_item)` and fail-stop subsequent items.
+    Rejected { status: Status, failed_item: u32 },
+}
+
+/// Owner-side transaction applier and clock hook for `Queue.drain_budgeted`.
+pub trait TxApplier {
+    fn apply_tx(mut a: Self, seq: u64, words: [u32], payload: [u8]) -> TxApplyOutcome
+    fn now_ns(a: Self) -> u64
+    fn on_ack_wake(mut a: Self)
+}
+
+/// One queued copied transaction owned by `Queue`.
+pub struct TxEntry {
+    pub seq: u64
+    pub accepted_ns: u64
+    pub perf_epoch: u32
+    pub words: Vec<u32>
+    pub payload: Vec<u8>
+}
+
+pub fn TxEntry.byte_size(e: TxEntry) -> u64 {
+    e.words.len() * 4u64 + e.payload.len()
+}
+
+pub struct QueueInner {
+    entries: Vec<Option<TxEntry>>
+    head: u64
+    entry_len: u64
+    queued: u32
+    queued_bytes: u64
+    inflight: u32
+    next_seq: u64
+    closed: bool
+    fail_stopped: bool
+    cleanup_blocked: bool
+    extension_blocked: bool
+    acks: Vec<Ack>
+    ack_head: u64
+    ack_len: u64
+    metrics: TxnRing
+    tree_applied_seq: u64
+    wake_pending: bool
+}
+
+/// Bounded thread-safe async transaction queue (256 txns / 16 MiB cap, fail-stop ack ring).
+/// Uses `Shared<Mutex<QueueInner>>` + lock-free `applied_seq` `Shared<Atomic<u64>>` so any
+/// producer thread can call `Queue.share` and submit concurrently.
+pub linear struct Queue {
+    priv applied_seq_a: std.sync.Shared<std.sync.Atomic<u64>>
+    priv inner: std.sync.Shared<std.sync.Mutex<QueueInner>>
+}
+
+pub fn Queue.new() -> Queue {
+    let cap = QUEUE_MAX_TXNS.to_u64()
+    let entries: Vec<Option<TxEntry>> = Vec.with_capacity(cap)
+    for _i in 0u64..cap {
+        entries.push(.None)
+    }
+    let acks: Vec<Ack> = Vec.with_capacity(cap)
+    let zero_ack = Ack { seq_lo: 0u32, seq_hi: 0u32, status: 0i32, failed_item: 0u32 }
+    for _i in 0u64..cap {
+        acks.push(zero_ack)
+    }
+    Queue {
+        applied_seq_a: std.sync.Shared.new_atomic(0u64),
+        inner: std.sync.Shared.new_mutex(QueueInner {
+            entries: move entries,
+            head: 0u64,
+            entry_len: 0u64,
+            queued: 0u32,
+            queued_bytes: 0u64,
+            inflight: 0u32,
+            next_seq: 1u64,
+            closed: false,
+            fail_stopped: false,
+            cleanup_blocked: false,
+            extension_blocked: false,
+            acks: move acks,
+            ack_head: 0u64,
+            ack_len: 0u64,
+            metrics: TxnRing.new(),
+            tree_applied_seq: 0u64,
+            wake_pending: false,
+        }),
+    }
+}
+
+pub fn Queue.share(q: Queue) -> Queue {
+    Queue {
+        applied_seq_a: q.applied_seq_a.share(),
+        inner: q.inner.share(),
+    }
+}
+
+pub fn Queue.into_handles(move q: Queue) -> (std.sync.Shared<std.sync.Atomic<u64>>, std.sync.Shared<std.sync.Mutex<QueueInner>>) {
+    let Queue { applied_seq_a, inner } = move q
+    (move applied_seq_a, move inner)
+}
+
+pub fn Queue.from_handles(
+    move applied_seq_a: std.sync.Shared<std.sync.Atomic<u64>>,
+    move inner: std.sync.Shared<std.sync.Mutex<QueueInner>>,
+) -> Queue {
+    Queue { applied_seq_a: move applied_seq_a, inner: move inner }
+}
+
+pub fn Queue.close(move q: Queue) {
+    let Queue { applied_seq_a, inner } = move q
+    std.sync.Shared.release_atomic(move applied_seq_a)
+    std.sync.Shared.release_mutex(move inner)
+}
+
+@overflow(wrap)
+fn queue_admit(st: QueueInner, size: u64) -> Option<WireError> {
+    if st.closed {
+        return .Some(.Shutdown)
+    }
+    if st.next_seq == std.u64.MAX {
+        return .Some(.Limit)
+    }
+    if st.inflight >= QUEUE_MAX_TXNS || size > QUEUE_MAX_BYTES || st.queued_bytes > QUEUE_MAX_BYTES - size {
+        return .Some(.QueueFull)
+    }
+    .None
+}
+
+fn queue_link(q: Queue, move entry: TxEntry) -> Result<u64, WireError> {
+    let size = entry.byte_size()
+    let pending: Option<TxEntry> = .Some(move entry)
+    q.inner.with_mutex { mut st =>
+        if queue_admit(st, size) is .Some(err) {
+            if err == .QueueFull {
+                st.metrics.refused_full += 1u64
+            }
+            return Result.Err(err)
+        }
+        let .Some(e) = std.mem.replace(mut pending, .None) else {
+            return Result.Err(WireError.Malformed)
+        }
+        let seq = st.next_seq
+        st.next_seq += 1u64
+        e.seq = seq
+        let cap = QUEUE_MAX_TXNS.to_u64()
+        let slot = (st.head + st.entry_len) % cap
+        st.entries[slot] = .Some(move e)
+        st.entry_len += 1u64
+        st.queued += 1u32
+        st.queued_bytes += size
+        st.inflight += 1u32
+        st.wake_pending = true
+        Result.Ok(seq)
+    }
+}
+
+fn queue_submit_owned(
+    q: Queue,
+    move words: Vec<u32>,
+    move payload: Vec<u8>,
+    accepted_ns: u64,
+    perf_epoch: u32,
+) -> u64 fails { WireError } {
+    let entry = TxEntry {
+        seq: 0u64,
+        accepted_ns: accepted_ns,
+        perf_epoch: perf_epoch,
+        words: move words,
+        payload: move payload,
+    }
+    match queue_link(q, move entry) {
+        .Ok(seq) => seq,
+        .Err(err) => fail err,
+    }
+}
+
+fn queue_early_admit(q: Queue, size: u64) fails { WireError } {
+    let early = q.inner.with_mutex { mut st =>
+        if queue_admit(st, size) is .Some(err) {
+            if err == .QueueFull {
+                st.metrics.refused_full += 1u64
+            }
+            Option.Some(err)
+        } else {
+            Option.None
+        }
+    }
+    if early is .Some(err) {
+        fail err
+    }
+}
+
+/// Any thread. Validates header, copies words + payload outside the lock, and enqueues FIFO.
+pub fn Queue.submit(q: Queue, words: [u32], payload: [u8], accepted_ns: u64, perf_epoch: u32) -> u64 fails { WireError } {
+    let _ = check_tx_header(words, payload)?
+    let size = words.len() * 4u64 + payload.len()
+    queue_early_admit(q, size)?
+    let words_copy: Vec<u32> = Vec.with_capacity(words.len())
+    for i in 0u64..words.len() {
+        words_copy.push(words[i])
+    }
+    let payload_buf = std.bytes.Bytes.with_capacity(payload.len())
+    if !payload.is_empty() {
+        payload_buf.push_bytes(payload)
+    }
+    let payload_copy = std.bytes.Bytes.into_vec(move payload_buf)
+    queue_submit_owned(q, move words_copy, move payload_copy, accepted_ns, perf_epoch)?
+}
+
+/// Convenience wrapper for `submit` without perf timestamps.
+pub fn Queue.submit_simple(q: Queue, words: [u32], payload: [u8]) -> u64 fails { WireError } {
+    let seq = q.submit(words, payload, 0u64, 0u32)?
+    seq
+}
+
+/// Any thread. Validates a raw little-endian transaction byte buffer and enqueues FIFO (single copy).
+pub fn Queue.submit_bytes(q: Queue, bytes: [u8], accepted_ns: u64, perf_epoch: u32) -> u64 fails { WireError } {
+    let (hdr, payload_off) = check_tx_bytes(bytes)?
+    let payload_len = hdr.payload_len.to_u64()
+    queue_early_admit(q, payload_off + payload_len)?
+    let word_count = payload_off / 4u64
+    let words: Vec<u32> = Vec.with_capacity(word_count)
+    for i in 0u64..word_count {
+        words.push(std.bytes.load_u32_le(bytes, i * 4u64))
+    }
+    let payload_buf = std.bytes.Bytes.with_capacity(payload_len)
+    if payload_len > 0u64 {
+        payload_buf.push_bytes(bytes[payload_off..payload_off + payload_len])
+    }
+    let payload = std.bytes.Bytes.into_vec(move payload_buf)
+    queue_submit_owned(q, move words, move payload, accepted_ns, perf_epoch)?
+}
+
+/// Atomically consumes the pending wake flag raised by `submit` or `resume_extension`.
+pub fn Queue.take_wake(q: Queue) -> bool {
+    q.inner.with_mutex { mut st =>
+        let was = st.wake_pending
+        st.wake_pending = false
+        was
+    }
+}
+
+/// Owner only. Clears `extension_blocked` and raises `wake_pending` if it was set.
+pub fn Queue.resume_extension(q: Queue) {
+    q.inner.with_mutex { mut st =>
+        if st.extension_blocked {
+            st.extension_blocked = false
+            st.wake_pending = true
+        }
+    }
+}
+
+pub fn Queue.fail_stopped(q: Queue) -> bool {
+    q.inner.with_mutex { st => st.fail_stopped }
+}
+
+pub fn Queue.cleanup_blocked(q: Queue) -> bool {
+    q.inner.with_mutex { st => st.cleanup_blocked }
+}
+
+pub fn Queue.extension_blocked(q: Queue) -> bool {
+    q.inner.with_mutex { st => st.extension_blocked }
+}
+
+pub fn Queue.set_extension_blocked(q: Queue, blocked: bool) {
+    q.inner.with_mutex { mut st =>
+        st.extension_blocked = blocked
+    }
+}
+
+fn queue_pop_head(q: Queue) -> Option<TxEntry> {
+    q.inner.with_mutex { mut st =>
+        if st.entry_len == 0u64 {
+            return .None
+        }
+        let slot = st.head
+        let taken = std.mem.replace(mut st.entries[slot], .None)
+        st.head = (st.head + 1u64) % QUEUE_MAX_TXNS.to_u64()
+        st.entry_len -= 1u64
+        taken
+    }
+}
+
+fn queue_push_front(q: Queue, move entry: TxEntry) {
+    let pending: Option<TxEntry> = .Some(move entry)
+    q.inner.with_mutex { mut st =>
+        if std.mem.replace(mut pending, .None) is .Some(e) {
+            let cap = QUEUE_MAX_TXNS.to_u64()
+            st.head = (st.head + cap - 1u64) % cap
+            st.entries[st.head] = .Some(move e)
+            st.entry_len += 1u64
+        }
+    }
+}
+
+fn queue_push_ack(q: Queue, ack: Ack, size: u64) {
+    q.inner.with_mutex { mut st =>
+        st.queued -= 1u32
+        st.queued_bytes -= size
+        let cap = QUEUE_MAX_TXNS.to_u64()
+        let idx = (st.ack_head + st.ack_len) % cap
+        st.acks[idx] = ack
+        st.ack_len += 1u64
+        q.applied_seq_a.with { a => a.store(ack.seq(), .Release) }
+    }
+}
+
+/// Any thread. Sequence of the last accepted transaction (0 before the first).
+pub fn Queue.issued_seq(q: Queue) -> u64 {
+    q.inner.with_mutex { st => st.next_seq - 1u64 }
+}
+
+/// Alias matching Zig `Queue.lastSeq`.
+pub fn Queue.last_seq(q: Queue) -> u64 {
+    q.issued_seq()
+}
+
+/// Lock-free acquire load of the last finished sequence (applied, rejected, or skipped).
+pub fn Queue.applied_seq(q: Queue) -> u64 {
+    q.applied_seq_a.with { a => a.load(.Acquire) }
+}
+
+/// Any thread (single consumer). Appends up to `max_out` oldest acks into `out` and frees inflight slots.
+pub fn Queue.poll_acks(q: Queue, mut out: Vec<Ack>, max_out: u64) -> u32 {
+    q.inner.with_mutex { mut st =>
+        let cap = QUEUE_MAX_TXNS.to_u64()
+        let n = if max_out < st.ack_len { max_out } else { st.ack_len }
+        for i in 0u64..n {
+            out.push(st.acks[(st.ack_head + i) % cap])
+        }
+        st.ack_head = (st.ack_head + n) % cap
+        st.ack_len -= n
+        st.inflight -= n.to_u32()
+        n.to_u32()
+    }
+}
+
+/// Any thread, idempotent. Later submits fail with `Shutdown`; already queued txns remain drainable.
+pub fn Queue.shutdown(q: Queue) {
+    q.inner.with_mutex { mut st =>
+        st.closed = true
+    }
+}
+
+pub fn Queue.stats(q: Queue) -> QueueStats {
+    q.inner.with_mutex { st =>
+        QueueStats {
+            queued: st.queued,
+            queued_bytes: sat_u32(st.queued_bytes),
+            inflight: st.inflight,
+            closed: if st.closed { 1u32 } else { 0u32 },
+        }
+    }
+}
+
+/// Owner. Records one applied/rejected tree transaction sample.
+pub fn Queue.record_txn(q: Queue, ts_ns: u64, apply_ns: u64, items: u32, size: u64, status: Status, seq: u64) {
+    q.inner.with_mutex { mut st =>
+        if seq > st.tree_applied_seq {
+            st.tree_applied_seq = seq
+        }
+        st.metrics.push_txn(ts_ns, apply_ns, items, sat_u32(size), status.raw.to_u32())
+    }
+}
+
+/// Owner. Records one direct owner-role transaction apply (seq 0).
+pub fn Queue.record_direct(q: Queue, ts_ns: u64, apply_t0_ns: u64, items: u32, size: u64, status: Status) {
+    q.record_txn(ts_ns, sat_sub_u64(ts_ns, apply_t0_ns), items, size, status, 0u64)
+}
+
+/// Owner. Records the queue depth at the start of a drain.
+pub fn Queue.record_depth(q: Queue, ts_ns: u64) {
+    q.inner.with_mutex { mut st =>
+        let depth = st.queued
+        st.metrics.push_depth(ts_ns, depth)
+    }
+}
+
+/// Any thread. Consistent `(apply_total_ns, tree_applied_seq)` pair.
+pub fn Queue.apply_state(q: Queue) -> ApplyState {
+    q.inner.with_mutex { st =>
+        ApplyState {
+            total_ns: st.metrics.apply_total_ns,
+            seq: st.tree_applied_seq,
+        }
+    }
+}
+
+/// Any thread. Builds `ContextMetrics` over `window_ns` using caller-owned scratch storage.
+pub fn Queue.metrics_of(
+    q: Queue,
+    now_ns: u64,
+    window_ns: u64,
+    window_ms: u32,
+    main_loop: StallSnapshot,
+    mut scratch: Vec<u32>,
+) -> ContextMetrics {
+    let rec = q.inner.with_mutex { st =>
+        context_metrics_record(st.metrics, now_ns, window_ns, window_ms, mut scratch)
+    }
+    rec.main_loop_flags = (if main_loop.active { MAIN_LOOP_ACTIVE } else { 0u32 })
+        | (if main_loop.stalled_now { MAIN_LOOP_STALLED } else { 0u32 })
+    rec.main_loop_idle_age_ms = main_loop.last_idle_age_ms
+    rec.main_loop_longest_busy_ms = main_loop.longest_busy_ms
+    rec.main_loop_stage = main_loop.stage.to_u32()
+    rec.main_loop_stalls = main_loop.stalls
+    rec.main_loop_threshold_ms = main_loop.threshold_ms
+    rec.main_loop_stale_windows = main_loop.stale_windows
+    rec.main_loop_stale_episodes = main_loop.stale_episodes
+    rec
+}
+
+/// Owner thread. Applies up to `max_items` transactions in FIFO order.
+/// Guarantees at least 1 complete transaction when `max_items > 0` and work exists,
+/// then checks the elapsed time budget BETWEEN transactions.
+/// Fail-stop: the first rejection acks its status and marks subsequent items `STATUS_SKIPPED_AFTER_REJECT`.
+/// Passing `budget_ns == std.u64.MAX` runs unbudgeted (teardown path).
+fn queue_begin_drain(q: Queue, depth_ts_ns: u64) {
+    q.inner.with_mutex { mut st =>
+        st.cleanup_blocked = false
+        st.extension_blocked = false
+        let depth = st.queued
+        st.metrics.push_depth(depth_ts_ns, depth)
+    }
+}
+
+fn queue_is_fail_stopped(q: Queue) -> bool {
+    q.inner.with_mutex { st => st.fail_stopped }
+}
+
+fn queue_mark_cleanup_blocked(q: Queue) {
+    q.inner.with_mutex { mut st =>
+        st.cleanup_blocked = true
+    }
+}
+
+fn queue_mark_fail_stopped(q: Queue) {
+    q.inner.with_mutex { mut st =>
+        st.fail_stopped = true
+    }
+}
+
+fn queue_has_queued(q: Queue) -> bool {
+    q.inner.with_mutex { st => st.queued != 0u32 }
+}
+
+pub fn Queue.drain_budgeted<T: TxApplier>(
+    q: Queue,
+    mut applier: T,
+    max_items: u32,
+    budget_ns: u64,
+) -> DrainResult {
+    let result = DrainResult {
+        processed: 0u32,
+        remaining: false,
+        budget_exhausted: false,
+        elapsed_ns: 0u64,
+        max_transaction_ns: 0u64,
+        overruns: 0u32,
+    }
+    let use_budget = budget_ns < std.u64.MAX
+    let start = if use_budget { TxApplier.now_ns(applier) } else { 0u64 }
+    let previous = start
+    queue_begin_drain(q, TxApplier.now_ns(applier))
+    let n: u32 = 0u32
+    while n < max_items {
+        let maybe_entry = queue_pop_head(q)
+        let .Some(entry) = maybe_entry else { break }
+        let stopped = queue_is_fail_stopped(q)
+        let seq = entry.seq
+        let size = entry.byte_size()
+        let item_count = if entry.words.len() >= HEADER_WORDS { entry.words[H_ITEM_COUNT] } else { 0u32 }
+        let status = STATUS_OK
+        let failed_item = NONE_INDEX
+        let tree_txn = false
+        let apply_t0: u64 = 0u64
+        if stopped {
+            status = STATUS_SKIPPED_AFTER_REJECT
+        } else {
+            apply_t0 = TxApplier.now_ns(applier)
+            let outcome = TxApplier.apply_tx(mut applier, seq, entry.words.view_of(), entry.payload.view_of())
+            match outcome {
+                .Ok => {
+                    tree_txn = true
+                },
+                .CleanupBlocked => {
+                    queue_mark_cleanup_blocked(q)
+                    queue_push_front(q, move entry)
+                    break
+                },
+                .Rejected { status: rej_status, failed_item: fi } => {
+                    status = rej_status
+                    failed_item = fi
+                    tree_txn = true
+                    queue_mark_fail_stopped(q)
+                },
+            }
+        }
+        let apply_end = if tree_txn { TxApplier.now_ns(applier) } else { 0u64 }
+        if tree_txn {
+            q.record_txn(apply_end, sat_sub_u64(apply_end, apply_t0), item_count, size, status, seq)
+        }
+        let ack = Ack.new(seq, status, failed_item)
+        queue_push_ack(q, ack, size)
+        result.processed += 1u32
+        n += 1u32
+        if use_budget {
+            let now = TxApplier.now_ns(applier)
+            let tx_ns = sat_sub_u64(now, previous)
+            previous = now
+            if tx_ns > result.max_transaction_ns {
+                result.max_transaction_ns = tx_ns
+            }
+            if tx_ns > budget_ns {
+                result.overruns += 1u32
+            }
+            result.elapsed_ns = sat_sub_u64(now, start)
+            if result.elapsed_ns >= budget_ns {
+                result.budget_exhausted = true
+                break
+            }
+        }
+    }
+    if result.processed > 0u32 {
+        TxApplier.on_ack_wake(mut applier)
+    }
+    result.remaining = queue_has_queued(q)
+    result
+}
+
+/// Unbudgeted drain (teardown path).
+pub fn Queue.drain<T: TxApplier>(q: Queue, mut applier: T, max_items: u32) -> u32 {
+    q.drain_budgeted(mut applier, max_items, std.u64.MAX).processed
+}

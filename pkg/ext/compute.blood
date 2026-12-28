@@ -1,0 +1,591 @@
+// Cooperative compute queue, radix index, and owned replica updates (parity with ext/compute.zig).
+namespace zrowui_ext
+
+pub const RADIX_NONE: u64 = std.u64.MAX
+
+@derive(Copy, Eq, Show, Default)
+pub struct ReplicaStamp {
+    pub document: u64
+    pub generation: u64
+    pub epoch: u64
+    pub revision: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReplicaFreshness {
+    pub stamp: Option<ReplicaStamp>
+    pub needs_snapshot: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplicaUpdate {
+    Snapshot(Option<ReplicaStamp>, ReplicaStamp),
+    Delta(ReplicaStamp, u64, u64, u64), // base, revision, start, len
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct ComputeHandle {
+    pub context: u64
+    pub generation: u64
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct ComputeRequest {
+    pub key: u64
+    pub generation: u64
+    pub active: bool
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ComputeResultStatus {
+    Completed,
+    Failed,
+    Canceled,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ComputeConfig {
+    pub items: u64
+    pub input_bytes: u64
+    pub result_bytes: u64
+    pub scratch_bytes: u64
+    pub drain_batch: u64
+    pub stack_bytes: u64
+    pub replica_bytes: u64
+    pub delta_bytes: u64
+}
+
+pub fn ComputeConfig.default() -> ComputeConfig {
+    ComputeConfig {
+        items: 16u64,
+        input_bytes: 1024u64 * 1024u64,
+        result_bytes: 64u64 * 1024u64,
+        scratch_bytes: 64u64 * 1024u64,
+        drain_batch: 4u64,
+        stack_bytes: 256u64 * 1024u64,
+        replica_bytes: 0u64,
+        delta_bytes: 64u64 * 1024u64,
+    }
+}
+
+@derive(Copy)
+pub struct ComputeBudget {
+    pub cap: u64
+    pub retained: u64
+}
+
+pub fn ComputeBudget.new(cap: u64) -> ComputeBudget {
+    ComputeBudget { cap: cap, retained: 0u64 }
+}
+
+pub fn ComputeBudget.reserve(mut b: ComputeBudget, bytes: u64) fails { ExtError } {
+    if bytes > b.cap - b.retained {
+        fail .Limit
+    }
+    b.retained += bytes
+}
+
+pub fn ComputeBudget.release(mut b: ComputeBudget, bytes: u64) {
+    if bytes >= b.retained {
+        b.retained = 0u64
+    } else {
+        b.retained -= bytes
+    }
+}
+
+pub struct CancelFlag {
+    pub flag: std.sync.Atomic<bool>
+}
+
+pub fn CancelFlag.new() -> CancelFlag {
+    CancelFlag { flag: std.sync.Atomic.new(false) }
+}
+
+pub fn CancelFlag.cancel(c: CancelFlag) {
+    c.flag.store(true, .Release)
+}
+
+pub fn CancelFlag.is_canceled(c: CancelFlag) -> bool {
+    c.flag.load(.Acquire)
+}
+
+pub fn CancelFlag.checkpoint(c: CancelFlag) fails { ExtError } {
+    if c.flag.load(.Acquire) {
+        fail .Canceled
+    }
+}
+
+// Compressed binary radix index (at most 64 branch decisions for any u64 key).
+@derive(Copy, Eq, Show)
+pub struct RadixNode {
+    pub left: u64
+    pub right: u64
+    pub key: u64
+    pub slot: u64
+    pub bit: u8
+    pub next_free: u64
+}
+
+pub fn RadixNode.empty(next_free: u64) -> RadixNode {
+    RadixNode {
+        left: RADIX_NONE,
+        right: RADIX_NONE,
+        key: 0u64,
+        slot: 0u64,
+        bit: 64u8,
+        next_free: next_free,
+    }
+}
+
+fn clz_u64(v: u64) -> u8 {
+    if v == 0u64 {
+        return 64u8
+    }
+    let n: u8 = 0u8
+    let x = v
+    while (x & 0x8000000000000000u64) == 0u64 {
+        x = x << 1u64
+        n += 1u8
+    }
+    n
+}
+
+fn radix_dir(key: u64, bit: u8) -> u64 {
+    (key >> (63u8 - bit).to_u64()) & 1u64
+}
+
+pub struct RadixIndex {
+    pub nodes: Vec<RadixNode>
+    pub root: u64
+    pub free_head: u64
+}
+
+pub fn RadixIndex.new(items: u64) -> RadixIndex {
+    let total = items * 2u64
+    let nodes: Vec<RadixNode> = Vec.with_capacity(total)
+    for i in 0u64..total {
+        let nf = if i + 1u64 < total { i + 1u64 } else { RADIX_NONE }
+        nodes.push(RadixNode.empty(nf))
+    }
+    RadixIndex {
+        nodes: move nodes,
+        root: RADIX_NONE,
+        free_head: if total > 0u64 { 0u64 } else { RADIX_NONE },
+    }
+}
+
+fn RadixIndex.take(mut rx: RadixIndex, node: RadixNode) -> u64 {
+    let idx = rx.free_head
+    assert idx != RADIX_NONE
+    rx.free_head = rx.nodes[idx].next_free
+    rx.nodes[idx] = node
+    idx
+}
+
+fn RadixIndex.release(mut rx: RadixIndex, idx: u64) {
+    rx.nodes[idx] = RadixNode.empty(rx.free_head)
+    rx.free_head = idx
+}
+
+fn RadixIndex.child(rx: RadixIndex, idx: u64, side: u64) -> u64 {
+    if side == 0u64 { rx.nodes[idx].left } else { rx.nodes[idx].right }
+}
+
+fn RadixIndex.set_child(mut rx: RadixIndex, idx: u64, side: u64, val: u64) {
+    let n = rx.nodes[idx]
+    if side == 0u64 {
+        rx.nodes[idx] = RadixNode { left: val, ..n }
+    } else {
+        rx.nodes[idx] = RadixNode { right: val, ..n }
+    }
+}
+
+pub fn RadixIndex.put(mut rx: RadixIndex, key: u64, slot: u64) {
+    if rx.root == RADIX_NONE {
+        rx.root = rx.take(RadixNode {
+            left: RADIX_NONE,
+            right: RADIX_NONE,
+            key: key,
+            slot: slot,
+            bit: 64u8,
+            next_free: RADIX_NONE,
+        })
+        return
+    }
+    let leaf = rx.root
+    while rx.nodes[leaf].bit < 64u8 {
+        let side = radix_dir(key, rx.nodes[leaf].bit)
+        leaf = rx.child(leaf, side)
+    }
+    let diff = key ^ rx.nodes[leaf].key
+    assert diff != 0u64
+    let bit = clz_u64(diff)
+
+    let parent = RADIX_NONE
+    let parent_side: u64 = 0u64
+    let cur = rx.root
+    while rx.nodes[cur].bit < bit {
+        parent = cur
+        parent_side = radix_dir(key, rx.nodes[cur].bit)
+        cur = rx.child(cur, parent_side)
+    }
+    let added = rx.take(RadixNode {
+        left: RADIX_NONE,
+        right: RADIX_NONE,
+        key: key,
+        slot: slot,
+        bit: 64u8,
+        next_free: RADIX_NONE,
+    })
+    let side = radix_dir(key, bit)
+    let branch = RadixNode {
+        left: if side == 0u64 { added } else { cur },
+        right: if side == 0u64 { cur } else { added },
+        key: 0u64,
+        slot: 0u64,
+        bit: bit,
+        next_free: RADIX_NONE,
+    }
+    let branch_idx = rx.take(branch)
+    if parent == RADIX_NONE {
+        rx.root = branch_idx
+    } else {
+        rx.set_child(parent, parent_side, branch_idx)
+    }
+}
+
+pub fn RadixIndex.remove(mut rx: RadixIndex, key: u64) -> Option<u64> {
+    if rx.root == RADIX_NONE {
+        return .None
+    }
+    let gp = RADIX_NONE
+    let gp_side: u64 = 0u64
+    let parent = RADIX_NONE
+    let parent_side: u64 = 0u64
+    let cur = rx.root
+    while rx.nodes[cur].bit < 64u8 {
+        gp = parent
+        gp_side = parent_side
+        parent = cur
+        parent_side = radix_dir(key, rx.nodes[cur].bit)
+        cur = rx.child(cur, parent_side)
+    }
+    if rx.nodes[cur].key != key {
+        return .None
+    }
+    let slot = rx.nodes[cur].slot
+    if parent == RADIX_NONE {
+        rx.root = RADIX_NONE
+    } else {
+        let sibling = rx.child(parent, 1u64 - parent_side)
+        if gp == RADIX_NONE {
+            rx.root = sibling
+        } else {
+            rx.set_child(gp, gp_side, sibling)
+        }
+        rx.release(parent)
+    }
+    rx.release(cur)
+    .Some(slot)
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ComputeSlotPhase {
+    Free,
+    Reserved,
+    Queued,
+    Running,
+    Done,
+    Draining,
+}
+
+pub struct ComputeSlot {
+    pub phase: ComputeSlotPhase
+    pub request: ComputeRequest
+    pub sequence: u64
+    pub input: Vec<u8>
+    pub output: Vec<u8>
+    pub result_status: ComputeResultStatus
+    pub reserved_bytes: u64
+    pub next_free: u64
+}
+
+pub fn ComputeSlot.empty(next_free: u64) -> ComputeSlot {
+    ComputeSlot {
+        phase: .Free,
+        request: ComputeRequest.default(),
+        sequence: 0u64,
+        input: [],
+        output: [],
+        result_status: .Canceled,
+        reserved_bytes: 0u64,
+        next_free: next_free,
+    }
+}
+
+pub struct ReplicaState {
+    pub bytes: Vec<u8>
+    pub cap: u64
+    pub delta_cap: u64
+    pub stamp: Option<ReplicaStamp>
+    pub needs_snapshot: bool
+}
+
+pub fn ReplicaState.new(cap: u64, delta_cap: u64) -> ReplicaState {
+    ReplicaState {
+        bytes: Vec.with_capacity(cap),
+        cap: cap,
+        delta_cap: delta_cap,
+        stamp: .None,
+        needs_snapshot: true,
+    }
+}
+
+pub fn ReplicaState.freshness(r: ReplicaState) -> ReplicaFreshness {
+    ReplicaFreshness { stamp: r.stamp, needs_snapshot: r.needs_snapshot }
+}
+
+/// Applies a snapshot or contiguous delta update; continuity failure suspends until a newer-epoch snapshot.
+pub fn ReplicaState.apply(mut r: ReplicaState, update: ReplicaUpdate, payload: [u8]) -> EnvelopeRefusal {
+    match update {
+        .Snapshot(base, next) => {
+            let base_ok = match (base, r.stamp) {
+                (.None, .None) => true,
+                (.Some(a), .Some(b)) => a == b,
+                _ => false,
+            }
+            let epoch_ok = match r.stamp {
+                .None => true,
+                .Some(cur) => next.epoch > cur.epoch,
+            }
+            if !base_ok || next.document == 0u64 || next.generation == 0u64 || next.epoch == 0u64 || !epoch_ok {
+                return .Stale
+            }
+            if payload.len() > r.cap {
+                return .Limit
+            }
+            r.bytes.clear()
+            for i in 0u64..payload.len() {
+                r.bytes.push(payload[i])
+            }
+            r.stamp = .Some(next)
+            r.needs_snapshot = false
+            .None
+        }
+        .Delta(base, revision, start, len) => {
+            let .Some(cur) = r.stamp else {
+                r.needs_snapshot = true
+                return .Stale
+            }
+            if r.needs_snapshot || base != cur || cur.revision == std.u64.MAX || revision != cur.revision + 1u64 {
+                r.needs_snapshot = true
+                return .Stale
+            }
+            let cur_len = r.bytes.len()
+            if start > cur_len || len > cur_len - start {
+                r.needs_snapshot = true
+                return .Limit
+            }
+            if payload.len() > r.cap - (cur_len - len) {
+                r.needs_snapshot = true
+                return .Limit
+            }
+            let rebuilt: Vec<u8> = Vec.with_capacity(cur_len - len + payload.len())
+            for i in 0u64..start {
+                rebuilt.push(r.bytes[i])
+            }
+            for i in 0u64..payload.len() {
+                rebuilt.push(payload[i])
+            }
+            for i in (start + len)..cur_len {
+                rebuilt.push(r.bytes[i])
+            }
+            r.bytes = move rebuilt
+            r.stamp = .Some(ReplicaStamp { revision: revision, ..cur })
+            .None
+        }
+    }
+}
+
+pub struct ComputeService {
+    pub owner_thread: u64
+    pub handle: ComputeHandle
+    pub config: ComputeConfig
+    pub budget: ComputeBudget
+    pub slots: Vec<ComputeSlot>
+    pub free_head: u64
+    pub queued: RadixIndex
+    pub outstanding: u64
+    pub input_retained: u64
+    pub sequence: u64
+    pub closing: bool
+    pub replica: ReplicaState
+    pub cancel_flag: CancelFlag
+    pub wake_token: Option<WakeToken>
+}
+
+pub fn ComputeService.new(
+    owner_thread: u64,
+    handle: ComputeHandle,
+    config: ComputeConfig,
+    budget_cap: u64,
+) -> ComputeService fails { ExtError } {
+    if config.items == 0u64
+        || config.items > 4096u64
+        || config.drain_batch == 0u64
+        || config.stack_bytes < 64u64 * 1024u64
+        || config.stack_bytes > budget_cap
+        || config.result_bytes > budget_cap
+        || config.scratch_bytes > budget_cap {
+        fail .Malformed
+    }
+    let budget = ComputeBudget.new(budget_cap)
+    budget.reserve(config.stack_bytes)?
+    budget.reserve(config.replica_bytes)?
+    let slots: Vec<ComputeSlot> = Vec.with_capacity(config.items)
+    for i in 0u64..config.items {
+        let nf = if i + 1u64 < config.items { i + 1u64 } else { RADIX_NONE }
+        slots.push(ComputeSlot.empty(nf))
+    }
+    ComputeService {
+        owner_thread: owner_thread,
+        handle: handle,
+        config: config,
+        budget: move budget,
+        slots: move slots,
+        free_head: 0u64,
+        queued: RadixIndex.new(config.items),
+        outstanding: 0u64,
+        input_retained: 0u64,
+        sequence: 0u64,
+        closing: false,
+        replica: ReplicaState.new(config.replica_bytes, config.delta_bytes),
+        cancel_flag: CancelFlag.new(),
+        wake_token: .None,
+    }
+}
+
+fn ComputeService.validate(s: ComputeService, caller_tid: u64, handle: ComputeHandle) fails { ExtError } {
+    if caller_tid != s.owner_thread {
+        fail .Busy
+    }
+    if handle != s.handle {
+        fail .StaleHandle
+    }
+}
+
+fn ComputeService.release_slot(mut s: ComputeService, idx: u64) {
+    let slot = std.mem.replace(mut s.slots[idx], ComputeSlot.empty(s.free_head))
+    s.budget.release(slot.reserved_bytes)
+    if slot.input.len() >= s.input_retained {
+        s.input_retained = 0u64
+    } else {
+        s.input_retained -= slot.input.len()
+    }
+    s.free_head = idx
+    if s.outstanding > 0u64 {
+        s.outstanding -= 1u64
+    }
+}
+
+pub fn ComputeService.submit(
+    mut s: ComputeService,
+    caller_tid: u64,
+    handle: ComputeHandle,
+    req: ComputeRequest,
+    input: [u8],
+) -> u64 fails { ExtError } {
+    s.validate(caller_tid, handle)?
+    if s.closing {
+        fail .Shutdown
+    }
+    if s.queued.remove(req.key) is .Some(replaced_idx) {
+        s.release_slot(replaced_idx)
+    }
+    if s.outstanding >= s.config.items || input.len() > s.config.input_bytes - s.input_retained {
+        fail .QueueFull
+    }
+    if s.sequence == std.u64.MAX {
+        fail .Limit
+    }
+    let reserved = input.len() + s.config.result_bytes + s.config.scratch_bytes
+    s.budget.reserve(reserved)?
+    let idx = s.free_head
+    assert idx != RADIX_NONE
+    let next_free = s.slots[idx].next_free
+    s.free_head = next_free
+    s.sequence += 1u64
+    let seq = s.sequence
+    let in_copy: Vec<u8> = Vec.with_capacity(input.len())
+    for i in 0u64..input.len() {
+        in_copy.push(input[i])
+    }
+    s.slots[idx] = ComputeSlot {
+        phase: .Queued,
+        request: req,
+        sequence: seq,
+        input: move in_copy,
+        output: [],
+        result_status: .Canceled,
+        reserved_bytes: reserved,
+        next_free: RADIX_NONE,
+    }
+    s.queued.put(req.key, idx)
+    s.outstanding += 1u64
+    s.input_retained += input.len()
+    seq
+}
+
+pub fn ComputeService.complete_slot(
+    mut s: ComputeService,
+    key: u64,
+    status: ComputeResultStatus,
+    output: [u8],
+) -> bool {
+    let .Some(idx) = s.queued.remove(key) else {
+        return false
+    }
+    let out_copy: Vec<u8> = Vec.with_capacity(output.len())
+    for i in 0u64..output.len() {
+        out_copy.push(output[i])
+    }
+    let slot = std.mem.replace(mut s.slots[idx], ComputeSlot.empty(RADIX_NONE))
+    s.slots[idx] = ComputeSlot {
+        phase: .Done,
+        output: move out_copy,
+        result_status: status,
+        ..slot
+    }
+    true
+}
+
+pub fn ComputeService.drain_done(mut s: ComputeService, max_items: u64) -> Vec<(ComputeRequest, ComputeResultStatus, Vec<u8>)> {
+    let cap = if max_items == 0u64 { s.config.drain_batch } else { max_items }
+    let drained: Vec<(ComputeRequest, ComputeResultStatus, Vec<u8>)> = []
+    for i in 0u64..s.slots.len() {
+        if drained.len() >= cap {
+            break
+        }
+        if s.slots[i].phase != .Done {
+            continue
+        }
+        let slot = std.mem.replace(mut s.slots[i], ComputeSlot.empty(s.free_head))
+        s.budget.release(slot.reserved_bytes)
+        if slot.input.len() >= s.input_retained {
+            s.input_retained = 0u64
+        } else {
+            s.input_retained -= slot.input.len()
+        }
+        s.free_head = i
+        if s.outstanding > 0u64 {
+            s.outstanding -= 1u64
+        }
+        drained.push((slot.request, slot.result_status, move slot.output))
+    }
+    drained
+}
+
+pub fn ComputeService.stop(mut s: ComputeService) {
+    s.closing = true
+    s.cancel_flag.cancel()
+}

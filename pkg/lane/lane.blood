@@ -1,0 +1,620 @@
+// Work beside the interface: a thread that takes requests in order and gives answers back, or several (`Lane.wide`).
+//
+//     let files: Lane<Ask, Answer> = Lane.new()                              where the app starts
+//     let worker = fork { run_files(port) }                                  `port` is `files.port`, handed to the function that forks
+//
+//     fn run_files(port: std.sync.Channel<LaneWorker<Ask, Answer>>) needs { std.sys.Fs, LoopWake } {
+//         let .Some(lane) = LaneWorker.at(port) else { return }
+//         defer lane.close()
+//         while lane.next() is .Some(ask) { lane.answer(do_it(ask)) }
+//     }
+//
+//     desk.send(ask)                                                         the interface: neither call waits
+//     for a in desk.poll() { ... }
+//     desk.busy()                                                            nothing is counted by hand
+//
+//     files.stop(); worker.join_ok(); files.close()                          the end: what was asked for is still done
+//
+// The main thread draws and takes input, so whatever may wait belongs in here: files, processes, the network, the Keychain. `needs` says who may
+// do it: a worker has `std.sys.Fs`, a view and a reducer have not.
+namespace zrowui_lane
+
+/// Makes the interface look for answers. The platform gives it (`zrowui_platform_macos.LoopWakeLive`), so a worker knows of none.
+pub shareable service LoopWake {
+    fn wake()
+}
+
+/// For tests and for an app that polls by itself.
+pub layer LoopWakeQuiet: LoopWake {
+    fn wake() {}
+}
+
+/// Internal queue entry so `send_urgent` can jump ahead of queued normal asks while still waking blocked workers.
+priv enum AskSlot<C> {
+    Normal(C)
+    CheckUrgent
+}
+
+/// Both queues between the interface and one worker. It outlives a desk: an interface that starts again takes a new one.
+pub linear struct Lane<C, R> {
+    /// Holds the worker's end until its thread takes it. A task may borrow a channel, but not a struct with channels in it.
+    pub port: std.sync.Channel<LaneWorker<C, R>>
+    priv asks: std.sync.Channel<AskSlot<C>>
+    priv urgent: std.sync.Channel<C>
+    priv answers: std.sync.Channel<R>
+    // The last handle of a side closes its queue, so the lane holds one of each.
+    priv asks_tx: std.sync.Sink<AskSlot<C>>
+    priv urgent_tx: std.sync.Sink<C>
+    priv answers_rx: std.sync.Receiver<R>
+    priv count: std.sync.Shared<LaneCount>
+}
+
+/// `sent` counts what was asked for, `settled` how much of it is done: a worker says so when it finds nothing left.
+priv struct LaneCount {
+    sent: std.sync.Atomic<u64>
+    settled: std.sync.Atomic<u64>
+}
+
+/// The worker's end.
+pub linear struct LaneWorker<C, R> {
+    priv asks: std.sync.Receiver<AskSlot<C>>
+    priv urgent: std.sync.Receiver<C>
+    priv answers: std.sync.Sink<R>
+    priv count: std.sync.Shared<LaneCount>
+    /// What this worker took since it last found nothing left.
+    priv took: std.sync.Atomic<u64>
+}
+
+/// The interface's end. Nothing here waits.
+pub linear struct LaneDesk<C, R> {
+    priv asks: std.sync.Sink<AskSlot<C>>
+    priv urgent: std.sync.Sink<C>
+    priv answers: std.sync.Receiver<R>
+    priv count: std.sync.Shared<LaneCount>
+}
+
+@derive(Copy, Eq, Show)
+pub enum LaneWait { Closed, TimedOut }
+
+pub fn Lane.new<C: ?Discard + std.Portable, R: std.Portable>() -> Lane<C, R> { Lane.wide(1u64) }
+
+/// A lane that `workers` threads serve at once, each from a `fork` of the same function: a slow request does not hold up the next one. Requests
+/// begin in order, answers come as they are ready.
+pub fn Lane.wide<C: ?Discard + std.Portable, R: std.Portable>(workers: u64) -> Lane<C, R> {
+    let asks: std.sync.Channel<AskSlot<C>> = std.sync.Channel.unbounded()
+    let urgent: std.sync.Channel<C> = std.sync.Channel.unbounded()
+    let answers: std.sync.Channel<R> = std.sync.Channel.unbounded()
+    let asks_tx = asks.sink()
+    let urgent_tx = urgent.sink()
+    let answers_rx = answers.with_receiver(|r| r.share())
+    let count = std.sync.Shared.new(LaneCount { sent: std.sync.Atomic.new(0u64), settled: std.sync.Atomic.new(0u64) })
+    let port: std.sync.Channel<LaneWorker<C, R>> = std.sync.Channel.unbounded()
+    for _i in 0u64..std.num.max(1u64, workers) {
+        let worker = LaneWorker {
+            asks: asks.with_receiver(|r| r.share()),
+            urgent: urgent.with_receiver(|r| r.share()),
+            answers: answers.sink(),
+            count: count.share(),
+            took: std.sync.Atomic.new(0u64),
+        }
+        match port.send(move worker) {
+            .Ok(()) => ()
+            .Err(.Full { item }) | .Err(.Closed { item }) => item.close()
+        }
+    }
+    Lane { port: move port, asks: move asks, urgent: move urgent, answers: move answers, asks_tx: move asks_tx, urgent_tx: move urgent_tx, answers_rx: move answers_rx, count: move count }
+}
+
+pub fn Lane.desk<C: ?Discard + std.Portable, R: std.Portable>(l: Lane<C, R>) -> LaneDesk<C, R> {
+    LaneDesk { asks: l.asks.sink(), urgent: l.urgent.sink(), answers: l.answers_rx.share(), count: l.count.share() }
+}
+
+// ---- The worker ----
+
+/// The whole of a plain worker: one answer to each request, in order, until the lane is stopped. Any function may be called from it, also one that
+/// takes long or has `needs`; to give it one more is a variant of `Job` and a line here.
+///
+///     fn beside(port: std.sync.Channel<LaneWorker<Job, Msg>>) needs { std.sys.Fs, LoopWake } {
+///         serve(port) { move job => match move job {
+///             .Load(path) => .Loaded(std.sys.Fs.read_text(path) catch { _ => "" })
+///             .Solve(board) => .Solved(solve(board))
+///         } }
+///     }
+pub fn serve<C: ?Discard + std.Portable, R: std.Portable>(port: std.sync.Channel<LaneWorker<C, R>>, work: (move C) -> R) needs { LoopWake } {
+    let .Some(l) = LaneWorker.at(port) else { return }
+    defer l.close()
+    while l.next() is .Some(ask) { l.answer(work(move ask)) }
+}
+
+/// Default upper bound on concurrent tasks spawned by `serve_each`, safely below macOS's carrier thread limit (254).
+pub const SERVE_EACH_DEFAULT_MAX: u64 = 64u64
+
+/// As `serve`, but requests run concurrently (up to `SERVE_EACH_DEFAULT_MAX` at once): none waits for another while slots are free,
+/// answers come as they are ready, and concurrency is bounded so bursts never exhaust OS carrier threads.
+///
+///     fn beside(port: std.sync.Channel<LaneWorker<Job, Msg>>) needs { std.sys.Fs, std.tasks.Tasks, LoopWake } {
+///         serve_each(port) { move job => do_it(move job) }
+///     }
+pub fn serve_each<C: std.Portable, R: std.Portable>(port: std.sync.Channel<LaneWorker<C, R>>, work: (move C) -> R) needs { LoopWake, std.tasks.Tasks } {
+    serve_each_max(port, SERVE_EACH_DEFAULT_MAX, work)
+}
+
+/// Like `serve_each`, with an explicit cap on concurrent in-flight tasks (clamped to `>= 1`).
+pub fn serve_each_max<C: std.Portable, R: std.Portable>(port: std.sync.Channel<LaneWorker<C, R>>, max_concurrent: u64, work: (move C) -> R) needs { LoopWake, std.tasks.Tasks } {
+    let .Some(l) = LaneWorker.at(port) else { return }
+    let limit = std.num.max(1u64, max_concurrent)
+    let hand: std.sync.Channel<LaneTurn<C, R>> = std.sync.Channel.unbounded()
+    let ended: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    each_apart(l, hand, ended, limit, work)
+    std.sync.Channel.release(move ended)
+    std.sync.Channel.close_drain(move hand, |move t| { t.drop() })
+    l.close()
+}
+
+/// One request on its way to its thread.
+priv linear struct LaneTurn<C, R> {
+    n: u64
+    ask: C
+    answers: std.sync.Sink<R>
+    count: std.sync.Shared<LaneCount>
+}
+
+priv fn LaneTurn.drop<C: std.Portable, R: std.Portable>(move t: LaneTurn<C, R>) {
+    let LaneTurn { n: _, ask: _, answers, count } = move t
+    std.sync.Sink.release(move answers)
+    std.sync.Shared.release(move count)
+}
+
+/// A thread and the number of the request it does.
+priv linear struct LaneRun { n: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+priv fn each_apart<C: std.Portable, R: std.Portable>(l: LaneWorker<C, R>, hand: std.sync.Channel<LaneTurn<C, R>>, ended: std.sync.Channel<u64>, limit: u64, work: (move C) -> R) needs { LoopWake, std.tasks.Tasks } {
+    scope {
+        let running: Vec<LaneRun> = Vec.new_linear()
+        let in_flight = 0u64
+        let n = 0u64
+        loop {
+            let .Some(ask) = recv_ask_raw(l) else { break }
+            running = let_go(move running, ended, .None, mut in_flight)
+            while in_flight >= limit {
+                let done_id = ended.recv() catch { std.sync.ChannelClosed => break }
+                running = let_go(move running, ended, .Some(done_id), mut in_flight)
+            }
+            n += 1u64
+            match hand.send(LaneTurn { n: n, ask: move ask, answers: l.answers.share(), count: l.count.share() }) {
+                .Ok(()) => {
+                    running.push_linear(LaneRun { n: n, task: fork { one_apart(hand, ended, work) } })
+                    in_flight += 1u64
+                }
+                .Err(.Full { item }) | .Err(.Closed { item }) => item.drop()
+            }
+            running = let_go(move running, ended, .None, mut in_flight)
+        }
+        running.drain_with { move r => r.join() }
+    }
+}
+
+priv fn LaneRun.join(move r: LaneRun) needs { std.tasks.Tasks } {
+    let LaneRun { n: _, task } = move r
+    task.join_ok()
+}
+
+/// The threads that are done go, the others stay — O(R + D) via `Set<u64>`.
+priv fn let_go(move running: Vec<LaneRun>, ended: std.sync.Channel<u64>, first: Option<u64>, mut in_flight: u64) -> Vec<LaneRun> needs { std.tasks.Tasks } {
+    let done: Set<u64> = Set.new()
+    if first is .Some(id) { let _ = done.insert(id) }
+    loop { match ended.try_recv() { .Ok(n) => { let _ = done.insert(n) }, .Err(_) => break } }
+    if done.is_empty() { return move running }
+    let left: Vec<LaneRun> = Vec.new_linear()
+    let left_count = 0u64
+    let all = move running
+    while !all.is_empty_linear() {
+        let r = all.pop_linear() catch { NotFound => { break } }
+        if done.contains(r.n) { r.join() } else { left.push_linear(move r); left_count += 1u64 }
+    }
+    all.drain_with { move r => r.join() }
+    in_flight = left_count
+    left
+}
+
+priv fn one_apart<C: std.Portable, R: std.Portable>(hand: std.sync.Channel<LaneTurn<C, R>>, ended: std.sync.Channel<u64>, work: (move C) -> R) needs { LoopWake } {
+    let t = hand.recv() catch { std.sync.ChannelClosed => return }
+    let LaneTurn { n, ask, answers, count } = move t
+    let _ = answers.send(work(move ask))
+    count.with(|c: LaneCount| { let _ = c.settled.fetch_add(1u64, .Release) })
+    std.sync.Sink.release(move answers)
+    std.sync.Shared.release(move count)
+    let _ = ended.send(n)
+    LoopWake.wake()
+}
+
+/// The end that waits in `port`. `.None`: a worker has it already.
+pub fn LaneWorker.at<C: ?Discard + std.Portable, R: std.Portable>(port: std.sync.Channel<LaneWorker<C, R>>) -> Option<LaneWorker<C, R>> {
+    match port.try_recv() {
+        .Ok(w) => .Some(move w)
+        .Err(_) => .None
+    }
+}
+
+
+/// Blocks for the next request without updating `took` (used by `serve_each`, which settles per-task).
+priv fn recv_ask_raw<C: ?Discard + std.Portable, R: std.Portable>(l: LaneWorker<C, R>) -> Option<C> {
+    loop {
+        match l.urgent.try_recv() {
+            .Ok(c) => return .Some(move c)
+            .Err(_) => ()
+        }
+        let next: Option<AskSlot<C>> = try { .Some(l.asks.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+        match move next {
+            .Some(.Normal(c)) => return .Some(move c)
+            .Some(.CheckUrgent) => ()
+            .None => {
+                return match l.urgent.try_recv() {
+                    .Ok(c) => .Some(move c)
+                    .Err(_) => .None
+                }
+            }
+        }
+    }
+}
+
+priv fn recv_ask_blocking<C: ?Discard + std.Portable, R: std.Portable>(l: LaneWorker<C, R>) -> Option<C> {
+    loop {
+        match l.urgent.try_recv() {
+            .Ok(c) => {
+                l.took()
+                return .Some(move c)
+            }
+            .Err(_) => ()
+        }
+        let next: Option<AskSlot<C>> = try { .Some(l.asks.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+        match move next {
+            .Some(.Normal(c)) => {
+                l.took()
+                return .Some(move c)
+            }
+            .Some(.CheckUrgent) => ()
+            .None => {
+                return match l.urgent.try_recv() {
+                    .Ok(c) => {
+                        l.took()
+                        .Some(move c)
+                    }
+                    .Err(_) => .None
+                }
+            }
+        }
+    }
+}
+
+priv fn recv_ask_timeout<C: ?Discard + std.Portable, R: std.Portable>(l: LaneWorker<C, R>, timeout_ns: u64) -> Result<C, LaneWait> {
+    loop {
+        match l.urgent.try_recv() {
+            .Ok(c) => {
+                l.took()
+                return .Ok(move c)
+            }
+            .Err(_) => ()
+        }
+        match l.asks.recv_timeout(timeout_ns) {
+            .Ok(.Normal(c)) => {
+                l.took()
+                return .Ok(move c)
+            }
+            .Ok(.CheckUrgent) => ()
+            .Err(.Timeout) => return .Err(.TimedOut)
+            .Err(.Closed) => {
+                return match l.urgent.try_recv() {
+                    .Ok(c) => {
+                        l.took()
+                        .Ok(move c)
+                    }
+                    .Err(_) => .Err(.Closed)
+                }
+            }
+        }
+    }
+}
+
+/// The next request, waiting for one. `.None`: the lane was stopped and everything that was asked for is done, so the worker ends.
+pub fn LaneWorker.next<C: ?Discard + std.Portable, R: std.Portable>(l: LaneWorker<C, R>) -> Option<C> needs { LoopWake } {
+    if l.try_next() is .Some(c) { return .Some(move c) }
+    l.settle()
+    recv_ask_blocking(l)
+}
+
+/// Like `next`, but settles completed work quietly without invoking `LoopWake.wake()`. Use in background polling loops so idle ticks never wake the UI thread.
+pub fn LaneWorker.next_quiet<C: ?Discard + std.Portable, R: std.Portable>(l: LaneWorker<C, R>) -> Option<C> {
+    if l.try_next() is .Some(c) { return .Some(move c) }
+    l.settle_quiet()
+    recv_ask_blocking(l)
+}
+
+/// As `next`, for a worker that also has something to do by the clock.
+pub fn LaneWorker.next_within<C: ?Discard + std.Portable, R: std.Portable>(l: LaneWorker<C, R>, timeout_ns: u64) -> Result<C, LaneWait> needs { LoopWake } {
+    if l.try_next() is .Some(c) { return .Ok(move c) }
+    l.settle()
+    recv_ask_timeout(l, timeout_ns)
+}
+
+/// Like `next_within`, settling completed work quietly without invoking `LoopWake.wake()`.
+pub fn LaneWorker.next_within_quiet<C: ?Discard + std.Portable, R: std.Portable>(l: LaneWorker<C, R>, timeout_ns: u64) -> Result<C, LaneWait> {
+    if l.try_next() is .Some(c) { return .Ok(move c) }
+    l.settle_quiet()
+    recv_ask_timeout(l, timeout_ns)
+}
+
+/// A request that is there already (checking urgent asks before normal asks). For a worker that looks at everything first, to do the urgent before the slow and to drop what is out of date.
+pub fn LaneWorker.try_next<C: ?Discard + std.Portable, R: std.Portable>(l: LaneWorker<C, R>) -> Option<C> {
+    loop {
+        match l.urgent.try_recv() {
+            .Ok(c) => {
+                l.took()
+                return .Some(move c)
+            }
+            .Err(_) => ()
+        }
+        match l.asks.try_recv() {
+            .Ok(.Normal(c)) => {
+                l.took()
+                return .Some(move c)
+            }
+            .Ok(.CheckUrgent) => ()
+            .Err(_) => return .None
+        }
+    }
+}
+
+/// What woke a worker that also listens to a socket or a pipe.
+pub enum LaneHeard<C> {
+    Ask(C)
+    /// The descriptor has something to read, or its other end is gone.
+    Readable
+    Quiet
+    /// The lane was stopped and everything that was asked for is done.
+    Stopped
+}
+
+/// Lets a worker that serves a connection wait for the interface and for the connection at once.
+pub linear struct LaneEars<C> {
+    priv slot: std.sync.IoSlot
+    priv asks: std.sync.ChanSource<AskSlot<C>>
+    priv io: std.sync.WaitSource
+}
+
+/// `fd` has to stay open until `LaneEars.close`.
+pub fn LaneWorker.ears<C: std.Portable, R: std.Portable>(l: LaneWorker<C, R>, fd: std.os.BorrowedFd) -> LaneEars<C> needs { std.sys.Poll } fails { std.sys.IoError } {
+    let slot = std.sync.IoSlot.new()
+    let io = try { slot.io(fd, std.sys.Interest.of(.Readable))? } catch {
+        e => {
+            slot.close() catch { _ => () }
+            fail e
+        }
+    }
+    let asks = slot.chan(l.asks)
+    LaneEars { slot: move slot, asks: move asks, io: io }
+}
+
+priv fn hear_wait<C: std.Portable, R: std.Portable>(mut e: LaneEars<C>, l: LaneWorker<C, R>, timeout_ns: Option<u64>) -> LaneHeard<C> needs { std.sys.Poll, std.sys.Clock } {
+    let until: Option<u64> = match timeout_ns {
+        .Some(n) => {
+            let now = std.sys.Clock.now()
+            .Some(if n > std.u64.MAX - now { std.u64.MAX } else { now + n })
+        }
+        .None => .None
+    }
+    loop {
+        let which = std.sync.wait_any(mut e.slot, [e.asks.source(), e.io], until) catch { _ => return .Readable }
+        match which {
+            .None => return .Quiet
+            .Some(1u32) => return .Readable
+            .Some(_) => ()
+        }
+        // Asked through the slot, which else goes on saying that there is something. A request that was taken by `look` before may have woken it.
+        let got = e.slot.chan_recv(e.asks)
+        match move got {
+            .Ok(.Normal(c)) => {
+                l.took()
+                return .Ask(move c)
+            }
+            .Ok(.CheckUrgent) => {
+                match l.urgent.try_recv() {
+                    .Ok(c) => {
+                        l.took()
+                        return .Ask(move c)
+                    }
+                    .Err(_) => ()
+                }
+            }
+            .Err(why) => if why is .Closed {
+                match l.urgent.try_recv() {
+                    .Ok(c) => {
+                        l.took()
+                        return .Ask(move c)
+                    }
+                    .Err(_) => return .Stopped
+                }
+            }
+        }
+    }
+}
+
+/// The next request or word that the connection can be read, whichever is first. Requests go before, so what the person asked for never waits
+/// behind a connection that talks without end. `.None` waits for as long as it takes.
+pub fn LaneEars.hear<C: std.Portable, R: std.Portable>(mut e: LaneEars<C>, l: LaneWorker<C, R>, timeout_ns: Option<u64>) -> LaneHeard<C> needs { std.sys.Poll, std.sys.Clock, LoopWake } {
+    let here = l.look()
+    if !(here is .Quiet) { return move here }
+    l.settle()
+    hear_wait(mut e, l, timeout_ns)
+}
+
+/// Like `hear`, settling completed work quietly without invoking `LoopWake.wake()`.
+pub fn LaneEars.hear_quiet<C: std.Portable, R: std.Portable>(mut e: LaneEars<C>, l: LaneWorker<C, R>, timeout_ns: Option<u64>) -> LaneHeard<C> needs { std.sys.Poll, std.sys.Clock } {
+    let here = l.look()
+    if !(here is .Quiet) { return move here }
+    l.settle_quiet()
+    hear_wait(mut e, l, timeout_ns)
+}
+
+/// A request that is there, or that there will be none.
+priv fn LaneWorker.look<C: std.Portable, R: std.Portable>(l: LaneWorker<C, R>) -> LaneHeard<C> {
+    if l.try_next() is .Some(c) { return .Ask(move c) }
+    if l.asks.is_closed() && l.asks.len() == 0u64 && l.urgent.len() == 0u64 { .Stopped } else { .Quiet }
+}
+
+pub fn LaneEars.close<C: std.Portable>(move e: LaneEars<C>) needs { std.sys.Poll } {
+    let LaneEars { slot, asks, io } = move e
+    let _ = slot.remove(io) catch { _ => false }
+    let _ = slot.remove_chan(move asks)
+    slot.close() catch { _ => () }
+}
+
+/// Whether the app ends: a worker with a long queue of reading may drop it now.
+pub fn LaneWorker.stopping<C: ?Discard + std.Portable, R: std.Portable>(l: LaneWorker<C, R>) -> bool { l.asks.is_closed() }
+
+/// Gives an answer and wakes the interface. A request may have any number of them, also none.
+pub fn LaneWorker.answer<C: ?Discard + std.Portable, R: std.Portable>(l: LaneWorker<C, R>, move r: R) needs { LoopWake } {
+    let _ = l.answers.send(move r)
+    LoopWake.wake()
+}
+
+priv fn LaneWorker.took<C: ?Discard + std.Portable, R: std.Portable>(l: LaneWorker<C, R>) {
+    let _ = l.took.fetch_add(1u64, .Relaxed)
+}
+
+/// Marks taken requests as settled without waking the interface (`LoopWake.wake()`). Call after handling a quiet/idle poll command, or use `next_quiet`.
+pub fn LaneWorker.settle_quiet<C: ?Discard + std.Portable, R: std.Portable>(l: LaneWorker<C, R>) {
+    let done = l.took.load(.Relaxed)
+    if done == 0u64 { return }
+    l.took.store(0u64, .Relaxed)
+    l.count.with(|c: LaneCount| { let _ = c.settled.fetch_add(done, .Release) })
+}
+
+/// Wakes only when something was done since: an interface that waited for no answer still learns that the lane is free.
+priv fn LaneWorker.settle<C: ?Discard + std.Portable, R: std.Portable>(l: LaneWorker<C, R>) needs { LoopWake } {
+    let done = l.took.load(.Relaxed)
+    if done == 0u64 { return }
+    l.took.store(0u64, .Relaxed)
+    l.count.with(|c: LaneCount| { let _ = c.settled.fetch_add(done, .Release) })
+    LoopWake.wake()
+}
+
+pub fn LaneWorker.close<C: ?Discard + std.Portable, R: std.Portable>(move l: LaneWorker<C, R>) {
+    let LaneWorker { asks, urgent, answers, count, took: _ } = move l
+    std.sync.Receiver.release(move asks)
+    std.sync.Receiver.release(move urgent)
+    std.sync.Sink.release(move answers)
+    std.sync.Shared.release(move count)
+}
+
+// ---- The interface ----
+
+/// Asks for something. False: the lane was stopped, nothing will happen.
+pub fn LaneDesk.send<C: std.Portable, R: std.Portable>(d: LaneDesk<C, R>, move c: C) -> bool { d.offer(move c).is_none() }
+
+/// As `send`, jumping ahead of queued normal requests. False: the lane was stopped, nothing will happen.
+pub fn LaneDesk.send_urgent<C: std.Portable, R: std.Portable>(d: LaneDesk<C, R>, move c: C) -> bool { d.offer_urgent(move c).is_none() }
+
+/// As `send` for a request that has to be let go of by hand: it comes back when the lane was stopped.
+pub fn LaneDesk.offer<C: ?Discard + std.Portable, R: std.Portable>(d: LaneDesk<C, R>, move c: C) -> Option<C> {
+    // Counted first: the worker may be done with it before this returns.
+    d.count.with(|n: LaneCount| { let _ = n.sent.fetch_add(1u64, .Relaxed) })
+    match d.asks.send(.Normal(move c)) {
+        .Ok(()) => .None
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            d.count.with(|n: LaneCount| { let _ = n.sent.fetch_sub(1u64, .Relaxed) })
+            match move item {
+                .Normal(orig) => .Some(move orig)
+                .CheckUrgent => .None
+            }
+        }
+    }
+}
+
+/// As `offer`, jumping ahead of queued normal requests.
+pub fn LaneDesk.offer_urgent<C: ?Discard + std.Portable, R: std.Portable>(d: LaneDesk<C, R>, move c: C) -> Option<C> {
+    d.count.with(|n: LaneCount| { let _ = n.sent.fetch_add(1u64, .Relaxed) })
+    match d.urgent.send(move c) {
+        .Ok(()) => {
+            match d.asks.send(.CheckUrgent) {
+                .Ok(()) => .None
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    match move item {
+                        .CheckUrgent => .None
+                        .Normal(orig) => .Some(move orig)
+                    }
+                }
+            }
+        }
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            d.count.with(|n: LaneCount| { let _ = n.sent.fetch_sub(1u64, .Relaxed) })
+            .Some(move item)
+        }
+    }
+}
+
+/// The answers that have arrived, in order.
+pub fn LaneDesk.poll<C: ?Discard + std.Portable, R: std.Portable>(d: LaneDesk<C, R>) -> Vec<R> {
+    let out: Vec<R> = []
+    loop {
+        match d.answers.try_recv() {
+            .Ok(r) => out.push(move r)
+            .Err(_) => return out
+        }
+    }
+}
+
+/// Drains at most `cap` arrived answers in FIFO order without emptying the rest of the queue.
+pub fn LaneDesk.poll_up_to<C: ?Discard + std.Portable, R: std.Portable>(d: LaneDesk<C, R>, cap: u64) -> Vec<R> {
+    let out: Vec<R> = []
+    while out.len() < cap {
+        match d.answers.try_recv() {
+            .Ok(r) => out.push(move r)
+            .Err(_) => break
+        }
+    }
+    out
+}
+
+/// Whether something asked for is not done yet or an answer was not taken. No counting by hand: a request without an answer ends too.
+pub fn LaneDesk.busy<C: ?Discard + std.Portable, R: std.Portable>(d: LaneDesk<C, R>) -> bool {
+    let done = d.count.with(|c: LaneCount| c.settled.load(.Acquire) == c.sent.load(.Relaxed))
+    !done || d.answers.len() > 0u64
+}
+
+pub fn LaneDesk.close<C: ?Discard + std.Portable, R: std.Portable>(move d: LaneDesk<C, R>) {
+    let LaneDesk { asks, urgent, answers, count } = move d
+    std.sync.Sink.release(move asks)
+    std.sync.Sink.release(move urgent)
+    std.sync.Receiver.release(move answers)
+    std.sync.Shared.release(move count)
+}
+
+// ---- The end ----
+
+/// Takes no more requests. The worker does what it has and ends; join it, then `close`.
+pub fn Lane.stop<C: ?Discard + std.Portable, R: std.Portable>(l: Lane<C, R>) {
+    l.urgent.close()
+    l.asks.close()
+}
+
+pub fn Lane.close<C: std.Portable, R: std.Portable>(move l: Lane<C, R>) { l.close_with(|move c| { let _ = move c }) }
+
+/// As `close` for requests that have to be let go of by hand.
+pub fn Lane.close_with<C: ?Discard + std.Portable, R: std.Portable>(move l: Lane<C, R>, drop_ask: (move C) -> () from { drop_ask }) {
+    let Lane { port, asks, urgent, answers, asks_tx, urgent_tx, answers_rx, count } = move l
+    // Its worker never started.
+    for w in move std.sync.Channel.into_vec(move port) { w.close() }
+    std.sync.Sink.release(move asks_tx)
+    std.sync.Sink.release(move urgent_tx)
+    std.sync.Receiver.release(move answers_rx)
+    for c in move std.sync.Channel.into_vec(move urgent) { drop_ask(move c) }
+    for slot in move std.sync.Channel.into_vec(move asks) {
+        match move slot {
+            .Normal(c) => drop_ask(move c)
+            .CheckUrgent => ()
+        }
+    }
+    for r in move std.sync.Channel.into_vec(move answers) { let _ = move r }
+    std.sync.Shared.release(move count)
+}

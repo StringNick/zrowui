@@ -1,0 +1,805 @@
+// Dynamic extension image loader, set registry, and framing parser
+// (parity with ext/dyn/loader.zig, ext/dyn/sets.zig, ext/dyn/exports.zig).
+namespace zrowui_ext
+
+pub const MAX_IMAGES: u64 = 16u64
+pub const MAX_SETS: u64 = 16u64
+pub const MAX_PATH_BYTES: u64 = 4096u64
+pub const MAX_NAMESPACE_BYTES: u64 = 64u64
+pub const MAX_SET_PATHS: u32 = 4u32
+pub const RECORD_HEADER_BYTES: u64 = 24u64
+pub const RECORD_FLAG_UUID: u32 = 1u32
+pub const RECORD_FLAG_BUILD_ID: u32 = 2u32
+pub const MAX_BUILD_ID_BYTES: u64 = 32u64
+pub const SET_OUT_BYTES: u64 = 288u64
+pub const DIAGNOSTIC_OFFSET: u64 = 28u64
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LoadReason {
+    Path,
+    Dlopen,
+    NoEntry,
+    EntryRefused,
+    AbiMajor,
+    HostTooOld,
+    Malformed,
+    NoUuid,
+    UuidMismatch,
+    DuplicateId,
+    DuplicateNamespace,
+    TooMany,
+    WatchSpace,
+    Capacity,
+}
+
+pub fn LoadReason.to_u32(r: LoadReason) -> u32 {
+    match r {
+        .Path => 1u32,
+        .Dlopen => 2u32,
+        .NoEntry => 3u32,
+        .EntryRefused => 4u32,
+        .AbiMajor => 5u32,
+        .HostTooOld => 6u32,
+        .Malformed => 7u32,
+        .NoUuid => 8u32,
+        .UuidMismatch => 9u32,
+        .DuplicateId => 10u32,
+        .DuplicateNamespace => 11u32,
+        .TooMany => 12u32,
+        .WatchSpace => 13u32,
+        .Capacity => 14u32,
+    }
+}
+
+@derive(Eq, Show)
+pub struct LoadRefusal {
+    pub reason: LoadReason
+    pub ext_major: u32
+    pub ext_minor: u32
+    pub diagnostic: str
+}
+
+pub fn LoadRefusal.of(reason: LoadReason, text: str) -> LoadRefusal {
+    let diag = if text.len() > DIAGNOSTIC_BYTES.to_u64() {
+        text[0u64..text.floor_char_boundary(DIAGNOSTIC_BYTES.to_u64())].clone()
+    } else {
+        text.clone()
+    }
+    LoadRefusal {
+        reason: reason,
+        ext_major: 0u32,
+        ext_minor: 0u32,
+        diagnostic: move diag,
+    }
+}
+
+pub fn LoadRefusal.with_versions(reason: LoadReason, ext_major: u32, ext_minor: u32, text: str) -> LoadRefusal {
+    let r = LoadRefusal.of(reason, text)
+    LoadRefusal { ext_major: ext_major, ext_minor: ext_minor, ..r }
+}
+
+/// Variable-length binary image identity (`LC_UUID` 16B on Mach-O, `NT_GNU_BUILD_ID` 1..32B on ELF).
+@derive(Copy, Eq, Show)
+pub struct ImageIdentity {
+    pub bytes: [u8; 32]
+    pub len: u8
+}
+
+pub fn ImageIdentity.empty() -> ImageIdentity {
+    ImageIdentity { bytes: [0u8; 32], len: 0u8 }
+}
+
+pub fn ImageIdentity.from_slice(src: [u8]) -> ImageIdentity fails { ExtError } {
+    if src.len() == 0u64 || src.len() > MAX_BUILD_ID_BYTES {
+        fail .Malformed
+    }
+    let buf = [0u8; 32]
+    for i in 0u64..src.len() {
+        buf[i] = src[i]
+    }
+    ImageIdentity { bytes: buf, len: src.len().to_u8() }
+}
+
+pub fn ImageIdentity.eql(a: ImageIdentity, b: ImageIdentity) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0u64..a.len.to_u64() {
+        if a.bytes[i] != b.bytes[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn ImageIdentity.is_all_zero(id: ImageIdentity) -> bool {
+    for i in 0u64..id.len.to_u64() {
+        if id.bytes[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PathKind {
+    Regular,
+    Symlink,
+    Other,
+    Missing,
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8) || (b >= 0x41u8 && b <= 0x5au8) || (b >= 0x61u8 && b <= 0x7au8)
+}
+
+/// Contract v1 namespace rule: `zre_[A-Za-z0-9_]+`, at most 64 bytes.
+pub fn valid_namespace(name: str) -> bool {
+    if name.len() <= 4u64 || name.len() > MAX_NAMESPACE_BYTES {
+        return false
+    }
+    if name.byte(0u64) != 0x7au8
+        || name.byte(1u64) != 0x72u8
+        || name.byte(2u64) != 0x65u8
+        || name.byte(3u64) != 0x5fu8 {
+        return false
+    }
+    for i in 4u64..name.len() {
+        let c = name.byte(i)
+        if !is_ascii_alnum(c) && c != 0x5fu8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a module table prefix and required ABI 1.0..1.5 fields. Pure over `ModuleHeader`.
+pub fn validate_module_header(m: ModuleHeader, host_minor: u16) -> Option<LoadRefusal> {
+    if m.prefix_size.to_u64() < zrowui_abi.EXT_MODULE_SIZE_1_0 {
+        return .Some(LoadRefusal.of(.Malformed, "module table is smaller than the 1.0 prefix"))
+    }
+    if m.prefix_reserved != 0u32 {
+        return .Some(LoadRefusal.of(.Malformed, "the module table prefix has a non-zero reserved field"))
+    }
+    if m.abi_major != zrowui_abi.EXT_ABI_MAJOR {
+        return .Some(LoadRefusal.with_versions(
+            .AbiMajor,
+            m.abi_major.to_u32(),
+            m.abi_minor.to_u32(),
+            "the extension was built for another extension ABI major",
+        ))
+    }
+    if m.min_host_minor > host_minor {
+        return .Some(LoadRefusal.with_versions(
+            .HostTooOld,
+            m.abi_major.to_u32(),
+            m.abi_minor.to_u32(),
+            "the extension needs a newer host (min_host_minor)",
+        ))
+    }
+    let req_mask = HOOK_BIT_CREATE | HOOK_BIT_QUIESCE | HOOK_BIT_RELEASE | HOOK_BIT_TICK
+    if (m.hook_mask & req_mask) != req_mask {
+        return .Some(LoadRefusal.of(.Malformed, "a required hook (create, quiesce, release, tick) is NULL"))
+    }
+    if m.extension_id == 0u64 {
+        return .Some(LoadRefusal.of(.Malformed, "extension_id is zero"))
+    }
+    if !valid_namespace(m.ns) {
+        return .Some(LoadRefusal.of(.Malformed, "namespace is not zre_[A-Za-z0-9_]+ of at most 64 bytes"))
+    }
+    if m.max_watches != 0u32 && !m.has_hook(HOOK_BIT_IO_READY) {
+        return .Some(LoadRefusal.of(.Malformed, "max_watches without io_ready"))
+    }
+    if m.max_watches > WATCH_SPACE {
+        return .Some(LoadRefusal.of(.WatchSpace, "max_watches is above the readiness space"))
+    }
+    if m.has_hook(HOOK_BIT_REQUEST) != (m.request_protocol_version != 0u32) {
+        return .Some(LoadRefusal.of(.Malformed, "request and request_protocol_version must be declared together"))
+    }
+    if m.has_hook(HOOK_BIT_ATTACHMENT_TEXT) && m.prefix_size.to_u64() < zrowui_abi.EXT_MODULE_SIZE_1_3 {
+        return .Some(LoadRefusal.of(.Malformed, "attachment_text requires the 1.3 module table size"))
+    }
+    .None
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5au8) || (b >= 0x61u8 && b <= 0x7au8)
+}
+
+fn is_path_sep(b: u8) -> bool {
+    b == 0x2fu8 || b == 0x5cu8
+}
+
+fn is_absolute_ext_path(path: str) -> bool {
+    if path.len() == 0u64 {
+        return false
+    }
+    if path.byte(0u64) == 0x2fu8 {
+        return true
+    }
+    // Windows drive-letter path (`C:\...` or `C:/...`).
+    if path.len() >= 3u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == 0x3au8 && is_path_sep(path.byte(2u64)) {
+        return true
+    }
+    // Windows UNC path (`\\server\share\...`).
+    path.len() >= 2u64 && path.byte(0u64) == 0x5cu8 && path.byte(1u64) == 0x5cu8
+}
+
+/// Validates absolute UTF-8 path rules and packaged-bundle direct-child non-symlink policy.
+pub fn check_ext_path(path: str, kind: PathKind, real_path: Option<str>, frameworks_dir: Option<str>) -> Option<LoadRefusal> {
+    if path.len() == 0u64 || path.len() > MAX_PATH_BYTES {
+        return .Some(LoadRefusal.of(.Path, "the path is empty or longer than 4096 bytes"))
+    }
+    if !is_absolute_ext_path(path) {
+        return .Some(LoadRefusal.of(.Path, "the path is not absolute"))
+    }
+    let raw = std.bytes.of_str(path)
+    if !is_valid_utf8(raw.view_of()) {
+        return .Some(LoadRefusal.of(.Path, "the path is not UTF-8"))
+    }
+    for i in 0u64..raw.len() {
+        if raw[i] == 0u8 {
+            return .Some(LoadRefusal.of(.Path, "the path contains NUL"))
+        }
+    }
+    match kind {
+        .Missing => return .Some(LoadRefusal.of(.Path, "no file at the path")),
+        .Other => return .Some(LoadRefusal.of(.Path, "the path is not a regular file")),
+        .Symlink => {
+            if frameworks_dir.is_some() {
+                return .Some(LoadRefusal.of(.Path, "a symlinked extension in an app bundle"))
+            }
+        }
+        .Regular => {}
+    }
+    let .Some(resolved) = real_path else {
+        return .Some(LoadRefusal.of(.Path, "the path does not resolve"))
+    }
+    if frameworks_dir is .Some(dir) {
+        let base_len = dir.len()
+        if base_len > 1u64 && is_path_sep(dir.byte(base_len - 1u64)) {
+            base_len -= 1u64
+        }
+        let prefix = dir[0u64..base_len]
+        if !resolved.starts_with(prefix)
+            || resolved.len() <= base_len + 1u64
+            || !is_path_sep(resolved.byte(base_len)) {
+            return .Some(LoadRefusal.of(.Path, "an extension of an app bundle must be directly in the bundle directory"))
+        }
+        for i in (base_len + 1u64)..resolved.len() {
+            if is_path_sep(resolved.byte(i)) {
+                return .Some(LoadRefusal.of(.Path, "an extension of an app bundle must not be in a subdirectory"))
+            }
+        }
+    }
+    .None
+}
+
+pub struct LoadedImage {
+    pub occupied: bool
+    pub real_path: str
+    pub identity: ImageIdentity
+    pub module_ptr: u64
+    pub header: ModuleHeader
+    pub entry_calls: u32
+}
+
+pub struct SetIdentity {
+    pub id: u64
+    pub ns: str
+    pub watch: WatchRequest
+}
+
+pub fn SetIdentity.from_header(h: ModuleHeader) -> SetIdentity {
+    SetIdentity {
+        id: h.extension_id,
+        ns: h.ns.clone(),
+        watch: WatchRequest {
+            ready: h.has_hook(HOOK_BIT_IO_READY),
+            has_max: h.max_watches != 0u32,
+            max: h.max_watches,
+        },
+    }
+}
+
+pub struct SetCheckRefusal {
+    pub refusal: LoadRefusal
+    pub index: u32
+}
+
+pub fn check_extension_set(items: [SetIdentity], mut out_windows: [WatchWindow]) -> Option<SetCheckRefusal> {
+    if items.len() > MAX_EXTENSIONS {
+        return .Some(SetCheckRefusal {
+            refusal: LoadRefusal.of(.TooMany, "a context runs at most 4 extensions"),
+            index: MAX_EXTENSIONS.to_u32(),
+        })
+    }
+    let ids: Vec<u64> = Vec.with_capacity(items.len())
+    let names: Vec<str> = Vec.with_capacity(items.len())
+    let watches: Vec<WatchRequest> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        ids.push(items[i].id)
+        names.push(items[i].ns.clone())
+        watches.push(items[i].watch)
+    }
+    if find_duplicate(ids.view_of(), names.view_of()) is .Some(dup) {
+        let r = match dup.field {
+            .ExtensionId => LoadRefusal.of(.DuplicateId, "two extensions share an extension_id"),
+            .Namespace => LoadRefusal.of(.DuplicateNamespace, "two extensions share a namespace"),
+        }
+        return .Some(SetCheckRefusal { refusal: move r, index: dup.second.to_u32() })
+    }
+    let err_opt: Option<WatchWindowError> = try {
+        watch_windows(watches.view_of(), mut out_windows)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if err_opt is .Some(e) {
+        let r = match e {
+            .OverWatchSpace => LoadRefusal.of(.WatchSpace, "the extensions declare more max_watches than the readiness space holds"),
+            .NoWatches => LoadRefusal.of(.WatchSpace, "an extension with io_ready would get no readiness watch"),
+            .MaxWatchesWithoutReady => LoadRefusal.of(.Malformed, "max_watches without io_ready"),
+        }
+        return .Some(SetCheckRefusal { refusal: move r, index: 0u32 })
+    }
+    .None
+}
+
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct SetHandle {
+    pub index: u32
+    pub generation: u32
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SetCloseResult {
+    Ok,
+    Busy,
+    Stale,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExtensionSet {
+    pub generation: u32
+    pub images: [u32; 4]
+    pub len: u64
+    pub users: u32
+    pub windows: [WatchWindow; 4]
+}
+
+pub fn ExtensionSet.empty() -> ExtensionSet {
+    ExtensionSet {
+        generation: 0u32,
+        images: [0u32; 4],
+        len: 0u64,
+        users: 0u32,
+        windows: [WatchWindow.default(); 4],
+    }
+}
+
+pub fn ExtensionSet.is_live(s: ExtensionSet) -> bool {
+    (s.generation & 1u32) == 1u32
+}
+
+pub struct SetPath {
+    pub path: str
+    pub has_expected_id: bool
+    pub expected_id: ImageIdentity
+}
+
+pub enum OpenImageResult {
+    Ok(u32),
+    Refused(LoadRefusal),
+}
+
+pub enum OpenSetResult {
+    Ok(SetHandle),
+    Refused(LoadRefusal, u32),
+    Malformed,
+}
+
+/// Process-level dynamic image & set registry (max 16 images, never dlclose'd; max 16 sets).
+pub struct LoaderRegistry {
+    pub images: Vec<LoadedImage>
+    pub image_count: u64
+    pub sets: Vec<ExtensionSet>
+}
+
+pub fn LoaderRegistry.new() -> LoaderRegistry {
+    let images: Vec<LoadedImage> = Vec.with_capacity(MAX_IMAGES)
+    for _i in 0u64..MAX_IMAGES {
+        images.push(LoadedImage {
+            occupied: false,
+            real_path: "",
+            identity: ImageIdentity.empty(),
+            module_ptr: 0u64,
+            header: ModuleHeader {
+                prefix_size: 0u32,
+                abi_major: 0u16,
+                abi_minor: 0u16,
+                prefix_flags: 0u32,
+                prefix_reserved: 0u32,
+                min_host_minor: 0u16,
+                request_protocol_version: 0u32,
+                extension_id: 0u64,
+                ns: "",
+                max_watches: 0u32,
+                hook_mask: 0u32,
+            },
+            entry_calls: 0u32,
+        })
+    }
+    let sets: Vec<ExtensionSet> = Vec.with_capacity(MAX_SETS)
+    for _i in 0u64..MAX_SETS {
+        sets.push(ExtensionSet.empty())
+    }
+    LoaderRegistry {
+        images: move images,
+        image_count: 0u64,
+        sets: move sets,
+    }
+}
+
+fn read_canonical_path(path: str) -> Option<str> needs { ExtTrampC } {
+    let buf = std.Vec.zeroed_u8(MAX_PATH_BYTES + 1u64)
+    let out_len: u32 = 0u32
+    let rc = ExtTrampC.canonical_path(std.bytes.of_str(path), mut buf.items.slice_mut(0u64, MAX_PATH_BYTES + 1u64), mut out_len)
+    if rc != 0i32 || out_len == 0u32 {
+        return .None
+    }
+    let n = out_len.to_u64()
+    if n > MAX_PATH_BYTES {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(buf.view_of()[0u64..n]) catch {
+        std.Malformed => return .None,
+    }
+    .Some(move s)
+}
+
+fn read_bundle_frameworks() -> Option<str> needs { ExtTrampC } {
+    let buf = std.Vec.zeroed_u8(MAX_PATH_BYTES + 1u64)
+    let out_len: u32 = 0u32
+    let found = ExtTrampC.bundle_frameworks(mut buf.items.slice_mut(0u64, MAX_PATH_BYTES + 1u64), mut out_len)
+    if found == 0i32 || out_len == 0u32 {
+        return .None
+    }
+    let n = out_len.to_u64()
+    if n > MAX_PATH_BYTES {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(buf.view_of()[0u64..n]) catch {
+        std.Malformed => return .None,
+    }
+    .Some(move s)
+}
+
+fn path_kind_of(path: str) -> PathKind needs { ExtTrampC } {
+    let k = ExtTrampC.path_kind(std.bytes.of_str(path))
+    if k == TRAMP_PATH_REGULAR {
+        .Regular
+    } else if k == TRAMP_PATH_SYMLINK {
+        .Symlink
+    } else if k == TRAMP_PATH_OTHER {
+        .Other
+    } else {
+        .Missing
+    }
+}
+
+/// Opens (or reuses) an extension dylib with RTLD_NODELETE, pre-dlopen UUID/BuildID check,
+/// mapped identity verification, idempotent `zrowui_ext_entry` negotiation, and `dl_pin_self`.
+pub fn LoaderRegistry.open_image(
+    mut reg: LoaderRegistry,
+    path: str,
+    has_expected_id: bool,
+    expected_id: ImageIdentity,
+    host_minor: u16,
+) -> OpenImageResult needs { zrowui_ffi_shims.DlShimC, ExtTrampC } {
+    if path.len() == 0u64 || path.len() > MAX_PATH_BYTES {
+        return .Refused(LoadRefusal.of(.Path, "the path is empty or longer than 4096 bytes"))
+    }
+    let kind = path_kind_of(path)
+    let real: Option<str> = if kind == .Missing { .None } else { read_canonical_path(path) }
+    let frameworks = read_bundle_frameworks()
+    if check_ext_path(path, kind, real, frameworks) is .Some(refusal) {
+        return .Refused(move refusal)
+    }
+    let .Some(resolved) = real else {
+        return .Refused(LoadRefusal.of(.Path, "the path does not resolve"))
+    }
+    if resolved.len() > MAX_PATH_BYTES {
+        return .Refused(LoadRefusal.of(.Path, "the resolved path is longer than 4096 bytes"))
+    }
+    if path_kind_of(resolved) != .Regular {
+        return .Refused(LoadRefusal.of(.Path, "the path does not resolve to a regular file"))
+    }
+    // Already mapped in this image table: enter once, never unload.
+    for i in 0u64..MAX_IMAGES {
+        if !reg.images[i].occupied {
+            continue
+        }
+        if reg.images[i].real_path == resolved {
+            if has_expected_id && !ImageIdentity.eql(expected_id, reg.images[i].identity) {
+                return .Refused(LoadRefusal.of(.UuidMismatch, "the loaded image's identity is not the expected one"))
+            }
+            return .Ok(i.to_u32())
+        }
+    }
+    if reg.image_count >= MAX_IMAGES {
+        return .Refused(LoadRefusal.of(.Capacity, "the image table is full (16 images)"))
+    }
+    let file_id_res: Result<Vec<u8>, i32> = try {
+        .Ok(zrowui_ffi_shims.dl_file_id(resolved)?)
+    } catch {
+        e => .Err(e.code)
+    }
+    let file_id_bytes = match file_id_res {
+        .Ok(b) => move b,
+        .Err(code) => {
+            if code == -3i32 {
+                return .Refused(LoadRefusal.of(.NoUuid, "the image has no LC_UUID / NT_GNU_BUILD_ID"))
+            } else if code == -1i32 {
+                return .Refused(LoadRefusal.of(.Path, "the file cannot be read"))
+            } else {
+                return .Refused(LoadRefusal.of(.Dlopen, "not a 64-bit shared library for this CPU"))
+            }
+        }
+    }
+    let file_id = ImageIdentity.from_slice(file_id_bytes.view_of()) catch {
+        err => return .Refused(LoadRefusal.of(.NoUuid, "invalid image identity length: $err"))
+    }
+    if has_expected_id && !ImageIdentity.eql(expected_id, file_id) {
+        return .Refused(LoadRefusal.of(.UuidMismatch, "the image's identity is not the expected one"))
+    }
+    for i in 0u64..MAX_IMAGES {
+        if reg.images[i].occupied && ImageIdentity.eql(reg.images[i].identity, file_id) {
+            return .Refused(LoadRefusal.of(.Malformed, "two paths resolve to one loaded image"))
+        }
+    }
+    let flags = zrowui_ffi_shims.DL_FLAG_NODELETE
+    let handle_res: Result<zrowui_ffi_shims.DlHandle, str> = try {
+        .Ok(zrowui_ffi_shims.DlHandle.open(resolved, flags)?)
+    } catch {
+        e => .Err(e.message)
+    }
+    let handle = match handle_res {
+        .Ok(h) => move h,
+        .Err(msg) => return .Refused(LoadRefusal.of(.Dlopen, msg)),
+    }
+    let sym = handle.sym("zrowui_ext_entry")
+    // Extensions are never unloaded; RTLD_NODELETE keeps the image pinned across handle wrapper drop.
+    handle.close()
+    if sym == 0u64 {
+        return .Refused(LoadRefusal.of(.NoEntry, "no zrowui_ext_entry symbol"))
+    }
+    let mapped_bytes = zrowui_ffi_shims.dl_image_id_of_addr(sym) catch {
+        err => return .Refused(LoadRefusal.of(.NoUuid, "mapped image has no LC_UUID / NT_GNU_BUILD_ID: $err"))
+    }
+    let mapped_id = ImageIdentity.from_slice(mapped_bytes.view_of()) catch {
+        err => return .Refused(LoadRefusal.of(.NoUuid, "invalid mapped image identity length: $err"))
+    }
+    if !ImageIdentity.eql(file_id, mapped_id) {
+        return .Refused(LoadRefusal.of(.UuidMismatch, "mapped image differs from file checked before dlopen"))
+    }
+    if has_expected_id && !ImageIdentity.eql(expected_id, mapped_id) {
+        return .Refused(LoadRefusal.of(.UuidMismatch, "loaded image identity mismatch"))
+    }
+    let status: i32 = zrowui_abi.EXT_E_OK
+    let mod_ptr = ExtTrampC.call_entry(sym, zrowui_abi.EXT_ABI_MAJOR, host_minor, mut status)
+    if mod_ptr == 0u64 {
+        if status == zrowui_abi.EXT_E_ABI {
+            return .Refused(LoadRefusal.of(.AbiMajor, "the entry refused this host's major"))
+        }
+        return .Refused(LoadRefusal.of(.EntryRefused, "the entry returned NULL"))
+    }
+    let header = read_module_header(mod_ptr) catch {
+        err => return .Refused(LoadRefusal.of(.Malformed, "failed to read module table: $err"))
+    }
+    if validate_module_header(header, host_minor) is .Some(refusal) {
+        return .Refused(move refusal)
+    }
+    // Entry purity check: second call must return the exact same static table address.
+    let again_status: i32 = zrowui_abi.EXT_E_OK
+    if ExtTrampC.call_entry(sym, zrowui_abi.EXT_ABI_MAJOR, host_minor, mut again_status) != mod_ptr {
+        return .Refused(LoadRefusal.of(.Malformed, "zrowui_ext_entry is not idempotent"))
+    }
+    if !zrowui_ffi_shims.dl_pin_self() {
+        return .Refused(LoadRefusal.of(.Capacity, "could not pin host image (RTLD_NODELETE)"))
+    }
+    for i in 0u64..MAX_IMAGES {
+        if reg.images[i].occupied {
+            continue
+        }
+        reg.images[i] = LoadedImage {
+            occupied: true,
+            real_path: move resolved,
+            identity: mapped_id,
+            module_ptr: mod_ptr,
+            header: move header,
+            entry_calls: 2u32,
+        }
+        reg.image_count += 1u64
+        return .Ok(i.to_u32())
+    }
+    .Refused(LoadRefusal.of(.Capacity, "the image table is full (16 images)"))
+}
+
+pub fn LoaderRegistry.open_set(mut reg: LoaderRegistry, paths: [SetPath], host_minor: u16) -> OpenSetResult needs { zrowui_ffi_shims.DlShimC, ExtTrampC } {
+    if paths.len() > MAX_EXTENSIONS {
+        return .Refused(LoadRefusal.of(.TooMany, "a set holds at most 4 extensions"), MAX_EXTENSIONS.to_u32())
+    }
+    let indices = [0u32; 4]
+    let identities: Vec<SetIdentity> = Vec.with_capacity(paths.len())
+    for i in 0u64..paths.len() {
+        let p = paths[i]
+        match reg.open_image(p.path, p.has_expected_id, p.expected_id, host_minor) {
+            .Ok(img_idx) => {
+                indices[i] = img_idx
+                identities.push(SetIdentity.from_header(reg.images[img_idx.to_u64()].header))
+            }
+            .Refused(refusal) => return .Refused(move refusal, i.to_u32()),
+        }
+    }
+    let windows = [WatchWindow.default(); 4]
+    if check_extension_set(identities.view_of(), mut windows) is .Some(chk) {
+        return .Refused(move chk.refusal, chk.index)
+    }
+    for i in 0u64..MAX_SETS {
+        let s = reg.sets[i]
+        if s.is_live() || s.generation == std.u32.MAX - 1u32 {
+            continue
+        }
+        let next_gen = s.generation + 1u32
+        reg.sets[i] = ExtensionSet {
+            generation: next_gen,
+            images: indices,
+            len: paths.len(),
+            users: 0u32,
+            windows: windows,
+        }
+        return .Ok(SetHandle { index: i.to_u32(), generation: next_gen })
+    }
+    .Refused(LoadRefusal.of(.Capacity, "the set table is full (16 sets)"), 0u32)
+}
+
+pub fn LoaderRegistry.close_set(mut reg: LoaderRegistry, handle: SetHandle) -> SetCloseResult {
+    if handle.index.to_u64() >= MAX_SETS {
+        return .Stale
+    }
+    let idx = handle.index.to_u64()
+    let s = reg.sets[idx]
+    if !s.is_live() || s.generation != handle.generation {
+        return .Stale
+    }
+    if s.users != 0u32 {
+        return .Busy
+    }
+    reg.sets[idx] = ExtensionSet { generation: s.generation + 1u32, ..s }
+    .Ok
+}
+
+pub fn LoaderRegistry.acquire_set(mut reg: LoaderRegistry, handle: SetHandle) -> Option<ExtensionSet> {
+    if handle.index.to_u64() >= MAX_SETS {
+        return .None
+    }
+    let idx = handle.index.to_u64()
+    let s = reg.sets[idx]
+    if !s.is_live() || s.generation != handle.generation {
+        return .None
+    }
+    let updated = ExtensionSet { users: s.users + 1u32, ..s }
+    reg.sets[idx] = updated
+    .Some(updated)
+}
+
+pub fn LoaderRegistry.release_set_use(mut reg: LoaderRegistry, handle: SetHandle) {
+    if handle.index.to_u64() >= MAX_SETS {
+        return
+    }
+    let idx = handle.index.to_u64()
+    let s = reg.sets[idx]
+    if !s.is_live() || s.generation != handle.generation {
+        return
+    }
+    assert s.users != 0u32
+    reg.sets[idx] = ExtensionSet { users: s.users - 1u32, ..s }
+}
+
+/// Parses `zrowui_extension_set_open` binary record framing (`count`, then 24B headers + padded UTF-8 paths + optional BuildID).
+pub fn open_set_framed(mut reg: LoaderRegistry, payload: [u8], host_minor: u16) -> OpenSetResult needs { zrowui_ffi_shims.DlShimC, ExtTrampC } {
+    if payload.len() < 4u64 {
+        return .Malformed
+    }
+    let count = read_u32_le(payload, 0u64)
+    if count > MAX_SET_PATHS {
+        return .Refused(LoadRefusal.of(.TooMany, "a set holds at most 4 extensions"), MAX_SET_PATHS)
+    }
+    let paths: Vec<SetPath> = Vec.with_capacity(count.to_u64())
+    let at: u64 = 4u64
+    let valid_flags = RECORD_FLAG_UUID | RECORD_FLAG_BUILD_ID
+    for i in 0u32..count {
+        if at + RECORD_HEADER_BYTES > payload.len() {
+            return .Malformed
+        }
+        let len = read_u32_le(payload, at).to_u64()
+        let flags = read_u32_le(payload, at + 4u64)
+        if (flags & (valid_flags ^ std.u32.MAX)) != 0u32 || flags == valid_flags {
+            return .Malformed
+        }
+        let uuid_buf = [0u8; 16]
+        for k in 0u64..16u64 {
+            uuid_buf[k] = payload[at + 8u64 + k]
+        }
+        at += RECORD_HEADER_BYTES
+        if len > MAX_PATH_BYTES || at + len > payload.len() {
+            return .Malformed
+        }
+        let path_str = std.text.from_utf8_slice(payload[at..(at + len)]) catch {
+            std.Malformed => return .Refused(LoadRefusal.of(.Path, "the path is not UTF-8"), i),
+        }
+        at += align_up_u64(len, 4u64)
+        let has_id = false
+        let expected = ImageIdentity.empty()
+        if (flags & RECORD_FLAG_UUID) != 0u32 {
+            let uuid_id = ImageIdentity.from_slice(uuid_buf) catch {
+                _ => return .Malformed
+            }
+            has_id = true
+            expected = uuid_id
+        } else if (flags & RECORD_FLAG_BUILD_ID) != 0u32 {
+            if at + 4u64 > payload.len() {
+                return .Malformed
+            }
+            let id_len = read_u32_le(payload, at).to_u64()
+            if id_len == 0u64 || id_len > MAX_BUILD_ID_BYTES {
+                return .Malformed
+            }
+            at += 4u64
+            if at + id_len > payload.len() {
+                return .Malformed
+            }
+            let id_tmp: Vec<u8> = Vec.with_capacity(id_len)
+            for k in 0u64..id_len {
+                id_tmp.push(payload[at + k])
+            }
+            let bid = ImageIdentity.from_slice(id_tmp.view_of()) catch {
+                _ => return .Malformed
+            }
+            has_id = true
+            expected = bid
+            at += align_up_u64(id_len, 4u64)
+        }
+        paths.push(SetPath { path: move path_str, has_expected_id: has_id, expected_id: expected })
+    }
+    if at != align_up_u64(payload.len(), 4u64) && at != payload.len() {
+        return .Malformed
+    }
+    reg.open_set(paths.view_of(), host_minor)
+}
+
+pub fn write_load_refusal(mut out: [u8], refusal: LoadRefusal, index: u32) {
+    assert out.len() >= SET_OUT_BYTES
+    for i in 0u64..SET_OUT_BYTES {
+        out[i] = 0u8
+    }
+    let diag_bytes = std.bytes.of_str(refusal.diagnostic)
+    let diag_len = if diag_bytes.len() > DIAGNOSTIC_BYTES.to_u64() { DIAGNOSTIC_BYTES.to_u64() } else { diag_bytes.len() }
+    write_u32_le(mut out, 0u64, refusal.reason.to_u32())
+    write_u32_le(mut out, 4u64, index)
+    write_u32_le(mut out, 8u64, refusal.ext_major)
+    write_u32_le(mut out, 12u64, refusal.ext_minor)
+    write_u32_le(mut out, 16u64, zrowui_abi.EXT_ABI_MAJOR.to_u32())
+    write_u32_le(mut out, 20u64, zrowui_abi.EXT_ABI_MINOR.to_u32())
+    write_u32_le(mut out, 24u64, diag_len.to_u32())
+    for i in 0u64..diag_len {
+        out[DIAGNOSTIC_OFFSET + i] = diag_bytes[i]
+    }
+}
+
+pub fn write_set_handle(mut out: [u8], handle: SetHandle) {
+    assert out.len() >= 8u64
+    write_u32_le(mut out, 0u64, handle.index)
+    write_u32_le(mut out, 4u64, handle.generation)
+}

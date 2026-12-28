@@ -1,0 +1,189 @@
+namespace zrowui_text
+
+// Thread-safe push arena for staging large `text_edit` payloads from the worker thread.
+// Uses OS-parked std.sync.Mutex; `take` returns owned Vec<u8> so no manual free() is needed.
+
+pub const PUSH_MAX_ENTRIES: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum PushStageError {
+    TooLarge
+    Full
+    TooMany
+}
+
+@repr(u8) @derive(Copy, Eq, Show)
+pub enum PushRefusal {
+    TooLarge
+    Full
+    BadUtf8
+    NoMemory
+}
+
+pub enum PushTaken {
+    Missing
+    Refused(PushRefusal)
+    Ok(Vec<u8>)
+}
+
+priv struct PushEntry {
+    key: u64
+    request_id: u32
+    refusal: Option<PushRefusal>
+    bytes: Vec<u8>
+}
+
+priv struct PushState {
+    slots: Vec<PushEntry>
+    used: u64
+}
+
+priv fn push_find(slots: [PushEntry], key: u64) -> Option<u64> {
+    let i: u64 = 0
+    while (i < slots.len()) {
+        if (slots[i].key == key) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn push_detach(mut st: PushState, key: u64) -> Option<PushEntry> {
+    let .Some(i) = push_find(st.slots.view_of(), key) else { return .None }
+    let .Some(e) = (try st.slots.swap_remove(i)).ok() else { return .None }
+    st.used -= e.bytes.len()
+    .Some(e)
+}
+
+priv fn push_place(mut st: PushState, move e: PushEntry) -> Result<Option<PushEntry>, PushEntry> {
+    if push_find(st.slots.view_of(), e.key) is .Some(i) {
+        let old_len = st.slots[i].bytes.len()
+        let new_len = e.bytes.len()
+        let old = std.mem.replace(mut st.slots[i], move e)
+        st.used = st.used - old_len + new_len
+        return .Ok(.Some(old))
+    }
+    if (st.slots.len() >= PUSH_MAX_ENTRIES) {
+        return .Err(e)
+    }
+    st.used += e.bytes.len()
+    st.slots.push(move e)
+    .Ok(.None)
+}
+
+/// Bounded thread-safe arena holding at most one staged edit payload per field key.
+pub linear struct PushArena {
+    pub capacity: u64
+    pub max_entry: u64
+    state: Mutex<PushState>
+}
+
+pub fn PushArena.new(capacity: u64, max_entry: u64) -> PushArena {
+    PushArena {
+        capacity: capacity
+        max_entry: max_entry
+        state: Mutex.new(PushState {
+            slots: Vec.with_capacity(PUSH_MAX_ENTRIES)
+            used: 0
+        })
+    }
+}
+
+pub fn PushArena.close(move a: PushArena) {
+    let PushArena { capacity: _, max_entry: _, state } = a
+    let _ = Mutex.into_inner(move state)
+}
+
+/// Records a refusal for `(key, request_id)`, replacing any previous entry for `key`.
+pub fn PushArena.refuse(a: view PushArena, key: u64, request_id: u32, why: PushRefusal) fails { PushStageError } {
+    let entry = PushEntry { key: key, request_id: request_id, refusal: .Some(why), bytes: [] }
+    let res = a.state.with { st =>
+        match push_place(mut st, move entry) {
+            .Ok(old) => {
+                let _ = old
+                true
+            }
+            .Err(rejected) => {
+                let _ = rejected
+                false
+            }
+        }
+    }
+    if (!res) { fail .TooMany }
+}
+
+/// Stages an owned copy of `bytes` for `(key, request_id)`, replacing any previous entry for `key`.
+pub fn PushArena.stage(a: view PushArena, key: u64, request_id: u32, bytes: [u8]) fails { PushStageError } {
+    if (bytes.len() > a.max_entry) {
+        a.refuse(key, request_id, .TooLarge)?
+        fail .TooLarge
+    }
+    let n = bytes.len()
+    let cap = a.capacity
+    let room = a.state.with { st =>
+        let _ = push_detach(mut st, key)
+        cap - st.used
+    }
+    if (n > room) {
+        a.refuse(key, request_id, .Full)?
+        fail .Full
+    }
+    // Copy outside the lock.
+    let copy: Vec<u8> = Vec.with_capacity(n)
+    copy.push_bytes(bytes)
+    let entry = PushEntry { key: key, request_id: request_id, refusal: .None, bytes: copy }
+    let outcome = a.state.with { st =>
+        let replaced: u64 = match push_find(st.slots.view_of(), key) {
+            .Some(i) => st.slots[i].bytes.len()
+            .None => 0
+        }
+        if (n > cap - (st.used - replaced)) {
+            return 1u8
+        }
+        match push_place(mut st, move entry) {
+            .Ok(old) => {
+                let _ = old
+                0u8
+            }
+            .Err(rejected) => {
+                let _ = rejected
+                2u8
+            }
+        }
+    }
+    if (outcome == 1u8) {
+        a.refuse(key, request_id, .Full)?
+        fail .Full
+    }
+    if (outcome == 2u8) {
+        fail .TooMany
+    }
+}
+
+/// Takes the entry matching `(key, request_id)` (entries for other request ids stay untouched).
+pub fn PushArena.take(a: view PushArena, key: u64, request_id: u32) -> PushTaken {
+    let taken = a.state.with { st =>
+        let .Some(i) = push_find(st.slots.view_of(), key) else { return Option.None }
+        if (st.slots[i].request_id != request_id) { return Option.None }
+        push_detach(mut st, key)
+    }
+    match taken {
+        .None => .Missing
+        .Some(e) => match e.refusal {
+            .Some(why) => .Refused(why)
+            .None => .Ok(e.bytes)
+        }
+    }
+}
+
+pub fn PushArena.release_key(a: view PushArena, key: u64) {
+    let dropped = a.state.with { st => push_detach(mut st, key) }
+    let _ = dropped
+}
+
+pub fn PushArena.used_bytes(a: view PushArena) -> u64 {
+    a.state.with { st => st.used }
+}
+
+pub fn PushArena.entries(a: view PushArena) -> u64 {
+    a.state.with { st => st.slots.len() }
+}

@@ -1,0 +1,522 @@
+// Reusable WASM32 AppSession runner shared by `app/web_demo` and `zrow3`.
+// Wraps a real `zrowui_ui.AppSession<Msg>` + reconciler + layout + core_anim + core_input +
+// feel cues + `render_raster` batching (`Instance` 64B + `Batch` 36B -> `gl_render_frame`).
+namespace zrowui_wasm_runtime
+
+pub const POINTER_MOVE: i32 = 0i32
+pub const POINTER_DOWN: i32 = 1i32
+pub const POINTER_UP: i32 = 2i32
+pub const POINTER_LEAVE: i32 = 3i32
+
+pub const CMD_SET_SCENE: i32 = 1i32
+pub const CMD_SET_THEME: i32 = 2i32
+pub const CMD_TRIGGER_ACTION: i32 = 3i32
+pub const CMD_RESET: i32 = 4i32
+
+/// Maps internal `EXT_CURSOR_*` cursor codes to `abi.ts` `CursorKind`.
+pub fn map_cursor_kind(raw: u8) -> i32 {
+    match raw {
+        1u8 => 2i32, // Text
+        2u8 => 1i32, // Pointer
+        4u8 => 7i32, // NotAllowed
+        5u8 => 3i32, // Grab
+        6u8 => 4i32, // Grabbing
+        7u8 | 9u8 | 10u8 => 5i32, // ColResize
+        8u8 | 11u8 | 12u8 => 6i32, // RowResize
+        _ => 0i32, // Default
+    }
+}
+
+/// Maps DOM keyCode / ASCII codes into `(dom_key_name, zrowui_core_ax_code)`.
+fn map_wasm_key(key_code: i32) -> (str, u32) {
+    match key_code {
+        8i32 => ("Backspace", 42u32),
+        9i32 => ("Tab", 43u32),
+        13i32 => ("Enter", 40u32),
+        27i32 => ("Escape", 41u32),
+        32i32 => (" ", 44u32),
+        35i32 => ("End", 77u32),
+        36i32 => ("Home", 74u32),
+        37i32 => ("ArrowLeft", 80u32),
+        38i32 => ("ArrowUp", 82u32),
+        39i32 => ("ArrowRight", 79u32),
+        40i32 => ("ArrowDown", 81u32),
+        46i32 => ("Delete", 76u32),
+        _ => {
+            if key_code >= 65i32 && key_code <= 90i32 {
+                let c = (key_code + 32i32).to_u8()
+                let s = std.text.from_utf8([c]) catch { _ => "" }
+                return (s, (key_code - 65i32 + 4i32).to_u32())
+            }
+            if key_code >= 48i32 && key_code <= 57i32 {
+                let c = key_code.to_u8()
+                let s = std.text.from_utf8([c]) catch { _ => "" }
+                let code = if key_code == 48i32 { 39u32 } else { (key_code - 49i32 + 30i32).to_u32() }
+                return (s, code)
+            }
+            ("", key_code.to_u32())
+        },
+    }
+}
+
+/// 24-byte `Vec` carrier so `std.hot` leases never copy the full runner struct.
+pub linear struct WasmRunnerBox<S, Msg> {
+    pub slot: Vec<WasmAppRunner<S, Msg>>
+}
+
+pub fn WasmRunnerBox.new<S, Msg>(move runner: WasmAppRunner<S, Msg>) -> WasmRunnerBox<S, Msg> {
+    let v: Vec<WasmAppRunner<S, Msg>> = Vec.new_linear()
+    v.push_linear(move runner)
+    WasmRunnerBox { slot: move v }
+}
+
+pub fn WasmRunnerBox.close<S, Msg>(move b: WasmRunnerBox<S, Msg>) needs {
+    zrowui_ffi_shims.EventRingC,
+    zrowui_text_engine.HbC,
+    zrowui_gpu_metal.MetalC,
+    zrowui_gpu_d3d12.D3D12C,
+    zrowui_gpu_vulkan.VkDlBridgeC,
+} {
+    let WasmRunnerBox { slot } = move b
+    slot.drain_with { move r => r.close() }
+}
+
+pub linear struct WasmAppRunner<S, Msg> {
+    pub state: S
+    pub sess: zrowui_ui.AppSession<Msg>
+    pub width_pt: f32
+    pub height_pt: f32
+    pub dpr: f32
+    pub dark: bool
+    pub view_dirty: bool
+    pub frame_dirty: bool
+    pub last_now_ms: f64
+    pub last_cursor: i32
+    pub seen_mask_version: u32
+    pub seen_mask_epoch: u32
+    pub seen_mask_height: u16
+    pub seen_color_version: u32
+    pub seen_color_epoch: u32
+    pub seen_color_height: u16
+    pub uploaded_images: Map<u64, u64>
+    /// The id the host knows a picture by. It stays with the picture when others go.
+    pub picture_ids: Map<u64, u32>
+    /// Per slot of `GpuState.own_effects`: 0 not compiled, 1 compiled or refused, 2 forgotten.
+    pub shaders: Vec<u8>
+    pub effect_words: Vec<u32>
+    pub pending_cues: Vec<str>
+    pub rendered_frames: u64
+    pub last_inst_count: u64
+    pub last_batch_count: u64
+}
+
+pub fn WasmAppRunner.init<S, Msg>(
+    title: str,
+    width_pt: f32,
+    height_pt: f32,
+    dpr: f32,
+    dark: bool,
+    clear_color: zrowui_core_tree.Color,
+    move initial_state: S,
+) -> WasmAppRunner<S, Msg> needs {
+    zrowui_ffi_shims.EventRingC,
+    zrowui_text_engine.HbC,
+    zrowui_gpu_metal.MetalC,
+    zrowui_gpu_d3d12.D3D12C,
+    zrowui_gpu_vulkan.VkDlBridgeC,
+} fails { zrowui_core_wire.WireError } {
+    let eff_dpr = if dpr > 0.0f32 && dpr.is_finite() { dpr } else { 1.0f32 }
+    let w_pt = if width_pt > 1.0f32 && width_pt.is_finite() { width_pt } else { 800.0f32 }
+    let h_pt = if height_pt > 1.0f32 && height_pt.is_finite() { height_pt } else { 600.0f32 }
+    let w_px = std.num.max(1u32, std.f32.round(w_pt * eff_dpr).to_u32())
+    let h_px = std.num.max(1u32, std.f32.round(h_pt * eff_dpr).to_u32())
+    let cfg = zrowui_ui.AppConfig.default_with(title, w_px, h_px)
+    cfg.scale = eff_dpr
+    cfg.clear_color = clear_color
+    cfg.gpu_backend = .WebGL2
+    let sess = zrowui_ui.AppSession.new_wasm<Msg>(cfg)?
+    sess.set_feel(true)
+    WasmAppRunner {
+        state: move initial_state,
+        sess: move sess,
+        width_pt: w_pt,
+        height_pt: h_pt,
+        dpr: eff_dpr,
+        dark: dark,
+        view_dirty: true,
+        frame_dirty: true,
+        last_now_ms: 0.0f64,
+        last_cursor: -1i32,
+        seen_mask_version: 0u32,
+        seen_mask_epoch: 0u32,
+        seen_mask_height: 0u16,
+        seen_color_version: 0u32,
+        seen_color_epoch: 0u32,
+        seen_color_height: 0u16,
+        uploaded_images: Map.new(),
+        picture_ids: Map.new(),
+        shaders: [],
+        effect_words: [],
+        pending_cues: [],
+        rendered_frames: 0u64,
+        last_inst_count: 0u64,
+        last_batch_count: 0u64,
+    }
+}
+
+pub fn WasmAppRunner.close<S, Msg>(move r: WasmAppRunner<S, Msg>) needs {
+    zrowui_ffi_shims.EventRingC,
+    zrowui_text_engine.HbC,
+    zrowui_gpu_metal.MetalC,
+    zrowui_gpu_d3d12.D3D12C,
+    zrowui_gpu_vulkan.VkDlBridgeC,
+} {
+    let WasmAppRunner {
+        state: _state,
+        sess,
+        width_pt: _w,
+        height_pt: _h,
+        dpr: _d,
+        dark: _dark,
+        view_dirty: _vd,
+        frame_dirty: _fd,
+        last_now_ms: _nm,
+        last_cursor: _lc,
+        seen_mask_version: _mv,
+        seen_mask_epoch: _me,
+        seen_mask_height: _mh,
+        seen_color_version: _cv,
+        seen_color_epoch: _ce,
+        seen_color_height: _ch,
+        picture_ids: _pi,
+        shaders: _sh,
+        effect_words: _ew,
+        uploaded_images: _ui,
+        pending_cues: _pc,
+        rendered_frames: _rf,
+        last_inst_count: _ic,
+        last_batch_count: _bc,
+    } = move r
+    sess.close()
+}
+
+pub fn WasmAppRunner.set_clear_color<S, Msg>(mut r: WasmAppRunner<S, Msg>, c: zrowui_core_tree.Color) {
+    r.sess.config.clear_color = c
+    let _ = r.sess.engine.set_bg(r.sess.win, c)
+    r.frame_dirty = true
+}
+
+pub fn WasmAppRunner.emit_cue<S, Msg>(mut r: WasmAppRunner<S, Msg>, name: str) {
+    if !name.is_empty() {
+        r.pending_cues.push(name.clone())
+    }
+}
+
+pub fn WasmAppRunner.mark_dirty<S, Msg>(mut r: WasmAppRunner<S, Msg>) {
+    r.view_dirty = true
+    r.frame_dirty = true
+}
+
+pub fn WasmAppRunner.resize<S, Msg>(mut r: WasmAppRunner<S, Msg>, width_pt: f32, height_pt: f32, dpr: f32) {
+    let eff_dpr = if dpr > 0.0f32 && dpr.is_finite() { dpr } else { 1.0f32 }
+    let w_pt = if width_pt > 1.0f32 && width_pt.is_finite() { width_pt } else { 1.0f32 }
+    let h_pt = if height_pt > 1.0f32 && height_pt.is_finite() { height_pt } else { 1.0f32 }
+    r.width_pt = w_pt
+    r.height_pt = h_pt
+    r.dpr = eff_dpr
+    r.sess.resize_wasm(w_pt, h_pt, eff_dpr)
+    r.view_dirty = true
+    r.frame_dirty = true
+}
+
+fn WasmAppRunner.now_ns<S, Msg>(r: WasmAppRunner<S, Msg>) -> u64 {
+    if r.last_now_ms > 0.0f64 {
+        (r.last_now_ms * 1_000_000.0f64).to_u64()
+    } else {
+        1_000_000_000u64
+    }
+}
+
+fn WasmAppRunner.drain_deliveries<S, Msg: std.Clone>(
+    mut r: WasmAppRunner<S, Msg>,
+    update_fn: fn(mut S, move Msg, move zrowui_ui.UiEvent),
+) {
+    while r.sess.next_delivery() is .Some(d) {
+        r.view_dirty = true
+        r.frame_dirty = true
+        let zrowui_ui.Delivery { msg, event } = move d
+        // As in `run`: this update has no way to say that it left a key alone, and Enter still has to submit.
+        let took = zrowui_ui.auto_handle(event)
+        update_fn(mut r.state, move msg, move event)
+        if took { r.sess.mark_handled() }
+    }
+}
+
+fn WasmAppRunner.flush_cues<S, Msg>(mut r: WasmAppRunner<S, Msg>) needs { WasmBrowserC } {
+    let pan = r.sess.cue_side()
+    let cues = r.sess.take_cues()
+    for i in 0u64..cues.len() {
+        browser_play_cue(cues[i], pan)
+    }
+    for i in 0u64..r.pending_cues.len() {
+        browser_play_cue(r.pending_cues[i], pan)
+    }
+    r.pending_cues.clear()
+}
+
+fn WasmAppRunner.sync_cursor<S, Msg>(mut r: WasmAppRunner<S, Msg>) needs { WasmBrowserC } {
+    let cur = map_cursor_kind(r.sess.cursor_kind())
+    if cur != r.last_cursor {
+        r.last_cursor = cur
+        browser_set_cursor(cur)
+    }
+}
+
+pub fn WasmAppRunner.pointer<S, Msg: std.Clone>(
+    mut r: WasmAppRunner<S, Msg>,
+    kind: i32,
+    x: f32,
+    y: f32,
+    button: i32,
+    mods: i32,
+    update_fn: fn(mut S, move Msg, move zrowui_ui.UiEvent),
+) needs { WasmBrowserC, zrowui_ffi_shims.ThreadShimC } {
+    let ts = r.now_ns()
+    let hk: zrowui_engine.HostInputKind = match kind {
+        POINTER_DOWN => .PointerDown,
+        POINTER_UP => .PointerUp,
+        POINTER_LEAVE => .PointerExit,
+        _ => .PointerMove,
+    }
+    let ev = zrowui_engine.HostInput.pointer(hk, x, y, button.to_u32(), mods.to_u32(), ts)
+    if kind == POINTER_DOWN || kind == POINTER_UP {
+        ev.click_count = 1u32
+    }
+    r.sess.feed(ev)
+    r.drain_deliveries(update_fn)
+    r.frame_dirty = true
+    r.flush_cues()
+    r.sync_cursor()
+}
+
+/// Returns whether something here scrolled. If not, the page may.
+pub fn WasmAppRunner.wheel<S, Msg: std.Clone>(
+    mut r: WasmAppRunner<S, Msg>,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    mods: i32,
+    update_fn: fn(mut S, move Msg, move zrowui_ui.UiEvent),
+) -> bool needs { WasmBrowserC, zrowui_ffi_shims.ThreadShimC } {
+    let ts = r.now_ns()
+    let ev = zrowui_engine.HostInput.wheel(x, y, dx, dy, ts)
+    ev.mods = mods.to_u32()
+    r.sess.feed(ev)
+    let taken = r.sess.wheel_taken()
+    r.drain_deliveries(update_fn)
+    r.frame_dirty = true
+    r.flush_cues()
+    taken
+}
+
+pub fn WasmAppRunner.key<S, Msg: std.Clone>(
+    mut r: WasmAppRunner<S, Msg>,
+    down: i32,
+    key_code: i32,
+    mods: i32,
+    update_fn: fn(mut S, move Msg, move zrowui_ui.UiEvent),
+) needs { WasmBrowserC, zrowui_ffi_shims.ThreadShimC } {
+    let ts = r.now_ns()
+    let (key_name, code) = map_wasm_key(key_code)
+    let hk: zrowui_engine.HostInputKind = if down != 0i32 { .KeyDown } else { .KeyUp }
+    let ev = zrowui_engine.HostInput.key_press(hk, key_name, code, mods.to_u32(), ts)
+    r.sess.feed(ev)
+    r.drain_deliveries(update_fn)
+    r.frame_dirty = true
+    r.flush_cues()
+}
+
+pub fn WasmAppRunner.text<S, Msg: std.Clone>(
+    mut r: WasmAppRunner<S, Msg>,
+    text: str,
+    update_fn: fn(mut S, move Msg, move zrowui_ui.UiEvent),
+) needs { WasmBrowserC, zrowui_ffi_shims.ThreadShimC } {
+    if text.is_empty() { return }
+    let ts = r.now_ns()
+    let ev = zrowui_engine.HostInput.text_insert(text, false, ts)
+    r.sess.feed(ev)
+    r.drain_deliveries(update_fn)
+    r.frame_dirty = true
+    r.flush_cues()
+}
+
+fn upload_atlas_if_dirty(
+    atlas_id: i32,
+    mut atlas: zrowui_render_raster.Atlas,
+    mut seen_ver: u32,
+    mut seen_epoch: u32,
+    mut seen_height: u16,
+) needs { WasmBrowserC } {
+    if atlas.pixels.is_empty() { return }
+    let changed = seen_ver != atlas.version || seen_epoch != atlas.epoch || seen_height != atlas.height
+    if !changed { return }
+    let w = atlas.opt.width.to_u32()
+    let h = atlas.height.to_u32()
+    let bpp = atlas.opt.bytes_per_pixel.to_u32()
+    let stride = w.to_u64() * bpp.to_u64()
+    let need_full = seen_ver == 0u32 || seen_epoch != atlas.epoch || seen_height != atlas.height
+    if need_full {
+        let total = stride * h.to_u64()
+        if total <= atlas.pixels.len() && total > 0u64 {
+            browser_upload_atlas(atlas_id, 0i32, 0i32, w.to_i32(), h.to_i32(), bpp.to_i32(), atlas.pixels[0u64..total])
+        }
+        atlas.dirty = .None
+    } else if atlas.dirty is .Some(d) {
+        let y0 = d.y0.to_u64()
+        let y1 = std.num.min(d.y1.to_u64(), h.to_u64())
+        if y1 > y0 {
+            let start = y0 * stride
+            let end = y1 * stride
+            if end <= atlas.pixels.len() {
+                browser_upload_atlas(
+                    atlas_id,
+                    0i32,
+                    y0.to_i32(),
+                    w.to_i32(),
+                    (y1 - y0).to_i32(),
+                    bpp.to_i32(),
+                    atlas.pixels[start..end],
+                )
+            }
+        }
+        atlas.dirty = .None
+    }
+    seen_ver = atlas.version
+    seen_epoch = atlas.epoch
+    seen_height = atlas.height
+}
+
+fn WasmAppRunner.sync_gpu_resources<S, Msg>(mut r: WasmAppRunner<S, Msg>) needs { WasmBrowserC } {
+    upload_atlas_if_dirty(
+        0i32,
+        mut r.sess.engine.renderer.painter.atlases.mask,
+        mut r.seen_mask_version,
+        mut r.seen_mask_epoch,
+        mut r.seen_mask_height,
+    )
+    upload_atlas_if_dirty(
+        1i32,
+        mut r.sess.engine.renderer.painter.atlases.color,
+        mut r.seen_color_version,
+        mut r.seen_color_epoch,
+        mut r.seen_color_height,
+    )
+    // Upload any live image payloads referenced by the frame.
+    let payloads = r.sess.engine.image_payloads
+    for i in 0u64..payloads.len() {
+        let key = payloads[i].key
+        let len = payloads[i].pixels.len()
+        if key == 0u64 || len == 0u64 { continue }
+        let prev = r.uploaded_images.lookup(key) ?? 0u64
+        if prev != len {
+            let img_id = r.picture_ids.lookup(key) ?? (r.picture_ids.len() + 1u64).to_u32()
+            r.picture_ids.insert(key, img_id)
+            browser_upload_image(img_id.to_i32(), payloads[i].w.to_i32(), payloads[i].h.to_i32(), payloads[i].pixels.view_of())
+            r.uploaded_images.insert(key, len)
+        }
+    }
+}
+
+/// Compiles the shaders this frame draws and drops those another text has replaced.
+fn WasmAppRunner.sync_shaders<S, Msg>(mut r: WasmAppRunner<S, Msg>) needs { WasmBrowserC } {
+    let n = r.sess.engine.renderer.gpu.own_effects.len()
+    while r.shaders.len() < n { r.shaders.push(0u8) }
+    let drawn: Vec<bool> = Vec.filled(n, false)
+    for i in 0u64..r.sess.engine.renderer.lists.batches.shades.len() {
+        let slot = r.sess.engine.renderer.lists.batches.shades[i].slot
+        let at = slot.to_u64()
+        if at >= n { continue }
+        drawn[at] = true
+        if r.shaders[at] != 0u8 { continue }
+        r.shaders[at] = 1u8
+        let own = r.sess.engine.renderer.gpu.own_effects.get_view(at)
+        let .Some(e) = own else { continue }
+        let why = if e.glsl.is_empty() { "missing GLSL source" } else { browser_compile_shader(slot, e.glsl) }
+        if !why.is_empty() {
+            let said = "shader ${e.name}: $why"
+            r.sess.engine.renderer.gpu.effect_error = said
+        }
+    }
+    for at in 0u64..n {
+        if r.shaders[at] == 1u8 && !drawn[at] && r.sess.engine.renderer.gpu.own_effects[at].name.is_empty() {
+            browser_forget_shader(at.to_u32())
+            r.shaders[at] = 2u8
+            r.sess.engine.renderer.gpu.own_effects[at].glsl = ""
+        }
+    }
+}
+
+/// Runs one animation frame tick at `now_ms`.
+/// Returns bitmask: bit 0 = rendered frame, bit 1 = wants next animation frame.
+pub fn WasmAppRunner.tick<S, Msg: std.Clone + std.Storable>(
+    mut r: WasmAppRunner<S, Msg>,
+    now_ms: f64,
+    view_fn: fn(mut S) -> zrowui_ui.View<Msg>,
+    settle_fn: fn(mut S, mut zrowui_ui.AppSession<Msg>) -> bool,
+) -> i32 needs {
+    WasmBrowserC,
+    zrowui_text_engine.HbC,
+    zrowui_gpu_metal.MetalShadersC,
+    zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_ffi_shims.ThreadShimC,
+} {
+    let eff_ms = if now_ms > 0.0f64 && now_ms.is_finite() { now_ms } else { r.last_now_ms + 16.666f64 }
+    r.last_now_ms = eff_ms
+    let now_ns = (eff_ms * 1_000_000.0f64).to_u64()
+
+    if r.view_dirty {
+        let v = view_fn(mut r.state)
+        r.sess.mount(move v)
+        r.view_dirty = false
+        r.frame_dirty = true
+    }
+
+    let wants_next = r.sess.prepare_frame_wasm(now_ns) catch { _ => false }
+
+    // Allow virtual lists & kept views to settle viewport/scroll ranges in the same frame.
+    let rounds: u32 = 0u32
+    while rounds < 3u32 && settle_fn(mut r.state, mut r.sess) {
+        let v = view_fn(mut r.state)
+        r.sess.mount(move v)
+        wants_next = r.sess.prepare_frame_wasm(now_ns) catch { _ => false }
+        rounds += 1u32
+    }
+
+    r.flush_cues()
+    r.sync_cursor()
+    r.sync_gpu_resources()
+    r.sync_shaders()
+
+    let cc = r.sess.config.clear_color
+    let cr = cc.r.to_f32() / 255.0f32
+    let cg = cc.g.to_f32() / 255.0f32
+    let cb = cc.b.to_f32() / 255.0f32
+    let ca = cc.a.to_f32() / 255.0f32
+    let w_px = r.sess.config.width.to_i32()
+    let h_px = r.sess.config.height.to_i32()
+    let insts = r.sess.engine.renderer.lists.batches.instances.view_of()
+    let batches = r.sess.engine.renderer.lists.batches.batches.view_of()
+    r.last_inst_count = insts.len()
+    r.last_batch_count = batches.len()
+    if frame_has_effects(r.sess.engine.renderer.lists.batches) {
+        pack_frame_effects(r.sess.engine.renderer.lists.batches, r.picture_ids, mut r.effect_words)
+        browser_render_effects(insts, batches, r.effect_words.view_of(), [cr, cg, cb, ca], w_px, h_px, r.dpr)
+    } else {
+        browser_render_frame(insts, batches, cr, cg, cb, ca, w_px, h_px, r.dpr)
+    }
+    r.frame_dirty = false
+    r.rendered_frames += 1u64
+
+    1i32 | (if wants_next { 2i32 } else { 0i32 })
+}

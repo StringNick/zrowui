@@ -1,0 +1,712 @@
+// Custom effect program interface and resource validator (CE2 step 3).
+// Allocation-free SPIR-V check running after `spirv_check` on validated word boundaries.
+// O(n) via fixed-size stack hash tables (zero heap allocations).
+namespace zrowui_core_anim
+
+pub const EFFECT_INPUT_SLOTS: u32 = 6u32
+pub const EFFECT_MAX_BLOCK_BYTES: u32 = 256u32
+pub const EFFECT_MAX_CALL_DEPTH: u32 = 4u32
+pub const EFFECT_MAX_FUNCTIONS: u64 = 64u64
+pub const EFFECT_MAX_VARIABLES: u32 = 512u32
+
+@derive(Copy, Eq, Show)
+pub enum EffectValidateError {
+    Malformed
+    ForbiddenStorage
+    ForbiddenOp
+    UnboundDescriptor
+    BadDescriptor
+    BadBuiltins
+    BadUniformBlock
+    BadInterface
+    CallCycle
+    CallDepth
+    TooManyFunctions
+    TooManyVariables
+}
+
+/// Stable ABI detail word matching `ZROWUI_EFFECT_REASON_*` detail codes (1..12).
+pub fn effect_validate_code(e: EffectValidateError) -> u32 {
+    match e {
+        .Malformed => 1u32
+        .ForbiddenStorage => 2u32
+        .ForbiddenOp => 3u32
+        .UnboundDescriptor => 4u32
+        .BadDescriptor => 5u32
+        .BadBuiltins => 6u32
+        .BadUniformBlock => 7u32
+        .BadInterface => 8u32
+        .CallCycle => 9u32
+        .CallDepth => 10u32
+        .TooManyFunctions => 11u32
+        .TooManyVariables => 12u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct EffectSummary {
+    pub block_bytes: u32
+}
+
+const SPV_OP_ENTRY_POINT: u16 = 15u16
+const SPV_OP_TYPE_FLOAT: u16 = 22u16
+const SPV_OP_TYPE_VECTOR: u16 = 23u16
+const SPV_OP_TYPE_SAMPLED_IMAGE: u16 = 27u16
+const SPV_OP_TYPE_STRUCT: u16 = 30u16
+const SPV_OP_TYPE_POINTER: u16 = 32u16
+const SPV_OP_FUNCTION: u16 = 54u16
+const SPV_OP_FUNCTION_END: u16 = 56u16
+const SPV_OP_FUNCTION_CALL: u16 = 57u16
+const SPV_OP_VARIABLE: u16 = 59u16
+const SPV_OP_COPY_MEMORY: u16 = 63u16
+const SPV_OP_COPY_MEMORY_SIZED: u16 = 64u16
+const SPV_OP_PTR_ACCESS_CHAIN: u16 = 67u16
+const SPV_OP_IN_BOUNDS_PTR_ACCESS_CHAIN: u16 = 70u16
+const SPV_OP_DECORATE: u16 = 71u16
+const SPV_OP_MEMBER_DECORATE: u16 = 72u16
+const SPV_OP_IMAGE_WRITE: u16 = 99u16
+const SPV_OP_ATOMIC_FIRST: u16 = 227u16
+const SPV_OP_ATOMIC_LAST: u16 = 242u16
+const SPV_OP_KILL: u16 = 252u16
+
+const SPV_DEC_BLOCK: u32 = 2u32
+const SPV_DEC_BUILTIN: u32 = 11u32
+const SPV_DEC_LOCATION: u32 = 30u32
+const SPV_DEC_BINDING: u32 = 33u32
+const SPV_DEC_DESCRIPTOR_SET: u32 = 34u32
+const SPV_DEC_OFFSET: u32 = 35u32
+
+const SPV_STORAGE_UNIFORM_CONSTANT: u32 = 0u32
+const SPV_STORAGE_INPUT: u32 = 1u32
+const SPV_STORAGE_UNIFORM: u32 = 2u32
+const SPV_STORAGE_OUTPUT: u32 = 3u32
+const SPV_STORAGE_FUNCTION: u32 = 7u32
+
+const SPV_BUILTIN_FRAG_COORD: u32 = 15u32
+const SPV_FLOAT_WIDTH: u32 = 32u32
+const SPV_STD140_ALIGN: u64 = 16u64
+const SPV_MAP_NONE: u16 = 0xffffu16
+const SPV_MAX_AUTHOR_MEMBERS: u64 = 64u64
+
+@derive(Copy)
+struct SpvInst {
+    at: u64
+    count: u64
+    code: u16
+}
+
+@derive(Copy)
+struct SpvVar {
+    id: u32
+    ptr_type: u32
+    pointee: u32
+    class: u32
+    has_builtin: bool
+    builtin: u32
+    has_location: bool
+    location: u32
+    has_binding: bool
+    binding: u32
+    has_set: bool
+    set: u32
+}
+
+fn spv_var_empty() -> SpvVar {
+    SpvVar {
+        id: 0u32, ptr_type: 0u32, pointee: 0u32, class: 0u32
+        has_builtin: false, builtin: 0u32
+        has_location: false, location: 0u32
+        has_binding: false, binding: 0u32
+        has_set: false, set: 0u32
+    }
+}
+
+@derive(Copy)
+struct SpvTypeInfo {
+    id: u32
+    code: u16
+    op2: u32
+    op3: u32
+    member_count: u32
+    is_block: bool
+    resolved: bool
+}
+
+fn spv_type_info_empty() -> SpvTypeInfo {
+    SpvTypeInfo { id: 0u32, code: 0u16, op2: 0u32, op3: 0u32, member_count: 0u32, is_block: false, resolved: false }
+}
+
+@derive(Copy)
+struct SpvLeafType {
+    id: u32
+    code: u16
+    op2: u32
+    op3: u32
+    float_comp: u32
+    resolved: bool
+}
+
+fn spv_leaf_empty() -> SpvLeafType {
+    SpvLeafType { id: 0u32, code: 0u16, op2: 0u32, op3: 0u32, float_comp: 0u32, resolved: false }
+}
+
+fn spv_word(bytes: [u8], idx: u64) -> u32 {
+    read_u32_le(bytes, idx * 4u64)
+}
+
+fn spv_inst_at(bytes: [u8], i: u64, n: u64) -> SpvInst fails { EffectValidateError } {
+    if i >= n {
+        fail .Malformed
+    }
+    let first = spv_word(bytes, i)
+    let count = (first >> 16u32).to_u64()
+    if count == 0u64 || count > n - i {
+        fail .Malformed
+    }
+    SpvInst { at: i, count: count, code: (first & 0xffffu32).to_u16() }
+}
+
+fn spv_operand(bytes: [u8], inst: SpvInst, k: u64) -> u32 fails { EffectValidateError } {
+    if k >= inst.count {
+        fail .Malformed
+    }
+    spv_word(bytes, inst.at + k)
+}
+
+@overflow(wrap)
+fn spv_hash_u32(x: u32, mask: u64) -> u64 {
+    ((x * 2654435761u32).to_u64()) & mask
+}
+
+// Fixed 1024-slot open-addressed map: key=u32 (0 means empty), val=u16 index.
+fn spv_map1024_put(mut keys: [u32; 1024], mut vals: [u16; 1024], key: u32, val: u16) {
+    if key == 0u32 { return }
+    let slot = spv_hash_u32(key, 1023u64)
+    for _ in 0u64..1024u64 {
+        let cur = keys[slot]
+        if cur == 0u32 || cur == key {
+            keys[slot] = key
+            vals[slot] = val
+            return
+        }
+        slot = (slot + 1u64) & 1023u64
+    }
+}
+
+fn spv_map1024_get(keys: [u32; 1024], vals: [u16; 1024], key: u32) -> u16 {
+    if key == 0u32 { return SPV_MAP_NONE }
+    let slot = spv_hash_u32(key, 1023u64)
+    for _ in 0u64..1024u64 {
+        let cur = keys[slot]
+        if cur == key { return vals[slot] }
+        if cur == 0u32 { return SPV_MAP_NONE }
+        slot = (slot + 1u64) & 1023u64
+    }
+    SPV_MAP_NONE
+}
+
+fn spv_map128_put(mut keys: [u32; 128], mut vals: [u16; 128], key: u32, val: u16) {
+    if key == 0u32 { return }
+    let slot = spv_hash_u32(key, 127u64)
+    for _ in 0u64..128u64 {
+        let cur = keys[slot]
+        if cur == 0u32 || cur == key {
+            keys[slot] = key
+            vals[slot] = val
+            return
+        }
+        slot = (slot + 1u64) & 127u64
+    }
+}
+
+fn spv_map128_get(keys: [u32; 128], vals: [u16; 128], key: u32) -> u16 {
+    if key == 0u32 { return SPV_MAP_NONE }
+    let slot = spv_hash_u32(key, 127u64)
+    for _ in 0u64..128u64 {
+        let cur = keys[slot]
+        if cur == key { return vals[slot] }
+        if cur == 0u32 { return SPV_MAP_NONE }
+        slot = (slot + 1u64) & 127u64
+    }
+    SPV_MAP_NONE
+}
+
+fn spv_register_leaf(mut leaf_k: [u32; 1024], mut leaf_v: [u16; 1024], mut leaves: [SpvLeafType; 128], mut leaf_count: u64, tid: u32) -> u16 {
+    let existing = spv_map1024_get(leaf_k, leaf_v, tid)
+    if existing != SPV_MAP_NONE { return existing }
+    if tid == 0u32 || leaf_count >= 128u64 { return SPV_MAP_NONE }
+    let idx = leaf_count.to_u16()
+    leaves[leaf_count] = spv_leaf_empty()
+    leaves[leaf_count].id = tid
+    spv_map1024_put(mut leaf_k, mut leaf_v, tid, idx)
+    leaf_count += 1u64
+    idx
+}
+
+@derive(Copy)
+struct SpvFn {
+    id: u32
+    at: u64
+    end: u64
+}
+
+fn spv_call_height(
+    bytes: [u8],
+    n: u64,
+    fns: [SpvFn],
+    fn_keys: [u32; 128],
+    fn_vals: [u16; 128],
+    mut heights: [i32],
+    index: u64,
+) -> u32 fails { EffectValidateError } {
+    let h = heights[index]
+    if h == -2i32 {
+        fail .CallCycle
+    }
+    if h != -1i32 {
+        return h.to_u32()
+    }
+    heights[index] = -2i32
+    let f = fns[index]
+    let height: u32 = 0u32
+    let i = f.at
+    while i < f.end {
+        let inst = spv_inst_at(bytes, i, n)?
+        if inst.code == SPV_OP_FUNCTION_CALL {
+            let callee = spv_operand(bytes, inst, 3u64)?
+            let target_u16 = spv_map128_get(fn_keys, fn_vals, callee)
+            if target_u16 == SPV_MAP_NONE { fail .Malformed }
+            let target = target_u16.to_u64()
+            let below = spv_call_height(bytes, n, fns, fn_keys, fn_vals, mut heights, target)?
+            if below + 1u32 > height {
+                height = below + 1u32
+            }
+            if height > EFFECT_MAX_CALL_DEPTH {
+                fail .CallDepth
+            }
+        }
+        i += inst.count
+    }
+    heights[index] = height.to_i32()
+    height
+}
+
+/// Validates a SPIR-V fragment module's interface, descriptors, storage classes, ops, and call graph.
+pub fn effect_validate_check(bytes: [u8], inputs: u32) -> EffectSummary fails { EffectValidateError } {
+    let n = bytes.len() / 4u64
+    let fns: [SpvFn; 64] = [SpvFn { id: 0u32, at: 0u64, end: 0u64 }; 64]
+    let fn_count: u64 = 0u64
+    let fn_keys: [u32; 128] = [0u32; 128]
+    let fn_vals: [u16; 128] = [SPV_MAP_NONE; 128]
+    let vars: [SpvVar; 512] = [spv_var_empty(); 512]
+    let var_count: u64 = 0u64
+    let var_keys: [u32; 1024] = [0u32; 1024]
+    let var_vals: [u16; 1024] = [SPV_MAP_NONE; 1024]
+    let ptr_keys: [u32; 1024] = [0u32; 1024]
+    let ptr_vals: [u16; 1024] = [SPV_MAP_NONE; 1024]
+    let ptr_ids: [u32; 512] = [0u32; 512]
+    let ptr_pointees: [u32; 512] = [0u32; 512]
+    let ptr_count: u64 = 0u64
+    let entry: u32 = 0u32
+
+    // Pass 1 (O(n)): forbidden ops, functions, entry point, variables.
+    let i: u64 = 5u64
+    while i < n {
+        let inst = spv_inst_at(bytes, i, n)?
+        match inst.code {
+            SPV_OP_ENTRY_POINT => entry = spv_operand(bytes, inst, 2u64)?
+            SPV_OP_FUNCTION => {
+                if fn_count == EFFECT_MAX_FUNCTIONS {
+                    fail .TooManyFunctions
+                }
+                let fid = spv_operand(bytes, inst, 2u64)?
+                fns[fn_count] = SpvFn { id: fid, at: i, end: 0u64 }
+                spv_map128_put(mut fn_keys, mut fn_vals, fid, fn_count.to_u16())
+                fn_count += 1u64
+            }
+            SPV_OP_FUNCTION_END => {
+                if fn_count == 0u64 || fns[fn_count - 1u64].end != 0u64 {
+                    fail .Malformed
+                }
+                fns[fn_count - 1u64].end = i
+            }
+            SPV_OP_VARIABLE => {
+                if var_count >= EFFECT_MAX_VARIABLES.to_u64() {
+                    fail .TooManyVariables
+                }
+                let ptype = spv_operand(bytes, inst, 1u64)?
+                let id = spv_operand(bytes, inst, 2u64)?
+                let class = spv_operand(bytes, inst, 3u64)?
+                if class != SPV_STORAGE_FUNCTION {
+                    let v = spv_var_empty()
+                    v.id = id
+                    v.ptr_type = ptype
+                    v.class = class
+                    vars[var_count] = v
+                    spv_map1024_put(mut var_keys, mut var_vals, id, var_count.to_u16())
+                    if spv_map1024_get(ptr_keys, ptr_vals, ptype) == SPV_MAP_NONE && ptr_count < 512u64 {
+                        spv_map1024_put(mut ptr_keys, mut ptr_vals, ptype, ptr_count.to_u16())
+                        ptr_ids[ptr_count] = ptype
+                        ptr_count += 1u64
+                    }
+                    var_count += 1u64
+                } else {
+                    // Track total variable count including function-local variables.
+                    var_count += 1u64
+                    let v = spv_var_empty()
+                    v.id = id
+                    v.ptr_type = ptype
+                    v.class = class
+                    vars[var_count - 1u64] = v
+                }
+            }
+            SPV_OP_COPY_MEMORY => fail .ForbiddenOp
+            SPV_OP_COPY_MEMORY_SIZED => fail .ForbiddenOp
+            SPV_OP_KILL => fail .ForbiddenOp
+            SPV_OP_IMAGE_WRITE => fail .ForbiddenOp
+            SPV_OP_PTR_ACCESS_CHAIN => fail .ForbiddenOp
+            SPV_OP_IN_BOUNDS_PTR_ACCESS_CHAIN => fail .ForbiddenOp
+            c if c >= SPV_OP_ATOMIC_FIRST && c <= SPV_OP_ATOMIC_LAST => fail .ForbiddenOp
+            _ => {}
+        }
+        i += inst.count
+    }
+
+    // Pass 2 (O(n)): resolve OpTypePointer for non-function variables and OpDecorate on variable IDs.
+    i = 5u64
+    while i < n {
+        let inst = spv_inst_at(bytes, i, n)?
+        if inst.code == SPV_OP_TYPE_POINTER {
+            let tid = spv_operand(bytes, inst, 1u64)?
+            let pslot = spv_map1024_get(ptr_keys, ptr_vals, tid)
+            if pslot != SPV_MAP_NONE && ptr_pointees[pslot.to_u64()] == 0u32 {
+                ptr_pointees[pslot.to_u64()] = spv_operand(bytes, inst, 3u64)?
+            }
+        } else if inst.code == SPV_OP_DECORATE {
+            let target = spv_operand(bytes, inst, 1u64)?
+            let vslot = spv_map1024_get(var_keys, var_vals, target)
+            if vslot != SPV_MAP_NONE {
+                let dec = spv_operand(bytes, inst, 2u64)?
+                let val = if inst.count >= 4u64 { spv_operand(bytes, inst, 3u64)? } else { 1u32 }
+                let vu = vslot.to_u64()
+                match dec {
+                    SPV_DEC_BUILTIN => if !vars[vu].has_builtin { vars[vu].has_builtin = true; vars[vu].builtin = val }
+                    SPV_DEC_LOCATION => if !vars[vu].has_location { vars[vu].has_location = true; vars[vu].location = val }
+                    SPV_DEC_BINDING => if !vars[vu].has_binding { vars[vu].has_binding = true; vars[vu].binding = val }
+                    SPV_DEC_DESCRIPTOR_SET => if !vars[vu].has_set { vars[vu].has_set = true; vars[vu].set = val }
+                    _ => {}
+                }
+            }
+        }
+        i += inst.count
+    }
+
+    // Build pointee type index for non-function variables.
+    let type_keys: [u32; 1024] = [0u32; 1024]
+    let type_vals: [u16; 1024] = [SPV_MAP_NONE; 1024]
+    let types: [SpvTypeInfo; 512] = [spv_type_info_empty(); 512]
+    let type_count: u64 = 0u64
+    for vi in 0u64..var_count {
+        if vars[vi].class == SPV_STORAGE_FUNCTION { continue }
+        let pslot = spv_map1024_get(ptr_keys, ptr_vals, vars[vi].ptr_type)
+        if pslot == SPV_MAP_NONE || ptr_pointees[pslot.to_u64()] == 0u32 {
+            fail .Malformed
+        }
+        let pt = ptr_pointees[pslot.to_u64()]
+        vars[vi].pointee = pt
+        if spv_map1024_get(type_keys, type_vals, pt) == SPV_MAP_NONE && type_count < 512u64 {
+            spv_map1024_put(mut type_keys, mut type_vals, pt, type_count.to_u16())
+            types[type_count] = spv_type_info_empty()
+            types[type_count].id = pt
+            type_count += 1u64
+        }
+    }
+
+    // Pass 3 (O(n)): resolve pointee OpType* defs and SPV_DEC_BLOCK decorations on pointees.
+    i = 5u64
+    while i < n {
+        let inst = spv_inst_at(bytes, i, n)?
+        if inst.code == SPV_OP_DECORATE {
+            let target = spv_operand(bytes, inst, 1u64)?
+            let tslot = spv_map1024_get(type_keys, type_vals, target)
+            if tslot != SPV_MAP_NONE && spv_operand(bytes, inst, 2u64)? == SPV_DEC_BLOCK {
+                types[tslot.to_u64()].is_block = true
+            }
+        } else if inst.code == SPV_OP_TYPE_FLOAT || inst.code == SPV_OP_TYPE_VECTOR
+            || inst.code == SPV_OP_TYPE_SAMPLED_IMAGE || inst.code == SPV_OP_TYPE_STRUCT
+        {
+            let tid = spv_operand(bytes, inst, 1u64)?
+            let tslot = spv_map1024_get(type_keys, type_vals, tid)
+            if tslot != SPV_MAP_NONE && !types[tslot.to_u64()].resolved {
+                let tu = tslot.to_u64()
+                types[tu].resolved = true
+                types[tu].code = inst.code
+                if inst.count >= 3u64 { types[tu].op2 = spv_operand(bytes, inst, 2u64)? }
+                if inst.count >= 4u64 { types[tu].op3 = spv_operand(bytes, inst, 3u64)? }
+                if inst.code == SPV_OP_TYPE_STRUCT {
+                    types[tu].member_count = (inst.count - 2u64).to_u32()
+                }
+            }
+        }
+        i += inst.count
+    }
+
+    // Validate variable interface/descriptors and collect leaf type IDs + builtins/author struct IDs.
+    let seen_inputs: u32 = 0u32
+    let seen_outputs: u32 = 0u32
+    let sampler_bits: u32 = 0u32
+    let seen_builtins = false
+    let seen_author = false
+    let builtins_st: u32 = 0u32
+    let author_st: u32 = 0u32
+    let leaf_k: [u32; 1024] = [0u32; 1024]
+    let leaf_v: [u16; 1024] = [SPV_MAP_NONE; 1024]
+    let leaves: [SpvLeafType; 128] = [spv_leaf_empty(); 128]
+    let leaf_count: u64 = 0u64
+
+    for vi in 0u64..var_count {
+        let v = vars[vi]
+        match v.class {
+            SPV_STORAGE_FUNCTION => {}
+            SPV_STORAGE_INPUT => {
+                if v.has_builtin {
+                    if v.builtin != SPV_BUILTIN_FRAG_COORD { fail .BadInterface }
+                } else {
+                    if !v.has_location || v.location != 0u32 { fail .BadInterface }
+                    let tslot = spv_map1024_get(type_keys, type_vals, v.pointee)
+                    if tslot == SPV_MAP_NONE { fail .BadInterface }
+                    let ti = types[tslot.to_u64()]
+                    if !ti.resolved || ti.code != SPV_OP_TYPE_VECTOR || ti.op3 != 2u32 { fail .BadInterface }
+                    let _ = spv_register_leaf(mut leaf_k, mut leaf_v, mut leaves, mut leaf_count, ti.op2)
+                    seen_inputs += 1u32
+                }
+            }
+            SPV_STORAGE_OUTPUT => {
+                if !v.has_location || v.location != 0u32 { fail .BadInterface }
+                let tslot = spv_map1024_get(type_keys, type_vals, v.pointee)
+                if tslot == SPV_MAP_NONE { fail .BadInterface }
+                let ti = types[tslot.to_u64()]
+                if !ti.resolved || ti.code != SPV_OP_TYPE_VECTOR || ti.op3 != 4u32 { fail .BadInterface }
+                let _ = spv_register_leaf(mut leaf_k, mut leaf_v, mut leaves, mut leaf_count, ti.op2)
+                seen_outputs += 1u32
+            }
+            SPV_STORAGE_UNIFORM_CONSTANT => {
+                if !v.has_set || !v.has_binding || v.set != 1u32 { fail .BadDescriptor }
+                let tslot = spv_map1024_get(type_keys, type_vals, v.pointee)
+                if tslot == SPV_MAP_NONE || !types[tslot.to_u64()].resolved || types[tslot.to_u64()].code != SPV_OP_TYPE_SAMPLED_IMAGE {
+                    fail .BadDescriptor
+                }
+                if v.binding >= EFFECT_INPUT_SLOTS || ((inputs >> v.binding) & 1u32) == 0u32 {
+                    fail .UnboundDescriptor
+                }
+                let bit = 1u32 << v.binding
+                if (sampler_bits & bit) != 0u32 { fail .BadDescriptor }
+                sampler_bits |= bit
+            }
+            SPV_STORAGE_UNIFORM => {
+                if !v.has_set || !v.has_binding || v.set != 0u32 { fail .BadDescriptor }
+                let tslot = spv_map1024_get(type_keys, type_vals, v.pointee)
+                if tslot == SPV_MAP_NONE || !types[tslot.to_u64()].is_block { fail .BadUniformBlock }
+                match v.binding {
+                    0u32 => {
+                        if seen_builtins { fail .BadDescriptor }
+                        seen_builtins = true
+                        builtins_st = v.pointee
+                        if !types[tslot.to_u64()].resolved || types[tslot.to_u64()].code != SPV_OP_TYPE_STRUCT || types[tslot.to_u64()].member_count != 6u32 {
+                            fail .BadBuiltins
+                        }
+                    }
+                    1u32 => {
+                        if seen_author { fail .BadDescriptor }
+                        seen_author = true
+                        author_st = v.pointee
+                        let mc = types[tslot.to_u64()].member_count.to_u64()
+                        if !types[tslot.to_u64()].resolved || types[tslot.to_u64()].code != SPV_OP_TYPE_STRUCT || mc == 0u64 || mc > SPV_MAX_AUTHOR_MEMBERS {
+                            fail .BadUniformBlock
+                        }
+                    }
+                    _ => fail .BadDescriptor
+                }
+            }
+            _ => fail .ForbiddenStorage
+        }
+    }
+    if seen_inputs != 1u32 || seen_outputs != 1u32 {
+        fail .BadInterface
+    }
+
+    // Pass 4 (O(n)): collect member types & member offsets for builtins/author structs and resolve scalar types.
+    let b_types: [u32; 6] = [0u32; 6]
+    let b_offs: [u32; 6] = [0u32; 6]
+    let b_has_off: [bool; 6] = [false; 6]
+    let a_types: [u32; 64] = [0u32; 64]
+    let a_offs: [u32; 64] = [0u32; 64]
+    let a_has_off: [bool; 64] = [false; 64]
+    let a_count: u64 = 0u64
+
+    i = 5u64
+    while i < n {
+        let inst = spv_inst_at(bytes, i, n)?
+        if inst.code == SPV_OP_TYPE_STRUCT {
+            let sid = spv_operand(bytes, inst, 1u64)?
+            if seen_builtins && sid == builtins_st {
+                for m in 0u64..6u64 {
+                    let mt = spv_operand(bytes, inst, 2u64 + m)?
+                    b_types[m] = mt
+                    let _ = spv_register_leaf(mut leaf_k, mut leaf_v, mut leaves, mut leaf_count, mt)
+                }
+            }
+            if seen_author && sid == author_st {
+                let mc = inst.count - 2u64
+                if mc > SPV_MAX_AUTHOR_MEMBERS { fail .BadUniformBlock }
+                a_count = mc
+                for m in 0u64..mc {
+                    let mt = spv_operand(bytes, inst, 2u64 + m)?
+                    a_types[m] = mt
+                    let _ = spv_register_leaf(mut leaf_k, mut leaf_v, mut leaves, mut leaf_count, mt)
+                }
+            }
+        } else if inst.code == SPV_OP_MEMBER_DECORATE {
+            let sid = spv_operand(bytes, inst, 1u64)?
+            let mem = spv_operand(bytes, inst, 2u64)?.to_u64()
+            let dec = spv_operand(bytes, inst, 3u64)?
+            if dec == SPV_DEC_OFFSET {
+                let off = if inst.count >= 5u64 { spv_operand(bytes, inst, 4u64)? } else { 1u32 }
+                if seen_builtins && sid == builtins_st && mem < 6u64 && !b_has_off[mem] {
+                    b_has_off[mem] = true
+                    b_offs[mem] = off
+                }
+                if seen_author && sid == author_st && mem < SPV_MAX_AUTHOR_MEMBERS && !a_has_off[mem] {
+                    a_has_off[mem] = true
+                    a_offs[mem] = off
+                }
+            }
+        }
+        i += inst.count
+    }
+
+    // Pass 5 (O(n)): resolve leaf types (float/vec), then resolve any vector scalar types.
+    let scalar_ids: [u32; 128] = [0u32; 128]
+    i = 5u64
+    while i < n {
+        let inst = spv_inst_at(bytes, i, n)?
+        if inst.code == SPV_OP_TYPE_FLOAT || inst.code == SPV_OP_TYPE_VECTOR {
+            let tid = spv_operand(bytes, inst, 1u64)?
+            let lslot = spv_map1024_get(leaf_k, leaf_v, tid)
+            if lslot != SPV_MAP_NONE && !leaves[lslot.to_u64()].resolved {
+                let lu = lslot.to_u64()
+                leaves[lu].resolved = true
+                leaves[lu].code = inst.code
+                if inst.count >= 3u64 { leaves[lu].op2 = spv_operand(bytes, inst, 2u64)? }
+                if inst.count >= 4u64 { leaves[lu].op3 = spv_operand(bytes, inst, 3u64)? }
+                if inst.code == SPV_OP_TYPE_FLOAT {
+                    leaves[lu].float_comp = if leaves[lu].op2 == SPV_FLOAT_WIDTH { 1u32 } else { 0u32 }
+                } else if inst.code == SPV_OP_TYPE_VECTOR {
+                    let _ = spv_register_leaf(mut leaf_k, mut leaf_v, mut leaves, mut leaf_count, leaves[lu].op2)
+                }
+            }
+        }
+        i += inst.count
+    }
+    // Second short pass only if some vector's scalar type was registered after it appeared in Pass 5.
+    let need_scalar = false
+    for l in 0u64..leaf_count {
+        if !leaves[l].resolved {
+            need_scalar = true
+            break
+        }
+    }
+    if need_scalar {
+        i = 5u64
+        while i < n {
+            let inst = spv_inst_at(bytes, i, n)?
+            if inst.code == SPV_OP_TYPE_FLOAT {
+                let tid = spv_operand(bytes, inst, 1u64)?
+                let lslot = spv_map1024_get(leaf_k, leaf_v, tid)
+                if lslot != SPV_MAP_NONE && !leaves[lslot.to_u64()].resolved {
+                    let lu = lslot.to_u64()
+                    leaves[lu].resolved = true
+                    leaves[lu].code = inst.code
+                    if inst.count >= 3u64 { leaves[lu].op2 = spv_operand(bytes, inst, 2u64)? }
+                    leaves[lu].float_comp = if leaves[lu].op2 == SPV_FLOAT_WIDTH { 1u32 } else { 0u32 }
+                }
+            }
+            i += inst.count
+        }
+    }
+    let _ = scalar_ids
+    for l in 0u64..leaf_count {
+        if leaves[l].resolved && leaves[l].code == SPV_OP_TYPE_VECTOR {
+            let sslot = spv_map1024_get(leaf_k, leaf_v, leaves[l].op2)
+            if sslot != SPV_MAP_NONE {
+                let si = leaves[sslot.to_u64()]
+                if si.resolved && si.code == SPV_OP_TYPE_FLOAT && si.op2 == SPV_FLOAT_WIDTH
+                    && leaves[l].op3 >= 2u32 && leaves[l].op3 <= 4u32
+                {
+                    leaves[l].float_comp = leaves[l].op3
+                }
+            }
+        }
+    }
+
+    // Verify input/output vector scalar types are f32.
+    for vi in 0u64..var_count {
+        let v = vars[vi]
+        if v.class == SPV_STORAGE_INPUT && !v.has_builtin {
+            let tslot = spv_map1024_get(type_keys, type_vals, v.pointee)
+            let sslot = spv_map1024_get(leaf_k, leaf_v, types[tslot.to_u64()].op2)
+            if sslot == SPV_MAP_NONE || leaves[sslot.to_u64()].float_comp != 1u32 { fail .BadInterface }
+        } else if v.class == SPV_STORAGE_OUTPUT {
+            let tslot = spv_map1024_get(type_keys, type_vals, v.pointee)
+            let sslot = spv_map1024_get(leaf_k, leaf_v, types[tslot.to_u64()].op2)
+            if sslot == SPV_MAP_NONE || leaves[sslot.to_u64()].float_comp != 1u32 { fail .BadInterface }
+        }
+    }
+
+    // Verify builtins struct layout.
+    if seen_builtins {
+        let expected_comp: [u32; 6] = [2u32, 1u32, 1u32, 2u32, 2u32, 4u32]
+        let expected_off: [u32; 6] = [0u32, 8u32, 12u32, 16u32, 24u32, 32u32]
+        for m in 0u64..6u64 {
+            let lslot = spv_map1024_get(leaf_k, leaf_v, b_types[m])
+            if lslot == SPV_MAP_NONE || leaves[lslot.to_u64()].float_comp != expected_comp[m] {
+                fail .BadBuiltins
+            }
+            if !b_has_off[m] || b_offs[m] != expected_off[m] {
+                fail .BadBuiltins
+            }
+        }
+    }
+
+    // Verify author block layout and compute std140-aligned size.
+    let block_bytes: u32 = 0u32
+    if seen_author {
+        let end: u64 = 0u64
+        for m in 0u64..a_count {
+            let lslot = spv_map1024_get(leaf_k, leaf_v, a_types[m])
+            if lslot == SPV_MAP_NONE { fail .BadUniformBlock }
+            let comp = leaves[lslot.to_u64()].float_comp
+            if comp == 0u32 || !a_has_off[m] { fail .BadUniformBlock }
+            let member_end = a_offs[m].to_u64() + 4u64 * comp.to_u64()
+            if member_end > end { end = member_end }
+        }
+        let rem = end % SPV_STD140_ALIGN
+        let size = if rem == 0u64 { end } else { end + (SPV_STD140_ALIGN - rem) }
+        if size > EFFECT_MAX_BLOCK_BYTES.to_u64() { fail .BadUniformBlock }
+        block_bytes = size.to_u32()
+    }
+
+    let entry_index: Option<u64> = .None
+    for k in 0u64..fn_count {
+        if fns[k].end == 0u64 {
+            fail .Malformed
+        }
+        if fns[k].id == entry {
+            entry_index = .Some(k)
+        }
+    }
+    let .Some(ei) = entry_index else { fail .BadInterface }
+    let heights: [i32; 64] = [-1i32; 64]
+    let _ = spv_call_height(bytes, n, fns, fn_keys, fn_vals, mut heights, ei)?
+    EffectSummary { block_bytes: block_bytes }
+}

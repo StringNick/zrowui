@@ -1,0 +1,307 @@
+namespace zrowui_update
+
+// Shared work & conservative memory budget accounting for delta_encode and delta_replay.
+// Blood std.compress.zstd does not expose custom-allocator hooks, so memory budgets enforce
+// explicit conservative logical bounds (snapshot + tables + outputs + zstd window & prefix).
+
+@derive(Copy)
+pub struct ResourceBudget {
+    pub work: u64
+    pub max_work: u64
+    pub mem_used: u64
+    pub max_mem: u64
+}
+
+pub fn budget_charge_work(mut b: ResourceBudget, n: u64) -> bool {
+    if (n > b.max_work - b.work) { return false }
+    b.work += n
+    true
+}
+
+pub fn budget_charge_mem(mut b: ResourceBudget, n: u64) -> bool {
+    if (n > b.max_mem - b.mem_used) { return false }
+    b.mem_used += n
+    true
+}
+
+pub fn budget_release_mem(mut b: ResourceBudget, n: u64) {
+    if (n >= b.mem_used) { b.mem_used = 0u64 } else { b.mem_used -= n }
+}
+
+// --- Portable, bounded, in-memory D7 producer ---
+
+@derive(Copy, Eq, Show)
+pub enum DeltaEncodeError {
+    TreeErr(TreeError)
+    ZstdErr(ZstdError)
+    InvalidConfig
+    FileSizeMismatch
+    FileHashMismatch
+    MemoryPolicyExceeded
+    WorkPolicyExceeded
+    OutputPolicyExceeded
+    StringsPolicyExceeded
+}
+
+@derive(Copy, Eq, Show)
+pub struct DeltaEncodeConfig {
+    pub from_build: u64
+    pub to_build: u64
+    pub max_memory_bytes: u64
+    pub max_work_bytes: u64
+    pub max_output_bytes: u64
+    /// At least. A patch takes as much as its old file needs.
+    pub window_log: u8
+}
+
+pub struct DeltaEncodeResult {
+    pub bytes: Vec<u8>
+    pub edge: DeltaEdge
+    pub sha256: [u8; 32]
+    pub unpacked_size: u64
+}
+
+fn de_charge_work(mut b: ResourceBudget, n: u64) fails { DeltaEncodeError } {
+    if (!budget_charge_work(mut b, n)) { fail .WorkPolicyExceeded }
+}
+
+fn de_charge_mem(mut b: ResourceBudget, n: u64) fails { DeltaEncodeError } {
+    if (!budget_charge_mem(mut b, n)) { fail .MemoryPolicyExceeded }
+}
+
+fn de_verify_input(entries: [TreeEntry], contents: [Vec<u8>], mut b: ResourceBudget) -> [u8; 32] fails { DeltaEncodeError } {
+    if (entries.len() != contents.len()) { fail .InvalidConfig }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let c = contents[i].view_of()
+        de_charge_work(mut b, e.path.len() + 48u64)?
+        match e.body {
+            .File(f) => {
+                if (c.len() != f.size) { fail .FileSizeMismatch }
+                de_charge_work(mut b, c.len())?
+                if (!bytes_eq_32(std.crypto.sha256(c), f.sha256)) { fail .FileHashMismatch }
+            }
+            .Dir => {
+                if (c.len() != 0u64) { fail .InvalidConfig }
+            }
+            .Symlink(t) => {
+                if (c.len() != 0u64) { fail .InvalidConfig }
+                de_charge_work(mut b, t.len())?
+            }
+        }
+    }
+    tree_digest(entries) catch { te => { fail .TreeErr(te) } }
+}
+
+fn de_add_string(mut strings: Vec<u8>, value: str) -> u32 fails { DeltaEncodeError } {
+    if (value.len() > DELTA_MAX_STRINGS - strings.len()) { fail .StringsPolicyExceeded }
+    let off = strings.len().to_u32()
+    append_bytes(mut strings, std.bytes.of_str(value).view_of())
+    off
+}
+
+/// The window that reaches over the whole old file. A smaller one finds nothing of a program that is larger than it, and the "delta" is the program.
+fn window_over(old_len: u64, at_least: u8) -> u8 {
+    let need = old_len + old_len / 8u64
+    let log = at_least
+    while (log < ZSTD_MAX_ENCODE_WINDOW_LOG && (1u64 << log.to_u64()) < need) { log += 1u8 }
+    log
+}
+
+fn de_compress(input: [u8], prefix: [u8], window_log: u8, mut b: ResourceBudget) -> Vec<u8> fails { DeltaEncodeError } {
+    de_charge_work(mut b, input.len())?
+    if (prefix.len() > 0u64) { de_charge_work(mut b, prefix.len())? }
+    let zmem = zstd_conservative_memory_bound(window_log, prefix.len())
+    de_charge_mem(mut b, zmem)?
+    let out = zstd_encode_frame(input, prefix, window_log, false) catch {
+        ze => {
+            budget_release_mem(mut b, zmem)
+            fail .ZstdErr(ze)
+        }
+    }
+    budget_release_mem(mut b, zmem)
+    de_charge_work(mut b, out.len())?
+    zstd_validate_frame(out.view_of(), input.len(), window_log) catch { ze => { fail .ZstdErr(ze) } }
+    out
+}
+
+/// Produces a deterministic D7 `ZRWDELTA` artifact. Same-path changes choose `Patch` only when strictly
+/// smaller than `Full`; ties choose `Full`. Moved files are encoded `Full`.
+pub fn delta_encode(
+    base_entries: [TreeEntry],
+    base_contents: [Vec<u8>],
+    target_entries: [TreeEntry],
+    target_contents: [Vec<u8>],
+    config: DeltaEncodeConfig
+) -> DeltaEncodeResult fails { DeltaEncodeError } {
+    if (config.max_memory_bytes == 0u64 ||
+        config.max_work_bytes == 0u64 ||
+        config.max_output_bytes == 0u64 ||
+        config.max_output_bytes > DELTA_MAX_ARTIFACT_BYTES ||
+        config.window_log < ZSTD_MIN_WINDOW_LOG ||
+        config.window_log > ZSTD_MAX_WINDOW_LOG ||
+        config.from_build >= config.to_build) {
+        fail .InvalidConfig
+    }
+    let b = ResourceBudget {
+        work: 0u64
+        max_work: config.max_work_bytes
+        mem_used: 0u64
+        max_mem: config.max_memory_bytes
+    }
+    let from_hash = de_verify_input(base_entries, base_contents, mut b)?
+    let to_hash = de_verify_input(target_entries, target_contents, mut b)?
+    let edge = DeltaEdge {
+        from_build: config.from_build
+        to_build: config.to_build
+        from_tree: from_hash
+        to_tree: to_hash
+    }
+    let rows_len = target_entries.len() * DELTA_ENTRY_BYTES
+    de_charge_mem(mut b, rows_len)?
+    let rows: Vec<u8> = Vec.with_capacity(rows_len)
+    for _ in 0u64..rows_len { rows.push(0u8) }
+    let strings: Vec<u8> = []
+    let payload: Vec<u8> = []
+    let unpacked: u64 = 0u64
+
+    for i in 0u64..target_entries.len() {
+        let entry = target_entries[i]
+        let bytes = target_contents[i].view_of()
+        let row_off = i * DELTA_ENTRY_BYTES
+        let path_off = de_add_string(mut strings, entry.path)?
+        de_charge_mem(mut b, entry.path.len())?
+        let row_s = rows.slice_mut(row_off, row_off + DELTA_ENTRY_BYTES)
+        write_u32_le(mut row_s, 8u64, path_off)
+        write_u32_le(mut row_s, 12u64, entry.path.len().to_u32())
+
+        match entry.body {
+            .Dir => {
+                let rs = rows.slice_mut(row_off, row_off + DELTA_ENTRY_BYTES)
+                rs[0] = delta_op_byte(.Dir)
+            }
+            .Symlink(link) => {
+                let link_off = de_add_string(mut strings, link)?
+                de_charge_mem(mut b, link.len())?
+                de_charge_work(mut b, link.len())?
+                let lh = std.crypto.sha256(std.bytes.of_str(link).view_of())
+                let rs = rows.slice_mut(row_off, row_off + DELTA_ENTRY_BYTES)
+                rs[0] = delta_op_byte(.Symlink)
+                write_u32_le(mut rs, 16u64, link_off)
+                write_u32_le(mut rs, 20u64, link.len().to_u32())
+                write_u64_le(mut rs, 40u64, link.len())
+                write_from_32(mut rs, 88u64, lh)
+                unpacked += link.len()
+            }
+            .File(file) => {
+                unpacked += file.size
+                let base_idx = tree_find_entry(base_entries, entry.path)
+                let has_old_file = false
+                let old_idx: u64 = 0u64
+                if (base_idx is .Some(j)) {
+                    match base_entries[j].body {
+                        .File(_) => {
+                            has_old_file = true
+                            old_idx = j
+                        }
+                        _ => {}
+                    }
+                }
+                let keep = false
+                if (has_old_file) {
+                    let old_bytes = base_contents[old_idx].view_of()
+                    if (old_bytes.len() == bytes.len()) {
+                        de_charge_work(mut b, bytes.len())?
+                        keep = bytes_eq(old_bytes, bytes)
+                    }
+                }
+                if (keep) {
+                    let rs = rows.slice_mut(row_off, row_off + DELTA_ENTRY_BYTES)
+                    rs[0] = delta_op_byte(.Keep)
+                    rs[1] = if (file.exec) { 1u8 } else { 0u8 }
+                    write_u32_le(mut rs, 16u64, path_off)
+                    write_u32_le(mut rs, 20u64, entry.path.len().to_u32())
+                    write_u64_le(mut rs, 40u64, file.size)
+                    write_u64_le(mut rs, 48u64, file.size)
+                    write_from_32(mut rs, 56u64, file.sha256)
+                    write_from_32(mut rs, 88u64, file.sha256)
+                } else {
+                    let full = de_compress(bytes, [], config.window_log, mut b)?
+                    let use_patch = false
+                    let window_log = config.window_log
+                    let chosen = full
+                    if (has_old_file) {
+                        let old_bytes = base_contents[old_idx].view_of()
+                        let reach = window_over(old_bytes.len(), config.window_log)
+                        let patch = de_compress(bytes, old_bytes, reach, mut b)?
+                        if (patch.len() < chosen.len()) {
+                            window_log = reach
+                            use_patch = true
+                            chosen = patch
+                        }
+                    }
+                    let clen = chosen.len()
+                    let cap_left = if (payload.len() >= config.max_output_bytes) { 0u64 } else { config.max_output_bytes - payload.len() }
+                    if (clen > cap_left) { fail .OutputPolicyExceeded }
+                    de_charge_mem(mut b, clen)?
+                    let p_off = payload.len()
+                    append_bytes(mut payload, chosen.view_of())
+
+                    let rs = rows.slice_mut(row_off, row_off + DELTA_ENTRY_BYTES)
+                    rs[0] = delta_op_byte(if (use_patch) { .Patch } else { .Full })
+                    rs[1] = if (file.exec) { 1u8 } else { 0u8 }
+                    rs[2] = window_log
+                    write_u64_le(mut rs, 24u64, p_off)
+                    write_u64_le(mut rs, 32u64, clen)
+                    write_u64_le(mut rs, 40u64, file.size)
+                    write_from_32(mut rs, 88u64, file.sha256)
+                    if (use_patch) {
+                        match base_entries[old_idx].body {
+                            .File(of) => {
+                                write_u32_le(mut rs, 16u64, path_off)
+                                write_u32_le(mut rs, 20u64, entry.path.len().to_u32())
+                                write_u64_le(mut rs, 48u64, of.size)
+                                write_from_32(mut rs, 56u64, of.sha256)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let hdr_plus_rows = DELTA_HEADER_BYTES + rows.len()
+    if (strings.len() > std.u64.MAX - hdr_plus_rows) { fail .OutputPolicyExceeded }
+    let table_and_strings = hdr_plus_rows + strings.len()
+    if (payload.len() > std.u64.MAX - table_and_strings) { fail .OutputPolicyExceeded }
+    let total_size = table_and_strings + payload.len()
+    if (total_size > config.max_output_bytes) { fail .OutputPolicyExceeded }
+    de_charge_work(mut b, total_size)?
+    de_charge_mem(mut b, total_size)?
+
+    let output: Vec<u8> = Vec.with_capacity(total_size)
+    let hdr: [u8; 128] = [0u8; 128]
+    let magic = std.bytes.of_str("ZRWDELTA")
+    for i in 0u64..8u64 { hdr[i] = magic[i] }
+    write_u32_le(mut hdr, 8u64, 1u32)
+    write_u32_le(mut hdr, 12u64, DELTA_HEADER_BYTES.to_u32())
+    write_u64_le(mut hdr, 16u64, edge.from_build)
+    write_u64_le(mut hdr, 24u64, edge.to_build)
+    write_from_32(mut hdr, 32u64, edge.from_tree)
+    write_from_32(mut hdr, 64u64, edge.to_tree)
+    write_u32_le(mut hdr, 96u64, target_entries.len().to_u32())
+    write_u64_le(mut hdr, 104u64, strings.len())
+    write_u64_le(mut hdr, 112u64, payload.len())
+    append_bytes(mut output, hdr)
+    append_bytes(mut output, rows.view_of())
+    append_bytes(mut output, strings.view_of())
+    append_bytes(mut output, payload.view_of())
+
+    DeltaEncodeResult {
+        sha256: std.crypto.sha256(output.view_of())
+        bytes: output
+        edge: edge
+        unpacked_size: unpacked
+    }
+}

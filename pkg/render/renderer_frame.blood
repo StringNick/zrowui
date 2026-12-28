@@ -1,0 +1,421 @@
+// Canonical Renderer frame preparation: sync_columns -> try_patch or full paint_frame_ops -> batch_build
+// (`src/renderer.zig` frame slice).
+namespace zrowui_render
+
+pub fn decide_wide(
+    wide_enabled: bool,
+    op_list: zrowui_render_raster.OpList,
+) -> bool {
+    if !wide_enabled {
+        return false
+    }
+    for i in 0u64..op_list.fx.len() {
+        if op_list.fx[i].has_wide_background {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Renderer.prepare_at(
+    mut r: Renderer,
+    mut ctx: zrowui_core_tree.Context,
+    mut text: TextContext,
+    root: zrowui_core_wire.Handle,
+    w_px: u32,
+    h_px: u32,
+    scale: f32,
+    clear: zrowui_core_anim.Color,
+    env: PaintEnv,
+) -> bool needs { zrowui_text_engine.HbC } fails { zrowui_render_raster.BatchError } {
+    r.counters.frames += 1u64
+    r.last_w_px = w_px
+    r.last_h_px = h_px
+    r.last_scale = scale
+    r.last_clear = clear
+
+    if !ctx.tree.is_live(root) {
+        r.lists.clear()
+        r.forget_frame()
+        r.wide_content = false
+        r.counters.last_ops = 0u64
+        r.counters.last_instances = 0u64
+        r.counters.last_batches = 0u64
+        return false
+    }
+
+    let key = frame_key(r, ctx, root, w_px, h_px, scale, clear, env, text.generation)
+    if key.settled && key == r.keep.made && !r.keep.off {
+        r.counters.kept_frames += 1u64
+        return true
+    }
+    if try_scroll_shift(mut r, key, scale) {
+        return true
+    }
+    r.keep.made.settled = false
+    r.keep.made.motion_settled = false
+    r.keep.scroll.valid = false
+
+    // Try fast in-place transform/opacity patch when tree structure and frame config match.
+    let has_shades = !r.lists.ops.shades.is_empty()
+    let can_try_patch = !has_shades
+        && r.patch.valid
+        && r.patch.text_epoch == text.generation
+        && r.patch.texts_look == texts_look(ctx.tree, env.fields.view_of())
+        && r.patch.can_patch(
+            ctx,
+            root,
+            w_px,
+            h_px,
+            scale,
+            clear,
+            env.cull,
+            env.animated,
+            r.wide_enabled,
+            env.focus,
+            env.key_window,
+            r.visual,
+            r.lists.batches.batches.len(),
+        )
+    if can_try_patch {
+        if r.patch.try_patch(ctx, r.anim_store, mut r.lists.batches, mut r.visual) {
+            ctx.tree.clear_patch_dirty()
+            r.counters.patched_frames += 1u64
+            r.keep.batched = false
+            r.keep.picture += 1u64
+            r.keep.made = key
+            return true
+        }
+    }
+
+    // Try fast paint-only solid-background color in-place patch (0 paint/batch/visual rebuild).
+    if !has_shades && r.patch.try_color_patch(
+        ctx,
+        r.anim_store,
+        root,
+        w_px,
+        h_px,
+        scale,
+        clear,
+        env,
+        text.generation,
+        r.wide_enabled,
+        mut r.lists.batches,
+    ) {
+        r.counters.patched_frames += 1u64
+        r.keep.batched = false
+        r.keep.picture += 1u64
+        r.keep.made = key
+        return true
+    }
+
+    // Canonical full rebuild path.
+    // Skip capturing PatchPlan / VisualSnapshot when consecutive frames mutate text content
+    // (where in-place transform/opacity/color patches cannot hit); re-enable immediately once text settles.
+    let text_mutated = ctx.tree.texts_written != r.patch.last_texts_written
+    r.patch.last_texts_written = ctx.tree.texts_written
+    if text_mutated {
+        if r.patch.text_churn_streak < 8u32 { r.patch.text_churn_streak += 1u32 }
+    } else {
+        r.patch.text_churn_streak = 0u32
+    }
+    let patchable = patch_possible(ctx) && r.anim_store.scrolls.is_empty() && r.patch.text_churn_streak < 2u32
+    let pad_slot = zrowui_core_wire.NONE_INDEX
+    let pad_x_neg: f32 = 0.0f32
+    let pad_x_pos: f32 = 0.0f32
+    let pad_y_neg: f32 = 0.0f32
+    let pad_y_pos: f32 = 0.0f32
+    let n_scrolls = r.anim_store.scrolls.len()
+    if !r.keep.off && n_scrolls > 0u64 && n_scrolls <= SCROLL_SHIFT_MAX_SLOTS && !r.has_published_ix() && ctx.tree.sticky_nodes.is_empty() {
+        if r.keep.scroll.have_seen && r.keep.scroll.seen_offsets.len() == n_scrolls {
+            let moved_count: u64 = 0u64
+            let moved_slot: u64 = 0u64
+            let moved_x = false
+            let moved_y = false
+            let dx_val: f64 = 0.0f64
+            let dy_val: f64 = 0.0f64
+            for si in 0u64..n_scrolls {
+                let ssi = r.anim_store.scrolls[si]
+                let (ptx, pty) = r.keep.scroll.seen_offsets[si]
+                let dx = ssi.tx != ptx
+                let dy = ssi.ty != pty
+                if dx || dy {
+                    moved_count += 1u64
+                    moved_slot = si
+                    moved_x = dx
+                    moved_y = dy
+                    dx_val = ssi.tx - ptx
+                    dy_val = ssi.ty - pty
+                    if moved_count > 1u64 { break }
+                }
+            }
+            if moved_count == 1u64 {
+                let m = r.anim_store.scrolls[moved_slot]
+                if !m.refresh_on && !m.refreshing {
+                    pad_slot = moved_slot.to_u32()
+                    let ahead_x = if m.view_w > 0.0f32 && m.view_w.is_finite() {
+                        std.f32.clamp(std.f32.round(m.view_w * scale * 0.35f32), SCROLL_SHIFT_PAD_PX, SCROLL_SHIFT_PAD_MAX_PX)
+                    } else {
+                        SCROLL_SHIFT_PAD_PX
+                    }
+                    let ahead_y = if m.view_h > 0.0f32 && m.view_h.is_finite() {
+                        std.f32.clamp(std.f32.round(m.view_h * scale * 0.35f32), SCROLL_SHIFT_PAD_PX, SCROLL_SHIFT_PAD_MAX_PX)
+                    } else {
+                        SCROLL_SHIFT_PAD_PX
+                    }
+                    if moved_x {
+                        if dx_val > 0.0f64 {
+                            pad_x_neg = SCROLL_SHIFT_PAD_PX
+                            pad_x_pos = ahead_x
+                        } else {
+                            pad_x_neg = ahead_x
+                            pad_x_pos = SCROLL_SHIFT_PAD_PX
+                        }
+                    }
+                    if moved_y {
+                        if dy_val > 0.0f64 {
+                            pad_y_neg = SCROLL_SHIFT_PAD_PX
+                            pad_y_pos = ahead_y
+                        } else {
+                            pad_y_neg = ahead_y
+                            pad_y_pos = SCROLL_SHIFT_PAD_PX
+                        }
+                    }
+                }
+            }
+        }
+        r.keep.scroll.seen_offsets.clear()
+        for si in 0u64..n_scrolls {
+            let ssi = r.anim_store.scrolls[si]
+            r.keep.scroll.seen_offsets.push((ssi.tx, ssi.ty))
+        }
+        r.keep.scroll.last_seen_tx = r.anim_store.scrolls[0].tx
+        r.keep.scroll.last_seen_ty = r.anim_store.scrolls[0].ty
+        r.keep.scroll.have_seen = true
+    } else {
+        r.keep.scroll.have_seen = false
+        r.keep.scroll.seen_offsets.clear()
+    }
+    r.painter.scroll_pad_slot = pad_slot
+    r.painter.scroll_pad_x_neg = pad_x_neg
+    r.painter.scroll_pad_x_pos = pad_x_pos
+    r.painter.scroll_pad_y_neg = pad_y_neg
+    r.painter.scroll_pad_y_pos = pad_y_pos
+    // Only keep a previous-frame OpList copy when `same_ops` can actually be consulted (never when `need_visual` is true).
+    let want_keep = !r.keep.off && !patchable && !r.has_published_ix()
+    if want_keep {
+        std.mem.swap(mut r.lists.ops, mut r.keep.ops)
+    } else if !r.keep.ops.ops.is_empty() || !r.keep.ops.glyphs.is_empty() {
+        r.keep.ops = zrowui_render_raster.OpList.new()
+    }
+    paint_frame_ops(
+        mut r.painter,
+        ctx,
+        r.anim_store,
+        mut text,
+        root,
+        env,
+        scale,
+        patchable,
+        mut r.lists.ops,
+    )
+    // A patched frame keeps the inks it has; a shimmer changes them with the clock.
+    if r.painter.shimmers_in(root) { patchable = false }
+    // A frame with effect layers is drawn on a canvas grown by the kernels' reach: the backend refuses it at any other pad.
+    r.lists.ops.pad_effects()
+    r.counters.full_paints += 1u64
+
+    // Where nothing can be patched the batches carry nothing but the picture: the same operations over the same atlas give the same ones.
+    let need_visual = patchable || r.has_published_ix()
+    let same_target = r.keep.batched && r.keep.made.w == w_px && r.keep.made.h == h_px && r.keep.made.clear == key.clear && r.keep.made.look == key.look
+    let atlas = atlas_stamp(r.painter)
+    let same = want_keep && same_target && !need_visual && !r.keep.off && atlas == r.keep.atlas && same_ops(r.lists.ops, r.keep.ops)
+    r.keep.made = key
+    if paint_owes(r.painter, root) || !r.lists.ops.shades.is_empty() {
+        r.keep.made.settled = false
+        r.keep.made.motion_settled = false
+    }
+    r.keep.atlas = atlas
+    r.keep.batched = !need_visual
+    if same {
+        r.counters.kept_batches += 1u64
+        r.patch.invalidate()
+        return false
+    }
+    r.keep.picture += 1u64
+
+    let wide = decide_wide(r.wide_enabled, r.lists.ops)
+    r.wide_content = wide
+
+    let ops_pad = r.lists.ops.effect_pad
+    let ops_moved = std.mem.replace(mut r.lists.ops, zrowui_render_raster.OpList.new())
+    let scene = zrowui_render_raster.BatchScene {
+        wide: wide,
+        w: w_px + 2u32 * ops_pad,
+        h: h_px + 2u32 * ops_pad,
+        clear: clear,
+        scale: scale.to_f64(),
+        op_list: move ops_moved,
+    }
+    r.lists.batches.record_patch = patchable
+    r.lists.batches.patch_ops.clear()
+    let can_watch_scroll = !r.keep.off
+        && !patchable
+        && !need_visual
+        && r.painter.painted_scroll_clean
+        && r.painter.painted_target_scrolls == 1u32
+        && r.painter.painted_scroll_slot == pad_slot
+        && (pad_x_neg > 0.0f32 || pad_x_pos > 0.0f32 || pad_y_neg > 0.0f32 || pad_y_pos > 0.0f32)
+        && r.lists.ops.effects.is_empty()
+        && r.lists.ops.shades.is_empty()
+        && r.lists.ops.transforms.is_empty()
+        && r.keep.made.motion_settled
+    if can_watch_scroll {
+        r.lists.batches.watch_op_first = r.painter.painted_scroll_op_first
+        r.lists.batches.watch_op_end = r.painter.painted_scroll_op_end
+        r.lists.batches.watch_bar_op_first = r.painter.painted_scroll_bar_op_first
+        r.lists.batches.watch_bar_op_end = r.painter.painted_scroll_bar_op_end
+    } else {
+        r.lists.batches.watch_op_first = 0u64
+        r.lists.batches.watch_op_end = 0u64
+        r.lists.batches.watch_bar_op_first = 0u64
+        r.lists.batches.watch_bar_op_end = 0u64
+    }
+    let build_res = try {
+        let n = zrowui_render_raster.batch_build(scene, mut r.lists.batches)?
+        (true, n, zrowui_render_raster.BatchError.Limit)
+    } catch {
+        err => (false, 0u32, err),
+    }
+    r.lists.ops = move scene.op_list
+    if !build_res.0 {
+        r.forget_frame()
+        fail build_res.2
+    }
+    let inst_count = build_res.1
+    r.counters.batch_builds += 1u64
+    r.counters.last_ops = r.lists.ops.ops.len()
+    r.counters.last_instances = inst_count.to_u64()
+    r.counters.last_batches = r.lists.batches.batches.len()
+
+    if !need_visual {
+        r.patch.invalidate()
+        ctx.tree.clear_patch_dirty()
+        if can_watch_scroll && r.lists.batches.watch_ok {
+            capture_scroll_shift(mut r, pad_slot, pad_x_neg, pad_x_pos, pad_y_neg, pad_y_pos)
+        }
+        return false
+    }
+    let _r_cols = try r.cols.sync(ctx, root, scale, env.animated)
+    r.visual.begin(root)
+    r.visual.scale = scale
+    let need_vis = r.cols.order.len()
+    if need_vis > r.visual.entries_cap {
+        let cap = ((need_vis + need_vis / 8u64 + 63u64) / 64u64) * 64u64
+        r.visual.entries = Vec.with_capacity(cap)
+        r.visual.entries_cap = cap
+    }
+    let _ = r.visual.add_space(VISUAL_NONE) catch { _ => 0u32 }
+    let none = zrowui_core_wire.NONE_INDEX
+    for oi in 0u64..r.cols.order.len() {
+        let ni = r.cols.order[oi]
+        let node = ctx.tree.nodes[ni.to_u64()]
+        if !(node.state is .Live) {
+            continue
+        }
+        let h = zrowui_core_wire.Handle.new(ni, node.generation)
+        let e = VisualEntry.new(h)
+        let parent_origin: [f32; 2] = [0.0f32, 0.0f32]
+        let parent_mat = VISUAL_NONE
+        if oi > 0u64 && node.parent != none {
+            let ph = zrowui_core_wire.Handle.new(node.parent, ctx.tree.nodes[node.parent.to_u64()].generation)
+            if r.visual.find_building(ph) is .Some(pi) {
+                e.parent = pi
+                parent_origin = r.visual.entries[pi.to_u64()].rel
+                parent_mat = r.visual.entries[pi.to_u64()].matrix
+            }
+        }
+        let box_pt = displayed_box_ctx(ctx, r.anim_store, env.animated, ni)
+        e.rel = [parent_origin[0] + box_pt[0] * scale, parent_origin[1] + box_pt[1] * scale]
+        e.size = [box_pt[2] * scale, box_pt[3] * scale]
+        let mat_idx = parent_mat
+        let added_own = false
+        let composed_mat = zrowui_core_anim.Mat.identity_mat()
+        let tr_values = zrowui_core_anim.TransformValues.default()
+        if node.paint_slot == none {
+            e.pixel_snap = env.snap
+            e.continuous = env.continuous
+        } else {
+            let psi = node.paint_slot.to_u64()
+            e.pixel_snap = env.snap && ctx.tree.paints[psi].style.pixel_snap
+            let bc = ctx.tree.paints[psi].style.border_curve
+            e.continuous = if bc == 0u8 { env.continuous } else if bc == zrowui_core_tree.BORDER_CURVE_CIRCULAR + 1u8 { false } else { true }
+            let anim_slot = ctx.tree.paints[psi].anim_slot
+            tr_values = if env.animated && r.anim_store.anim_has(anim_slot) {
+                r.anim_store.anims[anim_slot.to_u64()].shown.transform
+            } else {
+                ctx.tree.paints[psi].style.transform
+            }
+            if style_has_transform(tr_values) {
+                let inherited = if parent_mat != VISUAL_NONE && parent_mat.to_u64() < r.visual.mat_src.len() {
+                    r.visual.mat_src[parent_mat.to_u64()].composed
+                } else {
+                    zrowui_core_anim.Mat.identity_mat()
+                }
+                if (try node_world_ctx(ctx, inherited, e.rel, box_pt, tr_values, scale)).ok() is .Some(nw) {
+                    if !nw.points.is_identity() {
+                        if (try r.visual.add_matrix(nw.points)).ok() is .Some(mi) {
+                            if mi != VISUAL_NONE {
+                                mat_idx = mi
+                                added_own = true
+                                composed_mat = nw.composed
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        e.matrix = mat_idx
+        e.own_matrix = added_own
+        if (try r.visual.append(e)).ok() is .Some(entry_idx) {
+            if added_own {
+                r.visual.mat_src.push(VisualMatSrc {
+                    owner: entry_idx,
+                    parent: parent_mat,
+                    values: tr_values,
+                    box_rect: box_pt,
+                    origin: e.rel,
+                    composed: composed_mat,
+                    stale: false,
+                })
+            }
+        } else if added_own {
+            let _ = r.visual.matrices.pop() catch { NotFound => VisualMatrix { world: zrowui_core_anim.Mat.identity_mat(), inverse: zrowui_core_anim.Mat.identity_mat() } }
+        }
+    }
+    let _r1 = try visual_stage_refresh(mut r.visual, ctx, r.anim_store, mut r.stage_stats)
+    let _r2 = try r.visual.finish()
+    r.counters.stage_builds += 1u64
+    if !patchable {
+        r.patch.invalidate()
+        ctx.tree.clear_patch_dirty()
+        return false
+    }
+    r.patch.capture(
+        ctx,
+        root,
+        w_px,
+        h_px,
+        scale,
+        clear,
+        env,
+        text.generation,
+        r.wide_enabled,
+        false,
+        r.lists.ops,
+        r.lists.batches,
+        r.visual,
+    )
+    ctx.tree.clear_patch_dirty()
+    false
+}

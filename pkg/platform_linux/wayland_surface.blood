@@ -1,0 +1,277 @@
+namespace zrowui_platform_linux
+
+// Wayland surface scale arithmetic and frame clock state machine
+// (reference: wayland/scale.zig, wayland/frame_clock.zig).
+
+pub const WL_SCALE_DENOM: u32 = 120u32
+pub const WL_SCALE_MAX_N120: u32 = 8u32 * WL_SCALE_DENOM
+pub const WL_FRAME_INVISIBLE_AFTER_NS: u64 = 1_000_000_000u64
+pub const WL_FRAME_DEFAULT_PERIOD_NS: u64 = 16_666_667u64
+
+@derive(Copy, Eq, Show)
+pub struct WlScale {
+    pub n120: u32
+    pub fractional: bool
+}
+
+pub fn WlScale.unit() -> WlScale {
+    WlScale { n120: WL_SCALE_DENOM, fractional: false }
+}
+
+pub fn WlScale.factor(s: WlScale) -> f32 {
+    s.n120.to_f32() / WL_SCALE_DENOM.to_f32()
+}
+
+pub fn WlScale.buffer_scale(s: WlScale) -> i32 {
+    if s.fractional { 1i32 } else { (s.n120 / WL_SCALE_DENOM).to_i32() }
+}
+
+pub fn wl_scale_pixels(logical: u32, s: WlScale) -> u32 {
+    let prod = logical.to_u64() * s.n120.to_u64()
+    let px = if s.fractional {
+        (prod + (WL_SCALE_DENOM / 2u32).to_u64()) / WL_SCALE_DENOM.to_u64()
+    } else {
+        prod / WL_SCALE_DENOM.to_u64()
+    }
+    if logical > 0u32 && px == 0u64 {
+        return 1u32
+    }
+    if px > std.u32.MAX.to_u64() { std.u32.MAX } else { px.to_u32() }
+}
+
+pub fn wl_scale_logical_of(px: u32, s: WlScale) -> u32 {
+    if s.n120 == 0u32 {
+        return px
+    }
+    let num = px.to_u64() * WL_SCALE_DENOM.to_u64()
+    let l = (num + (s.n120 / 2u32).to_u64()) / s.n120.to_u64()
+    if l > std.u32.MAX.to_u64() { std.u32.MAX } else { l.to_u32() }
+}
+
+fn clamp_scale_n120(n: u64) -> u32 {
+    if n == 0u64 { return WL_SCALE_DENOM }
+    if n > WL_SCALE_MAX_N120.to_u64() { return WL_SCALE_MAX_N120 }
+    n.to_u32()
+}
+
+@derive(Copy, Eq, Show)
+pub struct WlScaleInputs {
+    pub fractional_available: bool
+    pub preferred_n120: u32
+    pub preferred_buffer_scale: i32
+    pub max_output_scale: i32
+}
+
+pub fn wl_scale_choose(inp: WlScaleInputs) -> WlScale {
+    if inp.fractional_available && inp.preferred_n120 != 0u32 {
+        return WlScale { n120: clamp_scale_n120(inp.preferred_n120.to_u64()), fractional: true }
+    }
+    let int_s = if inp.preferred_buffer_scale > 0i32 {
+        inp.preferred_buffer_scale
+    } else if inp.max_output_scale > 0i32 {
+        inp.max_output_scale
+    } else {
+        1i32
+    }
+    let n = clamp_scale_n120(int_s.to_u64() * WL_SCALE_DENOM.to_u64())
+    WlScale { n120: n - (n % WL_SCALE_DENOM), fractional: inp.fractional_available }
+}
+
+@derive(Copy, Eq, Show)
+pub struct WlFrameEffects {
+    pub run_tick: bool
+    pub from_timer: bool
+    pub post_tick: bool
+    pub bare_commit: bool
+    pub visibility_changed: bool
+}
+
+pub fn WlFrameEffects.none() -> WlFrameEffects {
+    WlFrameEffects {
+        run_tick: false,
+        from_timer: false,
+        post_tick: false,
+        bare_commit: false,
+        visibility_changed: false,
+    }
+}
+
+pub fn WlFrameEffects.is_none(e: WlFrameEffects) -> bool {
+    !e.run_tick && !e.post_tick && !e.bare_commit && !e.visibility_changed
+}
+
+@derive(Copy, Eq, Show)
+pub struct WlFrameClock {
+    pub paused: bool
+    pub allowed: bool
+    pub mapped: bool
+    pub suspended: bool
+    pub callback: bool
+    pub callback_since_ns: u64
+    pub tick_posted: bool
+    pub in_tick: bool
+    pub committed_in_tick: bool
+    pub from_timer: bool
+    pub tick_enter_ns: u64
+    pub deadline_ns: u64
+    pub feedback_period_ns: u64
+    pub output_period_ns: u64
+    pub last_presented_ns: u64
+    pub shown: bool
+}
+
+pub fn WlFrameClock.new() -> WlFrameClock {
+    WlFrameClock {
+        paused: true,
+        allowed: false,
+        mapped: false,
+        suspended: false,
+        callback: false,
+        callback_since_ns: 0u64,
+        tick_posted: false,
+        in_tick: false,
+        committed_in_tick: false,
+        from_timer: false,
+        tick_enter_ns: 0u64,
+        deadline_ns: 0u64,
+        feedback_period_ns: 0u64,
+        output_period_ns: 0u64,
+        last_presented_ns: 0u64,
+        shown: true,
+    }
+}
+
+pub fn WlFrameClock.period(c: WlFrameClock) -> u64 {
+    if c.feedback_period_ns != 0u64 { return c.feedback_period_ns }
+    if c.output_period_ns != 0u64 { return c.output_period_ns }
+    WL_FRAME_DEFAULT_PERIOD_NS
+}
+
+pub fn WlFrameClock.visible(c: WlFrameClock) -> bool {
+    c.shown && !c.suspended
+}
+
+fn frame_clock_kick(mut c: WlFrameClock, now: u64) -> WlFrameEffects {
+    let eff = WlFrameEffects.none()
+    if c.paused || !c.allowed || c.in_tick || c.tick_posted {
+        return eff
+    }
+    if c.callback {
+        if c.deadline_ns == 0u64 {
+            c.deadline_ns = now + 2u64 * c.period()
+        }
+        return eff
+    }
+    c.tick_posted = true
+    eff.post_tick = true
+    eff
+}
+
+pub fn WlFrameClock.set_paused(mut c: WlFrameClock, paused: bool, now: u64) -> WlFrameEffects {
+    if paused {
+        c.paused = true
+        c.deadline_ns = 0u64
+        return WlFrameEffects.none()
+    }
+    if !c.paused {
+        return WlFrameEffects.none()
+    }
+    c.paused = false
+    frame_clock_kick(mut c, now)
+}
+
+pub fn WlFrameClock.configured(mut c: WlFrameClock, now: u64) -> WlFrameEffects {
+    c.allowed = true
+    frame_clock_kick(mut c, now)
+}
+
+pub fn WlFrameClock.unmapped(mut c: WlFrameClock) {
+    c.allowed = false
+    c.mapped = false
+    c.callback = false
+    c.callback_since_ns = 0u64
+    c.deadline_ns = 0u64
+    c.tick_posted = false
+}
+
+pub fn WlFrameClock.callback_requested(mut c: WlFrameClock, now: u64) {
+    c.callback = true
+    c.callback_since_ns = now
+    if !c.paused {
+        c.deadline_ns = now + 2u64 * c.period()
+    }
+}
+
+pub fn WlFrameClock.callback_done(mut c: WlFrameClock, now: u64) -> WlFrameEffects {
+    let eff = WlFrameEffects.none()
+    let was_vis = c.visible()
+    c.callback = false
+    c.deadline_ns = 0u64
+    c.shown = true
+    if was_vis != c.visible() {
+        eff.visibility_changed = true
+    }
+    if !c.paused && c.allowed && !c.in_tick {
+        eff.run_tick = true
+        eff.from_timer = false
+    }
+    eff
+}
+
+pub fn WlFrameClock.begin_tick(mut c: WlFrameClock, now: u64, from_timer: bool) {
+    c.in_tick = true
+    c.committed_in_tick = false
+    c.from_timer = from_timer
+    c.tick_enter_ns = now
+    c.tick_posted = false
+}
+
+pub fn WlFrameClock.committed(mut c: WlFrameClock) {
+    c.mapped = true
+    if c.in_tick {
+        c.committed_in_tick = true
+    }
+}
+
+pub fn WlFrameClock.end_tick(mut c: WlFrameClock, now: u64) -> WlFrameEffects {
+    let eff = WlFrameEffects.none()
+    c.in_tick = false
+    if !c.paused && c.allowed && !c.committed_in_tick && !c.callback {
+        if c.mapped {
+            eff.bare_commit = true
+        } else {
+            c.deadline_ns = now + c.period()
+        }
+    }
+    eff
+}
+
+pub fn WlFrameClock.timer_fired(mut c: WlFrameClock, now: u64) -> WlFrameEffects {
+    let eff = WlFrameEffects.none()
+    if c.deadline_ns == 0u64 || now < c.deadline_ns {
+        return eff
+    }
+    c.deadline_ns = 0u64
+    let was_vis = c.visible()
+    if c.callback && now >= c.callback_since_ns && (now - c.callback_since_ns) >= WL_FRAME_INVISIBLE_AFTER_NS {
+        c.shown = false
+    }
+    if was_vis != c.visible() {
+        eff.visibility_changed = true
+    }
+    if !c.paused && c.allowed && !c.in_tick {
+        eff.run_tick = true
+        eff.from_timer = true
+    }
+    eff
+}
+
+pub fn WlFrameClock.set_suspended(mut c: WlFrameClock, suspended: bool) -> WlFrameEffects {
+    let eff = WlFrameEffects.none()
+    let was_vis = c.visible()
+    c.suspended = suspended
+    if was_vis != c.visible() {
+        eff.visibility_changed = true
+    }
+    eff
+}

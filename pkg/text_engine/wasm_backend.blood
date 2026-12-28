@@ -1,0 +1,622 @@
+// Browser-backed WASM32 text shaping, measurement, profiling, and glyph rasterization.
+// Uses canonical `env.text_measure` and `env.text_raster_glyph` imports when targeting wasm32.
+namespace zrowui_text_engine
+
+@derive(Copy, Eq, Show)
+pub struct WasmFontSlot {
+    pub family_id: i32
+    pub size_px: f32
+    pub weight: i32
+    pub italic: bool
+    pub ascent: f32
+    pub descent: f32
+    pub m_advance: f32
+}
+
+pub struct WasmTextBackend {
+    pub fonts: Vec<WasmFontSlot>
+    pub glyph_pool: Vec<str>
+    pub glyph_map: Map<str, u32>
+    pub adv_cache: Map<str, f32>
+}
+
+pub fn WasmTextBackend.new() -> WasmTextBackend {
+    WasmTextBackend {
+        fonts: [],
+        glyph_pool: [],
+        glyph_map: Map.new(),
+        adv_cache: Map.new(),
+    }
+}
+
+pub fn WasmTextBackend.reset(mut w: WasmTextBackend) {
+    w.fonts.clear()
+    w.glyph_pool.clear()
+    w.glyph_map = Map.new()
+    w.adv_cache = Map.new()
+}
+
+fn wasm_measure_bytes(
+    family_id: i32,
+    size_px: f32,
+    weight: i32,
+    bytes: [u8],
+) -> [f32; 3] needs { HbC } {
+    if std.os.target() is .Wasm {
+        let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        HbC.wasm_text_measure(family_id, size_px, weight, bytes, mut out)
+        return out
+    }
+    // Unreachable on native (folded out by Emit.prune_target_blocks), fallback for check/tests.
+    let n: f32 = 0.0f32
+    for b in bytes {
+        if (b & 0xC0u8) != 0x80u8 { n += 1.0f32 }
+    }
+    [n * size_px * 0.58f32, size_px * 0.8f32, size_px * 0.2f32]
+}
+
+fn wasm_intern_font(mut e: PortableEngine, font: Font) -> u32 needs { HbC } fails { EngineError } {
+    let size_px = if font.size.is_finite() && font.size > 0.0f32 { font.size } else { 14.0f32 }
+    let fam = font.family.to_u8().to_i32()
+    let weight = font.weight.to_i32()
+    let italic = font.italic || font.oblique
+    let sb = std.f32.to_bits(size_px)
+    for i in 0u64..e.wasm.fonts.len() {
+        let f = e.wasm.fonts[i]
+        if f.family_id == fam && std.f32.to_bits(f.size_px) == sb && f.weight == weight && f.italic == italic {
+            return i.to_u32()
+        }
+    }
+    if e.wasm.fonts.len() >= MAX_FONTS.to_u64() {
+        bump_font_gen(mut e)
+        e.wasm.reset()
+    }
+    let m = wasm_measure_bytes(fam, size_px, weight, std.bytes.of_str("M").view_of())
+    let asc = if m[1].is_finite() && m[1] > 0.0f32 { m[1] } else { size_px * 0.82f32 }
+    let desc = if m[2].is_finite() && m[2] > 0.0f32 { m[2] } else { size_px * 0.22f32 }
+    let m_adv = if m[0].is_finite() && m[0] > 0.0f32 { m[0] } else { size_px * 0.6f32 }
+    let id = e.wasm.fonts.len().to_u32()
+    e.wasm.fonts.push(WasmFontSlot {
+        family_id: fam,
+        size_px: size_px,
+        weight: weight,
+        italic: italic,
+        ascent: asc,
+        descent: desc,
+        m_advance: m_adv,
+    })
+    id
+}
+
+fn wasm_char_advance(mut w: WasmTextBackend, font_id: u32, ch: str) -> f32 needs { HbC } {
+    if ch.is_empty() || ch == "\n" || ch == "\r" {
+        return 0.0f32
+    }
+    let key = "$font_id:$ch"
+    if w.adv_cache.lookup(key) is .Some(adv) {
+        return adv
+    }
+    let wf = w.fonts[font_id.to_u64()]
+    let m = wasm_measure_bytes(wf.family_id, wf.size_px, wf.weight, std.bytes.of_str(ch).view_of())
+    let adv = if m[0].is_finite() && m[0] >= 0.0f32 { m[0] } else { wf.size_px * 0.55f32 }
+    if w.adv_cache.len() >= 8192u64 {
+        w.adv_cache = Map.new()
+    }
+    w.adv_cache.insert(move key, adv)
+    adv
+}
+
+fn wasm_intern_glyph(mut w: WasmTextBackend, ch: str) -> u32 {
+    if w.glyph_map.lookup(ch) is .Some(gid) {
+        return gid
+    }
+    if w.glyph_pool.len() >= 65500u64 {
+        return 0u32
+    }
+    let gid = (w.glyph_pool.len() + 1u64).to_u32()
+    w.glyph_pool.push(ch.clone())
+    w.glyph_map.insert(ch.clone(), gid)
+    gid
+}
+
+fn wasm_is_space_cp(cp: u32) -> bool {
+    cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32
+}
+
+pub fn wasm_cell_metrics(mut e: PortableEngine, font: Font) -> CellMetrics needs { HbC } fails { EngineError } {
+    let fid = wasm_intern_font(mut e, font)?
+    let wf = e.wasm.fonts[fid.to_u64()]
+    CellMetrics {
+        advance: wf.m_advance,
+        ascent: wf.ascent,
+        descent: wf.descent,
+        leading: 0.0f32,
+        underline_position: wf.descent * 0.35f32,
+        underline_thickness: std.num.max(1.0f32, wf.size_px * 0.06f32),
+        strikeout_position: -wf.ascent * 0.32f32,
+        fallback: 0u32,
+        x_height: wf.ascent * 0.65f32,
+        cap_height: wf.ascent * 0.85f32,
+        os2_strike_position: wf.ascent * 0.32f32,
+        os2_strike_size: std.num.max(1.0f32, wf.size_px * 0.06f32),
+        has_os2_strike: true,
+    }
+}
+
+pub fn wasm_font_metrics(e: PortableEngine, id: u32) -> CellMetrics fails { EngineError } {
+    if id.to_u64() >= e.wasm.fonts.len() {
+        fail .BadFont
+    }
+    let wf = e.wasm.fonts[id.to_u64()]
+    CellMetrics {
+        advance: wf.m_advance,
+        ascent: wf.ascent,
+        descent: wf.descent,
+        leading: 0.0f32,
+        underline_position: wf.descent * 0.35f32,
+        underline_thickness: std.num.max(1.0f32, wf.size_px * 0.06f32),
+        strikeout_position: -wf.ascent * 0.32f32,
+        fallback: 0u32,
+        x_height: wf.ascent * 0.65f32,
+        cap_height: wf.ascent * 0.85f32,
+        os2_strike_position: wf.ascent * 0.32f32,
+        os2_strike_size: std.num.max(1.0f32, wf.size_px * 0.06f32),
+        has_os2_strike: true,
+    }
+}
+
+pub fn wasm_raster_glyph(
+    e: PortableEngine,
+    font_id: u32,
+    glyph_id: u32,
+    zoom: f32,
+    mut out: [u8],
+) -> Bitmap needs { HbC } fails { EngineError } {
+    if font_id.to_u64() >= e.wasm.fonts.len() {
+        fail .BadFont
+    }
+    if glyph_id == 0u32 || glyph_id.to_u64() > e.wasm.glyph_pool.len() {
+        return Bitmap.default()
+    }
+    let ch = e.wasm.glyph_pool[(glyph_id - 1u32).to_u64()]
+    if ch.is_empty() || ch == " " || ch == "\t" || ch == "\n" || ch == "\r" {
+        return Bitmap.default()
+    }
+    let wf = e.wasm.fonts[font_id.to_u64()]
+    let sz = wf.size_px * zoom
+    if std.os.target() is .Wasm {
+        let metrics: [f32; 5] = [0.0f32; 5]
+        let ch_bytes = std.bytes.of_str(ch)
+        let written = HbC.wasm_text_raster_glyph(
+            wf.family_id,
+            sz,
+            wf.weight,
+            ch_bytes.view_of(),
+            mut metrics,
+            mut out,
+        )
+        let _keep = ch_bytes.len()
+        if written <= 0i32 {
+            return Bitmap.default()
+        }
+        let w = std.num.max(0.0f32, std.f32.round(metrics[0])).to_u16()
+        let h = std.num.max(0.0f32, std.f32.round(metrics[1])).to_u16()
+        let bx = std.f32.round(metrics[2]).to_i16()
+        let by = std.f32.round(metrics[3]).to_i16()
+        if w == 0u16 || h == 0u16 || w.to_u64() * h.to_u64() > out.len() {
+            return Bitmap.default()
+        }
+        return Bitmap { w: w, h: h, left: bx, top: by, color: false }
+    }
+    Bitmap.default()
+}
+
+/// The font of one run of a rich text. Runs come in order and apart.
+@derive(Copy)
+struct WasmRunFont {
+    start: u32
+    end: u32
+    fid: u32
+    spacing: f32
+    /// The width of a chip of a field, below 0 for letters.
+    chip: f32
+}
+
+fn wasm_run_fonts(mut e: PortableEngine, font: Font, opts: ShapeOpts) -> Vec<WasmRunFont> needs { HbC } fails { EngineError } {
+    // Fonts are named by their place: a full table has to be emptied before the first of these, not between them.
+    if e.wasm.fonts.len() + opts.runs.len() + 1u64 >= MAX_FONTS.to_u64() {
+        bump_font_gen(mut e)
+        e.wasm.reset()
+    }
+    let out: Vec<WasmRunFont> = Vec.with_capacity(opts.runs.len())
+    for i in 0u64..opts.runs.len() {
+        let r = opts.runs[i]
+        let f = clone_font(font)
+        let chip = if (r.mask & RT_INLINE_OBJECT) != 0u32 { r.spacing * opts.attribute_scale } else { -1.0f32 }
+        if (r.mask & RT_FAMILY) != 0u32 {
+            if e.families.get_view(r.family_handle()) is .Some(known) { f.family = known.generic }
+        }
+        if (r.mask & RT_SIZE) != 0u32 && r.size > 0.0f32 { f.size = r.size * opts.attribute_scale }
+        if (r.mask & RT_WEIGHT) != 0u32 { f.weight = std.num.min(r.weight, 1000u32).to_u16() }
+        if (r.mask & RT_ITALIC) != 0u32 { f.italic = r.italic != 0u32 }
+        let spacing = if (r.mask & RT_SPACING) != 0u32 && chip < 0.0f32 { r.spacing * opts.attribute_scale } else { f.letter_spacing }
+        out.push(WasmRunFont { start: r.start, end: r.end, fid: wasm_intern_font(mut e, f)?, spacing: if spacing.is_finite() { spacing } else { 0.0f32 }, chip: chip })
+    }
+    out
+}
+
+/// The run that holds byte `at`, counted from 1, 0 for none; `from` is the answer before it.
+fn wasm_run_at(runs: Vec<WasmRunFont>, from: u64, at: u32) -> u64 {
+    let i = if from == 0u64 { 0u64 } else { from - 1u64 }
+    while i < runs.len() && runs[i].end <= at { i += 1u64 }
+    if i < runs.len() && runs[i].start <= at { i + 1u64 } else { 0u64 }
+}
+
+pub fn wasm_shape(
+    mut e: PortableEngine,
+    s: str,
+    font: Font,
+    opts: ShapeOpts,
+    kind: ShapeKind,
+) -> ShapedResult needs { HbC } fails { EngineError } {
+    // Decode UTF-8 string into code points and UAX #29 grapheme clusters.
+    let bytes = std.bytes.of_str(s)
+    let raw_cps: Vec<u32> = []
+    let raw_u8: Vec<u32> = []
+    let raw_u16: Vec<u32> = []
+    let raw_gstart: Vec<bool> = []
+    let gs = GraphemeStream.new()
+    let bi: u64 = 0u64
+    let u16_pos: u32 = 0u32
+    while bi < s.len() {
+        let dec = std.text.decode_char(s, bi)
+        let cp: u32 = dec.c
+        let is_start = gs.push(cp)
+        raw_cps.push(cp)
+        raw_u8.push(bi.to_u32())
+        raw_u16.push(u16_pos)
+        raw_gstart.push(raw_gstart.is_empty() || is_start)
+        u16_pos += if cp >= 0x10000u32 { 2u32 } else { 1u32 }
+        bi += dec.len
+    }
+    let total_u8 = s.len().to_u32()
+    let total_u16 = u16_pos
+    raw_u8.push(total_u8)
+    raw_u16.push(total_u16)
+    raw_gstart.push(true)
+
+    let cluster_count: u64 = 0u64
+    for k in 0u64..raw_cps.len() {
+        if raw_gstart[k] { cluster_count += 1u64 }
+    }
+    // Rotate the glyph pool & bump font_generation before emitting if capacity would be exhausted.
+    if e.wasm.glyph_pool.len() + cluster_count >= 65500u64 && !e.wasm.glyph_pool.is_empty() {
+        bump_font_gen(mut e)
+        e.wasm.reset()
+    }
+    let run_fonts = wasm_run_fonts(mut e, font, opts)?
+    let fid = wasm_intern_font(mut e, font)?
+    let wf = e.wasm.fonts[fid.to_u64()]
+    // A larger run makes room for itself in every line.
+    for r in run_fonts {
+        wf.ascent = std.num.max(wf.ascent, e.wasm.fonts[r.fid.to_u64()].ascent)
+        wf.descent = std.num.max(wf.descent, e.wasm.fonts[r.fid.to_u64()].descent)
+    }
+    let natural_h = wf.ascent + wf.descent
+    let line_h = if font.line_height > 0.0f32 {
+        std.num.max(font.line_height, natural_h)
+    } else {
+        std.num.max(natural_h, wf.size_px * 1.25f32)
+    }
+    let baseline_off = (line_h - natural_h) * 0.5f32 + wf.ascent
+    let spacing = if font.letter_spacing.is_finite() { font.letter_spacing } else { 0.0f32 }
+    let base_run = WasmRunFont { start: 0u32, end: 0u32, fid: fid, spacing: spacing, chip: -1.0f32 }
+    let max_w = if opts.max_width > 0.0f32 && opts.max_width.is_finite() { opts.max_width } else { 0.0f32 }
+
+    let cps: Vec<u32> = []
+    let u8_starts: Vec<u32> = []
+    let u16_starts: Vec<u32> = []
+    let ch_strs: Vec<str> = []
+    let advs: Vec<f32> = []
+    let run_of: Vec<u32> = []
+    let run = 0u64
+    let last_run = 0u64
+    let ci0: u64 = 0u64
+    while ci0 < raw_cps.len() {
+        let ci1 = ci0 + 1u64
+        while !raw_gstart[ci1] { ci1 += 1u64 }
+        let cp = raw_cps[ci0]
+        let b0 = raw_u8[ci0].to_u64()
+        let b1 = raw_u8[ci1].to_u64()
+        let ch = std.text.from_utf8_slice(bytes[b0..b1]) catch { _ => "?" }
+        let adv = if cp == 0x0Au32 || cp == 0x0Du32 {
+            0.0f32
+        } else if cp == 0x09u32 {
+            wf.m_advance * 4.0f32
+        } else {
+            0.0f32
+        }
+        if !run_fonts.is_empty() {
+            let next = wasm_run_at(run_fonts, last_run, raw_u8[ci0])
+            if next != 0u64 { last_run = next }
+            run = next
+        }
+        if cp != 0x0Au32 && cp != 0x0Du32 && cp != 0x09u32 {
+            let own = if run == 0u64 { base_run } else { run_fonts[run - 1u64] }
+            adv = if own.chip >= 0.0f32 { own.chip } else { wasm_char_advance(mut e.wasm, own.fid, ch) + own.spacing }
+        }
+        run_of.push(run.to_u32())
+        cps.push(cp)
+        u8_starts.push(raw_u8[ci0])
+        u16_starts.push(raw_u16[ci0])
+        ch_strs.push(move ch)
+        advs.push(adv)
+        ci0 = ci1
+    }
+
+    // Line break ranges `[start_cp, end_cp)` (excluding hard newline at end).
+    let line_starts: Vec<u64> = []
+    let line_ends: Vec<u64> = []
+    let n = cps.len()
+    if n == 0u64 {
+        line_starts.push(0u64)
+        line_ends.push(0u64)
+    } else {
+        let cur: u64 = 0u64
+        while cur <= n {
+            if cur == n {
+                if n > 0u64 && cps[n - 1u64] == 0x0Au32 {
+                    line_starts.push(n)
+                    line_ends.push(n)
+                }
+                break
+            }
+            let start = cur
+            let w_acc: f32 = 0.0f32
+            let last_space: Option<u64> = .None
+            let ended_by_nl = false
+            while cur < n {
+                let cp = cps[cur]
+                if cp == 0x0Au32 {
+                    line_starts.push(start)
+                    line_ends.push(cur)
+                    cur += 1u64
+                    ended_by_nl = true
+                    break
+                }
+                if cp == 0x0Du32 {
+                    cur += 1u64
+                    continue
+                }
+                let a = advs[cur]
+                if max_w > 0.0f32 && cur > start && w_acc + a > max_w + FIT_SLACK {
+                    if last_space is .Some(sp) {
+                        line_starts.push(start)
+                        line_ends.push(sp)
+                        cur = sp + 1u64
+                    } else {
+                        line_starts.push(start)
+                        line_ends.push(cur)
+                    }
+                    break
+                }
+                if cp == 0x20u32 {
+                    last_space = .Some(cur)
+                }
+                w_acc += a
+                cur += 1u64
+            }
+            if !ended_by_nl && (line_starts.is_empty() || line_starts[line_starts.len() - 1u64] != start) {
+                line_starts.push(start)
+                line_ends.push(cur)
+                if cur == n { break }
+            }
+            if opts.max_lines > 0u32 && line_starts.len() >= opts.max_lines.to_u64() {
+                break
+            }
+        }
+    }
+
+    let glyphs: Vec<ShapedGlyphOut> = []
+    let clusters: Vec<u32> = []
+    let attributes: Vec<GlyphAttributes> = []
+    let lines: Vec<TextLine> = []
+    let line_ranges: Vec<LineRange> = []
+    let caret_stops: Vec<CaretStop> = []
+    let caret_lines: Vec<CaretLine> = []
+    let want_caret = kind == .Caret || kind == .Visual
+    let max_line_w: f32 = 0.0f32
+    let top: f32 = 0.0f32
+
+    for li in 0u64..line_starts.len() {
+        let a = line_starts[li]
+        let b = line_ends[li]
+        let g_first = glyphs.len().to_u32()
+        let c_first = caret_stops.len().to_u32()
+        let pen_x: f32 = 0.0f32
+        for ci in a..b {
+            let cp = cps[ci]
+            let adv = advs[ci]
+            if want_caret {
+                caret_stops.push(CaretStop {
+                    utf16: u16_starts[ci],
+                    utf8: u8_starts[ci],
+                    lead: pen_x,
+                    trail: pen_x + adv,
+                })
+            }
+            if !wasm_is_space_cp(cp) && cp != 0xFFFCu32 && glyphs.len() < opts.glyph_limit.to_u64() {
+                let gid = wasm_intern_glyph(mut e.wasm, ch_strs[ci])
+                if gid != 0u32 {
+                    glyphs.push(ShapedGlyphOut {
+                        id: gid,
+                        font: if run_of[ci] == 0u32 { fid } else { run_fonts[(run_of[ci] - 1u32).to_u64()].fid },
+                        x: pen_x,
+                        y: 0.0f32,
+                    })
+                    if !run_fonts.is_empty() {
+                        attributes.push(GlyphAttributes { attribute: run_of[ci], advance: adv, rune: cp, cluster: u16_starts[ci] })
+                    }
+                    clusters.push(u16_starts[ci])
+                }
+            }
+            pen_x += adv
+        }
+        if want_caret {
+            let end_u8 = if b < n { u8_starts[b] } else { total_u8 }
+            let end_u16 = if b < n { u16_starts[b] } else { total_u16 }
+            caret_stops.push(CaretStop {
+                utf16: end_u16,
+                utf8: end_u8,
+                lead: pen_x,
+                trail: pen_x,
+            })
+            caret_lines.push(CaretLine {
+                first: c_first,
+                count: caret_stops.len().to_u32() - c_first,
+                rtl: false,
+                truncated: false,
+            })
+        }
+        let g_count = glyphs.len().to_u32() - g_first
+        if pen_x > max_line_w { max_line_w = pen_x }
+        lines.push(TextLine {
+            first: g_first,
+            count: g_count,
+            top: top,
+            baseline: top + baseline_off,
+            width: pen_x,
+            height: line_h,
+            ink: Ink { left: 0.0f32, right: pen_x, top: top, bottom: top + line_h },
+            x: 0.0f32,
+            rtl: false,
+            fitted_ellipsis: false,
+        })
+        if opts.line_ranges {
+            let r0 = if a < n { u16_starts[a] } else { total_u16 }
+            let r1 = if b < n { u16_starts[b] } else { total_u16 }
+            line_ranges.push(LineRange { start: r0, end: r1 })
+        }
+        top += line_h
+    }
+
+    ShapedResult {
+        glyphs: move glyphs,
+        attributes: move attributes,
+        lines: move lines,
+        width: max_line_w,
+        height: top,
+        line_ranges: move line_ranges,
+        clusters: move clusters,
+        caret_lines: move caret_lines,
+        caret_stops: move caret_stops,
+        fallback: 0u32,
+        visual_runs: [],
+        visual_edges: [],
+        visual_edge_lines: [],
+        edge_lines: [],
+        edges_complete: false,
+    }
+}
+
+pub fn wasm_profile(
+    mut e: PortableEngine,
+    s: str,
+    font: Font,
+    opts: ShapeOpts,
+    ellipsis: bool,
+) -> TextProfile needs { HbC } fails { EngineError } {
+    let run_fonts = wasm_run_fonts(mut e, font, opts)?
+    let fid = wasm_intern_font(mut e, font)?
+    let wf = e.wasm.fonts[fid.to_u64()]
+    for r in run_fonts {
+        wf.ascent = std.num.max(wf.ascent, e.wasm.fonts[r.fid.to_u64()].ascent)
+        wf.descent = std.num.max(wf.descent, e.wasm.fonts[r.fid.to_u64()].descent)
+    }
+    let last_run = 0u64
+    let spacing = if font.letter_spacing.is_finite() { font.letter_spacing } else { 0.0f32 }
+    let base_run = WasmRunFont { start: 0u32, end: 0u32, fid: fid, spacing: spacing, chip: -1.0f32 }
+    let bytes = std.bytes.of_str(s)
+    let cps: Vec<u32> = []
+    let cp_u8: Vec<u32> = []
+    let gstart: Vec<bool> = []
+    let tabs: Vec<u32> = []
+    let gs = GraphemeStream.new()
+    let bi: u64 = 0u64
+    while bi < s.len() {
+        let dec = std.text.decode_char(s, bi)
+        let cp: u32 = dec.c
+        let is_start = gs.push(cp)
+        if cp == 0x09u32 {
+            tabs.push(cps.len().to_u32())
+        }
+        cps.push(cp)
+        cp_u8.push(bi.to_u32())
+        gstart.push(gstart.is_empty() || is_start)
+        bi += dec.len
+    }
+    cp_u8.push(s.len().to_u32())
+    let n = cps.len()
+    let cp_x: Vec<f32> = Vec.with_capacity(n + 1u64)
+    cp_x.push(0.0f32)
+    let acc_x: f32 = 0.0f32
+    let ci0: u64 = 0u64
+    while ci0 < n {
+        let ci1 = ci0 + 1u64
+        while ci1 < n && !gstart[ci1] { ci1 += 1u64 }
+        let cp = cps[ci0]
+        let b0 = cp_u8[ci0].to_u64()
+        let b1 = cp_u8[ci1].to_u64()
+        let ch = std.text.from_utf8_slice(bytes[b0..b1]) catch { _ => "?" }
+        let adv = if cp == 0x0Au32 || cp == 0x0Du32 {
+            0.0f32
+        } else if cp == 0x09u32 {
+            wf.m_advance * 4.0f32
+        } else {
+            let run = if run_fonts.is_empty() { 0u64 } else { wasm_run_at(run_fonts, last_run, cp_u8[ci0]) }
+            if run != 0u64 { last_run = run }
+            let own = if run == 0u64 { base_run } else { run_fonts[run - 1u64] }
+            if own.chip >= 0.0f32 { own.chip } else { wasm_char_advance(mut e.wasm, own.fid, ch) + own.spacing }
+        }
+        acc_x += adv
+        for _k in ci0..ci1 {
+            cp_x.push(acc_x)
+        }
+        ci0 = ci1
+    }
+    let lb_len = cps.len() + 1u64
+    let lb: Vec<Break> = Vec.with_capacity(lb_len)
+    for _i in 0u64..lb_len { lb.push(.None) }
+    uax14_breaks(cps.view_of(), mut lb.items.slice_mut(0u64, lb_len))
+    let base = LineBase {
+        ascent: wf.ascent,
+        descent: wf.descent,
+        leading: 0.0f32,
+        top: wf.ascent,
+        bottom: wf.descent,
+        cap: wf.ascent * 0.85f32,
+        xh: wf.ascent * 0.65f32,
+        padding: .Auto,
+    }
+    let token_w: f32 = if ellipsis { wasm_char_advance(mut e.wasm, fid, "…") } else { 0.0f32 }
+    let kept = opts.clone()
+    kept.ellipsis = false
+    kept.runs = []
+    TextProfile {
+        cps: move cps,
+        cp_x: move cp_x,
+        lb: move lb,
+        gstart: move gstart,
+        icons: [],
+        tabs: move tabs,
+        tab_interval: wf.m_advance * 4.0f32,
+        faces: [],
+        runs: [],
+        base: base,
+        opts: move kept,
+        line_height: font.line_height,
+        token_w: token_w,
+        rich: false,
+        ends: .None,
+    }
+}

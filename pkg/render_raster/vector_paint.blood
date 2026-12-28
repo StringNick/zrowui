@@ -1,0 +1,678 @@
+// Pure-CPU vector painting (G0a/ZM3): turns vector bytes + bounds into atlas mask glyph ops.
+// Decoupled from `core/resource.Table`, `core/morph`, and `canvas_paint`.
+namespace zrowui_render_raster
+
+pub const VECTOR_FRAME_BUDGET_BYTES: u64 = 16u64 << 20u64
+pub const SVG_WORK_LIMIT: u64 = 4u64 * SVG_MAX_POINTS
+
+@derive(Copy)
+pub enum VectorPaintError {
+    Limit
+}
+
+@derive(Copy, Eq, Show)
+pub enum CanvasRefusalReason {
+    Precision
+    VisibleTiles
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct CanvasRefusal {
+    pub node: [u32; 2] = [0u32, 0u32]
+    pub list: [u32; 2] = [0u32, 0u32]
+    pub layer: u32 = 0u32
+    pub reason: CanvasRefusalReason = .Precision
+    pub value: f32 = 0.0f32
+}
+
+@derive(Copy, Show)
+pub struct CanvasPaintView {
+    pub node: [u32; 2] = [0u32, 0u32]
+    pub has_visible: bool = false
+    pub visible: [f64; 4] = [0.0f64; 4]
+    pub has_clip_world: bool = false
+    pub clip_world: zrowui_core_anim.Mat
+}
+
+pub fn canvas_paint_view_empty() -> CanvasPaintView {
+    CanvasPaintView {
+        node: [0u32, 0u32]
+        has_visible: false
+        visible: [0.0f64; 4]
+        has_clip_world: false
+        clip_world: zrowui_core_anim.Mat { v: [1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64] }
+    }
+}
+
+pub fn canvas_paint_view_visible(vis: [f64; 4]) -> CanvasPaintView {
+    CanvasPaintView {
+        node: [0u32, 0u32]
+        has_visible: true
+        visible: vis
+        has_clip_world: false
+        clip_world: zrowui_core_anim.Mat { v: [1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64] }
+    }
+}
+
+@derive(Copy)
+pub struct CanvasBudget {
+    pub strict: bool = false
+    pub refused: u32 = 0u32
+    pub total_refused: u64 = 0u64
+    pub last_refused: Option<CanvasRefusal> = .None
+}
+
+pub fn canvas_budget_new() -> CanvasBudget {
+    CanvasBudget { strict: false, refused: 0u32, total_refused: 0u64, last_refused: .None }
+}
+
+pub fn CanvasBudget.begin_frame(mut b: CanvasBudget) {
+    b.refused = 0u32
+}
+
+pub fn canvas_refuse_path(
+    mut b: CanvasBudget
+    area: CanvasPaintView
+    handle: zrowui_core_anim.Handle
+    layer: u32
+    reason: CanvasRefusalReason
+    value: f64
+) fails { VectorPaintError } {
+    b.refused += 1u32
+    b.total_refused += 1u64
+    b.last_refused = .Some(CanvasRefusal {
+        node: area.node
+        list: [handle.index, handle.generation]
+        layer: layer
+        reason: reason
+        value: value.to_f32()
+    })
+    if b.strict {
+        fail .Limit
+    }
+}
+
+@derive(Copy, Show)
+pub struct VectorView {
+    pub handle: zrowui_core_anim.Handle
+    pub tint: Option<u32> = .None
+    pub has_trim: bool = false
+    pub trim: TrimWindow
+    pub has_morph: bool = false
+    pub morph_key: u16 = 0u16
+    pub morph_easing: u8 = 0u8
+    pub pixel_snap: bool = true
+    pub rotation: f32 = 0.0f32
+}
+
+pub fn vector_view_new(handle: zrowui_core_anim.Handle) -> VectorView {
+    VectorView {
+        handle: handle
+        tint: .None
+        has_trim: false
+        trim: TrimWindow { start: 0u16, length: 65536u32 }
+        has_morph: false
+        morph_key: 0u16
+        morph_easing: 0u8
+        pixel_snap: true
+        rotation: 0.0f32
+    }
+}
+
+@derive(Copy, Show)
+pub struct DeviceRotationResult {
+    pub angle: f32
+    pub box: [f32; 4]
+}
+
+fn vp_abs_f64(v: f64) -> f64 {
+    if v < 0.0f64 { -v } else { v }
+}
+
+/// Detects rigid rotation-only world transforms so vectors rotate control points directly.
+pub fn device_rotation(v: VectorView, box: [f32; 4], world: zrowui_core_anim.Mat) -> Option<DeviceRotationResult> {
+    let m = world.v
+    if v.pixel_snap || v.has_morph || (m[3] == 0.0f64 && m[0] >= 0.0f64) {
+        return .None
+    }
+    if m[6] != 0.0f64 || m[7] != 0.0f64 || m[8] != 1.0f64 || m[0] != m[4] || m[1] != -m[3] {
+        return .None
+    }
+    if vp_abs_f64(m[0] * m[0] + m[3] * m[3] - 1.0f64) > 1e-7f64 {
+        return .None
+    }
+    let cx = box[2].to_f64() / 2.0f64
+    let cy = box[3].to_f64() / 2.0f64
+    let .Some(center) = world.project(zrowui_core_anim.Point { x: box[0].to_f64() + cx, y: box[1].to_f64() + cy }) else { return .None }
+    .Some(DeviceRotationResult {
+        angle: std.f64.atan2(m[3], m[0]).to_f32()
+        box: [(center.x - cx).to_f32(), (center.y - cy).to_f32(), box[2], box[3]]
+    })
+}
+
+pub fn vector_unpack_color(v: u32) -> zrowui_core_anim.Color {
+    zrowui_core_anim.color_from_word(v)
+}
+
+pub struct VectorState {
+    pub raster: VectorRaster
+    pub svg: SvgRaster
+    svg_refused: Vec<VKey>
+    svg_next_refused: u64 = 0u64
+    pub svg_work: u64 = 0u64
+    pub svg_prepares: u64 = 0u64
+    pub has_svg_target: bool = false
+    pub svg_target: [u32; 2] = [0u32, 0u32]
+    pub has_svg_next: bool = false
+    pub svg_next: [u32; 2] = [0u32, 0u32]
+    pub has_svg_fallback: bool = false
+    pub svg_fallback: [u32; 2] = [0u32, 0u32]
+    pub has_svg_served: bool = false
+    pub svg_served: [u32; 2] = [0u32, 0u32]
+    pub svg_target_seen: bool = false
+    pub hits: u64 = 0u64
+    pub misses: u64 = 0u64
+    pub skipped: u64 = 0u64
+    pub budget_skipped: u64 = 0u64
+    pub atlas_skipped: u64 = 0u64
+    pub frame_bytes: u64 = 0u64
+    pub limit: u64 = 16777216u64
+    pub atlas_full: u32 = 0u32
+    pub blank: BlankSet
+    pub budget_deferred: u32 = 0u32
+    pub vector_deferred: u32 = 0u32
+    pub canvas: CanvasBudget
+    pub probe: bool = false
+    pub warp: VectorWarp
+    pub reserve_cap: u64 = 0u64
+    pub reserve_used: u64 = 0u64
+    pub textures: VectorTextureStore
+    pub atlas_id: u32 = 1u32
+}
+
+pub fn vector_state_new() -> VectorState {
+    VectorState {
+        raster: vector_raster_new()
+        svg: svg_raster_new()
+        svg_refused: Vec.new()
+        svg_next_refused: 0u64
+        svg_work: 0u64
+        svg_prepares: 0u64
+        has_svg_target: false
+        svg_target: [0u32, 0u32]
+        has_svg_next: false
+        svg_next: [0u32, 0u32]
+        has_svg_fallback: false
+        svg_fallback: [0u32, 0u32]
+        has_svg_served: false
+        svg_served: [0u32, 0u32]
+        svg_target_seen: false
+        hits: 0u64
+        misses: 0u64
+        skipped: 0u64
+        budget_skipped: 0u64
+        atlas_skipped: 0u64
+        frame_bytes: 0u64
+        limit: VECTOR_FRAME_BUDGET_BYTES
+        atlas_full: 0u32
+        blank: blank_set_new()
+        budget_deferred: 0u32
+        vector_deferred: 0u32
+        canvas: canvas_budget_new()
+        probe: false
+        warp: vector_warp_new()
+        reserve_cap: 0u64
+        reserve_used: 0u64
+        textures: vector_texture_store_new()
+        atlas_id: 1u32
+    }
+}
+
+pub fn VectorState.admit(s: VectorState) -> bool {
+    s.frame_bytes < s.limit || s.reserve_used < s.reserve_cap
+}
+
+pub fn VectorState.charge(mut s: VectorState, bytes: u64) {
+    if s.frame_bytes < s.limit {
+        s.frame_bytes += bytes
+    } else {
+        s.reserve_used += bytes
+    }
+}
+
+pub fn VectorState.begin_reserve(mut s: VectorState, cap: u64, used: u64) {
+    s.reserve_cap = cap
+    s.reserve_used = used
+}
+
+pub fn VectorState.end_reserve(mut s: VectorState) -> u64 {
+    let used = s.reserve_used
+    s.reserve_cap = 0u64
+    s.reserve_used = 0u64
+    used
+}
+
+pub fn VectorState.begin_frame(mut s: VectorState, mut atlas: Atlas) {
+    s.frame_bytes = 0u64
+    s.svg_work = 0u64
+    if s.has_svg_next {
+        s.has_svg_target = true
+        s.svg_target = s.svg_next
+    } else if s.has_svg_fallback {
+        s.has_svg_target = true
+        s.svg_target = s.svg_fallback
+    } else {
+        s.has_svg_target = false
+    }
+    s.has_svg_next = false
+    s.has_svg_fallback = false
+    s.has_svg_served = false
+    s.svg_target_seen = false
+    s.atlas_full = 0u32
+    s.reserve_cap = 0u64
+    s.reserve_used = 0u64
+    s.budget_deferred = 0u32
+    s.vector_deferred = 0u32
+    s.canvas.begin_frame()
+    s.textures.begin_frame()
+    atlas.begin_frame()
+}
+
+fn svg_has_refusal(s: VectorState, key: VKey) -> bool {
+    for i in 0u64..s.svg_refused.len() {
+        if s.svg_refused[i] == key { return true }
+    }
+    false
+}
+
+fn svg_note_refusal(mut s: VectorState, key: VKey) {
+    if s.svg_refused.len() < 64u64 {
+        s.svg_refused.push(key)
+        return
+    }
+    s.svg_refused[s.svg_next_refused] = key
+    s.svg_next_refused = (s.svg_next_refused + 1u64) % 64u64
+}
+
+fn vp_fits_size_key(v: f32) -> bool {
+    v >= 0.0f32 && v < 1073741824.0f32
+}
+
+@derive(Copy, Show)
+struct VecPlace {
+    ix: i64
+    iy: i64
+    fx: f32
+    fy: f32
+    bw: f32
+    bh: f32
+}
+
+fn vp_place(box: [f32; 4], icon: bool, snap: bool) -> Option<VecPlace> {
+    if snap && icon {
+        let x0 = std.f32.round(box[0])
+        let y0 = std.f32.round(box[1])
+        let bw = std.f32.round(box[0] + box[2]) - x0
+        let bh = std.f32.round(box[1] + box[3]) - y0
+        if !(bw >= 1.0f32 && bh >= 1.0f32) || !vp_fits_size_key(bw) || !vp_fits_size_key(bh) {
+            return .None
+        }
+        return .Some(VecPlace { ix: x0.to_i64(), iy: y0.to_i64(), fx: 0.0f32, fy: 0.0f32, bw: bw, bh: bh })
+    }
+    if !vp_fits_size_key(box[2]) || !vp_fits_size_key(box[3]) {
+        return .None
+    }
+    let units = if snap { 4.0f32 } else { 256.0f32 }
+    let bw = std.f32.round(box[2] * units) / units
+    let bh = std.f32.round(box[3] * units) / units
+    if !(bw > 0.0f32 && bh > 0.0f32) {
+        return .None
+    }
+    // Large tiled vectors snap origin to whole device pixels so smooth scrolling reuses cached tiles across subpixel offsets.
+    if snap && (bw > MASK_TILE.to_f32() || bh > MASK_TILE.to_f32()) {
+        let x0 = std.f32.round(box[0])
+        let y0 = std.f32.round(box[1])
+        return .Some(VecPlace { ix: x0.to_i64(), iy: y0.to_i64(), fx: 0.0f32, fy: 0.0f32, bw: bw, bh: bh })
+    }
+    let flx = std.f32.floor(box[0])
+    let fly = std.f32.floor(box[1])
+    let x = flx + std.f32.round((box[0] - flx) * units) / units
+    let y = fly + std.f32.round((box[1] - fly) * units) / units
+    let fx0 = std.f32.floor(x)
+    let fy0 = std.f32.floor(y)
+    .Some(VecPlace { ix: fx0.to_i64(), iy: fy0.to_i64(), fx: x - fx0, fy: y - fy0, bw: bw, bh: bh })
+}
+
+/// Conservative screen-space extent of a vector resource fitted into `content`.
+pub fn vector_extent(bytes: [u8], bounds: zrowui_core_anim.VectorBounds, content: [f32; 4], px_per_pt: f32) -> Option<[f32; 4]> {
+    if zrowui_core_anim.vector_is_svg(bytes) {
+        if !(std.f32.is_finite(px_per_pt) && px_per_pt > 0.0f32) { return .None }
+        let pad = 2.0f32 / px_per_pt
+        return .Some([content[0] - pad, content[1] - pad, content[0] + content[2] + pad, content[1] + content[3] + pad])
+    }
+    let vb = zrowui_core_anim.vector_view_box(bytes)
+    let s = std.f32.min(content[2] / vb[2], content[3] / vb[3])
+    if !(std.f32.is_finite(s) && s > 0.0f32 && px_per_pt > 0.0f32) { return .None }
+    let ox = content[0] + (content[2] - vb[2] * s) / 2.0f32 - vb[0] * s
+    let oy = content[1] + (content[3] - vb[3] * s) / 2.0f32 - vb[1] * s
+    let r = bounds.reach + 2.0f32 / px_per_pt
+    .Some([ox + bounds.box[0] * s - r, oy + bounds.box[1] * s - r, ox + bounds.box[2] * s + r, oy + bounds.box[3] * s + r])
+}
+
+fn vp_rotated(area: CanvasPaintView) -> bool {
+    if !area.has_clip_world { return false }
+    area.clip_world.v[1] != 0.0f64 || area.clip_world.v[3] != 0.0f64
+}
+
+fn vp_hit_visible(hit: AtlasEntry, has_reg: bool, reg: [f64; 4]) -> bool {
+    if !has_reg { return true }
+    let hx0 = hit.left.to_f64()
+    let hy0 = (-hit.top.to_i32()).to_f64()
+    hit.w > 0u16 && hit.h > 0u16
+        && hx0 + hit.w.to_f64() > reg[0]
+        && hx0 < reg[2]
+        && hy0 + hit.h.to_f64() > reg[1]
+        && hy0 < reg[3]
+}
+
+fn vp_emit_mask(mut out: OpList, e: AtlasEntry, x: i64, y: i64, color: zrowui_core_anim.Color, opacity: f32, filtered: bool) {
+    if e.w == 0u16 || e.h == 0u16 { return }
+    let px = x.to_i32()
+    let py = y.to_i32()
+    let first = out.glyphs.len().to_u32()
+    out.glyphs.push(PlacedGlyph {
+        x: px
+        y: py
+        ax: e.x
+        ay: e.y
+        w: e.w
+        h: e.h
+        color: false
+        filter_mask: filtered
+        dw: 0u16
+        dh: 0u16
+    })
+    let op = render_op_default(.Glyphs)
+    op.rect = [px.to_f32(), py.to_f32(), e.w.to_f32(), e.h.to_f32()]
+    op.color = color
+    op.first = first
+    op.count = 1u32
+    op.opacity = opacity
+    out.ops.push(op)
+}
+
+fn vp_rotate_cmds(mut cmds: Vec<zrowui_core_anim.VectorCommand>, cx: f64, cy: f64, cosine: f64, sine: f64) {
+    if sine == 0.0f64 && cosine == 1.0f64 { return }
+    for i in 0u64..cmds.len() {
+        let cmd = cmds[i]
+        let n = zrowui_core_anim.vector_operand_count(cmd.op)
+        let k: u64 = 0u64
+        while k < n {
+            let dx = cmd.p[k].to_f64() - cx
+            let dy = cmd.p[k + 1u64].to_f64() - cy
+            cmd.p[k] = (cx + cosine * dx - sine * dy).to_f32()
+            cmd.p[k + 1u64] = (cy + sine * dx + cosine * dy).to_f32()
+            k += 2u64
+        }
+        cmds[i] = cmd
+    }
+}
+
+fn vp_fit_style(layer: zrowui_core_anim.VectorLayer, trim: Option<TrimWindow>, has_warp: bool, warp: VectorWarp) -> VectorStyle {
+    let style = vector_style_layer(layer, trim)
+    if has_warp && (style.stroke || !warp.is_empty()) {
+        style.fit = true
+        style.has_warp = true
+        style.warp = warp
+    }
+    style
+}
+
+fn vp_abs_f32(v: f32) -> f32 {
+    if v < 0.0f32 { -v } else { v }
+}
+
+/// Paints a VZEC vector buffer into `out` as mask glyph ops (or overflow image ops).
+@overflow(wrap)
+pub fn paint_vector_view(
+    mut st: VectorState
+    mut atlas: Atlas
+    bytes: [u8]
+    bounds: zrowui_core_anim.VectorBounds
+    is_morph: bool
+    v: VectorView
+    box: [f32; 4]
+    scale: f32
+    mut out: OpList
+    opacity: f32
+    view_area: CanvasPaintView
+) fails { VectorPaintError } {
+    if !(std.f32.is_finite(box[0]) && std.f32.is_finite(box[1]) && vp_abs_f32(box[0]) < 1e9f32 && vp_abs_f32(box[1]) < 1e9f32) {
+        return
+    }
+    if !(scale > 0.0f32 && std.f32.is_finite(scale)) { return }
+    let .Some(pl) = vp_place(box, zrowui_core_anim.vector_is_icon(bytes), v.pixel_snap) else {
+        if box[2] > 0.0f32 && box[3] > 0.0f32 && (!vp_fits_size_key(box[2]) || !vp_fits_size_key(box[3])) {
+            st.skipped += 1u64
+            canvas_refuse_path(mut st.canvas, view_area, v.handle, 0u32, .Precision, std.f32.max(box[2], box[3]).to_f64())?
+        }
+        return
+    }
+    let scale_milli = std.num.clamp(std.f32.round(scale * 1000.0f32), 1.0f32, 65535.0f32).to_u32()
+    let wq = (pl.bw * 4.0f32).to_u32()
+    let hq = (pl.bh * 4.0f32).to_u32()
+    let fractions: [u8; 4] = if v.pixel_snap {
+        [0u8, 0u8, 0u8, 0u8]
+    } else {
+        [
+            (pl.fx * 256.0f32).to_u8()
+            (pl.fy * 256.0f32).to_u8()
+            ((pl.bw - std.f32.floor(pl.bw)) * 256.0f32).to_u8()
+            ((pl.bh - std.f32.floor(pl.bh)) * 256.0f32).to_u8()
+        ]
+    }
+    let vb = zrowui_core_anim.vector_view_box(bytes)
+    let s = std.f32.min(pl.bw / vb[2], pl.bh / vb[3])
+    if !(std.f32.is_finite(s) && s > 0.0f32) { return }
+    let t = VectorTransform {
+        s: s
+        tx: (pl.bw - vb[2] * s) / 2.0f32 - vb[0] * s + pl.fx
+        ty: (pl.bh - vb[3] * s) / 2.0f32 - vb[1] * s + pl.fy
+        scale: scale_milli.to_f32() / 1000.0f32
+    }
+    let trim_opt: Option<TrimWindow> = if v.has_trim && v.trim.length < TRIM_PHASE_SCALE { .Some(v.trim) } else { .None }
+    let has_reg = view_area.has_visible
+    let reg: [f64; 4] = if has_reg {
+        [
+            view_area.visible[0] - pl.ix.to_f64() - 2.0f64
+            view_area.visible[1] - pl.iy.to_f64() - 2.0f64
+            view_area.visible[2] - pl.ix.to_f64() + 2.0f64
+            view_area.visible[3] - pl.iy.to_f64() + 2.0f64
+        ]
+    } else {
+        [0.0f64; 4]
+    }
+    if has_reg && v.rotation == 0.0f32 && bounds.box[0] <= bounds.box[2] {
+        let b = bounds.box
+        let max_reach = bounds.reach.to_f64() * t.scale.to_f64() + VECTOR_FIT_SLACK + 1.0f64
+        let ctrl: [f64; 4] = [b[0].to_f64(), b[1].to_f64(), b[2].to_f64(), b[3].to_f64()]
+        match extent_of(.Some(ctrl), max_reach, t.s.to_f64(), t.tx.to_f64(), t.ty.to_f64()) {
+            .Box(all) => if mask_grid_of(all, .Some(reg)).count() == 0u64 { return }
+            _ => {}
+        }
+    }
+    let filtered = vp_rotated(view_area)
+    let (sine, cosine) = std.f64.sin_cos(v.rotation.to_f64())
+    let phase: u8 = if v.pixel_snap { (pl.fx * 4.0f32 + pl.fy * 16.0f32).to_u8() } else { 32u8 }
+    let stored_fx: u32 = 0u32
+    let warp_made = false
+    let has_warp = false
+    let cmds: Vec<zrowui_core_anim.VectorCommand> = Vec.new()
+    let nl = zrowui_core_anim.vector_layer_count(bytes)
+    let cx = vb[0].to_f64() + vb[2].to_f64() / 2.0f64
+    let cy = vb[1].to_f64() + vb[3].to_f64() / 2.0f64
+    for li in 0u32..nl {
+        let layer = zrowui_core_anim.vector_layer(bytes, li)
+        let color = match v.tint {
+            .Some(tw) => {
+                let tc = vector_unpack_color(tw)
+                let lc = vector_unpack_color(layer.rgba)
+                zrowui_core_anim.Color {
+                    r: tc.r
+                    g: tc.g
+                    b: tc.b
+                    a: ((tc.a.to_u32() * lc.a.to_u32() + 127u32) / 255u32).to_u8()
+                }
+            }
+            .None => vector_unpack_color(layer.rgba)
+        }
+        if color.a == 0u8 { continue }
+        let key = VKey {
+            res: v.handle.index
+            gen: v.handle.generation
+            w4: (wq & 0xFFFFu32).to_u16()
+            h4: (hq & 0xFFFFu32).to_u16()
+            size_hi: (wq >> 16u32) | ((hq >> 16u32) << 16u32)
+            scale_milli: scale_milli.to_u16()
+            layer: li.to_u8()
+            frac: phase | (if filtered { 16u8 } else { 0u8 })
+            source: VECTOR_SOURCE
+            svg_insets: fractions
+            svg_tint: std.f32.to_bits(v.rotation)
+            trim_start: match trim_opt { .Some(w) => w.start, .None => 0u16 }
+            trim_length: match trim_opt { .Some(w) => w.length, .None => TRIM_PHASE_SCALE }
+            morph: if v.has_morph { v.morph_key } else { 0u16 }
+            morph_easing: if v.has_morph { v.morph_easing } else { 0u8 }
+            tile: 0u32
+        }
+        let cached = atlas.vlookup(key)
+        if cached is .Some(hit) {
+            if vp_hit_visible(hit, has_reg, reg) {
+                st.hits += 1u64
+                vp_emit_mask(mut out, hit, pl.ix + hit.left.to_i64(), pl.iy - hit.top.to_i64(), color, opacity, filtered)
+                continue
+            }
+        } else if st.blank.contains(key) {
+            continue
+        }
+        vector_layer_cmds(bytes, layer, mut cmds)
+        vp_rotate_cmds(mut cmds, cx, cy, cosine, sine)
+        let ctrl_opt: Option<[f64; 4]> = if is_morph && v.has_morph {
+            let b = bounds.box
+            .Some([b[0].to_f64(), b[1].to_f64(), b[2].to_f64(), b[3].to_f64()])
+        } else {
+            drawn_box_cmds(cmds.view_of())
+        }
+        if !warp_made {
+            warp_made = true
+            if v.pixel_snap && !is_morph && t.scale < VECTOR_FIT_BELOW_SCALE {
+                st.warp = vector_warp_of_buffer(bytes, t)
+                has_warp = true
+            }
+        }
+        let style = vp_fit_style(layer, trim_opt, has_warp, st.warp)
+        let reach = if is_morph && v.has_morph {
+            std.f64.max(reach_of(style, t.scale.to_f64()), bounds.reach.to_f64() * t.scale.to_f64())
+        } else {
+            reach_of(style, t.scale.to_f64())
+        }
+        let b_box = match extent_of(ctrl_opt, reach, t.s.to_f64(), t.tx.to_f64(), t.ty.to_f64()) {
+            .None => continue
+            .TooFar(far) => {
+                st.skipped += 1u64
+                canvas_refuse_path(mut st.canvas, view_area, v.handle, li, .Precision, far)?
+                continue
+            }
+            .Box(bb) => bb
+        }
+        let grid = mask_grid_of(b_box, if has_reg { .Some(reg) } else { .None })
+        let count = grid.count()
+        if count == 0u64 { continue }
+        if cached is .Some(hit) {
+            st.hits += 1u64
+            vp_emit_mask(mut out, hit, pl.ix + hit.left.to_i64(), pl.iy - hit.top.to_i64(), color, opacity, filtered)
+            continue
+        }
+        if count > MASK_MAX_VISIBLE_TILES {
+            st.skipped += 1u64
+            canvas_refuse_path(mut st.canvas, view_area, v.handle, li, .VisibleTiles, count.to_f64())?
+            continue
+        }
+        let direct = grid.single && b_box.x0 >= -30000i32 && b_box.y0 >= -30000i32 && b_box.x1 <= 30000i32 && b_box.y1 <= 30000i32
+        let tiler = mask_tiler_new(true, direct, true, true, st.atlas_id)
+        style.filter_gutter = filtered
+        style.snap_points = v.pixel_snap
+        let j = grid.j0
+        while j <= grid.j1 {
+            let x = grid.i0
+            while x <= grid.i1 {
+                let cell = grid.cell(x, j)
+                let k = key
+                if !direct {
+                    k.source = VECTOR_TILE_SOURCE
+                    k.tile = if grid.single { 0u32 } else { cell.w4.to_u32() | (cell.h4.to_u32() << 16u32) }
+                }
+                let at_x = pl.ix + (if direct { 0i64 } else { cell.x0.to_i64() })
+                let at_y = pl.iy + (if direct { 0i64 } else { cell.y0.to_i64() })
+                match atlas.vlookup(k) {
+                    .Some(hit) => {
+                        st.hits += 1u64
+                        vp_emit_mask(mut out, hit, at_x + hit.left.to_i64(), at_y - hit.top.to_i64(), color, opacity, filtered)
+                    }
+                    .None => {
+                        if st.textures.find(k) is .Some(kept) {
+                            st.hits += 1u64
+                            let op = vtex_image_op(mut out, kept, at_x + kept.left.to_i64(), at_y - kept.top.to_i64(), color, opacity, mut stored_fx)
+                            out.ops.push(op)
+                        } else if !st.blank.contains(k) && !st.probe {
+                            if st.frame_bytes >= st.limit {
+                                st.skipped += 1u64
+                                st.budget_skipped += 1u64
+                                st.budget_deferred = zrowui_core_wire.sat_add_u32(st.budget_deferred, 1u32)
+                                st.vector_deferred = zrowui_core_wire.sat_add_u32(st.vector_deferred, 1u32)
+                            } else {
+                                let win = grid.window(x, j)
+                                let made_res: Result<PathFetched, u8> = try {
+                                    .Ok(tiler_fetch_path_missed(mut tiler, mut atlas, mut st.blank, mut st.textures, mut st.raster, style, cmds.view_of(), t, k, win, true, mut st.frame_bytes)?)
+                                } catch {
+                                    RasterError.Limit => .Err(0u8)
+                                }
+                                match made_res {
+                                    .Err(_) => {
+                                        st.skipped += 1u64
+                                        canvas_refuse_path(mut st.canvas, view_area, v.handle, li, .Precision, MASK_LIMIT_PX)?
+                                    }
+                                    .Ok(made) => match made {
+                                        .Entry(e) => {
+                                            st.misses += 1u64
+                                            vp_emit_mask(mut out, e, at_x + e.left.to_i64(), at_y - e.top.to_i64(), color, opacity, filtered)
+                                        }
+                                        .Blank => { st.misses += 1u64 }
+                                        .Stored(kept) => {
+                                            st.misses += 1u64
+                                            let op = vtex_image_op(mut out, kept, at_x + kept.left.to_i64(), at_y - kept.top.to_i64(), color, opacity, mut stored_fx)
+                                            out.ops.push(op)
+                                        }
+                                        .Deferred => {
+                                            st.skipped += 1u64
+                                            st.budget_skipped += 1u64
+                                            st.budget_deferred = zrowui_core_wire.sat_add_u32(st.budget_deferred, 1u32)
+                                            st.vector_deferred = zrowui_core_wire.sat_add_u32(st.vector_deferred, 1u32)
+                                        }
+                                        .AtlasFull => {
+                                            st.skipped += 1u64
+                                            st.atlas_skipped += 1u64
+                                            st.atlas_full = zrowui_core_wire.sat_add_u32(st.atlas_full, 1u32)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                x += 1i32
+            }
+            j += 1i32
+        }
+    }
+}

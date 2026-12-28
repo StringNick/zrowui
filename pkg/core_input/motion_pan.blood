@@ -1,0 +1,538 @@
+namespace zrowui_core_input
+
+// Native pan gesture motion arithmetic & config (`core/motion/pan.zig`, input v49-50).
+// Operates directly on `zrowui_core_anim.MotionGraph` and `motion_program`.
+
+pub const PAN_MAX_SNAPS: u64 = 8u64
+pub const PAN_MAX_ARMED: u64 = 8u64
+pub const PAN_DEFAULT_CLAIM: f32 = 4.0f32
+pub const PAN_DEFAULT_RUBBER: f32 = 0.55f32
+pub const PAN_DEFAULT_KEY_STEP: f32 = 16.0f32
+pub const PAN_DEFAULT_DECEL: f64 = 0.998f64
+pub const PAN_BACK_STIFFNESS: f64 = 300.0f64
+pub const PAN_BACK_DAMPING: f64 = 35.0f64
+pub const PAN_VELOCITY_WINDOW_NS: u64 = 100_000_000u64
+pub const PAN_SAMPLES_CAP: u64 = 32u64
+pub const NS_PER_S_F64: f64 = 1_000_000_000.0f64
+
+@derive(Copy, Eq, Show)
+pub enum PanRelease {
+    None_,
+    Decay,
+    Spring,
+}
+
+@derive(Copy, Show)
+pub struct PanCfg {
+    pub node: u32
+    pub axes: u8 // bit 0 x, bit 1 y
+    pub lock_first: bool
+    pub wheel: bool
+    pub notify_move: bool
+    pub edge: u8
+    pub claim: f32
+    pub has_val_x: bool
+    pub val_x: zrowui_core_anim.Handle
+    pub has_val_y: bool
+    pub val_y: zrowui_core_anim.Handle
+    pub bounds_x: [f32; 2]
+    pub bounds_y: [f32; 2]
+    pub has_active_x: bool
+    pub active_x: [f32; 2]
+    pub has_active_y: bool
+    pub active_y: [f32; 2]
+    pub has_fail_x: bool
+    pub fail_x: [f32; 2]
+    pub has_fail_y: bool
+    pub fail_y: [f32; 2]
+    pub rubber: f32
+    pub key_step: f32
+    pub release: PanRelease
+    pub a: f32
+    pub b: f32
+    pub mass: f32
+    pub snaps: [f32; 8]
+    pub nsnaps: u32
+    pub keys: bool
+}
+
+pub fn PanCfg.empty(node: u32) -> PanCfg {
+    let nh = zrowui_core_anim.Handle { index: 0u32, generation: 0u32 }
+    PanCfg {
+        node: node,
+        axes: 0u8,
+        lock_first: false,
+        wheel: false,
+        notify_move: false,
+        edge: 0u8,
+        claim: PAN_DEFAULT_CLAIM,
+        has_val_x: false,
+        val_x: nh,
+        has_val_y: false,
+        val_y: nh,
+        bounds_x: [std.f32.NEG_INFINITY, std.f32.INFINITY],
+        bounds_y: [std.f32.NEG_INFINITY, std.f32.INFINITY],
+        has_active_x: false,
+        active_x: [0.0f32, 0.0f32],
+        has_active_y: false,
+        active_y: [0.0f32, 0.0f32],
+        has_fail_x: false,
+        fail_x: [0.0f32, 0.0f32],
+        has_fail_y: false,
+        fail_y: [0.0f32, 0.0f32],
+        rubber: PAN_DEFAULT_RUBBER,
+        key_step: PAN_DEFAULT_KEY_STEP,
+        release: .None_,
+        a: 0.0f32,
+        b: 0.0f32,
+        mass: 1.0f32,
+        snaps: [0.0f32; 8],
+        nsnaps: 0u32,
+        keys: false,
+    }
+}
+
+pub fn PanCfg.handles(c: PanCfg, axis: u8) -> bool {
+    (c.axes & (1u8 << axis)) != 0u8
+}
+
+pub fn PanCfg.value_handle(c: PanCfg, axis: u64) -> Option<zrowui_core_anim.Handle> {
+    if axis == 0u64 {
+        if c.has_val_x { .Some(c.val_x) } else { .None }
+    } else if c.has_val_y {
+        .Some(c.val_y)
+    } else {
+        .None
+    }
+}
+
+pub fn PanCfg.bounds_of(c: PanCfg, axis: u64) -> [f32; 2] {
+    if axis == 0u64 { c.bounds_x } else { c.bounds_y }
+}
+
+pub fn outside_range(v: f64, r: [f32; 2]) -> bool {
+    v < r[0].to_f64() || v > r[1].to_f64()
+}
+
+pub fn pan_f32_lo(v: u64) -> f32 {
+    std.f32.from_bits((v & 0xFFFF_FFFFu64).to_u32())
+}
+
+pub fn pan_f32_hi(v: u64) -> f32 {
+    std.f32.from_bits((v >> 32u64).to_u32())
+}
+
+pub fn anim_handle_of_word(v: u64) -> Option<zrowui_core_anim.Handle> {
+    let gen = (v >> 32u64).to_u32()
+    if gen == 0u32 {
+        return .None
+    }
+    .Some(zrowui_core_anim.Handle { index: (v & 0xFFFF_FFFFu64).to_u32(), generation: gen })
+}
+
+fn opt_range(tree: zrowui_core_tree.Tree, node: u32, prop_id: u32) -> Option<[f32; 2]> {
+    let .Some(v) = node_prop_get(tree, node, prop_id) else { return .None }
+    let lo = pan_f32_lo(v)
+    let hi = pan_f32_hi(v)
+    if std.f32.is_nan(lo) || std.f32.is_nan(hi) || lo > hi {
+        return .None
+    }
+    .Some([lo, hi])
+}
+
+pub fn pan_config_of(tree: zrowui_core_tree.Tree, idx: u32) -> Option<PanCfg> {
+    if idx.to_u64() >= tree.nodes.len() {
+        return .None
+    }
+    let .Some(w) = node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_PAN) else { return .None }
+    let flags = (w & 0xFFFF_FFFFu64).to_u32()
+    let c = PanCfg.empty(idx)
+    c.axes = (flags & (zrowui_abi.INPUT_PAN_AXIS_X | zrowui_abi.INPUT_PAN_AXIS_Y)).to_u8()
+    c.lock_first = (flags & zrowui_abi.INPUT_PAN_LOCK_FIRST) != 0u32
+    c.wheel = (flags & zrowui_abi.INPUT_PAN_WHEEL) != 0u32
+    c.edge = ((flags >> zrowui_abi.INPUT_PAN_EDGE_SHIFT) & 7u32).to_u8()
+    let ge = node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_GESTURE_EVENTS) ?? 0u64
+    c.notify_move = (ge & zrowui_core_wire.GESTURE_EVT_PAN_MOVE.to_u64()) != 0u64
+    let claim = pan_f32_hi(w)
+    c.claim = if std.f32.is_finite(claim) && claim >= 0.0f32 { claim } else { PAN_DEFAULT_CLAIM }
+    let rel = (flags >> zrowui_abi.INPUT_PAN_RELEASE_SHIFT) & 3u32
+    c.release = match rel {
+        1u32 => .Decay,
+        2u32 => .Spring,
+        _ => .None_,
+    }
+    let want_snaps = (flags >> zrowui_abi.INPUT_PAN_SNAP_SHIFT) & 15u32
+    c.nsnaps = if want_snaps < PAN_MAX_SNAPS.to_u32() { want_snaps } else { PAN_MAX_SNAPS.to_u32() }
+    c.keys = (flags & zrowui_abi.INPUT_PAN_KEYS) != 0u32
+    if node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_PAN_VALUE_X) is .Some(vx) {
+        if anim_handle_of_word(vx) is .Some(h) {
+            c.has_val_x = true
+            c.val_x = h
+        }
+    }
+    if node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_PAN_VALUE_Y) is .Some(vy) {
+        if anim_handle_of_word(vy) is .Some(h) {
+            c.has_val_y = true
+            c.val_y = h
+        }
+    }
+    if !c.has_val_x { c.axes = c.axes & 2u8 }
+    if !c.has_val_y { c.axes = c.axes & 1u8 }
+    if c.axes == 0u8 {
+        return .None
+    }
+    if opt_range(tree, idx, zrowui_abi.INPUT_PROP_PAN_BOUNDS_X) is .Some(bx) { c.bounds_x = bx }
+    if opt_range(tree, idx, zrowui_abi.INPUT_PROP_PAN_BOUNDS_Y) is .Some(by) { c.bounds_y = by }
+    if opt_range(tree, idx, zrowui_abi.INPUT_PROP_PAN_ACTIVE_X) is .Some(ax) {
+        c.has_active_x = true
+        c.active_x = ax
+    }
+    if opt_range(tree, idx, zrowui_abi.INPUT_PROP_PAN_ACTIVE_Y) is .Some(ay) {
+        c.has_active_y = true
+        c.active_y = ay
+    }
+    if opt_range(tree, idx, zrowui_abi.INPUT_PROP_PAN_FAIL_X) is .Some(fx) {
+        c.has_fail_x = true
+        c.fail_x = fx
+    }
+    if opt_range(tree, idx, zrowui_abi.INPUT_PROP_PAN_FAIL_Y) is .Some(fy) {
+        c.has_fail_y = true
+        c.fail_y = fy
+    }
+    if node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_PAN_TUNE) is .Some(tv) {
+        let r = pan_f32_lo(tv)
+        c.rubber = if std.f32.is_finite(r) { std.num.clamp(r, 0.0f32, 1.0f32) } else { PAN_DEFAULT_RUBBER }
+        let s = pan_f32_hi(tv)
+        c.key_step = if std.f32.is_finite(s) && s > 0.0f32 { s } else { PAN_DEFAULT_KEY_STEP }
+    }
+    if node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_PAN_RELEASE) is .Some(rv) {
+        c.a = pan_f32_lo(rv)
+        c.b = pan_f32_hi(rv)
+    }
+    if node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_PAN_RELEASE_MASS) is .Some(mv) {
+        let m = pan_f32_lo(mv)
+        if std.f32.is_finite(m) && m > 0.0f32 { c.mass = m }
+    }
+    let snap_props: [u32; 4] = [
+        zrowui_abi.INPUT_PROP_PAN_SNAP01,
+        zrowui_abi.INPUT_PROP_PAN_SNAP23,
+        zrowui_abi.INPUT_PROP_PAN_SNAP45,
+        zrowui_abi.INPUT_PROP_PAN_SNAP67,
+    ]
+    let n: u32 = 0u32
+    for k in 0u64..c.nsnaps.to_u64() {
+        let .Some(sv) = node_prop_get(tree, idx, snap_props[k / 2u64]) else { break }
+        let p = if k % 2u64 == 0u64 { pan_f32_lo(sv) } else { pan_f32_hi(sv) }
+        if !std.f32.is_finite(p) {
+            continue
+        }
+        c.snaps[n.to_u64()] = p
+        n += 1u32
+    }
+    c.nsnaps = n
+    .Some(c)
+}
+
+// ---- Pure arithmetic ----
+
+pub fn pan_rubber_band(raw: f64, lo: f64, hi: f64, c: f64, dim: f64) -> f64 {
+    if raw >= lo && raw <= hi {
+        return raw
+    }
+    let bound = if raw < lo { lo } else { hi }
+    if c <= 0.0f64 || !(dim > 0.0f64) || !std.f64.is_finite(bound) {
+        return bound
+    }
+    let d = if raw - bound < 0.0f64 { bound - raw } else { raw - bound }
+    let off = (1.0f64 - 1.0f64 / (d * c / dim + 1.0f64)) * dim
+    if raw < lo { bound - off } else { bound + off }
+}
+
+pub fn pan_nearest_snap(snaps: [f32], x: f64, v_per_s: f64, decel: f64) -> Option<u64> {
+    if snaps.is_empty() {
+        return .None
+    }
+    let d = if decel > 0.0f64 && decel < 1.0f64 { decel } else { PAN_DEFAULT_DECEL }
+    let projected = x + (v_per_s / 1000.0f64) / (1.0f64 - d)
+    let best: u64 = 0u64
+    let best_d = std.f64.INFINITY
+    for k in 0u64..snaps.len() {
+        let diff = snaps[k].to_f64() - projected
+        let dist = if diff < 0.0f64 { -diff } else { diff }
+        if dist < best_d {
+            best_d = dist
+            best = k
+        }
+    }
+    .Some(best)
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct PanSample {
+    pub t: u64
+    pub x: f32
+    pub y: f32
+}
+
+/// Least-squares slope of samples within `PAN_VELOCITY_WINDOW_NS` of the last sample (units/s).
+pub fn pan_velocity_of(samples: [PanSample]) -> [f64; 2] {
+    if samples.len() < 2u64 {
+        return [0.0f64, 0.0f64]
+    }
+    let last = samples[samples.len() - 1u64].t
+    let first = samples.len() - 1u64
+    while first > 0u64 && last - samples[first - 1u64].t <= PAN_VELOCITY_WINDOW_NS {
+        first -= 1u64
+    }
+    let count = samples.len() - first
+    if count < 2u64 {
+        return [0.0f64, 0.0f64]
+    }
+    let t0 = samples[first].t
+    let mt = 0.0f64
+    let mx = 0.0f64
+    let my = 0.0f64
+    for i in first..samples.len() {
+        let s = samples[i]
+        mt += (s.t - t0).to_f64() / NS_PER_S_F64
+        mx += s.x.to_f64()
+        my += s.y.to_f64()
+    }
+    let n = count.to_f64()
+    mt = mt / n
+    mx = mx / n
+    my = my / n
+    let stt = 0.0f64
+    let stx = 0.0f64
+    let sty = 0.0f64
+    for i in first..samples.len() {
+        let s = samples[i]
+        let dt = (s.t - t0).to_f64() / NS_PER_S_F64 - mt
+        stt += dt * dt
+        stx += dt * (s.x.to_f64() - mx)
+        sty += dt * (s.y.to_f64() - my)
+    }
+    if !(stt > 0.0f64) {
+        return [0.0f64, 0.0f64]
+    }
+    [stx / stt, sty / stt]
+}
+
+// ---- MotionGraph integration helpers ----
+
+pub fn pan_shown_of(g: zrowui_core_anim.MotionGraph, h_opt: Option<zrowui_core_anim.Handle>) -> Option<f64> {
+    let .Some(h) = h_opt else { return .None }
+    let .Some(i) = zrowui_core_anim.motion_graph_index_of(g, h) else { return .None }
+    if !(g.values[i.to_u64()].kind is .State) {
+        return .None
+    }
+    .Some(zrowui_core_anim.motion_graph_value_at(g, i))
+}
+
+pub fn pan_hold(mut g: zrowui_core_anim.MotionGraph, cfg: PanCfg, axes: u8, on: bool) {
+    for k in 0u64..2u64 {
+        if (axes & (1u8 << k.to_u8())) == 0u8 {
+            continue
+        }
+        let .Some(h) = cfg.value_handle(k) else { continue }
+        let .Some(i) = zrowui_core_anim.motion_graph_index_of(g, h) else { continue }
+        if g.values[i.to_u64()].kind is .State {
+            zrowui_core_anim.motion_graph_set_source(mut g, i, on)
+        }
+    }
+}
+
+pub fn pan_sources_available(g: zrowui_core_anim.MotionGraph, cfg: PanCfg, axes: u8, held_axes: u8) -> bool {
+    for k in 0u64..2u64 {
+        let bit = 1u8 << k.to_u8()
+        if (axes & bit) == 0u8 {
+            continue
+        }
+        let .Some(h) = cfg.value_handle(k) else { return false }
+        let .Some(i) = zrowui_core_anim.motion_graph_index_of(g, h) else { return false }
+        if !(g.values[i.to_u64()].kind is .State) {
+            return false
+        }
+        if !zrowui_core_anim.motion_graph_source_held(g, i) {
+            continue
+        }
+        let other = 1u64 - k
+        let other_bit = 1u8 << other.to_u8()
+        let same_other = match cfg.value_handle(other) {
+            .Some(oh) => oh.index == h.index && oh.generation == h.generation,
+            .None => false,
+        }
+        if (held_axes & bit) == 0u8 && ((held_axes & other_bit) == 0u8 || !same_other) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn gesture_sources_available(
+    has_graph: bool,
+    g: zrowui_core_anim.MotionGraph,
+    handles: [Option<zrowui_core_anim.Handle>],
+) -> bool {
+    for k in 0u64..handles.len() {
+        let .Some(h) = handles[k] else { continue }
+        if !has_graph {
+            return false
+        }
+        let .Some(i) = zrowui_core_anim.motion_graph_index_of(g, h) else { return false }
+        if !(g.values[i.to_u64()].kind is .State) {
+            return false
+        }
+        if zrowui_core_anim.motion_graph_source_held(g, i) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn pan_write(mut g: zrowui_core_anim.MotionGraph, cfg: PanCfg, axis: u64, x: f64, v: f64) {
+    let .Some(h) = cfg.value_handle(axis) else { return }
+    let .Some(i) = zrowui_core_anim.motion_graph_index_of(g, h) else { return }
+    if g.values[i.to_u64()].kind is .State {
+        zrowui_core_anim.motion_graph_set_external(mut g, i, x, v)
+    }
+}
+
+pub struct PanOutcome {
+    pub spec: Option<zrowui_core_anim.DriverSpec>
+    pub snap: Option<u64>
+}
+
+pub fn pan_spring_to(to: f64, v: f64, m: f64, k: f64, c: f64) -> zrowui_core_anim.DriverSpec {
+    let s = zrowui_core_anim.driver_spec_default()
+    s.kind = .Spring
+    s.to = zrowui_core_anim.motion_operand_const(to)
+    s.m = m
+    s.k = k
+    s.c = c
+    s.v0 = .Some(v)
+    s.rest_x = 0.01f64
+    s.rest_v = 0.01f64
+    s
+}
+
+pub fn pan_release_of(cfg: PanCfg, axis: u64, x: f64, v: f64, reduced: bool) -> PanOutcome {
+    let b = cfg.bounds_of(axis)
+    let lo = b[0].to_f64()
+    let hi = b[1].to_f64()
+    let outside = x < lo || x > hi
+    let inside = std.num.clamp(x, lo, hi)
+    let out = PanOutcome { spec: .None, snap: .None }
+    match cfg.release {
+        .None_ => return out,
+        .Decay => {
+            let decel = if cfg.a > 0.0f32 && cfg.a < 1.0f32 { cfg.a.to_f64() } else { PAN_DEFAULT_DECEL }
+            if outside {
+                out.spec = .Some(pan_spring_to(inside, v, 1.0f64, PAN_BACK_STIFFNESS, PAN_BACK_DAMPING))
+            } else {
+                let s = zrowui_core_anim.driver_spec_default()
+                s.kind = .Decay
+                s.v0 = .Some(v / 1000.0f64)
+                s.decel = decel
+                s.bounce = std.num.clamp(cfg.b.to_f64(), 0.0f64, 1.0f64)
+                if std.f64.is_finite(lo) || std.f64.is_finite(hi) {
+                    s.has_clamp = true
+                    s.clamp_lo = if std.f64.is_finite(lo) { lo } else { -1e12f64 }
+                    s.clamp_hi = if std.f64.is_finite(hi) { hi } else { 1e12f64 }
+                }
+                out.spec = .Some(s)
+            }
+        },
+        .Spring => {
+            let to = inside
+            if pan_nearest_snap(cfg.snaps[0u64..cfg.nsnaps.to_u64()], x, v, PAN_DEFAULT_DECEL) is .Some(sn) {
+                out.snap = .Some(sn)
+                to = std.num.clamp(cfg.snaps[sn].to_f64(), lo, hi)
+            }
+            let k_ = if cfg.a > 0.0f32 { cfg.a.to_f64() } else { 100.0f64 }
+            let c_ = if cfg.b >= 0.0f32 { cfg.b.to_f64() } else { 10.0f64 }
+            out.spec = .Some(pan_spring_to(to, v, cfg.mass.to_f64(), k_, c_))
+        },
+    }
+    if reduced {
+        if out.spec is .Some(s) {
+            let to = match s.kind {
+                .Decay => inside,
+                _ => s.to.constant,
+            }
+            let t = zrowui_core_anim.driver_spec_default()
+            t.kind = .Timing
+            t.to = zrowui_core_anim.motion_operand_const(to)
+            t.duration_ns = 0u64
+            out.spec = .Some(t)
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+fn motion_next_native_run(mut g: zrowui_core_anim.MotionGraph) -> u32 {
+    let id = g.native_next
+    g.native_next = if id == std.u32.MAX { zrowui_core_anim.MOTION_NATIVE_RUN_BASE } else { id + 1u32 }
+    id
+}
+
+/// Starts a one-leaf native release run on value `h` directly inside `MotionGraph`.
+pub fn pan_start_run(mut g: zrowui_core_anim.MotionGraph, h: zrowui_core_anim.Handle, spec: zrowui_core_anim.DriverSpec) -> bool {
+    if zrowui_core_anim.motion_graph_index_of(g, h).is_none() {
+        return false
+    }
+    let slot = zrowui_core_anim.motion_program_take_slot(mut g)
+    let ri = slot.to_u64()
+    let pn = zrowui_core_anim.program_node_new(.Run, 0u8, 0u16)
+    pn.value = h
+    pn.spec = spec
+    g.runs[ri].nodes.push(pn)
+    g.runs[ri].values.push(zrowui_core_anim.ValueStart { index: h.index, generation: h.generation, x: 0.0f64 })
+    g.runs[ri].id = motion_next_native_run(mut g)
+    zrowui_core_anim.motion_program_activate(mut g, slot)
+    zrowui_core_anim.motion_graph_settle(mut g)
+    true
+}
+
+pub fn pan_release_all(
+    mut g: zrowui_core_anim.MotionGraph,
+    cfg: PanCfg,
+    axes: u8,
+    shown: [f64; 2],
+    vel: [f64; 2],
+    reduced: bool,
+) -> Option<u64> {
+    pan_hold(mut g, cfg, axes, false)
+    let snap: Option<u64> = .None
+    for k in 0u64..2u64 {
+        if (axes & (1u8 << k.to_u8())) == 0u8 {
+            continue
+        }
+        let .Some(h) = cfg.value_handle(k) else { continue }
+        let .Some(i) = zrowui_core_anim.motion_graph_index_of(g, h) else { continue }
+        if k == 0u64 && (axes & 2u8) != 0u8 && cfg.has_val_x && cfg.has_val_y
+            && cfg.val_x.index == cfg.val_y.index && cfg.val_x.generation == cfg.val_y.generation
+        {
+            continue
+        }
+        let o = pan_release_of(cfg, k, shown[k], vel[k], reduced)
+        if o.snap is .Some(sn) {
+            if k == 1u64 || (axes & 2u8) == 0u8 {
+                snap = .Some(sn)
+            }
+        }
+        let .Some(spec) = o.spec else { continue }
+        let off = g.values[i.to_u64()].offset
+        if spec.kind is .Decay {
+            if spec.has_clamp {
+                spec.clamp_lo = spec.clamp_lo - off
+                spec.clamp_hi = spec.clamp_hi - off
+            }
+        } else {
+            spec.to = zrowui_core_anim.motion_operand_const(spec.to.constant - off)
+        }
+        let _ = pan_start_run(mut g, h, spec)
+    }
+    snap
+}

@@ -1,0 +1,164 @@
+namespace zrowui_text
+
+// Thread-safe pull arena for large inserted text (main thread parks, worker takes by key/version).
+// Uses OS-parked std.sync.Mutex rather than busy-spinning atomic locks; copies stay outside the lock.
+
+pub const PULL_DEFAULT_CAPACITY: u64 = 32 << 20
+pub const PULL_MAX_ENTRIES: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub enum PullPutError {
+    Oversize
+    Full
+    TooMany
+}
+
+@derive(Copy, Eq, Show)
+pub enum PullTaken {
+    Missing
+    TooSmall(u64)
+    Ok(u64)
+}
+
+priv struct PullEntry {
+    key: u64
+    version: u64
+    bytes: Vec<u8>
+}
+
+priv struct PullState {
+    entries: Vec<PullEntry>
+    used: u64
+}
+
+priv fn pull_find(entries: [PullEntry], key: u64, version: u64) -> Option<u64> {
+    let i: u64 = 0
+    while (i < entries.len()) {
+        let e = entries[i]
+        if (e.key == key && e.version == version) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Bounded thread-safe arena parking pending large `text_change` payloads.
+pub linear struct PullArena {
+    pub capacity: u64
+    state: Mutex<PullState>
+}
+
+pub fn PullArena.new(capacity: u64) -> PullArena {
+    PullArena {
+        capacity: capacity
+        state: Mutex.new(PullState {
+            entries: Vec.with_capacity(PULL_MAX_ENTRIES)
+            used: 0
+        })
+    }
+}
+
+pub fn PullArena.close(move a: PullArena) {
+    let PullArena { capacity: _, state } = a
+    let _ = Mutex.into_inner(move state)
+}
+
+/// Parks an owned copy of `bytes` under `(key, version)`.
+pub fn PullArena.put(a: view PullArena, key: u64, version: u64, bytes: [u8]) fails { PullPutError } {
+    if (bytes.len() > a.capacity) { fail .Oversize }
+    let n = bytes.len()
+    let cap = a.capacity
+    let pre = a.state.with { st =>
+        if (st.entries.len() >= PULL_MAX_ENTRIES) {
+            1u8
+        } else if (n > cap - st.used) {
+            2u8
+        } else {
+            0u8
+        }
+    }
+    if (pre == 1u8) { fail .TooMany }
+    if (pre == 2u8) { fail .Full }
+    // Copy outside the lock.
+    let copy: Vec<u8> = Vec.with_capacity(n)
+    copy.push_bytes(bytes)
+    let res = a.state.with { st =>
+        if (st.entries.len() >= PULL_MAX_ENTRIES) {
+            1u8
+        } else if (n > cap - st.used) {
+            2u8
+        } else {
+            st.entries.push(PullEntry { key: key, version: version, bytes: move copy })
+            st.used += n
+            0u8
+        }
+    }
+    if (res == 1u8) { fail .TooMany }
+    if (res == 2u8) { fail .Full }
+}
+
+/// Moves the parked bytes into `out` if it fits; otherwise leaves the entry parked.
+pub fn PullArena.take(a: view PullArena, key: u64, version: u64, mut out: [u8]) -> PullTaken {
+    let taken = a.state.with { st =>
+        let .Some(idx) = pull_find(st.entries.view_of(), key, version) else {
+            return Option.None
+        }
+        if (st.entries[idx].bytes.len() > out.len()) {
+            return .Some(PullEntry { key: 0, version: st.entries[idx].bytes.len(), bytes: [] })
+        }
+        let .Some(e) = (try st.entries.swap_remove(idx)).ok() else {
+            return Option.None
+        }
+        st.used -= e.bytes.len()
+        .Some(e)
+    }
+    match taken {
+        .None => .Missing
+        .Some(e) => {
+            if (e.bytes.len() == 0 && e.version > out.len()) {
+                return .TooSmall(e.version)
+            }
+            let n = e.bytes.len()
+            for i in 0u64..n {
+                out[i] = e.bytes[i]
+            }
+            .Ok(n)
+        }
+    }
+}
+
+/// Drops one parked entry if present.
+pub fn PullArena.release(a: view PullArena, key: u64, version: u64) {
+    let dropped = a.state.with { st =>
+        let .Some(idx) = pull_find(st.entries.view_of(), key, version) else {
+            return Option.None
+        }
+        let .Some(e) = (try st.entries.swap_remove(idx)).ok() else {
+            return Option.None
+        }
+        st.used -= e.bytes.len()
+        .Some(e)
+    }
+    let _ = dropped
+}
+
+/// Drops all parked entries belonging to `key`.
+pub fn PullArena.release_key(a: view PullArena, key: u64) {
+    a.state.with { st =>
+        let i: u64 = 0
+        while (i < st.entries.len()) {
+            if (st.entries[i].key == key) {
+                if (try st.entries.swap_remove(i)).ok() is .Some(e) {
+                    st.used -= e.bytes.len()
+                }
+            } else {
+                i += 1
+            }
+        }
+    }
+}
+
+pub fn PullArena.used_bytes(a: view PullArena) -> u64 {
+    a.state.with { st => st.used }
+}

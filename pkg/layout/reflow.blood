@@ -1,0 +1,388 @@
+namespace zrowui_layout
+
+// Non-destructive displayed-layout reflow for frames with active `size` transitions
+// (`layout/reflow.zig`). Reuses `LayoutEngine.displayed` scratch vectors so steady-state
+// active reflow avoids per-frame heap allocation.
+
+fn reflow_in_tree_under(tree: zrowui_core_tree.Tree, root_idx: u32, slot: u32) -> bool {
+    if slot.to_u64() >= tree.nodes.len() { return false }
+    let target = tree.nodes[slot.to_u64()]
+    if !(target.state is .Live) { return false }
+    let cur = slot
+    let steps: u32 = 0u32
+    while cur != root_idx {
+        if cur == NONE_IDX || steps > MAX_DEPTH || cur.to_u64() >= tree.nodes.len() {
+            return false
+        }
+        let n = tree.nodes[cur.to_u64()]
+        if !(n.state is .Live) || n.out_of_flow() {
+            return false
+        }
+        cur = n.parent
+        steps += 1u32
+    }
+    true
+}
+
+/// `idx` and everything above it is laid out by this reflow.
+fn DisplayedLayout.open_up(mut d: DisplayedLayout, tree: zrowui_core_tree.Tree, idx: u32) {
+    let cur = idx
+    while cur != NONE_IDX && cur.to_u64() < d.open.len() && !d.open[cur.to_u64()] {
+        d.open[cur.to_u64()] = true
+        cur = tree.nodes[cur.to_u64()].parent
+    }
+}
+
+/// Whether a reflow can leave the subtree of `i` as the last layout made it: no pin inside, nothing passed over, and the same size.
+fn reflow_keeps(eng: LayoutEngine, tree: zrowui_core_tree.Tree, i: u32, w: f32, h: f32) -> bool {
+    i.to_u64() < eng.displayed.open.len() && !eng.displayed.open[i.to_u64()] && !eng.container_used && skippable(eng, tree, i, w, h)
+}
+
+/// Computes `eng.displayed` when at least one in-tree attached node under `root` has an active
+/// `SizePin`; otherwise clears `eng.displayed.active` with zero heap work.
+pub fn reflow_run<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    root: zrowui_core_wire.Handle,
+    w_pt: f32,
+    h_pt: f32,
+    m: M,
+    has_measurer: bool,
+    pins: [SizePin],
+    enabled: bool,
+) fails { LayoutError } {
+    eng.displayed.active = false
+    if !enabled || eng.layout_runs == 0u64 || eng.exts.is_empty() || pins.is_empty() {
+        return
+    }
+    if !ctx.tree.is_live(root) { return }
+    closing_enter(mut ctx.tree, mut eng.displayed.closing_order, pins)
+    let done: Option<LayoutError> = try { reflow_pinned<M>(mut eng, mut ctx, mut scrolls, root, w_pt, h_pt, m, has_measurer, pins)?; .None } catch { e => .Some(e) }
+    closing_leave(mut ctx.tree, pins)
+    if done is .Some(e) { fail e }
+}
+
+/// Puts what is closing back where it stood, for the length of the reflow (zero heap allocation).
+fn closing_enter(mut tree: zrowui_core_tree.Tree, mut order: Vec<u64>, pins: [SizePin]) {
+    // Falling rank: each goes right after the node before it, in front of those that came in already.
+    order.clear()
+    let n_nodes = tree.nodes.len()
+    let n_deps = tree.departures.len()
+    for pi in 0u64..pins.len() {
+        if !pins[pi].closing { continue }
+        let nu = pins[pi].node.to_u64()
+        if nu >= n_nodes || !(tree.nodes[nu].state is .Live) { continue }
+        if pins[pi].record == NONE_IDX { tree.nodes[nu].vis.set(.Released, false); continue }
+        if pins[pi].record.to_u64() >= n_deps { continue }
+        order.push(pi)
+        let at = order.len() - 1u64
+        while at > 0u64 && place_rank(tree, pins[order[at - 1u64]].record) < place_rank(tree, pins[pi].record) {
+            order[at] = order[at - 1u64]
+            at -= 1u64
+        }
+        order[at] = pi
+    }
+    for k in 0u64..order.len() { let _ = tree.place_enter(pins[order[k]].record.to_u64()) }
+}
+
+fn place_rank(tree: zrowui_core_tree.Tree, record: u32) -> u32 {
+    if record.to_u64() >= tree.departures.len() { return 0u32 }
+    if tree.departures[record.to_u64()].place is .Some(p) { p.rank } else { 0u32 }
+}
+
+fn closing_leave(mut tree: zrowui_core_tree.Tree, pins: [SizePin]) {
+    let n_nodes = tree.nodes.len()
+    let n_deps = tree.departures.len()
+    for pi in 0u64..pins.len() {
+        if !pins[pi].closing { continue }
+        let n = pins[pi].node
+        let nu = n.to_u64()
+        if nu >= n_nodes || !(tree.nodes[nu].state is .Live) { continue }
+        if pins[pi].record == NONE_IDX { tree.nodes[nu].vis.set(.Released, true) }
+        else if pins[pi].record.to_u64() < n_deps && tree.nodes[nu].parent != NONE_IDX { tree.place_leave(n) }
+    }
+}
+
+/// Reads the style of `n` again as the tree has it now: whether it is in the flow changes with its place.
+fn closing_decode(mut eng: LayoutEngine, ctx: zrowui_core_tree.Context, scrolls: [zrowui_core_ax.ScrollState], n: u32, root: u32) {
+    let decoded = eng.stats.decoded
+    let d = decode_node(mut eng, ctx, scrolls, n, root, false)
+    eng.lays[n.to_u64()].s = d.st
+    eng.stats.decoded = decoded
+}
+
+/// Whether a sibling of `n` in the line takes up its whole room.
+fn beside_whole(eng: LayoutEngine, tree: zrowui_core_tree.Tree, n: u32) -> bool {
+    let c = tree.nodes[tree.nodes[n.to_u64()].parent.to_u64()].first
+    while c != NONE_IDX {
+        if c != n && eng.displayed.rooms[c.to_u64()] >= 1.0f32 && tree.in_line(c) { return true }
+        c = tree.nodes[c.to_u64()].next
+    }
+    false
+}
+
+fn first_in_line(tree: zrowui_core_tree.Tree, n: u32) -> bool {
+    let c = tree.nodes[n.to_u64()].prev
+    while c != NONE_IDX {
+        if tree.in_line(c) { return false }
+        c = tree.nodes[c.to_u64()].prev
+    }
+    true
+}
+
+fn last_in_line(tree: zrowui_core_tree.Tree, n: u32) -> bool {
+    let c = tree.nodes[n.to_u64()].next
+    while c != NONE_IDX {
+        if tree.in_line(c) { return false }
+        c = tree.nodes[c.to_u64()].next
+    }
+    true
+}
+
+/// Shrinks the margins of `n` to the share `open` of its room, and takes the rest of the gap beside it off them: a line without `n` has one
+/// gap less. When all in the line are on their way, the first keeps its gap: a line of one has none.
+fn room_margins(mut eng: LayoutEngine, tree: zrowui_core_tree.Tree, n: u32, open: f32) {
+    let parent = tree.nodes[n.to_u64()].parent
+    if parent == NONE_IDX { return }
+    let ps = eng.lays[parent.to_u64()].s
+    let px = eng.xo(ps)
+    if px.absolute || eng.lays[n.to_u64()].s.abs { return }
+    let row = ps.row
+    let gap = 0.0f32
+    if !px.grid && px.wrap == 0u8 && (beside_whole(eng, tree, n) || !first_in_line(tree, n)) {
+        let pl = eng.lays[parent.to_u64()]
+        gap = if row { gap_px(px.gap_column, pl.w - ps.pad_x) } else { gap_px(px.gap_row, pl.h - ps.pad_y) }
+    }
+    let ext = ext_owned(eng, n, eng.lays[n.to_u64()].s.ext)
+    if ext == 0u32 {
+        if gap == 0.0f32 && eng.lays[n.to_u64()].s.margin == 0.0f32 { return }
+        Ext.reset_defaults(mut eng.decode_ext)
+        eng.decode_ext.m = [eng.lays[n.to_u64()].s.margin; 4]
+        let st = eng.lays[n.to_u64()].s
+        ext_assign_from_decode(mut eng, n, mut st, true, 0u32)
+        eng.lays[n.to_u64()].s = st
+        ext = st.ext
+        eng.lays[parent.to_u64()].kids_plain = false
+    }
+    let near: u64 = if row { 3u64 } else { 0u64 }
+    let far: u64 = if row { 1u64 } else { 2u64 }
+    let lead = if px.reverse { far } else { near }
+    let trail = if px.reverse { near } else { far }
+    let x = eng.exts[ext.to_u64()]
+    // The gap after it, so that it stays where it is; the last one has only the gap before it, and would hang over the end of its parent.
+    // When the one after it is the last and on its way too, that one takes its share of the gap between them first. What is not left there
+    // comes off the gap before this one: the gap between two never gets less than nothing, and nothing jumps on the way.
+    let less = gap * (1.0f32 - open)
+    let last = last_in_line(tree, n)
+    let behind = if last { 0.0f32 } else { less }
+    if !last && !first_in_line(tree, n) {
+        let nx = tree.nodes[n.to_u64()].next
+        while nx != NONE_IDX && !tree.in_line(nx) { nx = tree.nodes[nx.to_u64()].next }
+        if nx != NONE_IDX && last_in_line(tree, nx) && nx.to_u64() < eng.displayed.rooms.len() {
+            behind = std.f32.min(less, gap * std.f32.min(eng.displayed.rooms[nx.to_u64()], 1.0f32))
+        }
+    }
+    x.m[lead] = x.m[lead] * open - (less - behind)
+    x.m[trail] = x.m[trail] * open - behind
+    eng.exts[ext.to_u64()] = x
+}
+
+fn reflow_pinned<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    root: zrowui_core_wire.Handle,
+    w_pt: f32,
+    h_pt: f32,
+    m: M,
+    has_measurer: bool,
+    pins: [SizePin],
+) fails { LayoutError } {
+    let node_count = ctx.tree.nodes.len()
+    let any = false
+    for pi in 0u64..pins.len() {
+        let sp = pins[pi]
+        if !reflow_in_tree_under(ctx.tree, root.index, sp.node) { continue }
+        if !any {
+            eng.displayed.pins.clear()
+            eng.displayed.open.clear()
+            eng.displayed.rooms.clear()
+            eng.displayed.closing.clear()
+            for _i in 0u64..node_count {
+                eng.displayed.pins.push([NAN_F32, NAN_F32])
+                eng.displayed.open.push(eng.displayed.full)
+                eng.displayed.rooms.push(1.0f32)
+                eng.displayed.closing.push(false)
+            }
+            any = true
+        }
+        eng.displayed.pins[sp.node.to_u64()] = [std.f32.max(sp.w, 0.0f32), std.f32.max(sp.h, 0.0f32)]
+        eng.displayed.rooms[sp.node.to_u64()] = sp.open
+        eng.displayed.closing[sp.node.to_u64()] = sp.closing
+        eng.displayed.open_up(ctx.tree, sp.node)
+    }
+    if !any { return }
+
+    // Snapshot target `lays` so `eng.lays` remains untouched after reflow returns.
+    eng.displayed.lays.clear()
+    let save_count = std.num.min(node_count, eng.lays.len())
+    for i in 0u64..save_count {
+        eng.displayed.lays.push(eng.lays[i])
+    }
+
+    // Snapshot anchor state in reusable scratch.
+    eng.displayed.saved_anchors.clear()
+    let saved_anchor_sorted = ctx.tree.anchor_sorted
+    for ai in 0u64..ctx.tree.anchor_nodes.len() {
+        let ni = ctx.tree.anchor_nodes[ai]
+        if ni.to_u64() >= node_count { continue }
+        let ps = ctx.tree.nodes[ni.to_u64()].paint_slot
+        if ps == NONE_IDX { continue }
+        let psi = ps.to_u64()
+        eng.displayed.saved_anchors.push(SavedAnchor {
+            node: ni,
+            off: ctx.tree.paints[psi].anchor_off,
+            nat: ctx.tree.paints[psi].anchor_nat,
+            run: ctx.tree.paints[psi].anchor_run,
+            last: ctx.tree.paints[psi].anchor_last,
+            for_anchor: ctx.tree.paints[psi].anchor_for,
+            fit: ctx.tree.paints[psi].anchor_fit,
+            dir: ctx.tree.paints[psi].anchor_dir,
+        })
+    }
+
+    // Snapshot scroll container extents in reusable scratch.
+    eng.displayed.saved_scrolls.clear()
+    for si in 0u64..scrolls.len() {
+        let ss = scrolls[si]
+        eng.displayed.saved_scrolls.push(SavedScroll {
+            slot: si,
+            view_w: ss.view_w,
+            view_h: ss.view_h,
+            laid: ss.laid,
+            content_w: ss.content_w,
+            content_h: ss.content_h,
+            occupied_w: ss.occupied_w,
+            occupied_h: ss.occupied_h,
+            base_y: ss.base_y,
+            culled: ss.culled,
+            cull_reach: ss.cull_reach,
+        })
+    }
+
+    // A pin changes what its node and those above it measure; the sizes kept for all others hold.
+    for i in 0u64..save_count {
+        if !eng.displayed.open[i] && !eng.container_used { continue }
+        eng.lays[i].intr_ok = 0u8
+        eng.lays[i].nmeasure = 0u8
+    }
+
+    for pi in 0u64..pins.len() {
+        let nu = pins[pi].node.to_u64()
+        if nu >= eng.displayed.closing.len() { continue }
+        if pins[pi].closing && eng.displayed.closing[nu] { closing_decode(mut eng, ctx, scrolls, pins[pi].node, root.index) }
+    }
+    for pi in 0u64..pins.len() {
+        let sp = pins[pi]
+        let nu = sp.node.to_u64()
+        if nu >= eng.displayed.rooms.len() { continue }
+        if eng.displayed.rooms[nu] < 1.0f32 { room_margins(mut eng, ctx.tree, sp.node, sp.open) }
+    }
+
+    eng.items.clear()
+    eng.has_measurer = has_measurer
+    eng.tracking = false
+    eng.incr = false
+    eng.culls = ctx.tree.anchor_nodes.is_empty() && !eng.displayed.full
+    eng.has_band = false
+    eng.in_reflow = true
+    eng.use_pins = true
+    eng.depth = 0u32
+    eng.err = .None
+
+    layout_box(mut eng, mut ctx, mut scrolls, m, root.index, w_pt, h_pt)
+
+    // Keep physical origin for absolute pinned nodes whose position transitions simultaneously (e.g. RTL start + width).
+    if eng.err.is_none() {
+        for pi in 0u64..pins.len() {
+            let sp = pins[pi]
+            if !sp.moves_position { continue }
+            let ni = sp.node.to_u64()
+            if ni >= save_count || std.f32.is_nan(eng.displayed.pins[ni][0]) { continue }
+            if eng.lays[ni].s.abs {
+                eng.lays[ni].x = sp.shown_x
+                eng.lays[ni].y = sp.shown_y
+            }
+        }
+        if !ctx.tree.anchor_nodes.is_empty() {
+            let vp_w = if eng.has_viewport { eng.viewport[0] } else { w_pt }
+            let vp_h = if eng.has_viewport { eng.viewport[1] } else { h_pt }
+            let _ = try { anchor_apply(mut eng, mut ctx, mut scrolls, m, root, vp_w, vp_h, .Full)?; 0u8 } catch {
+                e => { eng.fail_with(e); 0u8 },
+            }
+        }
+    }
+
+    let ok = eng.err.is_none()
+    if ok {
+        eng.displayed.rects.clear()
+        for i in 0u64..save_count {
+            let l = eng.lays[i]
+            eng.displayed.rects.push([l.x, l.y, l.w, l.h])
+        }
+        eng.displayed.extents.clear()
+        for si in 0u64..scrolls.len() {
+            eng.displayed.extents.push([scrolls[si].content_w, scrolls[si].content_h, scrolls[si].occupied_w, scrolls[si].occupied_h])
+        }
+        eng.displayed.active = true
+    }
+
+    // Restore target `lays`, anchors, and scroll container extents unconditionally.
+    eng.items.clear()
+    eng.in_reflow = false
+    eng.use_pins = false
+    closing_leave(mut ctx.tree, pins)
+    for pi in 0u64..pins.len() {
+        let n = pins[pi].node
+        let nu = n.to_u64()
+        if nu >= eng.displayed.rooms.len() || nu >= save_count { continue }
+        if eng.displayed.rooms[nu] >= 1.0f32 && !eng.displayed.closing[nu] { continue }
+        closing_decode(mut eng, ctx, scrolls, n, root.index)
+        eng.displayed.lays[nu].s = eng.lays[nu].s
+    }
+    for i in 0u64..save_count {
+        eng.lays[i] = eng.displayed.lays[i]
+    }
+    ctx.tree.anchor_sorted = saved_anchor_sorted
+    for ai in 0u64..eng.displayed.saved_anchors.len() {
+        let sa = eng.displayed.saved_anchors[ai]
+        let ps = ctx.tree.nodes[sa.node.to_u64()].paint_slot
+        if ps == NONE_IDX { continue }
+        ctx.tree.paints[ps.to_u64()].anchor_off = sa.off
+        ctx.tree.paints[ps.to_u64()].anchor_nat = sa.nat
+        ctx.tree.paints[ps.to_u64()].anchor_run = sa.run
+        ctx.tree.paints[ps.to_u64()].anchor_last = sa.last
+        ctx.tree.paints[ps.to_u64()].anchor_for = sa.for_anchor
+        ctx.tree.paints[ps.to_u64()].anchor_fit = sa.fit
+        ctx.tree.paints[ps.to_u64()].anchor_dir = sa.dir
+    }
+    for si in 0u64..eng.displayed.saved_scrolls.len() {
+        let ss_s = eng.displayed.saved_scrolls[si]
+        if ss_s.slot < scrolls.len() {
+            scrolls[ss_s.slot].view_w = ss_s.view_w
+            scrolls[ss_s.slot].view_h = ss_s.view_h
+            scrolls[ss_s.slot].laid = ss_s.laid
+            scrolls[ss_s.slot].content_w = ss_s.content_w
+            scrolls[ss_s.slot].content_h = ss_s.content_h
+            scrolls[ss_s.slot].occupied_w = ss_s.occupied_w
+            scrolls[ss_s.slot].occupied_h = ss_s.occupied_h
+            scrolls[ss_s.slot].base_y = ss_s.base_y
+            scrolls[ss_s.slot].culled = ss_s.culled
+            scrolls[ss_s.slot].cull_reach = ss_s.cull_reach
+        }
+    }
+    if eng.err is .Some(e) {
+        fail e
+    }
+}

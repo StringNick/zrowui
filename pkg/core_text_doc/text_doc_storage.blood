@@ -1,0 +1,573 @@
+namespace zrowui_core_text_doc
+
+// Input-method byte windowing (`text_bytes`), detached content storage, sizing, preflight,
+// and content preparation. Consolidates text_bytes.zig, text_content_storage.zig,
+// text_content_sizer.zig, text_content_preflight.zig, and text_content_prepare.zig.
+
+// ---- text_bytes (Wayland text-input-v3 surrounding text byte windowing) ----
+
+pub const TEXT_BYTES_MAX: u32 = 4000u32
+
+pub fn tb_is_cont(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+pub fn tb_boundary_up(s: [u8], i: u64) -> u64 {
+    let k = min_u64(i, s.len())
+    while k < s.len() && tb_is_cont(s[k]) {
+        k += 1u64
+    }
+    k
+}
+
+pub fn tb_boundary_down(s: [u8], i: u64) -> u64 {
+    let k = min_u64(i, s.len())
+    while k > 0u64 && k < s.len() && tb_is_cont(s[k]) {
+        k -= 1u64
+    }
+    k
+}
+
+pub fn tb_units16(s: [u8]) -> u32 {
+    let n: u32 = 0u32
+    for b in s {
+        if tb_is_cont(b) { continue }
+        n += if b >= 0xF0u8 { 2u32 } else { 1u32 }
+    }
+    n
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct TextBytesWindow {
+    pub start: u32
+    pub end: u32
+    pub cursor: u32
+    pub anchor: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextBytesPlan {
+    Selection
+    Focus
+}
+
+pub fn tb_plan(selection_bytes: u64, before: u32, after: u32) -> TextBytesPlan {
+    if selection_bytes <= before.to_u64() + after.to_u64() { .Selection } else { .Focus }
+}
+
+pub fn tb_fit_selection(
+    strip: [u8],
+    lo: u32,
+    hi: u32,
+    focus_at_hi: bool,
+    before: u32,
+    after: u32,
+) -> TextBytesWindow {
+    assert lo <= hi && hi.to_u64() <= strip.len()
+    let budget = before.to_u64() + after.to_u64()
+    assert (hi - lo).to_u64() <= budget
+    let spare = budget - (hi - lo).to_u64()
+    let avail_b = lo.to_u64()
+    let avail_a = strip.len() - hi.to_u64()
+    let half = spare / 2u64
+    let take_b = min_u64(avail_b, half)
+    let take_a = min_u64(avail_a, spare - half)
+    let left = spare - take_b - take_a
+    take_b += min_u64(avail_b - take_b, left)
+    take_a += min_u64(avail_a - take_a, spare - take_b - take_a)
+    let start = tb_boundary_up(strip, lo.to_u64() - take_b).to_u32()
+    let end = tb_boundary_down(strip, hi.to_u64() + take_a).to_u32()
+    let cursor = if focus_at_hi { hi } else { lo }
+    let anchor = if focus_at_hi { lo } else { hi }
+    TextBytesWindow {
+        start: start
+        end: end
+        cursor: cursor - start
+        anchor: anchor - start
+    }
+}
+
+pub fn tb_fit_focus(
+    strip: [u8],
+    focus: u32,
+    anchor: i64,
+    before: u32,
+    after: u32,
+) -> TextBytesWindow {
+    assert focus.to_u64() <= strip.len()
+    let start_raw = sat_sub_u64(focus.to_u64(), before.to_u64())
+    let end_raw = min_u64(strip.len(), focus.to_u64() + after.to_u64())
+    let start = tb_boundary_up(strip, start_raw).to_u32()
+    let end = tb_boundary_down(strip, end_raw).to_u32()
+    let a = if anchor <= start.to_i64() {
+        start
+    } else if anchor >= end.to_i64() {
+        end
+    } else {
+        anchor.to_u32()
+    }
+    TextBytesWindow {
+        start: start
+        end: end
+        cursor: focus - start
+        anchor: a - start
+    }
+}
+
+pub fn tb_cover_start(strip: [u8], before: u32) -> u64 {
+    tb_boundary_down(strip, sat_sub_u64(strip.len(), before.to_u64()))
+}
+
+pub fn tb_cover_end(strip: [u8], after: u32) -> u64 {
+    tb_boundary_up(strip, after.to_u64())
+}
+
+// ---- Content storage (offset-based, zero self-referential slices) ----
+
+@derive(Copy, Eq, Show, Default)
+pub struct BoundaryRange {
+    pub word_off: u32
+    pub word_len: u32
+    pub prev_off: u32
+    pub prev_len: u32
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct ContentCapacities {
+    pub segments: u64
+    pub objects: u64
+    pub payload: u64
+    pub ids: u64
+    pub ordinals: u64
+    pub outputs: u64
+    pub words: u64
+    pub previous: u64
+}
+
+/// Owned snapshot storage for a prepared document candidate (all descriptors index `payload`).
+pub struct ContentStorage {
+    pub segments: Vec<DocSegmentDesc>
+    pub objects: Vec<DocObjectDesc>
+    pub payload: Vec<u8>
+    pub ids: Vec<ByteSpan>
+    pub ordinals: Vec<u32>
+    pub outputs: Vec<BoundaryRange>
+    pub words: Vec<u64>
+    pub previous: Vec<u32>
+}
+
+pub fn ContentStorage.empty() -> ContentStorage {
+    ContentStorage {
+        segments: []
+        objects: []
+        payload: []
+        ids: []
+        ordinals: []
+        outputs: []
+        words: []
+        previous: []
+    }
+}
+
+pub fn ContentStorage.with_capacities(caps: ContentCapacities) -> ContentStorage {
+    ContentStorage {
+        segments: Vec.with_capacity(caps.segments)
+        objects: Vec.with_capacity(caps.objects)
+        payload: Vec.with_capacity(caps.payload)
+        ids: Vec.with_capacity(caps.ids)
+        ordinals: Vec.with_capacity(caps.ordinals)
+        outputs: Vec.with_capacity(caps.outputs)
+        words: Vec.with_capacity(caps.words)
+        previous: Vec.with_capacity(caps.previous)
+    }
+}
+
+pub fn ContentStorage.take(mut s: ContentStorage) -> ContentStorage {
+    ContentStorage {
+        segments: std.mem.take(mut s.segments)
+        objects: std.mem.take(mut s.objects)
+        payload: std.mem.take(mut s.payload)
+        ids: std.mem.take(mut s.ids)
+        ordinals: std.mem.take(mut s.ordinals)
+        outputs: std.mem.take(mut s.outputs)
+        words: std.mem.take(mut s.words)
+        previous: std.mem.take(mut s.previous)
+    }
+}
+
+/// Immutable descriptor snapshot paired with its backing payload bytes.
+@derive(Copy)
+pub struct DocSnapshot {
+    pub segments: [DocSegmentDesc]
+    pub objects: [DocObjectDesc]
+    pub payload: [u8]
+}
+
+// ---- text_content_sizer ----
+
+@derive(Copy, Eq, Show)
+pub enum SizerPhase {
+    Count
+    Segment
+    Object
+    Done
+    Limit
+}
+
+@derive(Copy, Eq, Show)
+pub enum SizerStatus {
+    Progress
+    Done
+    Limit
+}
+
+pub struct ContentSizer {
+    pub capacities: ContentCapacities
+    pub id_bytes: u64
+    pub text_bytes: u64
+    pub segment_index: u64
+    pub object_index: u64
+    pub obj_first: u64
+    pub obj_count: u64
+    pub phase: SizerPhase
+}
+
+pub fn ContentSizer.init() -> ContentSizer {
+    ContentSizer {
+        capacities: ContentCapacities.default()
+        id_bytes: 0u64
+        text_bytes: 0u64
+        segment_index: 0u64
+        object_index: 0u64
+        obj_first: 0u64
+        obj_count: 0u64
+        phase: .Count
+    }
+}
+
+priv fn sizer_charge(val: u64, n: u64) -> Option<u64> {
+    if n > DOC_MAX_BYTES - val { .None } else { .Some(val + n) }
+}
+
+pub fn ContentSizer.advance(
+    mut sz: ContentSizer,
+    segments: [DocSegmentDesc],
+    objects: [DocObjectDesc],
+    budget: u64,
+) -> SizerStatus {
+    let rem = budget
+    while rem > 0u64 {
+        rem -= 1u64
+        match sz.phase {
+            .Count => {
+                let n = segments.len()
+                if n > DOC_MAX_COUNT {
+                    sz.phase = .Limit
+                } else {
+                    sz.capacities.segments = n
+                    sz.capacities.ids = n
+                    sz.capacities.ordinals = n
+                    sz.capacities.outputs = n
+                    sz.phase = .Segment
+                }
+            }
+            .Segment => {
+                if sz.segment_index == segments.len() {
+                    sz.phase = .Done
+                    continue
+                }
+                let seg = segments[sz.segment_index]
+                let oc = seg.obj_count.to_u64()
+                if oc > DOC_MAX_COUNT - sz.capacities.objects {
+                    sz.phase = .Limit
+                    continue
+                }
+                let .Some(id1) = sizer_charge(sz.id_bytes, seg.id.len.to_u64()) else {
+                    sz.phase = .Limit
+                    continue
+                }
+                let .Some(tb1) = sizer_charge(sz.text_bytes, seg.text.len.to_u64()) else {
+                    sz.phase = .Limit
+                    continue
+                }
+                let .Some(tb2) = sizer_charge(tb1, seg.separator_after.len.to_u64()) else {
+                    sz.phase = .Limit
+                    continue
+                }
+                let .Some(p1) = checked_add_u64(sz.capacities.payload, seg.id.len.to_u64()) else {
+                    sz.phase = .Limit
+                    continue
+                }
+                let .Some(p2) = checked_add_u64(p1, seg.text.len.to_u64()) else {
+                    sz.phase = .Limit
+                    continue
+                }
+                let .Some(p3) = checked_add_u64(p2, seg.separator_after.len.to_u64()) else {
+                    sz.phase = .Limit
+                    continue
+                }
+                let tlen = seg.text.len.to_u64()
+                let .Some(w1) = checked_add_u64(sz.capacities.words, (tlen + 63u64) / 64u64) else {
+                    sz.phase = .Limit
+                    continue
+                }
+                let .Some(pr1) = checked_add_u64(sz.capacities.previous, (tlen + 255u64) / 256u64) else {
+                    sz.phase = .Limit
+                    continue
+                }
+                sz.id_bytes = id1
+                sz.text_bytes = tb2
+                sz.capacities.objects += oc
+                sz.capacities.payload = p3
+                sz.capacities.words = w1
+                sz.capacities.previous = pr1
+                sz.obj_first = seg.obj_first.to_u64()
+                sz.obj_count = oc
+                sz.object_index = 0u64
+                sz.phase = .Object
+            }
+            .Object => {
+                if sz.object_index == sz.obj_count {
+                    sz.segment_index += 1u64
+                    sz.phase = .Segment
+                    continue
+                }
+                let obj = objects[sz.obj_first + sz.object_index]
+                let alen = obj.alternative.len.to_u64()
+                let .Some(tb) = sizer_charge(sz.text_bytes, alen) else {
+                    sz.phase = .Limit
+                    continue
+                }
+                let .Some(p) = checked_add_u64(sz.capacities.payload, alen) else {
+                    sz.phase = .Limit
+                    continue
+                }
+                sz.text_bytes = tb
+                sz.capacities.payload = p
+                sz.object_index += 1u64
+            }
+            .Done | .Limit => { break }
+        }
+    }
+    match sz.phase {
+        .Done => .Done
+        .Limit => .Limit
+        _ => .Progress
+    }
+}
+
+pub fn ContentSizer.result(sz: ContentSizer) -> Option<ContentCapacities> {
+    if sz.phase == .Done { .Some(sz.capacities) } else { .None }
+}
+
+// ---- text_content_preflight ----
+
+@derive(Copy, Eq, Show)
+pub enum PreflightPhase {
+    Validate
+    Size
+    Done
+    Invalid
+    Limit
+    SizingLimit
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreflightStatus {
+    Progress
+    Done
+    Invalid
+    Limit
+    SizingLimit
+}
+
+pub struct ContentPreflight {
+    pub validator: DescriptorOrchestrator
+    pub sizer: ContentSizer
+    pub phase: PreflightPhase
+}
+
+pub fn ContentPreflight.init(
+    seg_count: u64,
+    id_cap: u64,
+    a_cap: u64,
+    b_cap: u64,
+) -> ContentPreflight fails { DocError } {
+    let v = DescriptorOrchestrator.init(seg_count, id_cap, a_cap, b_cap)?
+    ContentPreflight {
+        validator: v
+        sizer: ContentSizer.init()
+        phase: if seg_count > DOC_MAX_COUNT { .Limit } else { .Validate }
+    }
+}
+
+pub fn ContentPreflight.advance(
+    mut pf: ContentPreflight,
+    segments: [DocSegmentDesc],
+    objects: [DocObjectDesc],
+    payload: [u8],
+    mut id_scratch: [ByteSpan],
+    mut a_scratch: [u32],
+    mut b_scratch: [u32],
+    budget: u64,
+) -> PreflightStatus {
+    let rem = budget
+    while rem > 0u64 {
+        rem -= 1u64
+        match pf.phase {
+            .Validate => {
+                match pf.validator.advance(segments, objects, payload, mut id_scratch, mut a_scratch, mut b_scratch, 1u64) {
+                    .Progress => {}
+                    .Done => { pf.phase = .Size }
+                    .Invalid => { pf.phase = .Invalid }
+                    .Limit => { pf.phase = .Limit }
+                }
+            }
+            .Size => {
+                match pf.sizer.advance(segments, objects, 1u64) {
+                    .Progress => {}
+                    .Done => { pf.phase = .Done }
+                    .Limit => { pf.phase = .SizingLimit }
+                }
+            }
+            _ => { break }
+        }
+    }
+    match pf.phase {
+        .Validate | .Size => .Progress
+        .Done => .Done
+        .Invalid => .Invalid
+        .Limit => .Limit
+        .SizingLimit => .SizingLimit
+    }
+}
+
+pub fn ContentPreflight.result(pf: ContentPreflight) -> Option<ContentCapacities> {
+    if pf.phase == .Done { pf.sizer.result() } else { .None }
+}
+
+// ---- text_content_prepare ----
+
+@derive(Copy, Eq, Show)
+pub enum ContentPhase {
+    Descriptors
+    TableInit
+    Table
+    Done
+    Invalid
+    Limit
+    Scratch
+    InvalidUtf8
+    TableInvalid
+    TableLimit
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContentStatus {
+    Progress
+    Done
+    Invalid
+    Limit
+    Scratch
+    InvalidUtf8
+    TableInvalid
+    TableLimit
+}
+
+pub struct ContentPrepare {
+    pub descriptors: DescriptorPrepare
+    pub table: BoundaryTable
+    pub phase: ContentPhase
+}
+
+pub fn ContentPrepare.init(
+    in_seg_count: u64,
+    tid_cap: u64,
+    a_cap: u64,
+    b_cap: u64,
+) -> ContentPrepare {
+    let desc = DescriptorPrepare.init(in_seg_count, tid_cap, a_cap, b_cap)
+    let phase: ContentPhase = match desc.status() {
+        .Limit => .Limit
+        .Scratch => .Scratch
+        _ => .Descriptors
+    }
+    ContentPrepare {
+        descriptors: desc
+        table: BoundaryTable.init()
+        phase: phase
+    }
+}
+
+pub fn ContentPrepare.advance(
+    mut cp: ContentPrepare,
+    in_segments: [DocSegmentDesc],
+    in_objects: [DocObjectDesc],
+    in_payload: [u8],
+    mut tid_scratch: [ByteSpan],
+    mut a_scratch: [u32],
+    mut b_scratch: [u32],
+    mut storage: ContentStorage,
+    budget: u64,
+) -> ContentStatus {
+    let rem = budget
+    while rem > 0u64 {
+        rem -= 1u64
+        match cp.phase {
+            .Descriptors => {
+                match cp.descriptors.advance(
+                    in_segments,
+                    in_objects,
+                    in_payload,
+                    mut tid_scratch,
+                    mut a_scratch,
+                    mut b_scratch,
+                    mut storage.segments,
+                    mut storage.objects,
+                    mut storage.payload,
+                    mut storage.ids,
+                    mut storage.ordinals,
+                    1u64,
+                ) {
+                    .Progress => {}
+                    .Done => { cp.phase = .TableInit }
+                    .Invalid => { cp.phase = .Invalid }
+                    .Limit => { cp.phase = .Limit }
+                    .Scratch => { cp.phase = .Scratch }
+                }
+            }
+            .TableInit => {
+                cp.table = BoundaryTable.init()
+                cp.phase = .Table
+            }
+            .Table => {
+                match cp.table.advance(
+                    storage.segments.view_of(),
+                    storage.payload.view_of(),
+                    mut storage.outputs,
+                    mut storage.words,
+                    mut storage.previous,
+                    1u64,
+                ) {
+                    .Progress => {}
+                    .Done => { cp.phase = .Done }
+                    .Invalid => { cp.phase = .TableInvalid }
+                    .InvalidUtf8 => { cp.phase = .InvalidUtf8 }
+                    .Limit => { cp.phase = .TableLimit }
+                    .Scratch => { cp.phase = .Scratch }
+                }
+            }
+            _ => { break }
+        }
+    }
+    match cp.phase {
+        .Done => .Done
+        .Invalid => .Invalid
+        .Limit => .Limit
+        .Scratch => .Scratch
+        .InvalidUtf8 => .InvalidUtf8
+        .TableInvalid => .TableInvalid
+        .TableLimit => .TableLimit
+        _ => .Progress
+    }
+}

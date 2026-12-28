@@ -1,0 +1,936 @@
+// FX6a: the frame's effect plan (render/effect_plan.zig) is interpreted in order. No render graph and no walk of the effect records here: the plan
+// is checked, sized and ordered in portable Zig, and its refusals arrive before any step (`s->plan_refusal`).
+// Refused frames never touch the target; deferred uploads alone may commit to retain mip progress.
+// The context budget (shared by every window) is checked here: effects.zig holds the per-frame caps the plan applies.
+// The Vulkan backend keeps a Zig copy of the scratch and context-budget policy (gpu/fx6a_scratch.zig, device-free); the shared FX6a GPU tests
+// (gpu/fx6a_cases.zig) are the parity harness of the two copies: a rule changed here is changed there.
+enum { FX6A_FRAME_BYTES = 64*1024*1024, FX6A_CONTEXT_BYTES = 64*1024*1024 };
+typedef zr_mtl_args FX6aArgs;
+_Static_assert(sizeof(zr_mtl_effect) == 52, "FX6a effect mirror (render/ops.zig Effect)");
+_Static_assert(sizeof(FX6aArgs)==40, "FX6a Metal argument layout");
+_Static_assert(sizeof(zr_mtl_step) == 80, "effect plan step layout (render/effect_plan.zig Step)");
+#ifdef ZR_TEST_HOOKS
+// The layout of FX6aArgs, for the test that compares it field by field with gpu/shader_layout.zig's Fx6aArgs (the GLSL interface the
+// generated shaders read): the size, then each field's offset in declaration order (origin and dst are x, y pairs here).
+void zr_mtl_test_fx6a_args_layout(uint32_t out[11]) {
+    const uint32_t layout[11] = {
+        sizeof(FX6aArgs), offsetof(FX6aArgs, d), offsetof(FX6aArgs, radius), offsetof(FX6aArgs, sigma), offsetof(FX6aArgs, vertical),
+        offsetof(FX6aArgs, x), offsetof(FX6aArgs, y), offsetof(FX6aArgs, tint), offsetof(FX6aArgs, rgba), offsetof(FX6aArgs, dx), offsetof(FX6aArgs, dy),
+    };
+    memcpy(out, layout, sizeof layout);
+}
+#endif
+
+enum { FX6A_MAX_STEPS = 4096 };
+
+void zr_mtl_surface_effects(zr_mtl_surface *surface, const zr_mtl_effect *effects, uint32_t count, uint32_t pad,
+                            const zr_mtl_step *steps, uint32_t nsteps, uint32_t refusal, const zr_mtl_shade *shades, uint32_t nshades) {
+    ZrSurface *s = (__bridge ZrSurface *)surface;
+    if (!s) return;
+    s->effect_count = count;
+    s->effect_pad = pad;
+    if (count <= ZR_MTL_MAX_EFFECTS && count && effects) memcpy(s->effects, effects, count * sizeof *effects);
+    else if (count) s->effect_count = ZR_MTL_MAX_EFFECTS + 1; // malformed internal plan fails closed
+
+    s->plan_refusal = refusal;
+    s->nsteps = 0;
+    if (nsteps > 0) {
+        if (!steps || nsteps > FX6A_MAX_STEPS) {
+            s->effect_count = ZR_MTL_MAX_EFFECTS + 1;
+        } else {
+            if (nsteps > s->steps_cap) {
+                zr_mtl_step *grown = realloc(s->steps, (size_t)nsteps * sizeof *grown);
+                if (!grown) {
+                    s->effect_count = ZR_MTL_MAX_EFFECTS + 1;
+                } else {
+                    s->steps = grown;
+                    s->steps_cap = nsteps;
+                }
+            }
+            if (s->steps && s->steps_cap >= nsteps) {
+                memcpy(s->steps, steps, (size_t)nsteps * sizeof *steps);
+                s->nsteps = nsteps;
+            }
+        }
+    }
+
+    s->nshades = 0;
+    if (nshades > 0) {
+        if (!shades || nshades > ZR_MTL_MAX_SHADES) {
+            s->nshades = ZR_MTL_MAX_SHADES + 1; // fails closed in encode_fx6a
+        } else {
+            bool shades_ok = true;
+            for (uint32_t i = 0; i < nshades; i++) {
+                s->shades[i] = shades[i];
+                uint32_t words = shades[i].words;
+                if (words > 64u || (words > 0u && !shades[i].block)) {
+                    shades_ok = false;
+                    break;
+                }
+                if (words > 0u) {
+                    memcpy(s->shade_blocks[i], shades[i].block, (size_t)words * sizeof(uint32_t));
+                    s->shades[i].block = s->shade_blocks[i];
+                } else {
+                    s->shades[i].block = NULL;
+                }
+            }
+            s->nshades = shades_ok ? nshades : (ZR_MTL_MAX_SHADES + 1);
+        }
+    }
+}
+
+static id<MTLRenderPipelineState> build_replace_pipeline(ZrMtl *g, MTLPixelFormat fmt) {
+    os_unfair_lock_lock(&g->fx6a_lock);
+    id<MTLRenderPipelineState> existing = (fmt == MTLPixelFormatRGBA16Float) ? g->wide_replace : g->fx6a_replace;
+    if (existing) {
+        os_unfair_lock_unlock(&g->fx6a_lock);
+        return existing;
+    }
+    NSError *error = nil;
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    p.vertexFunction = [g->library newFunctionWithName:@"vs"];
+    p.fragmentFunction = ps_function_named(g->library, @"ps_replace", ZR_PS_GENERAL, &error);
+    MTLRenderPipelineColorAttachmentDescriptor *ca = p.colorAttachments[0];
+    ca.pixelFormat = fmt;
+    ca.blendingEnabled = YES;
+    ca.sourceRGBBlendFactor = MTLBlendFactorOne;
+    ca.sourceAlphaBlendFactor = MTLBlendFactorOne;
+    ca.destinationRGBBlendFactor = MTLBlendFactorOneMinusSource1Color;
+    ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSource1Alpha;
+    id<MTLRenderPipelineState> made = (p.vertexFunction && p.fragmentFunction)
+        ? [g->device newRenderPipelineStateWithDescriptor:p error:&error]
+        : nil;
+    if (fmt == MTLPixelFormatRGBA16Float) g->wide_replace = made;
+    else g->fx6a_replace = made;
+    os_unfair_lock_unlock(&g->fx6a_lock);
+    return made;
+}
+
+static bool fx6a_pipelines(ZrMtl *g) {
+    NSError *error = nil;
+    if (!g->fx6a_down) g->fx6a_down = [g->device newComputePipelineStateWithFunction:[g->library newFunctionWithName:@"fx6a_down"] error:&error];
+    if (!g->fx6a_gaussian) g->fx6a_gaussian = [g->device newComputePipelineStateWithFunction:[g->library newFunctionWithName:@"fx6a_gaussian"] error:&error];
+    if (!g->fx6a_copy) {
+        MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+        p.vertexFunction = [g->library newFunctionWithName:@"fx6a_vs"];
+        p.fragmentFunction = [g->library newFunctionWithName:@"fx6a_copy"];
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        g->fx6a_copy = [g->device newRenderPipelineStateWithDescriptor:p error:&error];
+    }
+    if (!g->fx6a_sampler) {
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.minFilter = MTLSamplerMinMagFilterLinear;
+        sd.magFilter = MTLSamplerMinMagFilterLinear;
+        sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        g->fx6a_sampler = [g->device newSamplerStateWithDescriptor:sd];
+    }
+    if (!g->fx6a_replace) (void)build_replace_pipeline(g, MTLPixelFormatBGRA8Unorm);
+    return g->fx6a_down && g->fx6a_gaussian && g->fx6a_copy && g->fx6a_sampler && g->fx6a_copy_sampler && g->fx6a_replace;
+}
+
+static void fx6a_release(ZrSurface *s, uint32_t slot, uint32_t index) {
+    if (!s->scratch[slot][index]) return;
+    s->scratch[slot][index] = nil;
+    s->scratch_bytes[slot] -= s->scratch_cost[slot][index];
+    atomic_fetch_sub(&s->c->fx6a_bytes, s->scratch_cost[slot][index]);
+    s->scratch_cost[slot][index] = 0;
+}
+
+// A window whose frames stop carrying effects (a modal or popover with a material closed) lets go of its whole FX6a scratch, the target-sized canvases
+// included, once a full ring of its frames carried none: FX6A_IDLE_FRAMES frames committed since its last effect frame, the ring's depth. Frames are
+// counted, not time (a window that goes idle before the ring is full lets go through `zr_mtl_surface_fx6a_idle` below). By then the slot of the last effect frame was acquired again, so that
+// frame completed; the check of `fx6a_busy` keeps the rule local (no slot whose FX6a frame is in flight is let go, the next frame without effects tries
+// again). An effect that comes back makes its set again once (the frames after it take it from their completed slots). The render thread of the
+// context, at the encode of a frame without effects; under `fx6a_lock` like the reclaim and the stats.
+enum { FX6A_IDLE_FRAMES = ZR_MTL_FRAMES };
+// Lets go of every slot's scratch of a surface none of whose FX6a frames is in flight (the caller checked `fx6a_busy`); true when something was held.
+static bool fx6a_let_go(ZrSurface *s) {
+    s->fx6a_idle = FX6A_IDLE_FRAMES + 1;
+    memset(s->keep_valid, 0, sizeof s->keep_valid); // the kept layers' textures go with the rest
+    bool held = false;
+    for (uint32_t j = 0; j < ZR_MTL_FRAMES && !held; j++)
+        for (uint32_t k = 0; k < ZR_MTL_INDICES && !held; k++) held = s->scratch[j][k] != nil;
+    if (!held) return false;
+    os_unfair_lock_lock(&s->c->fx6a_lock);
+    for (uint32_t j = 0; j < ZR_MTL_FRAMES; j++)
+        for (uint32_t k = 0; k < ZR_MTL_INDICES; k++) fx6a_release(s, j, k);
+    os_unfair_lock_unlock(&s->c->fx6a_lock);
+    return true;
+}
+static void fx6a_idle_frame(ZrSurface *s) {
+    if (s->fx6a_idle > FX6A_IDLE_FRAMES) return; // let go already (or nothing held): only a frame with effects fills the scratch again
+    if (s->fx6a_idle < FX6A_IDLE_FRAMES) s->fx6a_idle++;
+    if (s->fx6a_idle < FX6A_IDLE_FRAMES || atomic_load(&s->fx6a_busy)) return;
+    if (fx6a_let_go(s)) { atomic_fetch_add(&s->c->fx6a_released, 1); atomic_fetch_add(&s->fx6a_released, 1); }
+}
+
+// The window goes idle (docs/CONTRACT.md FX6a "Caps"): its display link stops as soon as nothing is dirty, so a modal removed without an exit costs it
+// ONE frame without effects, fewer than the ring above (counted in a real window, gui-tests/fx6a-idle.test.tsx). When the last frame committed carried
+// no effects (`fx6a_idle` 1..FX6A_IDLE_FRAMES), the scratch is let go now, on the owner thread under `fx6a_lock` as above. An FX6a frame still in flight
+// keeps it (never let go of what the GPU may read): `ready` is armed first and `fx6a_busy` read after, and the completion handler clears its bit before
+// it takes `ready` (both under @synchronized(s)), so either the handler sees `ready` and calls it, or this call sees no frame in flight and lets go.
+// Both may happen; a second call finds nothing held. The call `ready` schedules on the owner thread lets go then, unless a frame with effects came first.
+int zr_mtl_surface_fx6a_idle(zr_mtl_surface *surface, void (*ready)(void *), void *user) {
+    ZrSurface *s = (__bridge ZrSurface *)surface;
+    if (!s) return ZR_MTL_INVALID;
+    if (s->fx6a_idle == 0 || s->fx6a_idle > FX6A_IDLE_FRAMES) return ZR_MTL_OK; // the last frame shows effects (kept), or nothing is held
+    @synchronized(s) { s->fx6a_ready = ready; s->fx6a_ready_user = user; }
+    if (atomic_load(&s->fx6a_busy)) return ZR_MTL_BUSY;
+    @synchronized(s) { s->fx6a_ready = NULL; s->fx6a_ready_user = NULL; }
+    if (fx6a_let_go(s)) { atomic_fetch_add(&s->c->fx6a_released_idle, 1); atomic_fetch_add(&s->fx6a_released_idle, 1); }
+    return ZR_MTL_OK;
+}
+
+// A frame's completion handler: its FX6a slot is no longer in flight; the last one in flight calls an armed `ready` (zr_mtl_surface_fx6a_idle).
+static void fx6a_completed(ZrSurface *s, uint32_t slot) {
+    uint32_t was = atomic_fetch_and(&s->fx6a_busy, ~(1u<<slot));
+    if (was != (1u<<slot)) return;
+    @synchronized(s) {
+        void (*ready)(void *) = s->fx6a_ready;
+        void *user = s->fx6a_ready_user;
+        s->fx6a_ready = NULL;
+        s->fx6a_ready_user = NULL;
+        if (ready) ready(user);
+    }
+}
+
+// Whether (`slot`, `index`) holds a kept layer's result (`fx6a_keep_plan`): verticalOf(i) = 4 + 4i of a kept effect i, in the slot that drew it. A pinned
+// texture is never moved to another index or slot and never let go for the budget; only a frame that draws that layer again writes it.
+static inline bool fx6a_pinned(ZrSurface *s, uint32_t slot, uint32_t index) {
+    if (index == 0 || (index & 3) != 0) return false;
+    uint32_t i = index / 4 - 1;
+    return i < ZR_MTL_KEEP && s->keep_valid[i] && s->keep_slot[i] == slot;
+}
+
+// The scratch index marks of a slot's frame being encoded (`scratch_used`, one bit per index).
+static inline void fx6a_mark(ZrSurface *s, uint32_t slot, uint32_t index) { s->scratch_used[slot][index >> 6] |= 1ull << (index & 63); }
+static inline bool fx6a_marked(ZrSurface *s, uint32_t slot, uint32_t index) { return (s->scratch_used[slot][index >> 6] >> (index & 63)) & 1; }
+static inline void fx6a_unmark_all(ZrSurface *s, uint32_t slot) { memset(s->scratch_used[slot], 0, sizeof s->scratch_used[slot]); }
+
+// A texture of the shape a need asks for: the size, BGRA, and budgeted or not (the canvas is not).
+static inline bool fx6a_shape_is(id<MTLTexture> t, uint32_t w, uint32_t h, uint64_t cost, bool budgeted) {
+    return t && t.width == w && t.height == h && t.pixelFormat == MTLPixelFormatBGRA8Unorm && (cost != 0) == budgeted;
+}
+
+// Moves the texture at (`from_slot`, `from`) of `s` to (`to_slot`, `to`), its budget bytes with it (under `fx6a_lock`; the destination is empty).
+static id<MTLTexture> fx6a_move(ZrSurface *s, uint32_t from_slot, uint32_t from, uint32_t to_slot, uint32_t to) {
+    id<MTLTexture> t = s->scratch[from_slot][from];
+    uint64_t cost = s->scratch_cost[from_slot][from];
+    s->scratch[from_slot][from] = nil;
+    s->scratch_cost[from_slot][from] = 0;
+    s->scratch_bytes[from_slot] -= cost;
+    s->scratch[to_slot][to] = t;
+    s->scratch_cost[to_slot][to] = cost;
+    s->scratch_bytes[to_slot] += cost;
+    return t;
+}
+
+// Room for `need` more budgeted bytes under the context budget, before refusing: first this slot's textures the frame being encoded has not used (an
+// old plan's or size's), then whole slots of the context's surfaces whose frames completed (their textures are kept only to be reused), from the
+// surface holding the most, which pays for its share first. ZR_MTL_OK when the bytes fit. ZR_MTL_BUSY (`scratch_limit` 3) when they would fit once
+// frames in flight complete: back-pressure, the frame is drawn again later (a window at its next tick, `render_target` after waiting). ZR_MTL_LIMIT
+// (`scratch_limit` 2) otherwise, which a valid plan never reaches: a frame's own textures are within the per-frame budget, a third of the context's.
+static int fx6a_reclaim(ZrSurface *s, uint32_t slot, uint64_t need) {
+    ZrMtl *g = s->c;
+#define FX6A_FITS() (atomic_load(&g->fx6a_bytes) + need <= FX6A_CONTEXT_BYTES)
+    uint64_t held = 0;
+    os_unfair_lock_lock(&g->fx6a_lock);
+    for (uint32_t k = 1; k < ZR_MTL_INDICES && !FX6A_FITS(); k++)
+        if (!fx6a_marked(s, slot, k) && !fx6a_pinned(s, slot, k)) fx6a_release(s, slot, k);
+    while (!FX6A_FITS()) {
+        ZrSurface *best = nil;
+        uint32_t best_slot = 0;
+        uint64_t most = 0;
+        for (uint32_t i = 0; i < g->fx6a_nsurfaces; i++) {
+            ZrSurface *o = (__bridge ZrSurface *)g->fx6a_surfaces[i];
+            uint32_t busy = atomic_load(&o->fx6a_busy);
+            uint64_t total = 0, largest = 0;
+            uint32_t at = 0;
+            for (uint32_t j = 0; j < ZR_MTL_FRAMES; j++) {
+                total += o->scratch_bytes[j];
+                uint64_t free_bytes = o->scratch_bytes[j];
+                for (uint32_t i = 0; i < ZR_MTL_KEEP; i++)
+                    if (fx6a_pinned(o, j, 4 + 4 * i)) free_bytes -= o->scratch_cost[j][4 + 4 * i];
+                if ((o == s && j == slot) || (busy & (1u << j)) || free_bytes <= largest) continue;
+                largest = free_bytes;
+                at = j;
+            }
+            if (largest && total > most) {
+                most = total;
+                best = o;
+                best_slot = at;
+            }
+        }
+        if (!best) break;
+        // A kept layer's texture stays (its window's frames may publish it); a slot that holds nothing else ends the search.
+        bool released = false;
+        for (uint32_t k = 1; k < ZR_MTL_INDICES; k++)
+            if (best->scratch_cost[best_slot][k] && !fx6a_pinned(best, best_slot, k)) { fx6a_release(best, best_slot, k); released = true; }
+        if (!released) break;
+        g->fx6a_evictions++;
+    }
+    if (!FX6A_FITS())
+        for (uint32_t i = 0; i < g->fx6a_nsurfaces; i++) {
+            ZrSurface *o = (__bridge ZrSurface *)g->fx6a_surfaces[i];
+            uint32_t busy = atomic_load(&o->fx6a_busy);
+            for (uint32_t j = 0; j < ZR_MTL_FRAMES; j++)
+                if (busy & (1u << j)) held += o->scratch_bytes[j];
+        }
+    os_unfair_lock_unlock(&g->fx6a_lock);
+    if (FX6A_FITS()) return ZR_MTL_OK;
+    uint64_t now = atomic_load(&g->fx6a_bytes);
+    s->scratch_limit = held && now - MIN(held, now) + need <= FX6A_CONTEXT_BYTES ? 3 : 2;
+#undef FX6A_FITS
+    return s->scratch_limit == 3 ? ZR_MTL_BUSY : ZR_MTL_LIMIT;
+}
+
+// A held slot is free, not in flight. Reuse its memory only, NEVER its old pixels. `budgeted`: counts toward the retained context budget (every texture but
+// the canvas, which is target-sized like the drawable it is copied to). The pool (CE7-1, "a size-matched pool"): the index's own texture when it has the
+// shape; else a texture of the shape that the slot holds at an index this frame has not used yet, else one a completed slot of this surface holds (taken,
+// its bytes move with it); else a new texture. Textures a frame does not use stay in the pool until the budget needs them (`fx6a_reclaim`), so a row
+// list whose layer count changes from frame to frame keeps its textures, and a fixed plan allocates nothing after its first frame.
+static id<MTLTexture> fx6a_texture(ZrSurface *s, uint32_t slot, uint32_t index, uint32_t w, uint32_t h, bool budgeted, int *rc) {
+    ZrMtl *g = s->c;
+    if (index >= ZR_MTL_INDICES || w == 0 || h == 0 || w > 16384 || h > 16384) { *rc = ZR_MTL_INVALID; return nil; }
+#ifdef ZR_TEST_HOOKS
+    if (atomic_load(&g->img_fault) & 8) { atomic_fetch_and(&g->img_fault, ~(uint32_t)8); *rc = ZR_MTL_NO_MEMORY; return nil; }
+#endif
+    // Under `fx6a_lock` (a reclaim may let go of these slots): check reuse, release an old shape, or take from the pool.
+    os_unfair_lock_lock(&g->fx6a_lock);
+    if (index == 0) {
+        // Release stale-size unbudgeted canvases held by idle slots after a window resize.
+        uint32_t busy0 = atomic_load(&s->fx6a_busy);
+        for (uint32_t j = 0; j < ZR_MTL_FRAMES; j++) {
+            if (j == slot || (busy0 & (1u << j))) continue;
+            id<MTLTexture> stale = s->scratch[j][0];
+            if (stale && (stale.width != w || stale.height != h)) {
+                fx6a_release(s, j, 0);
+            }
+        }
+    }
+    if (fx6a_shape_is(s->scratch[slot][index], w, h, s->scratch_cost[slot][index], budgeted)) {
+        id<MTLTexture> keep = s->scratch[slot][index];
+        fx6a_mark(s, slot, index);
+        os_unfair_lock_unlock(&g->fx6a_lock);
+        return keep;
+    }
+    fx6a_release(s, slot, index); // a shape of an old plan or size
+    {
+        // This slot's unused indices first, then the completed slots of this surface.
+        uint32_t busy = atomic_load(&s->fx6a_busy);
+        id<MTLTexture> moved = nil;
+        for (uint32_t j = 0; j < ZR_MTL_FRAMES && !moved; j++) {
+            if (j != slot && (busy & (1u << j))) continue;
+            for (uint32_t k = 0; k < ZR_MTL_INDICES && !moved; k++) {
+                if (j == slot && (k == index || fx6a_marked(s, slot, k))) continue;
+                if (fx6a_pinned(s, j, k) || !fx6a_shape_is(s->scratch[j][k], w, h, s->scratch_cost[j][k], budgeted)) continue;
+                moved = fx6a_move(s, j, k, slot, index);
+            }
+        }
+        if (moved) fx6a_mark(s, slot, index);
+        os_unfair_lock_unlock(&g->fx6a_lock);
+        if (moved) {
+            atomic_fetch_add(&g->fx6a_taken, 1);
+            return moved;
+        }
+    }
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    uint64_t bytes=MAX((uint64_t)w*h*4,[g->device heapTextureSizeAndAlignWithDescriptor:d].size);
+    if (budgeted && atomic_load(&g->fx6a_bytes)+bytes>FX6A_CONTEXT_BYTES && (*rc=fx6a_reclaim(s,slot,bytes))!=ZR_MTL_OK) return nil;
+    profile_stage(&g->profile,P_UPLOAD);
+    id<MTLTexture> texture = [g->device newTextureWithDescriptor:d];
+    profile_stage(&g->profile,P_ENCODE);
+    if (!texture) { *rc = ZR_MTL_NO_MEMORY; return nil; }
+    atomic_fetch_add(&g->fx6a_allocations, 1);
+    atomic_fetch_add(&s->fx6a_allocations, 1);
+    bytes=MAX(bytes,texture.allocatedSize);
+    if (budgeted && atomic_load(&g->fx6a_bytes)+bytes>FX6A_CONTEXT_BYTES && (*rc=fx6a_reclaim(s,slot,bytes))!=ZR_MTL_OK) return nil;
+    os_unfair_lock_lock(&g->fx6a_lock);
+    fx6a_release(s, slot, index);
+    s->scratch[slot][index] = texture;
+    fx6a_mark(s, slot, index);
+    if (budgeted) {
+        s->scratch_cost[slot][index]=bytes;
+        s->scratch_bytes[slot] += bytes;
+        uint64_t now=atomic_fetch_add(&g->fx6a_bytes, bytes)+bytes;
+        if (now>g->fx6a_peak) g->fx6a_peak=now;
+    }
+    os_unfair_lock_unlock(&g->fx6a_lock);
+    return texture;
+}
+
+// Draws batches [first, end) into `target`. `*open` is the render pass the step before left open on the same target at the same origin (the caller
+// checks; a draw that clears never continues one): the batches go into it. Otherwise a pass is begun and left open in `*open` for the caller to end,
+// so consecutive draws into one target are one pass (`encode_fx6a`). On failure the pass is ended and `*open` cleared.
+static bool fx6a_draw(ZrSurface *s, id<MTLCommandBuffer> cb, uint32_t slot, id<MTLTexture> target, int32_t ox, int32_t oy,
+                     const zr_mtl_batch *batches, uint32_t first, uint32_t end, NSArray *pictures, bool clear, const float color[4],
+                     __strong id<MTLRenderCommandEncoder> *open) {
+    id<MTLRenderCommandEncoder> enc = *open;
+    if (!enc) {
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = target;
+    rp.colorAttachments[0].loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(color[0],color[1],color[2],color[3]);
+#ifdef ZR_TEST_HOOKS
+    if (atomic_load(&s->c->img_fault) & ZR_MTL_FAULT_RENDER_ENCODER) atomic_fetch_and(&s->c->img_fault, ~(uint32_t)ZR_MTL_FAULT_RENDER_ENCODER);
+    else
+#endif
+        enc = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!enc) return false;
+    [enc setViewport:(MTLViewport){0, 0, (double)target.width, (double)target.height, 0, 1}];
+    const float push[4] = {(float)target.width, (float)target.height, (float)ox, (float)oy};
+    uint32_t bi = s->slot_inst[slot];
+    [enc setVertexBuffer:s->instances[bi] offset:0 atIndex:0];
+    [enc setFragmentBuffer:s->instances[bi] offset:0 atIndex:0];
+    [enc setVertexBytes:push length:sizeof push atIndex:1];
+    [enc setFragmentBytes:push length:sizeof push atIndex:1];
+    [enc setFragmentTexture:s->c->atlas[0] atIndex:14];
+    [enc setFragmentTexture:s->c->atlas[1] atIndex:15];
+    [enc setFragmentSamplerState:s->c->fx6a_sampler atIndex:0];
+    *open = enc;
+    }
+    // The picture and the pipeline are bound when they change, as the plain encode binds them (the encoder keeps both between draws).
+    __unsafe_unretained id<MTLTexture> textures[ZR_MAX_LEVELS];
+    __unsafe_unretained id bound_picture = nil;
+    bool picture_bound = false;
+    __unsafe_unretained id<MTLRenderPipelineState> bound_pipeline = nil;
+    for (uint32_t b=first; b<end; b++) {
+        const zr_mtl_batch *x = &batches[b];
+        int64_t x0 = MAX((int64_t)x->x-ox,0), y0 = MAX((int64_t)x->y-oy,0);
+        int64_t x1 = MIN((int64_t)x->x+x->w-ox,(int64_t)target.width), y1 = MIN((int64_t)x->y+x->h-oy,(int64_t)target.height);
+        if (!x->count || x1<=x0 || y1<=y0) continue;
+        if (x->image && x->image > pictures.count) { [enc endEncoding]; *open = nil; return false; }
+        ZrTexture *p = x->image ? pictures[x->image-1] : nil;
+        if (x->image && ![p isKindOfClass:ZrTexture.class]) { [enc endEncoding]; *open = nil; return false; }
+        if (!picture_bound || p != bound_picture) {
+            for (uint32_t k=0;k<ZR_MAX_LEVELS;k++) textures[k] = p ? p->levels[MIN(k,p->valid-1)] : s->c->image_empty;
+            [enc setFragmentTextures:textures withRange:NSMakeRange(0, ZR_MAX_LEVELS)];
+            bound_picture = p;
+            picture_bound = true;
+        }
+        id<MTLRenderPipelineState> pipeline = pipeline_for(s->c, x->pclass, s->bound == nil || atomic_load_explicit(&s->committed, memory_order_relaxed) > 0);
+        if (!pipeline) { [enc endEncoding]; *open = nil; return false; }
+        if (pipeline != bound_pipeline) {
+            [enc setRenderPipelineState:pipeline];
+            bound_pipeline = pipeline;
+        }
+        [enc setScissorRect:(MTLScissorRect){(NSUInteger)x0,(NSUInteger)y0,(NSUInteger)(x1-x0),(NSUInteger)(y1-y0)}];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:x->count baseInstance:x->first];
+    }
+    return true;
+}
+
+// CE3 shade (`ZR_MTL_STEP_SHADE`): the program's fragment over the backdrop `source`, into `target` (the layer, cleared to transparent first). The vertex
+// stage (`effect_vs`) reads its push block at vertex buffer 0 (frame, origin, size, local: the layer's size in points, so the quad covers the target,
+// and the layer's origin relative to the owner's box). The fragment bindings are the interface the validator checked: the builtins at buffer 0 (std140,
+// 48 bytes: zr_size (the box), zr_scale, zr_time, zr_origin, zr_target, zr_layer),
+// the block at buffer 1, the backdrop at texture 0 and its sampler at sampler 0. zr_origin is the layer's origin in the backdrop (`ox`, `oy`, device
+// pixels), zr_target the backdrop's size. A shade whose program has no pipeline is cleared and drawn nothing (its owner then reads as plain).
+// CE6-2: `content` (the step's `end`, a group's source; nil for a shade with no content) is set 1 binding 1 of the program: texture 1 and its sampler
+// at sampler 1 (spirv-cross `--msl-decoration-binding` keeps the binding as the index; `effect_program_gpu_test.zig` checks it by reflection). The
+// content texture is the target's size: the program reads it at `(p - zr_layer.xy) / zr_layer.zw`.
+// CE8a: `blur` (the step's `image`, the blurred backdrop, a layer-sized texture; nil = none) is set binding 2 and sampler 2 (`zr_backdropBlur`).
+// CE8b: a group's pass with the content blur names its blurred content the same way, at binding `blur_slot` 3 (`zr_contentBlur`, sampler 3).
+// A step whose source is its target reads no backdrop: the program draws its `w` x `h` box over what the target holds, at (`ox`, `oy`).
+static bool fx6a_shade(ZrSurface *s, id<MTLCommandBuffer> cb, id<MTLTexture> source, id<MTLTexture> content, id<MTLTexture> blur, uint32_t blur_slot, id<MTLTexture> target, const zr_mtl_shade *shade, uint32_t w, uint32_t h, int32_t ox, int32_t oy, id<MTLTexture> image0, id<MTLTexture> image1) {
+    ZrMtl *g = s->c;
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    const bool direct = source == target;
+    rp.colorAttachments[0].texture = target;
+    rp.colorAttachments[0].loadAction = direct ? MTLLoadActionLoad : MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!enc) return false;
+    id<MTLRenderPipelineState> pipeline = (__bridge id<MTLRenderPipelineState>)shade->pipeline;
+    if (pipeline) {
+        float scale = shade->scale > 0 ? shade->scale : 1;
+        float frame[2] = {(float)target.width / scale, (float)target.height / scale};
+        float size[2] = {direct ? (float)w / scale : frame[0], direct ? (float)h / scale : frame[1]};
+        // frame, origin, size, local (the layer's origin relative to the box); zr_size is the box, zr_layer its layer (interface version 2)
+        float push[8] = {frame[0], frame[1], direct ? (float)ox / scale : 0, direct ? (float)oy / scale : 0, size[0], size[1], shade->local[0], shade->local[1]};
+        float builtins[12] = {shade->box[0], shade->box[1], scale, shade->time, (float)ox, (float)oy, (float)source.width, (float)source.height,
+                              shade->local[0], shade->local[1], size[0], size[1]}; // zr_size, zr_scale, zr_time, zr_origin, zr_target, zr_layer
+        [enc setRenderPipelineState:pipeline];
+        [enc setViewport:(MTLViewport){0, 0, (double)target.width, (double)target.height, 0, 1}];
+        [enc setVertexBytes:push length:sizeof push atIndex:0];
+        [enc setFragmentBytes:builtins length:sizeof builtins atIndex:0];
+        if (shade->words && shade->block) [enc setFragmentBytes:shade->block length:(NSUInteger)shade->words * 4 atIndex:1];
+        if (!direct) [enc setFragmentTexture:source atIndex:0]; // a pass never samples what it draws into
+        [enc setFragmentSamplerState:g->fx6a_sampler atIndex:0];
+        if (content) {
+            [enc setFragmentTexture:content atIndex:1];
+            [enc setFragmentSamplerState:g->fx6a_sampler atIndex:1];
+        }
+        if (blur) {
+            [enc setFragmentTexture:blur atIndex:blur_slot];
+            [enc setFragmentSamplerState:g->fx6a_sampler atIndex:blur_slot];
+        }
+        // CE8c: the picture inputs at binding 4 and 5 (`zr_image0(uv)`, `zr_image1(uv)`), linear and clamped (`fx6a_sampler`).
+        if (image0) {
+            [enc setFragmentTexture:image0 atIndex:4];
+            [enc setFragmentSamplerState:g->fx6a_sampler atIndex:4];
+        }
+        if (image1) {
+            [enc setFragmentTexture:image1 atIndex:5];
+            [enc setFragmentSamplerState:g->fx6a_sampler atIndex:5];
+        }
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    }
+    [enc endEncoding];
+    return true;
+}
+
+// `w` x `h` threads (the part of `target` written).
+static bool fx6a_compute(ZrMtl *g, id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pipeline, id<MTLTexture> source, id<MTLTexture> target, FX6aArgs args, uint32_t w, uint32_t h) {
+    (void)g; // only fault injection needs the shared context
+    if (source == target || !w || !h) return false;
+    id<MTLComputeCommandEncoder> enc = nil;
+#ifdef ZR_TEST_HOOKS
+    if (atomic_load(&g->img_fault) & ZR_MTL_FAULT_COMPUTE_ENCODER) atomic_fetch_and(&g->img_fault, ~(uint32_t)ZR_MTL_FAULT_COMPUTE_ENCODER);
+    else
+#endif
+        enc = [cb computeCommandEncoder];
+    if (!enc) return false;
+    [enc setComputePipelineState:pipeline];
+    [enc setTexture:target atIndex:0]; [enc setTexture:source atIndex:1];
+    [enc setBytes:&args length:sizeof args atIndex:0];
+    [enc dispatchThreads:MTLSizeMake(w,h,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+    [enc endEncoding];
+    return true;
+}
+
+// Retained backdrop layers. A material (kind 1) or a shade (kind 2) reads the canvas as the batches before it drew it, and its passes (the blur kernels, the
+// program) are a function of that and of its own record: the effect, the shade's program, block and parameters, the target's size and clear colour, the
+// glyph atlases, the pictures those batches sample, and what the layers before it published. When all of it is the frame's that drew the layer, the
+// layer's result, kept in the scratch texture that frame wrote (pinned in its slot: `fx6a_pinned`), is published again and its passes are skipped; the
+// canvas draws around it then join into one pass. Only the leading layers of a frame that read the canvas itself (groups may stand between them; not nested in a layer's source,
+// no picture input) are kept: a later one's canvas holds the earlier composites, which repeat exactly when the earlier layers repeat. Every input is
+// compared, nothing is declared, so a frame that changes anything a layer reads draws it.
+typedef struct { const void *picture; uint32_t gen; uint16_t have, synthetic; } FX6aPicture;
+_Static_assert(sizeof(FX6aPicture) == 16, "FX6a kept picture identity");
+
+// A group of batches drawn aside and put back (an opacity, a mask, an edge that fades): it reads its own batches and nothing of the canvas.
+// One with a program is none: the program may read the canvas and the time.
+static bool fx6a_group(const zr_mtl_effect *e) { return e->kind == 0 || (e->kind == 3 && e->shade == UINT32_MAX); }
+
+static bool fx6a_keep_kind(ZrSurface *s, const zr_mtl_effect *e) {
+    if (e->kind == 1) return true;
+    if (e->kind != 2 || e->shade >= s->nshades) return false;
+    const zr_mtl_shade *sh = &s->shades[e->shade];
+    return !sh->images[0] && !sh->images[1] && sh->words <= 64 && (sh->words == 0 || sh->block);
+}
+
+static bool fx6a_same_shade(const zr_mtl_shade *kept, const uint32_t *kept_block, const zr_mtl_shade *now) {
+    return kept->pipeline == now->pipeline && kept->words == now->words && kept->scale == now->scale && kept->time == now->time &&
+           kept->local[0] == now->local[0] && kept->local[1] == now->local[1] && kept->box[0] == now->box[0] && kept->box[1] == now->box[1] &&
+           (kept->words == 0 || !memcmp(kept_block, now->block, (size_t)kept->words * 4));
+}
+
+// The pictures' identity of batch `b`: the texture object and the levels it has made (a level made later changes what a batch samples); a picture an
+// effect publishes in this frame is that layer's, compared through the layer.
+static FX6aPicture fx6a_picture_of(ZrSurface *s, const zr_mtl_batch *x, NSArray *pictures) {
+    uint32_t image = x->image;
+    if (!image) return (FX6aPicture){ 0 };
+    for (uint32_t j = 0; j < s->effect_count; j++) if (s->effects[j].image == image) return (FX6aPicture){ .synthetic = 1 };
+    id p = image <= pictures.count ? pictures[image - 1] : nil;
+    if (![p isKindOfClass:ZrTexture.class]) return (FX6aPicture){ .synthetic = 2 };
+    return (FX6aPicture){ .picture = (__bridge const void *)p, .gen = ((ZrTexture *)p)->gen, .have = (uint16_t)((ZrTexture *)p)->valid, .synthetic = 0 };
+}
+
+// Decides which layers of the frame publish their kept result (the returned bits) and records this frame's inputs for the next frame. `*eligible` gets
+// the layers this frame keeps: a reused one stays pinned where it is, the others are pinned in this frame's slot once their passes are encoded
+// (`fx6a_keep_commit`). Called before the steps, after the pictures are resolved; `instances` holds the frame's CPU-side instances.
+static uint32_t fx6a_keep_plan(ZrSurface *s, uint32_t tw, uint32_t th, const zr_mtl_batch *batches, uint32_t nbatches, const void *instances,
+                               uint32_t count, NSArray *pictures, const float clear[4], uint32_t *eligible) {
+    ZrMtl *g = s->c;
+    const size_t stride = g->stride;
+    // Read the caller's CPU-cached `instances` rather than `s->instances[slot].contents`: the slot MTLBuffer is
+    // MTLResourceCPUCacheModeWriteCombined, so CPU readback from it is uncached/slow.
+    const uint8_t *inst = (const uint8_t *)instances;
+    uint32_t keep = 0, groups = 0, end = 0, open_end = 0;
+    for (uint32_t i = 0; i < s->effect_count && i < ZR_MTL_KEEP; i++) {
+        const zr_mtl_effect *e = &s->effects[i];
+        if (e->first < open_end || e->first > nbatches) break; // nested in a layer's source: the run ends
+        if (fx6a_group(e)) { groups |= 1u << i; open_end = e->end; continue; }
+        if (!fx6a_keep_kind(s, e)) break;
+        keep |= 1u << i;
+        end = e->first;
+    }
+    *eligible = keep;
+    // The instances the batches below the last kept layer draw: every row a draw reads (its clip chain, its extension rows, a mask) was appended before
+    // it or inside its batch, so the rows up to the end of the last of those batches.
+    uint32_t rows = 0;
+    for (uint32_t b = 0; b < end; b++) rows = MAX(rows, batches[b].first + batches[b].count);
+    if (rows > count) rows = count;
+    const uint64_t atlas = atomic_load(&g->atlas_gen);
+    bool same = keep && s->keep_w == tw && s->keep_h == th && !memcmp(s->keep_clear, clear, sizeof s->keep_clear);
+    const bool atlas_changed = s->keep_atlas_gen != atlas;
+    // The kept prefix: the batches, their pictures, then the instance rows.
+    const zr_mtl_batch *kb = (const zr_mtl_batch *)s->keep_prefix;
+    const FX6aPicture *kp = s->keep_prefix ? (const FX6aPicture *)(s->keep_prefix + (size_t)s->keep_nbatches * sizeof *batches) : NULL;
+    const uint8_t *ki = s->keep_prefix ? s->keep_prefix + (size_t)s->keep_nbatches * (sizeof *batches + sizeof(FX6aPicture)) : NULL;
+    uint32_t reuse = 0, checked_batches = 0, checked_rows = 0;
+    for (uint32_t i = 0; same && i < ZR_MTL_KEEP && (((keep | groups) >> i) & 1); i++) {
+        const zr_mtl_effect *e = &s->effects[i];
+        // A group is drawn every frame. The layers after it see what they saw when its record repeats: its batches are among those compared below.
+        if ((groups >> i) & 1) {
+            if (i >= s->keep_count || memcmp(&s->keep_effects[i], e, sizeof *e)) break;
+            continue;
+        }
+        if (!s->keep_valid[i] || i >= s->keep_count || memcmp(&s->keep_effects[i], e, sizeof *e)) break;
+        if (e->kind == 2 && !fx6a_same_shade(&s->keep_shades[i], s->keep_blocks[i], &s->shades[e->shade])) break;
+        if (!s->scratch[s->keep_slot[i]][4 + 4 * i]) break;
+        // The batches and rows below this layer that the layers before it did not compare.
+        uint32_t layer_rows = 0;
+        for (uint32_t b = 0; b < e->first; b++) layer_rows = MAX(layer_rows, batches[b].first + batches[b].count);
+        if (layer_rows > count || e->first > s->keep_nbatches || layer_rows > s->keep_ninstances) break;
+        if (e->first > checked_batches) {
+            if (atlas_changed) {
+                bool uses_atlas = false;
+                for (uint32_t b = checked_batches; b < e->first; b++) {
+                    if (!(batches[b].pclass & 0x80000000u) || (batches[b].pclass & 16u)) {
+                        uses_atlas = true;
+                        break;
+                    }
+                }
+                if (uses_atlas) break;
+            }
+            if (memcmp(kb + checked_batches, batches + checked_batches, (size_t)(e->first - checked_batches) * sizeof *batches)) break;
+            bool pictures_same = true;
+            for (uint32_t b = checked_batches; b < e->first && pictures_same; b++) {
+                FX6aPicture now = fx6a_picture_of(s, &batches[b], pictures);
+                pictures_same = !memcmp(&now, &kp[b], sizeof now);
+            }
+            if (!pictures_same) break;
+            checked_batches = e->first;
+        }
+        if (layer_rows > checked_rows) {
+            if (memcmp(ki + (size_t)checked_rows * stride, inst + (size_t)checked_rows * stride, (size_t)(layer_rows - checked_rows) * stride)) break;
+            checked_rows = layer_rows;
+        }
+        reuse |= 1u << i;
+    }
+    // This frame's inputs, for the next frame. A layer reused here was drawn from the same inputs, so the record stays true of its kept texture.
+    if (reuse != keep) {
+        size_t bytes = (size_t)end * (sizeof *batches + sizeof(FX6aPicture)) + (size_t)rows * stride;
+        if (bytes > s->keep_prefix_cap) {
+            uint8_t *grown = realloc(s->keep_prefix, bytes);
+            if (!grown) { keep = 0; reuse = 0; *eligible = 0; end = 0; rows = 0; }
+            else { s->keep_prefix = grown; s->keep_prefix_cap = bytes; }
+        }
+        if (keep) {
+            if (end) {
+                memcpy(s->keep_prefix, batches, (size_t)end * sizeof *batches);
+                FX6aPicture *pp = (FX6aPicture *)(s->keep_prefix + (size_t)end * sizeof *batches);
+                for (uint32_t b = 0; b < end; b++) pp[b] = fx6a_picture_of(s, &batches[b], pictures);
+            }
+            if (rows) memcpy(s->keep_prefix + (size_t)end * (sizeof *batches + sizeof(FX6aPicture)), inst, (size_t)rows * stride);
+        }
+        s->keep_nbatches = end;
+        s->keep_ninstances = rows;
+        s->keep_w = tw;
+        s->keep_h = th;
+        memcpy(s->keep_clear, clear, sizeof s->keep_clear);
+        s->keep_atlas_gen = atlas;
+        s->keep_count = MIN(s->effect_count, ZR_MTL_KEEP);
+        for (uint32_t i = 0; i < s->keep_count; i++) {
+            s->keep_effects[i] = s->effects[i];
+            if ((keep >> i) & 1 && s->effects[i].kind == 2) {
+                const zr_mtl_shade *sh = &s->shades[s->effects[i].shade];
+                s->keep_shades[i] = *sh;
+                if (sh->words) memcpy(s->keep_blocks[i], sh->block, (size_t)sh->words * 4);
+            }
+        }
+    }
+    // The layers drawn this frame are not kept until their passes are encoded: their old texture is no longer pinned (the pool may give it out).
+    os_unfair_lock_lock(&g->fx6a_lock);
+    for (uint32_t i = 0; i < ZR_MTL_KEEP; i++) if (!((reuse >> i) & 1)) s->keep_valid[i] = false;
+    os_unfair_lock_unlock(&g->fx6a_lock);
+    if (reuse) atomic_fetch_add(&g->fx6a_kept, (uint64_t)__builtin_popcount(reuse));
+    return reuse;
+}
+
+// The frame's passes are encoded: the layers it drew and keeps are pinned in its slot (after the slot is marked in flight, so a reclaim never sees the
+// texture unpinned and free).
+static void fx6a_keep_commit(ZrSurface *s, uint32_t slot, uint32_t eligible, uint32_t reuse) {
+    os_unfair_lock_lock(&s->c->fx6a_lock);
+    for (uint32_t i = 0; i < ZR_MTL_KEEP; i++)
+        if (((eligible & ~reuse) >> i) & 1 && s->scratch[slot][4 + 4 * i]) { s->keep_valid[i] = true; s->keep_slot[i] = slot; }
+    os_unfair_lock_unlock(&s->c->fx6a_lock);
+}
+
+// The steps of the frame, in order (render/effect_plan.zig): `need` allocates a scratch texture (the canvas is the target's padded size), `draw`
+// draws a batch range into one (the canvas clears to the frame's colour, a layer to transparent), `kernel` runs a compute pass, `publish` makes a
+// layer's result a picture for the batches after it, and `present` composites the canvas into the drawable. Each encoder is ended before the next
+// step reads what it wrote, as the walk ended them.
+static id<MTLCommandBuffer> encode_fx6a(ZrSurface *s, uint32_t slot, id<MTLTexture> target, uint32_t tw, uint32_t th, const void *instances,
+                                      uint32_t count, const zr_mtl_batch *batches, uint32_t nbatches, const zr_mtl_image *images,
+                                      uint32_t nimages, const float clear[4], char *err, size_t err_cap, int *rc) {
+    ZrMtl *g = s->c;
+    id<MTLCommandBuffer> cb = nil;
+    NSArray<ZrChange *> *changes = nil;
+    NSMutableArray *pictures = nil;
+    NSString *failure = @"FX6a invalid ordered effect plan";
+    id<MTLRenderCommandEncoder> open = nil; // the draw pass left open for the next draw into the same target (`fx6a_draw`)
+    uint32_t open_target = 0, eligible = 0, reuse = 0;
+    int32_t open_x = 0, open_y = 0;
+    const float zero[4]={0,0,0,0};
+    *rc = ZR_MTL_FRAME;
+    s->scratch_limit=0;
+    s->fx6a_idle=0; // a frame with effects: the window's scratch is in use again (`fx6a_idle_frame`)
+    if (s->effect_count > ZR_MTL_MAX_EFFECTS || s->effect_pad != 208 || s->nshades > ZR_MTL_MAX_SHADES) goto failed;
+    // The plan's refusals, with the statuses the walk returned for them (the same texts). A refused plan has no steps: this comes first.
+    switch (s->plan_refusal) {
+        case ZR_MTL_PLAN_NONE: break;
+        case ZR_MTL_PLAN_KERNEL: *rc=ZR_MTL_LIMIT; failure=@"FX6a source/sigma/kernel limit"; goto failed;
+        case ZR_MTL_PLAN_SCRATCH: *rc=ZR_MTL_LIMIT; failure=@"FX6a per-frame scratch limit"; goto failed;
+        case ZR_MTL_PLAN_SAMPLES: *rc=ZR_MTL_LIMIT; failure=@"FX6a kernel sample limit"; goto failed;
+        default: goto failed;
+    }
+    if (s->effect_count && !s->nsteps) goto failed; // a plan with layers and no steps is malformed
+    failure=@"FX6a pipeline unavailable";
+    if (!fx6a_pipelines(g)) goto failed;
+    failure=@"FX6a command buffer unavailable";
+    cb = [g->queue commandBuffer];
+    if (!cb) goto failed;
+    failure=@"FX6a missing or deferred image source";
+    // CE8c: a shade's image index names one of the frame's pictures (a bad one fails the frame before any picture is made).
+    for (uint32_t k=0;k<s->nshades;k++) for (uint32_t j=0;j<2;j++) if (s->shades[k].images[j] > nimages) goto failed;
+    pictures = [resolve_pictures(g,cb,batches,nbatches,images,nimages,s->shades,s->nshades,&changes) mutableCopy];
+    if (!pictures && nimages) {
+        // Nil means that no batch asked for a picture, not a failure: every effect of the frame is hidden and its batch was culled. Their steps
+        // still publish into this list.
+        pictures = [NSMutableArray arrayWithCapacity:nimages];
+        for (uint32_t i=0;i<nimages;i++) [pictures addObject:NSNull.null];
+    }
+    // Only nonempty batches sample images; missing real inputs still refuse the whole frame.
+    uint32_t deferred=0;
+    for (uint32_t b=0;b<nbatches;b++) {
+        uint32_t image=batches[b].image;
+        if (!image || !batches[b].count) continue;
+        bool synthetic=false;
+        for (uint32_t j=0;j<s->effect_count;j++) if (s->effects[j].image==image) synthetic=true;
+        if (synthetic) continue;
+        id picture=pictures[image-1];
+        if (picture == kDeferredPicture || [picture isKindOfClass:NSNumber.class]) { deferred++; continue; }
+        if (![picture isKindOfClass:ZrTexture.class]) goto failed;
+    }
+    // CE8c: a shade's picture inputs are needed whole: one still waiting for the upload budget defers the frame (BUSY); one that could not be made
+    // refuses the frame (the shade has no texture to read, as a batch with no picture would draw it wrong).
+    for (uint32_t k=0;k<s->nshades;k++) for (uint32_t j=0;j<2;j++) {
+        uint32_t image=s->shades[k].images[j];
+        if (!image) continue;
+        id picture=pictures[image-1];
+        if (picture == kDeferredPicture || [picture isKindOfClass:NSNumber.class]) { deferred++; continue; }
+        if (![picture isKindOfClass:ZrTexture.class]) goto failed;
+    }
+    if (deferred) {
+        // Budget-limited upload preflight only: no target/draw work and no synchronous CPU wait.
+        // Serial MTLCommandQueue orders mip uploads before the next frame; track failures asynchronously.
+        profile_end(s->profile, g->profile.stage, 0, g->profile.start);
+        {
+            NSArray<NSNumber *> *filled = copy_change_keys(changes);
+            dispatch_group_t group = g->cb_group;
+            dispatch_group_enter(group);
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                if (done.status == MTLCommandBufferStatusError) {
+                    if (filled) {
+                        [g->drop_lock lock];
+                        [g->drop_keys addObjectsFromArray:filled];
+                        atomic_store_explicit(&g->has_pic_work, 1u, memory_order_release);
+                        [g->drop_lock unlock];
+                    }
+                    atomic_fetch_add(&g->img_frame_failures, 1);
+                }
+                dispatch_group_leave(group);
+            }];
+        }
+        [cb commit];
+        atomic_store(&g->img_last_deferred, deferred);
+        *rc = ZR_MTL_BUSY;
+        set_err(err, err_cap, failure);
+        dispatch_semaphore_signal(s->slots);
+        return nil;
+    }
+    if (s->gate) [cb encodeWaitForEvent:s->gate value:1];
+    fx6a_unmark_all(s,slot);
+    reuse = fx6a_keep_plan(s,tw,th,batches,nbatches,instances,count,pictures,clear,&eligible);
+    bool steps_ok = true;
+    @try {
+        for (uint32_t k = 0; k < s->nsteps; k++) {
+            const zr_mtl_step *st = &s->steps[k];
+            // Every scratch index a step names is inside the table (the plan's are; a bad one fails the frame before any texture is touched).
+            if (st->target >= ZR_MTL_INDICES || st->source >= ZR_MTL_INDICES) { *rc = ZR_MTL_INVALID; steps_ok = false; break; }
+            // A kept layer's steps (its textures, kernels, shade) are skipped; its publish names the kept texture.
+            const uint32_t owner = st->target ? (st->target - 1) / 4 : ZR_MTL_KEEP;
+            const bool kept = owner < ZR_MTL_KEEP && ((reuse >> owner) & 1) && st->kind != ZR_MTL_STEP_DRAW && st->kind != ZR_MTL_STEP_PRESENT;
+            if (kept && st->kind != ZR_MTL_STEP_PUBLISH) continue;
+            // A pass the step does not continue ends the open draw (any step that reads what it drew, or another target).
+            if (open && !(st->kind == ZR_MTL_STEP_DRAW && !(st->flag & 1) && st->target == open_target && st->args.x == open_x && st->args.y == open_y) &&
+                st->kind != ZR_MTL_STEP_NEED && st->kind != ZR_MTL_STEP_PUBLISH) {
+                [open endEncoding];
+                open = nil;
+            }
+            switch (st->kind) {
+                case ZR_MTL_STEP_NEED: {
+                    failure = @"FX6a retained context scratch limit";
+                    uint32_t w = st->target == 0 ? tw : st->w;
+                    uint32_t h = st->target == 0 ? th : st->h;
+                    if (w == 0 || h == 0 || w > 16384 || h > 16384) { *rc = ZR_MTL_INVALID; failure = @"FX6a invalid texture size"; steps_ok = false; break; }
+                    if (!fx6a_texture(s, slot, st->target, w, h, st->flag != 0, rc)) { steps_ok = false; break; }
+                    break;
+                }
+                case ZR_MTL_STEP_DRAW: {
+                    // flag bit 1: the composite (the canvas's last draw, before present); bit 0: clear the target first.
+                    failure = (st->flag & 2) ? @"FX6a final render/composite encoder unavailable" : @"FX6a render encoder unavailable";
+                    id<MTLTexture> dst = s->scratch[slot][st->target];
+                    if (!dst || st->first > st->end || st->end > nbatches) { *rc = ZR_MTL_INVALID; failure = @"FX6a invalid draw step"; steps_ok = false; break; }
+                    if (!fx6a_draw(s, cb, slot, dst, st->args.x, st->args.y, batches, st->first, st->end, pictures, (st->flag & 1) != 0, st->target == 0 ? clear : zero, &open)) { steps_ok = false; break; }
+                    open_target = st->target; open_x = st->args.x; open_y = st->args.y;
+                    break;
+                }
+                case ZR_MTL_STEP_KERNEL: {
+                    failure = @"FX6a compute encoder unavailable";
+                    id<MTLTexture> src_tex = s->scratch[slot][st->source];
+                    id<MTLTexture> dst_tex = s->scratch[slot][st->target];
+                    if (!src_tex || !dst_tex || st->w == 0 || st->h == 0) { *rc = ZR_MTL_INVALID; failure = @"FX6a invalid kernel textures"; steps_ok = false; break; }
+                    if (st->op == ZR_MTL_PASS_DOWN) {
+                        if (st->args.d == 0 || st->args.d > 64) { *rc = ZR_MTL_INVALID; failure = @"FX6a invalid downsample factor"; steps_ok = false; break; }
+                    } else if (st->op == ZR_MTL_PASS_GAUSSIAN) {
+                        if (st->args.radius > 64 || (st->args.radius > 0 && (!isfinite(st->args.sigma) || st->args.sigma <= 0.0f))) { *rc = ZR_MTL_INVALID; failure = @"FX6a invalid gaussian kernel"; steps_ok = false; break; }
+                    } else {
+                        *rc = ZR_MTL_INVALID; failure = @"FX6a unknown kernel op"; steps_ok = false; break;
+                    }
+                    id<MTLComputePipelineState> pipeline = st->op == ZR_MTL_PASS_DOWN ? g->fx6a_down : g->fx6a_gaussian;
+                    if (!fx6a_compute(g, cb, pipeline, src_tex, dst_tex, st->args, st->w, st->h)) { steps_ok = false; break; }
+                    break;
+                }
+                case ZR_MTL_STEP_PUBLISH: {
+                    if (st->image == 0 || st->image > pictures.count) { *rc = ZR_MTL_INVALID; failure = @"FX6a publish image index out of bounds"; steps_ok = false; break; }
+                    id<MTLTexture> pub_tex = kept ? s->scratch[s->keep_slot[owner]][st->target] : s->scratch[slot][st->target];
+                    if (!pub_tex) { *rc = ZR_MTL_INVALID; failure = @"FX6a publish texture missing"; steps_ok = false; break; }
+                    ZrTexture *result = [ZrTexture new];
+                    result->levels[0] = pub_tex; result->have = result->valid = result->total = 1; result->w = st->w; result->h = st->h;
+                    pictures[st->image - 1] = result;
+                    break;
+                }
+                case ZR_MTL_STEP_SHADE: {
+                    failure = @"FX6a shade encoder unavailable";
+                    if (st->first >= s->nshades) { *rc = ZR_MTL_INVALID; steps_ok = false; break; }
+                    if (st->end >= ZR_MTL_INDICES || (st->end && (st->end == st->target || st->end == st->source))) { *rc = ZR_MTL_INVALID; steps_ok = false; break; }
+                    if (st->image >= ZR_MTL_INDICES || (st->image && (st->image == st->target || st->image == st->source || st->image == st->end))) { *rc = ZR_MTL_INVALID; steps_ok = false; break; }
+                    id<MTLTexture> src_tex = s->scratch[slot][st->source];
+                    id<MTLTexture> dst_tex = s->scratch[slot][st->target];
+                    id<MTLTexture> content_tex = st->end ? s->scratch[slot][st->end] : nil;
+                    id<MTLTexture> blur_tex = st->image ? s->scratch[slot][st->image] : nil;
+                    if (!src_tex || !dst_tex || (st->end && !content_tex) || (st->image && !blur_tex)) { *rc = ZR_MTL_INVALID; failure = @"FX6a shade texture missing"; steps_ok = false; break; }
+                    const zr_mtl_shade *shade = &s->shades[st->first];
+                    id<MTLTexture> image[2] = {nil, nil};
+                    bool imgs_ok = true;
+                    for (uint32_t j = 0; j < 2; j++) {
+                        if (shade->images[j]) {
+                            if (shade->images[j] > pictures.count || ![pictures[shade->images[j] - 1] isKindOfClass:ZrTexture.class]) {
+                                imgs_ok = false;
+                                break;
+                            }
+                            image[j] = ((ZrTexture *)pictures[shade->images[j] - 1])->levels[0];
+                        }
+                    }
+                    if (!imgs_ok) { *rc = ZR_MTL_INVALID; failure = @"FX6a shade image input invalid"; steps_ok = false; break; }
+                    if (!fx6a_shade(s, cb, src_tex, content_tex, blur_tex, (st->flag & ZR_MTL_SHADE_CONTENT_BLUR) ? 3u : 2u, dst_tex, shade, st->w, st->h, st->args.x, st->args.y, image[0], image[1])) { steps_ok = false; break; }
+                    break;
+                }
+                case ZR_MTL_STEP_PRESENT: {
+                    failure = @"FX6a final render/composite encoder unavailable";
+                    id<MTLTexture> canvas = s->scratch[slot][0];
+                    if (!canvas) { *rc = ZR_MTL_INVALID; failure = @"FX6a present canvas missing"; steps_ok = false; break; }
+                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = target;
+                    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> final = [cb renderCommandEncoderWithDescriptor:rp];
+                    if (!final) { steps_ok = false; break; }
+                    [final setRenderPipelineState:g->fx6a_copy];
+                    [final setFragmentTexture:canvas atIndex:0];
+                    [final setFragmentSamplerState:g->fx6a_copy_sampler atIndex:0];
+                    [final drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+                    [final endEncoding];
+                    break;
+                }
+                default:
+                    *rc = ZR_MTL_INVALID;
+                    steps_ok = false;
+                    break;
+            }
+            if (!steps_ok) break;
+        }
+    } @catch (NSException *ex) {
+        if (open) { [open endEncoding]; open = nil; }
+        failure = ex.reason ?: @"FX6a Objective-C exception";
+        *rc = ZR_MTL_FRAME;
+        steps_ok = false;
+    }
+    if (!steps_ok) goto failed;
+    if (open) { [open endEncoding]; open = nil; }
+    // The slot's textures this plan did not use stay in the slot's pool (`fx6a_texture`): the budget lets them go when it needs them, and a slot's
+    // idle frames let all of them go (`fx6a_idle_frame`). Nothing here releases them: an in-flight command buffer still retains what it reads.
+    s->last_slot=slot; s->next_slot=(slot+1)%ZR_MTL_FRAMES;
+    // In flight from here (the caller commits on every path): its scratch is not let go for the budget until it completes. A frame a test gate holds
+    // does not count as one the offscreen path may wait for.
+    atomic_fetch_or(&s->fx6a_busy, 1u<<slot);
+    fx6a_keep_commit(s, slot, eligible, reuse);
+    bool counted=!s->gate;
+    if (counted) { [g->fx6a_done lock]; g->fx6a_inflight++; [g->fx6a_done unlock]; }
+    // Keep the block's ARC capture lifetime outside the shared failure path.
+    {
+        NSArray<NSNumber *> *filled = copy_change_keys(changes);
+        PROFILE(zr_profile_sink profile=s->profile;
+        if (profile.retain) profile.retain(profile.ctx);)
+        dispatch_group_t group = g->cb_group;
+        uint32_t fx_bi = s->slot_inst[slot];
+        dispatch_group_enter(group);
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.status==MTLCommandBufferStatusError) {
+                atomic_fetch_add(&s->gpu_errors, 1);
+                if (filled) {
+                    [g->drop_lock lock];
+                    [g->drop_keys addObjectsFromArray:filled];
+                    [g->drop_lock unlock];
+                }
+                atomic_fetch_add(&g->img_frame_failures,1);
+            }
+            profile_completed(profile,done);
+            if (done.GPUEndTime>done.GPUStartTime) atomic_store(&s->last_gpu_ns,(uint64_t)((done.GPUEndTime-done.GPUStartTime)*1e9));
+            atomic_fetch_add(&s->completed,1);
+            fx6a_completed(s, slot);
+            if (counted) { [g->fx6a_done lock]; g->fx6a_inflight--; [g->fx6a_done broadcast]; [g->fx6a_done unlock]; }
+            @synchronized(s) {
+                if (s->completed_sink) atomic_fetch_add_explicit((_Atomic uint32_t *)s->completed_sink, 1, memory_order_release);
+                if (s->notify) s->notify(s->notify_user);
+            }
+            atomic_fetch_and_explicit(&s->inst_busy, ~(1u << fx_bi), memory_order_release);
+            dispatch_semaphore_signal(s->slots);
+            dispatch_group_leave(group);
+        }];
+    }
+    atomic_store(&g->img_last_deferred,0);
+    *rc=ZR_MTL_OK;
+    return cb;
+failed:
+    if (open) [open endEncoding];
+    // What this frame recorded for its kept layers may name textures it did not draw: nothing is kept.
+    os_unfair_lock_lock(&g->fx6a_lock);
+    memset(s->keep_valid, 0, sizeof s->keep_valid);
+    os_unfair_lock_unlock(&g->fx6a_lock);
+    rollback(g,changes);
+    if (s->scratch_limit==3) g->fx6a_busy_frames++;
+    set_err(err,err_cap,*rc==ZR_MTL_NO_MEMORY?@"FX6a texture allocation failed":s->scratch_limit==2?@"FX6a retained context scratch limit":s->scratch_limit==3?@"FX6a context budget held by frames in flight":failure);
+    atomic_fetch_and_explicit(&s->inst_busy, ~(1u << s->slot_inst[slot]), memory_order_release);
+    dispatch_semaphore_signal(s->slots);
+    return nil;
+}

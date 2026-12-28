@@ -1,0 +1,1206 @@
+namespace zrowui_inspect
+
+// Inspector read ops: snapshot tree walker with text/redaction/cuts, counters JSON,
+// semantic query, explain facts, and interest listeners (`inspect_snapshot.zig`).
+
+pub const REDACTED_MASK: str = "•••"
+pub const MAX_QUERY_RESULTS: u64 = 64u64
+pub const TEXT_BUF_CAP: u64 = 64u64 * 1024u64
+pub const LISTENERS_DEFAULT_PAGE: u32 = 100u32
+pub const LISTENERS_MAX_PAGE: u32 = 1000u32
+pub const LISTENERS_TOP_OWNERS: u64 = 16u64
+
+@derive(Copy, Eq, Show)
+pub struct InspectArgs {
+    pub index: u32
+    pub generation: u32
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub d: u32
+    pub flags: u32
+}
+
+pub const INSPECT_ARGS_BYTES: u64 = 28u64
+
+pub fn decode_inspect_args(bytes: [u8]) -> Option<InspectArgs> {
+    if bytes.len() != INSPECT_ARGS_BYTES {
+        return .None
+    }
+    .Some(InspectArgs {
+        index: std.bytes.load_u32_le(bytes, 0u64),
+        generation: std.bytes.load_u32_le(bytes, 4u64),
+        a: std.bytes.load_u32_le(bytes, 8u64),
+        b: std.bytes.load_u32_le(bytes, 12u64),
+        c: std.bytes.load_u32_le(bytes, 16u64),
+        d: std.bytes.load_u32_le(bytes, 20u64),
+        flags: std.bytes.load_u32_le(bytes, 24u64),
+    })
+}
+
+pub fn encode_inspect_args(a: InspectArgs) -> [u8; 28] {
+    let b = std.bytes.Bytes.with_capacity(28u64)
+    b.push_u32_le(a.index)
+    b.push_u32_le(a.generation)
+    b.push_u32_le(a.a)
+    b.push_u32_le(a.b)
+    b.push_u32_le(a.c)
+    b.push_u32_le(a.d)
+    b.push_u32_le(a.flags)
+    let out: [u8; 28] = [0u8; 28]
+    let v = b.view_of()
+    for i in 0u64..28u64 { out[i] = v[i] }
+    out
+}
+
+pub fn InspectArgs.handle(a: InspectArgs) -> zrowui_core_wire.Handle {
+    zrowui_core_wire.Handle.new(a.index, a.generation)
+}
+
+pub fn InspectArgs.valid_handle(a: InspectArgs) -> bool {
+    a.generation != 0u32 || a.index == 0u32
+}
+
+pub fn InspectArgs.valid_flags(flags: u32) -> bool {
+    let known = zrowui_abi.INSPECT_INSPECT_FLAG_INCLUDE_SEMANTIC
+        | zrowui_abi.INSPECT_INSPECT_FLAG_VISIBLE_ONLY
+        | zrowui_abi.INSPECT_INSPECT_FLAG_COUNTERS
+        | zrowui_abi.INSPECT_INSPECT_FLAG_POINT
+        | zrowui_abi.INSPECT_INSPECT_FLAG_EXACT
+        | zrowui_abi.INSPECT_INSPECT_FLAG_TARGET
+        | zrowui_abi.INSPECT_INSPECT_FLAG_HOVER_FIRST
+        | zrowui_abi.INSPECT_INSPECT_FLAG_EXPLAIN
+        | zrowui_abi.INSPECT_INSPECT_FLAG_VIA_APP
+        | zrowui_abi.INSPECT_INSPECT_FLAG_SECONDARY
+    (flags & ~known) == 0u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct InspectBox {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+fn box_intersects(a: InspectBox, b: InspectBox) -> bool {
+    a.w > 0.0f32
+        && a.h > 0.0f32
+        && a.x < b.x + b.w
+        && a.x + a.w > b.x
+        && a.y < b.y + b.h
+        && a.y + a.h > b.y
+}
+
+fn box_intersect(a: InspectBox, b: InspectBox) -> InspectBox {
+    let x0 = std.f32.max(a.x, b.x)
+    let y0 = std.f32.max(a.y, b.y)
+    let x1 = std.f32.min(a.x + a.w, b.x + b.w)
+    let y1 = std.f32.min(a.y + a.h, b.y + b.h)
+    InspectBox {
+        x: x0,
+        y: y0,
+        w: std.f32.max(x1 - x0, 0.0f32),
+        h: std.f32.max(y1 - y0, 0.0f32),
+    }
+}
+
+pub fn sem_index_of_node(
+    tree: zrowui_core_tree.Tree,
+    sems: [zrowui_core_ax.SemBlock],
+    index: u32,
+) -> Option<u64> {
+    if index.to_u64() >= tree.nodes.len() { return .None }
+    let ss = tree.nodes[index.to_u64()].sem_slot
+    if ss == zrowui_core_wire.NONE_INDEX || ss.to_u64() >= sems.len() {
+        return .None
+    }
+    .Some(ss.to_u64())
+}
+
+pub fn sem_of_node(
+    tree: zrowui_core_tree.Tree,
+    sems: [zrowui_core_ax.SemBlock],
+    index: u32,
+) -> Option<zrowui_core_ax.SemBlock> {
+    let .Some(si) = sem_index_of_node(tree, sems, index) else {
+        return .None
+    }
+    .Some(sems[si].clone())
+}
+
+pub fn node_has_semantics(
+    tree: zrowui_core_tree.Tree,
+    sems: [zrowui_core_ax.SemBlock],
+    index: u32,
+) -> bool {
+    if index.to_u64() >= tree.nodes.len() { return false }
+    let n = tree.nodes[index.to_u64()]
+    if n.sem_slot != zrowui_core_wire.NONE_INDEX && n.sem_slot.to_u64() < sems.len() {
+        return true
+    }
+    n.paint_slot != zrowui_core_wire.NONE_INDEX
+        && tree.paints[n.paint_slot.to_u64()].field_slot != zrowui_core_wire.NONE_INDEX
+}
+
+pub fn node_redacts(
+    tree: zrowui_core_tree.Tree,
+    sems: [zrowui_core_ax.SemBlock],
+    index: u32,
+) -> bool {
+    if sem_index_of_node(tree, sems, index) is .Some(si) {
+        if (sems[si].states & (zrowui_core_ax.STATE_PASSWORD | zrowui_core_ax.STATE_REDACT)) != 0u32 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ancestors_redact(
+    tree: zrowui_core_tree.Tree,
+    sems: [zrowui_core_ax.SemBlock],
+    index: u32,
+) -> bool {
+    let none = zrowui_core_wire.NONE_INDEX
+    if index.to_u64() >= tree.nodes.len() { return false }
+    let cur = tree.nodes[index.to_u64()].parent
+    let steps: u32 = 0u32
+    while cur != none && steps <= 4096u32 {
+        if node_redacts(tree, sems, cur) {
+            return true
+        }
+        cur = tree.nodes[cur.to_u64()].parent
+        steps += 1u32
+    }
+    false
+}
+
+fn scroll_of_node(
+    tree: zrowui_core_tree.Tree,
+    scrolls: [zrowui_core_ax.ScrollState],
+    index: u32,
+) -> Option<u64> {
+    if index.to_u64() >= tree.nodes.len() { return .None }
+    let ps = tree.nodes[index.to_u64()].paint_slot
+    if ps == zrowui_core_wire.NONE_INDEX { return .None }
+    let ss = tree.paints[ps.to_u64()].scroll_slot
+    if ss == zrowui_core_wire.NONE_INDEX || ss.to_u64() >= scrolls.len() {
+        return .None
+    }
+    .Some(ss.to_u64())
+}
+
+fn write_sem_states(mut w: JsonWriter, states: u32) {
+    w.put("[")
+    let first = true
+    for bit in 0u32..zrowui_core_ax.STATE_COUNT {
+        if ((states >> bit) & 1u32) == 0u32 { continue }
+        if !first { w.put(",") }
+        first = false
+        w.string(zrowui_core_ax.SEM_STATE_NAMES[bit.to_u64()])
+    }
+    w.put("]")
+}
+
+fn write_sem_value(mut w: JsonWriter, value: str, states: u32, redact: bool) {
+    if value.is_empty() { return }
+    w.put(",\"value\":")
+    if redact || (states & (zrowui_core_ax.STATE_PASSWORD | zrowui_core_ax.STATE_REDACT)) != 0u32 {
+        w.string(REDACTED_MASK)
+    } else {
+        w.string(value)
+    }
+}
+
+fn node_text_bytes(tree: zrowui_core_tree.Tree, idx: u32) -> str {
+    let n = tree.nodes[idx.to_u64()]
+    if n.text_slot == zrowui_core_wire.NONE_INDEX || n.text_slot.to_u64() >= tree.texts.len() {
+        return ""
+    }
+    (try std.text.from_utf8_slice(tree.texts[n.text_slot.to_u64()].bytes.view_of())).ok() ?? ""
+}
+
+fn append_text_piece(mut out: str, piece: str) -> bool {
+    if piece.is_empty() { return true }
+    let extra = piece.len() + (if out.is_empty() { 0u64 } else { 1u64 })
+    if out.len() + extra > TEXT_BUF_CAP { return false }
+    if !out.is_empty() { out.push(" ") }
+    out.push(piece)
+    true
+}
+
+fn node_blocked(tree: zrowui_core_tree.Tree, idx: u32) -> bool {
+    let n = tree.nodes[idx.to_u64()]
+    n.gfx.has(.AxHidden) || n.vis.blocked()
+}
+
+fn collect_node_text(
+    tree: zrowui_core_tree.Tree,
+    sems: [zrowui_core_ax.SemBlock],
+    index: u32,
+    include_semantic: bool,
+    mut out: str,
+) -> bool {
+    let none = zrowui_core_wire.NONE_INDEX
+    let n = tree.nodes[index.to_u64()]
+    if n.kind == zrowui_core_wire.NODE_KIND_TEXT_NODE {
+        return append_text_piece(mut out, node_text_bytes(tree, index))
+    }
+    let c = n.first
+    while c != none {
+        let ch = tree.nodes[c.to_u64()]
+        if ch.kind == zrowui_core_wire.NODE_KIND_TEXT_NODE {
+            if !append_text_piece(mut out, node_text_bytes(tree, c)) { return false }
+        }
+        c = ch.next
+    }
+    if !include_semantic { return true }
+    // Explicit stack for semantic text aggregation (no deep recursion).
+    let stack: Vec<u32> = []
+    c = n.first
+    while c != none {
+        let ch = tree.nodes[c.to_u64()]
+        if ch.kind != zrowui_core_wire.NODE_KIND_TEXT_NODE
+            && !node_has_semantics(tree, sems, c)
+            && !node_blocked(tree, c)
+        {
+            stack.push(c)
+        }
+        c = ch.next
+    }
+    while !stack.is_empty() {
+        let cur = stack.pop() catch { NotFound => break }
+        let cn = tree.nodes[cur.to_u64()]
+        let cc = cn.first
+        while cc != none {
+            let gch = tree.nodes[cc.to_u64()]
+            if gch.kind == zrowui_core_wire.NODE_KIND_TEXT_NODE {
+                if !append_text_piece(mut out, node_text_bytes(tree, cc)) { return false }
+            } else if !node_has_semantics(tree, sems, cc) && !node_blocked(tree, cc) {
+                stack.push(cc)
+            }
+            cc = gch.next
+        }
+    }
+    true
+}
+
+@derive(Copy)
+struct SnapCursor {
+    pub at: u64
+    pub count: u32
+    pub truncated: bool
+}
+
+fn skip_descendants(tree: zrowui_core_tree.Tree, rects: [f32], mut cur: SnapCursor, index: u32) {
+    let none = zrowui_core_wire.NONE_INDEX
+    let stack: Vec<u32> = []
+    let c = tree.nodes[index.to_u64()].first
+    while c != none {
+        stack.push(c)
+        c = tree.nodes[c.to_u64()].next
+    }
+    while !stack.is_empty() {
+        let node_i = stack.pop() catch { NotFound => break }
+        if cur.at * 4u64 + 4u64 > rects.len() {
+            cur.truncated = true
+            return
+        }
+        cur.at += 1u64
+        let ch = tree.nodes[node_i.to_u64()].first
+        while ch != none {
+            stack.push(ch)
+            ch = tree.nodes[ch.to_u64()].next
+        }
+    }
+}
+
+fn snap_node_listed(
+    tree: zrowui_core_tree.Tree,
+    sems: [zrowui_core_ax.SemBlock],
+    include_semantic: bool,
+    index: u32,
+) -> bool {
+    if !include_semantic || index == 0u32 { return true }
+    node_has_semantics(tree, sems, index)
+}
+
+@derive(Copy)
+struct SnapFrame {
+    pub next_child: u32
+    pub parent_box: InspectBox
+    pub level: u32
+    pub redact: bool
+    pub clip: InspectBox
+    pub clip_scrolled: bool
+    pub is_node: bool
+    pub owner: u64
+    pub hidden_cuts: u32
+    pub omitted_cuts: u32
+    pub opened: bool
+}
+
+fn emit_snapshot_node_open(
+    mut w: JsonWriter,
+    tree: zrowui_core_tree.Tree,
+    sems: [zrowui_core_ax.SemBlock],
+    scrolls: [zrowui_core_ax.ScrollState],
+    mut cur: SnapCursor,
+    index: u32,
+    box_r: InspectBox,
+    include_semantic: bool,
+    has_focus: bool,
+    focus: zrowui_core_wire.Handle,
+    redact: bool,
+) -> (bool, bool) {
+    let n = tree.nodes[index.to_u64()]
+    cur.count += 1u32
+    let self_redact = redact || node_redacts(tree, sems, index)
+    let sem_idx_opt = sem_index_of_node(tree, sems, index)
+
+    w.put("{\"id\":")
+    w.handle(index, n.generation)
+    if sem_idx_opt is .Some(si) {
+        if !sems[si].test_id.is_empty() {
+            w.put(",\"testId\":")
+            w.string(sems[si].test_id)
+        }
+    }
+    w.put(",\"kind\":")
+    w.string(if n.kind == 2u32 { "text" } else { "view" })
+
+    let text_buf = ""
+    if collect_node_text(tree, sems, index, include_semantic, mut text_buf) && !text_buf.is_empty() {
+        w.put(",\"text\":")
+        w.string(if self_redact { REDACTED_MASK } else { text_buf })
+    }
+
+    if sem_idx_opt is .Some(si) {
+        if zrowui_core_ax.role_name(sems[si].role.to_u32()) is .Some(rn) {
+            w.put(",\"role\":")
+            w.string(rn)
+        }
+        if !sems[si].label.is_empty() {
+            w.put(",\"name\":")
+            w.string(sems[si].label)
+        }
+        let desc = sems[si].description_str()
+        if !desc.is_empty() {
+            w.put(",\"description\":")
+            w.string(desc)
+        }
+        write_sem_value(mut w, sems[si].value, sems[si].states, self_redact)
+        if sems[si].states != 0u32 {
+            w.put(",\"states\":")
+            write_sem_states(mut w, sems[si].states)
+        }
+        let rng = sems[si].range_vals()
+        if rng[0] != 0.0f32 || rng[1] != 0.0f32 || rng[2] != 0.0f32 || rng[3] != 0.0f32 {
+            w.put(",\"range\":{\"min\":")
+            w.put_f32(rng[0])
+            w.put(",\"max\":")
+            w.put_f32(rng[1])
+            w.put(",\"now\":")
+            w.put_f32(rng[2])
+            w.put(",\"step\":")
+            w.put_f32(rng[3])
+            w.put("}")
+        }
+    }
+
+    w.put(",\"bounds\":")
+    write_bounds_xywh(mut w, box_r.x, box_r.y, box_r.w, box_r.h)
+    let node_scrolls = false
+    if scroll_of_node(tree, scrolls, index) is .Some(ss_idx) {
+        let ss = scrolls[ss_idx]
+        write_scroll_state(mut w, ss)
+        node_scrolls = ss.axes != 0u8 || ss.dx != 0.0f64 || ss.dy != 0.0f64 || ss.tx != 0.0f64 || ss.ty != 0.0f64
+    }
+    write_state_style(mut w, tree, index)
+    if has_focus && focus.index == index && focus.generation == n.generation {
+        w.put(",\"focused\":true")
+    }
+    (self_redact, node_scrolls)
+}
+
+fn close_snapshot_frame(mut w: JsonWriter, f: SnapFrame, mut cur: SnapCursor) {
+    if !f.is_node { return }
+    if f.opened { w.put("]") }
+    if f.hidden_cuts != 0u32 {
+        w.put(",\"hidden\":")
+        w.put_u32(f.hidden_cuts)
+    }
+    if f.omitted_cuts != 0u32 {
+        w.put(",\"omitted\":")
+        w.put_u32(f.omitted_cuts)
+        cur.truncated = true
+    }
+    w.put("}")
+}
+
+fn write_snapshot_iter(
+    mut w: JsonWriter,
+    tree: zrowui_core_tree.Tree,
+    sems: [zrowui_core_ax.SemBlock],
+    scrolls: [zrowui_core_ax.ScrollState],
+    rects: [f32],
+    mut cur: SnapCursor,
+    root_idx: u32,
+    root_box: InspectBox,
+    max_depth: u32,
+    include_semantic: bool,
+    visible_only: bool,
+    has_focus: bool,
+    focus: zrowui_core_wire.Handle,
+    root_redact: bool,
+) {
+    let none = zrowui_core_wire.NONE_INDEX
+    let max_nodes = zrowui_abi.INSPECT_INSPECT_MAX_NODES
+    let (self_redact, node_scrolls) = emit_snapshot_node_open(
+        mut w, tree, sems, scrolls, mut cur, root_idx, root_box,
+        include_semantic, has_focus, focus, root_redact,
+    )
+    let stack: Vec<SnapFrame> = []
+    stack.push(SnapFrame {
+        next_child: tree.nodes[root_idx.to_u64()].first,
+        parent_box: root_box,
+        level: 1u32,
+        redact: self_redact,
+        clip: root_box,
+        clip_scrolled: node_scrolls,
+        is_node: true,
+        owner: 0u64,
+        hidden_cuts: 0u32,
+        omitted_cuts: 0u32,
+        opened: false,
+    })
+
+    let stop = false
+    while !stack.is_empty() && !stop {
+        let top = stack.len() - 1u64
+        let c = stack[top].next_child
+        if c == none {
+            let f = stack.pop() catch { NotFound => break }
+            close_snapshot_frame(mut w, f, mut cur)
+            continue
+        }
+        if cur.at * 4u64 + 4u64 > rects.len() {
+            cur.truncated = true
+            stop = true
+            break
+        }
+        let base = cur.at * 4u64
+        cur.at += 1u64
+        let ch_node = tree.nodes[c.to_u64()]
+        let parent_box = stack[top].parent_box
+        let level = stack[top].level
+        let redact = stack[top].redact
+        let clip = stack[top].clip
+        let clip_scrolled = stack[top].clip_scrolled
+        let owner = stack[top].owner
+        stack[top].next_child = ch_node.next
+
+        let ch_box = InspectBox {
+            x: parent_box.x + rects[base],
+            y: parent_box.y + rects[base + 1u64],
+            w: rects[base + 2u64],
+            h: rects[base + 3u64],
+        }
+        if ch_node.kind == zrowui_core_wire.NODE_KIND_TEXT_NODE {
+            continue
+        }
+        if ch_node.gfx.has(.Hidden) || node_blocked(tree, c) {
+            stack[owner].hidden_cuts += 1u32
+            skip_descendants(tree, rects, mut cur, c)
+            continue
+        }
+        // A box without an area cuts nothing by itself: what stands in it is drawn all the same.
+        let flat = ch_box.w <= 0.0f32 || ch_box.h <= 0.0f32
+        if (visible_only || clip_scrolled && !flat) && !box_intersects(ch_box, clip) {
+            stack[owner].hidden_cuts += 1u32
+            skip_descendants(tree, rects, mut cur, c)
+            continue
+        }
+        let cr = redact || node_redacts(tree, sems, c)
+        if !snap_node_listed(tree, sems, include_semantic, c) {
+            let ch_scrolls = false
+            if scroll_of_node(tree, scrolls, c) is .Some(ss_idx) {
+                let ss = scrolls[ss_idx]
+                ch_scrolls = ss.axes != 0u8 || ss.dx != 0.0f64 || ss.dy != 0.0f64 || ss.tx != 0.0f64 || ss.ty != 0.0f64
+            }
+            let next_clip = if visible_only || ch_scrolls { box_intersect(clip, ch_box) } else { clip }
+            stack.push(SnapFrame {
+                next_child: ch_node.first,
+                parent_box: ch_box,
+                level: level,
+                redact: cr,
+                clip: next_clip,
+                clip_scrolled: clip_scrolled || ch_scrolls,
+                is_node: false,
+                owner: owner,
+                hidden_cuts: 0u32,
+                omitted_cuts: 0u32,
+                opened: false,
+            })
+            continue
+        }
+        if level > max_depth {
+            stack[owner].omitted_cuts += 1u32
+            skip_descendants(tree, rects, mut cur, c)
+            continue
+        }
+        if cur.count >= max_nodes {
+            cur.truncated = true
+            stop = true
+            break
+        }
+        if !stack[owner].opened {
+            w.put(",\"children\":[")
+            stack[owner].opened = true
+        } else {
+            w.put(",")
+        }
+        let (ch_redact, ch_scrolls) = emit_snapshot_node_open(
+            mut w, tree, sems, scrolls, mut cur, c, ch_box,
+            include_semantic, has_focus, focus, cr,
+        )
+        let ch_clip = if visible_only { box_intersect(clip, ch_box) } else { clip }
+        let next_clip = if visible_only || ch_scrolls { box_intersect(ch_clip, ch_box) } else { ch_clip }
+        let new_owner = stack.len()
+        stack.push(SnapFrame {
+            next_child: ch_node.first,
+            parent_box: ch_box,
+            level: level + 1u32,
+            redact: ch_redact,
+            clip: next_clip,
+            clip_scrolled: clip_scrolled || ch_scrolls,
+            is_node: true,
+            owner: new_owner,
+            hidden_cuts: 0u32,
+            omitted_cuts: 0u32,
+            opened: false,
+        })
+    }
+    while !stack.is_empty() {
+        let f = stack.pop() catch { NotFound => break }
+        close_snapshot_frame(mut w, f, mut cur)
+    }
+}
+
+pub fn write_counters(mut w: JsonWriter, c: zrowui_core_wire.DebugCounters, action_pending: bool) {
+    w.put("{\"version\":")
+    w.put_u32(c.version)
+    w.put(",\"idle\":{\"queue\":")
+    w.boolean((c.idle & zrowui_core_wire.IDLE_QUEUE) != 0u32)
+    w.put(",\"motion\":")
+    w.boolean((c.idle & zrowui_core_wire.IDLE_MOTION) != 0u32)
+    w.put(",\"frame\":")
+    w.boolean((c.idle & zrowui_core_wire.IDLE_FRAME) != 0u32)
+    w.put(",\"requests\":")
+    w.boolean((c.idle & zrowui_core_wire.IDLE_REQUESTS) != 0u32)
+    w.put(",\"all\":")
+    w.boolean((c.idle & zrowui_core_wire.IDLE_ALL) != 0u32)
+    w.put("},\"virtualClock\":")
+    w.boolean((c.flags & zrowui_core_wire.COUNTERS_FLAG_VIRTUAL_CLOCK) != 0u32)
+    w.put(",\"loopRunning\":")
+    w.boolean((c.flags & zrowui_core_wire.COUNTERS_FLAG_LOOP_RUNNING) != 0u32)
+    w.put(",\"actionPending\":")
+    w.boolean(action_pending)
+    w.put(",\"renderer\":")
+    w.boolean((c.flags & zrowui_core_wire.COUNTERS_FLAG_RENDERER) != 0u32)
+
+    let kv: [(str, u64); 71] = [
+        ("commits", c.commits),
+        ("frames", c.frames),
+        ("clockNs", c.clock_ns),
+        ("liveNodes", c.live_nodes),
+        ("nodeSlots", c.node_slots),
+        ("propStoreBytes", c.prop_store_bytes),
+        ("textFields", c.text_fields),
+        ("textBytes", c.text_bytes),
+        ("semanticNodes", c.semantic_nodes),
+        ("semanticBytes", c.semantic_bytes),
+        ("transitionNodes", c.transition_nodes),
+        ("windows", c.windows),
+        ("resources", c.resources),
+        ("images", c.images),
+        ("imageBytes", c.image_bytes),
+        ("textures", c.textures),
+        ("textureBytes", c.texture_bytes),
+        ("queueTxns", c.queue_txns),
+        ("queueBytes", c.queue_bytes),
+        ("queueInflight", c.queue_inflight),
+        ("eventsCritical", c.events_critical),
+        ("eventsCriticalBytes", c.events_critical_bytes),
+        ("eventsCoalesced", c.events_coalesced),
+        ("requestsPending", c.requests_pending),
+        ("requestsParked", c.requests_parked),
+        ("workStagedNodes", c.work_staged_nodes),
+        ("workStagedWritten", c.work_staged_written),
+        ("workPublishedNodes", c.work_published_nodes),
+        ("workPublishedWritten", c.work_published_written),
+        ("workLaidNodes", c.work_laid_nodes),
+        ("workLaidSkipped", c.work_laid_skipped),
+        ("workExtentNodes", c.work_extent_nodes),
+        ("lastFrameStagedNodes", c.last_frame_staged_nodes),
+        ("lastFrameStagedWritten", c.last_frame_staged_written),
+        ("lastFramePublishedNodes", c.last_frame_published_nodes),
+        ("lastFramePublishedWritten", c.last_frame_published_written),
+        ("lastFrameLaidNodes", c.last_frame_laid_nodes),
+        ("lastFrameLaidSkipped", c.last_frame_laid_skipped),
+        ("lastFrameExtentNodes", c.last_frame_extent_nodes),
+        ("nodesCreated", c.nodes_created),
+        ("nodesReleased", c.nodes_released),
+        ("propsWritten", c.props_written),
+        ("textsWritten", c.texts_written),
+        ("layoutUs", c.layout_us),
+        ("paintUs", c.paint_us),
+        ("coalesceEntries", c.coalesce_entries),
+        ("scrollReqsDropped", c.scroll_reqs_dropped),
+        ("scrollBlankFrames", c.scroll_blank_frames),
+        ("atlasDroppedGlyphs", c.atlas_dropped_glyphs),
+        ("textPaintDegraded", c.text_paint_degraded),
+        ("wakeFull", c.wake_full),
+        ("wakePaint", c.wake_paint),
+        ("layoutSkipped", c.layout_skipped),
+        ("layoutSubtree", c.layout_subtree),
+        ("layoutFullRequested", c.layout_full_requested),
+        ("layoutFullEpoch", c.layout_full_epoch),
+        ("layoutFullResize", c.layout_full_resize),
+        ("layoutFullRefused", c.layout_full_refused),
+        ("shapePlainHits", c.shape_plain_hits),
+        ("shapePlainMisses", c.shape_plain_misses),
+        ("shapeRichHits", c.shape_rich_hits),
+        ("shapeRichMisses", c.shape_rich_misses),
+        ("paintVisited", c.paint_visited),
+        ("paintCulled", c.paint_culled),
+        ("paintExtentNodes", c.paint_extent_nodes),
+        ("effectsScans", c.effects_scans),
+        ("effectsNodes", c.effects_nodes),
+        ("fieldScanNodes", c.field_scan_nodes),
+        ("windowsVisible", c.windows_visible),
+        ("windowsOccluded", c.windows_occluded),
+        ("windowsOffSpace", c.windows_off_space),
+    ]
+    for i in 0u64..71u64 {
+        w.put(",\"")
+        w.put(kv[i].0)
+        w.put("\":")
+        w.put_u64(kv[i].1)
+    }
+    w.put("}")
+}
+
+/// Renders a full `snapshot` JSON document for one window.
+pub fn write_snapshot(
+    mut w: JsonWriter,
+    tree: zrowui_core_tree.Tree,
+    sems: [zrowui_core_ax.SemBlock],
+    scrolls: [zrowui_core_ax.ScrollState],
+    root: zrowui_core_wire.Handle,
+    rects: [f32],
+    frame_seq: u64,
+    frame_pending: bool,
+    win_key: bool,
+    focus: Option<zrowui_core_wire.Handle>,
+    depth_arg: u32,
+    flags: u32,
+    counters: zrowui_core_wire.DebugCounters,
+    action_pending: bool,
+) -> bool {
+    if rects.len() < 4u64 { return false }
+    let max_depth = if depth_arg == std.u32.MAX {
+        zrowui_abi.INSPECT_INSPECT_MAX_DEPTH + 1u32
+    } else {
+        depth_arg
+    }
+    let root_box = InspectBox { x: 0.0f32, y: 0.0f32, w: rects[2], h: rects[3] }
+    let include_semantic = (flags & zrowui_abi.INSPECT_INSPECT_FLAG_INCLUDE_SEMANTIC) != 0u32
+    let visible_only = (flags & zrowui_abi.INSPECT_INSPECT_FLAG_VISIBLE_ONLY) != 0u32
+    let has_focus = focus.is_some()
+    let focus_h = focus ?? zrowui_core_wire.Handle.new(0u32, 0u32)
+    let cur = SnapCursor { at: 1u64, count: 0u32, truncated: false }
+
+    w.put("{\"schema\":1,\"window\":")
+    w.handle(root.index, root.generation)
+    w.put(",\"frame\":")
+    w.put_u64(frame_seq)
+    w.put(",\"pending\":")
+    w.boolean(frame_pending)
+    w.put(",\"key\":")
+    w.boolean(win_key)
+    w.put(",\"focus\":")
+    write_focus_handle(mut w, focus)
+    w.put(",\"root\":")
+    write_snapshot_iter(
+        mut w, tree, sems, scrolls, rects, mut cur, root.index, root_box, max_depth,
+        include_semantic, visible_only, has_focus, focus_h, ancestors_redact(tree, sems, root.index),
+    )
+    w.put(",\"nodes\":")
+    w.put_u32(cur.count)
+    w.put(",\"truncated\":")
+    w.boolean(cur.truncated)
+    if (flags & zrowui_abi.INSPECT_INSPECT_FLAG_COUNTERS) != 0u32 {
+        w.put(",\"counters\":")
+        write_counters(mut w, counters, action_pending)
+    }
+    w.put("}")
+    true
+}
+
+fn normalize_query_text(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let buf = std.bytes.Bytes.with_capacity(b.len())
+    let pending_space = false
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 0x20u8 || c == 0x09u8 || c == 0x0Au8 || c == 0x0Du8 {
+            pending_space = buf.len() > 0u64
+            continue
+        }
+        if pending_space {
+            buf.push_byte(0x20u8)
+            pending_space = false
+        }
+        let lc = if c >= 0x41u8 && c <= 0x5Au8 { c + 32u8 } else { c }
+        buf.push_byte(lc)
+    }
+    (try buf.to_str()).ok() ?? s
+}
+
+fn query_matches_label(actual: str, wanted: str, exact: bool) -> bool {
+    let a = normalize_query_text(actual)
+    let b = normalize_query_text(wanted)
+    if exact { a == b } else { a.contains(b) }
+}
+
+/// Runs a semantic query (`role`, `label`, or `testId`) across the window tree.
+pub fn write_query(
+    mut w: JsonWriter,
+    tree: zrowui_core_tree.Tree,
+    sems: [zrowui_core_ax.SemBlock],
+    root: zrowui_core_wire.Handle,
+    rects: [f32],
+    query_kind: u32,
+    payload: str,
+    max_arg: u32,
+    exact: bool,
+) -> bool {
+    if rects.len() < 4u64 || payload.is_empty() { return false }
+    let wanted_role: u32 = 0u32
+    if query_kind == zrowui_abi.INSPECT_INSPECT_QUERY_ROLE {
+        wanted_role = zrowui_core_ax.role_id_from_name(payload)
+        if wanted_role == 0u32 { return false }
+    }
+    let max_n = if max_arg == 0u32 {
+        MAX_QUERY_RESULTS
+    } else if max_arg.to_u64() < MAX_QUERY_RESULTS {
+        max_arg.to_u64()
+    } else {
+        MAX_QUERY_RESULTS
+    }
+    let found: u64 = 0u64
+    let truncated = false
+    let pos: u64 = 0u64
+    w.put("{\"matches\":[")
+    walk_query_node(
+        mut w, tree, sems, rects, mut pos, root.index, 0.0f32, 0.0f32,
+        query_kind, payload, wanted_role, exact, max_n, mut found, mut truncated,
+        ancestors_redact(tree, sems, root.index),
+    )
+    w.put("],\"truncated\":")
+    w.boolean(truncated)
+    w.put("}")
+    true
+}
+
+@derive(Copy)
+struct QueryFrame {
+    pub idx: u32
+    pub ox: f32
+    pub oy: f32
+    pub redact_in: bool
+}
+
+fn walk_query_node(
+    mut w: JsonWriter,
+    tree: zrowui_core_tree.Tree,
+    sems: [zrowui_core_ax.SemBlock],
+    rects: [f32],
+    mut pos: u64,
+    root_idx: u32,
+    root_ox: f32,
+    root_oy: f32,
+    kind: u32,
+    payload: str,
+    wanted_role: u32,
+    exact: bool,
+    max_n: u64,
+    mut found: u64,
+    mut truncated: bool,
+    root_redact: bool,
+) {
+    let none = zrowui_core_wire.NONE_INDEX
+    if root_idx == none { return }
+    let stack: Vec<QueryFrame> = []
+    let rev: Vec<u32> = []
+    stack.push(QueryFrame { idx: root_idx, ox: root_ox, oy: root_oy, redact_in: root_redact })
+    while !stack.is_empty() {
+        let f = stack.pop() catch { NotFound => break }
+        if f.idx == none || (pos + 1u64) * 4u64 > rects.len() { continue }
+        let i = pos
+        pos += 1u64
+        let base = i * 4u64
+        let x = if i == 0u64 { 0.0f32 } else { f.ox + rects[base] }
+        let y = if i == 0u64 { 0.0f32 } else { f.oy + rects[base + 1u64] }
+        let bw = rects[base + 2u64]
+        let bh = rects[base + 3u64]
+        let node = tree.nodes[f.idx.to_u64()]
+        let redact = f.redact_in || node_redacts(tree, sems, f.idx)
+        if node.kind != zrowui_core_wire.NODE_KIND_TEXT_NODE && node.kind != 0u32 {
+            if sem_index_of_node(tree, sems, f.idx) is .Some(si) {
+                let ok = if kind == zrowui_abi.INSPECT_INSPECT_QUERY_ROLE {
+                    sems[si].role.to_u32() == wanted_role
+                } else if kind == zrowui_abi.INSPECT_INSPECT_QUERY_LABEL {
+                    query_matches_label(sems[si].label, payload, exact)
+                } else if kind == zrowui_abi.INSPECT_INSPECT_QUERY_TEST_ID {
+                    sems[si].test_id == payload
+                } else {
+                    false
+                }
+                if ok {
+                    if found >= max_n {
+                        truncated = true
+                    } else {
+                        if found != 0u64 { w.put(",") }
+                        w.put("{\"id\":")
+                        w.handle(f.idx, node.generation)
+                        if zrowui_core_ax.role_name(sems[si].role.to_u32()) is .Some(rn) {
+                            w.put(",\"role\":")
+                            w.string(rn)
+                        }
+                        if !sems[si].test_id.is_empty() {
+                            w.put(",\"testId\":")
+                            w.string(sems[si].test_id)
+                        }
+                        if !sems[si].label.is_empty() {
+                            w.put(",\"name\":")
+                            w.string(sems[si].label)
+                        }
+                        write_sem_value(mut w, sems[si].value, sems[si].states, redact)
+                        w.put(",\"bounds\":")
+                        write_bounds_xywh(mut w, x, y, bw, bh)
+                        w.put("}")
+                        found += 1u64
+                    }
+                }
+            }
+        }
+        rev.clear()
+        let c = node.first
+        while c != none {
+            rev.push(c)
+            c = tree.nodes[c.to_u64()].next
+        }
+        let r = rev.len()
+        while r > 0u64 {
+            r -= 1u64
+            stack.push(QueryFrame { idx: rev[r], ox: x, oy: y, redact_in: redact })
+        }
+    }
+}
+
+/// Emits explain facts JSON for a window subtree targeting `target`.
+pub fn write_explain(
+    mut w: JsonWriter,
+    tree: zrowui_core_tree.Tree,
+    sems: [zrowui_core_ax.SemBlock],
+    scrolls: [zrowui_core_ax.ScrollState],
+    interest: zrowui_core_ax.InterestRegistry,
+    root: zrowui_core_wire.Handle,
+    target: zrowui_core_wire.Handle,
+    rects: [f32],
+    focus: Option<zrowui_core_wire.Handle>,
+) -> bool {
+    if rects.len() < 4u64 { return false }
+    let ds_milli = std.f64.round(tree.default_font_size.to_f64() * 1000.0f64).to_u32()
+    w.put("{\"schema\":1,\"target\":")
+    w.handle(target.index, target.generation)
+    w.put(",\"window\":")
+    w.handle(root.index, root.generation)
+    w.put(",\"ds\":")
+    w.put_u32(ds_milli)
+    if focus is .Some(f) {
+        w.put(",\"focus\":")
+        w.handle(f.index, f.generation)
+    }
+    w.put(",\"nodes\":[")
+    let pos: u64 = 0u64
+    let count: i32 = 0i32
+    walk_explain_node(mut w, tree, sems, scrolls, interest, rects, mut pos, mut count, root.index, -1i32)
+    w.put("]}")
+    true
+}
+
+@derive(Copy)
+struct ExplainFrame {
+    pub idx: u32
+    pub parent: i32
+}
+
+fn walk_explain_node(
+    mut w: JsonWriter,
+    tree: zrowui_core_tree.Tree,
+    sems: [zrowui_core_ax.SemBlock],
+    scrolls: [zrowui_core_ax.ScrollState],
+    interest: zrowui_core_ax.InterestRegistry,
+    rects: [f32],
+    mut pos: u64,
+    mut count: i32,
+    root_idx: u32,
+    root_parent: i32,
+) {
+    let none = zrowui_core_wire.NONE_INDEX
+    if root_idx == none { return }
+    let stack: Vec<ExplainFrame> = []
+    let rev: Vec<u32> = []
+    stack.push(ExplainFrame { idx: root_idx, parent: root_parent })
+    while !stack.is_empty() {
+        let f = stack.pop() catch { NotFound => break }
+        if f.idx == none || (pos + 1u64) * 4u64 > rects.len() { continue }
+        let base = pos * 4u64
+        pos += 1u64
+        let me = count
+        if me != 0i32 { w.put(",") }
+        count += 1i32
+        let n = tree.nodes[f.idx.to_u64()]
+        w.put("{\"i\":")
+        w.put_u32(f.idx)
+        w.put(",\"g\":")
+        w.put_u32(n.generation)
+        w.put(",\"p\":")
+        w.put_i32(f.parent)
+        w.put(",\"k\":")
+        w.put_u32(n.kind)
+        w.put(",\"r\":[")
+        w.put_f32(rects[base])
+        w.put(",")
+        w.put_f32(rects[base + 1u64])
+        w.put(",")
+        w.put_f32(rects[base + 2u64])
+        w.put(",")
+        w.put_f32(rects[base + 3u64])
+        w.put("]")
+        if n.paint_slot != none {
+            let pb = tree.paints[n.paint_slot.to_u64()]
+            if pb.field_slot != none { w.put(",\"f\":1") }
+            if pb.interest_slot != none && pb.interest_slot.to_u64() < interest.slots.len() {
+                w.put(",\"ik\":")
+                w.put_u32(interest.slots[pb.interest_slot.to_u64()].kinds.to_u32())
+            }
+        }
+        if n.vis.has(.Rtl) { w.put(",\"rtl\":1") }
+        write_state_facts(mut w, tree, f.idx)
+        if scroll_of_node(tree, scrolls, f.idx) is .Some(ss_idx) {
+            w.put(",\"o\":[")
+            w.put_f32(scrolls[ss_idx].motion.x.to_f32())
+            w.put(",")
+            w.put_f32(scrolls[ss_idx].motion.y.to_f32())
+            w.put("]")
+        }
+        if sem_index_of_node(tree, sems, f.idx) is .Some(si) {
+            if !sems[si].test_id.is_empty() {
+                w.put(",\"t\":")
+                w.string(sems[si].test_id)
+            }
+            if zrowui_core_ax.role_name(sems[si].role.to_u32()) is .Some(rn) {
+                w.put(",\"ro\":")
+                w.string(rn)
+            }
+            if !sems[si].label.is_empty() {
+                w.put(",\"nm\":")
+                w.string(sems[si].label)
+            }
+        }
+        w.put(",\"q\":[")
+        let first_q = true
+        for bit in 0u32..16u32 {
+            if ((n.mask >> bit) & 1u32) == 0u32 { continue }
+            let word = n.props[bit.to_u64()]
+            if !first_q { w.put(",") }
+            first_q = false
+            w.put("[")
+            w.put_u32(bit)
+            w.put(",")
+            w.put_u32((word & 0xFFFF_FFFFu64).to_u32())
+            w.put(",")
+            w.put_u32((word >> 32u64).to_u32())
+            w.put("]")
+        }
+        w.put("]}")
+        rev.clear()
+        let c = n.first
+        while c != none {
+            rev.push(c)
+            c = tree.nodes[c.to_u64()].next
+        }
+        let r = rev.len()
+        while r > 0u64 {
+            r -= 1u64
+            stack.push(ExplainFrame { idx: rev[r], parent: me })
+        }
+    }
+}
+
+pub const INTEREST_KIND_NAMES: [str; 10] = [
+    "layout",
+    "scroll",
+    "range",
+    "windowState",
+    "textSelect",
+    "pressOutside",
+    "scrollEdge",
+    "hoverRow",
+    "windowLayout",
+    "gridTracks",
+]
+
+struct ListenerOwnerGroup {
+    pub name: str
+    pub count: u32
+    pub kinds: [u32; 10]
+}
+
+fn put_kind_list(mut w: JsonWriter, mask: u16) {
+    w.put("[")
+    let first = true
+    for k in 0u64..10u64 {
+        if ((mask.to_u32() >> k.to_u32()) & 1u32) == 0u32 { continue }
+        if !first { w.put(",") }
+        first = false
+        w.string(INTEREST_KIND_NAMES[k])
+    }
+    w.put("]")
+}
+
+@overflow(wrap)
+fn wrapping_sub_u32(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+/// Formats `listeners` JSON from `InterestRegistry` and node semantics.
+pub fn write_listeners(
+    mut w: JsonWriter,
+    tree: zrowui_core_tree.Tree,
+    sems: [zrowui_core_ax.SemBlock],
+    reg: zrowui_core_ax.InterestRegistry,
+    cursor: u32,
+    page_limit: u32,
+) {
+    let limit = if page_limit == 0u32 { LISTENERS_DEFAULT_PAGE } else { page_limit }
+    let owners: Vec<ListenerOwnerGroup> = []
+    let owner_idx: Map<str, u64> = Map.new()
+    for i in 0u64..reg.slots.len() {
+        let sl = reg.slots[i]
+        if (sl.flags & zrowui_core_ax.INTEREST_FLAG_DEAD) != 0u8 { continue }
+        let name = if sem_index_of_node(tree, sems, sl.node) is .Some(si) {
+            if !sems[si].test_id.is_empty() { sems[si].test_id } else { "anonymous" }
+        } else {
+            "anonymous"
+        }
+        let gi = if owner_idx.lookup(name) is .Some(idx_v) {
+            idx_v
+        } else {
+            let new_i = owners.len()
+            owners.push(ListenerOwnerGroup { name: name.clone(), count: 0u32, kinds: [0u32; 10] })
+            owner_idx.insert(name.clone(), new_i)
+            new_i
+        }
+        owners[gi].count += 1u32
+        for k in 0u64..10u64 {
+            if ((sl.kinds.to_u32() >> k.to_u32()) & 1u32) != 0u32 {
+                owners[gi].kinds[k] += 1u32
+            }
+        }
+    }
+    owners.sort_by { a, b =>
+        if a.count > b.count { Ordering.Less } else if a.count < b.count { Ordering.Greater } else { Ordering.Equal }
+    }
+    w.put("{\"schema\":1,\"slots\":")
+    w.put_u32(reg.live)
+    w.put(",\"pass\":")
+    w.put_u32(reg.pass)
+    w.put(",\"owners\":[")
+    let top_n = if owners.len() < LISTENERS_TOP_OWNERS { owners.len() } else { LISTENERS_TOP_OWNERS }
+    for i in 0u64..top_n {
+        if i != 0u64 { w.put(",") }
+        w.put("{\"owner\":")
+        w.string(owners[i].name)
+        w.put(",\"count\":")
+        w.put_u32(owners[i].count)
+        w.put(",\"kinds\":{")
+        let firstk = true
+        for k in 0u64..10u64 {
+            if owners[i].kinds[k] == 0u32 { continue }
+            if !firstk { w.put(",") }
+            firstk = false
+            w.string(INTEREST_KIND_NAMES[k])
+            w.put(":")
+            w.put_u32(owners[i].kinds[k])
+        }
+        w.put("}}")
+    }
+    w.put("],\"list\":[")
+    let idx = cursor.to_u64()
+    let written: u32 = 0u32
+    while idx < reg.slots.len() && written < limit {
+        let sl = reg.slots[idx]
+        if (sl.flags & zrowui_core_ax.INTEREST_FLAG_DEAD) != 0u8 {
+            idx += 1u64
+            continue
+        }
+        if written != 0u32 { w.put(",") }
+        written += 1u32
+        w.put("{\"slot\":\"")
+        w.put_u64(idx)
+        w.put(":")
+        w.put_u32(sl.gen)
+        w.put("\",\"node\":")
+        w.handle(sl.node, sl.node_gen)
+        w.put(",\"kinds\":")
+        put_kind_list(mut w, sl.kinds)
+        w.put(",\"owed\":")
+        put_kind_list(mut w, sl.dirty)
+        w.put(",\"inTree\":")
+        w.boolean((sl.flags & zrowui_core_ax.INTEREST_FLAG_IN_TREE) != 0u8)
+        if sl.window != zrowui_core_wire.NONE_INDEX {
+            w.put(",\"window\":")
+            w.put_u32(sl.window)
+        }
+        let age = if (sl.flags & zrowui_core_ax.INTEREST_FLAG_QUEUED_ANY) != 0u8 {
+            wrapping_sub_u32(reg.pass, sl.dirty_since_pass)
+        } else {
+            0u32
+        }
+        w.put(",\"age\":")
+        w.put_u32(age)
+        if sem_index_of_node(tree, sems, sl.node) is .Some(si) {
+            if !sems[si].test_id.is_empty() {
+                w.put(",\"testId\":")
+                w.string(sems[si].test_id)
+            }
+        }
+        w.put("}")
+        idx += 1u64
+    }
+    while idx < reg.slots.len() && (reg.slots[idx].flags & zrowui_core_ax.INTEREST_FLAG_DEAD) != 0u8 {
+        idx += 1u64
+    }
+    if idx < reg.slots.len() {
+        w.put("],\"next\":")
+        w.put_u64(idx)
+        w.put("}")
+    } else {
+        w.put("],\"next\":null}")
+    }
+}

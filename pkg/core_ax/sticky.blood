@@ -1,0 +1,486 @@
+// CSS `position: sticky` clamping engine inside scroll containers (narrow flat-slice view API).
+// Zero dependency on `core_tree`: callers feed `StickyNodeInput` / `StickyScrollerInput` views.
+namespace zrowui_core_ax
+
+pub const STICKY_STUCK_EPS: f64 = 1e-3f64
+pub const STICKY_MAX_DEPTH: u32 = 256u32
+
+@derive(Copy, Eq, Show, Default)
+pub struct StickyStatsCounters {
+    pub rebuilds: u64
+    pub steps: u64
+    pub clamps: u64
+    pub unbound: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum StickyInsetKind {
+    Auto
+    Px
+    Percent
+}
+
+@derive(Copy, Show)
+pub struct StickyInset {
+    pub kind: StickyInsetKind
+    pub v: f32
+}
+
+pub fn StickyInset.auto() -> StickyInset {
+    StickyInset { kind: .Auto, v: 0.0f32 }
+}
+
+pub fn StickyInset.px(v: f32) -> StickyInset {
+    StickyInset { kind: .Px, v: v }
+}
+
+pub fn StickyInset.percent(v: f32) -> StickyInset {
+    StickyInset { kind: .Percent, v: v }
+}
+
+/// Resolves an inset on a viewport axis of length `len`.
+pub fn sticky_resolve_inset(ins: StickyInset, len: f64) -> Option<f64> {
+    match ins.kind {
+        .Auto => .None
+        .Px => .Some(ins.v.to_f64())
+        .Percent => .Some(ins.v.to_f64() * len / 100.0f64)
+    }
+}
+
+/// One axis of a sticky clamp (`lo_wins = true`: top, or left in LTR; `false`: right in RTL).
+@derive(Copy, Show)
+pub struct StickyAxis {
+    pub has_lo: bool
+    pub lo: f64
+    pub has_hi: bool
+    pub hi: f64
+    pub lo_wins: bool
+}
+
+pub fn StickyAxis.none() -> StickyAxis {
+    StickyAxis { has_lo: false, lo: 0.0f64, has_hi: false, hi: 0.0f64, lo_wins: true }
+}
+
+pub fn StickyAxis.from_opts(lo: Option<f64>, hi: Option<f64>, lo_wins: bool) -> StickyAxis {
+    StickyAxis {
+        has_lo: lo.is_some()
+        lo: lo ?? 0.0f64
+        has_hi: hi.is_some()
+        hi: hi ?? 0.0f64
+        lo_wins: lo_wins
+    }
+}
+
+/// Pure CSS sticky 1D clamp: returns drawn position in content coordinates.
+pub fn sticky_place(at: f64, size: f64, view: f64, len: f64, ax: StickyAxis, cont_lo: f64, cont_hi: f64) -> f64 {
+    if !ax.has_lo && !ax.has_hi {
+        return at
+    }
+    let y = at
+    if ax.lo_wins {
+        if ax.has_hi {
+            y = std.f64.min(y, view + len - ax.hi - size)
+        }
+        if ax.has_lo {
+            y = std.f64.max(y, view + ax.lo)
+        }
+    } else {
+        if ax.has_lo {
+            y = std.f64.max(y, view + ax.lo)
+        }
+        if ax.has_hi {
+            y = std.f64.min(y, view + len - ax.hi - size)
+        }
+    }
+    if y > at {
+        y = std.f64.min(y, std.f64.max(at, cont_hi - size))
+    } else if y < at {
+        y = std.f64.max(y, std.f64.min(at, cont_lo))
+    }
+    y
+}
+
+pub fn sticky_stuck_of(sh_x: f64, sh_y: f64) -> bool {
+    std.f64.abs(sh_x) > STICKY_STUCK_EPS || std.f64.abs(sh_y) > STICKY_STUCK_EPS
+}
+
+/// Per-container dirty-skip key (12 f64 values matching `sticky.zig:keyOf`).
+pub fn sticky_key_of(ss: ScrollState, scale: f32) -> [f64; 12] {
+    let e = ss.inset_edges()
+    [
+        ss.dx, ss.dy, ss.view_w.to_f64(), ss.view_h.to_f64(),
+        ss.occupied_w, ss.occupied_h,
+        e.lead_x, e.trail_x, e.lead_y, e.trail_y,
+        if ss.rtl { 1.0f64 } else { 0.0f64 }, scale.to_f64(),
+    ]
+}
+
+fn sticky_key_eq(a: [f64; 12], b: [f64; 12]) -> bool {
+    for i in 0u64..12u64 {
+        if std.f64.to_bits(a[i]) != std.f64.to_bits(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Narrow input describing a sticky node bound to a scroll container (prepared by `core_tree` / `layout`).
+@derive(Copy, Show)
+pub struct StickyCandidate {
+    pub node: u32
+    pub parent_sticky_idx: u32 // index into `StickyEngine.states` or `NONE_U32`
+    pub scroller: u32
+    pub live: bool
+    pub is_sticky: bool
+    pub at_x: f64
+    pub at_y: f64
+    pub size_w: f64
+    pub size_h: f64
+    pub parent_at_x: f64
+    pub parent_at_y: f64
+    pub parent_size_w: f64
+    pub parent_size_h: f64
+    pub margin: [f64; 4] // top, right, bottom, left
+    pub parent_is_scroller: bool
+    pub insets: [StickyInset; 4] // top, right, bottom, left (logical already mapped)
+    pub rtl: bool
+    pub is_virtual_scroller: bool
+}
+
+/// Per-container padding inputs for sticky viewport clamping.
+@derive(Copy, Show, Default)
+pub struct StickyScrollerPad {
+    pub pad_top: f64
+    pub pad_right: f64
+    pub pad_bottom: f64
+    pub pad_left: f64
+}
+
+/// Computed clamp state for one sticky node.
+@derive(Copy, Show)
+pub struct StickyState {
+    pub node: u32
+    pub scroller: u32
+    pub parent_sticky_idx: u32
+    pub listed: bool
+    pub at_x: f64
+    pub at_y: f64
+    pub size_w: f64
+    pub size_h: f64
+    pub parent_at_x: f64
+    pub parent_at_y: f64
+    pub parent_size_w: f64
+    pub parent_size_h: f64
+    pub margin: [f64; 4]
+    pub parent_is_scroller: bool
+    pub insets: [StickyInset; 4]
+    pub rtl: bool
+    pub sh_x: f64
+    pub sh_y: f64
+    pub pass: u64
+    pub stuck: bool
+}
+
+pub fn StickyState.empty() -> StickyState {
+    StickyState {
+        node: NONE_U32, scroller: NONE_U32, parent_sticky_idx: NONE_U32, listed: false,
+        at_x: 0.0f64, at_y: 0.0f64, size_w: 0.0f64, size_h: 0.0f64,
+        parent_at_x: 0.0f64, parent_at_y: 0.0f64, parent_size_w: 0.0f64, parent_size_h: 0.0f64,
+        margin: [0.0f64; 4], parent_is_scroller: false,
+        insets: [StickyInset.auto(), StickyInset.auto(), StickyInset.auto(), StickyInset.auto()],
+        rtl: false, sh_x: 0.0f64, sh_y: 0.0f64, pass: 0u64, stuck: false,
+    }
+}
+
+fn sticky_pad_arr(pad: StickyScrollerPad) -> [f64; 4] {
+    [pad.pad_top, pad.pad_right, pad.pad_bottom, pad.pad_left]
+}
+
+fn sticky_pad_eq(a: [f64; 4], b: [f64; 4]) -> bool {
+    for i in 0u64..4u64 {
+        if std.f64.to_bits(a[i]) != std.f64.to_bits(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub struct StickyEngine {
+    pub states: Vec<StickyState>
+    pub node_map: Map<u32, u64>
+    pub scroller_map: Map<u32, u64>
+    pub group_starts: Vec<u64>
+    pub group_lens: Vec<u64>
+    pub group_indices: Vec<u64>
+    pub stats: StickyStatsCounters
+    pub pass: u64
+    pub run_stamp: u64
+    pub bind_serial: u64
+    pub bound_count: u32
+}
+
+pub fn StickyEngine.new() -> StickyEngine {
+    StickyEngine {
+        states: [],
+        node_map: Map.new(),
+        scroller_map: Map.new(),
+        group_starts: [],
+        group_lens: [],
+        group_indices: [],
+        stats: StickyStatsCounters.default(),
+        pass: 0u64, run_stamp: std.u64.MAX, bind_serial: 0u64, bound_count: 0u32,
+    }
+}
+
+pub fn StickyEngine.invalidate(mut eng: StickyEngine) {
+    eng.run_stamp = std.u64.MAX
+}
+
+/// Rebuilds bound sticky entries from `candidates` when `layout_run` advances.
+/// Remaps `parent_sticky_idx` across filtered-out candidates and indexes by node and scroller.
+pub fn StickyEngine.prepare(mut eng: StickyEngine, layout_run: u64, candidates: [StickyCandidate]) {
+    if eng.run_stamp == layout_run {
+        return
+    }
+    eng.run_stamp = layout_run
+    eng.stats.rebuilds += 1u64
+    let old_bound = eng.bound_count
+    eng.states.clear()
+    eng.node_map.clear()
+    eng.scroller_map.clear()
+    eng.group_starts.clear()
+    eng.group_lens.clear()
+    eng.group_indices.clear()
+    let remap = Vec.filled<u32>(candidates.len(), NONE_U32)
+    let raw_parents: Vec<u32> = []
+    let bound: u32 = 0u32
+    let scroller_ids: Vec<u32> = []
+    for i in 0u64..candidates.len() {
+        let c = candidates[i]
+        if !c.live || !c.is_sticky {
+            continue
+        }
+        let new_idx = eng.states.len().to_u32()
+        remap[i] = new_idx
+        raw_parents.push(c.parent_sticky_idx)
+        let s = StickyState.empty()
+        s.node = c.node
+        s.listed = true
+        s.parent_sticky_idx = NONE_U32
+        if c.scroller != NONE_U32 {
+            if c.is_virtual_scroller {
+                eng.stats.unbound += 1u64
+            } else {
+                s.scroller = c.scroller
+                s.at_x = c.at_x
+                s.at_y = c.at_y
+                s.size_w = c.size_w
+                s.size_h = c.size_h
+                s.parent_at_x = c.parent_at_x
+                s.parent_at_y = c.parent_at_y
+                s.parent_size_w = c.parent_size_w
+                s.parent_size_h = c.parent_size_h
+                s.margin = c.margin
+                s.parent_is_scroller = c.parent_is_scroller
+                s.insets = c.insets
+                s.rtl = c.rtl
+                bound += 1u32
+                if eng.scroller_map.get_view(c.scroller).is_none() {
+                    let gid = scroller_ids.len()
+                    let _ = eng.scroller_map.insert(c.scroller, gid)
+                    scroller_ids.push(c.scroller)
+                    eng.group_lens.push(0u64)
+                }
+                if eng.scroller_map.get_view(c.scroller) is .Some(gid) {
+                    eng.group_lens[gid] += 1u64
+                }
+            }
+        }
+        let _ = eng.node_map.insert(c.node, new_idx.to_u64())
+        eng.states.push(s)
+    }
+    // Second pass remaps parent_sticky_idx regardless of candidate ordering.
+    for j in 0u64..eng.states.len() {
+        let rp = raw_parents[j]
+        if rp != NONE_U32 && rp.to_u64() < remap.len() {
+            let mapped = remap[rp.to_u64()]
+            eng.states[j].parent_sticky_idx = if mapped != j.to_u32() { mapped } else { NONE_U32 }
+        }
+    }
+    // Build compact CSR index per scroller (zero alloc during step_scroller).
+    let off: u64 = 0u64
+    for g in 0u64..eng.group_lens.len() {
+        eng.group_starts.push(off)
+        off += eng.group_lens[g]
+    }
+    let cursors = Vec.with_capacity<u64>(eng.group_starts.len())
+    for g in 0u64..eng.group_starts.len() {
+        cursors.push(eng.group_starts[g])
+    }
+    for _ in 0u64..off {
+        eng.group_indices.push(0u64)
+    }
+    for j in 0u64..eng.states.len() {
+        let sid = eng.states[j].scroller
+        if sid != NONE_U32 {
+            if eng.scroller_map.get_view(sid) is .Some(gid) {
+                let at = cursors[gid]
+                eng.group_indices[at] = j
+                cursors[gid] = at + 1u64
+            }
+        }
+    }
+    eng.bound_count = bound
+    if bound != old_bound {
+        eng.bind_serial += 1u64
+    }
+}
+
+fn sticky_resolve_one(
+    mut eng: StickyEngine,
+    scroller_id: u32,
+    ss: ScrollState,
+    pad: StickyScrollerPad,
+    idx: u64,
+    pass: u64,
+    depth: u32,
+) -> (f64, f64) {
+    let st = eng.states[idx]
+    if st.pass == pass {
+        return (st.sh_x, st.sh_y)
+    }
+    eng.states[idx].pass = pass
+    eng.states[idx].sh_x = 0.0f64
+    eng.states[idx].sh_y = 0.0f64
+    if depth > STICKY_MAX_DEPTH {
+        return (0.0f64, 0.0f64)
+    }
+    // Accumulate shifts of ancestor sticky nodes bound to the same scroller (iterative up chain).
+    let anc_x = 0.0f64
+    let anc_y = 0.0f64
+    let p_idx = st.parent_sticky_idx
+    if p_idx != NONE_U32 && p_idx.to_u64() < eng.states.len() {
+        let p_st = eng.states[p_idx.to_u64()]
+        if p_st.scroller == scroller_id {
+            let (px, py) = sticky_resolve_one(mut eng, scroller_id, ss, pad, p_idx.to_u64(), pass, depth + 1u32)
+            anc_x += px
+            anc_y += py
+        }
+    }
+    let ins = ss.inset_edges()
+    let ins_left = if ss.rtl { ins.trail_x } else { ins.lead_x }
+    let ins_right = if ss.rtl { ins.lead_x } else { ins.trail_x }
+    let cont_lo_x = (if st.parent_is_scroller { pad.pad_left } else { st.parent_at_x + anc_x }) + st.margin[3]
+    let cont_lo_y = (if st.parent_is_scroller { pad.pad_top } else { st.parent_at_y + anc_y }) + st.margin[0]
+    let cont_hi_x = (if st.parent_is_scroller {
+        std.f64.max(ss.occupied_w - pad.pad_right, pad.pad_left)
+    } else {
+        st.parent_at_x + anc_x + st.parent_size_w
+    }) - st.margin[1]
+    let cont_hi_y = (if st.parent_is_scroller {
+        std.f64.max(ss.occupied_h - pad.pad_bottom, pad.pad_top)
+    } else {
+        st.parent_at_y + anc_y + st.parent_size_h
+    }) - st.margin[2]
+    let at_x = st.at_x + anc_x
+    let at_y = st.at_y + anc_y
+    let view_x = ss.dx + pad.pad_left + ins_left
+    let view_y = ss.dy + pad.pad_top + ins.lead_y
+    let len_x = std.f64.max(ss.view_w.to_f64() - pad.pad_left - pad.pad_right - ins_left - ins_right, 0.0f64)
+    let len_y = std.f64.max(ss.view_h.to_f64() - pad.pad_top - pad.pad_bottom - ins.lead_y - ins.trail_y, 0.0f64)
+    let ax = StickyAxis.from_opts(
+        sticky_resolve_inset(st.insets[3], len_x),
+        sticky_resolve_inset(st.insets[1], len_x),
+        !st.rtl,
+    )
+    let ay = StickyAxis.from_opts(
+        sticky_resolve_inset(st.insets[0], len_y),
+        sticky_resolve_inset(st.insets[2], len_y),
+        true,
+    )
+    let x = sticky_place(at_x, st.size_w, view_x, len_x, ax, cont_lo_x, cont_hi_x)
+    let y = sticky_place(at_y, st.size_h, view_y, len_y, ay, cont_lo_y, cont_hi_y)
+    let sh_x = x - st.at_x - anc_x
+    let sh_y = y - st.at_y - anc_y
+    eng.states[idx].sh_x = sh_x
+    eng.states[idx].sh_y = sh_y
+    eng.states[idx].stuck = sticky_stuck_of(sh_x, sh_y)
+    eng.stats.clamps += 1u64
+    (sh_x, sh_y)
+}
+
+/// Evaluates all sticky nodes bound to `scroller_id` when the container's key/pad/base_y changed (zero heap allocs).
+pub fn StickyEngine.step_scroller(
+    mut eng: StickyEngine,
+    scroller_id: u32,
+    mut ss: ScrollState,
+    pad: StickyScrollerPad,
+    scale: f32,
+) {
+    if eng.bound_count == 0u32 {
+        return
+    }
+    let .Some(gid) = eng.scroller_map.get_view(scroller_id) else {
+        return
+    }
+    let key = sticky_key_of(ss, scale)
+    let pa = sticky_pad_arr(pad)
+    if !ss.sticky_stale
+        && sticky_key_eq(key, ss.sticky_key)
+        && sticky_pad_eq(pa, ss.sticky_pad)
+        && std.f64.to_bits(ss.base_y) == std.f64.to_bits(ss.sticky_base_y)
+    {
+        return
+    }
+    ss.sticky_key = key
+    ss.sticky_pad = pa
+    ss.sticky_base_y = ss.base_y
+    ss.sticky_stale = false
+    eng.stats.steps += 1u64
+    eng.pass += 1u64
+    let pass = eng.pass
+    let start = eng.group_starts[gid]
+    let len = eng.group_lens[gid]
+    for k in 0u64..len {
+        let idx = eng.group_indices[start + k]
+        let _ = sticky_resolve_one(mut eng, scroller_id, ss, pad, idx, pass, 0u32)
+    }
+}
+
+/// Returns wire `StickyStats` snapshot.
+pub fn StickyEngine.wire_stats(eng: StickyEngine) -> zrowui_core_wire.StickyStats {
+    zrowui_core_wire.StickyStats {
+        size: zrowui_abi.SCROLL_STICKY_STATS_SIZE
+        version: zrowui_core_wire.STICKY_STATS_VERSION
+        nodes: eng.states.len().to_u32()
+        bound: eng.bound_count
+        unbound: eng.stats.unbound
+        steps: eng.stats.steps
+        clamps: eng.stats.clamps
+        rebuilds: eng.stats.rebuilds
+    }
+}
+
+/// Returns wire `StickyNode` record for sticky entry at `node` (zeroed if unlisted).
+pub fn StickyEngine.wire_node(eng: StickyEngine, node: u32) -> zrowui_core_wire.StickyNode {
+    if eng.node_map.get_view(node) is .Some(idx) {
+        let st = eng.states[idx]
+        if st.listed {
+            let flags = zrowui_abi.SCROLL_STICKY_NODE_LISTED
+                | (if st.scroller != NONE_U32 { zrowui_abi.SCROLL_STICKY_NODE_BOUND } else { 0u32 })
+                | (if st.stuck { zrowui_abi.SCROLL_STICKY_NODE_STUCK } else { 0u32 })
+            return zrowui_core_wire.StickyNode {
+                size: zrowui_abi.SCROLL_STICKY_NODE_SIZE
+                flags: flags
+                shift_x: st.sh_x.to_f32()
+                shift_y: st.sh_y.to_f32()
+            }
+        }
+    }
+    zrowui_core_wire.StickyNode {
+        size: zrowui_abi.SCROLL_STICKY_NODE_SIZE
+        flags: 0u32
+        shift_x: 0.0f32
+        shift_y: 0.0f32
+    }
+}

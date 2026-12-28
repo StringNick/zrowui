@@ -1,0 +1,728 @@
+// Live-region announcements (a11y-announcements).
+// Fixed bug from `live_regions.zig:208`: Zig's `std.mem.sort` (pdqsort) is UNSTABLE and could
+// reorder equal-politeness announcements despite the doc claiming tree order is preserved.
+// `LiveTracker.scan` uses an O(n) stable two-pass partition (assertive first, then polite).
+// Dropped dead unused `first: bool` parameter from `visit`.
+namespace zrowui_core_ax
+
+pub const LIVE_MAX_TEXT_BYTES: u64 = 4096u64
+pub const LIVE_MAX_REGIONS: u64 = 64u64
+pub const LIVE_MAX_LOG_CHILDREN: u64 = 256u64
+pub const LIVE_RECORD_HEAD_SIZE: u32 = 24u32
+pub const LIVE_READ_HEAD_SIZE: u32 = 12u32
+pub const LIVE_MAX_RECORDS: u32 = 64u32
+pub const LIVE_MAX_RECORD_BYTES: u64 = 16384u64
+
+@derive(Copy, Eq, Ord, Show)
+pub enum LivePoliteness {
+    None
+    Polite
+    Assertive
+}
+
+pub fn live_politeness_to_u8(p: LivePoliteness) -> u8 {
+    match p {
+        .None => 0u8
+        .Polite => 1u8
+        .Assertive => 2u8
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LiveKind {
+    Change
+    Appear
+    Append
+    Imperative
+}
+
+pub fn live_kind_to_u8(k: LiveKind) -> u8 {
+    match k {
+        .Change => 1u8
+        .Appear => 2u8
+        .Append => 3u8
+        .Imperative => 4u8
+    }
+}
+
+/// Effective politeness of a semantic block (`live` override, else role default).
+pub fn live_effective(b: SemBlock) -> LivePoliteness {
+    let lv = b.live.to_u32()
+    if lv == LIVE_OFF {
+        return .None
+    }
+    if lv == LIVE_POLITE {
+        return .Polite
+    }
+    if lv == LIVE_ASSERTIVE {
+        return .Assertive
+    }
+    let role = b.role.to_u32()
+    if role == ROLE_ALERT {
+        .Assertive
+    } else if role == ROLE_STATUS || role == ROLE_LOG {
+        .Polite
+    } else {
+        .None
+    }
+}
+
+pub fn live_is_region(b: Option<view SemBlock>) -> bool {
+    match b {
+        .Some(blk) => live_effective(blk) != .None
+        .None => false
+    }
+}
+
+/// Narrow view of one live tree node for live-region scanning.
+pub struct LiveTreeNode {
+    pub generation: u32
+    pub parent: u32
+    pub first: u32
+    pub next: u32
+    pub ax_hidden: bool
+    pub hidden: bool
+    pub blocked: bool
+    pub leaving: bool
+    pub is_field: bool
+    pub text: str
+    pub sem_idx: u32
+}
+
+pub struct LiveTreeView {
+    pub nodes: Vec<LiveTreeNode>
+    pub sem_blocks: Vec<SemBlock>
+    pub live_count: u32
+    pub live_epoch: u32
+}
+
+fn live_sem_idx_of(view: LiveTreeView, idx: u32) -> u32 {
+    if idx.to_u64() >= view.nodes.len() {
+        return NONE_U32
+    }
+    let si = view.nodes[idx.to_u64()].sem_idx
+    if si == NONE_U32 || si.to_u64() >= view.sem_blocks.len() {
+        return NONE_U32
+    }
+    si
+}
+
+fn live_is_secret_idx(view: LiveTreeView, si: u32) -> bool {
+    si != NONE_U32 && (view.sem_blocks[si.to_u64()].states & (STATE_PASSWORD | STATE_REDACT)) != 0u32
+}
+
+fn is_ascii_ws(c: u8) -> bool {
+    c == 0x20u8 || c == 0x09u8 || c == 0x0du8 || c == 0x0au8
+}
+
+fn trim_ws_bounds(bytes: [u8]) -> (u64, u64) {
+    let lo: u64 = 0u64
+    let hi = bytes.len()
+    while lo < hi && is_ascii_ws(bytes[lo]) {
+        lo += 1u64
+    }
+    while hi > lo && is_ascii_ws(bytes[hi - 1u64]) {
+        hi -= 1u64
+    }
+    (lo, hi)
+}
+
+fn live_text_raw(mut buf: Vec<u8>, bytes: [u8], cap: u64) -> bool {
+    if buf.len() >= cap {
+        return true
+    }
+    let rem = cap - buf.len()
+    let take = if bytes.len() > rem { floor_utf8_boundary(bytes, rem) } else { bytes.len() }
+    for i in 0u64..take {
+        buf.push(bytes[i])
+    }
+    bytes.len() > rem
+}
+
+fn live_text_put(mut buf: Vec<u8>, s: str, cap: u64) -> bool {
+    let raw = std.bytes.of_str(s)
+    let (lo, hi) = trim_ws_bounds(raw)
+    if lo >= hi || buf.len() >= cap {
+        return buf.len() >= cap
+    }
+    if buf.len() != 0u64 {
+        let full = live_text_raw(mut buf, [0x20u8], cap)
+        if full {
+            return true
+        }
+    }
+    live_text_raw(mut buf, raw[lo..hi], cap)
+}
+
+/// Computes the spoken text of `root`'s subtree in logical order, capped at `cap` on a UTF-8 boundary.
+pub fn live_region_text(view: LiveTreeView, root: u32, cap: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if root.to_u64() >= view.nodes.len() {
+        return out
+    }
+    let full = false
+    let rsi = live_sem_idx_of(view, root)
+    if rsi != NONE_U32 {
+        full = live_text_put(mut out, view.sem_blocks[rsi.to_u64()].label, cap)
+    }
+    let c = root
+    let max_steps = view.nodes.len() + 1u64
+    for _ in 0u64..max_steps {
+        if full {
+            break
+        }
+        let n = view.nodes[c.to_u64()]
+        let descend = true
+        let si = live_sem_idx_of(view, c)
+        if c != root {
+            let skip = n.ax_hidden || n.hidden || n.blocked || n.leaving || n.is_field
+                || live_is_secret_idx(view, si)
+                || (si != NONE_U32 && live_effective(view.sem_blocks[si.to_u64()]) != .None)
+            if skip {
+                descend = false
+            } else if si != NONE_U32 {
+                if view.sem_blocks[si.to_u64()].label.len() != 0u64 {
+                    full = live_text_put(mut out, view.sem_blocks[si.to_u64()].label, cap)
+                    descend = false
+                } else {
+                    full = live_text_put(mut out, n.text, cap)
+                }
+            } else {
+                full = live_text_put(mut out, n.text, cap)
+            }
+        } else if !live_is_secret_idx(view, si) {
+            full = live_text_put(mut out, n.text, cap)
+        }
+        if descend && n.first != AX_NONE && n.first.to_u64() < view.nodes.len() {
+            c = n.first
+            continue
+        }
+        if c == root {
+            break
+        }
+        while c != root && view.nodes[c.to_u64()].next == AX_NONE {
+            let p = view.nodes[c.to_u64()].parent
+            if p == AX_NONE || p.to_u64() >= view.nodes.len() {
+                c = root
+                break
+            }
+            c = p
+        }
+        if c == root {
+            break
+        }
+        c = view.nodes[c.to_u64()].next
+    }
+    out
+}
+
+@overflow(wrap)
+fn fnv1a_64(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0u64..bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+@derive(Copy, Eq, Show)
+pub struct LivePending {
+    pub node: zrowui_core_wire.Handle
+    pub politeness: LivePoliteness
+    pub kind: LiveKind
+    pub off: u32
+    pub len: u32
+}
+
+struct LiveRegionState {
+    node: zrowui_core_wire.Handle
+    hash: u64
+    initialized: bool
+    has_announced: bool
+    last_announce_frame: u64
+    children: Vec<zrowui_core_wire.Handle>
+    seen: bool
+}
+
+fn handle_eq(a: zrowui_core_wire.Handle, b: zrowui_core_wire.Handle) -> bool {
+    a.index == b.index && a.generation == b.generation
+}
+
+fn handle_list_contains(list: [zrowui_core_wire.Handle], h: zrowui_core_wire.Handle) -> bool {
+    for i in 0u64..list.len() {
+        if handle_eq(list[i], h) {
+            return true
+        }
+    }
+    false
+}
+
+/// Per-window live-region change detector with coalescing, preorder traversal, and stable assertive-first ordering.
+pub struct LiveTracker {
+    pub regions: Vec<LiveRegionState>
+    pub primed: bool
+    pub seq: u64
+    pub epoch: u32
+    pub frames: u64
+    pub polite_cooldown_frames: u64
+    pub untracked: u32
+    pub pending: Vec<LivePending>
+    pub pool: Vec<u8>
+    pub kids: Vec<zrowui_core_wire.Handle>
+    pub kids_head: u64
+    pub kids_count: u64
+    pub scan_hits: Vec<u32>
+    pub sort_scratch: Vec<LivePending>
+}
+
+pub fn LiveTracker.new() -> LiveTracker {
+    LiveTracker {
+        regions: []
+        primed: false
+        seq: std.u64.MAX
+        epoch: 0u32
+        frames: 0u64
+        polite_cooldown_frames: 15u64
+        untracked: 0u32
+        pending: []
+        pool: []
+        kids: []
+        kids_head: 0u64
+        kids_count: 0u64
+        scan_hits: []
+        sort_scratch: []
+    }
+}
+
+pub fn LiveTracker.reset(mut t: LiveTracker) {
+    t.regions.clear()
+    t.primed = false
+    t.seq = std.u64.MAX
+}
+
+@overflow(wrap)
+pub fn LiveTracker.note_frame(mut t: LiveTracker) {
+    t.frames = t.frames + 1u64
+}
+
+pub fn LiveTracker.text(t: LiveTracker, p: LivePending) -> [u8] {
+    let s = p.off.to_u64()
+    t.pool[s..(s + p.len.to_u64())]
+}
+
+fn tracker_find(t: LiveTracker, h: zrowui_core_wire.Handle) -> Option<u64> {
+    for i in 0u64..t.regions.len() {
+        if handle_eq(t.regions[i].node, h) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn tracker_emit(
+    mut t: LiveTracker,
+    node: zrowui_core_wire.Handle,
+    p: LivePoliteness,
+    kind: LiveKind,
+    txt: [u8],
+) {
+    if txt.len() == 0u64 {
+        return
+    }
+    let off = t.pool.len().to_u32()
+    for i in 0u64..txt.len() {
+        t.pool.push(txt[i])
+    }
+    t.pending.push(LivePending { node: node, politeness: p, kind: kind, off: off, len: txt.len().to_u32() })
+}
+
+fn tracker_kid_at(t: LiveTracker, logical_i: u64) -> zrowui_core_wire.Handle {
+    let cap = t.kids.len()
+    t.kids[(t.kids_head + logical_i) % cap]
+}
+
+fn tracker_collect_log_children(mut t: LiveTracker, view: LiveTreeView, log_idx: u32) {
+    // O(1) ring buffer of the last LIVE_MAX_LOG_CHILDREN visible children.
+    if t.kids.len() < LIVE_MAX_LOG_CHILDREN {
+        t.kids.clear()
+        for _ in 0u64..LIVE_MAX_LOG_CHILDREN {
+            t.kids.push(zrowui_core_wire.Handle.null())
+        }
+    }
+    t.kids_head = 0u64
+    t.kids_count = 0u64
+    let c = view.nodes[log_idx.to_u64()].first
+    let max_steps = view.nodes.len() + 1u64
+    for _ in 0u64..max_steps {
+        if c == AX_NONE || c.to_u64() >= view.nodes.len() {
+            break
+        }
+        let n = view.nodes[c.to_u64()]
+        if !(n.ax_hidden || n.hidden || n.blocked || n.leaving) {
+            let h = zrowui_core_wire.Handle.new(c, n.generation)
+            if t.kids_count == LIVE_MAX_LOG_CHILDREN {
+                t.kids[t.kids_head] = h
+                t.kids_head = (t.kids_head + 1u64) % LIVE_MAX_LOG_CHILDREN
+            } else {
+                let slot = (t.kids_head + t.kids_count) % LIVE_MAX_LOG_CHILDREN
+                t.kids[slot] = h
+                t.kids_count += 1u64
+            }
+        }
+        c = n.next
+    }
+}
+
+fn tracker_log_appended(
+    mut t: LiveTracker,
+    view: LiveTreeView,
+    reg_idx: u64,
+    p: LivePoliteness,
+    silent: bool,
+) -> bool {
+    if silent || t.kids_count == 0u64 {
+        return false
+    }
+    let start: u64 = 0u64
+    let old = t.regions[reg_idx].children.view_of()
+    let k = t.kids_count
+    while k > 0u64 {
+        k -= 1u64
+        if handle_list_contains(old, tracker_kid_at(t, k)) {
+            start = k + 1u64
+            break
+        }
+    }
+    if start >= t.kids_count {
+        return false
+    }
+    // Collect newly appended children's texts once in reverse (bounded by LIVE_MAX_TEXT_BYTES).
+    let pieces: Vec<Vec<u8>> = []
+    let bytes: u64 = 0u64
+    let from = t.kids_count
+    let check_cap = start == 0u64 && old.len() != 0u64
+    while from > start {
+        let kid = tracker_kid_at(t, from - 1u64)
+        if !handle_list_contains(old, kid) {
+            let piece = live_region_text(view, kid.index, LIVE_MAX_TEXT_BYTES)
+            if check_cap && bytes + piece.len() + 1u64 > LIVE_MAX_TEXT_BYTES && pieces.len() > 0u64 {
+                break
+            }
+            bytes += piece.len() + 1u64
+            pieces.push(move piece)
+        }
+        from -= 1u64
+    }
+    if pieces.len() == 0u64 {
+        return false
+    }
+    let buf: Vec<u8> = []
+    let pi = pieces.len()
+    while pi > 0u64 {
+        pi -= 1u64
+        let s = (try std.text.from_utf8_slice(pieces[pi].view_of())).ok() ?? ""
+        let _ = live_text_put(mut buf, s, LIVE_MAX_TEXT_BYTES)
+    }
+    if buf.len() == 0u64 {
+        return false
+    }
+    tracker_emit(mut t, t.regions[reg_idx].node, p, .Append, buf.view_of())
+    true
+}
+
+fn tracker_replace_children_from_ring(
+    mut dst: Vec<zrowui_core_wire.Handle>,
+    kids: [zrowui_core_wire.Handle],
+    head: u64,
+    count: u64,
+) {
+    dst.clear()
+    let cap = kids.len()
+    if cap == 0u64 {
+        return
+    }
+    for i in 0u64..count {
+        dst.push(kids[(head + i) % cap])
+    }
+}
+
+fn tracker_polite_ready(t: LiveTracker, ri: u64, p: LivePoliteness) -> bool {
+    if p != .Polite || t.polite_cooldown_frames == 0u64 || !t.regions[ri].has_announced {
+        return true
+    }
+    if t.frames <= t.regions[ri].last_announce_frame {
+        return true
+    }
+    t.frames - t.regions[ri].last_announce_frame >= t.polite_cooldown_frames
+}
+
+fn tracker_stable_partition_assertive_first(mut t: LiveTracker) {
+    // O(n) stable two-pass partition: preserves exact tree order within assertive and within polite.
+    if t.pending.len() <= 1u64 {
+        return
+    }
+    t.sort_scratch.clear()
+    for i in 0u64..t.pending.len() {
+        if t.pending[i].politeness == .Assertive {
+            t.sort_scratch.push(t.pending[i])
+        }
+    }
+    for i in 0u64..t.pending.len() {
+        if t.pending[i].politeness != .Assertive {
+            t.sort_scratch.push(t.pending[i])
+        }
+    }
+    for i in 0u64..t.sort_scratch.len() {
+        t.pending[i] = t.sort_scratch[i]
+    }
+    t.sort_scratch.clear()
+}
+
+/// Scans all live regions under `root` in preorder tree order and populates `t.pending`
+/// (assertive first, then polite, tree order within each).
+pub fn LiveTracker.scan(mut t: LiveTracker, view: LiveTreeView, root: zrowui_core_wire.Handle, seq: u64) {
+    t.pending.clear()
+    t.pool.clear()
+    if seq == t.seq && view.live_epoch == t.epoch && t.primed {
+        return
+    }
+    let silent = !t.primed && t.frames > 1u64
+    t.primed = true
+    for i in 0u64..t.regions.len() {
+        t.regions[i].seen = false
+    }
+    t.scan_hits.clear()
+    if view.live_count != 0u32
+        && root.index.to_u64() < view.nodes.len()
+        && view.nodes[root.index.to_u64()].generation == root.generation
+    {
+        // Phase 1: preorder traversal from root (true tree order, O(1) hidden subtree skip).
+        let c = root.index
+        let max_steps = view.nodes.len() + 1u64
+        for _ in 0u64..max_steps {
+            if c == AX_NONE || c.to_u64() >= view.nodes.len() {
+                break
+            }
+            let n = view.nodes[c.to_u64()]
+            let is_hidden = n.ax_hidden || n.hidden || n.blocked || n.leaving
+            if !is_hidden {
+                let si = live_sem_idx_of(view, c)
+                if si != NONE_U32 && live_effective(view.sem_blocks[si.to_u64()]) != .None {
+                    t.scan_hits.push(c)
+                    let h = zrowui_core_wire.Handle.new(c, n.generation)
+                    if tracker_find(t, h) is .Some(ri) {
+                        t.regions[ri].seen = true
+                    }
+                }
+                if n.first != AX_NONE && n.first.to_u64() < view.nodes.len() {
+                    c = n.first
+                    continue
+                }
+            }
+            if c == root.index {
+                break
+            }
+            while c != root.index && view.nodes[c.to_u64()].next == AX_NONE {
+                let p = view.nodes[c.to_u64()].parent
+                if p == AX_NONE || p.to_u64() >= view.nodes.len() {
+                    c = root.index
+                    break
+                }
+                c = p
+            }
+            if c == root.index {
+                break
+            }
+            c = view.nodes[c.to_u64()].next
+        }
+    }
+    // Phase 2: prune vanished regions BEFORE enforcing LIVE_MAX_REGIONS so replacements succeed.
+    let k = t.regions.len()
+    while k > 0u64 {
+        k -= 1u64
+        if !t.regions[k].seen {
+            let last = t.regions.len() - 1u64
+            if k != last {
+                let moved = t.regions.pop() catch { NotFound => break }
+                t.regions[k] = moved
+            } else {
+                let _ = t.regions.pop() catch { NotFound => break }
+            }
+        }
+    }
+    // Phase 3: evaluate collected live regions in tree order.
+    let untracked: u32 = 0u32
+    for hi in 0u64..t.scan_hits.len() {
+        let idx = t.scan_hits[hi]
+        let si = live_sem_idx_of(view, idx)
+        if si == NONE_U32 {
+            continue
+        }
+        let p = live_effective(view.sem_blocks[si.to_u64()])
+        if p == .None {
+            continue
+        }
+        let h = zrowui_core_wire.Handle.new(idx, view.nodes[idx.to_u64()].generation)
+        let existing = tracker_find(t, h)
+        if existing.is_none() && t.regions.len() >= LIVE_MAX_REGIONS {
+            untracked += 1u32
+            continue
+        }
+        if (view.sem_blocks[si.to_u64()].states & STATE_BUSY) != 0u32 {
+            if existing.is_none() {
+                // Record placeholder so clearing STATE_BUSY later emits .Change even for polite status.
+                t.regions.push(LiveRegionState {
+                    node: h, hash: 0u64, initialized: false, has_announced: false,
+                    last_announce_frame: 0u64, children: [], seen: true,
+                })
+            }
+            continue
+        }
+        let is_log = view.sem_blocks[si.to_u64()].role.to_u32() == ROLE_LOG
+        if is_log {
+            tracker_collect_log_children(mut t, view, idx)
+            if existing is .Some(ri) {
+                let allow_polite = tracker_polite_ready(t, ri, p)
+                if allow_polite {
+                    let emitted = tracker_log_appended(mut t, view, ri, p, silent)
+                    if emitted {
+                        t.regions[ri].has_announced = true
+                        t.regions[ri].last_announce_frame = t.frames
+                    }
+                    tracker_replace_children_from_ring(mut t.regions[ri].children, t.kids.view_of(), t.kids_head, t.kids_count)
+                    t.regions[ri].initialized = true
+                }
+            } else {
+                let kids_copy: Vec<zrowui_core_wire.Handle> = []
+                tracker_replace_children_from_ring(mut kids_copy, t.kids.view_of(), t.kids_head, t.kids_count)
+                t.regions.push(LiveRegionState {
+                    node: h, hash: 0u64, initialized: true, has_announced: false,
+                    last_announce_frame: 0u64, children: kids_copy, seen: true,
+                })
+            }
+        } else {
+            let txt = live_region_text(view, idx, LIVE_MAX_TEXT_BYTES)
+            let hash = fnv1a_64(txt.view_of())
+            if existing is .Some(ri) {
+                let was_uninit = !t.regions[ri].initialized
+                if was_uninit || t.regions[ri].hash != hash {
+                    if !silent && txt.len() > 0u64 && tracker_polite_ready(t, ri, p) {
+                        t.regions[ri].hash = hash
+                        t.regions[ri].initialized = true
+                        t.regions[ri].has_announced = true
+                        t.regions[ri].last_announce_frame = t.frames
+                        tracker_emit(mut t, h, p, .Change, txt.view_of())
+                    } else if silent || txt.len() == 0u64 {
+                        t.regions[ri].hash = hash
+                        t.regions[ri].initialized = true
+                    }
+                }
+            } else {
+                let is_alert = view.sem_blocks[si.to_u64()].role.to_u32() == ROLE_ALERT
+                    && view.sem_blocks[si.to_u64()].live.to_u32() != LIVE_OFF
+                let announce = !silent && is_alert && txt.len() > 0u64
+                t.regions.push(LiveRegionState {
+                    node: h, hash: hash, initialized: true, has_announced: announce,
+                    last_announce_frame: if announce { t.frames } else { 0u64 },
+                    children: [], seen: true,
+                })
+                if announce {
+                    tracker_emit(mut t, h, p, .Appear, txt.view_of())
+                }
+            }
+        }
+    }
+    t.untracked = untracked
+    t.seq = seq
+    t.epoch = view.live_epoch
+    tracker_stable_partition_assertive_first(mut t)
+}
+
+// ---- Bounded announcement recorder (test hook / inspector) -----------------------------------------
+
+pub struct LiveRecorder {
+    pub armed: bool
+    pub bytes: Vec<u8>
+    pub count: u32
+    pub dropped: u32
+}
+
+pub fn LiveRecorder.new() -> LiveRecorder {
+    LiveRecorder { armed: false, bytes: [], count: 0u32, dropped: 0u32 }
+}
+
+pub fn LiveRecorder.is_armed(r: LiveRecorder) -> bool {
+    r.armed
+}
+
+pub fn LiveRecorder.arm(mut r: LiveRecorder, on: bool) {
+    r.armed = on
+    if !on {
+        r.bytes.clear()
+        r.count = 0u32
+        r.dropped = 0u32
+    }
+}
+
+@overflow(wrap)
+fn wrap_inc_u32(v: u32) -> u32 {
+    v + 1u32
+}
+
+pub fn LiveRecorder.record(
+    mut r: LiveRecorder,
+    window: zrowui_core_wire.Handle,
+    node: zrowui_core_wire.Handle,
+    p: LivePoliteness,
+    kind: LiveKind,
+    txt: [u8],
+) {
+    if !r.armed {
+        return
+    }
+    let padded = align_up_4(txt.len())
+    if r.count >= LIVE_MAX_RECORDS || r.bytes.len() + LIVE_RECORD_HEAD_SIZE.to_u64() + padded > LIVE_MAX_RECORD_BYTES {
+        r.dropped = wrap_inc_u32(r.dropped)
+        return
+    }
+    let head = Vec.with_capacity<u8>(LIVE_RECORD_HEAD_SIZE.to_u64())
+    for _ in 0u64..LIVE_RECORD_HEAD_SIZE.to_u64() {
+        head.push(0u8)
+    }
+    let flags = live_politeness_to_u8(p).to_u32() | (live_kind_to_u8(kind).to_u32() << 8u32)
+    ax_wr_u32_le(mut head.slice_mut(0u64, 24u64), 0u64, window.index)
+    ax_wr_u32_le(mut head.slice_mut(0u64, 24u64), 4u64, window.generation)
+    ax_wr_u32_le(mut head.slice_mut(0u64, 24u64), 8u64, node.index)
+    ax_wr_u32_le(mut head.slice_mut(0u64, 24u64), 12u64, node.generation)
+    ax_wr_u32_le(mut head.slice_mut(0u64, 24u64), 16u64, flags)
+    ax_wr_u32_le(mut head.slice_mut(0u64, 24u64), 20u64, txt.len().to_u32())
+    for i in 0u64..head.len() {
+        r.bytes.push(head[i])
+    }
+    for i in 0u64..txt.len() {
+        r.bytes.push(txt[i])
+    }
+    for _ in txt.len()..padded {
+        r.bytes.push(0u8)
+    }
+    r.count += 1u32
+}
+
+/// Writes `[count, dropped, total_size, ...records]` into `out` and drains when it fits.
+/// Returns needed byte length (nothing written or drained when `out.len() < need`).
+pub fn LiveRecorder.read(mut r: LiveRecorder, mut out: [u8]) -> u64 {
+    let need = LIVE_READ_HEAD_SIZE.to_u64() + r.bytes.len()
+    if need > out.len() {
+        return need
+    }
+    ax_wr_u32_le(mut out, 0u64, r.count)
+    ax_wr_u32_le(mut out, 4u64, r.dropped)
+    ax_wr_u32_le(mut out, 8u64, need.to_u32())
+    for i in 0u64..r.bytes.len() {
+        out[LIVE_READ_HEAD_SIZE.to_u64() + i] = r.bytes[i]
+    }
+    r.bytes.clear()
+    r.count = 0u32
+    r.dropped = 0u32
+    need
+}

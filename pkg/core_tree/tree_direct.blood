@@ -1,0 +1,565 @@
+namespace zrowui_core_tree
+
+// One property write or one node release, with all the upkeep that goes with it.
+// `tree_commit` (wire transactions) and `EngineContext.set_style_prop` (Blood views) both call this,
+// so a property means the same on both paths: resource slots, registries, visibility bits, dirty flags.
+
+/// True for paint-only opacity and 2D transform properties that `PatchPlan.try_patch` can update in place.
+@inline
+fn is_patch_xo_prop(id: u32) -> bool {
+    id == PROP_OPACITY
+        || id == PROP_TRANSLATE
+        || id == PROP_SCALE
+        || id == PROP_ROTATE
+        || id == PROP_SKEW
+        || id == PROP_ORIGIN
+}
+
+/// Keeps `Tree.container_nodes` and `Tree.container_serial` synchronized for node `idx`.
+fn Tree.container_reg_sync(mut t: Tree, idx: u32, ps_u: u64) {
+    let ct = container_type_of_store(t.paints[ps_u].groups)
+    let has_style = (t.paints[ps_u].groups.get(PROP_CONTAINER_STYLE) ?? 0u64) != 0u64
+    let is_cq = ct != CONTAINER_TYPE_NORMAL || has_style
+    t.container_reg_set(idx, is_cq)
+}
+
+/// Brings `PaintStyle`, registries and dirty bits in line after sparse property `id` of `node` changed in its `GroupTable`.
+/// `full` decodes the whole style (a property appeared or went away); otherwise only `new_val` is patched in.
+@overflow(wrap)
+fn tree_paint_prop_committed(
+    mut tree: Tree,
+    res: ResourceTable,
+    mut windows: WindowRegistry,
+    node: u32,
+    id: u32,
+    full: bool,
+    new_val: u64,
+) {
+    let none = zrowui_core_wire.NONE_INDEX
+    let nu = node.to_u64()
+    let ps_u = tree.nodes[nu].paint_slot.to_u64()
+    let had_trans = tree.paints[ps_u].style.has_transition()
+    let had_anchor = tree.paints[ps_u].style.anchor != 0u32
+    let had_layer = tree.paints[ps_u].style.layer
+    let had_list = tree.paints[ps_u].style.transition_list_slot
+    let decoded = full
+    tree.state_before_decode(ps_u)
+    if full {
+        tree.paints[ps_u].dirty = false
+        tree.paints[ps_u].style = style_decode(tree.paints[ps_u].groups)
+    } else {
+        if !style_patch(mut tree.paints[ps_u].style, id, new_val) {
+            tree.paints[ps_u].style = style_decode(tree.paints[ps_u].groups)
+            decoded = true
+        }
+    }
+    if tree.nodes[nu].vis.has(.Rtl) {
+        style_resolve_logical(mut tree.paints[ps_u].style, true)
+    }
+    if id == PROP_SCROLL || id == PROP_TEXT_FIELD || tree.paints[ps_u].style.scroll != 0u16 {
+        tree.side_slots_dirty = true
+    }
+    // Resolve auxiliary parsed resource slots.
+    if decoded || id == PROP_FONT_FAMILY {
+        let ff = tree.paints[ps_u].style.font_family
+        tree.paints[ps_u].style.font_family_slot = if ff != 0u64 {
+            res.aux_slot_of(ResourceTable.handle_of(ff), RES_KIND_FONT_FAMILY)
+        } else {
+            none
+        }
+    }
+    if decoded || id == PROP_FONT_FEATURE_SETTINGS {
+        let fh = tree.paints[ps_u].groups.get(PROP_FONT_FEATURE_SETTINGS) ?? 0u64
+        tree.paints[ps_u].style.font_features_slot = if fh != 0u64 {
+            res.aux_slot_of(ResourceTable.handle_of(fh), RES_KIND_FONT_FEATURES)
+        } else {
+            none
+        }
+    }
+    if decoded || id == PROP_FONT_VARIATION_SETTINGS {
+        let vh = tree.paints[ps_u].groups.get(PROP_FONT_VARIATION_SETTINGS) ?? 0u64
+        tree.paints[ps_u].style.font_variations_slot = if vh != 0u64 {
+            res.aux_slot_of(ResourceTable.handle_of(vh), RES_KIND_FONT_VARIATIONS)
+        } else {
+            none
+        }
+    }
+    if decoded || id == PROP_TRANSITION_LIST {
+        let th = tree.paints[ps_u].groups.get(PROP_TRANSITION_LIST) ?? 0u64
+        tree.paints[ps_u].style.transition_list_slot = if th != 0u64 {
+            res.aux_slot_of(ResourceTable.handle_of(th), RES_KIND_TRANSITION_LIST)
+        } else if id != PROP_TRANSITION_LIST {
+            // A list given through `EngineContext.set_transitions` has no property behind it: another property must not drop it.
+            had_list
+        } else {
+            none
+        }
+    }
+    if decoded || id == PROP_TEXT_SHADOWS {
+        let sh = tree.paints[ps_u].groups.get(PROP_TEXT_SHADOWS) ?? 0u64
+        tree.paints[ps_u].style.text_shadows_slot = if sh != 0u64 {
+            res.aux_slot_of(ResourceTable.handle_of(sh), RES_KIND_TEXT_SHADOW_LIST)
+        } else {
+            none
+        }
+    }
+    tree.state_after_decode(res, node, ps_u)
+    let want_owner = tree.paints[ps_u].style.blur > 0.0f32
+        || tree.paints[ps_u].style.material
+        || tree.paints[ps_u].style.effect
+        || tree.paints[ps_u].style.isolate
+    let in_owner = tree.paints[ps_u].reg_owner != none
+    if want_owner && !in_owner {
+        tree.owner_reg_add(node)
+    } else if !want_owner && in_owner {
+        tree.owner_reg_del(node)
+    }
+    let want_hidden = tree.paints[ps_u].style.hidden
+    let was_hidden = tree.nodes[nu].gfx.has(.Hidden)
+    let leaving = tree.nodes[nu].vis.has(.Leaving)
+    let had_room = tree.nodes[nu].vis.has(.Released)
+    if leaving && !want_hidden {
+        tree.leave_reclaim(node)
+    } else if want_hidden && !was_hidden && !leaving && tree.leave_wants(res, node) {
+        tree.leave_start(res, node)
+        leaving = true
+    }
+    // A node on its way out is hidden when it has left.
+    let hidden_changed = !leaving && want_hidden != was_hidden
+    let room_changed = had_room != tree.nodes[nu].vis.has(.Released)
+    if hidden_changed {
+        tree.shape_serial = tree.shape_serial + 1u64
+        if want_hidden {
+            tree.nodes[nu].gfx.set(.Laid, false)
+            tree.nodes[nu].gfx.set(.Hidden, true)
+        } else {
+            tree.nodes[nu].gfx.set(.Hidden, false)
+        }
+    }
+    tree.nodes[nu].vis.set(.Zed, tree.paints[ps_u].style.z_index != 0i32)
+    let want_ax = tree.paints[ps_u].style.aria_hidden
+    if want_ax != tree.nodes[nu].gfx.has(.AxHidden) {
+        tree.nodes[nu].gfx.set(.AxHidden, want_ax)
+        tree.link_epoch = tree.link_epoch + 1u64
+    }
+    let want_inert = tree.paints[ps_u].style.inert
+    if want_inert != tree.nodes[nu].vis.has(.Inert) {
+        tree.nodes[nu].vis.set(.Inert, want_inert)
+        if want_inert { tree.inert_count += 1u32 } else if tree.inert_count > 0u32 { tree.inert_count -= 1u32 }
+        tree.link_epoch = tree.link_epoch + 1u64
+    }
+    let want_img = tree.paints[ps_u].style.image
+    let want_gfx = tree.paints[ps_u].style.vector || want_img
+    let was_gfx = tree.nodes[nu].gfx.has(.Any)
+    tree.nodes[nu].gfx.set(.Image, want_img)
+    if want_gfx != was_gfx {
+        tree.nodes[nu].gfx.set(.Any, want_gfx)
+        if want_gfx { tree.gfx_nodes += 1u32 } else if tree.gfx_nodes > 0u32 { tree.gfx_nodes -= 1u32 }
+    }
+    let has_anchor = tree.paints[ps_u].style.anchor != 0u32
+    if has_anchor != had_anchor {
+        if had_anchor {
+            tree.anchor_remove(node)
+        } else {
+            tree.anchor_nodes.push(node)
+            tree.anchor_sorted = false
+        }
+    }
+    let new_layer = tree.paints[ps_u].style.layer
+    if new_layer != had_layer {
+        tree.layer_changed(node, had_layer, new_layer)
+    }
+    if decoded || is_container_prop(id) {
+        tree.container_reg_sync(node, ps_u)
+    }
+    let has_trans = tree.paints[ps_u].style.has_transition()
+    if has_trans && !had_trans {
+        tree.transition_reg_add(node)
+    } else if !has_trans && had_trans {
+        tree.transition_reg_del(node)
+    }
+    let affects_layout = hidden_changed || room_changed || prop_affects_layout(id)
+    if affects_layout {
+        tree.note_patch_other()
+        tree.propagate_dirty_prop(node, zrowui_core_wire.Dirty.layout(), hidden_changed || is_inherited_text(id), mut windows)
+    } else {
+        if !full
+            && !hidden_changed
+            && !room_changed
+            && !want_owner
+            && !in_owner
+            && !has_trans
+            && !had_trans
+            && !has_anchor
+            && !had_anchor
+            && new_layer == had_layer
+            && tree.paints[ps_u].state_slot == none
+            && tree.paints[ps_u].scroll_slot == none
+            && tree.paints[ps_u].style.scroll == 0u16
+            && is_patch_xo_prop(id)
+        {
+            tree.note_patch_xo(node)
+        } else {
+            tree.note_patch_other()
+        }
+        tree.change_mark(node, is_inherited_text(id))
+        tree.propagate_bits_direct(node, zrowui_core_wire.Dirty.paint_only(), mut windows)
+    }
+    if hidden_changed || room_changed {
+        let p = tree.nodes[nu].parent
+        if p != none {
+            tree.propagate_dirty(p, zrowui_core_wire.Dirty.children(), mut windows)
+        }
+    }
+}
+
+/// Returns node `idx` (already unlinked, no children) to the freelist and drops it from every registry.
+@overflow(wrap)
+pub fn tree_free_node(
+    mut tree: Tree,
+    mut res: ResourceTable,
+    mut windows: WindowRegistry,
+    idx: u32,
+    release_resources: bool,
+) {
+    let none = zrowui_core_wire.NONE_INDEX
+    let iu = idx.to_u64()
+    if tree.nodes[iu].kind == zrowui_core_wire.NODE_KIND_WINDOW {
+        let _ = windows.release_window(idx, tree.nodes[iu].generation)
+    }
+    if tree.nodes[iu].gfx.has(.Any) && tree.gfx_nodes > 0u32 { tree.gfx_nodes -= 1u32 }
+    if !tree.leaves.is_empty() { tree.leave_drop(idx) }
+    if tree.nodes[iu].vis.has(.Inert) && tree.inert_count > 0u32 { tree.inert_count -= 1u32 }
+    let ps = tree.nodes[iu].paint_slot
+    if ps != none {
+        let ps_u = ps.to_u64()
+        if tree.paints[ps_u].groups.get(PROP_CURSOR).is_some() && tree.cursor_count > 0u32 {
+            tree.cursor_count -= 1u32
+        }
+        if tree.paints[ps_u].reg_transition != none || tree.paints[ps_u].style.has_transition() {
+            tree.transition_reg_del(idx)
+        }
+        if tree.paints[ps_u].reg_owner != none { tree.owner_reg_del(idx) }
+        if tree.paints[ps_u].style.anchor != 0u32 { tree.anchor_remove(idx) }
+        // Also gives back the press-outside count, which a released layer used to keep.
+        tree.layer_changed(idx, tree.paints[ps_u].style.layer, 0u8)
+        if release_resources {
+            res.release_group_table(tree.paints[ps_u].groups)
+        }
+    }
+    if tree.nodes[iu].sticky_kid {
+        tree.sticky_set(idx, false)
+    }
+    if !tree.container_nodes.is_empty() {
+        tree.container_reg_remove(idx)
+    }
+    tree.free_paint(idx)
+    tree.free_hi(idx)
+    tree.free_text(idx)
+    tree.layout.reset_slot(idx)
+    let next_gen = tree.nodes[iu].generation + 1u32
+    let gen = if next_gen == 0u32 { 1u32 } else { next_gen }
+    tree.nodes[iu] = Node.empty()
+    tree.nodes[iu].generation = gen
+    tree.nodes[iu].next_free = tree.free_head
+    tree.free_head = idx
+    if tree.live > 0u32 { tree.live -= 1u32 }
+    tree.nodes_released += 1u64
+}
+
+fn tree_touch_z(mut tree: Tree, parent: u32) {
+    if parent == zrowui_core_wire.NONE_INDEX { return }
+    let _ = tree.ensure_paint(parent)
+    tree.z_touch(parent)
+}
+
+/// Sets property `id` on live node `idx`. Returns `false` when the value is not valid for the property.
+@overflow(wrap)
+pub fn Tree.set_prop_direct(
+    mut t: Tree,
+    mut res: ResourceTable,
+    mut windows: WindowRegistry,
+    idx: u32,
+    id: u32,
+    value: u64,
+) -> bool {
+    let iu = idx.to_u64()
+    // Fast path for updating `PROP_BACKGROUND` on an existing non-stateful painted node that already has a background.
+    // Preserves `style_validate`, `groups`, `style.background`, `commits`, `props_written`, `change_mark`, and paint dirtying.
+    if id == PROP_BACKGROUND {
+        if (value >> 32u64) != 0u64 { return false }
+        let ps_slot = t.nodes[iu].paint_slot
+        if ps_slot != zrowui_core_wire.NONE_INDEX {
+            let ps = ps_slot.to_u64()
+            if t.paints[ps].state_slot == zrowui_core_wire.NONE_INDEX
+                && (t.nodes[iu].vis.flags.bits() & zrowui_core_wire.VIS_STATED_BIT) == 0u8
+                && t.paints[ps].style.has_background
+                && t.paints[ps].style.scroll == 0u16
+            {
+                let old = t.paints[ps].groups.set(PROP_BACKGROUND, value)
+                if old is .Some(o) {
+                    if o == value { return true }
+                    t.paints[ps].style.background = Color.from_word(value.to_u32())
+                    t.commits += 1u64
+                    t.props_written += 1u64
+                    t.note_patch_other()
+                    t.change_mark(idx, false)
+                    t.propagate_bits_direct(idx, zrowui_core_wire.Dirty.paint_only(), mut windows)
+                    return true
+                }
+                t.commits += 1u64
+                t.props_written += 1u64
+                tree_paint_prop_committed(mut t, res, mut windows, idx, id, true, value)
+                return true
+            }
+        }
+    }
+    // Fast path for updating `PROP_OPACITY`, `PROP_TRANSLATE`, `PROP_SCALE`, or `PROP_ROTATE` on an existing
+    // non-stateful, non-transition, non-owner, non-scroll painted node.
+    if id == PROP_OPACITY || id == PROP_TRANSLATE || id == PROP_SCALE || id == PROP_ROTATE {
+        let valid = if id == PROP_OPACITY {
+            let f = std.f32.from_bits((value & 0xFFFF_FFFFu64).to_u32())
+            (value >> 32u64) == 0u64 && f.is_finite() && f >= 0.0f32 && f <= 1.0f32
+        } else if id == PROP_ROTATE {
+            let r = std.f32.from_bits((value & 0xFFFF_FFFFu64).to_u32())
+            (value >> 32u64) == 0u64 && r.is_finite()
+        } else {
+            let x = std.f32.from_bits((value & 0xFFFF_FFFFu64).to_u32())
+            let y = std.f32.from_bits(((value >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+            x.is_finite() && y.is_finite()
+        }
+        if !valid { return false }
+        let ps_slot = t.nodes[iu].paint_slot
+        if ps_slot != zrowui_core_wire.NONE_INDEX {
+            let ps = ps_slot.to_u64()
+            let none = zrowui_core_wire.NONE_INDEX
+            if t.paints[ps].state_slot == none
+                && (t.nodes[iu].vis.flags.bits() & zrowui_core_wire.VIS_STATED_BIT) == 0u8
+                && t.paints[ps].reg_transition == none
+                && t.paints[ps].reg_owner == none
+                && t.paints[ps].scroll_slot == none
+                && t.paints[ps].style.scroll == 0u16
+                && !t.paints[ps].style.has_transition()
+                && t.paints[ps].style.anchor == 0u32
+            {
+                let old = t.paints[ps].groups.set(id, value)
+                if old is .Some(o) {
+                    if o == value { return true }
+                    if id == PROP_OPACITY {
+                        t.paints[ps].style.opacity = std.f32.from_bits((value & 0xFFFF_FFFFu64).to_u32())
+                    } else if id == PROP_TRANSLATE {
+                        t.paints[ps].style.transform.translate = [
+                            std.f32.from_bits((value & 0xFFFF_FFFFu64).to_u32()),
+                            std.f32.from_bits(((value >> 32u64) & 0xFFFF_FFFFu64).to_u32()),
+                        ]
+                    } else if id == PROP_SCALE {
+                        t.paints[ps].style.transform.scale = [
+                            std.f32.from_bits((value & 0xFFFF_FFFFu64).to_u32()),
+                            std.f32.from_bits(((value >> 32u64) & 0xFFFF_FFFFu64).to_u32()),
+                        ]
+                    } else {
+                        t.paints[ps].style.transform.rotate = std.f32.from_bits((value & 0xFFFF_FFFFu64).to_u32())
+                    }
+                    t.commits += 1u64
+                    t.props_written += 1u64
+                    t.note_patch_xo(idx)
+                    t.change_mark(idx, false)
+                    t.propagate_bits_direct(idx, zrowui_core_wire.Dirty.paint_only(), mut windows)
+                    return true
+                }
+                t.commits += 1u64
+                t.props_written += 1u64
+                tree_paint_prop_committed(mut t, res, mut windows, idx, id, true, value)
+                return true
+            }
+        }
+    }
+    if !prop_assigned(id) && !prop_direct_only(id) { return false }
+    let n_kind = t.nodes[iu].kind
+    if prop_window_only(id) {
+        if n_kind != zrowui_core_wire.NODE_KIND_WINDOW { return false }
+        if (try window_prop_check(windows.caps, id, value)).is_err() { return false }
+    } else if group_of(id) != LAYOUT_GROUP && !prop_direct_only(id) && !style_validate(id, value) {
+        return false
+    }
+    if (id == PROP_HIDDEN || id == PROP_INERT) && n_kind == zrowui_core_wire.NODE_KIND_WINDOW {
+        return false
+    }
+    if group_of(id) == LAYOUT_GROUP {
+        let bit = 1u32 << id
+        let had = (t.nodes[iu].mask & bit) != 0u32
+        let old = if id >= LAYOUT_SLOTS.to_u32() {
+            let hs = t.ensure_hi(idx).to_u64()
+            let slot = (id - LAYOUT_SLOTS.to_u32()).to_u64()
+            let prev = t.his[hs].slots[slot]
+            t.his[hs].slots[slot] = value
+            prev
+        } else {
+            let prev = t.nodes[iu].props[id.to_u64()]
+            t.nodes[iu].props[id.to_u64()] = value
+            prev
+        }
+        if had && old == value { return true }
+        t.nodes[iu].mask = t.nodes[iu].mask | bit
+        if id == PROP_POSITION { t.sticky_set(idx, value == POSITION_STICKY.to_u64()) }
+        t.commits += 1u64
+        t.props_written += 1u64
+        t.note_patch_other()
+        t.propagate_dirty_prop(idx, zrowui_core_wire.Dirty.layout(), false, mut windows)
+        return true
+    }
+    let ps = t.ensure_paint(idx).to_u64()
+    if id == PROP_LAYER {
+        let old_l = t.layer_now(idx)
+        let new_l = (value & 0xFFu64).to_u8()
+        if (new_l & LAYER_MODAL) != 0u8 && (old_l & LAYER_MODAL) == 0u8
+            && t.modal_nodes.len() >= zrowui_core_wire.MODAL_CAP.to_u64()
+        {
+            return false
+        }
+        if (new_l & LAYER_OUTSIDE) != 0u8 && (old_l & LAYER_OUTSIDE) == 0u8
+            && t.press_count >= t.press_backstop
+        {
+            return false
+        }
+    }
+    if !t.paints[ps].groups.entries.is_empty() && is_effect_conflict_prop(id) {
+        if (try check_effect_conflicts(t, res, t.paints[ps], id, value)).is_err() {
+            return false
+        }
+    }
+    if is_exit_id(id) {
+        if n_kind == zrowui_core_wire.NODE_KIND_WINDOW { return false }
+        if (try exit_check(t.paints[ps].groups, id, value)).is_err() { return false }
+    }
+    if is_append_enter_id(id) {
+        if (try append_enter_check(id, value)).is_err() { return false }
+    }
+    if is_enter_id(id) {
+        if (try enter_check(id, value)).is_err() { return false }
+    }
+    let old = t.paints[ps].groups.set(id, value)
+    if id == PROP_CURSOR { t.has_cursor_prop = true }
+    if id == PROP_POINTER || id == PROP_INNER_STOPS || id == PROP_HOVER_FILL { t.has_pointer_targets = true }
+    if old is .Some(o) && o == value { return true }
+    if id == PROP_CURSOR && old.is_none() { t.cursor_count += 1u32 }
+    res.retain_prop(id, value)
+    if old is .Some(o) { res.release_prop(id, o) }
+    if n_kind == zrowui_core_wire.NODE_KIND_WINDOW && prop_window_only(id) {
+        if windows.find(idx, t.nodes[iu].generation) is .Some(widx) {
+            windows.list[widx].config = WindowConfig.from_store(t.paints[ps].groups)
+            windows.list[widx].config_dirty = true
+        }
+    }
+    t.commits += 1u64
+    t.props_written += 1u64
+    tree_paint_prop_committed(mut t, res, mut windows, idx, id, old.is_none(), value)
+    tree_direct_followup(mut t, idx, id)
+    true
+}
+
+/// Takes property `id` off node `idx`, which puts its default back. Returns `false` when it was not set.
+@overflow(wrap)
+pub fn Tree.unset_prop_direct(
+    mut t: Tree,
+    mut res: ResourceTable,
+    mut windows: WindowRegistry,
+    idx: u32,
+    id: u32,
+) -> bool {
+    if !prop_assigned(id) && !prop_direct_only(id) { return false }
+    let iu = idx.to_u64()
+    if group_of(id) == LAYOUT_GROUP {
+        let bit = 1u32 << id
+        if (t.nodes[iu].mask & bit) == 0u32 { return false }
+        if id >= LAYOUT_SLOTS.to_u32() {
+            let hs = t.nodes[iu].hi_slot.to_u64()
+            t.his[hs].slots[(id - LAYOUT_SLOTS.to_u32()).to_u64()] = 0u64
+        } else {
+            t.nodes[iu].props[id.to_u64()] = 0u64
+        }
+        t.nodes[iu].mask = t.nodes[iu].mask & (0xFFFF_FFFFu32 ^ bit)
+        if id == PROP_POSITION { t.sticky_set(idx, false) }
+        t.commits += 1u64
+        t.note_patch_other()
+        t.propagate_dirty_prop(idx, zrowui_core_wire.Dirty.layout(), false, mut windows)
+        return true
+    }
+    let ps = t.nodes[iu].paint_slot
+    if ps == zrowui_core_wire.NONE_INDEX { return false }
+    let .Some(old) = t.paints[ps.to_u64()].groups.unset(id) else { return false }
+    if id == PROP_CURSOR && t.cursor_count > 0u32 { t.cursor_count -= 1u32 }
+    t.paints[ps.to_u64()].groups.settle(group_of(id))
+    res.release_prop(id, old)
+    if t.nodes[iu].kind == zrowui_core_wire.NODE_KIND_WINDOW && prop_window_only(id) {
+        if windows.find(idx, t.nodes[iu].generation) is .Some(widx) {
+            windows.list[widx].config = WindowConfig.from_store(t.paints[ps.to_u64()].groups)
+            windows.list[widx].config_dirty = true
+        }
+    }
+    t.commits += 1u64
+    tree_paint_prop_committed(mut t, res, mut windows, idx, id, true, 0u64)
+    tree_direct_followup(mut t, idx, id)
+    true
+}
+
+fn Tree.sticky_set(mut t: Tree, idx: u32, on: bool) {
+    let iu = idx.to_u64()
+    if t.nodes[iu].sticky_kid == on { return }
+    t.nodes[iu].sticky_kid = on
+    if on {
+        let ps = t.ensure_paint(idx).to_u64()
+        t.paints[ps].stuck = [0.0f32, 0.0f32]
+        for i in 0u64..t.sticky_nodes.len() {
+            if t.sticky_nodes[i] == idx { return }
+        }
+        t.sticky_nodes.push(idx)
+    } else {
+        let ps = t.nodes[iu].paint_slot
+        if ps != zrowui_core_wire.NONE_INDEX {
+            t.paints[ps.to_u64()].stuck = [0.0f32, 0.0f32]
+        }
+        for i in 0u64..t.sticky_nodes.len() {
+            if t.sticky_nodes[i] == idx {
+                let _ = reg_swap_remove(mut t.sticky_nodes, i.to_u32())
+                return
+            }
+        }
+    }
+}
+
+fn tree_direct_followup(mut t: Tree, idx: u32, id: u32) {
+    if id == PROP_Z_INDEX {
+        tree_touch_z(mut t, t.nodes[idx.to_u64()].parent)
+    } else if id == PROP_LAYOUT_DIRECTION {
+        t.direction_used = true
+        resolve_direction_from(mut t, idx)
+    }
+}
+
+/// Call after `idx` moved between parents: keeps the z chains and the inherited layout direction right.
+@overflow(wrap)
+pub fn Tree.child_moved_direct(mut t: Tree, idx: u32, old_parent: u32, new_parent: u32) {
+    t.commits += 1u64
+    t.leave_moved(idx)
+    if t.nodes[idx.to_u64()].vis.has(.Zed) {
+        tree_touch_z(mut t, old_parent)
+        if new_parent != old_parent { tree_touch_z(mut t, new_parent) }
+    }
+    if t.direction_used && new_parent != zrowui_core_wire.NONE_INDEX {
+        resolve_direction_from(mut t, idx)
+    }
+}
+
+/// Call before `idx` is taken out for good: exits playing under it end, and its own is forgotten.
+pub fn Tree.leave_direct(mut t: Tree, idx: u32) {
+    if t.departures.is_empty() { return }
+    let undo: Vec<Undo> = []
+    t.depart_detach(idx, mut undo)
+    t.depart_forget(idx, mut undo)
+}
+
+/// Releases an unlinked, childless node.
+pub fn Tree.release_direct(mut t: Tree, mut res: ResourceTable, mut windows: WindowRegistry, idx: u32) {
+    tree_free_node(mut t, mut res, mut windows, idx, true)
+}

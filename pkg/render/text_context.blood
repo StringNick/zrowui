@@ -1,0 +1,185 @@
+// Portable text context and measurement queries (`render/text_context.zig`).
+// Backed by `zrowui_text_engine.PortableEngine` + `ShapeCache`.
+namespace zrowui_render
+
+pub const MAX_MEASURE_TEXT_BYTES: u64 = 4096u64
+pub const FONT_HIGH_WATER: u32 = 192u32
+pub const REFRESH_INTERVAL_NS: u64 = 30_000_000_000u64
+
+pub const TEXT_LAYOUT_HEADER_BYTES: u64 = 32u64
+pub const TEXT_LAYOUT_LINE_BYTES: u64 = 32u64
+pub const TEXT_LAYOUT_EDGE_BYTES: u64 = 12u64
+pub const TEXT_LAYOUT_VERSION: u32 = 1u32
+pub const TEXT_LAYOUT_MAX_LINES: u32 = 4096u32
+pub const TEXT_LAYOUT_GLYPH_LIMIT: u32 = 16384u32
+
+@derive(Copy, Show, Default)
+pub struct MeasuredLine {
+    pub top: f32 = 0.0f32
+    pub baseline: f32 = 0.0f32
+    pub width: f32 = 0.0f32
+    pub height: f32 = 0.0f32
+}
+
+pub struct Measurement {
+    pub size: [f32; 2]
+    pub lines: Vec<MeasuredLine>
+    pub ranges: Vec<zrowui_text_engine.LineRange>
+}
+
+pub struct TextContext {
+    pub engine: zrowui_text_engine.PortableEngine
+    pub shapes: ShapeCache
+    pub font_epoch: u32
+    pub refreshed_ns: u64
+    pub font_resets: u64
+    pub generation: u64
+}
+
+pub fn TextContext.new(move provider: zrowui_text_engine.FontProvider) -> TextContext needs { zrowui_text_engine.HbC } fails { zrowui_text_engine.EngineError } {
+    let engine = zrowui_text_engine.PortableEngine.new(move provider)?
+    TextContext {
+        engine: move engine,
+        shapes: ShapeCache.new(ShapeCacheOptions.default_opts()),
+        font_epoch: 0u32,
+        refreshed_ns: 0u64,
+        font_resets: 0u64,
+        generation: 1u64,
+    }
+}
+
+/// Constructs a browser-backed `TextContext` for WASM32 without calling HarfBuzz.
+pub fn TextContext.new_wasm() -> TextContext {
+    TextContext {
+        engine: zrowui_text_engine.PortableEngine.new_wasm(),
+        shapes: ShapeCache.new(ShapeCacheOptions.default_opts()),
+        font_epoch: 0u32,
+        refreshed_ns: 0u64,
+        font_resets: 0u64,
+        generation: 1u64,
+    }
+}
+
+pub fn TextContext.deinit(mut tc: TextContext) needs { zrowui_text_engine.HbC } {
+    tc.shapes.clear()
+    tc.engine.deinit()
+}
+
+pub fn TextContext.reset_caches(mut tc: TextContext) needs { zrowui_text_engine.HbC } {
+    tc.engine.reset_fonts()
+    tc.shapes.clear()
+    tc.generation += 1u64
+    tc.font_resets += 1u64
+}
+
+/// Adds a font file to a context whose fonts the application gave (`false` for one that uses the system's font service).
+/// Font ids start over: what was rasterised with the old ones has to go (`Renderer.reset_caches`).
+pub fn TextContext.add_font_file(mut tc: TextContext, family: str, path: str, italic: bool) -> bool needs { zrowui_text_engine.HbC } {
+    if tc.engine.provider.is_system || !tc.engine.provider.bundled.add_file(family, italic, path) { return false }
+    tc.reset_caches()
+    true
+}
+
+pub fn TextContext.trim_fonts(mut tc: TextContext) needs { zrowui_text_engine.HbC } {
+    if tc.engine.font_count() >= FONT_HIGH_WATER {
+        tc.reset_caches()
+    }
+}
+
+pub fn TextContext.refresh_if_changed(mut tc: TextContext, now_ns: u64) needs { zrowui_text_engine.HbC } {
+    tc.refreshed_ns = now_ns
+    if tc.engine.refresh_fonts() {
+        tc.shapes.clear()
+        tc.generation += 1u64
+    }
+}
+
+pub fn text_wraps(st: zrowui_core_tree.PaintStyle) -> bool {
+    st.wrap
+        && st.para.text_wrap != zrowui_abi.TEXT_TEXT_WRAP_NOWRAP.to_u8()
+        && st.para.white_space != zrowui_abi.TEXT_WHITE_SPACE_PRE.to_u8()
+}
+
+pub fn measure_text(
+    mut engine: zrowui_text_engine.PortableEngine,
+    mut shapes: ShapeCache,
+    generation: u64,
+    s: str,
+    st: zrowui_core_tree.PaintStyle,
+    runs: [zrowui_core_text_doc.RichRun],
+    width: f32,
+    scale: f32,
+    glyph_limit: u32,
+    line_limit: u32,
+    want_ranges: bool,
+    resources: zrowui_core_tree.ResourceTable,
+) -> Measurement needs { zrowui_text_engine.HbC } fails { zrowui_text_engine.EngineError } {
+    if !scale.is_finite() || scale <= 0.0f32 || width.is_nan() || width <= 0.0f32 || line_limit == 0xFFFF_FFFFu32 {
+        fail .BadText
+    }
+    let scaled_size = st.font_size * scale
+    let scaled_width = width * scale
+    if !scaled_size.is_finite() || scaled_size <= 0.0f32 || scaled_width.is_nan() {
+        fail .BadText
+    }
+    if width.is_finite() && (!scaled_width.is_finite() || scaled_width <= 0.0f32) {
+        fail .BadText
+    }
+    if st.ellipsis || st.max_lines != 0u32 {
+        fail .Unsupported
+    }
+    if s.len() > MAX_MEASURE_TEXT_BYTES {
+        fail .TooBig
+    }
+    let breaks: u32 = 0u32
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0x0Au8 {
+            breaks += 1u32
+            if breaks >= line_limit {
+                fail .TooBig
+            }
+        }
+    }
+    let opts = zrowui_text_engine.ShapeOpts.default()
+    opts.glyph_limit = glyph_limit
+    opts.max_width = if (text_wraps(st) || st.ellipsis) && scaled_width.is_finite() { scaled_width } else { 0.0f32 }
+    opts.max_lines = line_limit + 1u32
+    opts.runs = to_engine_runs(runs)
+    opts.attribute_scale = scale
+    opts.line_ranges = want_ranges
+    opts.paragraph = paragraph_of(st, scale)
+
+    let font = font_of(st, scaled_size, scale, resources)
+    let shaped = shapes.shape(mut engine, s, font, opts, generation)?
+    if shaped.lines.len() > line_limit.to_u64() || shaped.glyphs.len() > glyph_limit.to_u64() {
+        fail .TooBig
+    }
+    let inv = 1.0f32 / scale
+    let w = shaped.width * inv
+    let h = shaped.height * inv
+    if !w.is_finite() || !h.is_finite() {
+        fail .TooBig
+    }
+    let lines: Vec<MeasuredLine> = Vec.with_capacity(shaped.lines.len())
+    for i in 0u64..shaped.lines.len() {
+        let l = shaped.lines[i]
+        let lt = l.top * inv
+        let lb = l.baseline * inv
+        let lw = l.width * inv
+        let lh = l.height * inv
+        if !lt.is_finite() || !lb.is_finite() || !lw.is_finite() || !lh.is_finite() {
+            fail .TooBig
+        }
+        lines.push(MeasuredLine { top: lt, baseline: lb, width: lw, height: lh })
+    }
+    if want_ranges && shaped.line_ranges.len() != shaped.lines.len() {
+        fail .Unsupported
+    }
+    let ranges: Vec<zrowui_text_engine.LineRange> = []
+    if want_ranges {
+        for i in 0u64..shaped.line_ranges.len() {
+            ranges.push(shaped.line_ranges[i])
+        }
+    }
+    Measurement { size: [w, h], lines: lines, ranges: ranges }
+}

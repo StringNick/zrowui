@@ -1,0 +1,262 @@
+namespace zrowui_core_tree
+
+/// Two-phase quit lifecycle policy (`core/quit.zig`, P0e/W0c).
+/// User quits emit `quit_request` with a fresh non-zero token; Worker acknowledges deciding
+/// (`ack`) or replies (`reply`). An unacknowledged quit may be forced by a second user quit
+/// after `QUIT_ACK_DEADLINE_NS` (real monotonic time, never virtual clock). System quits stop at once.
+pub const QUIT_FIRST_TOKEN: u32 = 1u32
+pub const QUIT_ACK_DEADLINE_NS: u64 = 5_000_000_000u64
+pub const QUIT_ACK_DEADLINE_MS: u32 = 5_000u32
+
+@derive(Copy, Eq, Show)
+pub enum QuitKind {
+    User,
+    System,
+}
+
+@derive(Copy, Eq, Show)
+pub enum QuitAction {
+    None,
+    Stop,
+    Emit(u32),
+    Activate,
+}
+
+@derive(Copy, Eq, Show)
+pub enum QuitReplyError {
+    InvalidArg,
+    Unavailable,
+    Stale,
+    Busy,
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct QuitReply {
+    pub token: u32
+    pub accept: bool
+    pub stale: bool
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct QuitSnapshot {
+    pub closed: bool
+    pub handler: bool
+    pub pending: bool
+    pub token: u32
+    pub pending_since_ns: u64
+    pub delivered: bool
+    pub acked: bool
+    pub activations: u64
+    pub stopped: bool
+    pub forced: bool
+    pub system_pending: bool
+    pub system_done: bool
+    pub system_accept: bool
+    pub exit_suppressed: bool
+    pub safe_recorder: bool
+    pub quit_requests: u64
+    pub stop_requests: u64
+    pub replies_accepted: u64
+    pub replies_rejected: u64
+}
+
+pub struct QuitState {
+    pub handler: bool
+    pub closed: bool
+    pub delivered_token: u32
+    pub stopped: bool
+    pub forced: bool
+    pub system_pending: bool
+    pub system_done: bool
+    pub system_accept: bool
+    pub system_suppressed: bool
+    pub safe_recorder: bool
+    pub quit_requests: u64
+    pub stop_requests: u64
+    pub replies_accepted: u64
+    pub replies_rejected: u64
+    pub next_token: u32
+    pub issued_ns: u64
+    pub force_next: bool
+    pub pending_force: bool
+    pub pending_token: u32
+    pub acked_token: u32
+    pub activations: u64
+    pub mailbox: u64
+    pub owed_event: bool
+}
+
+pub fn QuitState.new() -> QuitState {
+    QuitState {
+        handler: false,
+        closed: false,
+        delivered_token: 0u32,
+        stopped: false,
+        forced: false,
+        system_pending: false,
+        system_done: false,
+        system_accept: false,
+        system_suppressed: false,
+        safe_recorder: false,
+        quit_requests: 0u64,
+        stop_requests: 0u64,
+        replies_accepted: 0u64,
+        replies_rejected: 0u64,
+        next_token: 0u32,
+        issued_ns: 0u64,
+        force_next: false,
+        pending_force: false,
+        pending_token: 0u32,
+        acked_token: 0u32,
+        activations: 0u64,
+        mailbox: 0u64,
+        owed_event: false,
+    }
+}
+
+fn QuitState.clear_pending(mut s: QuitState) {
+    s.pending_token = 0u32
+    s.delivered_token = 0u32
+    s.acked_token = 0u32
+    s.pending_force = false
+    s.mailbox = 0u64
+    s.owed_event = false
+}
+
+fn QuitState.can_force(s: QuitState, current: u32, now_ns: u64) -> bool {
+    if s.acked_token == current {
+        return false
+    }
+    let elapsed = if now_ns > s.issued_ns { now_ns - s.issued_ns } else { 0u64 }
+    elapsed >= QUIT_ACK_DEADLINE_NS
+}
+
+/// Decides what a quit request means on the owner/main thread.
+@overflow(wrap)
+pub fn QuitState.request(mut s: QuitState, kind: QuitKind, now_ns: u64, worker_alive: bool) -> QuitAction {
+    let force = s.force_next
+    s.force_next = false
+    if kind is .System {
+        s.stopped = true
+        s.stop_requests += 1u64
+        s.clear_pending()
+        s.system_pending = true
+        return .Stop
+    }
+    s.quit_requests += 1u64
+    if !worker_alive {
+        s.stopped = true
+        s.stop_requests += 1u64
+        s.clear_pending()
+        return .Stop
+    }
+    let cur = s.pending_token
+    if cur != 0u32 && !force && !s.can_force(cur, now_ns) {
+        s.activations += 1u64
+        return .Activate
+    }
+    if cur != 0u32 {
+        s.stopped = true
+        s.forced = true
+        s.stop_requests += 1u64
+        s.clear_pending()
+        return .Stop
+    }
+    let next = s.next_token + 1u32
+    s.next_token = if next == 0u32 { QUIT_FIRST_TOKEN } else { next }
+    s.issued_ns = now_ns
+    s.mailbox = 0u64
+    s.acked_token = 0u32
+    s.pending_force = force
+    s.pending_token = s.next_token
+    .Emit(s.next_token)
+}
+
+pub fn QuitState.deliver(mut s: QuitState, token: u32) {
+    if token != 0u32 && s.pending_token == token {
+        s.delivered_token = token
+        s.owed_event = false
+    }
+}
+
+pub fn QuitState.ack(mut s: QuitState, token: u32) fails { QuitReplyError } {
+    if token == 0u32 {
+        fail .InvalidArg
+    }
+    let cur = s.pending_token
+    if cur == 0u32 {
+        fail .Unavailable
+    }
+    if cur != token {
+        fail .Stale
+    }
+    s.acked_token = token
+}
+
+pub fn QuitState.reply(mut s: QuitState, token: u32, accept: bool) fails { QuitReplyError } {
+    if token == 0u32 {
+        fail .InvalidArg
+    }
+    let cur = s.pending_token
+    if cur == 0u32 {
+        fail .Unavailable
+    }
+    if cur != token {
+        fail .Stale
+    }
+    let packed = token.to_u64() | ((if accept { 2u64 } else { 1u64 }) << 32u64)
+    if s.mailbox != 0u64 {
+        if s.mailbox == packed {
+            return
+        }
+        fail .Busy
+    }
+    s.mailbox = packed
+}
+
+pub fn QuitState.take_reply(mut s: QuitState) -> Option<QuitReply> {
+    let raw = s.mailbox
+    if raw == 0u64 {
+        return .None
+    }
+    s.mailbox = 0u64
+    let token = (raw & 0xFFFF_FFFFu64).to_u32()
+    let accept = (raw >> 32u64) == 2u64
+    if token == 0u32 || s.pending_token != token {
+        return .Some(QuitReply { token: token, accept: accept, stale: true })
+    }
+    s.clear_pending()
+    if accept {
+        s.replies_accepted += 1u64
+        s.stopped = true
+        s.stop_requests += 1u64
+    } else {
+        s.replies_rejected += 1u64
+    }
+    .Some(QuitReply { token: token, accept: accept, stale: false })
+}
+
+pub fn QuitState.snapshot(s: QuitState) -> QuitSnapshot {
+    let tok = s.pending_token
+    QuitSnapshot {
+        closed: s.closed,
+        handler: s.handler,
+        pending: tok != 0u32,
+        token: tok,
+        pending_since_ns: if tok != 0u32 { s.issued_ns } else { 0u64 },
+        delivered: tok != 0u32 && s.delivered_token == tok,
+        acked: tok != 0u32 && s.acked_token == tok,
+        activations: s.activations,
+        stopped: s.stopped,
+        forced: s.forced,
+        system_pending: s.system_pending,
+        system_done: s.system_done,
+        system_accept: s.system_accept,
+        exit_suppressed: s.system_suppressed,
+        safe_recorder: s.safe_recorder,
+        quit_requests: s.quit_requests,
+        stop_requests: s.stop_requests,
+        replies_accepted: s.replies_accepted,
+        replies_rejected: s.replies_rejected,
+    }
+}

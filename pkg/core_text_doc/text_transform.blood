@@ -1,0 +1,706 @@
+namespace zrowui_core_text_doc
+
+// Text transform (`textTransform` + `whiteSpace` collapse) sidecar, mapping, derivation, and
+// transactional splice/resolve/rollback support. Ported from core/text_transform.zig over
+// zrowui_text.{case_full, collapse}.
+
+@derive(Copy)
+pub enum XformUnit {
+    U8
+    U16
+}
+
+@derive(Copy, Eq, Show)
+pub enum XformSnap {
+    Down
+    Up
+}
+
+@derive(Copy, Eq, Show)
+pub enum XformUndoKind {
+    Remap
+    Create
+    Drop
+}
+
+/// Transaction state of a transformed text leaf besides its displayed text.
+pub struct XformSidecar {
+    pub source: Vec<u8>
+    pub rich: Option<RichContent>
+    pub map: Vec<zrowui_text.Piece>
+    pub mode: zrowui_text.CaseMode
+    pub lang: zrowui_unicode_tables.Lang
+    pub mixed: bool
+    pub collapse: zrowui_text.Collapse
+    pub src16: u32
+    pub disp16: u32
+    pub touched: bool
+    pub relink: bool
+    pub links: Option<Vec<u8>>
+    pub len0: u32
+    pub src16_0: u32
+    pub lo: u32
+    pub hi: u32
+}
+
+pub fn XformSidecar.new(d: zrowui_text.Display) -> XformSidecar {
+    XformSidecar {
+        source: []
+        rich: .None
+        map: []
+        mode: d.mode
+        lang: d.lang
+        mixed: false
+        collapse: d.collapse
+        src16: 0u32
+        disp16: 0u32
+        touched: false
+        relink: false
+        links: .None
+        len0: 0u32
+        src16_0: 0u32
+        lo: 0u32
+        hi: 0u32
+    }
+}
+
+pub fn XformSidecar.display(x: XformSidecar) -> zrowui_text.Display {
+    zrowui_text.Display {
+        mode: x.mode
+        lang: x.lang
+        collapse: x.collapse
+    }
+}
+
+/// Records an application splice (`del` bytes at `off` replaced by `ins` bytes) before applying it.
+pub fn XformSidecar.touch(mut x: XformSidecar, off: u32, del: u32, ins: u32) {
+    if !x.touched {
+        x.touched = true
+        x.len0 = x.source.len().to_u32()
+        x.src16_0 = x.src16
+        x.lo = off
+        x.hi = off + ins
+        return
+    }
+    let shifted = if x.hi >= off + del { x.hi - del + ins } else { min_u32(x.hi, off) }
+    x.hi = max_u32(shifted, off + ins)
+    x.lo = min_u32(x.lo, off)
+}
+
+/// One undo record for a display rewrite inside a transaction.
+pub struct XformUndo {
+    pub kind: XformUndoKind
+    pub node: u32
+    pub old_mode: zrowui_text.CaseMode
+    pub old_lang: zrowui_unicode_tables.Lang
+    pub old_mixed: bool
+    pub old_collapse: zrowui_text.Collapse
+    pub old_rich: Option<RichContent>
+    pub old_disp16: u32
+    pub old_links: Option<Vec<u8>>
+    pub at: u64
+    pub count: u64
+    pub removed: u64
+    pub saved: u64
+    pub d0: i64
+    pub d1: i64
+    pub d2: i64
+    pub d3: i64
+}
+
+/// Per-transaction scratch buffers for `resolve_transforms`.
+pub struct XformTxn {
+    pub undo: Vec<XformUndo>
+    pub saved: Vec<zrowui_text.Piece>
+    pub out: Vec<u8>
+    pub pieces: Vec<zrowui_text.Piece>
+    pub nodes: Vec<u32>
+    pub stack: Vec<u32>
+    pub segments: Vec<zrowui_text.CaseSegment>
+    pub run_transforms: bool
+}
+
+pub fn XformTxn.new() -> XformTxn {
+    XformTxn {
+        undo: []
+        saved: []
+        out: []
+        pieces: []
+        nodes: []
+        stack: []
+        segments: []
+        run_transforms: false
+    }
+}
+
+pub fn XformTxn.clear(mut t: XformTxn) {
+    t.undo.clear()
+    t.saved.clear()
+    t.out.clear()
+    t.pieces.clear()
+    t.nodes.clear()
+    t.stack.clear()
+    t.segments.clear()
+    t.run_transforms = false
+}
+
+// ---- Piece mapping ----
+
+fn p_src(p: zrowui_text.Piece, is_u16: bool) -> u32 {
+    if is_u16 { p.s16 } else { p.s8 }
+}
+
+fn p_dst(p: zrowui_text.Piece, is_u16: bool) -> u32 {
+    if is_u16 { p.d16 } else { p.d8 }
+}
+
+fn p_sl(p: zrowui_text.Piece, is_u16: bool) -> u32 {
+    if is_u16 { p.sl16.to_u32() } else { p.sl8.to_u32() }
+}
+
+fn p_dl(p: zrowui_text.Piece, is_u16: bool) -> u32 {
+    if is_u16 { p.dl16.to_u32() } else { p.dl8.to_u32() }
+}
+
+/// Number of pieces that end at or before source offset `x`.
+pub fn pieces_before(pieces: [zrowui_text.Piece], is_u16: bool, x: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = pieces.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let p = pieces[mid]
+        if p_src(p, is_u16) + p_sl(p, is_u16) <= x {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Maps source offset `x` (a code point boundary) to display offset.
+pub fn to_display(pieces: [zrowui_text.Piece], is_u16: bool, x: u32) -> u32 {
+    let k = pieces_before(pieces, is_u16, x)
+    if k == 0u64 { return x }
+    let p = pieces[k - 1u64]
+    p_dst(p, is_u16) + p_dl(p, is_u16) + (x - p_src(p, is_u16) - p_sl(p, is_u16))
+}
+
+/// Maps display offset `y` back to source offset, snapping outward on expansions.
+pub fn to_source(pieces: [zrowui_text.Piece], is_u16: bool, y: u32, snap: XformSnap) -> u32 {
+    match snap {
+        .Down => {
+            let lo: u64 = 0u64
+            let hi: u64 = pieces.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2u64
+                let p = pieces[mid]
+                if p_dst(p, is_u16) + p_dl(p, is_u16) < y {
+                    lo = mid + 1u64
+                } else {
+                    hi = mid
+                }
+            }
+            let prev_s: u32 = if lo == 0u64 {
+                0u32
+            } else {
+                let prev = pieces[lo - 1u64]
+                p_src(prev, is_u16) + p_sl(prev, is_u16)
+            }
+            let prev_d: u32 = if lo == 0u64 {
+                0u32
+            } else {
+                let prev = pieces[lo - 1u64]
+                p_dst(prev, is_u16) + p_dl(prev, is_u16)
+            }
+            if lo == pieces.len() || y <= p_dst(pieces[lo], is_u16) {
+                return prev_s + (y - prev_d)
+            }
+            let p = pieces[lo]
+            if y == p_dst(p, is_u16) + p_dl(p, is_u16) {
+                p_src(p, is_u16) + p_sl(p, is_u16)
+            } else {
+                p_src(p, is_u16)
+            }
+        }
+        .Up => {
+            let lo: u64 = 0u64
+            let hi: u64 = pieces.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2u64
+                let p = pieces[mid]
+                if p_dst(p, is_u16) <= y {
+                    lo = mid + 1u64
+                } else {
+                    hi = mid
+                }
+            }
+            if lo == 0u64 { return y }
+            let p = pieces[lo - 1u64]
+            let end_d = p_dst(p, is_u16) + p_dl(p, is_u16)
+            if y >= end_d {
+                return p_src(p, is_u16) + p_sl(p, is_u16) + (y - end_d)
+            }
+            if y == p_dst(p, is_u16) {
+                p_src(p, is_u16)
+            } else {
+                p_src(p, is_u16) + p_sl(p, is_u16)
+            }
+        }
+    }
+}
+
+/// Source UTF-16 offset of byte `at`, counted from whichever end is closer.
+pub fn source16_at(x: XformSidecar, at: u64) -> u32 {
+    let s = x.source.view_of()
+    if at <= s.len() - at {
+        rich_units16(s[0u64..at]).to_u32()
+    } else {
+        x.src16 - rich_units16(s[at..s.len()]).to_u32()
+    }
+}
+
+/// Whether `prop_id` affects a leaf's display transform or collapse.
+pub fn transform_counted(prop_id: u32) -> bool {
+    prop_id == PROP_TEXT_TRANSFORM || prop_id == PROP_WHITE_SPACE
+}
+
+fn case_mode_of(v: u32) -> zrowui_text.CaseMode {
+    match v {
+        1u32 => .Uppercase
+        2u32 => .Lowercase
+        3u32 => .Capitalize
+        _ => .None
+    }
+}
+
+fn collapse_of(v: u32) -> zrowui_text.Collapse {
+    match v {
+        0u32 => .Spaces
+        1u32 => .Spaces
+        3u32 => .PreLine
+        _ => .None
+    }
+}
+
+/// Effective transform/collapse of leaf `i` in `tree` (`.None` when departing).
+/// Windows, text fields, and nodes under a virtual text scope return identity.
+pub fn effective_transform(tree: TreeSnapshot, i: u32) -> Option<zrowui_text.Display> {
+    let idx = i.to_u64()
+    if idx >= tree.nodes.len() { return .Some(zrowui_text.Display.default()) }
+    let leaf = tree.nodes[idx]
+    if leaf.kind == NODE_KIND_WINDOW || leaf.style.has_field {
+        return .Some(zrowui_text.Display.default())
+    }
+    let mode: Option<u32> = .None
+    let lang: Option<u32> = .None
+    let ws: Option<u32> = .None
+    let c = i
+    let steps: u32 = 0u32
+    while steps <= MAX_TREE_DEPTH && c != NODE_NONE && c.to_u64() < tree.nodes.len() {
+        let n = tree.nodes[c.to_u64()]
+        if n.is_virtual_scope {
+            return .Some(zrowui_text.Display.default())
+        }
+        if mode.is_none() && n.style.text_transform is .Some(tv) {
+            mode = .Some(tv)
+        }
+        if lang.is_none() && n.style.text_language is .Some(lv) {
+            lang = .Some(lv)
+        }
+        if ws.is_none() && n.style.white_space is .Some(wv) {
+            ws = .Some(wv)
+        }
+        if n.kind == NODE_KIND_WINDOW { break }
+        if n.parent == NODE_NONE {
+            if n.state == .Departing { return .None }
+            break
+        }
+        c = n.parent
+        steps += 1u32
+    }
+    let dm: zrowui_text.CaseMode = match mode {
+        .Some(v) => case_mode_of(v)
+        .None => .None
+    }
+    let cl: zrowui_text.Collapse = match ws {
+        .Some(v) => collapse_of(v)
+        .None => .None
+    }
+    let lg = zrowui_text.lang_of(lang ?? 0u32)
+    .Some(zrowui_text.Display { mode: dm, lang: lg, collapse: cl })
+}
+
+/// Whether `c` contains a run with its own `textTransform` bit.
+pub fn content_has_run_transforms(c: Option<RichContent>) -> bool {
+    let .Some(content) = c else { return false }
+    for i in 0u64..content.runs.len() {
+        if (content.runs[i].mask & RICH_TEXT_TRANSFORM) != 0u32 { return true }
+    }
+    false
+}
+
+fn walk_utf16_to(s: [u8], byte_in: u64, unit_in: u32, target: u32) -> (u64, u32) {
+    let byte = byte_in
+    let unit = unit_in
+    while byte < s.len() && unit < target {
+        let lead = s[byte]
+        let len: u64 = if lead < 0x80u8 {
+            1u64
+        } else if lead < 0xE0u8 {
+            2u64
+        } else if lead < 0xF0u8 {
+            3u64
+        } else {
+            4u64
+        }
+        let step = min_u64(len, s.len() - byte)
+        unit += if step == 4u64 { 2u32 } else { 1u32 }
+        byte += step
+    }
+    (byte, unit)
+}
+
+/// Tiles `src` into segments for runs carrying their own `textTransform`.
+pub fn segments_of(src: [u8], rich: Option<RichContent>, mode: zrowui_text.CaseMode, mut out: Vec<zrowui_text.CaseSegment>) {
+    out.clear()
+    let byte: u64 = 0u64
+    let unit: u32 = 0u32
+    let at: u64 = 0u64
+    if rich is .Some(c) {
+        for i in 0u64..c.runs.len() {
+            let r = c.runs[i]
+            if (r.mask & RICH_TEXT_TRANSFORM) == 0u32 { continue }
+            let (b0, u0) = walk_utf16_to(src, byte, unit, r.start)
+            byte = b0
+            unit = u0
+            let from = byte
+            let (b1, u1) = walk_utf16_to(src, byte, unit, r.end)
+            byte = b1
+            unit = u1
+            if from > at {
+                out.push(zrowui_text.CaseSegment { from: at, to: from, mode: mode })
+            }
+            out.push(zrowui_text.CaseSegment { from: from, to: byte, mode: case_mode_of(r.transform) })
+            at = byte
+        }
+    }
+    if at < src.len() {
+        out.push(zrowui_text.CaseSegment { from: at, to: src.len(), mode: mode })
+    }
+}
+
+/// Replaces `removed` pieces at `at` by `fresh` and shifts trailing pieces by `(d0,d1,d2,d3)`.
+pub fn replace_pieces(
+    mut m: Vec<zrowui_text.Piece>,
+    at: u64,
+    removed: u64,
+    fresh: [zrowui_text.Piece],
+    d0: i64,
+    d1: i64,
+    d2: i64,
+    d3: i64,
+) {
+    let total = m.len()
+    let next: Vec<zrowui_text.Piece> = Vec.with_capacity(total - removed + fresh.len())
+    for i in 0u64..at {
+        next.push(m[i])
+    }
+    for i in 0u64..fresh.len() {
+        next.push(fresh[i])
+    }
+    let tail_start = at + removed
+    for i in tail_start..total {
+        let p = m[i]
+        p.s8 = (p.s8.to_i64() + d0).to_u32()
+        p.s16 = (p.s16.to_i64() + d1).to_u32()
+        p.d8 = (p.d8.to_i64() + d2).to_u32()
+        p.d16 = (p.d16.to_i64() + d3).to_u32()
+        next.push(p)
+    }
+    m = move next
+}
+
+/// Derives display-offset `RichContent` from source `c` and piece map `pieces`.
+pub fn derive_rich_content(c: RichContent, pieces: [zrowui_text.Piece]) -> RichContent {
+    let runs: Vec<RichRun> = Vec.with_capacity(c.runs.len())
+    for i in 0u64..c.runs.len() {
+        let r = c.runs[i]
+        let ds = to_display(pieces, true, r.start)
+        let de = to_display(pieces, true, r.end)
+        if de <= ds { continue }
+        r.start = ds
+        r.end = de
+        runs.push(r)
+    }
+    let interactions: Vec<RichInteraction> = Vec.with_capacity(c.interactions.len())
+    for i in 0u64..c.interactions.len() {
+        let it = c.interactions[i]
+        it.start = to_display(pieces, true, it.start)
+        it.end = to_display(pieces, true, it.end)
+        interactions.push(it)
+    }
+    RichContent {
+        runs: move runs
+        interactions: move interactions
+        revision: c.revision
+        offs: []
+        units: 0u32
+        shift_max: c.shift_max
+        shift_em_max: c.shift_em_max
+        shadow_offset_max: c.shadow_offset_max
+        shadow_radius_max: c.shadow_radius_max
+        has_shadow: c.has_shadow
+    }
+}
+
+fn push_u32_decimal(mut out: Vec<u8>, v: u32) {
+    let s = std.text.show(v)
+    let b = std.bytes.of_str(s)
+    for i in 0u64..b.len() {
+        out.push(b[i])
+    }
+}
+
+fn push_bytes_all(mut out: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+}
+
+/// Rewrites a validated `link_table` wire buffer at display offsets.
+pub fn derive_link_table(table: [u8], pieces: [zrowui_text.Piece]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(table.len() + 16u64)
+    if table.len() == 0u64 { return out }
+    let gen = link_table_generation(table)
+    if table[0] == 0x40u8 {
+        out.push(0x40u8)
+        push_u32_decimal(mut out, gen)
+        out.push(0x0Au8)
+    }
+    let it = LinkTableIter.init()
+    while true {
+        let next = it.next(table) catch { _ => .None }
+        let .Some(l) = next else { break }
+        push_u32_decimal(mut out, to_display(pieces, true, l.start))
+        out.push(0x20u8)
+        push_u32_decimal(mut out, to_display(pieces, true, l.end))
+        out.push(0x20u8)
+        push_bytes_all(mut out, l.href.slice_of(table))
+        if l.description.len > 0u32 {
+            out.push(0x09u8)
+            push_u32_decimal(mut out, l.description.len)
+            out.push(0x0Au8)
+            push_bytes_all(mut out, l.description.slice_of(table))
+        }
+        out.push(0x0Au8)
+    }
+    out
+}
+
+/// Applies a display mapping to `sidecar` over either the touched window or the entire source,
+/// updating `display_text` and returning an `XformUndo` record.
+pub fn rewrite_sidecar(
+    mut x: XformSidecar,
+    mut display_text: Vec<u8>,
+    link_table: [u8],
+    dm: zrowui_text.Display,
+    mixed: bool,
+    force_whole: bool,
+    move old_rich: Option<RichContent>,
+    node: u32,
+    kind: XformUndoKind,
+    mut txn: XformTxn,
+) -> (XformUndo, Option<RichContent>) {
+    let src = x.source.view_of()
+    let is_create = kind == .Create
+    let same_display = x.mode == dm.mode && x.lang == dm.lang && x.collapse == dm.collapse
+    let whole = is_create || force_whole || !same_display || !x.touched || mixed || x.mixed
+    if !x.touched {
+        x.len0 = src.len().to_u32()
+        x.src16_0 = x.src16
+    }
+    let len1 = src.len().to_u32()
+    let ws: u32 = if whole {
+        0u32
+    } else {
+        zrowui_text.display_window_start(dm, src, x.lo.to_u64()).to_u32()
+    }
+    let we1: u32 = if whole {
+        len1
+    } else {
+        zrowui_text.display_window_end(dm, src, x.hi.to_u64()).to_u32()
+    }
+    let we0: u32 = we1 + x.len0 - len1
+    let d0: u32 = if is_create { 0u32 } else { to_display(x.map.view_of(), false, ws) }
+    let d1: u32 = if whole {
+        display_text.len().to_u32()
+    } else {
+        to_display(x.map.view_of(), false, we0)
+    }
+    let ws16: u32 = if ws == 0u32 { 0u32 } else { source16_at(x, ws.to_u64()) }
+    let d0_16: u32 = if is_create { 0u32 } else { to_display(x.map.view_of(), true, ws16) }
+
+    txn.out.clear()
+    txn.pieces.clear()
+    if mixed {
+        segments_of(src, x.rich, dm.mode, mut txn.segments)
+    } else {
+        txn.segments.clear()
+    }
+    let base = zrowui_text.MapBase { s16: ws16, d8: d0, d16: d0_16 }
+    zrowui_text.display_map_range(
+        dm,
+        src,
+        ws.to_u64(),
+        we1.to_u64(),
+        base,
+        txn.segments.view_of(),
+        mut txn.out,
+        mut txn.pieces,
+    )
+
+    let out_bytes = txn.out.view_of()
+    let old_disp = display_text.view_of()[d0.to_u64()..d1.to_u64()]
+    let out16 = rich_units16(out_bytes).to_u32()
+    let old16 = rich_units16(old_disp).to_u32()
+
+    let at: u64 = if is_create { 0u64 } else { pieces_before(x.map.view_of(), false, ws) }
+    let end: u64 = if is_create {
+        0u64
+    } else if whole {
+        x.map.len()
+    } else {
+        pieces_before(x.map.view_of(), false, we0)
+    }
+    let removed = end - at
+    let d0_delta = len1.to_i64() - x.len0.to_i64()
+    let d1_delta = x.src16.to_i64() - x.src16_0.to_i64()
+    let d2_delta = out_bytes.len().to_i64() - (d1 - d0).to_i64()
+    let d3_delta = out16.to_i64() - old16.to_i64()
+    let saved_at = txn.saved.len()
+    if !is_create {
+        for i in at..end {
+            txn.saved.push(x.map[i])
+        }
+        replace_pieces(mut x.map, at, removed, txn.pieces.view_of(), d0_delta, d1_delta, d2_delta, d3_delta)
+    } else {
+        for i in 0u64..txn.pieces.len() {
+            x.map.push(txn.pieces[i])
+        }
+    }
+
+    let derived_rich: Option<RichContent> = match x.rich {
+        .Some(c) => .Some(derive_rich_content(c, x.map.view_of()))
+        .None => .None
+    }
+    let next_links: Option<Vec<u8>> = if link_table.len() > 0u64 {
+        .Some(derive_link_table(link_table, x.map.view_of()))
+    } else {
+        .None
+    }
+
+    let next_disp: Vec<u8> = Vec.with_capacity(display_text.len() - old_disp.len() + out_bytes.len())
+    for i in 0u64..d0.to_u64() {
+        next_disp.push(display_text[i])
+    }
+    for i in 0u64..out_bytes.len() {
+        next_disp.push(out_bytes[i])
+    }
+    for i in d1.to_u64()..display_text.len() {
+        next_disp.push(display_text[i])
+    }
+    display_text = move next_disp
+
+    let undo = XformUndo {
+        kind: kind
+        node: node
+        old_mode: x.mode
+        old_lang: x.lang
+        old_mixed: x.mixed
+        old_collapse: x.collapse
+        old_rich: old_rich
+        old_disp16: x.disp16
+        old_links: x.links
+        at: at
+        count: txn.pieces.len()
+        removed: removed
+        saved: saved_at
+        d0: d0_delta
+        d1: d1_delta
+        d2: d2_delta
+        d3: d3_delta
+    }
+    x.links = next_links
+    x.relink = false
+    x.disp16 = x.disp16 - old16 + out16
+    x.mode = dm.mode
+    x.lang = dm.lang
+    x.collapse = dm.collapse
+    x.mixed = mixed
+    x.touched = false
+    (undo, derived_rich)
+}
+
+/// Rolls back one `XformUndo` entry on `x` using `txn.saved`.
+pub fn rollback_transform(mut x: XformSidecar, move u: XformUndo, mut txn: XformTxn) {
+    if u.kind == .Remap {
+        let restored: Vec<zrowui_text.Piece> = Vec.with_capacity(u.removed)
+        for i in 0u64..u.removed {
+            restored.push(txn.saved[u.saved + i])
+        }
+        replace_pieces(mut x.map, u.at, u.count, restored.view_of(), -u.d0, -u.d1, -u.d2, -u.d3)
+        let trimmed: Vec<zrowui_text.Piece> = Vec.with_capacity(u.saved)
+        for i in 0u64..u.saved {
+            trimmed.push(txn.saved[i])
+        }
+        txn.saved = move trimmed
+        x.links = u.old_links
+    }
+    if u.kind != .Create {
+        x.mode = u.old_mode
+        x.lang = u.old_lang
+        x.mixed = u.old_mixed
+        x.collapse = u.old_collapse
+        x.disp16 = u.old_disp16
+    }
+}
+
+/// Source UTF-16 offset of display UTF-16 offset `y` of node `i`.
+pub fn source_offset16(tree: TreeSnapshot, i: u32, y: u32, snap: XformSnap) -> u32 {
+    let idx = i.to_u64()
+    if idx >= tree.nodes.len() { return y }
+    let n = tree.nodes[idx]
+    if !n.has_xform { return y }
+    to_source(n.xform_pieces.view_of(), true, y, snap)
+}
+
+/// `source_offset16` for an element (itself or its first transformed child).
+pub fn element_source_offset16(tree: TreeSnapshot, i: u32, y: u32, none_value: u32) -> u32 {
+    if y == none_value || i.to_u64() >= tree.nodes.len() { return y }
+    let n = tree.nodes[i.to_u64()]
+    if n.has_xform { return to_source(n.xform_pieces.view_of(), true, y, .Down) }
+    let c = n.first
+    while c != NODE_NONE && c.to_u64() < tree.nodes.len() {
+        let ch = tree.nodes[c.to_u64()]
+        if ch.has_xform {
+            return to_source(ch.xform_pieces.view_of(), true, y, .Down)
+        }
+        c = ch.next
+    }
+    y
+}
+
+/// Source UTF-16 length of node `i` (or `display16` when untransformed).
+pub fn source_len16(tree: TreeSnapshot, i: u32, display16: u32) -> u32 {
+    let idx = i.to_u64()
+    if idx >= tree.nodes.len() { return display16 }
+    let n = tree.nodes[idx]
+    if n.has_xform { n.xform_src16 } else { display16 }
+}
+
+/// Source text bytes of node `i` (or displayed text when untransformed).
+pub fn source_text(tree: TreeSnapshot, i: u32) -> [u8] from { tree } {
+    let n = tree.nodes[i.to_u64()]
+    if n.has_xform { n.source_text.view_of() } else { n.text.view_of() }
+}

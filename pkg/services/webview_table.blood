@@ -1,0 +1,1131 @@
+namespace zrowui_services
+
+// WebView v1 thread-safe 64-slot table, side-payload queue (<= 1 MiB messages,
+// <= 32 MiB total, <= 256 entries), and deterministic Fake backend (`services/webview.zig`).
+// All slot storage uses flat `Vec<WebViewSlot>` (never `Vec<Option<Struct>>`).
+
+pub const WEBVIEW_MAX_SLOTS: u64 = 64u64
+pub const WEBVIEW_MAX_TOTAL_DATA_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+pub const WEBVIEW_MAX_EVENTS: u64 = 1024u64
+pub const WEBVIEW_MAX_EXTERNAL_URLS: u64 = 256u64
+pub const WEBVIEW_MAX_LAYER_SYNCS: u64 = 256u64
+pub const WEBVIEW_MAX_RETIRED_PIXELS: u64 = 64u64
+pub const WEBVIEW_OPACITY_CUTOFF: f32 = 0.001f32
+pub const WEBVIEW_INITIAL_SNAP_KEY: u64 = 0x5A52_5753_4E41_5001u64
+
+/// Minimal valid 1x1 white RGBA PNG (70 bytes) returned by Fake backend `capture()`.
+pub fn webview_fake_png_1x1() -> [u8; 70] {
+    [
+        0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x0Du8,
+        0x49u8, 0x48u8, 0x44u8, 0x52u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x08u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0x1Fu8, 0x15u8, 0xC4u8, 0x89u8, 0x00u8, 0x00u8, 0x00u8,
+        0x0Du8, 0x49u8, 0x44u8, 0x41u8, 0x54u8, 0x78u8, 0x9Cu8, 0x63u8, 0xF8u8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0x7Fu8, 0x00u8, 0x09u8, 0xFBu8, 0x03u8, 0xFDu8, 0x2Au8, 0x86u8, 0xE3u8, 0x8Au8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x49u8, 0x45u8, 0x4Eu8, 0x44u8, 0xAEu8, 0x42u8, 0x60u8, 0x82u8,
+    ]
+}
+
+@derive(Copy, Eq, Show)
+pub struct SyncGeo {
+    pub box_rect: [f32; 4]
+    pub clip_rect: [f32; 4]
+    pub opacity: f32
+    pub hidden: bool
+    pub frozen: bool
+    pub culled: bool
+    pub scale: f32
+    pub node_index: u32
+    pub node_generation: u32
+}
+
+pub fn SyncGeo.empty() -> SyncGeo {
+    SyncGeo {
+        box_rect: [0.0f32; 4],
+        clip_rect: [0.0f32; 4],
+        opacity: 1.0f32,
+        hidden: true,
+        frozen: false,
+        culled: true,
+        scale: 1.0f32,
+        node_index: 0u32,
+        node_generation: 0u32,
+    }
+}
+
+pub struct SnapshotBitmap {
+    pub w: u32
+    pub h: u32
+    pub key: u64
+    pub pixels: Vec<u8>
+    pub painted: bool
+}
+
+pub fn SnapshotBitmap.empty() -> SnapshotBitmap {
+    SnapshotBitmap { w: 0u32, h: 0u32, key: 0u64, pixels: [], painted: false }
+}
+
+@repr(C)
+@derive(Copy, Eq, Show, Default)
+pub struct WebViewCounters {
+    pub live: u32
+    pub creates: u32
+    pub destroys: u32
+    pub commands: u32
+    pub blocked: u32
+    pub messages_in: u32
+    pub messages_out: u32
+    pub terminations: u32
+    pub layer_opaque: u32
+    pub snapshot_captures: u32
+}
+
+@repr(C)
+@derive(Copy, Eq, Show, Default)
+pub struct WebViewExternGeo {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub clip_x: f32
+    pub clip_y: f32
+    pub clip_w: f32
+    pub clip_h: f32
+    pub opacity: f32
+    pub hidden: u8
+    pub frozen: u8
+    pub culled: u8
+    pub reserved: u8
+    pub scale: f32
+}
+
+pub fn WebViewExternGeo.encode_bytes(g: WebViewExternGeo) -> [u8; 52] {
+    let out = [0u8; 52]
+    sw_put_u32_le(mut out, 0u64, std.f32.to_bits(g.x))
+    sw_put_u32_le(mut out, 4u64, std.f32.to_bits(g.y))
+    sw_put_u32_le(mut out, 8u64, std.f32.to_bits(g.w))
+    sw_put_u32_le(mut out, 12u64, std.f32.to_bits(g.h))
+    sw_put_u32_le(mut out, 16u64, std.f32.to_bits(g.clip_x))
+    sw_put_u32_le(mut out, 20u64, std.f32.to_bits(g.clip_y))
+    sw_put_u32_le(mut out, 24u64, std.f32.to_bits(g.clip_w))
+    sw_put_u32_le(mut out, 28u64, std.f32.to_bits(g.clip_h))
+    sw_put_u32_le(mut out, 32u64, std.f32.to_bits(g.opacity))
+    out[36] = g.hidden
+    out[37] = g.frozen
+    out[38] = g.culled
+    out[39] = g.reserved
+    sw_put_u32_le(mut out, 40u64, std.f32.to_bits(g.scale))
+    out
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct NativeSyncItem {
+    pub handle: u64
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub clip_x: f32
+    pub clip_y: f32
+    pub clip_w: f32
+    pub clip_h: f32
+    pub visible: u8
+    pub frozen: u8
+}
+
+/// Platform backend port implemented by Wave 3 (`platform_macos`) / Wave 4 (`platform_linux`)
+/// or recorded by tests via pure Blood state (zero raw C vtables).
+pub struct RecordedWebViewBackend {
+    pub external_urls: Vec<Vec<u8>>
+    pub destroyed: Vec<u64>
+    pub sync_batches: u32
+    pub snapshot_requests: u32
+    pub next_handle: u64
+    pub layer_syncs: Vec<(u64, u32)>
+}
+
+pub fn RecordedWebViewBackend.new() -> RecordedWebViewBackend {
+    RecordedWebViewBackend {
+        external_urls: [],
+        destroyed: [],
+        sync_batches: 0u32,
+        snapshot_requests: 0u32,
+        next_handle: 1u64,
+        layer_syncs: [],
+    }
+}
+
+pub struct WebViewFakeState {
+    pub url: Vec<u8>
+    pub title: Vec<u8>
+    pub can_go_back: bool
+    pub can_go_forward: bool
+    pub loading: bool
+    pub terminated: bool
+    pub zoom: f64
+    pub history_pos: u64
+    pub history: Vec<Vec<u8>>
+}
+
+pub fn WebViewFakeState.new(zoom: f64) -> WebViewFakeState {
+    WebViewFakeState {
+        url: [],
+        title: [],
+        can_go_back: false,
+        can_go_forward: false,
+        loading: false,
+        terminated: false,
+        zoom: zoom,
+        history_pos: 0u64,
+        history: [],
+    }
+}
+
+fn wv_fake_flags(fs: WebViewFakeState) -> u32 {
+    let f: u32 = 0u32
+    if fs.can_go_back { f = f | WEBVIEW_FLAG_CAN_GO_BACK }
+    if fs.can_go_forward { f = f | WEBVIEW_FLAG_CAN_GO_FORWARD }
+    if fs.loading { f = f | WEBVIEW_FLAG_LOADING }
+    f
+}
+
+pub struct WebViewSlot {
+    pub generation: u32
+    pub live: bool
+    pub zombie: bool
+    pub window_index: u32
+    pub window_generation: u32
+    pub window_native_id: u64
+    pub node_index: u32
+    pub node_generation: u32
+    pub rules: RuleSet
+    pub geo: SyncGeo
+    pub snapshot: SnapshotBitmap
+    pub snapshot_requested: bool
+    pub painted_this_frame: bool
+    pub backend_handle: u64
+    pub has_fake: bool
+    pub fake: WebViewFakeState
+}
+
+pub fn WebViewSlot.empty(gen: u32) -> WebViewSlot {
+    WebViewSlot {
+        generation: gen,
+        live: false,
+        zombie: false,
+        window_index: 0u32,
+        window_generation: 0u32,
+        window_native_id: 0u64,
+        node_index: 0u32,
+        node_generation: 0u32,
+        rules: RuleSet.empty(),
+        geo: SyncGeo.empty(),
+        snapshot: SnapshotBitmap.empty(),
+        snapshot_requested: false,
+        painted_this_frame: false,
+        backend_handle: 0u64,
+        has_fake: false,
+        fake: WebViewFakeState.new(1.0f64),
+    }
+}
+
+pub struct WebViewDataEntry {
+    pub id: u64
+    pub slot_index: u32
+    pub slot_generation: u32
+    pub bytes: Vec<u8>
+}
+
+pub struct WebViewTableInner {
+    pub slots: Vec<WebViewSlot>
+    pub retired_pixels: Vec<Vec<u8>>
+    pub data_queue: Vec<WebViewDataEntry>
+    pub data_bytes: u64
+    pub next_data_id: u64
+    pub next_snap_key: u64
+    pub fake: bool
+    pub fail_alloc: bool
+    pub counters: WebViewCounters
+    pub events: Vec<WebViewEvent>
+    pub external_urls: Vec<Vec<u8>>
+    pub layer_syncs: Vec<(u64, u32)>
+}
+
+pub linear struct WebViewTable {
+    inner: std.sync.Shared<std.sync.Mutex<WebViewTableInner>>
+}
+
+pub fn WebViewTable.new(fake: bool) -> WebViewTable {
+    let slots: Vec<WebViewSlot> = Vec.with_capacity<WebViewSlot>(WEBVIEW_MAX_SLOTS)
+    for _i in 0u64..WEBVIEW_MAX_SLOTS {
+        slots.push(WebViewSlot.empty(0u32))
+    }
+    WebViewTable {
+        inner: std.sync.Shared.new_mutex(WebViewTableInner {
+            slots: move slots,
+            retired_pixels: [],
+            data_queue: [],
+            data_bytes: 0u64,
+            next_data_id: 1u64,
+            next_snap_key: WEBVIEW_INITIAL_SNAP_KEY,
+            fake: fake,
+            fail_alloc: false,
+            counters: WebViewCounters {
+                live: 0u32,
+                creates: 0u32,
+                destroys: 0u32,
+                commands: 0u32,
+                blocked: 0u32,
+                messages_in: 0u32,
+                messages_out: 0u32,
+                terminations: 0u32,
+                layer_opaque: 1u32,
+                snapshot_captures: 0u32,
+            },
+            events: [],
+            external_urls: [],
+            layer_syncs: [],
+        }),
+    }
+}
+
+pub fn WebViewTable.share(t: WebViewTable) -> WebViewTable {
+    WebViewTable { inner: t.inner.share() }
+}
+
+pub fn WebViewTable.close(move t: WebViewTable) {
+    let WebViewTable { inner } = move t
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn WebViewTable.set_fake(t: WebViewTable, on: bool) {
+    t.inner.with_mutex { mut st => st.fake = on }
+}
+
+pub fn WebViewTable.set_fail_alloc(t: WebViewTable, on: bool) {
+    t.inner.with_mutex { mut st => st.fail_alloc = on }
+}
+
+pub fn WebViewTable.counters(t: WebViewTable) -> WebViewCounters {
+    t.inner.with_mutex { st => st.counters }
+}
+
+pub fn WebViewTable.drain_events(t: WebViewTable) -> Vec<WebViewEvent> {
+    t.inner.with_mutex { mut st =>
+        let out = std.mem.take(mut st.events)
+        out
+    }
+}
+
+pub fn WebViewTable.drain_external_urls(t: WebViewTable) -> Vec<Vec<u8>> {
+    t.inner.with_mutex { mut st =>
+        let out = std.mem.take(mut st.external_urls)
+        out
+    }
+}
+
+pub fn WebViewTable.drain_layer_syncs(t: WebViewTable) -> Vec<(u64, u32)> {
+    t.inner.with_mutex { mut st =>
+        let out = std.mem.take(mut st.layer_syncs)
+        out
+    }
+}
+
+fn wv_push_event(mut st: WebViewTableInner, ev: WebViewEvent) {
+    if st.events.len() < WEBVIEW_MAX_EVENTS {
+        st.events.push(ev)
+    }
+}
+
+fn wv_push_layer_sync(mut st: WebViewTableInner, wid: u64, count: u32) {
+    for i in 0u64..st.layer_syncs.len() {
+        if st.layer_syncs[i].0 == wid {
+            st.layer_syncs[i] = (wid, count)
+            return
+        }
+    }
+    if st.layer_syncs.len() < WEBVIEW_MAX_LAYER_SYNCS {
+        st.layer_syncs.push((wid, count))
+    }
+}
+
+fn wv_retire_pixels(mut st: WebViewTableInner, move px: Vec<u8>) {
+    if px.is_empty() { return }
+    if st.retired_pixels.len() >= WEBVIEW_MAX_RETIRED_PIXELS {
+        st.retired_pixels.clear()
+    }
+    st.retired_pixels.push(move px)
+}
+
+fn wv_slot_live(st: WebViewTableInner, index: u32, generation: u32) -> bool {
+    if index.to_u64() >= WEBVIEW_MAX_SLOTS || generation == 0u32 { return false }
+    let s = st.slots[index.to_u64()]
+    s.live && s.generation == generation
+}
+
+fn wv_count_window(st: WebViewTableInner, win_index: u32, win_gen: u32) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..WEBVIEW_MAX_SLOTS {
+        let s = st.slots[i]
+        if s.live && s.window_index == win_index && s.window_generation == win_gen {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn wv_find_free(st: WebViewTableInner) -> Option<u32> {
+    for i in 0u64..WEBVIEW_MAX_SLOTS {
+        if !st.slots[i].live { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+fn wv_drop_slot_data(mut st: WebViewTableInner, index: u32, generation: u32) {
+    let kept: Vec<WebViewDataEntry> = []
+    let kept_bytes: u64 = 0u64
+    for i in 0u64..st.data_queue.len() {
+        let id = st.data_queue[i].id
+        let si = st.data_queue[i].slot_index
+        let sg = st.data_queue[i].slot_generation
+        if si == index && sg == generation {
+            continue
+        }
+        let bytes = std.mem.take(mut st.data_queue[i].bytes)
+        kept_bytes += bytes.len()
+        kept.push(WebViewDataEntry {
+            id: id,
+            slot_index: si,
+            slot_generation: sg,
+            bytes: move bytes,
+        })
+    }
+    st.data_queue = move kept
+    st.data_bytes = kept_bytes
+}
+
+fn wv_emit_payload_locked(
+    mut st: WebViewTableInner,
+    index: u32,
+    generation: u32,
+    kind: WebViewKind,
+    flags: u32,
+    a: u32,
+    request_id: u64,
+    value: f64,
+    bytes: [u8],
+) {
+    let ev = WebViewEvent {
+        index: index,
+        generation: generation,
+        kind: kind.to_u32(),
+        flags: flags,
+        a: a,
+        data_len: bytes.len().to_u32(),
+        data_id: 0u64,
+        request_id: request_id,
+        value: value,
+    }
+    if !bytes.is_empty() {
+        if !wv_slot_live(st, index, generation)
+            || st.data_queue.len() >= WEBVIEW_MAX_PENDING_DATA
+            || bytes.len() > WEBVIEW_MAX_TOTAL_DATA_BYTES
+            || st.data_bytes > WEBVIEW_MAX_TOTAL_DATA_BYTES - bytes.len()
+        {
+            return
+        }
+        let id = st.next_data_id
+        st.next_data_id = zrowui_core_wire.wrap_add_u64(st.next_data_id, 1u64)
+        st.data_queue.push(WebViewDataEntry {
+            id: id,
+            slot_index: index,
+            slot_generation: generation,
+            bytes: sw_copy_vec(bytes),
+        })
+        st.data_bytes += bytes.len()
+        ev.data_id = id
+    }
+    wv_push_event(mut st, ev)
+}
+
+fn wv_check_nav_locked(
+    mut st: WebViewTableInner,
+    index: u32,
+    generation: u32,
+    url: [u8],
+    is_main_frame: bool,
+    is_popup: bool,
+) -> bool {
+    if !wv_slot_live(st, index, generation) { return false }
+    let decision = st.slots[index.to_u64()].rules.check_navigation(url, is_main_frame, is_popup)
+    if decision == .Allow { return true }
+    st.counters.blocked += 1u32
+    let reason = match decision {
+        .BlockExternalOpened => {
+            if st.external_urls.len() < WEBVIEW_MAX_EXTERNAL_URLS {
+                st.external_urls.push(sw_copy_vec(url))
+            }
+            WebViewBlockReason.External
+        },
+        .BlockHost => WebViewBlockReason.Host,
+        .BlockScheme => WebViewBlockReason.Scheme,
+        .BlockNavigation => WebViewBlockReason.Navigation,
+        .BlockPopup => WebViewBlockReason.Popup,
+        .Allow => WebViewBlockReason.Host,
+    }
+    wv_emit_payload_locked(mut st, index, generation, .Blocked, 0u32, reason.to_u32(), 0u64, 0.0f64, url)
+    false
+}
+
+fn wv_fake_navigate_locked(mut st: WebViewTableInner, index: u32, generation: u32, url: [u8]) {
+    if !wv_check_nav_locked(mut st, index, generation, url, true, false) { return }
+    let idx = index.to_u64()
+    if !wv_slot_live(st, index, generation) { return }
+    let flags_start: u32 = 0u32
+    let flags_done: u32 = 0u32
+    if st.slots[idx].fake.history.len() > st.slots[idx].fake.history_pos {
+        let trimmed: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(st.slots[idx].fake.history_pos)
+        for j in 0u64..st.slots[idx].fake.history_pos {
+            trimmed.push(st.slots[idx].fake.history[j].clone())
+        }
+        st.slots[idx].fake.history = move trimmed
+    }
+    st.slots[idx].fake.history.push(sw_copy_vec(url))
+    st.slots[idx].fake.history_pos = st.slots[idx].fake.history.len()
+    st.slots[idx].fake.url = sw_copy_vec(url)
+    st.slots[idx].fake.can_go_back = st.slots[idx].fake.history_pos > 1u64
+    st.slots[idx].fake.can_go_forward = false
+    st.slots[idx].fake.loading = true
+    flags_start = wv_fake_flags(st.slots[idx].fake)
+    wv_emit_payload_locked(mut st, index, generation, .LoadStart, flags_start, 0u32, 0u64, 0.0f64, url)
+    wv_push_event(mut st, WebViewEvent {
+        index: index,
+        generation: generation,
+        kind: WebViewKind.Progress.to_u32(),
+        flags: 0u32,
+        a: 0u32,
+        data_len: 0u32,
+        data_id: 0u64,
+        request_id: 0u64,
+        value: 1.0f64,
+    })
+    st.slots[idx].fake.loading = false
+    flags_done = wv_fake_flags(st.slots[idx].fake)
+    wv_emit_payload_locked(mut st, index, generation, .Navigation, flags_done, 0u32, 0u64, 0.0f64, url)
+    wv_emit_payload_locked(mut st, index, generation, .Load, flags_done, 0u32, 0u64, 0.0f64, url)
+}
+
+fn wv_fake_load_locked(
+    mut st: WebViewTableInner,
+    index: u32,
+    generation: u32,
+    kind: WebViewSourceKind,
+    source: [u8],
+    base_url: [u8],
+) {
+    let target = match kind {
+        .Uri => sw_copy_vec(source),
+        .Html => if !base_url.is_empty() { sw_copy_vec(base_url) } else { std.bytes.of_str("about:blank") },
+        .Asset => {
+            let start: u64 = 0u64
+            while start < source.len() && source[start] == 47u8 { start += 1u64 }
+            let buf = std.bytes.Bytes.with_capacity(10u64 + source.len() - start)
+            buf.push_str("app://app/")
+            buf.push_bytes(source[start..source.len()])
+            std.bytes.Bytes.into_vec(move buf)
+        },
+    }
+    if kind == .Asset {
+        wv_emit_payload_locked(mut st, index, generation, .AssetRequest, 0u32, 0u32, 1u64, 0.0f64, target.view_of())
+    }
+    wv_fake_navigate_locked(mut st, index, generation, target.view_of())
+}
+
+fn wv_fake_step_history_locked(mut st: WebViewTableInner, index: u32, generation: u32, delta: i32) {
+    if !wv_slot_live(st, index, generation) { return }
+    let idx = index.to_u64()
+    let target: Vec<u8> = []
+    let flags: u32 = 0u32
+    let moved = false
+    if delta < 0i32 && st.slots[idx].fake.history_pos > 1u64 {
+        st.slots[idx].fake.history_pos -= 1u64
+        moved = true
+    } else if delta > 0i32 && st.slots[idx].fake.history_pos < st.slots[idx].fake.history.len() {
+        st.slots[idx].fake.history_pos += 1u64
+        moved = true
+    }
+    if moved {
+        target = st.slots[idx].fake.history[st.slots[idx].fake.history_pos - 1u64].clone()
+        st.slots[idx].fake.url = target.clone()
+        st.slots[idx].fake.can_go_back = st.slots[idx].fake.history_pos > 1u64
+        st.slots[idx].fake.can_go_forward = st.slots[idx].fake.history_pos < st.slots[idx].fake.history.len()
+        flags = wv_fake_flags(st.slots[idx].fake)
+    }
+    if moved {
+        wv_emit_payload_locked(mut st, index, generation, .Navigation, flags, 0u32, 0u64, 0.0f64, target.view_of())
+        wv_emit_payload_locked(mut st, index, generation, .Load, flags, 0u32, 0u64, 0.0f64, target.view_of())
+    }
+}
+
+fn wv_fake_eval_result(fs: WebViewFakeState, code: [u8]) -> Vec<u8> {
+    let trimmed = wv_trim_ws(code)
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    if sw_eq_ascii_ci_str(trimmed, "document.title") && trimmed.len() == 14u64 {
+        std.json.push_str_bytes(mut buf, fs.title.view_of())
+        return std.bytes.Bytes.into_vec(move buf)
+    }
+    if sw_eq_ascii_ci_str(trimmed, "location.href") && trimmed.len() == 13u64 {
+        std.json.push_str_bytes(mut buf, fs.url.view_of())
+        return std.bytes.Bytes.into_vec(move buf)
+    }
+    if sw_bytes_eq(trimmed, std.bytes.of_str("1 + 2").view_of())
+        || sw_bytes_eq(trimmed, std.bytes.of_str("1+2").view_of())
+    {
+        return std.bytes.of_str("3")
+    }
+    buf.push_str("{\"eval\":")
+    std.json.push_str_bytes(mut buf, trimmed)
+    buf.push_str(",\"zoom\":")
+    buf.push_str(std.text.show(fs.zoom))
+    buf.push_byte(125u8)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+fn wv_deliver_incoming_locked(
+    mut st: WebViewTableInner,
+    index: u32,
+    generation: u32,
+    origin: [u8],
+    json_bytes: [u8],
+) -> bool {
+    if json_bytes.len() > WEBVIEW_MAX_MESSAGE_BYTES { return false }
+    if !wv_slot_live(st, index, generation) { return false }
+    if !st.slots[index.to_u64()].rules.check_bridge_origin(origin) {
+        st.counters.blocked += 1u32
+        wv_emit_payload_locked(
+            mut st, index, generation, .Blocked, 0u32,
+            WebViewBlockReason.BridgeOrigin.to_u32(), 0u64, 0.0f64, origin,
+        )
+        return false
+    }
+    st.counters.messages_in += 1u32
+    let pkt = std.bytes.Bytes.with_capacity(8u64 + origin.len() + json_bytes.len())
+    pkt.push_u32_le(origin.len().to_u32())
+    pkt.push_u32_le(json_bytes.len().to_u32())
+    pkt.push_bytes(origin)
+    pkt.push_bytes(json_bytes)
+    let owned = std.bytes.Bytes.into_vec(move pkt)
+    wv_emit_payload_locked(mut st, index, generation, .Message, 0u32, 0u32, 0u64, 0.0f64, owned.view_of())
+    true
+}
+
+pub fn WebViewTable.create_webview(
+    t: WebViewTable,
+    win_index: u32,
+    win_gen: u32,
+    win_native_id: u64,
+    args: [u8],
+) -> (u32, u32) fails { WebViewError } {
+    if win_gen == 0u32 { fail .StaleHandle }
+    let cfg = wv_parse_create_args(args)?
+    let .Some(src_kind) = WebViewSourceKind.from_u32(cfg.header.source_kind) else { fail .InvalidArg }
+    wv_validate_source(src_kind, cfg.source.view_of(), cfg.base_url.view_of())?
+    let .Some(hosts_mode) = WebViewAllowHostsMode.from_u32(cfg.header.hosts_mode) else { fail .InvalidArg }
+    let .Some(nav_mode) = WebViewNavigationMode.from_u32(cfg.header.nav_mode) else { fail .InvalidArg }
+    let .Some(ext_mode) = WebViewExternalMode.from_u32(cfg.header.external_mode) else { fail .InvalidArg }
+    let .Some(popup_mode) = WebViewPopupMode.from_u32(cfg.header.popup_mode) else { fail .InvalidArg }
+    let .Some(bridge_mode) = WebViewBridgeMode.from_u32(cfg.header.bridge_mode) else { fail .InvalidArg }
+    let rules = RuleSet {
+        hosts_mode: hosts_mode,
+        nav_mode: nav_mode,
+        external_mode: ext_mode,
+        popup_mode: popup_mode,
+        bridge_mode: bridge_mode,
+        source_origin: wv_compute_source_origin(src_kind, cfg.source.view_of(), cfg.base_url.view_of()),
+        hosts: cfg.hosts,
+        bridge_origins: cfg.bridge_origins,
+    }
+    t.inner.with_mutex { mut st =>
+        if st.fail_alloc {
+            st.fail_alloc = false
+            fail .OutOfMemory
+        }
+        let win_count = wv_count_window(st, win_index, win_gen)
+        if win_count >= zrowui_core_tree.WEBVIEW_MAX_PER_WINDOW.to_u64() {
+            fail .Limit
+        }
+        let .Some(idx) = wv_find_free(st) else { fail .Limit }
+        let idx64 = idx.to_u64()
+        let prev_gen = st.slots[idx64].generation
+        let next_gen = zrowui_core_wire.wrap_add_u32(prev_gen, 1u32)
+        if next_gen == 0u32 { next_gen = 1u32 }
+        if !st.slots[idx64].zombie && !st.slots[idx64].snapshot.pixels.is_empty() {
+            let old_px = std.mem.take(mut st.slots[idx64].snapshot.pixels)
+            wv_retire_pixels(mut st, move old_px)
+        }
+        let slot = WebViewSlot.empty(next_gen)
+        slot.live = true
+        slot.window_index = win_index
+        slot.window_generation = win_gen
+        slot.window_native_id = win_native_id
+        slot.rules = move rules
+        if st.fake {
+            slot.has_fake = true
+            slot.fake = WebViewFakeState.new(cfg.header.zoom)
+        } else {
+            slot.backend_handle = idx64 + 1u64
+        }
+        st.slots[idx64] = move slot
+        st.counters.live += 1u32
+        st.counters.creates += 1u32
+        st.counters.layer_opaque = 0u32
+        if st.fake {
+            wv_fake_load_locked(mut st, idx, next_gen, src_kind, cfg.source.view_of(), cfg.base_url.view_of())
+        } else if win_native_id != 0u64 {
+            wv_push_layer_sync(mut st, win_native_id, (win_count + 1u64).to_u32())
+        }
+        (idx, next_gen)
+    }
+}
+
+pub fn WebViewTable.destroy_webview(t: WebViewTable, index: u32, generation: u32) fails { WebViewError } {
+    t.inner.with_mutex { mut st =>
+        if !wv_slot_live(st, index, generation) { fail .StaleHandle }
+        let idx64 = index.to_u64()
+        let wid = st.slots[idx64].window_native_id
+        let win_idx = st.slots[idx64].window_index
+        let win_gen = st.slots[idx64].window_generation
+        let keep = st.slots[idx64].snapshot.painted
+        if keep && !st.slots[idx64].snapshot.pixels.is_empty() {
+            let px = std.mem.take(mut st.slots[idx64].snapshot.pixels)
+            wv_retire_pixels(mut st, move px)
+        }
+        st.slots[idx64] = WebViewSlot.empty(generation)
+        st.counters.live = if st.counters.live > 0u32 { st.counters.live - 1u32 } else { 0u32 }
+        st.counters.destroys += 1u32
+        let rem = wv_count_window(st, win_idx, win_gen)
+        st.counters.layer_opaque = if st.counters.live == 0u32 { 1u32 } else { 0u32 }
+        wv_drop_slot_data(mut st, index, generation)
+        if wid != 0u64 {
+            wv_push_layer_sync(mut st, wid, rem.to_u32())
+        }
+    }
+}
+
+pub fn WebViewTable.command(
+    t: WebViewTable,
+    index: u32,
+    generation: u32,
+    cmd_raw: u32,
+    in_bytes: [u8],
+    mut out: [u8],
+) -> u32 fails { WebViewError } {
+    let .Some(cmd) = WebViewCommand.from_u32(cmd_raw) else { fail .InvalidArg }
+    if cmd == .TakeData {
+        if in_bytes.len() != 8u64 { fail .InvalidArg }
+        let data_id = sw_u64_le(in_bytes, 0u64)
+        return t.take_data(data_id, mut out)?
+    }
+    t.inner.with_mutex { mut st =>
+        if !wv_slot_live(st, index, generation) { fail .StaleHandle }
+        st.counters.commands += 1u32
+        let idx64 = index.to_u64()
+        let is_fake = st.fake || st.slots[idx64].has_fake
+        match cmd {
+            .Load => {
+                let lh_sz = zrowui_core_tree.WEBVIEW_LOAD_HEADER_SIZE.to_u64()
+                if in_bytes.len() < lh_sz { fail .InvalidArg }
+                let lh = wv_decode_load_header(in_bytes[0u64..lh_sz])
+                let need = lh_sz + lh.source_len.to_u64() + lh.base_url_len.to_u64() + lh.headers_len.to_u64()
+                if need != in_bytes.len() { fail .InvalidArg }
+                let .Some(src_kind) = WebViewSourceKind.from_u32(lh.source_kind) else { fail .InvalidArg }
+                let off = lh_sz
+                let source = in_bytes[off..(off + lh.source_len.to_u64())]
+                off += lh.source_len.to_u64()
+                let base_url = in_bytes[off..(off + lh.base_url_len.to_u64())]
+                off += lh.base_url_len.to_u64()
+                let hdrs_raw = in_bytes[off..(off + lh.headers_len.to_u64())]
+                wv_validate_source(src_kind, source, base_url)?
+                let _ = wv_parse_headers(hdrs_raw, lh.header_count)?
+                if src_kind == .Uri && st.slots[idx64].rules.hosts_mode != .SourceOrigin {
+                    let dec = st.slots[idx64].rules.check_navigation(source, true, false)
+                    if dec != .Allow {
+                        let _ = wv_check_nav_locked(mut st, index, generation, source, true, false)
+                        return 0u32
+                    }
+                }
+                let new_orig = wv_compute_source_origin(src_kind, source, base_url)
+                st.slots[idx64].rules.source_origin = move new_orig
+                if is_fake {
+                    wv_fake_load_locked(mut st, index, generation, src_kind, source, base_url)
+                }
+                0u32
+            },
+            .SetRules => {
+                let rh_sz = zrowui_core_tree.WEBVIEW_RULES_HEADER_SIZE.to_u64()
+                if in_bytes.len() < rh_sz || in_bytes.len() > WEBVIEW_MAX_RULES_BYTES { fail .InvalidArg }
+                let rh = wv_decode_rules_header(in_bytes[0u64..rh_sz])
+                if rh_sz + rh.hosts_len.to_u64() + rh.bridge_len.to_u64() != in_bytes.len() { fail .InvalidArg }
+                let h_bytes = in_bytes[rh_sz..(rh_sz + rh.hosts_len.to_u64())]
+                let b_bytes = in_bytes[(rh_sz + rh.hosts_len.to_u64())..in_bytes.len()]
+                let hosts = wv_parse_string_list(h_bytes, rh.hosts_count) catch { _ => fail .InvalidArg }
+                let bridge = wv_parse_string_list(b_bytes, rh.bridge_count) catch { _ => fail .InvalidArg }
+                let .Some(hm) = WebViewAllowHostsMode.from_u32(rh.hosts_mode) else { fail .InvalidArg }
+                let .Some(nm) = WebViewNavigationMode.from_u32(rh.nav_mode) else { fail .InvalidArg }
+                let .Some(em) = WebViewExternalMode.from_u32(rh.external_mode) else { fail .InvalidArg }
+                let .Some(pm) = WebViewPopupMode.from_u32(rh.popup_mode) else { fail .InvalidArg }
+                let .Some(bm) = WebViewBridgeMode.from_u32(rh.bridge_mode) else { fail .InvalidArg }
+                st.slots[idx64].rules.hosts_mode = hm
+                st.slots[idx64].rules.nav_mode = nm
+                st.slots[idx64].rules.external_mode = em
+                st.slots[idx64].rules.popup_mode = pm
+                st.slots[idx64].rules.bridge_mode = bm
+                st.slots[idx64].rules.hosts = move hosts
+                st.slots[idx64].rules.bridge_origins = move bridge
+                0u32
+            },
+            .Eval => {
+                if in_bytes.len() < 8u64 { fail .InvalidArg }
+                if in_bytes.len() - 8u64 > WEBVIEW_MAX_SCRIPT_BYTES { fail .TooLarge }
+                let req_id = sw_u64_le(in_bytes, 0u64)
+                let code = in_bytes[8u64..in_bytes.len()]
+                if is_fake {
+                    let reply = wv_fake_eval_result(st.slots[idx64].fake, code)
+                    wv_emit_payload_locked(
+                        mut st, index, generation, .EvaluateReply, 0u32, 1u32, req_id, 0.0f64, reply.view_of(),
+                    )
+                }
+                0u32
+            },
+            .PostMessage => {
+                if in_bytes.len() < 8u64 { fail .InvalidArg }
+                let orig_len = sw_u32_le(in_bytes, 0u64).to_u64()
+                let json_len = sw_u32_le(in_bytes, 4u64).to_u64()
+                if 8u64 + orig_len + json_len != in_bytes.len() { fail .InvalidArg }
+                if json_len > WEBVIEW_MAX_MESSAGE_BYTES { fail .TooLarge }
+                let target_orig = in_bytes[8u64..(8u64 + orig_len)]
+                let json_bytes = in_bytes[(8u64 + orig_len)..in_bytes.len()]
+                if !target_orig.is_empty() && !st.slots[idx64].rules.check_bridge_origin(target_orig) {
+                    st.counters.blocked += 1u32
+                    wv_emit_payload_locked(
+                        mut st, index, generation, .Blocked, 0u32,
+                        WebViewBlockReason.BridgeOrigin.to_u32(), 0u64, 0.0f64, target_orig,
+                    )
+                    return 0u32
+                }
+                st.counters.messages_out += 1u32
+                if is_fake {
+                    let has_ping = false
+                    if json_bytes.len() >= 6u64 {
+                        for i in 0u64..(json_bytes.len() - 5u64) {
+                            if sw_bytes_eq(json_bytes[i..(i + 6u64)], std.bytes.of_str("\"ping\"").view_of()) {
+                                has_ping = true
+                                break ()
+                            }
+                        }
+                    }
+                    if has_ping {
+                        let echo_orig = if !target_orig.is_empty() {
+                            sw_copy_vec(target_orig)
+                        } else {
+                            match st.slots[idx64].rules.source_origin {
+                                .Some(so) => so.clone(),
+                                .None => std.bytes.of_str("app://app"),
+                            }
+                        }
+                        let pong = std.bytes.of_str("{\"pong\":true}")
+                        let _ = wv_deliver_incoming_locked(mut st, index, generation, echo_orig.view_of(), pong.view_of())
+                    }
+                }
+                0u32
+            },
+            .Capture => {
+                if in_bytes.len() != 8u64 { fail .InvalidArg }
+                let req_id = sw_u64_le(in_bytes, 0u64)
+                st.counters.snapshot_captures += 1u32
+                if is_fake {
+                    let png = webview_fake_png_1x1()
+                    wv_emit_payload_locked(mut st, index, generation, .CaptureReply, 0u32, 1u32, req_id, 0.0f64, png)
+                }
+                0u32
+            },
+            .SetZoom => {
+                if in_bytes.len() != 8u64 { fail .InvalidArg }
+                let zoom = sw_f64_le(in_bytes, 0u64)
+                if !std.f64.is_finite(zoom) || zoom < 0.25f64 || zoom > 5.0f64 { fail .InvalidArg }
+                if is_fake {
+                    st.slots[idx64].fake.zoom = zoom
+                }
+                0u32
+            },
+            .Reload => {
+                if is_fake {
+                    let url = st.slots[idx64].fake.url.clone()
+                    st.slots[idx64].fake.terminated = false
+                    if !url.is_empty() {
+                        wv_fake_navigate_locked(mut st, index, generation, url.view_of())
+                    }
+                }
+                0u32
+            },
+            .GoBack => {
+                if is_fake { wv_fake_step_history_locked(mut st, index, generation, -1i32) }
+                0u32
+            },
+            .GoForward => {
+                if is_fake { wv_fake_step_history_locked(mut st, index, generation, 1i32) }
+                0u32
+            },
+            .Stop | .Focus => 0u32,
+            .AssetReply => {
+                if in_bytes.len() < 20u64 { fail .InvalidArg }
+                let req_id = sw_u64_le(in_bytes, 0u64)
+                let ok = sw_u32_le(in_bytes, 8u64)
+                let mime_len = sw_u32_le(in_bytes, 12u64).to_u64()
+                let body_len = sw_u32_le(in_bytes, 16u64).to_u64()
+                if 20u64 + mime_len + body_len != in_bytes.len() { fail .InvalidArg }
+                if is_fake && ok != 0u32 && body_len != 0u64 {
+                    let app_url = std.bytes.of_str("app://app/")
+                    wv_emit_payload_locked(mut st, index, generation, .Load, 0u32, 0u32, req_id, 1.0f64, app_url.view_of())
+                }
+                0u32
+            },
+            .TakeData => 0u32,
+        }
+    }
+}
+
+pub fn WebViewTable.take_data(t: WebViewTable, data_id: u64, mut out: [u8]) -> u32 fails { WebViewError } {
+    t.inner.with_mutex { mut st =>
+        let found: u64 = std.u64.MAX
+        for i in 0u64..st.data_queue.len() {
+            if st.data_queue[i].id == data_id {
+                found = i
+                break ()
+            }
+        }
+        if found == std.u64.MAX { fail .StaleHandle }
+        let len = st.data_queue[found].bytes.len()
+        if out.len() < len { fail .Limit }
+        for j in 0u64..len {
+            out[j] = st.data_queue[found].bytes[j]
+        }
+        let next_q: Vec<WebViewDataEntry> = Vec.with_capacity<WebViewDataEntry>(st.data_queue.len() - 1u64)
+        for i in 0u64..st.data_queue.len() {
+            if i == found { continue }
+            let id = st.data_queue[i].id
+            let si = st.data_queue[i].slot_index
+            let sg = st.data_queue[i].slot_generation
+            let bytes = std.mem.take(mut st.data_queue[i].bytes)
+            next_q.push(WebViewDataEntry {
+                id: id,
+                slot_index: si,
+                slot_generation: sg,
+                bytes: move bytes,
+            })
+        }
+        st.data_bytes = if st.data_bytes >= len { st.data_bytes - len } else { 0u64 }
+        st.data_queue = move next_q
+        len.to_u32()
+    }
+}
+
+pub fn WebViewTable.check_navigation_and_report(
+    t: WebViewTable,
+    index: u32,
+    generation: u32,
+    url: [u8],
+    is_main_frame: bool,
+    is_popup: bool,
+) -> bool {
+    t.inner.with_mutex { mut st =>
+        wv_check_nav_locked(mut st, index, generation, url, is_main_frame, is_popup)
+    }
+}
+
+pub fn WebViewTable.deliver_incoming_message(
+    t: WebViewTable,
+    index: u32,
+    generation: u32,
+    origin: [u8],
+    json_bytes: [u8],
+) -> bool {
+    t.inner.with_mutex { mut st =>
+        wv_deliver_incoming_locked(mut st, index, generation, origin, json_bytes)
+    }
+}
+
+pub fn WebViewTable.on_terminated(t: WebViewTable, index: u32, generation: u32, reason: u32) {
+    t.inner.with_mutex { mut st =>
+        if !wv_slot_live(st, index, generation) { return }
+        st.counters.terminations += 1u32
+        if st.slots[index.to_u64()].has_fake {
+            st.slots[index.to_u64()].fake.terminated = true
+        }
+        wv_push_event(mut st, WebViewEvent {
+            index: index,
+            generation: generation,
+            kind: WebViewKind.ProcessTerminated.to_u32(),
+            flags: 0u32,
+            a: reason,
+            data_len: 0u32,
+            data_id: 0u64,
+            request_id: 0u64,
+            value: 0.0f64,
+        })
+    }
+}
+
+pub fn WebViewTable.on_snapshot_pixels(
+    t: WebViewTable,
+    index: u32,
+    generation: u32,
+    w: u32,
+    h: u32,
+    rgba: [u8],
+) {
+    if w == 0u32 || h == 0u32 || w.to_u64() > (std.u64.MAX / 4u64) / h.to_u64() { return }
+    if rgba.len() != w.to_u64() * h.to_u64() * 4u64 { return }
+    t.inner.with_mutex { mut st =>
+        if !wv_slot_live(st, index, generation) { return }
+        let idx64 = index.to_u64()
+        let key = st.next_snap_key
+        st.next_snap_key = zrowui_core_wire.wrap_add_u64(st.next_snap_key, 1u64)
+        if st.slots[idx64].snapshot.painted && !st.slots[idx64].snapshot.pixels.is_empty() {
+            let old = std.mem.take(mut st.slots[idx64].snapshot.pixels)
+            wv_retire_pixels(mut st, move old)
+        }
+        st.slots[idx64].snapshot_requested = false
+        st.slots[idx64].snapshot = SnapshotBitmap {
+            w: w,
+            h: h,
+            key: key,
+            pixels: sw_copy_vec(rgba),
+            painted: false,
+        }
+    }
+}
+
+pub fn WebViewTable.snapshot_for(t: WebViewTable, index: u32, generation: u32) -> Option<SnapshotBitmap> {
+    t.inner.with_mutex { mut st =>
+        if !wv_slot_live(st, index, generation) { return .None }
+        let idx64 = index.to_u64()
+        if st.slots[idx64].snapshot.pixels.is_empty() {
+            return .None
+        }
+        st.slots[idx64].snapshot.painted = true
+        return .Some(SnapshotBitmap {
+            w: st.slots[idx64].snapshot.w,
+            h: st.slots[idx64].snapshot.h,
+            key: st.slots[idx64].snapshot.key,
+            pixels: st.slots[idx64].snapshot.pixels.clone(),
+            painted: true,
+        })
+        .None
+    }
+}
+
+pub fn WebViewTable.mark_painted(t: WebViewTable, index: u32, generation: u32) -> bool {
+    t.inner.with_mutex { mut st =>
+        if !wv_slot_live(st, index, generation) { return false }
+        st.slots[index.to_u64()].painted_this_frame = true
+        true
+    }
+}
+
+pub fn WebViewTable.begin_frame_sync(t: WebViewTable) {
+    t.inner.with_mutex { mut st =>
+        st.retired_pixels.clear()
+    }
+}
+
+pub fn WebViewTable.test_script(
+    t: WebViewTable,
+    index: u32,
+    generation: u32,
+    script_raw: u32,
+    in_bytes: [u8],
+) fails { WebViewError } {
+    let .Some(sc) = WebViewScript.from_u32(script_raw) else { fail .InvalidArg }
+    match sc {
+        .EmitProgress => {
+            let v = if in_bytes.len() == 8u64 { sw_f64_le(in_bytes, 0u64) } else { 0.5f64 }
+            t.inner.with_mutex { mut st =>
+                wv_push_event(mut st, WebViewEvent {
+                    index: index,
+                    generation: generation,
+                    kind: WebViewKind.Progress.to_u32(),
+                    flags: 0u32,
+                    a: 0u32,
+                    data_len: 0u32,
+                    data_id: 0u64,
+                    request_id: 0u64,
+                    value: v,
+                })
+            }
+        },
+        .EmitLoad => {
+            t.inner.with_mutex { mut st =>
+                wv_emit_payload_locked(mut st, index, generation, .Load, 0u32, 0u32, 0u64, 0.0f64, in_bytes)
+            }
+        },
+        .EmitTitle => {
+            t.inner.with_mutex { mut st =>
+                if wv_slot_live(st, index, generation) {
+                    if st.slots[index.to_u64()].has_fake {
+                        st.slots[index.to_u64()].fake.title = sw_copy_vec(in_bytes)
+                    }
+                }
+                wv_emit_payload_locked(mut st, index, generation, .Title, 0u32, 0u32, 0u64, 0.0f64, in_bytes)
+            }
+        },
+        .InjectMessage => {
+            if in_bytes.len() < 8u64 { fail .InvalidArg }
+            let olen = sw_u32_le(in_bytes, 0u64).to_u64()
+            let jlen = sw_u32_le(in_bytes, 4u64).to_u64()
+            if 8u64 + olen + jlen != in_bytes.len() { fail .InvalidArg }
+            if jlen > WEBVIEW_MAX_MESSAGE_BYTES { fail .TooLarge }
+            let _ = t.deliver_incoming_message(
+                index, generation, in_bytes[8u64..(8u64 + olen)], in_bytes[(8u64 + olen)..in_bytes.len()],
+            )
+        },
+        .TestNav => {
+            let _ = t.check_navigation_and_report(index, generation, in_bytes, true, false)
+        },
+        .KillProcess => {
+            t.on_terminated(index, generation, 1u32)
+        },
+        .SetSnapshot => {
+            if in_bytes.len() < 8u64 { fail .InvalidArg }
+            let w = sw_u32_le(in_bytes, 0u64)
+            let h = sw_u32_le(in_bytes, 4u64)
+            t.on_snapshot_pixels(index, generation, w, h, in_bytes[8u64..in_bytes.len()])
+        },
+    }
+}
+
+pub fn WebViewTable.read_geometry(t: WebViewTable, index: u32, generation: u32) -> WebViewExternGeo fails { WebViewError } {
+    t.inner.with_mutex { st =>
+        if !wv_slot_live(st, index, generation) { fail .StaleHandle }
+        let g = st.slots[index.to_u64()].geo
+        WebViewExternGeo {
+            x: g.box_rect[0],
+            y: g.box_rect[1],
+            w: g.box_rect[2],
+            h: g.box_rect[3],
+            clip_x: g.clip_rect[0],
+            clip_y: g.clip_rect[1],
+            clip_w: g.clip_rect[2],
+            clip_h: g.clip_rect[3],
+            opacity: g.opacity,
+            hidden: if g.hidden { 1u8 } else { 0u8 },
+            frozen: if g.frozen { 1u8 } else { 0u8 },
+            culled: if g.culled { 1u8 } else { 0u8 },
+            reserved: 0u8,
+            scale: g.scale,
+        }
+    }
+}
+
+pub fn WebViewTable.with_inner<R: ?Discard>(t: WebViewTable, f: |mut WebViewTableInner| -> R from { f }) -> R {
+    t.inner.with_mutex(f)
+}

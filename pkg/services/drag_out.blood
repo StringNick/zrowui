@@ -1,0 +1,434 @@
+namespace zrowui_services
+
+// Portable drag-out service 23 (`services/drag_out.zig`):
+// eager declared items per node, bounded 16-slot promised-file queue using flat
+// `Vec<DragOutPromiseSlot>` (zero `Vec<Option<Struct>>`), timeout and shutdown cleanup
+// via typed `DragOutBackend` trait (zero direct `Libc` dependency).
+
+pub const DRAG_OUT_MAX_ITEM_NODES: u64 = 128u64
+pub const DRAG_OUT_MAX_PROMISES: u64 = 16u64
+
+pub struct DragOutNodeItems {
+    pub node: DragOutHandle
+    pub preview_kind: u32
+    pub preview_image: DragOutHandle
+    pub item_count: u32
+    pub payload: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub enum DragOutPromiseState { Queued, Sent }
+
+pub struct DragOutPromiseSlot {
+    pub active: bool
+    pub ticket: u64
+    pub promise_id: u32
+    pub node: DragOutHandle
+    pub dest_path: str
+    pub state: DragOutPromiseState
+    pub timer_id: u64
+}
+
+pub fn DragOutPromiseSlot.empty() -> DragOutPromiseSlot {
+    DragOutPromiseSlot {
+        active: false,
+        ticket: 0u64,
+        promise_id: 0u32,
+        node: DragOutHandle { index: 0u32, generation: 0u32 },
+        dest_path: "",
+        state: .Queued,
+        timer_id: 0u64,
+    }
+}
+
+pub trait DragOutBackend {
+    fn start_session(
+        mut b: Self,
+        entry: DragOutNodeItems,
+        window_index: u32,
+        window_gen: u32,
+        press_x: f32,
+        press_y: f32,
+        drag_x: f32,
+        drag_y: f32,
+        ops: u32,
+    ) -> bool
+    fn settle_promise(mut b: Self, ticket: u64, ok: bool)
+    fn start_timer(mut b: Self, ticket: u64, ms: u32) -> u64
+    fn stop_timer(mut b: Self, timer_id: u64)
+    fn unlink_file(mut b: Self, path: str)
+}
+
+pub struct FakeDragOutBackend {
+    pub allow_start: bool
+    pub started: u32
+    pub settled: u32
+    pub last_ok: bool
+    pub unlinked: Vec<str>
+    pub stopped_timers: Vec<u64>
+    pub next_timer: u64
+}
+
+pub fn FakeDragOutBackend.new(allow_start: bool) -> FakeDragOutBackend {
+    FakeDragOutBackend {
+        allow_start: allow_start,
+        started: 0u32,
+        settled: 0u32,
+        last_ok: true,
+        unlinked: [],
+        stopped_timers: [],
+        next_timer: 1u64,
+    }
+}
+
+impl DragOutBackend for FakeDragOutBackend {
+    fn start_session(
+        mut b: FakeDragOutBackend,
+        _entry: DragOutNodeItems,
+        _window_index: u32,
+        _window_gen: u32,
+        _press_x: f32,
+        _press_y: f32,
+        _drag_x: f32,
+        _drag_y: f32,
+        _ops: u32,
+    ) -> bool {
+        if !b.allow_start { return false }
+        b.started += 1u32
+        true
+    }
+    fn settle_promise(mut b: FakeDragOutBackend, _ticket: u64, ok: bool) {
+        b.settled += 1u32
+        b.last_ok = ok
+    }
+    fn start_timer(mut b: FakeDragOutBackend, _ticket: u64, _ms: u32) -> u64 {
+        let id = b.next_timer
+        b.next_timer += 1u64
+        id
+    }
+    fn stop_timer(mut b: FakeDragOutBackend, timer_id: u64) {
+        b.stopped_timers.push(timer_id)
+    }
+    fn unlink_file(mut b: FakeDragOutBackend, path: str) {
+        b.unlinked.push(path.clone())
+    }
+}
+
+pub struct DragOutService<B: DragOutBackend> {
+    pub entries: Vec<DragOutNodeItems>
+    pub promises: Vec<DragOutPromiseSlot>
+    pub next_ticket: u64
+    pub waiter: u64
+    pub timeout_ms: u32
+    pub backend: B
+    pub stopping: bool
+    pub has_active_node: bool
+    pub active_node: DragOutHandle
+}
+
+pub fn DragOutService.new<B: DragOutBackend>(move backend: B) -> DragOutService<B> {
+    let promises: Vec<DragOutPromiseSlot> = Vec.with_capacity<DragOutPromiseSlot>(DRAG_OUT_MAX_PROMISES)
+    for _i in 0u64..DRAG_OUT_MAX_PROMISES { promises.push(DragOutPromiseSlot.empty()) }
+    DragOutService {
+        entries: [],
+        promises: move promises,
+        next_ticket: 1u64,
+        waiter: 0u64,
+        timeout_ms: DRAG_OUT_PROMISE_TIMEOUT_MS,
+        backend: move backend,
+        stopping: false,
+        has_active_node: false,
+        active_node: DragOutHandle { index: 0u32, generation: 0u32 },
+    }
+}
+
+fn drag_out_find_entry<B: DragOutBackend>(d: DragOutService<B>, index: u32, generation: u32) -> Option<u64> {
+    for i in 0u64..d.entries.len() {
+        let e = d.entries[i]
+        if e.node.index == index && e.node.generation == generation { return .Some(i) }
+    }
+    .None
+}
+
+fn drag_out_prune_dead<B: DragOutBackend>(mut d: DragOutService<B>, tree: zrowui_core_tree.Tree) {
+    let kept: Vec<DragOutNodeItems> = []
+    for i in 0u64..d.entries.len() {
+        let e = d.entries[i]
+        let dead = if e.node.index.to_u64() < tree.nodes.len() {
+            let n = tree.nodes[e.node.index.to_u64()]
+            n.state == .Free && n.generation > e.node.generation
+        } else {
+            false
+        }
+        if !dead {
+            kept.push(DragOutNodeItems {
+                node: e.node,
+                preview_kind: e.preview_kind,
+                preview_image: e.preview_image,
+                item_count: e.item_count,
+                payload: e.payload.clone(),
+            })
+        }
+    }
+    d.entries = move kept
+}
+
+pub fn DragOutService.sink_start<B: DragOutBackend>(
+    mut d: DragOutService<B>,
+    node_index: u32,
+    node_gen: u32,
+    window_index: u32,
+    window_gen: u32,
+    press_x: f32,
+    press_y: f32,
+    drag_x: f32,
+    drag_y: f32,
+    ops: u32,
+) -> bool {
+    if d.stopping || d.has_active_node { return false }
+    let .Some(i) = drag_out_find_entry(d, node_index, node_gen) else { return false }
+    let e = d.entries[i]
+    let copy = DragOutNodeItems {
+        node: e.node,
+        preview_kind: e.preview_kind,
+        preview_image: e.preview_image,
+        item_count: e.item_count,
+        payload: e.payload.clone(),
+    }
+    d.has_active_node = true
+    d.active_node = DragOutHandle { index: node_index, generation: node_gen }
+    if !DragOutBackend.start_session(mut d.backend, copy, window_index, window_gen, press_x, press_y, drag_x, drag_y, ops) {
+        d.has_active_node = false
+        return false
+    }
+    true
+}
+
+pub fn DragOutService.set_items<B: DragOutBackend>(
+    mut d: DragOutService<B>,
+    r: zrowui_core_wire.Requests,
+    tree: zrowui_core_tree.Tree,
+    view: zrowui_core_wire.RequestView,
+) -> i32 {
+    let parsed = drag_out_parse_set_items(view.args.view_of(), view.payload.view_of()) catch {
+        ServiceWireError.TooLarge => return zrowui_core_wire.STATUS_LIMIT.code(),
+        _ => return zrowui_core_wire.STATUS_INVALID_ARG.code(),
+    }
+    if d.stopping { return zrowui_core_wire.STATUS_SHUTDOWN.code() }
+    drag_out_prune_dead(mut d, tree)
+    let empty: Vec<u8> = []
+    if drag_out_find_entry(d, parsed.node.index, parsed.node.generation) is .Some(i) {
+        d.entries[i].preview_kind = parsed.preview_kind
+        d.entries[i].preview_image = parsed.preview_image
+        d.entries[i].item_count = parsed.item_count
+        d.entries[i].payload = move parsed.payload
+        let _ = r.complete(view.id, zrowui_core_wire.STATUS_OK.code(), empty.view_of())
+        return zrowui_core_wire.STATUS_OK.code()
+    }
+    if d.entries.len() >= DRAG_OUT_MAX_ITEM_NODES {
+        return zrowui_core_wire.STATUS_LIMIT.code()
+    }
+    d.entries.push(DragOutNodeItems {
+        node: parsed.node,
+        preview_kind: parsed.preview_kind,
+        preview_image: parsed.preview_image,
+        item_count: parsed.item_count,
+        payload: move parsed.payload,
+    })
+    let _ = r.complete(view.id, zrowui_core_wire.STATUS_OK.code(), empty.view_of())
+    zrowui_core_wire.STATUS_OK.code()
+}
+
+pub fn DragOutService.clear_items<B: DragOutBackend>(
+    mut d: DragOutService<B>,
+    r: zrowui_core_wire.Requests,
+    view: zrowui_core_wire.RequestView,
+) -> i32 {
+    let h = drag_out_parse_clear_items(view.args.view_of(), view.payload.view_of()) catch {
+        _ => return zrowui_core_wire.STATUS_INVALID_ARG.code(),
+    }
+    if d.stopping { return zrowui_core_wire.STATUS_SHUTDOWN.code() }
+    let kept: Vec<DragOutNodeItems> = []
+    for i in 0u64..d.entries.len() {
+        let e = d.entries[i]
+        if e.node.index != h.index || e.node.generation != h.generation {
+            kept.push(DragOutNodeItems {
+                node: e.node,
+                preview_kind: e.preview_kind,
+                preview_image: e.preview_image,
+                item_count: e.item_count,
+                payload: e.payload.clone(),
+            })
+        }
+    }
+    d.entries = move kept
+    let empty: Vec<u8> = []
+    let _ = r.complete(view.id, zrowui_core_wire.STATUS_OK.code(), empty.view_of())
+    zrowui_core_wire.STATUS_OK.code()
+}
+
+pub fn DragOutService.begin_next_promise<B: DragOutBackend>(
+    mut d: DragOutService<B>,
+    r: zrowui_core_wire.Requests,
+    view: zrowui_core_wire.RequestView,
+    available: bool,
+) -> i32 {
+    if view.flags != 0u32 { return zrowui_core_wire.STATUS_INVALID_ARG.code() }
+    drag_out_parse_next_promise(view.args.view_of(), view.payload.view_of()) catch {
+        _ => return zrowui_core_wire.STATUS_INVALID_ARG.code(),
+    }
+    if d.stopping { return zrowui_core_wire.STATUS_SHUTDOWN.code() }
+    if !available { return zrowui_core_wire.STATUS_UNAVAILABLE.code() }
+    if d.waiter != 0u64 { return zrowui_core_wire.STATUS_BUSY.code() }
+    d.waiter = view.id
+    let _ = r.park(view.id)
+    zrowui_core_wire.STATUS_OK.code()
+}
+
+pub fn DragOutService.cancel<B: DragOutBackend>(mut d: DragOutService<B>, r: zrowui_core_wire.Requests, id: u64) {
+    if d.waiter != id || id == 0u64 { return }
+    d.waiter = 0u64
+    let empty: Vec<u8> = []
+    let _ = r.complete(id, zrowui_core_wire.STATUS_CANCELED.code(), empty.view_of())
+}
+
+pub fn DragOutService.enqueue_promise<B: DragOutBackend>(
+    mut d: DragOutService<B>,
+    r: zrowui_core_wire.Requests,
+    promise_id: u32,
+    node: DragOutHandle,
+    dest_path: str,
+) -> Option<u64> {
+    if d.stopping || promise_id == 0u32 || dest_path.is_empty() { return .None }
+    for i in 0u64..d.promises.len() {
+        if d.promises[i].active { continue }
+        let ticket = d.next_ticket
+        d.next_ticket += 1u64
+        let timer_id = DragOutBackend.start_timer(mut d.backend, ticket, d.timeout_ms)
+        d.promises[i] = DragOutPromiseSlot {
+            active: true,
+            ticket: ticket,
+            promise_id: promise_id,
+            node: node,
+            dest_path: dest_path.clone(),
+            state: .Queued,
+            timer_id: timer_id,
+        }
+        if d.waiter != 0u64 { r.unpark(d.waiter) }
+        return .Some(ticket)
+    }
+    .None
+}
+
+pub fn DragOutService.settle_ticket<B: DragOutBackend>(mut d: DragOutService<B>, ticket: u64, ok: bool) -> bool {
+    for i in 0u64..d.promises.len() {
+        if !d.promises[i].active || d.promises[i].ticket != ticket { continue }
+        let timer_id = d.promises[i].timer_id
+        let path = d.promises[i].dest_path.clone()
+        d.promises[i] = DragOutPromiseSlot.empty()
+        if timer_id != 0u64 { DragOutBackend.stop_timer(mut d.backend, timer_id) }
+        if !ok { DragOutBackend.unlink_file(mut d.backend, path) }
+        DragOutBackend.settle_promise(mut d.backend, ticket, ok)
+        return true
+    }
+    false
+}
+
+pub fn DragOutService.complete_promise_req<B: DragOutBackend>(
+    mut d: DragOutService<B>,
+    r: zrowui_core_wire.Requests,
+    view: zrowui_core_wire.RequestView,
+) -> i32 {
+    let c = drag_out_parse_complete_promise(view.args.view_of(), view.payload.view_of()) catch {
+        _ => return zrowui_core_wire.STATUS_INVALID_ARG.code(),
+    }
+    if d.stopping { return zrowui_core_wire.STATUS_SHUTDOWN.code() }
+    if !d.settle_ticket(c.ticket, c.ok) { return zrowui_core_wire.STATUS_STALE_HANDLE.code() }
+    let empty: Vec<u8> = []
+    let _ = r.complete(view.id, zrowui_core_wire.STATUS_OK.code(), empty.view_of())
+    zrowui_core_wire.STATUS_OK.code()
+}
+
+pub fn DragOutService.flush<B: DragOutBackend>(mut d: DragOutService<B>, r: zrowui_core_wire.Requests) {
+    if d.waiter == 0u64 { return }
+    for i in 0u64..d.promises.len() {
+        if !d.promises[i].active || d.promises[i].state != .Queued { continue }
+        let pbytes = std.bytes.of_str(d.promises[i].dest_path)
+        let buf = drag_out_encode_promise_request(
+            d.promises[i].ticket,
+            d.promises[i].promise_id,
+            d.promises[i].node,
+            pbytes.view_of(),
+        )
+        let w = d.waiter
+        let (rc, final_st) = r.complete_final(w, zrowui_core_wire.STATUS_OK.code(), buf.view_of())
+        d.waiter = 0u64
+        if rc == zrowui_core_wire.STATUS_OK.code() && final_st == zrowui_core_wire.STATUS_OK.code() {
+            d.promises[i].state = .Sent
+        } else {
+            let empty: Vec<u8> = []
+            let _ = r.complete(w, final_st, empty.view_of())
+        }
+        return
+    }
+}
+
+pub fn DragOutService.start<B: DragOutBackend>(
+    mut d: DragOutService<B>,
+    r: zrowui_core_wire.Requests,
+    tree: zrowui_core_tree.Tree,
+    view: zrowui_core_wire.RequestView,
+    available: bool,
+) -> i32 {
+    let op = view.op.to_u32()
+    if op != DRAG_OUT_OP_NEXT_PROMISE && !available {
+        if op == DRAG_OUT_OP_SET_ITEMS || op == DRAG_OUT_OP_CLEAR_ITEMS || op == DRAG_OUT_OP_COMPLETE_PROMISE {
+            return zrowui_core_wire.STATUS_UNAVAILABLE.code()
+        }
+        return zrowui_core_wire.STATUS_INVALID_ARG.code()
+    }
+    match op {
+        1u32 => d.set_items(r, tree, view),
+        2u32 => d.clear_items(r, view),
+        3u32 => d.begin_next_promise(r, view, available),
+        4u32 => d.complete_promise_req(r, view),
+        _ => zrowui_core_wire.STATUS_INVALID_ARG.code(),
+    }
+}
+
+pub fn drag_out_encode_start_event(node: DragOutHandle) -> [u8; 8] {
+    let out = [0u8; 8]
+    sw_put_u32_le(mut out, 0u64, node.index)
+    sw_put_u32_le(mut out, 4u64, node.generation)
+    out
+}
+
+pub fn drag_out_encode_end_event(node: DragOutHandle, operation: u32, cancelled: bool) -> [u8; 16] {
+    let out = [0u8; 16]
+    sw_put_u32_le(mut out, 0u64, node.index)
+    sw_put_u32_le(mut out, 4u64, node.generation)
+    sw_put_u32_le(mut out, 8u64, operation)
+    sw_put_u32_le(mut out, 12u64, if cancelled { DRAG_OUT_END_FLAG_CANCELLED } else { 0u32 })
+    out
+}
+
+pub fn DragOutService.end<B: DragOutBackend>(mut d: DragOutService<B>, r: zrowui_core_wire.Requests) {
+    d.stopping = true
+    if d.waiter != 0u64 {
+        let empty: Vec<u8> = []
+        let _ = r.complete(d.waiter, zrowui_core_wire.STATUS_SHUTDOWN.code(), empty.view_of())
+    }
+    d.waiter = 0u64
+    for i in 0u64..d.promises.len() {
+        if !d.promises[i].active { continue }
+        let timer_id = d.promises[i].timer_id
+        let path = d.promises[i].dest_path.clone()
+        let ticket = d.promises[i].ticket
+        d.promises[i] = DragOutPromiseSlot.empty()
+        if timer_id != 0u64 { DragOutBackend.stop_timer(mut d.backend, timer_id) }
+        DragOutBackend.unlink_file(mut d.backend, path)
+        DragOutBackend.settle_promise(mut d.backend, ticket, false)
+    }
+    d.entries.clear()
+    d.has_active_node = false
+}

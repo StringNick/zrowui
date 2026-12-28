@@ -1,0 +1,215 @@
+namespace zrowui_core_text_doc
+
+// Comprehensive tests for text document wire/context/delivery framing, ZDU1 resumable parser,
+// GraphemeCursor (Unicode 18.0 via zrowui_text.GraphemeStream), BoundaryBuilder/clamp_boundary,
+// IdSort/IdLookup/IdJoin, RebasePlan/RebaseTable, TextDocument sync/staged/prepared pipelines,
+// DocRegistry stale identity, DocLane replay/receipt/abandon, DeliveryAdapter, and text_bytes.
+
+@budget(max_heap_allocs: 0)
+fn zero_alloc_clz_and_clamp(br: BoundaryRange, words: [u64], previous: [u32], len: u64, off: i64) -> (u64, u64) {
+    let z = clz64(0x00FF_0000_0000_0000u64)
+    let c = clamp_boundary(br, words, previous, len, off)
+    (z, c)
+}
+
+test "clz64 and clamp_boundary run with zero heap allocs" {
+    let br = BoundaryRange { word_off: 0u32, word_len: 1u32, prev_off: 0u32, prev_len: 1u32 }
+    let words: [u64; 1] = [0x0000_0000_0000_0015u64] // boundaries at 0, 2, 4
+    let prev: [u32; 1] = [0u32]
+    let (z, c0) = zero_alloc_clz_and_clamp(br, words, prev, 8u64, 3i64)
+    assert z == 8u64
+    assert c0 == 2u64
+    assert clamp_boundary(br, words, prev, 8u64, 4i64) == 4u64
+    assert clamp_boundary(br, words, prev, 8u64, 99i64) == 8u64
+}
+
+test "text_doc_wire: request/reply, context, delivery, incarnation counter" {
+    let inc = IncarnationCounter.new(0u64)
+    assert inc.next()? == 1u64
+    assert inc.next()? == 2u64
+
+    let args: [u8; 48] = [0u8; 48]
+    wr_u16_le(mut args, 0u64, 1u16)
+    wr_u16_le(mut args, 2u64, DOC_OP_CREATE)
+    let req = doc_decode_request(args, [])?
+    assert req.op == DOC_OP_CREATE
+
+    let reply_buf: [u8; 32] = [0u8; 32]
+    let owner_body: [u8; 8] = [0u8; 8]
+    wr_u64_le(mut owner_body, 0u64, 7u64)
+    let rlen = doc_encode_reply(mut reply_buf, DOC_OP_CREATE, DOC_DOMAIN_OK, owner_body)?
+    let rdec = doc_decode_reply(reply_buf[0u64..rlen])?
+    assert rdec.op == DOC_OP_CREATE
+    assert rdec.domain == DOC_DOMAIN_OK
+    assert rdec.body.len == 8u32
+
+    let ctx_buf: [u8; 64] = [0u8; 64]
+    let clen = doc_ctx_encode(mut ctx_buf, .BootstrapRequest, 0u64, [])?
+    let cdec = doc_ctx_decode(ctx_buf[0u64..clen])?
+    assert cdec.kind == .BootstrapRequest
+
+    let del_buf: [u8; 64] = [0u8; 64]
+    let dlen = doc_delivery_encode(mut del_buf, .Result, 3u64, reply_buf[0u64..DOC_REPLY_SIZE])?
+    let ddec = doc_delivery_decode(del_buf[0u64..dlen])?
+    assert ddec.kind == .Result
+    assert ddec.sequence == 3u64
+}
+
+test "GraphemeCursor: Unicode 18.0 clusters and split UTF-8 invalid rejection" {
+    // 'e' + combining acute + emoji modifier + 'z'
+    let s = std.bytes.of_str("e\u{0301}👍🏽z")
+    let cur = GraphemeCursor.init()
+    let bounds: Vec<u64> = []
+    let guard: u64 = 0u64
+    while guard < 128u64 {
+        let step = cur.next(s.view_of(), 1u64)
+        match step.event {
+            .Boundary(b) => bounds.push(b)
+            .Progress => {}
+            .InvalidUtf8 => assert false
+            .Finished => break
+        }
+        guard += 1u64
+    }
+    assert bounds.len() == 4u64
+    assert bounds[0] == 0u64
+    assert bounds[3] == s.len()
+
+    // Invalid UTF-8 byte sequence rejected cleanly
+    let bad: [u8; 2] = [0xC0u8, 0xAFu8]
+    let bc = GraphemeCursor.init()
+    let saw_invalid = false
+    let bg: u64 = 0u64
+    while bg < 16u64 {
+        match bc.next(bad, 1u64).event {
+            .InvalidUtf8 => {
+                saw_invalid = true
+                break
+            }
+            .Finished => break
+            _ => {}
+        }
+        bg += 1u64
+    }
+    assert saw_invalid
+}
+
+test "text_bytes: FIT/COVER planning, selection & focus windows, UTF-8 boundaries" {
+    assert tb_plan(10u64, 8u32, 8u32) == .Selection
+    assert tb_plan(20u64, 8u32, 8u32) == .Focus
+    let s = std.bytes.of_str("a😀bcdef")
+    assert tb_units16(s.view_of()) == 8u32
+    assert tb_boundary_down(s.view_of(), 3u64) == 1u64
+    assert tb_boundary_up(s.view_of(), 3u64) == 5u64
+    let w = tb_fit_selection(s.view_of(), 5u32, 7u32, true, 4u32, 2u32)
+    assert w.start <= w.end
+    assert w.end.to_u64() <= s.len()
+    assert tb_cover_start(s.view_of(), 2u32) <= s.len()
+    assert tb_cover_end(s.view_of(), 2u32) <= s.len()
+}
+
+test "IdSort, IdLookup, IdJoin, RebasePlan" {
+    let pay = std.bytes.of_str("bbaacc")
+    let ids: Vec<ByteSpan> = []
+    ids.push(ByteSpan { off: 0u32, len: 2u32 })
+    ids.push(ByteSpan { off: 2u32, len: 2u32 })
+    ids.push(ByteSpan { off: 4u32, len: 2u32 })
+    let a: Vec<u32> = [0u32, 0u32, 0u32]
+    let b: Vec<u32> = [0u32, 0u32, 0u32]
+    let srt = IdSort.init(3u64, 3u64, 3u64)?
+    while srt.outcome == .Running {
+        let _ = srt.step(ids.view_of(), pay.view_of(), mut a.items.slice_mut(0u64, 3u64), mut b.items.slice_mut(0u64, 3u64), 4u64)
+    }
+    assert srt.outcome == .Success
+    let sorted = if srt.source_a { a.view_of() } else { b.view_of() }
+    assert sorted[0] == 1u32 && sorted[1] == 0u32 && sorted[2] == 2u32
+
+    let lk = IdLookup.init(3u64)
+    while !lk.done() {
+        let _ = lk.step(ids.view_of(), pay.view_of(), sorted, std.bytes.of_str("aa").view_of(), 1u64)
+    }
+    assert lk.result() == .Some(1u32)
+
+    let old_s = std.bytes.of_str("hello world")
+    let new_s = std.bytes.of_str("hello brave world")
+    let rp = RebasePlan.init(old_s.len(), new_s.len())
+    while !rp.advance(old_s.view_of(), new_s.view_of(), 2u64).ready {}
+    assert rp.map(6u64, .After) == 12u64
+}
+
+test "TextDocument: sync update, select_all, rebase, ZDU1 staged pipeline, DocRegistry & DocLane" {
+    let doc = TextDocument.init()
+    let seg1: Vec<DocSegmentInput> = []
+    seg1.push(DocSegmentInput {
+        id: std.bytes.of_str("p1")
+        text: std.bytes.of_str("hello world")
+        separator_after: std.bytes.of_str("\n")
+        objects: []
+    })
+    doc.update(1u64, seg1.view_of())?
+    doc.select_all()
+    let sel_out: Vec<u8> = []
+    doc.selected_text(mut sel_out)
+    assert bytes_eq(sel_out.view_of(), std.bytes.of_str("hello world").view_of())
+
+    // Build ZDU1 fixture envelope and drive DocRegistry + DocLane end-to-end
+    let fixture = build_large_doc_fixture(8u64)
+    let lane = DocLane.init(1u64)
+    let r_create = lane.reserve(1u64, .Create)?
+    let .Owner(owner_h) = r_create else { assert false }
+    // Replay idempotency check while reservation is in flight
+    let replay = lane.reserve(1u64, .Create)?
+    assert same_doc_result(replay, r_create)
+    lane.resolve(1u64, .ReceiptAck(r_create.clone()))?
+
+    let r_begin = lane.reserve(2u64, .Begin { owner: owner_h, target: 2u64, size: fixture.len() })?
+    let .Session(tok) = r_begin else { assert false }
+    lane.resolve(2u64, .ReceiptAck(r_begin))?
+
+    let r_app = lane.reserve(3u64, .Append { token: tok, offset: 0u64, bytes: fixture })?
+    assert r_app is .Ok
+    lane.resolve(3u64, .ReceiptAck(r_app))?
+
+    let r_fin = lane.reserve(4u64, .Finish { token: tok })?
+    assert r_fin is .Ok
+    lane.resolve(4u64, .ReceiptAck(r_fin))?
+
+    // Advance -> allocate_buffers -> advance -> admit -> allocate_storage -> advance -> adopt
+    let seq: u64 = 5u64
+    let p_res = lane.reserve(seq, .Advance { token: tok, budget: 100000u64 })?
+    lane.resolve(seq, .ReceiptAck(p_res))?
+    seq += 1u64
+    let ab = lane.reserve(seq, .AllocateBuffers { token: tok })?
+    assert ab is .Ok
+    lane.resolve(seq, .ReceiptAck(ab))?
+    seq += 1u64
+    let p2 = lane.reserve(seq, .Advance { token: tok, budget: 100000u64 })?
+    lane.resolve(seq, .ReceiptAck(p2))?
+    seq += 1u64
+    let adm = lane.reserve(seq, .Admit { token: tok })?
+    assert adm is .Ok
+    lane.resolve(seq, .ReceiptAck(adm))?
+    seq += 1u64
+    let p_pre = lane.reserve(seq, .Advance { token: tok, budget: 100000u64 })?
+    lane.resolve(seq, .ReceiptAck(p_pre))?
+    seq += 1u64
+    let ast = lane.reserve(seq, .AllocateStorage { token: tok })?
+    assert ast is .Ok
+    lane.resolve(seq, .ReceiptAck(ast))?
+    seq += 1u64
+    let p3 = lane.reserve(seq, .Advance { token: tok, budget: 100000u64 })?
+    lane.resolve(seq, .ReceiptAck(p3))?
+    seq += 1u64
+    let ad = lane.reserve(seq, .Adopt { token: tok })?
+    assert ad is .Ok
+    lane.resolve(seq, .ReceiptAck(ad))?
+    assert lane.change_count >= 2u64
+
+    // DeliveryAdapter context framing round-trip
+    let adapter = DeliveryAdapter.init(1u64)
+    let boot_req: [u8; 24] = [0u8; 24]
+    let bn = doc_ctx_encode(mut boot_req, .BootstrapRequest, 0u64, [])?
+    let boot_resp: Vec<u8> = []
+    adapter.handle_context(boot_req[0u64..bn], mut boot_resp)
+    assert boot_resp.len() > 0u64
+}

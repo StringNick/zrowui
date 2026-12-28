@@ -1,0 +1,397 @@
+// Attached paint sink with exact semantic accounting charges and validation
+// (parity with PaintSink in ext/attached_surface.zig & cost calculation in ext/attached_render.zig).
+namespace zrowui_ext
+
+pub enum PaintCommand {
+    FillRect(Rect, Rgba),
+    FillRectsUniform(Vec<Rect>, Rgba),
+    FillRectsColored(Vec<FillItem>),
+    DrawCells(Point, CellGrid, CellFonts, Vec<Cell>),
+    FillPath(Point, Vec<PathOpDesc>, FillRule, Rgba),
+    StrokePath(Point, Vec<PathOpDesc>, StrokeDesc, Rgba),
+    DrawLayout(LayoutHandle, Point, Rgba, Vec<ColorRun>),
+    RetainPrevious,
+}
+
+pub struct PaintSink {
+    pub commands: Vec<PaintCommand>
+}
+
+pub fn PaintSink.new() -> PaintSink {
+    PaintSink { commands: [] }
+}
+
+pub fn PaintSink.clear(mut p: PaintSink) {
+    p.commands.clear()
+}
+
+pub fn PaintSink.len(p: PaintSink) -> u64 {
+    p.commands.len()
+}
+
+fn check_paint_admission(
+    state: SurfaceState,
+    caller_tid: u64,
+    scope: SurfaceScope,
+    quota: DisplayQuota,
+) fails { ExtError } {
+    state.check_scope(caller_tid, scope)?
+    if state.phase != .Paint {
+        fail .Busy
+    }
+    if state.retain {
+        fail .Busy
+    }
+    if quota.token != scope.token {
+        fail .StaleHandle
+    }
+}
+
+pub fn PaintSink.budget(
+    state: SurfaceState,
+    caller_tid: u64,
+    scope: SurfaceScope,
+    quota: DisplayQuota,
+) -> PaintBudget fails { ExtError } {
+    check_paint_admission(state, caller_tid, scope, quota)?
+    quota.remaining()
+}
+
+pub fn PaintSink.retain_previous(
+    mut p: PaintSink,
+    mut state: SurfaceState,
+    caller_tid: u64,
+    scope: SurfaceScope,
+    quota: DisplayQuota,
+) fails { ExtError } {
+    state.check_scope(caller_tid, scope)?
+    if state.phase != .Paint {
+        fail .Busy
+    }
+    if state.retain {
+        return
+    }
+    if quota.token != scope.token {
+        fail .StaleHandle
+    }
+    if quota.counters.commands != 0u32 || quota.counters.refused != 0u32 {
+        fail .Busy
+    }
+    state.retain = true
+    p.commands.push(.RetainPrevious)
+}
+
+pub fn estimate_fill_rect_cost(rect: Rect) -> Cost fails { ExtError } {
+    if !valid_rect(rect) {
+        fail .Malformed
+    }
+    Cost { commands: 1u32, bytes: ACCOUNTING_COMMAND_BYTES }
+}
+
+pub fn estimate_fill_rects_uniform_cost(rects: [Rect]) -> Cost fails { ExtError } {
+    if rects.len() > MAX_FILL_RECTS.to_u64() {
+        fail .LayoutLimit
+    }
+    for i in 0u64..rects.len() {
+        if !valid_rect(rects[i]) {
+            fail .Malformed
+        }
+    }
+    Cost {
+        commands: 1u32,
+        bytes: ACCOUNTING_COMMAND_BYTES + rects.len().to_u32() * ACCOUNTING_RECT_BYTES,
+    }
+}
+
+pub fn estimate_fill_rects_colored_cost(items: [FillItem]) -> Cost fails { ExtError } {
+    if items.len() > MAX_FILL_RECTS.to_u64() {
+        fail .LayoutLimit
+    }
+    for i in 0u64..items.len() {
+        if !valid_rect(items[i].rect) {
+            fail .Malformed
+        }
+    }
+    Cost {
+        commands: 1u32,
+        bytes: ACCOUNTING_COMMAND_BYTES + items.len().to_u32() * ACCOUNTING_COLORED_RECT_BYTES,
+    }
+}
+
+pub fn estimate_draw_cells_cost(origin: Point, grid: CellGrid, fonts: CellFonts, cells: [Cell]) -> Cost fails { ExtError } {
+    if !valid_point(origin) {
+        fail .Malformed
+    }
+    validate_cell_grid(grid)?
+    validate_cell_fonts(fonts)?
+    validate_cells(cells)?
+    let runs = count_background_runs(cells)
+    let bytes = ACCOUNTING_COMMAND_BYTES.to_u64()
+        + cells.len() * ACCOUNTING_CELL_BYTES.to_u64()
+        + runs * ACCOUNTING_COLORED_RECT_BYTES.to_u64()
+    if bytes > std.u32.MAX.to_u64() {
+        fail .LayoutLimit
+    }
+    Cost { commands: 1u32, bytes: bytes.to_u32() }
+}
+
+pub fn estimate_path_cost(origin: Point, ops: [PathOpDesc], mask_count: u64) -> Cost fails { ExtError } {
+    if !valid_point(origin) {
+        fail .Malformed
+    }
+    validate_path_ops(ops)?
+    let glyphs = if mask_count == 0u64 { 1u64 } else { mask_count }
+    let bytes = ACCOUNTING_COMMAND_BYTES.to_u64()
+        + glyphs * ACCOUNTING_GLYPH_BYTES.to_u64()
+        + ops.len() * ACCOUNTING_PATH_OP_BYTES.to_u64()
+    if bytes > std.u32.MAX.to_u64() {
+        fail .LayoutLimit
+    }
+    Cost { commands: 1u32, bytes: bytes.to_u32() }
+}
+
+pub fn PaintSink.fill_rect(
+    mut p: PaintSink,
+    state: SurfaceState,
+    caller_tid: u64,
+    scope: SurfaceScope,
+    mut quota: DisplayQuota,
+    rect: Rect,
+    color: Rgba,
+) fails { ExtError } {
+    check_paint_admission(state, caller_tid, scope, quota)?
+    let cost = estimate_fill_rect_cost(rect) catch {
+        err => {
+            quota.record_refusal(err)
+            fail err
+        }
+    }
+    quota.preflight(cost) catch {
+        err => {
+            quota.record_refusal(err)
+            fail err
+        }
+    }
+    quota.charge(cost)
+    p.commands.push(.FillRect(rect, color))
+}
+
+pub fn PaintSink.fill_rects(
+    mut p: PaintSink,
+    state: SurfaceState,
+    caller_tid: u64,
+    scope: SurfaceScope,
+    mut quota: DisplayQuota,
+    rects: [Rect],
+    color: Rgba,
+) fails { ExtError } {
+    check_paint_admission(state, caller_tid, scope, quota)?
+    if rects.len() == 0u64 {
+        return
+    }
+    let cost = estimate_fill_rects_uniform_cost(rects) catch {
+        err => {
+            quota.record_refusal(err)
+            fail err
+        }
+    }
+    quota.counters.validations = quota.counters.validations.saturating_add(rects.len().to_u32())
+    quota.preflight(cost) catch {
+        err => {
+            quota.record_refusal(err)
+            fail err
+        }
+    }
+    let copy: Vec<Rect> = Vec.with_capacity(rects.len())
+    for i in 0u64..rects.len() {
+        copy.push(rects[i])
+    }
+    quota.charge(cost)
+    p.commands.push(.FillRectsUniform(move copy, color))
+}
+
+pub fn PaintSink.fill_rects_colored(
+    mut p: PaintSink,
+    state: SurfaceState,
+    caller_tid: u64,
+    scope: SurfaceScope,
+    mut quota: DisplayQuota,
+    items: [FillItem],
+) fails { ExtError } {
+    check_paint_admission(state, caller_tid, scope, quota)?
+    if items.len() == 0u64 {
+        return
+    }
+    let cost = estimate_fill_rects_colored_cost(items) catch {
+        err => {
+            quota.record_refusal(err)
+            fail err
+        }
+    }
+    quota.counters.validations = quota.counters.validations.saturating_add(items.len().to_u32())
+    quota.preflight(cost) catch {
+        err => {
+            quota.record_refusal(err)
+            fail err
+        }
+    }
+    let copy: Vec<FillItem> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        copy.push(items[i])
+    }
+    quota.charge(cost)
+    p.commands.push(.FillRectsColored(move copy))
+}
+
+pub fn PaintSink.draw_cells(
+    mut p: PaintSink,
+    state: SurfaceState,
+    caller_tid: u64,
+    scope: SurfaceScope,
+    mut quota: DisplayQuota,
+    origin: Point,
+    grid: CellGrid,
+    move fonts: CellFonts,
+    cells: [Cell],
+) fails { ExtError } {
+    check_paint_admission(state, caller_tid, scope, quota)?
+    if cells.len() == 0u64 {
+        return
+    }
+    let cost = estimate_draw_cells_cost(origin, grid, fonts, cells) catch {
+        err => {
+            quota.record_refusal(err)
+            fail err
+        }
+    }
+    quota.counters.validations = quota.counters.validations.saturating_add(cells.len().to_u32() + 1u32)
+    quota.preflight(cost) catch {
+        err => {
+            quota.record_refusal(err)
+            fail err
+        }
+    }
+    let copy: Vec<Cell> = Vec.with_capacity(cells.len())
+    for i in 0u64..cells.len() {
+        copy.push(cells[i])
+    }
+    quota.charge(cost)
+    p.commands.push(.DrawCells(origin, grid, move fonts, move copy))
+}
+
+pub fn PaintSink.fill_path(
+    mut p: PaintSink,
+    state: SurfaceState,
+    caller_tid: u64,
+    scope: SurfaceScope,
+    mut quota: DisplayQuota,
+    origin: Point,
+    ops: [PathOpDesc],
+    rule: FillRule,
+    color: Rgba,
+) fails { ExtError } {
+    check_paint_admission(state, caller_tid, scope, quota)?
+    if ops.len() == 0u64 {
+        return
+    }
+    let cost = estimate_path_cost(origin, ops, 1u64) catch {
+        err => {
+            quota.record_refusal(err)
+            fail err
+        }
+    }
+    quota.counters.validations = quota.counters.validations.saturating_add(ops.len().to_u32())
+    quota.preflight(cost) catch {
+        err => {
+            quota.record_refusal(err)
+            fail err
+        }
+    }
+    let copy: Vec<PathOpDesc> = Vec.with_capacity(ops.len())
+    for i in 0u64..ops.len() {
+        copy.push(ops[i])
+    }
+    quota.charge(cost)
+    p.commands.push(.FillPath(origin, move copy, rule, color))
+}
+
+pub fn PaintSink.stroke_path(
+    mut p: PaintSink,
+    state: SurfaceState,
+    caller_tid: u64,
+    scope: SurfaceScope,
+    mut quota: DisplayQuota,
+    origin: Point,
+    ops: [PathOpDesc],
+    stroke: StrokeDesc,
+    color: Rgba,
+) fails { ExtError } {
+    check_paint_admission(state, caller_tid, scope, quota)?
+    if ops.len() == 0u64 {
+        return
+    }
+    let cost = try {
+        validate_stroke_desc(stroke)?
+        estimate_path_cost(origin, ops, 1u64)?
+    } catch {
+        err => {
+            quota.record_refusal(err)
+            fail err
+        }
+    }
+    quota.counters.validations = quota.counters.validations.saturating_add(ops.len().to_u32())
+    quota.preflight(cost) catch {
+        err => {
+            quota.record_refusal(err)
+            fail err
+        }
+    }
+    let copy: Vec<PathOpDesc> = Vec.with_capacity(ops.len())
+    for i in 0u64..ops.len() {
+        copy.push(ops[i])
+    }
+    quota.charge(cost)
+    p.commands.push(.StrokePath(origin, move copy, stroke, color))
+}
+
+pub fn PaintSink.draw_layout(
+    mut p: PaintSink,
+    state: SurfaceState,
+    caller_tid: u64,
+    scope: SurfaceScope,
+    mut quota: DisplayQuota,
+    handle: LayoutHandle,
+    origin: Point,
+    color: Rgba,
+    runs: [ColorRun],
+    glyph_count: u32,
+) fails { ExtError } {
+    check_paint_admission(state, caller_tid, scope, quota)?
+    if !valid_point(origin) {
+        quota.record_refusal(.Malformed)
+        fail .Malformed
+    }
+    if runs.len() > MAX_COLOR_RUNS.to_u64() {
+        quota.record_refusal(.LayoutLimit)
+        fail .LayoutLimit
+    }
+    let segs = if runs.len() == 0u64 { 1u64 } else { runs.len() }
+    let bytes = segs * ACCOUNTING_COMMAND_BYTES.to_u64() + glyph_count.to_u64() * ACCOUNTING_GLYPH_BYTES.to_u64()
+    if bytes > std.u32.MAX.to_u64() {
+        quota.record_refusal(.LayoutLimit)
+        fail .LayoutLimit
+    }
+    let cost = Cost { commands: 1u32, bytes: bytes.to_u32() }
+    quota.preflight(cost) catch {
+        err => {
+            quota.record_refusal(err)
+            fail err
+        }
+    }
+    let copy: Vec<ColorRun> = Vec.with_capacity(runs.len())
+    for i in 0u64..runs.len() {
+        copy.push(runs[i])
+    }
+    quota.charge(cost)
+    p.commands.push(.DrawLayout(handle, origin, color, move copy))
+}

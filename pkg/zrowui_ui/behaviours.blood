@@ -1,0 +1,304 @@
+// What the behaviours of a view share: autofocus, on_dismiss, roving, tooltip, on_submit, follow_end, drag and drop, multiline fields.
+// Each has a file of its own. A node that asks for one has a `Behaviour`; the others cost nothing.
+//
+// Where they run:
+//   * `settle_behaviours` at the end of a mount: nodes came and went;
+//   * `KeyClaim` while a key goes up through the handlers: a behaviour takes the key at its node if no handler below did;
+//   * `AppSession.feed` before and after a host event: drag and Tab;
+//   * `tick_behaviours` before the layout of a frame: what waits for the clock. It asks for the next frame only while it waits.
+namespace zrowui_ui
+
+/// What one node asks for beside its handlers.
+pub struct Behaviour {
+    pub autofocus: bool
+    pub key_scope: bool = false
+    pub selects: bool
+    pub roving: Option<RovingAxis>
+    pub tooltip: str
+    pub tooltip_at: AnchoredPlacement
+    /// `tooltip_when_cut`: the text is the node's own.
+    pub tooltip_cut: bool
+    pub multiline: Option<EnterKey>
+    /// Empty when the node cannot be dragged.
+    pub drag_kind: str
+    pub drag_data: str
+    pub drop_kinds: Vec<str>
+    /// `wheel_sideways`, `keep_in_view`, `scroll_at_edges`.
+    pub sideways: bool
+    pub in_view: bool
+    pub edges: bool
+    pub field: FieldAsk
+    pub field_runs: Vec<TextRun>
+    /// `with_cue`.
+    pub cue: str
+    pub keyboard: Keyboard
+    /// `pull_to_close`.
+    pub pulls: bool
+    /// `on_refresh`, and whether it loads.
+    pub refresh: Option<bool>
+}
+
+pub fn Behaviour.none() -> Behaviour {
+    Behaviour {
+        autofocus: false, selects: false, roving: .None, tooltip: "", tooltip_at: AnchoredPlacement.above(), tooltip_cut: false, multiline: .None, drag_kind: "", drag_data: "",
+        drop_kinds: [], sideways: false, in_view: false, edges: false, field: FieldAsk.none(), field_runs: [], cue: "", keyboard: Keyboard.usual(), pulls: false, refresh: .None,
+    }
+}
+
+pub struct ViewBehaviourEntry {
+    pub node_idx: u32
+    pub asks: Behaviour
+}
+
+/// Index of the entry of `node_idx`, a new one when there is none.
+fn ViewExtras.behaviour_of(mut e: ViewExtras, node_idx: u32) -> u64 {
+    for i in 0u64..e.behaviours.len() { if e.behaviours[i].node_idx == node_idx { return i } }
+    e.behaviours.push(ViewBehaviourEntry { node_idx: node_idx, asks: Behaviour.none() })
+    e.behaviours.len() - 1u64
+}
+
+fn append_behaviours(mut to: Vec<ViewBehaviourEntry>, move from: Vec<ViewBehaviourEntry>, base: u32) {
+    // Taken from the end: the order does not matter, a node has one entry.
+    while !from.is_empty() {
+        let e = from.pop() catch { NotFound => { break } }
+        let ViewBehaviourEntry { node_idx, asks } = move e
+        to.push(ViewBehaviourEntry { node_idx: node_idx + base, asks: move asks })
+    }
+}
+
+/// The part of the reconciler that belongs to behaviours.
+pub struct BehaviourState {
+    pub by_slot: Map<u32, Behaviour>
+    /// Nodes of this mount that were not there before.
+    born: Vec<u32>
+    layers: Vec<LayerRecord>
+    /// Node of the click handed out since the last mount: a layer that appears now was opened by it.
+    clicked: zrowui_core_wire.Handle
+    muted_click: MutedClick
+    /// An input method shows text that is not final yet.
+    composing: bool
+    tip: TipState
+    drag: DragState
+    scrolls: ScrollAsks
+    fields: FieldsState
+    selection: SelectionState
+    feel: FeelState
+}
+
+pub fn BehaviourState.new() -> BehaviourState {
+    let none = zrowui_core_wire.Handle.null()
+    BehaviourState {
+        by_slot: Map.new(), born: [], layers: [], clicked: none, muted_click: MutedClick { opener: none, press: 0u64, presses: 0u64 },
+        composing: false, tip: TipState.new(), drag: DragState.new(), scrolls: ScrollAsks.new(), fields: FieldsState.new(), selection: SelectionState.new(), feel: FeelState.new(),
+    }
+}
+
+/// Takes the behaviours this mount built; a kept node keeps its own.
+fn apply_behaviours<Msg>(mut r: Reconciler<Msg>, move list: Vec<ViewBehaviourEntry>, visited: Set<u32>) {
+    if list.is_empty() && r.extras.acts.by_slot.is_empty() { return }
+    let gone: Vec<u32> = []
+    let had = r.extras.acts.by_slot.keys_view()
+    for i in 0u64..had.len() { if visited.contains(had[i]) { gone.push(had[i]) } }
+    for i in 0u64..gone.len() { let _ = r.extras.acts.by_slot.remove(gone[i]) }
+    while !list.is_empty() {
+        let e = list.pop() catch { NotFound => { break } }
+        let ViewBehaviourEntry { node_idx, asks } = move e
+        if node_idx.to_u64() >= r.v_to_slot.len() { continue }
+        let slot = r.v_to_slot[node_idx.to_u64()]
+        if slot != zrowui_core_wire.NONE_INDEX { r.extras.acts.by_slot.insert(slot, move asks) }
+    }
+}
+
+/// What became inert loses the focus, as in a browser: a field on a page that another page covers does not hold the keyboard.
+fn leave_inert<Msg>(r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext) {
+    let .Some(h) = engine.live_focus(r.inbox.win) else { return }
+    if engine.ctx.tree.is_live(h) && zrowui_core_input.inert_within(engine.ctx.tree, h.index) == .Some(.Inert) { engine.request_focus(r.inbox.win, .None) }
+}
+
+/// The end of every mount.
+fn settle_behaviours<Msg: std.Clone + std.Storable>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext) {
+    settle_fields<Msg>(mut r, mut engine)
+    settle_scroll_asks<Msg>(mut r, mut engine)
+    let closed = settle_layer_records<Msg>(mut r, mut engine)
+    leave_inert<Msg>(r, mut engine)
+    settle_autofocus<Msg>(mut r, mut engine)
+    settle_tooltip<Msg>(mut r, mut engine)
+    settle_refreshes<Msg>(r, mut engine)
+    feel_mount<Msg>(mut r, closed)
+    r.extras.acts.born.clear()
+    r.extras.acts.clicked = zrowui_core_wire.Handle.null()
+}
+
+/// Before the layout of a frame. Returns whether something waits for the next one.
+fn tick_behaviours<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, now_ms: f64) -> bool needs { zrowui_text_engine.HbC } {
+    let tip = tick_tooltip<Msg>(mut r, mut engine, now_ms)
+    let drag = tick_drag<Msg>(mut r, mut engine, now_ms)
+    let edges = tick_edges<Msg>(mut r, mut engine, now_ms)
+    let fields = tick_fields<Msg>(mut r, mut engine, now_ms)
+    let selects = tick_selection<Msg>(mut r, mut engine, now_ms)
+    let pulled = tick_refreshes<Msg>(mut r, mut engine)
+    tip || drag || edges || fields || selects || pulled
+}
+
+// ---- Host events ----
+
+/// Before the engine gets `ev`. Returns whether a drag took it.
+fn behaviours_take<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, ev: zrowui_engine.HostInput) -> bool needs { zrowui_ffi_shims.ThreadShimC } {
+    r.extras.acts.fields.now_ns = ev.ts_ns
+    if ev.kind is .PointerDown { r.extras.acts.muted_click.presses += 1u64 }
+    feel_before<Msg>(mut r, engine, ev)
+    let dragged = r.extras.acts.drag.active
+    let taken = drag_takes<Msg>(mut r, mut engine, ev)
+    if !dragged && r.extras.acts.drag.active { feel_drag<Msg>(mut r, true, false) }
+    if taken { return true }
+    if ev.kind is .KeyDown && ev.key == "Tab"
+        && (ev.mods & (zrowui_core_wire.INPUT_MOD_CONTROL | zrowui_core_wire.INPUT_MOD_ALT | zrowui_core_wire.INPUT_MOD_META)) == 0u32
+    {
+        skip_roving_members<Msg>(r, mut engine)
+    }
+    false
+}
+
+/// After it.
+fn behaviours_see<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, ev: zrowui_engine.HostInput) {
+    if !r.extras.acts.fields.list.is_empty() {
+        field_pointer<Msg>(mut r, mut engine, ev)
+        if ev.kind is .KeyDown && ev.key == "Tab" { select_on_tab<Msg>(mut r, mut engine) }
+    }
+    if !r.extras.acts.by_slot.is_empty() {
+        arm_drag<Msg>(mut r, mut engine, ev)
+        tooltip_sees<Msg>(mut r, mut engine, ev)
+    }
+    selection_sees<Msg>(mut r, mut engine, ev)
+    feel_sees<Msg>(mut r, engine, ev)
+}
+
+// ---- Keys ----
+
+/// Stop keys at this node after its own handlers, without suppressing typed text.
+/// Parent submit handlers and roving groups stay outside. Tab and Escape still follow the focus trap and dismissal rules.
+pub fn View.key_scope<Msg>(move v: View<Msg>) -> View<Msg> {
+    let i = v.extras.behaviour_of(v.root)
+    v.extras.behaviours[i].asks.key_scope = true
+    v
+}
+
+fn key_parent<Msg>(r: Reconciler<Msg>, slot: u32) -> u32 {
+    if r.extras.acts.by_slot.get_view(slot) is .Some(b) && b.key_scope { return zrowui_core_wire.NONE_INDEX }
+    r.nodes[slot.to_u64()].parent
+}
+
+@derive(Copy, Eq, Show)
+enum ClaimAct { None, Dismiss, Submit, NewLine, Rove, Edit, CopyText, AllText }
+
+/// A behaviour that takes a key at `slot` unless a handler at or below it does. Handlers above never see the key.
+@derive(Copy)
+struct KeyClaim {
+    act: ClaimAct
+    slot: u32
+    /// The focus is elsewhere: the key goes to `slot` at once.
+    direct: bool
+    to: zrowui_core_wire.Handle
+}
+
+fn KeyClaim.none() -> KeyClaim {
+    KeyClaim { act: .None, slot: zrowui_core_wire.NONE_INDEX, direct: false, to: zrowui_core_wire.Handle.null() }
+}
+
+/// What takes the key `ev` that goes to node `at`.
+fn key_claim<Msg>(r: Reconciler<Msg>, engine: zrowui_engine.EngineContext, ev: UiEvent, at: u32) -> KeyClaim {
+    if !(ev.kind is .KeyDown) { return KeyClaim.none() }
+    let text = selection_key<Msg>(r, engine, ev, at)
+    if text != .None { return KeyClaim { act: text, slot: r.root_slot, ..KeyClaim.none() } }
+    if ev.key != "Enter" && field_command<Msg>(r, engine, at, ev).is_some() { return KeyClaim { act: .Edit, slot: at, ..KeyClaim.none() } }
+    if ev.ctrl || ev.alt || ev.meta && ev.key != "Enter" { return KeyClaim.none() }
+    match ev.key {
+        "Escape" => if ev.shift || ev.repeat { KeyClaim.none() } else { dismiss_claim<Msg>(r, engine, at) },
+        "Enter" => enter_claim<Msg>(r, ev, at),
+        "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Home" | "End" => if ev.shift { KeyClaim.none() } else { roving_claim<Msg>(r, engine, ev.key, at) },
+        _ => KeyClaim.none(),
+    }
+}
+
+/// Does what was claimed. Returns whether there was a claim.
+fn run_claim<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, c: KeyClaim, key: UiEvent) -> bool {
+    if c.act is .None { return false }
+    if c.act is .Rove {
+        rove_to<Msg>(mut r, mut engine, c.to)
+        return true
+    }
+    if c.act is .CopyText {
+        r.extras.acts.fields.copied = .Some(selection_text<Msg>(r))
+        return true
+    }
+    if c.act is .AllText {
+        let scope = slot_of_live<Msg>(r, r.extras.acts.selection.scope)
+        if scope != zrowui_core_wire.NONE_INDEX { select_all_of<Msg>(mut r, mut engine, scope) }
+        return true
+    }
+    let i = c.slot.to_u64()
+    if i >= r.nodes.len() || !r.nodes[i].alive { return true }
+    let h = r.nodes[i].handle
+    match c.act {
+        .Dismiss => { r.inbox.put(h, .Target, UiEvent.of(.Dismiss)) },
+        .Submit => {
+            let ev = UiEvent.of(.Submit)
+            ev.value = field_text<Msg>(r, engine, slot_of_live<Msg>(r, c.to))
+            r.inbox.put_next(h, .Target, move ev)
+        },
+        .NewLine => add_line<Msg>(mut r, mut engine, c.slot),
+        .Edit => { if field_command<Msg>(r, engine, c.slot, key) is .Some(k) { field_runs<Msg>(mut r, mut engine, c.slot, k) } },
+        _ => {},
+    }
+    true
+}
+
+// ---- The written tree ----
+
+/// `slot` is `top` or was written inside it. A popup counts as part of the node it is written in, wherever it is drawn.
+fn slot_within<Msg>(r: Reconciler<Msg>, slot: u32, top: u32) -> bool {
+    let s = slot
+    while s != zrowui_core_wire.NONE_INDEX && s.to_u64() < r.nodes.len() {
+        if s == top { return true }
+        s = r.nodes[s.to_u64()].parent
+    }
+    false
+}
+
+fn slot_of_live<Msg>(r: Reconciler<Msg>, h: zrowui_core_wire.Handle) -> u32 {
+    if h.generation == 0u32 { return zrowui_core_wire.NONE_INDEX }
+    r.handle_to_slot.lookup(handle_key(h)) ?? zrowui_core_wire.NONE_INDEX
+}
+
+/// The mounted node of an engine node, or of the nearest one around it.
+fn slot_of_hit<Msg>(r: Reconciler<Msg>, engine: zrowui_engine.EngineContext, hit: u32) -> u32 {
+    let c = hit
+    while c != zrowui_core_wire.NONE_INDEX && c.to_u64() < engine.ctx.tree.nodes.len() {
+        let s = slot_of_live<Msg>(r, zrowui_core_wire.Handle.new(c, engine.ctx.tree.nodes[c.to_u64()].generation))
+        if s != zrowui_core_wire.NONE_INDEX { return s }
+        c = engine.ctx.tree.nodes[c.to_u64()].parent
+    }
+    zrowui_core_wire.NONE_INDEX
+}
+
+/// The mounted node under the pointer as the engine last saw it.
+fn slot_under_pointer<Msg>(r: Reconciler<Msg>, engine: zrowui_engine.EngineContext) -> u32 {
+    let .Some(i) = engine.find_input_slot(r.inbox.win) else { return zrowui_core_wire.NONE_INDEX }
+    let h = engine.inputs[i].state.deepest
+    if h.generation == 0u32 || !engine.ctx.tree.is_live(h) { return zrowui_core_wire.NONE_INDEX }
+    slot_of_hit<Msg>(r, engine, h.index)
+}
+
+/// The mounted node with the focus.
+fn slot_of_focus<Msg>(r: Reconciler<Msg>, engine: zrowui_engine.EngineContext) -> u32 {
+    let .Some(f) = engine.live_focus(r.inbox.win) else { return zrowui_core_wire.NONE_INDEX }
+    slot_of_live<Msg>(r, f)
+}
+
+/// Typed text goes to this node.
+fn takes_text<Msg>(n: MountedNode<Msg>) -> bool { n.kind == .TextInput || any_handler<Msg>(n.handlers, .TextInput) }
+
+/// Scrolls the areas around a node as little as it takes to show it.
+fn scroll_into_view(mut engine: zrowui_engine.EngineContext, h: zrowui_core_wire.Handle) {
+    if engine.window_rect(h) is .Some(b) { engine.scroll_rect_into_view(h, [0.0f32, 0.0f32, b.w, b.h]) }
+}

@@ -1,0 +1,600 @@
+// Portable picture texture cache policy (ports zrowui packages/native/src/gpu/picture_cache.zig).
+// Uses flat Vec<PictureEntry> + Map<u64, u64> slot index (no Vec<Option<Struct>> mutation).
+namespace zrowui_gpu_core
+
+pub const PICTURE_MAX_LEVELS: u32 = zrowui_vulkan_gen.IMAGE_LEVELS
+pub const PICTURE_IDLE_SCAN_EVERY: u64 = 16u64
+
+/// Size of mip level `k` of a `w x h` picture (halved rounding up, never below 1).
+pub fn picture_level_size(w: u32, h: u32, k: u32) -> [u32; 2] {
+    let lw = w
+    let lh = h
+    for _i in 0u32..k {
+        lw = (lw + 1u32) / 2u32
+        lh = (lh + 1u32) / 2u32
+    }
+    [lw, lh]
+}
+
+/// Number of mip levels down to 1x1, capped at `PICTURE_MAX_LEVELS` (14).
+pub fn picture_level_count(w: u32, h: u32) -> u32 {
+    let n: u32 = 1u32
+    let lw = w
+    let lh = h
+    while lw > 1u32 || lh > 1u32 {
+        lw = (lw + 1u32) / 2u32
+        lh = (lh + 1u32) / 2u32
+        n += 1u32
+    }
+    if n > PICTURE_MAX_LEVELS { PICTURE_MAX_LEVELS } else { n }
+}
+
+/// Clamped mip level count requested by a batch.
+pub fn picture_levels_wanted(total: u32, need: u32) -> u32 {
+    let m = if need < PICTURE_MAX_LEVELS { need } else { PICTURE_MAX_LEVELS }
+    if m < total { m } else { total }
+}
+
+/// Bytes per pixel for a raw `ImageFormat` word (0 = unknown).
+pub fn picture_format_bpp(raw: u32) -> u32 {
+    match raw {
+        0u32 => 4u32,
+        1u32 => 1u32,
+        _ => 0u32,
+    }
+}
+
+/// Cache policy counters (excluding live `textures`, `bytes`, `frames`, `frame_failures`).
+@derive(Copy, Eq, Show, Default)
+pub struct PictureCounters {
+    pub uploads: u64
+    pub upload_bytes: u64
+    pub evictions: u64
+    pub failed: u64
+    pub hits: u64
+    pub levels: u64
+    pub deferred: u64
+    pub last_deferred: u64
+    pub forgotten: u64
+    pub rolled_back: u64
+    pub dropped: u64
+}
+
+/// Result for one frame image index.
+@derive(Copy, Eq, Show)
+pub enum PictureRes {
+    Picture { slot: u64 },
+    Deferred,
+    Failed,
+}
+
+/// One GPU mip-level generation job (`dst` from `src`).
+@derive(Copy, Eq, Show)
+pub struct LevelJob {
+    pub src_tex: u64
+    pub dst_tex: u64
+    pub w: u32
+    pub h: u32
+}
+
+/// Records newly added GPU-filled levels of a picture so rollback can strip them.
+@derive(Copy, Eq, Show)
+pub struct PictureChange {
+    pub key: u64
+    pub slot: u64
+    pub have_before: u32
+}
+
+/// Flat slot entry in `PictureCache` (`alive == false` indicates a free slot).
+@derive(Copy)
+pub struct PictureEntry {
+    pub alive: bool
+    pub key: u64
+    pub w: u32
+    pub h: u32
+    pub format_raw: u32
+    pub levels: [u64; 14]
+    pub have: u32
+    pub total: u32
+    pub bytes: u64
+    pub used: u64
+    pub mark: u64
+    pub users: u32
+    pub retired: bool
+    pub gen: u32
+    pub extra: u64
+}
+
+pub fn PictureEntry.empty() -> PictureEntry {
+    PictureEntry {
+        alive: false,
+        key: 0u64,
+        w: 0u32,
+        h: 0u32,
+        format_raw: 0u32,
+        levels: [0u64; 14],
+        have: 0u32,
+        total: 0u32,
+        bytes: 0u64,
+        used: 0u64,
+        mark: 0u64,
+        users: 0u32,
+        retired: false,
+        gen: 0u32,
+        extra: 0u64,
+    }
+}
+
+/// Returns the texture handle for level `k` (clamped to `have - 1`).
+pub fn PictureEntry.level(e: PictureEntry, k: u32) -> u64 {
+    let idx = if k < e.have { k } else { e.have - 1u32 }
+    e.levels[idx.to_u64()]
+}
+
+/// Backend hooks for allocating and releasing picture level textures.
+pub trait PictureOps {
+    fn make_base(mut b: Self, im: ImageRef, bpp: u32) -> Option<u64>
+    fn make_level(mut b: Self, format_raw: u32, w: u32, h: u32) -> Option<u64>
+    fn tex_bytes(b: Self, tex: u64) -> u64
+    fn free_tex(mut b: Self, tex: u64)
+    fn free_extra(mut b: Self, extra: u64)
+}
+
+/// Caller-synchronized picture texture pyramid cache.
+pub struct PictureCache {
+    pub entries: Vec<PictureEntry>
+    pub free_slots: Vec<u64>
+    pub key_map: Map<u64, u64>
+    pub bytes: u64
+    pub budget: u64
+    pub idle: u32
+    pub frame: u64
+    pub frame_bytes: u64
+    pub frame_budget: u64
+    pub counters: PictureCounters
+    pub out: Vec<PictureRes>
+    pub jobs: Vec<LevelJob>
+    pub fresh: Vec<PictureChange>
+    pub changes: Vec<PictureChange>
+    pub drops: Vec<u64>
+    pub scratch: Vec<u64>
+}
+
+pub fn PictureCache.new(frame_budget: u64) -> PictureCache {
+    PictureCache {
+        entries: [],
+        free_slots: [],
+        key_map: Map.new(),
+        bytes: 0u64,
+        budget: IMAGE_DEFAULT_BUDGET,
+        idle: IMAGE_DEFAULT_IDLE_FRAMES,
+        frame: 0u64,
+        frame_bytes: 0u64,
+        frame_budget: frame_budget,
+        counters: PictureCounters {
+            uploads: 0u64,
+            upload_bytes: 0u64,
+            evictions: 0u64,
+            failed: 0u64,
+            hits: 0u64,
+            levels: 0u64,
+            deferred: 0u64,
+            last_deferred: 0u64,
+            forgotten: 0u64,
+            rolled_back: 0u64,
+            dropped: 0u64,
+        },
+        out: [],
+        jobs: [],
+        fresh: [],
+        changes: [],
+        drops: [],
+        scratch: [],
+    }
+}
+
+pub fn PictureCache.set_limits(mut c: PictureCache, budget: u64, idle: u32, frame_budget: u64) {
+    if budget != 0u64 {
+        c.budget = budget
+    }
+    if idle != 0u32 {
+        c.idle = idle
+    }
+    if frame_budget != 0u64 {
+        c.frame_budget = frame_budget
+    }
+}
+
+pub fn PictureCache.count(c: PictureCache) -> u64 {
+    c.key_map.len()
+}
+
+pub fn PictureCache.deinit<B: PictureOps>(mut c: PictureCache, mut b: B) {
+    let n = c.entries.len()
+    for i in 0u64..n {
+        let e = c.entries[i]
+        if e.alive {
+            for lvl in 0u32..e.have {
+                PictureOps.free_tex(mut b, e.levels[lvl.to_u64()])
+            }
+            b.free_extra(e.extra)
+            c.entries[i] = PictureEntry.empty()
+        }
+    }
+    c.free_slots.clear()
+    c.key_map = Map.new()
+    c.bytes = 0u64
+    c.out.clear()
+    c.jobs.clear()
+    c.fresh.clear()
+    c.changes.clear()
+    c.drops.clear()
+    c.scratch.clear()
+}
+
+pub fn PictureCache.lookup_slot(c: PictureCache, key: u64) -> Option<u64> {
+    c.key_map.lookup(key)
+}
+
+pub fn PictureCache.resolve<B: PictureOps>(
+    mut c: PictureCache,
+    mut b: B,
+    batches: [Batch],
+    images: [ImageRef],
+) {
+    let empty_shades: [Shade; 0] = []
+    c.resolve_frame(mut b, batches, images, empty_shades)
+}
+
+pub fn PictureCache.resolve_frame<B: PictureOps>(
+    mut c: PictureCache,
+    mut b: B,
+    batches: [Batch],
+    images: [ImageRef],
+    shades: [Shade],
+) {
+    c.drop_queued(mut b)
+    c.frame += 1u64
+    c.frame_bytes = 0u64
+    c.counters.last_deferred = 0u64
+    c.out.clear()
+    c.jobs.clear()
+    c.fresh.clear()
+    c.changes.clear()
+
+    let img_len = images.len()
+    for _i in 0u64..img_len {
+        c.out.push(.Failed)
+    }
+
+    for bt in batches {
+        if bt.count != 0u32 {
+            c.request_image(mut b, images, bt.image, bt.levels)
+        }
+    }
+    for sh in shades {
+        c.request_image(mut b, images, sh.images[0u64], 1u32)
+        c.request_image(mut b, images, sh.images[1u64], 1u32)
+    }
+
+    let n_ch = c.changes.len()
+    for i in 0u64..n_ch {
+        let ch = c.changes[i]
+        let e = c.entries[ch.slot]
+        if e.have > ch.have_before {
+            c.fresh.push(ch)
+        }
+    }
+    c.evict(mut b)
+}
+
+fn PictureCache.alloc_slot(mut c: PictureCache, move e: PictureEntry) -> u64 {
+    if c.free_slots.len() > 0u64 {
+        let slot = c.free_slots.pop() catch { NotFound => 0u64 }
+        c.entries[slot] = e
+        slot
+    } else {
+        let slot = c.entries.len()
+        c.entries.push(e)
+        slot
+    }
+}
+
+fn PictureCache.request_image<B: PictureOps>(
+    mut c: PictureCache,
+    mut b: B,
+    images: [ImageRef],
+    image: u32,
+    levels: u32,
+) {
+    let img_len = images.len()
+    if image == 0u32 || image.to_u64() > img_len {
+        return
+    }
+    let idx = (image - 1u32).to_u64()
+    let im = images[idx]
+    let slot: u64 = 0u64
+    let created = false
+
+    let existing = c.key_map.lookup(im.key)
+    if existing is .Some(hit_slot) {
+        c.counters.hits += 1u64
+        if c.entries[hit_slot].w != im.w || c.entries[hit_slot].h != im.h || c.entries[hit_slot].format_raw != im.format {
+            c.counters.failed += 1u64
+            c.out[idx] = .Failed
+            return
+        }
+        let hit_have = c.entries[hit_slot].have
+        let hit_total = c.entries[hit_slot].total
+        if hit_have < picture_levels_wanted(hit_total, levels) && c.frame_bytes >= c.frame_budget {
+            c.counters.deferred += 1u64
+            c.counters.last_deferred += 1u64
+            if hit_have >= 1u32 {
+                c.entries[hit_slot].used = c.frame
+                c.out[idx] = .Picture { slot: hit_slot }
+            } else {
+                c.out[idx] = .Deferred
+            }
+            return
+        }
+        slot = hit_slot
+    } else {
+        let bpp = picture_format_bpp(im.format)
+        if im.w == 0u32 || im.h == 0u32 || im.w > IMAGE_MAX_SIDE || im.h > IMAGE_MAX_SIDE || im.pixels == 0u64 || bpp == 0u32 || im.key == 0u64 {
+            c.counters.failed += 1u64
+            c.out[idx] = .Failed
+            return
+        }
+        if c.frame_bytes >= c.frame_budget {
+            c.counters.deferred += 1u64
+            c.counters.last_deferred += 1u64
+            c.out[idx] = .Deferred
+            return
+        }
+        let made = b.make_base(im, bpp)
+        let .Some(base_tex) = made else {
+            c.counters.failed += 1u64
+            c.out[idx] = .Failed
+            return
+        }
+        let entry = PictureEntry.empty()
+        entry.alive = true
+        entry.key = im.key
+        entry.w = im.w
+        entry.h = im.h
+        entry.format_raw = im.format
+        entry.levels[0u64] = base_tex
+        entry.have = 1u32
+        entry.total = picture_level_count(im.w, im.h)
+        entry.bytes = PictureOps.tex_bytes(b, base_tex)
+        slot = c.alloc_slot(move entry)
+        c.key_map.insert(im.key, slot)
+        c.bytes += c.entries[slot].bytes
+        let px_bytes = im.w.to_u64() * im.h.to_u64() * bpp.to_u64()
+        c.counters.uploads += 1u64
+        c.counters.upload_bytes += px_bytes
+        c.frame_bytes += px_bytes
+        created = true
+    }
+
+    let cur = c.entries[slot]
+    let want = picture_levels_wanted(cur.total, levels)
+    if (created || cur.have < want) && cur.mark != c.frame {
+        let have_before = if created { 1u32 } else { cur.have }
+        c.changes.push(PictureChange { key: im.key, slot: slot, have_before: have_before })
+        c.entries[slot].mark = c.frame
+    }
+
+    if !c.make_levels(mut b, slot, levels) {
+        c.counters.failed += 1u64
+        if c.entries[slot].have >= 1u32 {
+            c.entries[slot].used = c.frame
+            c.out[idx] = .Picture { slot: slot }
+        } else {
+            c.out[idx] = .Failed
+        }
+        return
+    }
+    c.entries[slot].used = c.frame
+    c.out[idx] = .Picture { slot: slot }
+}
+
+@overflow(wrap)
+fn PictureCache.make_levels<B: PictureOps>(
+    mut c: PictureCache,
+    mut b: B,
+    slot: u64,
+    need: u32,
+) -> bool {
+    let e = c.entries[slot]
+    let want = picture_levels_wanted(e.total, need)
+    let bpp = picture_format_bpp(e.format_raw).to_u64()
+    while c.entries[slot].have < want {
+        let cur = c.entries[slot]
+        let sz = picture_level_size(cur.w, cur.h, cur.have)
+        let made = b.make_level(cur.format_raw, sz[0u64], sz[1u64])
+        let .Some(tex) = made else {
+            return false
+        }
+        let src_tex = cur.levels[(cur.have - 1u32).to_u64()]
+        c.jobs.push(LevelJob { src_tex: src_tex, dst_tex: tex, w: sz[0u64], h: sz[1u64] })
+        let updated = c.entries[slot]
+        updated.levels[updated.have.to_u64()] = tex
+        updated.have += 1u32
+        updated.gen = updated.gen + 1u32
+        let n = PictureOps.tex_bytes(b, tex)
+        updated.bytes += n
+        if !updated.retired {
+            c.bytes += n
+        }
+        c.entries[slot] = updated
+        c.frame_bytes += sz[0u64].to_u64() * sz[1u64].to_u64() * bpp
+        c.counters.levels += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+fn PictureCache.undo<B: PictureOps>(mut c: PictureCache, mut b: B, ch: PictureChange) {
+    let e = c.entries[ch.slot]
+    while e.have > ch.have_before {
+        e.have -= 1u32
+        let tex = e.levels[e.have.to_u64()]
+        let n = PictureOps.tex_bytes(b, tex)
+        e.bytes -= n
+        if !e.retired {
+            c.bytes -= n
+        }
+        PictureOps.free_tex(mut b, tex)
+    }
+    e.gen = e.gen + 1u32
+    c.entries[ch.slot] = e
+    c.counters.rolled_back += 1u64
+}
+
+fn PictureCache.mark_failed(mut c: PictureCache, slot: u64) {
+    let n = c.out.len()
+    for i in 0u64..n {
+        if c.out[i] is .Picture { slot: s } {
+            if s == slot {
+                c.out[i] = .Failed
+            }
+        }
+    }
+}
+
+pub fn PictureCache.rollback<B: PictureOps>(mut c: PictureCache, mut b: B, leave_out: bool) {
+    let n = c.fresh.len()
+    for i in 0u64..n {
+        let ch = c.fresh[i]
+        c.undo(mut b, ch)
+        if leave_out {
+            c.mark_failed(ch.slot)
+        }
+    }
+    c.fresh.clear()
+    c.jobs.clear()
+}
+
+pub fn PictureCache.take(mut c: PictureCache, slot: u64) {
+    c.entries[slot].users += 1u32
+}
+
+pub fn PictureCache.release<B: PictureOps>(mut c: PictureCache, mut b: B, slot: u64) {
+    c.entries[slot].users -= 1u32
+    if c.entries[slot].retired && c.entries[slot].users == 0u32 {
+        c.destroy_slot(mut b, slot)
+    }
+}
+
+pub fn PictureCache.queue_drop(mut c: PictureCache, keys: [u64]) {
+    for k in keys {
+        c.drops.push(k)
+    }
+}
+
+fn PictureCache.drop_queued<B: PictureOps>(mut c: PictureCache, mut b: B) {
+    let n = c.drops.len()
+    for i in 0u64..n {
+        let k = c.drops[i]
+        if c.drop_key(mut b, k) {
+            c.counters.dropped += 1u64
+        }
+    }
+    c.drops.clear()
+}
+
+pub fn PictureCache.drop_key<B: PictureOps>(mut c: PictureCache, mut b: B, key: u64) -> bool {
+    let removed = c.key_map.remove(key)
+    let .Some(slot) = removed else {
+        return false
+    }
+    c.bytes -= c.entries[slot].bytes
+    if c.entries[slot].users != 0u32 {
+        c.entries[slot].retired = true
+        return true
+    }
+    c.destroy_slot(mut b, slot)
+    true
+}
+
+fn PictureCache.destroy_slot<B: PictureOps>(mut c: PictureCache, mut b: B, slot: u64) {
+    let e = c.entries[slot]
+    for lvl in 0u32..e.have {
+        PictureOps.free_tex(mut b, e.levels[lvl.to_u64()])
+    }
+    b.free_extra(e.extra)
+    c.entries[slot] = PictureEntry.empty()
+    c.free_slots.push(slot)
+}
+
+pub fn PictureCache.forget<B: PictureOps>(mut c: PictureCache, mut b: B, keys: [u64]) {
+    c.drop_queued(mut b)
+    for k in keys {
+        if c.drop_key(mut b, k) {
+            c.counters.forgotten += 1u64
+        }
+    }
+}
+
+pub fn PictureCache.retain_only<B: PictureOps>(mut c: PictureCache, mut b: B, keys: [u64]) {
+    c.drop_queued(mut b)
+    let keep: Set<u64> = Set.new()
+    for k in keys {
+        let _ = keep.insert(k)
+    }
+    c.scratch.clear()
+    let kv = c.key_map.keys_view()
+    for k in kv {
+        if !keep.contains(k) {
+            c.scratch.push(k)
+        }
+    }
+    let nv = c.scratch.len()
+    for i in 0u64..nv {
+        let k = c.scratch[i]
+        if c.drop_key(mut b, k) {
+            c.counters.forgotten += 1u64
+        }
+    }
+}
+
+fn PictureCache.evict<B: PictureOps>(mut c: PictureCache, mut b: B) {
+    if c.key_map.len() == 0u64 {
+        return
+    }
+    if (c.frame % PICTURE_IDLE_SCAN_EVERY) == 0u64 {
+        c.scratch.clear()
+        let n = c.entries.len()
+        for i in 0u64..n {
+            if c.entries[i].alive && !c.entries[i].retired && (c.frame - c.entries[i].used) >= c.idle.to_u64() {
+                c.scratch.push(c.entries[i].key)
+            }
+        }
+        let ns = c.scratch.len()
+        for i in 0u64..ns {
+            let k = c.scratch[i]
+            if c.drop_key(mut b, k) {
+                c.counters.evictions += 1u64
+            }
+        }
+    }
+    while c.bytes > c.budget {
+        let found = false
+        let oldest_key: u64 = 0u64
+        let oldest_used: u64 = std.u64.MAX
+        let n = c.entries.len()
+        for i in 0u64..n {
+            if c.entries[i].alive && !c.entries[i].retired && c.entries[i].used < c.frame && c.entries[i].used < oldest_used {
+                oldest_used = c.entries[i].used
+                oldest_key = c.entries[i].key
+                found = true
+            }
+        }
+        if !found {
+            return
+        }
+        let _ = c.drop_key(mut b, oldest_key)
+        c.counters.evictions += 1u64
+    }
+}

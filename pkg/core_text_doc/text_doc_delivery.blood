@@ -1,0 +1,1351 @@
+namespace zrowui_core_text_doc
+
+// Candidate scratch/prepare, transition prepare, mutation journal lane, delivery result codec,
+// delivery adapter, service response codec, and tree-context service handler.
+// Consolidates text_candidate_scratch.zig, text_transition_prepare.zig, text_candidate_prepare.zig,
+// text_document_lane.zig, text_document_delivery_result.zig, text_document_delivery_adapter.zig,
+// text_document_service_response.zig, and text_document_service.zig.
+
+// ---- text_candidate_scratch ----
+
+pub struct CandidateScratch {
+    pub content_ids: Vec<ByteSpan>
+    pub content_a: Vec<u32>
+    pub content_b: Vec<u32>
+    pub old_ids: Vec<ByteSpan>
+    pub old_a: Vec<u32>
+    pub old_b: Vec<u32>
+    pub associations: Vec<u32>
+    pub plans: Vec<RebasePlan>
+}
+
+pub fn CandidateScratch.empty() -> CandidateScratch {
+    CandidateScratch {
+        content_ids: []
+        content_a: []
+        content_b: []
+        old_ids: []
+        old_a: []
+        old_b: []
+        associations: []
+        plans: []
+    }
+}
+
+pub fn CandidateScratch.init(new_count: u64, old_count: u64) -> CandidateScratch fails { DocError } {
+    if new_count > DOC_MAX_COUNT || old_count > DOC_MAX_COUNT { fail .Limit }
+    let cids: Vec<ByteSpan> = Vec.with_capacity(new_count)
+    let ca: Vec<u32> = Vec.with_capacity(new_count)
+    let cb: Vec<u32> = Vec.with_capacity(new_count)
+    for _ in 0u64..new_count {
+        cids.push(ByteSpan.empty())
+        ca.push(0u32)
+        cb.push(0u32)
+    }
+    let oids: Vec<ByteSpan> = Vec.with_capacity(old_count)
+    let oa: Vec<u32> = Vec.with_capacity(old_count)
+    let ob: Vec<u32> = Vec.with_capacity(old_count)
+    let assoc: Vec<u32> = Vec.with_capacity(old_count)
+    let plans: Vec<RebasePlan> = Vec.with_capacity(old_count)
+    for _ in 0u64..old_count {
+        oids.push(ByteSpan.empty())
+        oa.push(0u32)
+        ob.push(0u32)
+        assoc.push(ID_JOIN_MISSING)
+        plans.push(RebasePlan.empty())
+    }
+    CandidateScratch {
+        content_ids: cids
+        content_a: ca
+        content_b: cb
+        old_ids: oids
+        old_a: oa
+        old_b: ob
+        associations: assoc
+        plans: plans
+    }
+}
+
+// ---- text_transition_prepare ----
+
+@derive(Copy, Eq, Show)
+pub enum TransitionPhase {
+    Collect
+    SortInit
+    Sort
+    JoinInit
+    Join
+    TableInit
+    Table
+    Done
+    Scratch
+    Invalid
+    Limit
+}
+
+@derive(Copy, Eq, Show)
+pub enum TransitionStatus {
+    Progress
+    Done
+    Scratch
+    Invalid
+    Limit
+}
+
+pub struct TransitionPrepare {
+    pub sort: IdSort
+    pub join: IdJoin
+    pub table: RebaseTable
+    pub index: u64
+    pub phase: TransitionPhase
+}
+
+pub fn TransitionPrepare.init(
+    old_len: u64,
+    new_len: u64,
+    cand_ids_len: u64,
+    cand_ord_len: u64,
+    scratch: CandidateScratch,
+) -> TransitionPrepare {
+    let phase: TransitionPhase = if old_len > DOC_MAX_COUNT || new_len > DOC_MAX_COUNT {
+        .Limit
+    } else if cand_ids_len != new_len || cand_ord_len != new_len {
+        .Invalid
+    } else if scratch.old_ids.len() < old_len
+        || scratch.old_a.len() < old_len
+        || scratch.old_b.len() < old_len
+        || scratch.associations.len() < old_len
+        || scratch.plans.len() < old_len
+    {
+        .Scratch
+    } else {
+        .Collect
+    }
+    TransitionPrepare {
+        sort: IdSort.empty()
+        join: IdJoin.empty()
+        table: RebaseTable.empty()
+        index: 0u64
+        phase: phase
+    }
+}
+
+pub fn TransitionPrepare.advance(
+    mut t: TransitionPrepare,
+    old_segs: [DocSegmentDesc],
+    old_pay: [u8],
+    new_segs: [DocSegmentDesc],
+    new_pay: [u8],
+    new_ids: [ByteSpan],
+    new_ord: [u32],
+    mut scratch: CandidateScratch,
+    budget: u64,
+) -> TransitionStatus {
+    let rem = budget
+    while rem > 0u64 {
+        rem -= 1u64
+        match t.phase {
+            .Collect => {
+                if t.index == old_segs.len() {
+                    t.phase = .SortInit
+                } else {
+                    scratch.old_ids[t.index] = old_segs[t.index].id
+                    t.index += 1u64
+                }
+            }
+            .SortInit => {
+                let s = IdSort.init(old_segs.len(), scratch.old_a.len(), scratch.old_b.len()) catch {
+                    DocError.Limit => {
+                        t.phase = .Limit
+                        continue
+                    }
+                    _ => {
+                        t.phase = .Scratch
+                        continue
+                    }
+                }
+                t.sort = s
+                t.phase = .Sort
+            }
+            .Sort => {
+                let _ = t.sort.step(
+                    scratch.old_ids[0u64..old_segs.len()],
+                    old_pay,
+                    mut scratch.old_a.items.slice_mut(0u64, scratch.old_a.len()),
+                    mut scratch.old_b.items.slice_mut(0u64, scratch.old_b.len()),
+                    1u64,
+                )
+                match t.sort.outcome {
+                    .Running => {}
+                    .Success => { t.phase = .JoinInit }
+                    .Invalid | .Duplicate => { t.phase = .Invalid }
+                    .Limit => { t.phase = .Limit }
+                }
+            }
+            .JoinInit => {
+                let j = IdJoin.init(
+                    old_segs.len(),
+                    old_segs.len(),
+                    new_ids.len(),
+                    new_ord.len(),
+                    scratch.associations.len(),
+                ) catch {
+                    DocError.Limit => {
+                        t.phase = .Limit
+                        continue
+                    }
+                    _ => {
+                        t.phase = .Invalid
+                        continue
+                    }
+                }
+                t.join = j
+                t.phase = .Join
+            }
+            .Join => {
+                let old_sorted = if t.sort.source_a {
+                    scratch.old_a[0u64..old_segs.len()]
+                } else {
+                    scratch.old_b[0u64..old_segs.len()]
+                }
+                let _ = t.join.step(
+                    scratch.old_ids[0u64..old_segs.len()],
+                    old_pay,
+                    old_sorted,
+                    new_ids,
+                    new_pay,
+                    new_ord,
+                    mut scratch.associations.items.slice_mut(0u64, scratch.associations.len()),
+                    1u64,
+                )
+                if t.join.done() { t.phase = .TableInit }
+            }
+            .TableInit => {
+                let tb = RebaseTable.init(
+                    old_segs.len(),
+                    new_segs.len(),
+                    old_segs.len(),
+                    scratch.plans.len(),
+                ) catch {
+                    DocError.Limit => {
+                        t.phase = .Limit
+                        continue
+                    }
+                    _ => {
+                        t.phase = .Invalid
+                        continue
+                    }
+                }
+                t.table = tb
+                t.phase = .Table
+            }
+            .Table => {
+                let _ = t.table.step(
+                    old_segs,
+                    old_pay,
+                    new_segs,
+                    new_pay,
+                    scratch.associations[0u64..old_segs.len()],
+                    mut scratch.plans.items.slice_mut(0u64, scratch.plans.len()),
+                    1u64,
+                ) catch {
+                    _ => {
+                        t.phase = .Invalid
+                        continue
+                    }
+                }
+                if t.table.done() { t.phase = .Done }
+            }
+            _ => { break }
+        }
+    }
+    match t.phase {
+        .Done => .Done
+        .Scratch => .Scratch
+        .Invalid => .Invalid
+        .Limit => .Limit
+        _ => .Progress
+    }
+}
+
+// ---- text_candidate_prepare ----
+
+@derive(Copy, Eq, Show)
+pub enum CandidatePhase {
+    Content
+    TransitionInit
+    Transition
+    Done
+    ContentInvalid
+    ContentLimit
+    ContentScratch
+    ContentInvalidUtf8
+    ContentTableInvalid
+    ContentTableLimit
+    TransitionScratch
+    TransitionInvalid
+    TransitionLimit
+}
+
+@derive(Copy, Eq, Show)
+pub enum CandidateStatus {
+    Progress
+    Done
+    ContentInvalid
+    ContentLimit
+    ContentScratch
+    ContentInvalidUtf8
+    ContentTableInvalid
+    ContentTableLimit
+    TransitionScratch
+    TransitionInvalid
+    TransitionLimit
+}
+
+pub struct CandidatePrepare {
+    pub content: ContentPrepare
+    pub transition: TransitionPrepare
+    pub phase: CandidatePhase
+}
+
+pub fn CandidatePrepare.init(move content: ContentPrepare) -> CandidatePrepare {
+    let phase: CandidatePhase = match content.phase {
+        .Done => .TransitionInit
+        .Invalid => .ContentInvalid
+        .Limit => .ContentLimit
+        .Scratch => .ContentScratch
+        .InvalidUtf8 => .ContentInvalidUtf8
+        .TableInvalid => .ContentTableInvalid
+        .TableLimit => .ContentTableLimit
+        _ => .Content
+    }
+    CandidatePrepare {
+        content: content
+        transition: TransitionPrepare {
+            sort: IdSort.empty()
+            join: IdJoin.empty()
+            table: RebaseTable.empty()
+            index: 0u64
+            phase: .Collect
+        }
+        phase: phase
+    }
+}
+
+pub fn CandidatePrepare.status(c: CandidatePrepare) -> CandidateStatus {
+    match c.phase {
+        .Done => .Done
+        .ContentInvalid => .ContentInvalid
+        .ContentLimit => .ContentLimit
+        .ContentScratch => .ContentScratch
+        .ContentInvalidUtf8 => .ContentInvalidUtf8
+        .ContentTableInvalid => .ContentTableInvalid
+        .ContentTableLimit => .ContentTableLimit
+        .TransitionScratch => .TransitionScratch
+        .TransitionInvalid => .TransitionInvalid
+        .TransitionLimit => .TransitionLimit
+        _ => .Progress
+    }
+}
+
+pub fn CandidatePrepare.advance(
+    mut c: CandidatePrepare,
+    in_segs: [DocSegmentDesc],
+    in_objs: [DocObjectDesc],
+    in_pay: [u8],
+    old_segs: [DocSegmentDesc],
+    old_pay: [u8],
+    mut storage: ContentStorage,
+    mut scratch: CandidateScratch,
+    budget: u64,
+) -> CandidateStatus {
+    let rem = budget
+    while rem > 0u64 {
+        rem -= 1u64
+        match c.phase {
+            .Content => {
+                match c.content.advance(
+                    in_segs,
+                    in_objs,
+                    in_pay,
+                    mut scratch.content_ids.items.slice_mut(0u64, scratch.content_ids.len()),
+                    mut scratch.content_a.items.slice_mut(0u64, scratch.content_a.len()),
+                    mut scratch.content_b.items.slice_mut(0u64, scratch.content_b.len()),
+                    mut storage,
+                    1u64,
+                ) {
+                    .Progress => {}
+                    .Done => { c.phase = .TransitionInit }
+                    .Invalid => { c.phase = .ContentInvalid }
+                    .Limit => { c.phase = .ContentLimit }
+                    .Scratch => { c.phase = .ContentScratch }
+                    .InvalidUtf8 => { c.phase = .ContentInvalidUtf8 }
+                    .TableInvalid => { c.phase = .ContentTableInvalid }
+                    .TableLimit => { c.phase = .ContentTableLimit }
+                }
+            }
+            .TransitionInit => {
+                c.transition = TransitionPrepare.init(
+                    old_segs.len(),
+                    storage.segments.len(),
+                    storage.ids.len(),
+                    storage.ordinals.len(),
+                    scratch,
+                )
+                c.phase = .Transition
+            }
+            .Transition => {
+                match c.transition.advance(
+                    old_segs,
+                    old_pay,
+                    storage.segments.view_of(),
+                    storage.payload.view_of(),
+                    storage.ids.view_of(),
+                    storage.ordinals.view_of(),
+                    mut scratch,
+                    1u64,
+                ) {
+                    .Progress => {}
+                    .Done => { c.phase = .Done }
+                    .Scratch => { c.phase = .TransitionScratch }
+                    .Invalid => { c.phase = .TransitionInvalid }
+                    .Limit => { c.phase = .TransitionLimit }
+                }
+            }
+            _ => { break }
+        }
+    }
+    c.status()
+}
+
+// ---- text_document_lane ----
+
+pub enum DocCommand {
+    Create
+    Begin { owner: DocHandle, target: u64, size: u64 }
+    Append { token: DocToken, offset: u64, bytes: Vec<u8> }
+    Finish { token: DocToken }
+    Advance { token: DocToken, budget: u64 }
+    AllocateBuffers { token: DocToken }
+    Admit { token: DocToken }
+    AllocateStorage { token: DocToken }
+    Adopt { token: DocToken }
+    Cancel { token: DocToken }
+    Acknowledge { token: DocToken }
+    Stop { token: DocToken }
+    SelectAll { token: DocToken }
+    SelectedText { token: DocToken }
+    Selection { token: DocToken }
+    SetSelection { token: DocToken, payload: Vec<u8> }
+    Bind { token: DocToken, revision: u64, node: u64, id: Vec<u8> }
+}
+
+pub fn DocCommand.op_code(cmd: DocCommand) -> u16 {
+    match cmd {
+        .Create => DOC_OP_CREATE
+        .Begin { .. } => DOC_OP_BEGIN
+        .Append { .. } => DOC_OP_APPEND
+        .Finish { .. } => DOC_OP_FINISH
+        .Advance { .. } => DOC_OP_ADVANCE
+        .AllocateBuffers { .. } => DOC_OP_ALLOCATE_BUFFERS
+        .Admit { .. } => DOC_OP_ADMIT
+        .AllocateStorage { .. } => DOC_OP_ALLOCATE_STORAGE
+        .Adopt { .. } => DOC_OP_ADOPT
+        .Cancel { .. } => DOC_OP_CANCEL
+        .Acknowledge { .. } => DOC_OP_ACKNOWLEDGE
+        .Stop { .. } => DOC_OP_STOP
+        .SelectAll { .. } => DOC_OP_SELECT_ALL
+        .SelectedText { .. } => DOC_OP_SELECTED_TEXT
+        .Selection { .. } => DOC_OP_SELECTION
+        .SetSelection { .. } => DOC_OP_SET_SELECTION
+        .Bind { .. } => DOC_OP_BIND
+    }
+}
+
+pub enum DocResult {
+    Ok
+    Owner(DocHandle)
+    Session(DocToken)
+    Poll(DocSessionPoll)
+    SelectedText(Vec<u8>)
+    Selection(Vec<u8>)
+    Failure(DocError)
+}
+
+pub fn doc_error_to_domain(err: DocError) -> u32 fails { DocError } {
+    match err {
+        .Invalid => DOC_DOMAIN_INVALID
+        .StaleRevision => DOC_DOMAIN_STALE_REVISION
+        .Limit => DOC_DOMAIN_LIMIT
+        .Unsupported => DOC_DOMAIN_UNSUPPORTED
+        .OutOfMemory => DOC_DOMAIN_OUT_OF_MEMORY
+        .Busy => DOC_DOMAIN_BUSY
+        .Stopped => DOC_DOMAIN_STOPPED
+        .StaleToken => DOC_DOMAIN_STALE_TOKEN
+        .NotReady => DOC_DOMAIN_NOT_READY
+        .NoPending => DOC_DOMAIN_NO_PENDING
+        .StaleOwner => DOC_DOMAIN_STALE_OWNER
+        .Exhausted => DOC_DOMAIN_EXHAUSTED
+        _ => fail .UnmappedNativeError
+    }
+}
+
+pub fn doc_domain_to_error(code: u32) -> DocError fails { DocError } {
+    match code {
+        1u32 => .Invalid
+        2u32 => .StaleRevision
+        3u32 => .Limit
+        4u32 => .Unsupported
+        5u32 => .OutOfMemory
+        6u32 => .Busy
+        7u32 => .Stopped
+        8u32 => .StaleToken
+        9u32 => .NotReady
+        10u32 => .NoPending
+        11u32 => .StaleOwner
+        12u32 => .Exhausted
+        _ => fail .Invalid
+    }
+}
+
+pub const DOC_DELIVERY_RESULT_SIZE: u64 = 48u64
+pub const DOC_DELIVERY_RESULT_MAX_TEXT: u64 = DOC_DELIVERY_MAX_NESTED_REPLY_BYTES - DOC_DELIVERY_RESULT_SIZE
+
+priv fn poll_to_words(p: DocSessionPoll) -> [u32; 3] {
+    let ph: u32 = match p.phase {
+        .Idle => 1u32
+        .Upload => 2u32
+        .Parse => 3u32
+        .Preflight => 4u32
+        .Candidate => 5u32
+        .Terminal => 6u32
+    }
+    let st: u32 = match p.status {
+        .Idle => 1u32
+        .Uploading => 2u32
+        .Progress => 3u32
+        .NeedsBuffers => 4u32
+        .Parsed => 5u32
+        .PreflightReady => 6u32
+        .ReadyToAdopt => 7u32
+        .Terminal => 8u32
+    }
+    let oc: u32 = if p.outcome is .Some(o) {
+        match o {
+            .Adopted => 1u32
+            .Cancelled => 2u32
+            .Invalid => 3u32
+            .Limit => 4u32
+            .Scratch => 5u32
+            .Stale => 6u32
+            .Obsolete => 7u32
+        }
+    } else {
+        0u32
+    }
+    [ph, st, oc]
+}
+
+priv fn words_to_poll(w: [u32; 3]) -> DocSessionPoll fails { DocError } {
+    let body: [u8; 12] = [0u8; 12]
+    wr_u32_le(mut body, 0u64, w[0])
+    wr_u32_le(mut body, 4u64, w[1])
+    wr_u32_le(mut body, 8u64, w[2])
+    if !doc_valid_poll(body) { fail .Invalid }
+    let ph: DocSessionPhase = match w[0] {
+        1u32 => .Idle
+        2u32 => .Upload
+        3u32 => .Parse
+        4u32 => .Preflight
+        5u32 => .Candidate
+        _ => .Terminal
+    }
+    let st: DocSessionStatus = match w[1] {
+        1u32 => .Idle
+        2u32 => .Uploading
+        3u32 => .Progress
+        4u32 => .NeedsBuffers
+        5u32 => .Parsed
+        6u32 => .PreflightReady
+        7u32 => .ReadyToAdopt
+        _ => .Terminal
+    }
+    let oc: Option<DocSessionOutcome> = match w[2] {
+        0u32 => .None
+        1u32 => .Some(.Adopted)
+        2u32 => .Some(.Cancelled)
+        3u32 => .Some(.Invalid)
+        4u32 => .Some(.Limit)
+        5u32 => .Some(.Scratch)
+        6u32 => .Some(.Stale)
+        _ => .Some(.Obsolete)
+    }
+    DocSessionPoll { phase: ph, status: st, outcome: oc }
+}
+
+/// Encodes a delivery result into `out` (48-byte canonical header + optional text/selection payload).
+pub fn doc_result_encode(mut out: Vec<u8>, cmd: DocCommand, res: DocResult) fails { DocError } {
+    let hdr: [u8; 48] = [0u8; 48]
+    wr_u16_le(mut hdr, 0u64, 1u16)
+    wr_u16_le(mut hdr, 2u64, cmd.op_code())
+    let extra: Vec<u8> = []
+    match res {
+        .Failure(err) => {
+            wr_u32_le(mut hdr, 4u64, doc_error_to_domain(err)?)
+        }
+        .Owner(h) => {
+            if !(cmd is .Create) || h.identity == 0u64 { fail .Invalid }
+            wr_u64_le(mut hdr, 16u64, h.identity)
+        }
+        .Session(tok) => {
+            let .Begin { owner, .. } = cmd else { fail .Invalid }
+            if tok.owner.identity == 0u64 || tok.generation == 0u64 || tok.owner.identity != owner.identity {
+                fail .Invalid
+            }
+            wr_u64_le(mut hdr, 16u64, tok.owner.identity)
+            wr_u64_le(mut hdr, 24u64, tok.generation)
+        }
+        .Poll(poll) => {
+            if !(cmd is .Advance { .. }) { fail .Invalid }
+            let w = poll_to_words(poll)
+            let pbody: [u8; 12] = [0u8; 12]
+            wr_u32_le(mut pbody, 0u64, w[0])
+            wr_u32_le(mut pbody, 4u64, w[1])
+            wr_u32_le(mut pbody, 8u64, w[2])
+            if !doc_valid_poll(pbody) { fail .Invalid }
+            wr_u32_le(mut hdr, 32u64, w[0])
+            wr_u32_le(mut hdr, 36u64, w[1])
+            wr_u32_le(mut hdr, 40u64, w[2])
+        }
+        .SelectedText(txt) => {
+            if !(cmd is .SelectedText { .. }) || txt.len() > DOC_DELIVERY_RESULT_MAX_TEXT { fail .Invalid }
+            wr_u32_le(mut hdr, 8u64, txt.len().to_u32())
+            extra.push_bytes(txt.view_of())
+        }
+        .Selection(snap) => {
+            if !(cmd is .Selection { .. }) || snap.len() < 40u64 || snap.len() > DOC_DELIVERY_RESULT_MAX_TEXT {
+                fail .Invalid
+            }
+            let dec = doc_decode_selection(snap[8u64..snap.len()])?
+            if dec.anchor_byte < 0i64 || dec.caret_byte < 0i64 { fail .Invalid }
+            wr_u32_le(mut hdr, 8u64, snap.len().to_u32())
+            extra.push_bytes(snap.view_of())
+        }
+        .Ok => {
+            match cmd {
+                .Create | .Begin { .. } | .Advance { .. } | .SelectedText { .. } | .Selection { .. } => {
+                    fail .Invalid
+                }
+                _ => {}
+            }
+        }
+    }
+    out.clear()
+    out.push_bytes(hdr)
+    out.push_bytes(extra.view_of())
+}
+
+pub fn doc_result_decode(bytes: [u8], cmd: DocCommand) -> DocResult fails { DocError } {
+    if bytes.len() < DOC_DELIVERY_RESULT_SIZE
+        || bytes.len() - DOC_DELIVERY_RESULT_SIZE > DOC_DELIVERY_RESULT_MAX_TEXT
+        || rd_u16_le(bytes, 0u64) != 1u16
+        || rd_u16_le(bytes, 2u64) != cmd.op_code()
+    {
+        fail .Invalid
+    }
+    let code = rd_u32_le(bytes, 4u64)
+    let owner = rd_u64_le(bytes, 16u64)
+    let gen = rd_u64_le(bytes, 24u64)
+    let w: [u32; 3] = [rd_u32_le(bytes, 32u64), rd_u32_le(bytes, 36u64), rd_u32_le(bytes, 40u64)]
+    let res: DocResult = if code != 0u32 {
+        .Failure(doc_domain_to_error(code)?)
+    } else {
+        match cmd {
+            .Create => .Owner(DocHandle { identity: owner })
+            .Begin { .. } => .Session(DocToken { owner: DocHandle { identity: owner }, generation: gen })
+            .Advance { .. } => .Poll(words_to_poll(w)?)
+            .SelectedText { .. } => {
+                let tail: Vec<u8> = []
+                tail.push_bytes(bytes[DOC_DELIVERY_RESULT_SIZE..bytes.len()])
+                .SelectedText(tail)
+            }
+            .Selection { .. } => {
+                let tail: Vec<u8> = []
+                tail.push_bytes(bytes[DOC_DELIVERY_RESULT_SIZE..bytes.len()])
+                .Selection(tail)
+            }
+            _ => .Ok
+        }
+    }
+    // Verify canonical byte encoding.
+    let canon: Vec<u8> = []
+    doc_result_encode(mut canon, cmd, res.clone())?
+    if !bytes_eq(bytes, canon.view_of()) { fail .Invalid }
+    res
+}
+
+priv fn same_token(a: DocToken, b: DocToken) -> bool {
+    a.owner.identity == b.owner.identity && a.generation == b.generation
+}
+
+pub fn same_doc_command(a: DocCommand, b: DocCommand) -> bool {
+    match a {
+        .Create => b is .Create
+        .Begin { owner: o1, target: t1, size: s1 } => {
+            if b is .Begin { owner: o2, target: t2, size: s2 } {
+                o1.identity == o2.identity && t1 == t2 && s1 == s2
+            } else { false }
+        }
+        .Append { token: k1, offset: o1, bytes: b1 } => {
+            if b is .Append { token: k2, offset: o2, bytes: b2 } {
+                same_token(k1, k2) && o1 == o2 && bytes_eq(b1.view_of(), b2.view_of())
+            } else { false }
+        }
+        .Finish { token: k1 } => {
+            if b is .Finish { token: k2 } { same_token(k1, k2) } else { false }
+        }
+        .Advance { token: k1, budget: g1 } => {
+            if b is .Advance { token: k2, budget: g2 } { same_token(k1, k2) && g1 == g2 } else { false }
+        }
+        .AllocateBuffers { token: k1 } => {
+            if b is .AllocateBuffers { token: k2 } { same_token(k1, k2) } else { false }
+        }
+        .Admit { token: k1 } => {
+            if b is .Admit { token: k2 } { same_token(k1, k2) } else { false }
+        }
+        .AllocateStorage { token: k1 } => {
+            if b is .AllocateStorage { token: k2 } { same_token(k1, k2) } else { false }
+        }
+        .Adopt { token: k1 } => {
+            if b is .Adopt { token: k2 } { same_token(k1, k2) } else { false }
+        }
+        .Cancel { token: k1 } => {
+            if b is .Cancel { token: k2 } { same_token(k1, k2) } else { false }
+        }
+        .Acknowledge { token: k1 } => {
+            if b is .Acknowledge { token: k2 } { same_token(k1, k2) } else { false }
+        }
+        .Stop { token: k1 } => {
+            if b is .Stop { token: k2 } { same_token(k1, k2) } else { false }
+        }
+        .SelectAll { token: k1 } => {
+            if b is .SelectAll { token: k2 } { same_token(k1, k2) } else { false }
+        }
+        .SelectedText { token: k1 } => {
+            if b is .SelectedText { token: k2 } { same_token(k1, k2) } else { false }
+        }
+        .Selection { token: k1 } => {
+            if b is .Selection { token: k2 } { same_token(k1, k2) } else { false }
+        }
+        .SetSelection { token: k1, payload: p1 } => {
+            if b is .SetSelection { token: k2, payload: p2 } {
+                same_token(k1, k2) && bytes_eq(p1.view_of(), p2.view_of())
+            } else { false }
+        }
+        .Bind { token: k1, revision: r1, node: n1, id: i1 } => {
+            if b is .Bind { token: k2, revision: r2, node: n2, id: i2 } {
+                same_token(k1, k2) && r1 == r2 && n1 == n2 && bytes_eq(i1.view_of(), i2.view_of())
+            } else { false }
+        }
+    }
+}
+
+pub fn same_doc_result(a: DocResult, b: DocResult) -> bool {
+    match a {
+        .Ok => b is .Ok
+        .Owner(h1) => if b is .Owner(h2) { h1.identity == h2.identity } else { false }
+        .Session(t1) => if b is .Session(t2) { same_token(t1, t2) } else { false }
+        .Poll(p1) => if b is .Poll(p2) { p1 == p2 } else { false }
+        .SelectedText(s1) => if b is .SelectedText(s2) { bytes_eq(s1.view_of(), s2.view_of()) } else { false }
+        .Selection(s1) => if b is .Selection(s2) { bytes_eq(s1.view_of(), s2.view_of()) } else { false }
+        .Failure(e1) => if b is .Failure(e2) { e1 == e2 } else { false }
+    }
+}
+
+pub enum DocResolution {
+    ReceiptAck(DocResult)
+    Abandon
+}
+
+pub struct DocReservation {
+    pub sequence: u64
+    pub command: DocCommand
+    pub result: DocResult
+    pub cancelled: bool
+    pub abandoning: bool
+}
+
+pub struct DocLane {
+    pub registry: DocRegistry
+    pub closed: bool
+    pub retired_through: u64
+    pub reservation: Option<DocReservation>
+    pub last_resolution: Option<DocResolution>
+    pub change_count: u64
+}
+
+pub fn DocLane.init(registry_id: u64) -> DocLane {
+    DocLane {
+        registry: DocRegistry.init(registry_id)
+        closed: false
+        retired_through: 0u64
+        reservation: .None
+        last_resolution: .None
+        change_count: 0u64
+    }
+}
+
+pub fn DocLane.reserve(mut l: DocLane, sequence: u64, cmd: DocCommand) -> DocResult fails { DocError } {
+    if l.closed { fail .Closed }
+    if l.reservation is .Some(pend) {
+        if sequence == pend.sequence {
+            if !same_doc_command(cmd, pend.command) { fail .Conflict }
+            if pend.abandoning { fail .CleanupPending }
+            return pend.result.clone()
+        }
+        if sequence <= l.retired_through { fail .StaleSequence }
+        fail .Busy
+    }
+    if l.retired_through == std.u64.MAX { fail .Exhausted }
+    if sequence <= l.retired_through { fail .StaleSequence }
+    if sequence != l.retired_through + 1u64 { fail .OutOfOrder }
+    match cmd {
+        .Append { bytes, .. } => {
+            if bytes.len() > DOC_MAX_CHUNK { fail .Limit }
+        }
+        .Bind { id, .. } => {
+            if id.len() > 4096u64 { fail .Limit }
+        }
+        .SetSelection { payload, .. } => {
+            let _ = doc_decode_selection(payload.view_of())?
+        }
+        _ => {}
+    }
+    let before_anchor = l.registry.owner.doc.anchor
+    let before_caret = l.registry.owner.doc.caret
+    let was_stopped = l.registry.owner.stopped
+    let result: DocResult = match cmd {
+        .Create => try { .Owner(l.registry.create()?) } catch { e => .Failure(e) }
+        .Begin { owner, target, size } => try { .Session(l.registry.begin(owner, target, size)?) } catch { e => .Failure(e) }
+        .Append { token, offset, bytes } => try {
+            l.registry.append(token, offset, bytes.view_of())?
+            .Ok
+        } catch { e => .Failure(e) }
+        .Finish { token } => try {
+            l.registry.finish(token)?
+            .Ok
+        } catch { e => .Failure(e) }
+        .Advance { token, budget } => try { .Poll(l.registry.advance(token, budget)?) } catch { e => .Failure(e) }
+        .AllocateBuffers { token } => try {
+            l.registry.allocate_buffers(token)?
+            .Ok
+        } catch { e => .Failure(e) }
+        .Admit { token } => try {
+            l.registry.admit(token)?
+            .Ok
+        } catch { e => .Failure(e) }
+        .AllocateStorage { token } => try {
+            l.registry.allocate_storage(token)?
+            .Ok
+        } catch { e => .Failure(e) }
+        .Adopt { token } => try {
+            l.registry.adopt(token)?
+            .Ok
+        } catch { e => .Failure(e) }
+        .Cancel { token } => try {
+            l.registry.cancel(token)?
+            .Ok
+        } catch { e => .Failure(e) }
+        .Acknowledge { token } => try {
+            l.registry.acknowledge(token)?
+            .Ok
+        } catch { e => .Failure(e) }
+        .Stop { token } => try {
+            l.registry.stop(token)?
+            .Ok
+        } catch { e => .Failure(e) }
+        .SelectAll { token } => try {
+            l.registry.select_all(token)?
+            .Ok
+        } catch { e => .Failure(e) }
+        .SetSelection { token, payload } => {
+            try {
+                let dec = doc_decode_selection(payload.view_of())?
+                l.registry.set_selection(
+                    token,
+                    dec.anchor_seg.slice_of(payload.view_of()),
+                    dec.anchor_byte,
+                    dec.anchor_affinity,
+                    dec.caret_seg.slice_of(payload.view_of()),
+                    dec.caret_byte,
+                    dec.caret_affinity,
+                )?
+                .Ok
+            } catch { e => .Failure(e) }
+        }
+        .Selection { token } => {
+            let buf: Vec<u8> = []
+            try {
+                l.registry.selection_snapshot(token, mut buf)?
+                .Selection(buf)
+            } catch { e => .Failure(e) }
+        }
+        .SelectedText { token } => {
+            let buf: Vec<u8> = []
+            try {
+                l.registry.selected_text(token, mut buf)?
+                if buf.len() > DOC_DELIVERY_RESULT_MAX_TEXT {
+                    .Failure(.Limit)
+                } else {
+                    .SelectedText(buf)
+                }
+            } catch { e => .Failure(e) }
+        }
+        .Bind { .. } => {
+            // Live node text resolution is supplied by `core_tree` via `DocRegistry.bind`.
+            .Failure(.NotReady)
+        }
+    }
+    let changed = if !(result is .Failure(_)) {
+        match cmd {
+            .Begin { .. } | .Bind { .. } | .Adopt { .. } | .Cancel { .. } | .Acknowledge { .. } => true
+            .Stop { .. } => !was_stopped
+            .SelectAll { .. } | .SetSelection { .. } => {
+                l.registry.owner.doc.anchor != before_anchor || l.registry.owner.doc.caret != before_caret
+            }
+            _ => false
+        }
+    } else {
+        false
+    }
+    if changed { l.change_count += 1u64 }
+    l.reservation = .Some(DocReservation {
+        sequence: sequence
+        command: cmd.clone()
+        result: result.clone()
+        cancelled: false
+        abandoning: false
+    })
+    result
+}
+
+priv fn same_resolution(a: DocResolution, b: DocResolution) -> bool {
+    match a {
+        .ReceiptAck(r1) => if b is .ReceiptAck(r2) { same_doc_result(r1, r2) } else { false }
+        .Abandon => b is .Abandon
+    }
+}
+
+pub fn DocLane.resolve(mut l: DocLane, sequence: u64, res: DocResolution) fails { DocError } {
+    if l.closed { fail .Closed }
+    if sequence == l.retired_through && sequence != 0u64 {
+        if l.last_resolution is .Some(prev) {
+            if same_resolution(prev, res) { return }
+            fail .Conflict
+        }
+    }
+    let .Some(pend) = l.reservation.take() else {
+        if sequence <= l.retired_through { fail .StaleSequence }
+        fail .OutOfOrder
+    }
+    if sequence != pend.sequence {
+        l.reservation = .Some(pend)
+        if sequence <= l.retired_through { fail .StaleSequence }
+        fail .OutOfOrder
+    }
+    let is_abandon = res is .Abandon
+    if pend.abandoning && !is_abandon {
+        l.reservation = .Some(pend)
+        fail .Conflict
+    }
+    if res is .ReceiptAck(echo) {
+        if !same_doc_result(pend.result, echo) {
+            l.reservation = .Some(pend)
+            fail .Conflict
+        }
+    }
+    if is_abandon && !(pend.command is .Create) && !(pend.command is .Begin { .. }) {
+        l.reservation = .Some(pend)
+        fail .Conflict
+    }
+    if is_abandon {
+        pend.abandoning = true
+        match pend.result {
+            .Owner(h) => {
+                l.registry.destroy(h) catch {
+                    e => {
+                        l.reservation = .Some(pend)
+                        fail e
+                    }
+                }
+            }
+            .Session(tok) => {
+                if !pend.cancelled {
+                    l.registry.cancel(tok) catch {
+                        e => {
+                            l.reservation = .Some(pend)
+                            fail e
+                        }
+                    }
+                    pend.cancelled = true
+                    l.change_count += 1u64
+                }
+                l.registry.acknowledge(tok) catch {
+                    e => {
+                        l.reservation = .Some(pend)
+                        fail e
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    l.retired_through = sequence
+    l.last_resolution = .Some(if is_abandon { .Abandon } else { .ReceiptAck(pend.result) })
+}
+
+pub fn DocLane.stop(mut l: DocLane) {
+    if l.closed { return }
+    l.reservation = .None
+    l.last_resolution = .None
+    l.registry.deinit()
+    l.closed = true
+}
+
+// ---- text_document_service_response ----
+
+pub const DOC_SVC_RESP_HEADER_SIZE: u64 = 16u64
+pub const DOC_SVC_RESP_MAX_SIZE: u64 = 112u64
+pub const DOC_SVC_RESP_MAX_VAR_SIZE: u64 = 1048576u64
+pub const DOC_SVC_ID: u16 = 14u16
+pub const DOC_SVC_OP: u16 = 1u16
+
+@derive(Copy, Eq, Show)
+pub enum DocServiceCode {
+    Invalid
+    Limit
+    BufferTooSmall
+    StaleContext
+    Closed
+    Unsupported
+    Conflict
+    CleanupPending
+    OutOfMemory
+    Busy
+    StaleSequence
+    OutOfOrder
+    Exhausted
+    UnmappedNativeError
+    StaleOwner
+    StaleToken
+    NotReady
+    Stopped
+    NoPending
+    StaleRevision
+    Internal
+}
+
+pub fn DocServiceCode.to_u32(c: DocServiceCode) -> u32 {
+    match c {
+        .Invalid => 1u32
+        .Limit => 2u32
+        .BufferTooSmall => 3u32
+        .StaleContext => 4u32
+        .Closed => 5u32
+        .Unsupported => 6u32
+        .Conflict => 7u32
+        .CleanupPending => 8u32
+        .OutOfMemory => 9u32
+        .Busy => 10u32
+        .StaleSequence => 11u32
+        .OutOfOrder => 12u32
+        .Exhausted => 13u32
+        .UnmappedNativeError => 14u32
+        .StaleOwner => 15u32
+        .StaleToken => 16u32
+        .NotReady => 17u32
+        .Stopped => 18u32
+        .NoPending => 19u32
+        .StaleRevision => 20u32
+        .Internal => 21u32
+    }
+}
+
+pub fn doc_service_code_for_error(e: DocError) -> DocServiceCode {
+    match e {
+        .Invalid => .Invalid
+        .Limit => .Limit
+        .BufferTooSmall => .BufferTooSmall
+        .StaleContext => .StaleContext
+        .Closed => .Closed
+        .Unsupported => .Unsupported
+        .Conflict => .Conflict
+        .CleanupPending => .CleanupPending
+        .OutOfMemory => .OutOfMemory
+        .Busy => .Busy
+        .StaleSequence => .StaleSequence
+        .OutOfOrder => .OutOfOrder
+        .Exhausted => .Exhausted
+        .UnmappedNativeError => .UnmappedNativeError
+        .StaleOwner => .StaleOwner
+        .StaleToken => .StaleToken
+        .NotReady => .NotReady
+        .Stopped => .Stopped
+        .NoPending => .NoPending
+        .StaleRevision => .StaleRevision
+        _ => .Internal
+    }
+}
+
+pub fn doc_svc_resp_valid_len(len: u64) -> bool {
+    len == 0u64
+        || len == DOC_CTX_HEADER_SIZE
+        || (len >= DOC_SVC_RESP_MAX_SIZE - DOC_SVC_RESP_HEADER_SIZE && len <= DOC_SVC_RESP_MAX_VAR_SIZE - DOC_SVC_RESP_HEADER_SIZE)
+}
+
+pub fn doc_svc_resp_encode_normal(mut out: Vec<u8>, body: [u8]) fails { DocError } {
+    if !doc_svc_resp_valid_len(body.len()) { fail .Invalid }
+    out.clear()
+    let hdr: [u8; 16] = [0u8; 16]
+    wr_u16_le(mut hdr, 0u64, 1u16)
+    wr_u16_le(mut hdr, 2u64, 1u16)
+    wr_u32_le(mut hdr, 4u64, 0u32)
+    wr_u32_le(mut hdr, 8u64, body.len().to_u32())
+    out.push_bytes(hdr)
+    out.push_bytes(body)
+}
+
+pub fn doc_svc_resp_encode_failure(mut out: Vec<u8>, code: DocServiceCode) {
+    out.clear()
+    let hdr: [u8; 16] = [0u8; 16]
+    wr_u16_le(mut hdr, 0u64, 1u16)
+    wr_u16_le(mut hdr, 2u64, 2u16)
+    wr_u32_le(mut hdr, 4u64, code.to_u32())
+    wr_u32_le(mut hdr, 8u64, 0u32)
+    out.push_bytes(hdr)
+}
+
+// ---- DeliveryAdapter & command decoding ----
+
+pub fn doc_decode_command(body: [u8]) -> DocCommand fails { DocError } {
+    if body.len() < DOC_REQUEST_SIZE { fail .Invalid }
+    let req = doc_decode_request(body[0u64..DOC_REQUEST_SIZE], body[DOC_REQUEST_SIZE..body.len()])?
+    let payload: Vec<u8> = []
+    payload.push_bytes(body[DOC_REQUEST_SIZE..body.len()])
+    let owner = DocHandle { identity: req.owner }
+    let token = DocToken { owner: owner, generation: req.session }
+    match req.op {
+        1u16 => .Create
+        3u16 => .Begin { owner: owner, target: req.a, size: req.b }
+        4u16 => .Append { token: token, offset: req.a, bytes: payload }
+        5u16 => .Finish { token: token }
+        6u16 => .Advance { token: token, budget: req.a }
+        7u16 => .AllocateBuffers { token: token }
+        8u16 => .Admit { token: token }
+        9u16 => .AllocateStorage { token: token }
+        10u16 => .Adopt { token: token }
+        12u16 => .Cancel { token: token }
+        13u16 => .Acknowledge { token: token }
+        14u16 => .Stop { token: token }
+        15u16 => .SelectAll { token: token }
+        16u16 => .SelectedText { token: token }
+        17u16 => .SetSelection { token: token, payload: payload }
+        18u16 => .Selection { token: token }
+        19u16 => .Bind { token: token, revision: req.a, node: req.b, id: payload }
+        _ => { fail .Unsupported }
+    }
+}
+
+pub struct AdapterPending {
+    pub sequence: u64
+    pub command: DocCommand
+    pub body: Vec<u8>
+    pub result: DocResult
+    pub encoded: Vec<u8>
+    pub has_encoded: bool
+    pub abandoning: bool
+}
+
+pub struct DeliveryAdapter {
+    pub incarnation: u64
+    pub journal: DocLane
+    pub closed: bool
+    pub pending: Option<AdapterPending>
+    pub has_latest: bool
+    pub latest_seq: u64
+    pub latest_cmd: Option<DocCommand>
+    pub latest_encoded: Vec<u8>
+    pub latest_has_encoded: bool
+}
+
+pub fn DeliveryAdapter.init(incarnation: u64) -> DeliveryAdapter {
+    DeliveryAdapter {
+        incarnation: incarnation
+        journal: DocLane.init(incarnation)
+        closed: false
+        pending: .None
+        has_latest: false
+        latest_seq: 0u64
+        latest_cmd: .None
+        latest_encoded: []
+        latest_has_encoded: false
+    }
+}
+
+pub fn DeliveryAdapter.handle(mut a: DeliveryAdapter, input: [u8], mut out: Vec<u8>) fails { DocError } {
+    out.clear()
+    if a.closed { fail .Closed }
+    let f = doc_delivery_decode(input)?
+    let fbody = f.bytes.slice_of(input)
+    match f.kind {
+        .Command => {
+            let cmd = doc_decode_command(fbody)?
+            if a.pending is .Some(was_p) {
+                let p = was_p.clone()
+                if p.sequence == f.sequence {
+                    if !bytes_eq(p.body.view_of(), fbody) { fail .Conflict }
+                    if p.abandoning { fail .CleanupPending }
+                    let _ = a.journal.reserve(f.sequence, cmd)?
+                    if !p.has_encoded {
+                        doc_result_encode(mut p.encoded, p.command.clone(), p.result.clone())?
+                        p.has_encoded = true
+                        a.pending = .Some(p.clone())
+                    }
+                    let hdr: [u8; 24] = [0u8; 24]
+                    wr_u16_le(mut hdr, 0u64, 1u16)
+                    wr_u16_le(mut hdr, 2u64, DocDeliveryKind.Result.to_u16())
+                    wr_u64_le(mut hdr, 8u64, p.sequence)
+                    wr_u32_le(mut hdr, 16u64, p.encoded.len().to_u32())
+                    out.push_bytes(hdr)
+                    out.push_bytes(p.encoded.view_of())
+                    return
+                }
+                let _ = a.journal.reserve(f.sequence, cmd)?
+                fail .Busy
+            }
+            let body_copy: Vec<u8> = []
+            body_copy.push_bytes(fbody)
+            let res = a.journal.reserve(f.sequence, cmd.clone())?
+            let enc: Vec<u8> = []
+            doc_result_encode(mut enc, cmd.clone(), res.clone())?
+            let hdr: [u8; 24] = [0u8; 24]
+            wr_u16_le(mut hdr, 0u64, 1u16)
+            wr_u16_le(mut hdr, 2u64, DocDeliveryKind.Result.to_u16())
+            wr_u64_le(mut hdr, 8u64, f.sequence)
+            wr_u32_le(mut hdr, 16u64, enc.len().to_u32())
+            out.push_bytes(hdr)
+            out.push_bytes(enc.view_of())
+            a.pending = .Some(AdapterPending {
+                sequence: f.sequence
+                command: cmd.clone()
+                body: body_copy
+                result: res
+                encoded: enc
+                has_encoded: true
+                abandoning: false
+            })
+        }
+        .Receipt => {
+            if a.pending is .Some(p) && p.sequence == f.sequence {
+                if p.abandoning || !p.has_encoded || !bytes_eq(fbody, p.encoded.view_of()) {
+                    fail .Conflict
+                }
+                let echo = doc_result_decode(fbody, p.command.clone())?
+                a.journal.resolve(f.sequence, .ReceiptAck(echo))?
+                let .Some(done_p) = a.pending.take() else { fail .Conflict }
+                a.has_latest = true
+                a.latest_seq = done_p.sequence
+                a.latest_cmd = .Some(done_p.command)
+                a.latest_encoded = done_p.encoded
+                a.latest_has_encoded = true
+                return
+            }
+            if a.has_latest && a.latest_seq == f.sequence && a.latest_has_encoded {
+                if !bytes_eq(fbody, a.latest_encoded.view_of()) { fail .Conflict }
+                let .Some(lcmd) = a.latest_cmd.clone() else { fail .Conflict }
+                let echo = doc_result_decode(fbody, lcmd)?
+                a.journal.resolve(f.sequence, .ReceiptAck(echo))?
+                return
+            }
+            fail .Conflict
+        }
+        .Abandon => {
+            if a.pending is .Some(p) && p.sequence == f.sequence {
+                if !(p.command is .Create) && !(p.command is .Begin { .. }) { fail .Conflict }
+                let left = p.clone()
+                left.abandoning = true
+                a.pending = .Some(left)
+                a.journal.resolve(f.sequence, .Abandon)?
+                let .Some(done_p) = a.pending.take() else { fail .Conflict }
+                a.has_latest = true
+                a.latest_seq = done_p.sequence
+                a.latest_cmd = .Some(done_p.command)
+                a.latest_encoded = []
+                a.latest_has_encoded = false
+                return
+            }
+            if a.has_latest && a.latest_seq == f.sequence && !a.latest_has_encoded {
+                a.journal.resolve(f.sequence, .Abandon)?
+                return
+            }
+            fail .Conflict
+        }
+        .Result => { fail .Invalid }
+    }
+}
+
+/// Handles a context-framed service-14 request and writes a service-response frame into `out`.
+pub fn DeliveryAdapter.handle_context(
+    mut a: DeliveryAdapter,
+    input: [u8],
+    mut out: Vec<u8>,
+) {
+    let inner: Vec<u8> = []
+    let res: Result<(), DocError> = try {
+        let cf = doc_ctx_decode(input)?
+        if a.incarnation == 0u64 { fail DocError.Invalid }
+        if cf.kind == .BootstrapRequest {
+            let hdr: [u8; 24] = [0u8; 24]
+            let _ = doc_ctx_encode(mut hdr, .BootstrapResponse, a.incarnation, [])?
+            inner.push_bytes(hdr)
+        } else if cf.kind != .Delivery {
+            fail DocError.Invalid
+        } else if cf.incarnation != a.incarnation {
+            fail DocError.StaleContext
+        } else {
+            let cbody = cf.body.slice_of(input)
+            let df = doc_delivery_decode(cbody)?
+            if df.kind == .Result { fail DocError.Invalid }
+            let dresp: Vec<u8> = []
+            a.handle(cbody, mut dresp)?
+            if dresp.len() != 0u64 {
+                let hdr: [u8; 24] = [0u8; 24]
+                doc_ctx_write_header(mut hdr, .Delivery, a.incarnation, dresp.len())
+                inner.push_bytes(hdr)
+                inner.push_bytes(dresp.view_of())
+            }
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => {
+            doc_svc_resp_encode_normal(mut out, inner.view_of()) catch {
+                e => { doc_svc_resp_encode_failure(mut out, doc_service_code_for_error(e)) }
+            }
+        }
+        .Err(e) => {
+            doc_svc_resp_encode_failure(mut out, doc_service_code_for_error(e))
+        }
+    }
+}
+
+pub fn DeliveryAdapter.stop(mut a: DeliveryAdapter) {
+    if a.closed { return }
+    a.journal.stop()
+    a.pending = .None
+    a.latest_cmd = .None
+    a.latest_encoded.clear()
+    a.latest_has_encoded = false
+    a.has_latest = false
+    a.closed = true
+}

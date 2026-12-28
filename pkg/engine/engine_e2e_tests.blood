@@ -1,0 +1,762 @@
+namespace zrowui_engine
+
+// LIVE END-TO-END INTEGRATION TESTS for `zrowui_engine`:
+//   1. Binary wire tx (`ABI_HASH = 0x9dd9a725`) -> Flexbox+Grid layout -> Pointer hit-test/hover/press
+//      + semantic Click event into EventRing -> LIVE Apple Silicon Metal GPU offscreen RGBA verification.
+//   2. Direct Pure-Blood Mode 2 Counter UI (zero wire encoding) -> layout -> Metal GPU frame 0
+//      -> click "+1" -> update text -> Metal GPU frame 1 -> pixel diff verification.
+//   3. Inspector snapshot + query + settle + checkpoint_ack + LIVE Metal GPU PNG screenshot round-trip.
+
+priv const E2E_FONTS_DIR: str = "pkg/text_engine/testdata/fonts"
+
+fn e2e_load_font(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    std.sys.Fs.read("$E2E_FONTS_DIR/$name") catch { _ => { assert false; [] } }
+}
+
+fn e2e_make_text_ctx() -> zrowui_render.TextContext needs { zrowui_text_engine.HbC, std.sys.Fs } fails { zrowui_text_engine.EngineError } {
+    let bp = zrowui_text_engine.BundledProvider.new("Sans")
+    bp.monospace = .Some("Mono")
+    bp.add_bytes("Sans", 400u16, false, e2e_load_font("NotoSans-Regular.ttf").view_of())
+    bp.add_bytes("Sans", 700u16, false, e2e_load_font("NotoSans-Bold.ttf").view_of())
+    bp.add_bytes("Mono", 400u16, false, e2e_load_font("NotoSansMono-Regular.ttf").view_of())
+    zrowui_render.TextContext.new(zrowui_text_engine.FontProvider.from_bundled(move bp))?
+}
+
+fn e2e_px(px: [u8], w: u32, x: u32, y: u32, ch: u64) -> u8 {
+    px[(y.to_u64() * w.to_u64() + x.to_u64()) * 4u64 + ch]
+}
+
+fn e2e_diff(a: u8, b: u8) -> u32 {
+    let ai = a.to_u32()
+    let bi = b.to_u32()
+    if ai >= bi { ai - bi } else { bi - ai }
+}
+
+fn e2e_zero_buf(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _i in 0u64..n { v.push(0u8) }
+    v
+}
+
+// Wire transaction builder helpers (exact ABI 0x9dd9a725 framing).
+fn wtx_new(payload_len: u32) -> Vec<u32> {
+    [zrowui_abi.ABI_HASH, 0u32, payload_len, 0u32]
+}
+
+fn wtx_push(
+    mut w: Vec<u32>,
+    op: zrowui_core_wire.WireOp,
+    a_idx: u32,
+    a_gen: u32,
+    b_lo: u32,
+    b_hi: u32,
+    c_lo: u32,
+    c_hi: u32,
+    arg: u32,
+) {
+    w.push(op.to_u32())
+    w.push(a_idx)
+    w.push(a_gen)
+    w.push(b_lo)
+    w.push(b_hi)
+    w.push(c_lo)
+    w.push(c_hi)
+    w.push(arg)
+    w[1] = w[1] + 1u32
+}
+
+fn wtx_create(mut w: Vec<u32>, idx: u32, kind: u32) {
+    wtx_push(mut w, .Create, idx, 1u32, 0u32, 0u32, 0u32, 0u32, kind)
+}
+
+fn wtx_insert(mut w: Vec<u32>, parent: u32, child: u32) {
+    wtx_push(mut w, .InsertBefore, parent, 1u32, child, 1u32, 0u32, 0u32, 0u32)
+}
+
+fn wtx_set(mut w: Vec<u32>, idx: u32, prop: u32, val: u64) {
+    wtx_push(mut w, .SetProp, idx, 1u32, prop, 0u32, (val & 0xFFFF_FFFFu64).to_u32(), (val >> 32u64).to_u32(), 0u32)
+}
+
+fn wtx_px(v: f32) -> u64 {
+    (1u64 << 32u64) | std.f32.to_bits(v).to_u64()
+}
+
+fn wtx_color(r: u8, g: u8, b: u8, a: u8) -> u64 {
+    zrowui_core_tree.Color.new(r, g, b, a).to_word().to_u64()
+}
+
+fn wtx_append_payload(mut p: Vec<u8>, s: str) -> (u32, u32) {
+    let off = p.len().to_u32()
+    let b = std.bytes.of_str(s)
+    for i in 0u64..b.len() { p.push(b[i]) }
+    (off, b.len().to_u32())
+}
+
+fn wtx_build_2col_grid_tracks(c0_fr: f32, c1_fr: f32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(zrowui_core_tree.TRACK_LIST_VERSION)
+    b.push_u32_le(0u32)
+    b.push_u32_le(2u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(2u32 << 16u32)
+    // Track 0: fr
+    b.push_u32_le(zrowui_core_tree.TRACK_KIND_FR)
+    b.push_u32_le(0u32)
+    b.push_u32_le(std.f32.to_bits(c0_fr))
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    // Track 1: fr
+    b.push_u32_le(zrowui_core_tree.TRACK_KIND_FR)
+    b.push_u32_le(0u32)
+    b.push_u32_le(std.f32.to_bits(c1_fr))
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "E2E 1: wire ABI 0x9dd9a725 -> Flexbox+Grid layout -> pointer+EventRing -> LIVE Metal GPU" {
+    provide {
+        zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C,
+        zrowui_gpu_metal.MetalShadersC, zrowui_gpu_d3d12.D3D12ShadersC,
+        zrowui_gpu_vulkan.VkDlBridgeC,
+        zrowui_gpu_vulkan.VkSpvC,
+        zrowui_ffi_shims.ThreadShimC,
+        zrowui_core_wire.RingCopyC,
+        zrowui_ffi_shims.EventRingC,
+        std.sys.Host,
+    } {
+        let e = EngineContext.new()
+        defer e.close()
+        assert e.abi_hash() == 0x9dd9a725u32
+
+        let tc = e2e_make_text_ctx()?
+        e.set_text_context(move tc)
+
+        // Attach a live memory EventRing transport to verify semantic Click delivery.
+        let mem_ring = zrowui_core_wire.MemEventRing.new(zrowui_core_wire.EVENT_RING_BYTES)
+        e.events_open(zrowui_core_wire.EventRingTransport.from_mem(move mem_ring))?
+
+        let win_w: u32 = 300u32
+        let win_h: u32 = 160u32
+
+        // Build resource track list for 2-column CSS Grid (1fr 2fr -> 100px / 200px).
+        let grid_blob = wtx_build_2col_grid_tracks(1.0f32, 2.0f32)
+        let grid_res = e.resource_create(zrowui_abi.RESOURCES_RESOURCE_TRACK_LIST, grid_blob.view_of())?
+        let grid_res_u64 = grid_res.handle.index.to_u64() | (grid_res.handle.generation.to_u64() << 32u64)
+
+        // Node tree via pure binary wire transaction:
+        //   0: Window (300x160, dark bg 18,24,36)
+        //   1: Grid row (300x80, 1fr / 2fr)
+        //   2: Cell A (green 40,180,90)
+        //   3: Cell B (blue 40,110,220)
+        //   4: Button (160x48, clickable, orange 230,120,30)
+        //   5: TextNode ("OK", white 255,255,255, 22px)
+        let payload: Vec<u8> = []
+        let (ok_off, ok_len) = wtx_append_payload(mut payload, "OK")
+        let words = wtx_new(payload.len().to_u32())
+        wtx_create(mut words, 0u32, zrowui_core_wire.NODE_KIND_WINDOW)
+        wtx_create(mut words, 1u32, 1u32)
+        wtx_create(mut words, 2u32, 1u32)
+        wtx_create(mut words, 3u32, 1u32)
+        wtx_create(mut words, 4u32, 1u32)
+        wtx_create(mut words, 5u32, zrowui_core_wire.NODE_KIND_TEXT_NODE)
+        wtx_insert(mut words, 0u32, 1u32)
+        wtx_insert(mut words, 1u32, 2u32)
+        wtx_insert(mut words, 1u32, 3u32)
+        wtx_insert(mut words, 0u32, 4u32)
+        wtx_insert(mut words, 4u32, 5u32)
+
+        // Window styles (column, dark slate bg).
+        wtx_set(mut words, 0u32, zrowui_core_tree.PROP_DIRECTION, zrowui_core_tree.DIRECTION_COLUMN)
+        wtx_set(mut words, 0u32, zrowui_core_tree.PROP_BACKGROUND, wtx_color(18u8, 24u8, 36u8, 255u8))
+        wtx_set(mut words, 0u32, zrowui_core_tree.PROP_WIDTH, wtx_px(300.0f32))
+        wtx_set(mut words, 0u32, zrowui_core_tree.PROP_HEIGHT, wtx_px(160.0f32))
+        wtx_set(mut words, 0u32, zrowui_core_tree.PROP_GAP_ROW, std.f32.to_bits(12.0f32).to_u64())
+
+        // Grid container (height 80, 1fr / 2fr -> cell A = 100w, cell B = 200w).
+        wtx_set(mut words, 1u32, zrowui_core_tree.PROP_WIDTH, wtx_px(300.0f32))
+        wtx_set(mut words, 1u32, zrowui_core_tree.PROP_HEIGHT, wtx_px(80.0f32))
+        wtx_set(mut words, 1u32, zrowui_core_tree.PROP_CHILD_LAYOUT, zrowui_core_tree.CHILD_LAYOUT_GRID)
+        wtx_set(mut words, 1u32, zrowui_core_tree.PROP_GRID_TEMPLATE_COLUMNS, grid_res_u64)
+
+        wtx_set(mut words, 2u32, zrowui_core_tree.PROP_HEIGHT, wtx_px(80.0f32))
+        wtx_set(mut words, 2u32, zrowui_core_tree.PROP_BACKGROUND, wtx_color(40u8, 180u8, 90u8, 255u8))
+        wtx_set(mut words, 3u32, zrowui_core_tree.PROP_HEIGHT, wtx_px(80.0f32))
+        wtx_set(mut words, 3u32, zrowui_core_tree.PROP_BACKGROUND, wtx_color(40u8, 110u8, 220u8, 255u8))
+
+        // Button (x=0, y=92, w=160, h=48, clickable).
+        wtx_set(mut words, 4u32, zrowui_core_tree.PROP_WIDTH, wtx_px(160.0f32))
+        wtx_set(mut words, 4u32, zrowui_core_tree.PROP_HEIGHT, wtx_px(48.0f32))
+        wtx_set(mut words, 4u32, zrowui_core_tree.PROP_BACKGROUND, wtx_color(230u8, 120u8, 30u8, 255u8))
+        wtx_set(mut words, 4u32, zrowui_core_tree.PROP_POINTER, 1u64)
+        wtx_set(mut words, 4u32, zrowui_core_tree.PROP_FOCUSABLE, 1u64)
+        wtx_set(mut words, 4u32, zrowui_core_tree.PROP_FONT_SIZE, std.f32.to_bits(22.0f32).to_u64())
+        wtx_set(mut words, 4u32, zrowui_core_tree.PROP_TEXT_COLOR, wtx_color(255u8, 255u8, 255u8, 255u8))
+        wtx_set(mut words, 4u32, zrowui_core_tree.PROP_PADDING_LEFT, wtx_px(16.0f32))
+        wtx_set(mut words, 4u32, zrowui_core_tree.PROP_PADDING_TOP, wtx_px(10.0f32))
+
+        // Text splice for "OK".
+        wtx_push(mut words, .TextSplice, 5u32, 1u32, 0u32, 0u32, ok_off, ok_len, 0u32)
+
+        e.submit_tx(words.view_of(), payload.view_of())?
+        assert e.live_nodes() == 6u32
+
+        let root = zrowui_core_wire.Handle.new(0u32, 1u32)
+        let btn = zrowui_core_wire.Handle.new(4u32, 1u32)
+        let _ = e.set_semantics(btn, zrowui_core_ax.role_id_from_name("button").to_u16(), "OK", "ok-btn", "", "", 0u32)
+
+        // Compute Flexbox + Grid layout!
+        e.compute_layout(root, win_w.to_f32(), win_h.to_f32())?
+        let rects = e.read_rects_vec(root)?
+        assert rects.len() == 24u64
+        // Grid cell A: (0, 0, 100, 80); Cell B: (100, 0, 200, 80); Button: (0, 92, 160, 48).
+        assert std.f32.abs(e.ctx.tree.layout.boxes[2].w - 100.0f32) < 0.5f32
+        assert std.f32.abs(e.ctx.tree.layout.boxes[3].x - 100.0f32) < 0.5f32
+        assert std.f32.abs(e.ctx.tree.layout.boxes[3].w - 200.0f32) < 0.5f32
+        assert std.f32.abs(e.ctx.tree.layout.boxes[4].y - 92.0f32) < 0.5f32
+        assert std.f32.abs(e.ctx.tree.layout.boxes[4].w - 160.0f32) < 0.5f32
+
+        // Wire a live NodeStateStyle slot onto button node 4 so hover/press state styles are verified.
+        let bps = e.ctx.tree.ensure_paint(4u32).to_u64()
+        let st_slot = e.ctx.tree.node_states.len().to_u32()
+        let ns = zrowui_core_tree.NodeStateStyle.new()
+        ns.table_slot = 0u32
+        ns.base = e.ctx.tree.paints[bps].style
+        e.ctx.tree.node_states.push(ns)
+        e.ctx.tree.paints[bps].state_slot = st_slot
+        e.ctx.tree.nodes[4].vis.set(.Stated, true)
+
+        // Dispatch hover -> assert ST_HOVERED -> press -> assert ST_PRESSED -> release -> assert Click + EventRing.
+        e.dispatch_raw_input(root, zrowui_core_input.RawInput.pointer(.Move, 80.0f32, 116.0f32, 0u32, 0u32, 100u64))
+        assert (e.ctx.tree.node_states[st_slot.to_u64()].native & zrowui_core_tree.ST_HOVERED) != 0u16
+        e.dispatch_raw_input(root, zrowui_core_input.RawInput.pointer(.ButtonDown, 80.0f32, 116.0f32, 0u32, 0u32, 101u64))
+        assert (e.ctx.tree.node_states[st_slot.to_u64()].native & zrowui_core_tree.ST_PRESSED) != 0u16
+        e.dispatch_raw_input(root, zrowui_core_input.RawInput.pointer(.ButtonUp, 80.0f32, 116.0f32, 0u32, 0u32, 102u64))
+        assert (e.ctx.tree.node_states[st_slot.to_u64()].native & zrowui_core_tree.ST_PRESSED) == 0u16
+        assert (e.ctx.tree.node_states[st_slot.to_u64()].native & zrowui_core_tree.ST_HOVERED) != 0u16
+        let sev = e.drain_semantic_events()
+        let saw_click = false
+        for i in 0u64..sev.len() {
+            if sev[i] is .Click { target, .. } {
+                if target.index == 4u32 && target.generation == 1u32 {
+                    saw_click = true
+                }
+            }
+        }
+        assert saw_click
+        let ev_st = e.events_stats()
+        assert ev_st.frames_written >= 1u32
+        assert (ev_st.state & zrowui_core_wire.EVENTS_STATE_ATTACHED) != 0u32
+
+        // Verify async queue submission -> drain_queue -> poll_acks end-to-end.
+        let aq_words = wtx_new(0u32)
+        wtx_create(mut aq_words, 6u32, 1u32)
+        let aq_empty: [u8; 0] = []
+        let aq_seq = e.submit_async(aq_words.view_of(), aq_empty)?
+        assert aq_seq >= 1u64
+        assert e.drain_queue(8u32) == 1u32
+        let acks: Vec<zrowui_core_wire.Ack> = []
+        assert e.poll_acks(mut acks, 8u64) == 1u32
+        let ack_seq = acks[0].seq_lo.to_u64() | (acks[0].seq_hi.to_u64() << 32u64)
+        assert ack_seq == aq_seq && acks[0].status == 0i32
+        assert e.live_nodes() == 7u32
+
+        // LIVE Metal GPU offscreen render!
+        let n_bytes = win_w.to_u64() * win_h.to_u64() * 4u64
+        let out_rgba = e2e_zero_buf(n_bytes)
+        let clear = zrowui_core_anim.Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+        let times = e.render_offscreen_rgba(root, win_w, win_h, clear, mut out_rgba.items.slice_mut(0u64, n_bytes))?
+        assert times.encode_ns > 0u64
+        assert e.frames_rendered == 1u64
+
+        let px = out_rgba.view_of()
+        // Grid cell A (50, 40) == green (40, 180, 90)
+        assert e2e_diff(e2e_px(px, win_w, 50u32, 40u32, 0u64), 40u8) <= 3u32
+        assert e2e_diff(e2e_px(px, win_w, 50u32, 40u32, 1u64), 180u8) <= 3u32
+        assert e2e_diff(e2e_px(px, win_w, 50u32, 40u32, 2u64), 90u8) <= 3u32
+        // Grid cell B (200, 40) == blue (40, 110, 220)
+        assert e2e_diff(e2e_px(px, win_w, 200u32, 40u32, 0u64), 40u8) <= 3u32
+        assert e2e_diff(e2e_px(px, win_w, 200u32, 40u32, 1u64), 110u8) <= 3u32
+        assert e2e_diff(e2e_px(px, win_w, 200u32, 40u32, 2u64), 220u8) <= 3u32
+        // Gap pixel (50, 86) == dark window bg (18, 24, 36)
+        assert e2e_diff(e2e_px(px, win_w, 50u32, 86u32, 0u64), 18u8) <= 3u32
+        assert e2e_diff(e2e_px(px, win_w, 50u32, 86u32, 1u64), 24u8) <= 3u32
+        assert e2e_diff(e2e_px(px, win_w, 50u32, 86u32, 2u64), 36u8) <= 3u32
+        // Button fill (140, 120) == orange (230, 120, 30)
+        assert e2e_diff(e2e_px(px, win_w, 140u32, 120u32, 0u64), 230u8) <= 4u32
+        assert e2e_diff(e2e_px(px, win_w, 140u32, 120u32, 1u64), 120u8) <= 4u32
+        assert e2e_diff(e2e_px(px, win_w, 140u32, 120u32, 2u64), 30u8) <= 4u32
+        // HarfBuzz white glyph ink pixels inside button (10..120, 96..136)
+        let ink: u32 = 0u32
+        for y in 96u32..136u32 {
+            for x in 10u32..120u32 {
+                if e2e_px(px, win_w, x, y, 0u64) >= 200u8
+                    && e2e_px(px, win_w, x, y, 1u64) >= 200u8
+                    && e2e_px(px, win_w, x, y, 2u64) >= 200u8
+                {
+                    ink += 1u32
+                }
+            }
+        }
+        assert ink >= 20u32
+        let _ = dbg("ENGINE_E2E_1_WIRE_GPU_OK")
+        let _ = dbg(ink)
+    }
+}
+
+test "E2E 2: Pure-Blood Mode 2 Counter UI (zero wire) -> GPU frame 0 -> click -> update -> GPU diff" {
+    provide {
+        zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C,
+        zrowui_gpu_metal.MetalShadersC, zrowui_gpu_d3d12.D3D12ShadersC,
+        zrowui_gpu_vulkan.VkDlBridgeC,
+        zrowui_gpu_vulkan.VkSpvC,
+        zrowui_ffi_shims.ThreadShimC,
+        zrowui_ffi_shims.EventRingC,
+        std.sys.Host,
+    } {
+        let e = EngineContext.new()
+        defer e.close()
+        let tc = e2e_make_text_ctx()?
+        e.set_text_context(move tc)
+
+        let w: u32 = 240u32
+        let h: u32 = 140u32
+        let win = e.create_window(w.to_f32(), h.to_f32())?
+        let _ = e.set_flex_direction(win, zrowui_core_tree.DIRECTION_COLUMN)
+        let _ = e.set_padding(win, 12.0f32)
+        let _ = e.set_gap(win, 10.0f32, 0.0f32)
+        let _ = e.set_bg(win, zrowui_core_tree.Color.new(15u8, 23u8, 42u8, 255u8))
+
+        let label_box = e.create_view()
+        let _ = e.set_size_px(label_box, 200.0f32, 44.0f32)
+        let _ = e.set_font_size(label_box, 22.0f32)
+        let _ = e.set_text_color(label_box, zrowui_core_tree.Color.new(255u8, 255u8, 255u8, 255u8))
+        let count_text = e.create_text("0000")
+        let _ = e.append_child(label_box, count_text)
+        let _ = e.append_child(win, label_box)
+
+        let btn = e.create_view()
+        let _ = e.set_size_px(btn, 120.0f32, 44.0f32)
+        let _ = e.set_bg(btn, zrowui_core_tree.Color.new(59u8, 130u8, 246u8, 255u8))
+        let _ = e.set_radius(btn, 8.0f32)
+        let _ = e.set_clickable(btn, true)
+        let btn_text = e.create_text("+1")
+        let _ = e.set_font_size(btn, 20.0f32)
+        let _ = e.set_text_color(btn, zrowui_core_tree.Color.new(255u8, 255u8, 255u8, 255u8))
+        let _ = e.append_child(btn, btn_text)
+        let _ = e.append_child(win, btn)
+        let _ = e.set_semantics(btn, zrowui_core_ax.role_id_from_name("button").to_u16(), "Increment", "inc-btn", "", "", 0u32)
+
+        // Frame 0 on LIVE Metal GPU.
+        let n_bytes = w.to_u64() * h.to_u64() * 4u64
+        let frame0 = e2e_zero_buf(n_bytes)
+        let clear = zrowui_core_anim.Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+        let _ = e.layout_and_render_frame(win, w, h, 1.0f32, clear, mut frame0.items.slice_mut(0u64, n_bytes))?
+
+        // Click "+1" button center (72, 88).
+        let bx = e.ctx.tree.layout.boxes[btn.index.to_u64()].x + 60.0f32
+        let by = e.ctx.tree.layout.boxes[btn.index.to_u64()].y + 22.0f32
+        e.click_at_local(win, bx, by, 0u32, 0u32, 1000u64)
+        let events = e.drain_semantic_events()
+        let clicked = false
+        for i in 0u64..events.len() {
+            if events[i] is .Click { target, .. } {
+                if target.index == btn.index { clicked = true }
+            }
+        }
+        assert clicked
+
+        // Update counter text directly (zero wire!) and re-render Frame 1 on LIVE Metal GPU.
+        assert e.set_text(count_text, "WWWW")
+        let frame1 = e2e_zero_buf(n_bytes)
+        let _ = e.layout_and_render_frame(win, w, h, 1.0f32, clear, mut frame1.items.slice_mut(0u64, n_bytes))?
+        assert e.frames_rendered == 2u64
+
+        // Confirm pixels changed in label region (0..220, 0..60).
+        let changed: u32 = 0u32
+        for y in 0u32..60u32 {
+            for x in 0u32..220u32 {
+                let d0 = e2e_diff(e2e_px(frame0.view_of(), w, x, y, 0u64), e2e_px(frame1.view_of(), w, x, y, 0u64))
+                if d0 > 20u32 { changed += 1u32 }
+            }
+        }
+        assert changed >= 20u32
+        let _ = dbg("ENGINE_E2E_2_PURE_BLOOD_COUNTER_OK")
+        let _ = dbg(changed)
+    }
+}
+
+test "E2E 3: Inspector snapshot + query + settle + checkpoint_ack + LIVE Metal PNG screenshot" {
+    provide {
+        zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C,
+        zrowui_gpu_metal.MetalShadersC, zrowui_gpu_d3d12.D3D12ShadersC,
+        zrowui_gpu_vulkan.VkDlBridgeC,
+        zrowui_gpu_vulkan.VkSpvC,
+        zrowui_ffi_shims.ThreadShimC,
+        zrowui_ffi_shims.EventRingC,
+        std.sys.Host,
+    } {
+        let e = EngineContext.new()
+        defer e.close()
+        let tc = e2e_make_text_ctx()?
+        e.set_text_context(move tc)
+
+        e.inspect_start(zrowui_inspect.INSPECT_FLAG_ACTIONS | zrowui_inspect.INSPECT_FLAG_ACTIVATE)
+        let w: u32 = 160u32
+        let h: u32 = 100u32
+        let win = e.create_window(w.to_f32(), h.to_f32())?
+        let _ = e.set_bg(win, zrowui_core_tree.Color.new(20u8, 30u8, 50u8, 255u8))
+        let btn = e.create_view()
+        let _ = e.set_size_px(btn, 80.0f32, 36.0f32)
+        let _ = e.set_bg(btn, zrowui_core_tree.Color.new(220u8, 50u8, 60u8, 255u8))
+        let _ = e.set_clickable(btn, true)
+        let _ = e.append_child(win, btn)
+        let _ = e.set_semantics(btn, zrowui_core_ax.role_id_from_name("button").to_u16(), "Save", "save-btn", "", "", 0u32)
+
+        let n_bytes = w.to_u64() * h.to_u64() * 4u64
+        let rgba = e2e_zero_buf(n_bytes)
+        let clear = zrowui_core_anim.Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+        let _ = e.layout_and_render_frame(win, w, h, 1.0f32, clear, mut rgba.items.slice_mut(0u64, n_bytes))?
+
+        // Snapshot JSON
+        let snap = e.inspect_snapshot_json(win, 10u32, zrowui_abi.INSPECT_INSPECT_FLAG_INCLUDE_SEMANTIC | zrowui_abi.INSPECT_INSPECT_FLAG_COUNTERS)?
+        assert snap.contains("\"testId\":\"save-btn\"")
+        let scur = std.json.Cursor.new(std.bytes.of_str(snap).view_of())
+        assert scur.field("schema")?.as_u64()? == 1u64
+
+        // Query JSON by testId
+        let qjs = e.inspect_query_json(win, zrowui_abi.INSPECT_INSPECT_QUERY_TEST_ID, "save-btn", 10u32, true)?
+        assert qjs.contains("\"role\":\"button\"")
+        assert qjs.contains("\"name\":\"Save\"")
+
+        // Windows JSON + counters + key_trace + film status
+        let wjs = e.inspect_windows_json()
+        assert wjs.contains("\"kind\":\"window\"")
+        let cjs = e.inspect_counters_json()
+        assert cjs.contains("\"renderer\":true")
+        let ktjs = e.inspect_key_trace_json(zrowui_abi.INSPECT_INSPECT_KEY_TRACE_ENABLE)
+        assert ktjs.contains("\"enabled\":true")
+        assert e.film_arm(win, 4u32, true, false, 0u32, false)
+        let fjs = e.inspect_film_json(win, false, 0u64, 4u32)
+        assert fjs.contains("\"armed\":true")
+
+        // Settle + checkpoint_ack
+        let tok = e.inspect_settle_begin(99u64, 5000u32, 1000u64, true)
+        assert tok != 0u32
+        assert e.inspect_checkpoint_ack(tok, true)
+        assert e.inspect_settle_advance(2000u64)
+        let done = e.inspector.drain_completions()
+        assert done.len() == 1u64 && done[0].status == zrowui_inspect.STATUS_OK
+
+        // Real PNG screenshot from live Metal GPU pixels + decode round-trip!
+        let png = e.inspect_screenshot_png(rgba.view_of(), w, h, 1000u32, .None, 0u32, false, e.frames_rendered, win)?
+        let dec = zrowui_image.png_decode(png.view_of())?
+        assert dec.w == w && dec.h == h
+        assert e2e_diff(e2e_px(dec.rgba.view_of(), w, 20u32, 10u32, 0u64), 220u8) <= 4u32
+        let _ = dbg("ENGINE_E2E_3_INSPECT_PNG_OK")
+    }
+}
+
+fn assert_rects_bit_eq(a: [f32], b: [f32]) {
+    assert a.len() == b.len()
+    for i in 0u64..a.len() {
+        assert std.f32.to_bits(a[i]) == std.f32.to_bits(b[i])
+    }
+}
+
+fn assert_matches_full_reset(mut e: EngineContext, root: zrowui_core_wire.Handle, w: f32, h: f32) fails { zrowui_layout.LayoutError } {
+    let incr_rects = e.read_rects_vec(root)?
+    // Compare against a forced full Reset run on the exact same tree state.
+    let wi = e.ctx.windows.find(root.index, root.generation)
+    let m = DefaultLeafMeasurer { char_w: 8.0f32, line_h: 18.0f32 }
+    let reset_opts = zrowui_layout.IncrOptions.reset(true, e.scale, 0u32)
+    zrowui_layout.layout_run_incremental<DefaultLeafMeasurer>(
+        mut e.layout, mut e.ctx, mut e.scrolls.items.slice_mut(0u64, e.scrolls.len()),
+        root, w, h, m, true, reset_opts, wi,
+    )?
+    let full_rects = e.read_rects_vec(root)?
+    assert_rects_bit_eq(incr_rects.view_of(), full_rects.view_of())
+}
+
+test "incremental compute_layout matches full reset bit-for-bit across resize, add/remove, hidden/direction/flex/grid, and no-op" {
+    provide {
+        zrowui_ffi_shims.EventRingC,
+        zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C,
+        zrowui_gpu_vulkan.VkDlBridgeC,
+    } {
+        let e = EngineContext.new()
+        defer e.close()
+
+        // Create 2-column grid resource (1fr 2fr) and 3-column grid resource (1fr 1fr 2fr).
+        let g2_blob = wtx_build_2col_grid_tracks(1.0f32, 2.0f32)
+        let g2_res = e.resource_create(zrowui_abi.RESOURCES_RESOURCE_TRACK_LIST, g2_blob.view_of())?
+        let g2_u64 = g2_res.handle.index.to_u64() | (g2_res.handle.generation.to_u64() << 32u64)
+
+        let g3_b = std.bytes.Bytes.new()
+        g3_b.push_u32_le(zrowui_core_tree.TRACK_LIST_VERSION)
+        g3_b.push_u32_le(0u32)
+        g3_b.push_u32_le(3u32)
+        g3_b.push_u32_le(0u32)
+        g3_b.push_u32_le(3u32 << 16u32)
+        for k in 0u32..3u32 {
+            let fr = if k == 2u32 { 2.0f32 } else { 1.0f32 }
+            g3_b.push_u32_le(zrowui_core_tree.TRACK_KIND_FR)
+            g3_b.push_u32_le(0u32)
+            g3_b.push_u32_le(std.f32.to_bits(fr))
+            g3_b.push_u32_le(0u32)
+            g3_b.push_u32_le(0u32)
+        }
+        let g3_blob = std.bytes.Bytes.into_vec(move g3_b)
+        let g3_res = e.resource_create(zrowui_abi.RESOURCES_RESOURCE_TRACK_LIST, g3_blob.view_of())?
+        let g3_u64 = g3_res.handle.index.to_u64() | (g3_res.handle.generation.to_u64() << 32u64)
+
+        // Initial tree: 0=Window, 1=FlexBox, 2=A, 3=B, 4=GridBox, 5=G0, 6=G1
+        let words = wtx_new(0u32)
+        wtx_create(mut words, 0u32, zrowui_core_wire.NODE_KIND_WINDOW)
+        wtx_create(mut words, 1u32, 1u32)
+        wtx_create(mut words, 2u32, 1u32)
+        wtx_create(mut words, 3u32, 1u32)
+        wtx_create(mut words, 4u32, 1u32)
+        wtx_create(mut words, 5u32, 1u32)
+        wtx_create(mut words, 6u32, 1u32)
+        wtx_insert(mut words, 0u32, 1u32)
+        wtx_insert(mut words, 1u32, 2u32)
+        wtx_insert(mut words, 1u32, 3u32)
+        wtx_insert(mut words, 0u32, 4u32)
+        wtx_insert(mut words, 4u32, 5u32)
+        wtx_insert(mut words, 4u32, 6u32)
+        wtx_set(mut words, 0u32, zrowui_core_tree.PROP_DIRECTION, zrowui_core_tree.DIRECTION_COLUMN)
+        wtx_set(mut words, 0u32, zrowui_core_tree.PROP_GAP_ROW, std.f32.to_bits(8.0f32).to_u64())
+        wtx_set(mut words, 1u32, zrowui_core_tree.PROP_DIRECTION, zrowui_core_tree.DIRECTION_ROW)
+        wtx_set(mut words, 1u32, zrowui_core_tree.PROP_HEIGHT, wtx_px(60.0f32))
+        wtx_set(mut words, 2u32, zrowui_core_tree.PROP_GROW, std.f32.to_bits(1.0f32).to_u64())
+        wtx_set(mut words, 2u32, zrowui_core_tree.PROP_HEIGHT, wtx_px(40.0f32))
+        wtx_set(mut words, 3u32, zrowui_core_tree.PROP_GROW, std.f32.to_bits(2.0f32).to_u64())
+        wtx_set(mut words, 3u32, zrowui_core_tree.PROP_HEIGHT, wtx_px(50.0f32))
+        wtx_set(mut words, 4u32, zrowui_core_tree.PROP_HEIGHT, wtx_px(80.0f32))
+        wtx_set(mut words, 4u32, zrowui_core_tree.PROP_CHILD_LAYOUT, zrowui_core_tree.CHILD_LAYOUT_GRID)
+        wtx_set(mut words, 4u32, zrowui_core_tree.PROP_GRID_TEMPLATE_COLUMNS, g2_u64)
+        wtx_set(mut words, 5u32, zrowui_core_tree.PROP_HEIGHT, wtx_px(40.0f32))
+        wtx_set(mut words, 6u32, zrowui_core_tree.PROP_HEIGHT, wtx_px(40.0f32))
+        e.submit_tx(words.view_of(), [])?
+
+        let root = zrowui_core_wire.Handle.new(0u32, 1u32)
+        e.compute_layout(root, 300.0f32, 200.0f32)?
+        assert e.layout.stats.reset_runs == 1u64
+        let pub_before_noop = e.ctx.published_stats.rebuilds
+        let dirty_before_noop = e.layout.stats.dirty_runs
+
+        // (d) Nothing changes: skips both layout and publish_full completely!
+        e.compute_layout(root, 300.0f32, 200.0f32)?
+        assert e.layout.stats.reset_runs == 1u64
+        assert e.layout.stats.dirty_runs == dirty_before_noop
+        assert e.ctx.published_stats.rebuilds == pub_before_noop
+
+        // (c1) Single leaf flex prop change -> uses incremental Dirty path and matches full reset.
+        let tx_flex = wtx_new(0u32)
+        wtx_set(mut tx_flex, 2u32, zrowui_core_tree.PROP_GROW, std.f32.to_bits(3.0f32).to_u64())
+        e.submit_tx(tx_flex.view_of(), [])?
+        let r0 = e.layout.stats.reset_runs
+        let d0 = e.layout.stats.dirty_runs
+        e.compute_layout(root, 300.0f32, 200.0f32)?
+        assert e.layout.stats.reset_runs == r0
+        assert e.layout.stats.dirty_runs == d0 + 1u64
+        assert_matches_full_reset(mut e, root, 300.0f32, 200.0f32)?
+
+        // (c2) Direction change (Row -> Column) -> incremental matches full reset.
+        let tx_dir = wtx_new(0u32)
+        wtx_set(mut tx_dir, 1u32, zrowui_core_tree.PROP_DIRECTION, zrowui_core_tree.DIRECTION_COLUMN)
+        e.submit_tx(tx_dir.view_of(), [])?
+        let r1 = e.layout.stats.reset_runs
+        let d1 = e.layout.stats.dirty_runs
+        e.compute_layout(root, 300.0f32, 200.0f32)?
+        assert e.layout.stats.reset_runs == r1
+        assert e.layout.stats.dirty_runs == d1 + 1u64
+        assert_matches_full_reset(mut e, root, 300.0f32, 200.0f32)?
+
+        // (c3) Hidden toggle -> incremental matches full reset.
+        let tx_hide = wtx_new(0u32)
+        wtx_set(mut tx_hide, 2u32, zrowui_core_tree.PROP_HIDDEN, 1u64)
+        e.submit_tx(tx_hide.view_of(), [])?
+        let r2 = e.layout.stats.reset_runs
+        e.compute_layout(root, 300.0f32, 200.0f32)?
+        assert e.layout.stats.reset_runs == r2
+        assert_matches_full_reset(mut e, root, 300.0f32, 200.0f32)?
+
+        // (c4) Grid template columns change -> incremental matches full reset.
+        let tx_grid = wtx_new(0u32)
+        wtx_set(mut tx_grid, 4u32, zrowui_core_tree.PROP_GRID_TEMPLATE_COLUMNS, g3_u64)
+        e.submit_tx(tx_grid.view_of(), [])?
+        let r3 = e.layout.stats.reset_runs
+        e.compute_layout(root, 300.0f32, 200.0f32)?
+        assert e.layout.stats.reset_runs == r3
+        assert_matches_full_reset(mut e, root, 300.0f32, 200.0f32)?
+
+        // (b1) Add node into GridBox -> incremental matches full reset.
+        let tx_add = wtx_new(0u32)
+        wtx_create(mut tx_add, 7u32, 1u32)
+        wtx_insert(mut tx_add, 4u32, 7u32)
+        wtx_set(mut tx_add, 7u32, zrowui_core_tree.PROP_HEIGHT, wtx_px(40.0f32))
+        e.submit_tx(tx_add.view_of(), [])?
+        let r4 = e.layout.stats.reset_runs
+        e.compute_layout(root, 300.0f32, 200.0f32)?
+        assert e.layout.stats.reset_runs == r4
+        assert_matches_full_reset(mut e, root, 300.0f32, 200.0f32)?
+
+        // (b2) Remove node from FlexBox -> incremental matches full reset.
+        let tx_rem = wtx_new(0u32)
+        wtx_push(mut tx_rem, .Remove, 3u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        e.submit_tx(tx_rem.view_of(), [])?
+        let r5 = e.layout.stats.reset_runs
+        e.compute_layout(root, 300.0f32, 200.0f32)?
+        assert e.layout.stats.reset_runs == r5
+        assert_matches_full_reset(mut e, root, 300.0f32, 200.0f32)?
+
+        // (a) Another window size lays out what gets another box and matches full reset.
+        let r6 = e.layout.stats.reset_runs
+        e.compute_layout(root, 480.0f32, 320.0f32)?
+        assert_matches_full_reset(mut e, root, 480.0f32, 320.0f32)?
+
+        // Paint-only prop change does not trigger publish_full rebuild.
+        let pub_before_paint = e.ctx.published_stats.rebuilds
+        let tx_paint = wtx_new(0u32)
+        wtx_set(mut tx_paint, 5u32, zrowui_core_tree.PROP_BACKGROUND, wtx_color(200u8, 40u8, 40u8, 255u8))
+        e.submit_tx(tx_paint.view_of(), [])?
+        e.compute_layout(root, 480.0f32, 320.0f32)?
+        assert e.ctx.published_stats.rebuilds == pub_before_paint
+    }
+}
+
+test "scroll_set_offset syncs inspect_snapshot_json without double-subtracting scroll offset" {
+    provide {
+        zrowui_ffi_shims.EventRingC,
+        zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C,
+        zrowui_gpu_vulkan.VkDlBridgeC,
+    } {
+        let e = EngineContext.new()
+        defer e.close()
+        let words = wtx_new(0u32)
+        wtx_create(mut words, 0u32, zrowui_core_wire.NODE_KIND_WINDOW)
+        wtx_create(mut words, 1u32, 1u32)
+        wtx_insert(mut words, 0u32, 1u32)
+        wtx_set(mut words, 1u32, zrowui_core_tree.PROP_DIRECTION, zrowui_core_tree.DIRECTION_COLUMN)
+        wtx_set(mut words, 1u32, zrowui_core_tree.PROP_WIDTH, wtx_px(200.0f32))
+        wtx_set(mut words, 1u32, zrowui_core_tree.PROP_HEIGHT, wtx_px(100.0f32))
+        // 4 stacked children: row0 (y=0..50), row1 (y=50..100), row2 (y=100..150), row3 (y=150..200)
+        for k in 0u32..4u32 {
+            let nid = 2u32 + k
+            wtx_create(mut words, nid, 1u32)
+            wtx_insert(mut words, 1u32, nid)
+            wtx_set(mut words, nid, zrowui_core_tree.PROP_WIDTH, wtx_px(180.0f32))
+            wtx_set(mut words, nid, zrowui_core_tree.PROP_HEIGHT, wtx_px(50.0f32))
+            wtx_set(mut words, nid, zrowui_core_tree.PROP_SHRINK, std.f32.to_bits(0.0f32).to_u64())
+        }
+        e.submit_tx(words.view_of(), [])?
+        let win = zrowui_core_wire.Handle.new(0u32, 1u32)
+        let scroller = zrowui_core_wire.Handle.new(1u32, 1u32)
+        let r0 = zrowui_core_wire.Handle.new(2u32, 1u32)
+        let r1 = zrowui_core_wire.Handle.new(3u32, 1u32)
+        let r2 = zrowui_core_wire.Handle.new(4u32, 1u32)
+        let r3 = zrowui_core_wire.Handle.new(5u32, 1u32)
+        let _ = e.scroll_ensure(scroller, zrowui_core_ax.SCROLL_AXIS_Y)
+        let _ = e.set_semantics(scroller, zrowui_core_ax.ROLE_GROUP.to_u16(), "", "scroller", "", "", 0u32)
+        let _ = e.set_semantics(r0, zrowui_core_ax.ROLE_GROUP.to_u16(), "", "row0", "", "", 0u32)
+        let _ = e.set_semantics(r1, zrowui_core_ax.ROLE_GROUP.to_u16(), "", "row1", "", "", 0u32)
+        let _ = e.set_semantics(r2, zrowui_core_ax.ROLE_GROUP.to_u16(), "", "row2", "", "", 0u32)
+        let _ = e.set_semantics(r3, zrowui_core_ax.ROLE_GROUP.to_u16(), "", "row3", "", "", 0u32)
+        e.compute_layout(win, 400.0f32, 200.0f32)?
+
+        // Scroll to y=100 immediately via scroll_set_offset (before step_scrolls runs):
+        // row0 (-100..-50) and row1 (-50..0) are above viewport -> clipped;
+        // row2 (y=0..50) and row3 (y=50..100) are visible at exact non-doubled y!
+        assert e.scroll_set_offset(scroller, 0.0f64, 100.0f64)
+        let wr2 = e.window_rect(r2) ?? zrowui_core_wire.Rect.new(-1.0f32, -1.0f32, 0.0f32, 0.0f32)
+        assert wr2.y == 0.0f32
+        let snap1 = e.inspect_snapshot_json(win, 10u32, 0u32)?
+        assert !snap1.contains("\"testId\":\"row0\"")
+        assert !snap1.contains("\"testId\":\"row1\"")
+        assert snap1.contains("\"testId\":\"row2\"")
+        assert snap1.contains("\"testId\":\"row3\"")
+        let bw2 = zrowui_inspect.JsonWriter.new(128u64)
+        zrowui_inspect.write_bounds_xywh(mut bw2, 0.0f32, 0.0f32, 180.0f32, 50.0f32)
+        let want2 = bw2.finish_str() catch { _ => "" }
+        let bw3 = zrowui_inspect.JsonWriter.new(128u64)
+        zrowui_inspect.write_bounds_xywh(mut bw3, 0.0f32, 50.0f32, 180.0f32, 50.0f32)
+        let want3 = bw3.finish_str() catch { _ => "" }
+        assert snap1.contains("\"bounds\":$want2")
+        assert snap1.contains("\"bounds\":$want3")
+
+        // Reset scroll back to 0: row0 and row1 reappear immediately, row2/row3 clipped.
+        assert e.scroll_set_offset(scroller, 0.0f64, 0.0f64)
+        let snap0 = e.inspect_snapshot_json(win, 10u32, 0u32)?
+        assert snap0.contains("\"testId\":\"row0\"")
+        assert snap0.contains("\"testId\":\"row1\"")
+        assert !snap0.contains("\"testId\":\"row2\"")
+        assert !snap0.contains("\"testId\":\"row3\"")
+    }
+}
+
+test "scroll invalidates HitGrid without rebuilding it and preserves exact hit testing under pointer" {
+    provide {
+        zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C,
+        zrowui_gpu_metal.MetalShadersC, zrowui_gpu_d3d12.D3D12ShadersC,
+        zrowui_gpu_vulkan.VkDlBridgeC,
+        zrowui_gpu_vulkan.VkSpvC,
+        zrowui_ffi_shims.ThreadShimC,
+        zrowui_ffi_shims.EventRingC,
+        std.sys.Host,
+    } {
+        let e = EngineContext.new()
+        defer e.close()
+        let words = wtx_new(0u32)
+        wtx_create(mut words, 0u32, zrowui_core_wire.NODE_KIND_WINDOW)
+        wtx_set(mut words, 0u32, zrowui_core_tree.PROP_WIDTH, wtx_px(200.0f32))
+        wtx_set(mut words, 0u32, zrowui_core_tree.PROP_HEIGHT, wtx_px(100.0f32))
+        wtx_create(mut words, 1u32, 1u32)
+        wtx_insert(mut words, 0u32, 1u32)
+        wtx_set(mut words, 1u32, zrowui_core_tree.PROP_WIDTH, wtx_px(200.0f32))
+        wtx_set(mut words, 1u32, zrowui_core_tree.PROP_HEIGHT, wtx_px(100.0f32))
+        wtx_set(mut words, 1u32, zrowui_core_tree.PROP_DIRECTION, zrowui_core_tree.DIRECTION_COLUMN)
+        for k in 0u32..6u32 {
+            let nid = 2u32 + k
+            wtx_create(mut words, nid, 1u32)
+            wtx_insert(mut words, 1u32, nid)
+            wtx_set(mut words, nid, zrowui_core_tree.PROP_WIDTH, wtx_px(200.0f32))
+            wtx_set(mut words, nid, zrowui_core_tree.PROP_HEIGHT, wtx_px(50.0f32))
+            wtx_set(mut words, nid, zrowui_core_tree.PROP_SHRINK, std.f32.to_bits(0.0f32).to_u64())
+        }
+        e.submit_tx(words.view_of(), [])?
+        let win = zrowui_core_wire.Handle.new(0u32, 1u32)
+        let scroller = zrowui_core_wire.Handle.new(1u32, 1u32)
+        let r0 = zrowui_core_wire.Handle.new(2u32, 1u32)
+        let r2 = zrowui_core_wire.Handle.new(4u32, 1u32)
+        let _ = e.scroll_ensure(scroller, zrowui_core_ax.SCROLL_AXIS_Y)
+        e.compute_layout(win, 200.0f32, 100.0f32)?
+
+        // Independent check: scrolling without a pointer skips ensure_published / scroll_writes.
+        let writes0 = e.ctx.published_stats.scroll_writes
+        assert e.scroll_set_offset(scroller, 0.0f64, 50.0f64)
+        let _ = step_scrolls(mut e, win, 1.0f32)
+        assert e.ctx.published_stats.scroll_writes == writes0
+
+        // Broken-assumption check: once a pointer is inside the window, scrolling updates space_off,
+        // invalidates HitGrid (instead of rebuilding it), and hit tests land on the exact scrolled row.
+        e.feed(win, HostInput.pointer(.PointerMove, 20.0f32, 25.0f32, 0u32, 0u32, 1000u64))
+        assert deepest_at(mut e, win, 20.0f32, 25.0f32) == .Some(3u32)
+        assert e.scroll_set_offset(scroller, 0.0f64, 100.0f64)
+        let _ = step_scrolls(mut e, win, 1.0f32)
+        assert e.ctx.published_stats.scroll_writes > writes0
+        let pslot = e.ensure_published(win)
+        assert !e.ctx.published[pslot].hit_grid.valid
+        assert deepest_at(mut e, win, 20.0f32, 25.0f32) == .Some(r2.index)
+        assert e.scroll_set_offset(scroller, 0.0f64, 0.0f64)
+        let _ = step_scrolls(mut e, win, 1.0f32)
+        assert deepest_at(mut e, win, 20.0f32, 25.0f32) == .Some(r0.index)
+    }
+}

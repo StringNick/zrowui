@@ -1,0 +1,642 @@
+// Movement of a pan-zoom area: one content of a known size, moved and scaled inside a viewport. No tree and no drawing here; the engine feeds
+// it hands, wheels and a clock and draws `shown`. The older `panzoom.blood` decodes the wire properties of the C ABI and has none of this movement.
+//
+// A view maps content to viewport points: `viewport = content * scale + (x, y)`.
+namespace zrowui_core_ax
+
+/// What a drag with the left button does. The middle button, and the left one while Space is down, pan in either case.
+@derive(Copy, Eq, Show)
+pub enum PanZoomDrag { Always, WithSpace }
+
+/// What a wheel or two fingers do without Command: move the content, or belong to what is around the area (a picture in a page that scrolls).
+@derive(Copy, Eq, Show)
+pub enum PanZoomWheel { Pan, Page }
+
+/// How far the content goes. `Fitted`: its edge stops at the edge of the viewport, and a smaller content stays in the middle.
+/// `Free`: anywhere, while a part of it is seen.
+@derive(Copy, Eq, Show)
+pub enum PanZoomEdge { Fitted, Free }
+
+@derive(Copy, Eq, Show)
+pub enum PanZoomStart { Fit, Fill, Actual }
+
+@derive(Copy, Eq, Show)
+pub struct PanZoomSpec {
+    /// Size of the content in its own points.
+    pub content: [f32; 2]
+    pub min: f32 = 0.1f32
+    pub max: f32 = 16.0f32
+    /// Fitting never makes the content larger than this.
+    pub fit_max: f32 = 1.0f32
+    /// Free points around a fitted content.
+    pub padding: f32 = 0.0f32
+    pub start: PanZoomStart = .Fit
+    pub drag: PanZoomDrag = .Always
+    pub wheel: PanZoomWheel = .Pan
+    pub edge: PanZoomEdge = .Fitted
+    /// A double click goes to the real size at the pointer, or back to the fit.
+    pub double_click: bool = true
+}
+
+/// Where an area stands, for the app.
+@derive(Copy, Eq, Show)
+pub struct PanZoomNow {
+    pub scale: f32 = 1.0f32
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    /// Fitted, and it stays so when the viewport changes its size.
+    pub fitted: bool = false
+    /// A hand, a glide or an animation moves it.
+    pub moving: bool = false
+    pub at_min: bool = false
+    pub at_max: bool = false
+    /// Size of the viewport.
+    pub view_w: f32 = 0.0f32
+    pub view_h: f32 = 0.0f32
+}
+
+/// The scale in whole percent.
+pub fn PanZoomNow.percent(n: PanZoomNow) -> u32 { std.f32.round(std.f32.clamp(n.scale, 0.0f32, 1000.0f32) * 100.0f32).to_u32() }
+
+/// A viewport point in content points.
+pub fn PanZoomNow.to_content(n: PanZoomNow, p: [f32; 2]) -> [f32; 2] { [(p[0] - n.x) / n.scale, (p[1] - n.y) / n.scale] }
+
+/// A content point in viewport points.
+pub fn PanZoomNow.to_view(n: PanZoomNow, p: [f32; 2]) -> [f32; 2] { [p[0] * n.scale + n.x, p[1] * n.scale + n.y] }
+
+/// What an app asks an area to do.
+@derive(Copy, Eq, Show)
+pub enum PanZoomDo {
+    Fit,
+    /// The content covers the viewport.
+    Fill,
+    /// One content point is one point, about the middle.
+    Actual,
+    /// The scale times this, about the middle: `1.25` is one step in, `0.8` one out.
+    By(f32),
+    /// To this scale, about the middle.
+    To(f32),
+    /// The content rectangle `[x, y, w, h]` fills the viewport.
+    Rect([f32; 4]),
+    /// The content point comes to the middle.
+    Center([f32; 2]),
+    /// This view at once: `[scale, x, y]`.
+    Set([f32; 3]),
+}
+
+/// One step of a zoom button or key.
+pub const PAN_ZOOM_STEP: f32 = 1.25f32
+
+/// Time constant of a glide after a throw.
+const GLIDE_TAU_S: f64 = 0.325f64
+/// Below this speed, in points a second, a glide is over.
+const GLIDE_STOP: f64 = 6.0f64
+/// Slower than this a release is no throw.
+const THROW_MIN: f64 = 60.0f64
+/// A hand that rests this long before the release does not throw.
+const THROW_FRESH_NS: u64 = 60_000_000u64
+/// Stiffness of the return to the edge: 1/s of a critically damped spring.
+const SPRING_W: f64 = 16.0f64
+const FLIGHT_NS: u64 = 280_000_000u64
+/// A notch of a wheel is a small jump: it runs out over this time.
+const NOTCH_NS: u64 = 120_000_000u64
+/// Without an end phase, a gesture is over after this.
+const HAND_IDLE_NS: u64 = 140_000_000u64
+/// Resistance beyond an edge, as `UIScrollView` has it.
+const RUBBER: f64 = 0.55f64
+/// The scale gives way at most by this factor beyond its limits.
+const RUBBER_SCALE: f64 = 1.6f64
+/// A `Free` content keeps this much in sight.
+const KEEP_SEEN: f64 = 48.0f64
+/// A settled scale is a whole thousandth: the painter draws letters at exactly that size.
+const SCALE_STEPS: f64 = 1000.0f64
+
+@derive(Copy, Eq, Show)
+enum AxisMove { Rest, Glide, Spring }
+
+/// One axis after the hand let go.
+@derive(Copy, Show)
+struct AxisRun {
+    kind: AxisMove = .Rest
+    from: f64 = 0.0f64
+    v: f64 = 0.0f64
+    to: f64 = 0.0f64
+    t0: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+enum AreaPhase {
+    Still,
+    /// A hand or a wheel holds it.
+    Hand,
+    /// Both axes run by themselves.
+    Loose,
+    /// On the way from one view to another.
+    Flight,
+}
+
+/// Scale and offset in f64: an area at 16 with a content of thousands of points needs them.
+@derive(Copy, Show)
+struct PzView { s: f64 = 1.0f64, x: f64 = 0.0f64, y: f64 = 0.0f64 }
+
+@derive(Copy, Show)
+pub struct PanZoomArea {
+    pub spec: PanZoomSpec
+    pub port: [f32; 2] = [0.0f32, 0.0f32]
+    /// Where the hand has taken it, limits not counted.
+    raw: PzView = PzView {}
+    /// What is drawn.
+    at: PzView = PzView {}
+    fit: Option<PanZoomStart> = .None
+    laid: bool = false
+    phase: AreaPhase = .Still
+    /// The point in the viewport the last zoom was about.
+    anchor: [f64; 2] = [0.0f64, 0.0f64]
+    ax: AxisRun = AxisRun {}
+    ay: AxisRun = AxisRun {}
+    from: PzView = PzView {}
+    to: PzView = PzView {}
+    t0: u64 = 0u64
+    dur: u64 = 0u64
+    /// Speed of the hand, and when it last moved.
+    v: [f64; 2] = [0.0f64, 0.0f64]
+    hand_ns: u64 = 0u64
+    /// Moved since `hand_ns`: several events may share one time.
+    pend: [f64; 2] = [0.0f64, 0.0f64]
+    /// The hand has only just taken hold: there is no speed yet.
+    fresh: bool = false
+    /// No end phase will come: the hand is gone when it is idle.
+    phaseless: bool = false
+    /// The rest of a trackpad's momentum is not wanted.
+    mute: bool = false
+}
+
+pub fn PanZoomArea.new(spec: PanZoomSpec) -> PanZoomArea { PanZoomArea { spec: spec } }
+
+fn pz_seconds(from: u64, now: u64) -> f64 { if now > from { (now - from).to_f64() / 1e9f64 } else { 0.0f64 } }
+
+/// `over` points beyond an edge, as a hand feels it in a room of `room` points.
+fn rubber_band(over: f64, room: f64) -> f64 {
+    if over == 0.0f64 || !(room > 0.0f64) { return 0.0f64 }
+    let o = std.f64.abs(over)
+    let shown = room * (1.0f64 - 1.0f64 / (o * RUBBER / room + 1.0f64))
+    if over < 0.0f64 { -shown } else { shown }
+}
+
+fn PanZoomArea.fit_scale(a: PanZoomArea, fill: bool) -> f64 {
+    let cw = a.spec.content[0].to_f64()
+    let ch = a.spec.content[1].to_f64()
+    let pad = if fill { 0.0f64 } else { 2.0f64 * a.spec.padding.to_f64() }
+    let w = std.f64.max(a.port[0].to_f64() - pad, 1.0f64)
+    let h = std.f64.max(a.port[1].to_f64() - pad, 1.0f64)
+    if !(cw > 0.0f64) || !(ch > 0.0f64) { return 1.0f64 }
+    if fill { std.f64.max(w / cw, h / ch) } else { std.f64.min(std.f64.min(w / cw, h / ch), a.spec.fit_max.to_f64()) }
+}
+
+/// The least and the greatest scale. A fit can always be reached.
+fn PanZoomArea.scales(a: PanZoomArea) -> (f64, f64) {
+    let f = a.fit_scale(false)
+    (std.f64.min(a.spec.min.to_f64(), f), std.f64.max(a.spec.max.to_f64(), f))
+}
+
+/// Where the offset of an axis may be at scale `s`.
+fn PanZoomArea.range(a: PanZoomArea, axis: u64, s: f64) -> (f64, f64) {
+    let size = a.spec.content[axis].to_f64() * s
+    let port = a.port[axis].to_f64()
+    match a.spec.edge {
+        .Free => {
+            let keep = std.f64.min(KEEP_SEEN, std.f64.min(size, port) / 2.0f64)
+            (keep - size, port - keep)
+        },
+        .Fitted => {
+            let pad = a.spec.padding.to_f64()
+            if size + 2.0f64 * pad <= port { ((port - size) / 2.0f64, (port - size) / 2.0f64) } else { (port - pad - size, pad) }
+        },
+    }
+}
+
+fn PanZoomArea.held_in(a: PanZoomArea, v: PzView) -> PzView {
+    let (lo, hi) = a.scales()
+    let s = std.f64.clamp(v.s, lo, hi)
+    let (x0, x1) = a.range(0u64, s)
+    let (y0, y1) = a.range(1u64, s)
+    PzView { s: s, x: std.f64.clamp(v.x, x0, x1), y: std.f64.clamp(v.y, y0, y1) }
+}
+
+/// `v` scaled to `s` with the content under the viewport point `p` kept there.
+fn pz_about(v: PzView, s: f64, p: [f64; 2]) -> PzView {
+    let k = s / v.s
+    PzView { s: s, x: p[0] - k * (p[0] - v.x), y: p[1] - k * (p[1] - v.y) }
+}
+
+fn PanZoomArea.centred(a: PanZoomArea, s: f64) -> PzView {
+    PzView { s: s, x: (a.port[0].to_f64() - a.spec.content[0].to_f64() * s) / 2.0f64, y: (a.port[1].to_f64() - a.spec.content[1].to_f64() * s) / 2.0f64 }
+}
+
+fn PanZoomArea.start_view(a: PanZoomArea, how: PanZoomStart) -> PzView {
+    let v = match how {
+        .Fit => a.centred(a.fit_scale(false)),
+        .Fill => a.centred(a.fit_scale(true)),
+        .Actual => {
+            // The beginning of a content larger than the viewport.
+            let c = a.centred(1.0f64)
+            let pad = a.spec.padding.to_f64()
+            PzView { s: 1.0f64, x: std.f64.max(c.x, pad), y: std.f64.max(c.y, pad) }
+        },
+    }
+    a.held_in(v)
+}
+
+fn PanZoomArea.middle(a: PanZoomArea) -> [f64; 2] { [a.port[0].to_f64() / 2.0f64, a.port[1].to_f64() / 2.0f64] }
+
+pub fn PanZoomArea.now(a: PanZoomArea) -> PanZoomNow {
+    let (lo, hi) = a.scales()
+    // Where a flight ends counts for the buttons, so a second click of one goes on from there.
+    let goal = if a.phase == .Flight { a.to.s } else { a.at.s }
+    PanZoomNow {
+        scale: a.at.s.to_f32(), x: a.at.x.to_f32(), y: a.at.y.to_f32(), fitted: (a.fit ?? .Actual) == .Fit, moving: a.phase != .Still,
+        at_min: goal <= lo * 1.0005f64, at_max: goal >= hi * 0.9995f64, view_w: a.port[0], view_h: a.port[1],
+    }
+}
+
+/// There is somewhere to go: the content is larger than the viewport, or may be put anywhere.
+pub fn PanZoomArea.can_move(a: PanZoomArea) -> bool {
+    let (x0, x1) = a.range(0u64, a.at.s)
+    let (y0, y1) = a.range(1u64, a.at.s)
+    x1 - x0 > 0.5f64 || y1 - y0 > 0.5f64
+}
+
+/// Stops a glide where it is.
+pub fn PanZoomArea.stop(mut a: PanZoomArea, now: u64, still: bool, px: f64) {
+    if a.phase != .Loose { return }
+    a.grab(now)
+    a.release(now, false, still, px)
+}
+
+pub fn PanZoomArea.is_still(a: PanZoomArea) -> bool { a.phase == .Still }
+
+fn PanZoomArea.place(mut a: PanZoomArea, v: PzView) {
+    a.raw = v
+    a.at = v
+}
+
+/// The view is where it stays: letters are drawn at this very size, on whole pixels of a display with `px` pixels a point.
+fn PanZoomArea.settle(mut a: PanZoomArea, px: f64) {
+    a.phase = .Still
+    a.v = [0.0f64, 0.0f64]
+    a.phaseless = false
+    let safe_px = if px > 0.0f64 && std.f64.is_finite(px) { px } else { 1.0f64 }
+    let s = std.f64.max(std.f64.round(a.at.s * SCALE_STEPS) / SCALE_STEPS, 1.0f64 / SCALE_STEPS)
+    let v = pz_about(a.at, s, a.middle())
+    a.place(PzView { s: s, x: std.f64.round(v.x * safe_px) / safe_px, y: std.f64.round(v.y * safe_px) / safe_px })
+}
+
+/// Tells the area its viewport and what it holds. The first time it takes its start view; a fitted one fits again; otherwise the content in the
+/// middle stays in the middle.
+pub fn PanZoomArea.lay(mut a: PanZoomArea, port: [f32; 2], spec: PanZoomSpec, px: f64) {
+    let same = a.laid && a.port == port && a.spec == spec
+    if same || !(port[0] > 0.0f32) || !(port[1] > 0.0f32) { return }
+    let was = a.middle()
+    let grown = a.port != port
+    a.port = port
+    a.spec = spec
+    if !a.laid {
+        a.laid = true
+        a.fit = if spec.start == .Actual { .None } else { .Some(spec.start) }
+        a.place(a.start_view(spec.start))
+        a.settle(px)
+        return
+    }
+    if a.phase == .Hand { return }
+    if a.fit is .Some(how) {
+        a.place(a.start_view(how))
+    } else {
+        let mid = a.middle()
+        let v = if a.phase == .Flight { a.to } else { a.at }
+        if grown { v = PzView { s: v.s, x: v.x + mid[0] - was[0], y: v.y + mid[1] - was[1] } }
+        a.place(a.held_in(v))
+    }
+    a.settle(px)
+}
+
+/// Starts from a view the app kept, before the first `lay`.
+pub fn PanZoomArea.restore(mut a: PanZoomArea, n: PanZoomNow, port: [f32; 2], px: f64) {
+    if !(n.scale > 0.0f32) || !(port[0] > 0.0f32) || !(port[1] > 0.0f32) || n.fitted { return }
+    a.laid = true
+    a.fit = .None
+    a.port = [if n.view_w > 0.0f32 { n.view_w } else { port[0] }, if n.view_h > 0.0f32 { n.view_h } else { port[1] }]
+    a.place(PzView { s: n.scale.to_f64(), x: n.x.to_f64(), y: n.y.to_f64() })
+    if a.port == port { a.place(a.held_in(a.at)) }
+    a.settle(px)
+}
+
+fn PanZoomArea.fly(mut a: PanZoomArea, to: PzView, now: u64, dur: u64, still: bool, px: f64) {
+    if still {
+        a.place(to)
+        a.settle(px)
+        return
+    }
+    a.from = a.at
+    a.to = to
+    a.t0 = now
+    a.dur = dur
+    a.phase = .Flight
+}
+
+pub fn PanZoomArea.run(mut a: PanZoomArea, what: PanZoomDo, now: u64, still: bool, px: f64) {
+    if !a.laid { return }
+    let (lo, hi) = a.scales()
+    // A step goes on from where the last one ends.
+    let base = if a.phase == .Flight { a.to } else { a.at }
+    a.fit = .None
+    let to = match what {
+        .Fit => {
+            a.fit = .Some(.Fit)
+            a.start_view(.Fit)
+        },
+        .Fill => {
+            a.fit = .Some(.Fill)
+            a.start_view(.Fill)
+        },
+        .Actual => pz_about(base, 1.0f64, a.middle()),
+        .By(f) => if f > 0.0f32 && f.is_finite() { pz_about(base, std.f64.clamp(base.s * f.to_f64(), lo, hi), a.middle()) } else { base },
+        .To(s) => if s > 0.0f32 && s.is_finite() { pz_about(base, std.f64.clamp(s.to_f64(), lo, hi), a.middle()) } else { base },
+        .Rect(r) => if r[2] > 0.0f32 && r[3] > 0.0f32 {
+            let pad = 2.0f64 * a.spec.padding.to_f64()
+            let s = std.f64.clamp(std.f64.min(
+                std.f64.max(a.port[0].to_f64() - pad, 1.0f64) / r[2].to_f64(), std.f64.max(a.port[1].to_f64() - pad, 1.0f64) / r[3].to_f64(),
+            ), lo, hi)
+            let m = a.middle()
+            PzView { s: s, x: m[0] - (r[0].to_f64() + r[2].to_f64() / 2.0f64) * s, y: m[1] - (r[1].to_f64() + r[3].to_f64() / 2.0f64) * s }
+        } else { base },
+        .Center(p) => {
+            let m = a.middle()
+            PzView { s: base.s, x: m[0] - p[0].to_f64() * base.s, y: m[1] - p[1].to_f64() * base.s }
+        },
+        .Set(v) => {
+            if v[0] > 0.0f32 && v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                a.place(a.held_in(PzView { s: v[0].to_f64(), x: v[1].to_f64(), y: v[2].to_f64() }))
+                a.settle(px)
+            }
+            return
+        },
+    }
+    a.fly(a.held_in(to), now, FLIGHT_NS, still, px)
+}
+
+/// A double click at the viewport point `p`.
+pub fn PanZoomArea.toggle(mut a: PanZoomArea, p: [f32; 2], now: u64, still: bool, px: f64) {
+    if !a.laid { return }
+    let fitted = a.start_view(.Fit)
+    let at_fit = a.fit.is_some() || std.f64.abs(a.at.s / fitted.s - 1.0f64) < 0.01f64
+    if !at_fit {
+        a.run(.Fit, now, still, px)
+        return
+    }
+    a.fit = .None
+    // The real size, unless the fit is about that already.
+    let s = if fitted.s < 0.8f64 { 1.0f64 } else { fitted.s * 2.0f64 }
+    a.fly(a.held_in(pz_about(a.at, s, [p[0].to_f64(), p[1].to_f64()])), now, FLIGHT_NS, still, px)
+}
+
+/// A hand takes hold: what moved stops where it is.
+pub fn PanZoomArea.grab(mut a: PanZoomArea, now: u64) {
+    if a.phase == .Hand { return }
+    a.phase = .Hand
+    a.raw = a.at
+    a.v = [0.0f64, 0.0f64]
+    a.hand_ns = now
+    a.pend = [0.0f64, 0.0f64]
+    a.fresh = true
+    a.phaseless = false
+    a.mute = false
+}
+
+/// What is drawn for `raw`: beyond an edge it gives way.
+fn PanZoomArea.show_raw(mut a: PanZoomArea, still: bool) {
+    let h = a.held_in(a.raw)
+    if still {
+        a.place(h)
+        return
+    }
+    let w = a.port[0].to_f64()
+    let t = a.port[1].to_f64()
+    a.at = PzView { s: a.raw.s, x: h.x + rubber_band(a.raw.x - h.x, w), y: h.y + rubber_band(a.raw.y - h.y, t) }
+}
+
+/// Moves by viewport points under a hand.
+pub fn PanZoomArea.pan(mut a: PanZoomArea, d: [f32; 2], now: u64, still: bool) {
+    if !d[0].is_finite() || !d[1].is_finite() { return }
+    a.grab(now)
+    let dt = pz_seconds(a.hand_ns, now)
+    for i in 0u64..2u64 {
+        if !a.fresh || dt > 0.0f64 { a.pend[i] += d[i].to_f64() }
+        if !(dt > 0.0f64) { continue }
+        let raw_v = a.pend[i] / dt
+        if std.f64.is_finite(raw_v) {
+            let v = std.f64.clamp(raw_v, -MOMENTUM_MAX_SPEED, MOMENTUM_MAX_SPEED)
+            // Mostly the last moves count.
+            a.v[i] = if a.fresh { v } else { a.v[i] * 0.3f64 + v * 0.7f64 }
+        }
+        a.pend[i] = 0.0f64
+    }
+    if dt > 0.0f64 { a.fresh = false }
+    a.hand_ns = now
+    if d[0] != 0.0f32 || d[1] != 0.0f32 { a.fit = .None }
+    a.raw = PzView { s: a.raw.s, x: a.raw.x + d[0].to_f64(), y: a.raw.y + d[1].to_f64() }
+    a.show_raw(still)
+}
+
+/// Scales under a hand about the viewport point `p`. The scale gives way beyond its limits; the edges hold at once.
+pub fn PanZoomArea.pinch(mut a: PanZoomArea, factor: f32, p: [f32; 2], now: u64, still: bool) {
+    if !(factor > 0.0f32) || !factor.is_finite() { return }
+    a.grab(now)
+    a.hand_ns = now
+    a.v = [0.0f64, 0.0f64]
+    a.fit = .None
+    a.anchor = [p[0].to_f64(), p[1].to_f64()]
+    let (lo, hi) = a.scales()
+    let s = std.f64.clamp(a.raw.s * factor.to_f64(), lo / 4.0f64, hi * 4.0f64)
+    let inside = std.f64.clamp(s, lo, hi)
+    let v = pz_about(a.at, inside, a.anchor)
+    let h = a.held_in(v)
+    let bend = std.f64.ln(RUBBER_SCALE)
+    let shown = if still { inside } else { inside * std.f64.exp(rubber_band(std.f64.ln(s / inside), bend)) }
+    a.at = pz_about(h, shown, a.anchor)
+    a.raw = PzView { s: s, x: a.at.x, y: a.at.y }
+}
+
+/// A notch of a wheel: a short flight that later notches add to. `factor` 1 moves only.
+pub fn PanZoomArea.notch(mut a: PanZoomArea, d: [f32; 2], factor: f32, p: [f32; 2], now: u64, still: bool, px: f64) {
+    if !a.laid || !d[0].is_finite() || !d[1].is_finite() || !factor.is_finite() || !(factor > 0.0f32) || !p[0].is_finite() || !p[1].is_finite() { return }
+    let base = if a.phase == .Flight { a.to } else { a.at }
+    let (lo, hi) = a.scales()
+    a.fit = .None
+    let v = pz_about(base, std.f64.clamp(base.s * factor.to_f64(), lo, hi), [p[0].to_f64(), p[1].to_f64()])
+    a.fly(a.held_in(PzView { s: v.s, x: v.x + d[0].to_f64(), y: v.y + d[1].to_f64() }), now, NOTCH_NS, still, px)
+}
+
+/// The gesture has no end phase: `step` lets go of it when it is idle.
+pub fn PanZoomArea.mark_phaseless(mut a: PanZoomArea) { a.phaseless = true }
+
+/// The hand lets go. `throws`: its speed carries on (a trackpad sends its own momentum instead).
+pub fn PanZoomArea.release(mut a: PanZoomArea, now: u64, throws: bool, still: bool, px: f64) {
+    if a.phase != .Hand { return }
+    let h = a.held_in(a.raw)
+    if h.s != a.raw.s {
+        let back = pz_about(a.at, h.s, a.anchor)
+        a.fly(a.held_in(back), now, FLIGHT_NS, still, px)
+        return
+    }
+    let fresh = throws && !still && now >= a.hand_ns && now - a.hand_ns <= THROW_FRESH_NS
+    let speed = std.f64.sqrt(a.v[0] * a.v[0] + a.v[1] * a.v[1])
+    let v = if fresh && speed >= THROW_MIN { a.v } else { [0.0f64, 0.0f64] }
+    if still {
+        a.place(h)
+        a.settle(px)
+        return
+    }
+    a.ax = axis_run(a.at.x, h.x, v[0], now)
+    a.ay = axis_run(a.at.y, h.y, v[1], now)
+    a.phase = if a.ax.kind == .Rest && a.ay.kind == .Rest { .Still } else { .Loose }
+    if a.phase == .Still { a.settle(px) }
+}
+
+fn axis_run(at: f64, held: f64, v: f64, now: u64) -> AxisRun {
+    if at != held { return AxisRun { kind: .Spring, from: at, v: v, to: held, t0: now } }
+    if v == 0.0f64 { return AxisRun { kind: .Rest, from: at, v: 0.0f64, to: at, t0: now } }
+    AxisRun { kind: .Glide, from: at, v: v, to: at, t0: now }
+}
+
+/// Moves an axis on. Returns where it is.
+fn AxisRun.step(mut r: AxisRun, now: u64, lo: f64, hi: f64) -> f64 {
+    let t = pz_seconds(r.t0, now)
+    match r.kind {
+        .Rest => r.from,
+        .Glide => {
+            let fade = std.f64.exp(-t / GLIDE_TAU_S)
+            let x = r.from + r.v * GLIDE_TAU_S * (1.0f64 - fade)
+            let v = r.v * fade
+            if !std.f64.is_finite(x) || !std.f64.is_finite(v) || r.v == 0.0f64 {
+                r.kind = .Rest
+                r.from = std.f64.clamp(if std.f64.is_finite(r.from) { r.from } else { lo }, lo, hi)
+                r.v = 0.0f64
+                return r.from
+            }
+            if x < lo || x > hi {
+                // What is left of the speed goes into the bounce, from the moment the edge was met.
+                let edge = std.f64.clamp(x, lo, hi)
+                let gone = std.f64.clamp((edge - r.from) / (r.v * GLIDE_TAU_S), 0.0f64, 0.999f64)
+                let back_ns = -std.f64.ln(1.0f64 - gone) * GLIDE_TAU_S * 1e9f64
+                let delta_ns = if std.f64.is_finite(back_ns) && back_ns > 0.0f64 { back_ns.to_u64() } else { 0u64 }
+                let hit = r.t0 + delta_ns
+                r.v = r.v * (1.0f64 - gone)
+                r.kind = .Spring
+                r.from = edge
+                r.to = edge
+                r.t0 = std.num.min(hit, now)
+                return r.step(now, lo, hi)
+            }
+            if std.f64.abs(v) < GLIDE_STOP {
+                r.kind = .Rest
+                r.from = x
+            }
+            x
+        },
+        .Spring => {
+            let o = r.from - r.to
+            let away = (o + (r.v + SPRING_W * o) * t) * std.f64.exp(-SPRING_W * t)
+            if !std.f64.is_finite(away) {
+                r.kind = .Rest
+                r.from = r.to
+                r.v = 0.0f64
+                return r.to
+            }
+            let v = std.f64.abs(away)
+            if v < 0.25f64 && t > 0.1f64 {
+                r.kind = .Rest
+                r.from = r.to
+                return r.to
+            }
+            r.to + away
+        },
+    }
+}
+
+/// Brings the area to the time `now`. True while it moves by itself or a gesture without an end may still go on.
+pub fn PanZoomArea.step(mut a: PanZoomArea, now: u64, still: bool, px: f64) -> bool {
+    match a.phase {
+        .Still => false,
+        .Hand => {
+            if !a.phaseless { return false }
+            if now >= a.hand_ns && now - a.hand_ns >= HAND_IDLE_NS { a.release(now, false, still, px) }
+            a.phase != .Still
+        },
+        .Loose => {
+            let (x0, x1) = a.range(0u64, a.at.s)
+            let (y0, y1) = a.range(1u64, a.at.s)
+            let x = a.ax.step(now, x0, x1)
+            let y = a.ay.step(now, y0, y1)
+            a.place(PzView { s: a.at.s, x: x, y: y })
+            if a.ax.kind == .Rest && a.ay.kind == .Rest { a.settle(px) }
+            a.phase != .Still
+        },
+        .Flight => {
+            let t = if a.dur == 0u64 { 1.0f64 } else { std.f64.min(pz_seconds(a.t0, now) * 1e9f64 / a.dur.to_f64(), 1.0f64) }
+            if t >= 1.0f64 || still {
+                let to = a.to
+                a.place(to)
+                a.settle(px)
+                return false
+            }
+            let left = 1.0f64 - t
+            let e = 1.0f64 - left * left * left
+            let s = a.from.s * std.f64.exp(std.f64.ln(a.to.s / a.from.s) * e)
+            // The offset goes with the scale, so one point stands still through the whole flight.
+            let k = if std.f64.abs(a.to.s / a.from.s - 1.0f64) > 1e-4f64 { (s - a.from.s) / (a.to.s - a.from.s) } else { e }
+            a.place(PzView { s: s, x: a.from.x + (a.to.x - a.from.x) * k, y: a.from.y + (a.to.y - a.from.y) * k })
+            true
+        },
+    }
+}
+
+/// A step of a wheel or of two fingers. `zooms`: Command is held. Phases as `wheel_phase_of` gives them.
+pub fn PanZoomArea.wheel(
+    mut a: PanZoomArea, d: [f32; 2], zooms: bool, precise: bool, phase: ScrollPhase, momentum: ScrollPhase, p: [f32; 2], now: u64, still: bool, px: f64,
+) {
+    if !d[0].is_finite() || !d[1].is_finite() || !p[0].is_finite() || !p[1].is_finite() { return }
+    let factor = if zooms { panzoom_wheel_factor(d[1], false) } else { 1.0f32 }
+    let move_by: [f32; 2] = if zooms { [0.0f32, 0.0f32] } else { [-d[0], -d[1]] }
+    if !precise {
+        // One notch is one step, however fast the wheel says it turns.
+        a.notch(move_by, std.f32.clamp(factor, 1.0f32 / PAN_ZOOM_STEP, PAN_ZOOM_STEP), p, now, still, px)
+        return
+    }
+    if phase == .Began || phase == .MayBegin {
+        a.grab(now)
+        a.mute = false
+    }
+    if momentum != .None {
+        // A zoom does not coast, and neither does what has met an edge.
+        if zooms || a.mute { return }
+        if momentum == .Ended || momentum == .Cancelled {
+            a.release(now, false, still, px)
+            return
+        }
+        a.pan(move_by, now, still)
+        let h = a.held_in(a.raw)
+        if h.x != a.raw.x || h.y != a.raw.y {
+            a.release(now, false, still, px)
+            a.mute = true
+        }
+        return
+    }
+    if d[0] != 0.0f32 || d[1] != 0.0f32 {
+        if zooms { a.pinch(factor, p, now, still) } else { a.pan(move_by, now, still) }
+    }
+    if phase == .Ended || phase == .Cancelled {
+        a.release(now, false, still, px)
+    } else if phase == .None && a.phase == .Hand {
+        a.mark_phaseless()
+    }
+}

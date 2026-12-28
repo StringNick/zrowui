@@ -1,0 +1,818 @@
+namespace zrowui_core_wire
+
+pub const REQ_MAX_OUTSTANDING: u64 = 64u64
+pub const REQ_MAX_ARGS_BYTES: u64 = 65536u64
+pub const REQ_MAX_PAYLOAD_BYTES: u64 = 16777216u64
+pub const REQ_MAX_REQUEST_BYTES: u64 = 33554432u64
+pub const REQ_MAX_RESULT_BYTES: u64 = 16777232u64
+pub const REQ_MAX_RESULT_BYTES_TOTAL: u64 = 33554464u64
+pub const REQ_MAX_SERVICES: u64 = 32u64
+
+pub const REQ_FLAG_NO_RESULT: u32 = 1u32
+pub const REQ_FLAG_MASK: u32 = 1u32
+pub const REQ_TAKE_DISCARD: u32 = 1u32
+
+/// 24-byte completion record returned by `Requests.poll` (`zrowui_platform_poll`).
+@repr(C)
+@derive(Copy, Eq, Show, Default)
+pub struct RequestCompletion {
+    pub id: u64
+    pub status: i32
+    pub service: u16
+    pub op: u16
+    pub result_len: u32
+    pub reserved: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum RequestEnqueueError {
+    InvalidArg,
+    Limit,
+    Shutdown,
+    OutOfMemory,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CancelOutcome {
+    Canceled,
+    Requested,
+    Finished,
+    Unknown,
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct TakeResult {
+    pub status: i32
+    pub len: u32
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct ResultWindow {
+    pub registration: u64
+    pub index: u32
+    pub generation: u32
+}
+
+/// Owned snapshot passed to `RequestHandler.start` outside the requests lock.
+pub struct RequestView {
+    pub id: u64
+    pub service: u16
+    pub op: u16
+    pub flags: u32
+    pub args: Vec<u8>
+    pub payload: Vec<u8>
+}
+
+/// Service dispatcher trait (replaces Zig `Handler` vtable pointer array).
+pub trait RequestHandler {
+    fn has_service(h: Self, service: u16) -> bool
+    fn start(mut h: Self, r: Requests, view: RequestView) -> i32
+    fn cancel(mut h: Self, r: Requests, id: u64)
+}
+
+@derive(Copy, Eq, Show)
+enum ReqState {
+    Free,
+    Reserved,
+    Queued,
+    InProgress,
+    Completed,
+    Taking,
+}
+
+struct ReqSlot {
+    state: ReqState
+    result_window: Option<ResultWindow>
+    result_invalidated: bool
+    id: u64
+    service: u16
+    op: u16
+    flags: u32
+    status: i32
+    cancel_requested: bool
+    cancel_notified: bool
+    parked: bool
+    reported: bool
+    args_len: u32
+    request: Vec<u8>
+    result: Vec<u8>
+}
+
+fn ReqSlot.empty() -> ReqSlot {
+    ReqSlot {
+        state: .Free,
+        result_window: .None,
+        result_invalidated: false,
+        id: 0u64,
+        service: 0u16,
+        op: 0u16,
+        flags: 0u32,
+        status: 0i32,
+        cancel_requested: false,
+        cancel_notified: false,
+        parked: false,
+        reported: false,
+        args_len: 0u32,
+        request: [],
+        result: [],
+    }
+}
+
+struct RequestsInner {
+    slots: Vec<ReqSlot>
+    next_id: u64
+    request_bytes: u64
+    result_bytes: u64
+    result_cap: u64
+    keep_results: bool
+    closed: bool
+    ready_announced: bool
+    queue: Vec<u8>
+    queue_head: u64
+    done: Vec<u8>
+    done_head: u64
+}
+
+/// Thread-safe platform request table (64 slots, bounded request/result bytes).
+/// Uses `std.sync.Mutex` directly (no C-callback lock vtable) and atomic signal flags
+/// (`take_wake_main`, `take_ready`, `take_consumed`) to avoid re-entrant hook deadlocks.
+pub linear struct Requests {
+    priv wake_main_a: std.sync.Atomic<bool>
+    priv ready_a: std.sync.Atomic<bool>
+    priv consumed_a: std.sync.Atomic<bool>
+    priv inner: std.sync.Mutex<RequestsInner>
+}
+
+pub fn Requests.new() -> Requests {
+    let slots: Vec<ReqSlot> = Vec.with_capacity(REQ_MAX_OUTSTANDING)
+    for _i in 0u64..REQ_MAX_OUTSTANDING {
+        slots.push(ReqSlot.empty())
+    }
+    Requests {
+        wake_main_a: std.sync.Atomic.new(false),
+        ready_a: std.sync.Atomic.new(false),
+        consumed_a: std.sync.Atomic.new(false),
+        inner: std.sync.Mutex.new(RequestsInner {
+            slots: move slots,
+            next_id: 1u64,
+            request_bytes: 0u64,
+            result_bytes: 0u64,
+            result_cap: REQ_MAX_RESULT_BYTES,
+            keep_results: false,
+            closed: false,
+            ready_announced: false,
+            queue: [],
+            queue_head: 0u64,
+            done: [],
+            done_head: 0u64,
+        }),
+    }
+}
+
+pub fn Requests.close(move r: Requests) {
+    let Requests { wake_main_a: _, ready_a: _, consumed_a: _, inner } = move r
+    let _ = std.sync.Mutex.into_inner(move inner)
+}
+
+pub fn Requests.take_wake_main(r: Requests) -> bool {
+    r.wake_main_a.swap(false, .AcqRel)
+}
+
+pub fn Requests.take_ready(r: Requests) -> bool {
+    r.ready_a.swap(false, .AcqRel)
+}
+
+pub fn Requests.take_consumed(r: Requests) -> bool {
+    r.consumed_a.swap(false, .AcqRel)
+}
+
+pub fn Requests.set_keep_results(r: Requests, keep: bool) {
+    r.inner.with { mut st =>
+        st.keep_results = keep
+    }
+}
+
+pub fn Requests.set_result_cap(r: Requests, cap: u64) {
+    r.inner.with { mut st =>
+        st.result_cap = cap
+    }
+}
+
+fn req_drop_request(mut st: RequestsInner, idx: u64) {
+    let len = st.slots[idx].request.len()
+    st.request_bytes -= len
+    st.slots[idx].request.clear()
+    st.slots[idx].args_len = 0u32
+}
+
+fn req_drop_result(mut st: RequestsInner, idx: u64) {
+    let len = st.slots[idx].result.len()
+    st.result_bytes -= len
+    st.slots[idx].result.clear()
+}
+
+fn req_release(mut st: RequestsInner, idx: u64) {
+    req_drop_request(mut st, idx)
+    req_drop_result(mut st, idx)
+    st.slots[idx] = ReqSlot.empty()
+}
+
+fn req_find(st: RequestsInner, id: u64) -> Option<u64> {
+    if id == 0u64 {
+        return .None
+    }
+    for i in 0u64..REQ_MAX_OUTSTANDING {
+        let s = st.slots[i].state
+        if s != .Free && s != .Reserved && st.slots[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn req_finish(mut st: RequestsInner, idx: u64, status: i32) -> bool {
+    req_drop_request(mut st, idx)
+    st.slots[idx].status = status
+    st.slots[idx].state = .Completed
+    st.slots[idx].reported = false
+    st.done.push(idx.to_u8())
+    if st.ready_announced {
+        false
+    } else {
+        st.ready_announced = true
+        true
+    }
+}
+
+fn req_queue_pop(mut st: RequestsInner) -> Option<u64> {
+    if st.queue_head >= st.queue.len() {
+        st.queue.clear()
+        st.queue_head = 0u64
+        return .None
+    }
+    let idx = st.queue[st.queue_head].to_u64()
+    st.queue_head += 1u64
+    if st.queue_head >= st.queue.len() {
+        st.queue.clear()
+        st.queue_head = 0u64
+    }
+    .Some(idx)
+}
+
+fn req_queue_remove(mut st: RequestsInner, target: u8) {
+    let kept: Vec<u8> = []
+    for i in st.queue_head..st.queue.len() {
+        if st.queue[i] != target {
+            kept.push(st.queue[i])
+        }
+    }
+    st.queue = move kept
+    st.queue_head = 0u64
+}
+
+fn req_done_pop(mut st: RequestsInner) -> Option<u64> {
+    if st.done_head >= st.done.len() {
+        st.done.clear()
+        st.done_head = 0u64
+        return .None
+    }
+    let idx = st.done[st.done_head].to_u64()
+    st.done_head += 1u64
+    if st.done_head >= st.done.len() {
+        st.done.clear()
+        st.done_head = 0u64
+    }
+    .Some(idx)
+}
+
+fn req_done_len(st: RequestsInner) -> u64 {
+    st.done.len() - st.done_head
+}
+
+fn req_count_parked(st: RequestsInner) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..REQ_MAX_OUTSTANDING {
+        if st.slots[i].state == .InProgress && st.slots[i].parked && !st.slots[i].cancel_requested {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Any thread. Validates bounds, copies `args` then `payload` outside the lock, returns request id.
+pub fn Requests.enqueue(
+    r: Requests,
+    service: u32,
+    op: u32,
+    flags: u32,
+    args: [u8],
+    payload: [u8],
+) -> u64 fails { RequestEnqueueError } {
+    if service == 0u32 || service > std.u16.MAX.to_u32() || op > std.u16.MAX.to_u32() {
+        fail .InvalidArg
+    }
+    if (flags | REQ_FLAG_MASK) != REQ_FLAG_MASK {
+        fail .InvalidArg
+    }
+    if args.len() > REQ_MAX_ARGS_BYTES || payload.len() > REQ_MAX_PAYLOAD_BYTES {
+        fail .Limit
+    }
+    let total = args.len() + payload.len()
+    let slot_res = r.inner.with { mut st =>
+        if st.closed {
+            return Result.Err(RequestEnqueueError.Shutdown)
+        }
+        let free_idx: Option<u64> = .None
+        for i in 0u64..REQ_MAX_OUTSTANDING {
+            if st.slots[i].state == .Free {
+                free_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = free_idx else { return Result.Err(RequestEnqueueError.Limit) }
+        if total > REQ_MAX_REQUEST_BYTES || st.request_bytes > REQ_MAX_REQUEST_BYTES - total {
+            return Result.Err(RequestEnqueueError.Limit)
+        }
+        st.slots[idx].state = .Reserved
+        st.request_bytes += total
+        Result.Ok(idx)
+    }
+    let idx = match slot_res {
+        .Ok(i) => i,
+        .Err(err) => fail err,
+    }
+    let copy_buf = std.bytes.Bytes.with_capacity(total)
+    if !args.is_empty() {
+        copy_buf.push_bytes(args)
+    }
+    if !payload.is_empty() {
+        copy_buf.push_bytes(payload)
+    }
+    let copy = std.bytes.Bytes.into_vec(move copy_buf)
+    let commit_res = r.inner.with { mut st =>
+        if st.closed {
+            st.slots[idx].state = .Free
+            st.request_bytes -= total
+            return Result.Err(RequestEnqueueError.Shutdown)
+        }
+        let id = st.next_id
+        st.next_id += 1u64
+        st.slots[idx] = ReqSlot {
+            state: .Queued,
+            result_window: .None,
+            result_invalidated: false,
+            id: id,
+            service: service.to_u16(),
+            op: op.to_u16(),
+            flags: flags,
+            status: 0i32,
+            cancel_requested: false,
+            cancel_notified: false,
+            parked: false,
+            reported: false,
+            args_len: args.len().to_u32(),
+            request: move copy,
+            result: [],
+        }
+        st.queue.push(idx.to_u8())
+        Result.Ok(id)
+    }
+    match commit_res {
+        .Ok(id) => {
+            r.wake_main_a.store(true, .Release)
+            id
+        },
+        .Err(err) => fail err,
+    }
+}
+
+/// Any thread. Cancels a queued request immediately or marks an in-progress one for notification.
+pub fn Requests.cancel(r: Requests, id: u64) -> CancelOutcome {
+    let (outcome, sig_wake, sig_ready) = r.inner.with { mut st =>
+        if id == 0u64 || id >= st.next_id {
+            return (CancelOutcome.Unknown, false, false)
+        }
+        let .Some(idx) = req_find(st, id) else {
+            return (CancelOutcome.Finished, false, false)
+        }
+        match st.slots[idx].state {
+            .Queued => {
+                req_queue_remove(mut st, idx.to_u8())
+                let announce = req_finish(mut st, idx, STATUS_CANCELED.raw)
+                (CancelOutcome.Canceled, false, announce)
+            },
+            .InProgress => {
+                st.slots[idx].cancel_requested = true
+                (CancelOutcome.Requested, true, false)
+            },
+            .Completed => (CancelOutcome.Finished, false, false),
+            .Taking => (CancelOutcome.Finished, false, false),
+            .Free => (CancelOutcome.Unknown, false, false),
+            .Reserved => (CancelOutcome.Unknown, false, false),
+        }
+    }
+    if sig_wake {
+        r.wake_main_a.store(true, .Release)
+    }
+    if sig_ready {
+        r.ready_a.store(true, .Release)
+    }
+    outcome
+}
+
+fn req_complete_with(
+    r: Requests,
+    id: u64,
+    status: i32,
+    result: [u8],
+    total_pressure: i32,
+) -> (i32, i32) {
+    let (pre_err, final_status, reserved) = r.inner.with { mut st =>
+        let .Some(idx) = req_find(st, id) else {
+            let code = if st.closed { STATUS_SHUTDOWN.raw } else { STATUS_INVALID_ARG.raw }
+            return (Option.Some(code), status, false)
+        }
+        if st.slots[idx].state != .InProgress {
+            let code = if st.closed { STATUS_SHUTDOWN.raw } else { STATUS_INVALID_ARG.raw }
+            return (Option.Some(code), status, false)
+        }
+        let wants = !result.is_empty() && !(status == STATUS_OK.raw && (st.slots[idx].flags & REQ_FLAG_NO_RESULT) != 0u32)
+        let fin = status
+        if wants {
+            if result.len() > st.result_cap {
+                fin = STATUS_LIMIT.raw
+            } else if st.result_bytes + result.len() > 2u64 * st.result_cap {
+                fin = total_pressure
+            } else {
+                st.result_bytes += result.len()
+            }
+        }
+        (Option.None, fin, wants && fin == status)
+    }
+    if pre_err is .Some(code) {
+        return (code, status)
+    }
+    let body: Vec<u8> = if reserved { Vec.with_capacity(result.len()) } else { [] }
+    if reserved {
+        for i in 0u64..result.len() {
+            body.push(result[i])
+        }
+    }
+    let (rc, announce) = r.inner.with { mut st =>
+        let found = req_find(st, id)
+        let .Some(idx) = found else {
+            if reserved {
+                st.result_bytes -= result.len()
+            }
+            return (STATUS_SHUTDOWN.raw, false)
+        }
+        if st.slots[idx].state != .InProgress || st.slots[idx].id != id {
+            if reserved {
+                st.result_bytes -= result.len()
+            }
+            return (STATUS_SHUTDOWN.raw, false)
+        }
+        st.slots[idx].result = move body
+        let ann = req_finish(mut st, idx, final_status)
+        (STATUS_OK.raw, ann)
+    }
+    if announce {
+        r.ready_a.store(true, .Release)
+    }
+    (rc, final_status)
+}
+
+pub fn Requests.complete(r: Requests, id: u64, status: i32, result: [u8]) -> i32 {
+    let (rc, _) = req_complete_with(r, id, status, result, STATUS_LIMIT.raw)
+    rc
+}
+
+pub fn Requests.complete_final(r: Requests, id: u64, status: i32, result: [u8]) -> (i32, i32) {
+    req_complete_with(r, id, status, result, STATUS_LIMIT.raw)
+}
+
+pub fn Requests.complete_backpressure(r: Requests, id: u64, status: i32, result: [u8]) -> i32 {
+    let (rc, _) = req_complete_with(r, id, status, result, STATUS_BUSY.raw)
+    rc
+}
+
+/// Owner thread. Notifies handlers of pending cancels, then starts every queued request outside the lock.
+pub fn Requests.dispatch<H: RequestHandler>(r: Requests, mut handler: H) -> u64 {
+    let cancel_ids: Vec<u64> = []
+    let cancel_svcs: Vec<u16> = []
+    r.inner.with { mut st =>
+        for i in 0u64..REQ_MAX_OUTSTANDING {
+            if st.slots[i].state == .InProgress && st.slots[i].cancel_requested && !st.slots[i].cancel_notified {
+                st.slots[i].cancel_notified = true
+                cancel_ids.push(st.slots[i].id)
+                cancel_svcs.push(st.slots[i].service)
+            }
+        }
+    }
+    for i in 0u64..cancel_ids.len() {
+        if RequestHandler.has_service(handler, cancel_svcs[i]) {
+            RequestHandler.cancel(mut handler, r, cancel_ids[i])
+        }
+    }
+    let started: u64 = 0u64
+    while started < REQ_MAX_OUTSTANDING {
+        let next_view = r.inner.with { mut st =>
+            let .Some(idx) = req_queue_pop(mut st) else {
+                return Option.None
+            }
+            st.slots[idx].state = .InProgress
+            let alen = st.slots[idx].args_len.to_u64()
+            let rlen = st.slots[idx].request.len()
+            let req_view = st.slots[idx].request.view_of()
+            let args_buf = std.bytes.Bytes.with_capacity(alen)
+            if alen > 0u64 {
+                args_buf.push_bytes(req_view[0u64..alen])
+            }
+            let args = std.bytes.Bytes.into_vec(move args_buf)
+            let payload_buf = std.bytes.Bytes.with_capacity(rlen - alen)
+            if rlen > alen {
+                payload_buf.push_bytes(req_view[alen..rlen])
+            }
+            let payload = std.bytes.Bytes.into_vec(move payload_buf)
+            .Some(RequestView {
+                id: st.slots[idx].id,
+                service: st.slots[idx].service,
+                op: st.slots[idx].op,
+                flags: st.slots[idx].flags,
+                args: move args,
+                payload: move payload,
+            })
+        }
+        let .Some(view) = next_view else { break }
+        let id = view.id
+        let svc = view.service
+        let status = if RequestHandler.has_service(handler, svc) {
+            RequestHandler.start(mut handler, r, view)
+        } else {
+            STATUS_UNAVAILABLE.raw
+        }
+        if status != STATUS_OK.raw {
+            let _ = r.complete(id, status, [])
+        }
+        started += 1u64
+    }
+    started
+}
+
+/// Any thread. Appends up to `max_out` completion records into `out`.
+pub fn Requests.poll(r: Requests, mut out: Vec<RequestCompletion>, max_out: u64) -> u64 {
+    let (n, released) = r.inner.with { mut st =>
+        let count: u64 = 0u64
+        let rel = false
+        while count < max_out {
+            let .Some(idx) = req_done_pop(mut st) else { break }
+            if st.slots[idx].result_invalidated {
+                req_drop_result(mut st, idx)
+                st.slots[idx].status = STATUS_STALE_HANDLE.raw
+            }
+            out.push(RequestCompletion {
+                id: st.slots[idx].id,
+                status: st.slots[idx].status,
+                service: st.slots[idx].service,
+                op: st.slots[idx].op,
+                result_len: st.slots[idx].result.len().to_u32(),
+                reserved: 0u32,
+            })
+            count += 1u64
+            if st.slots[idx].result.is_empty() {
+                req_release(mut st, idx)
+                rel = true
+            } else {
+                st.slots[idx].reported = true
+            }
+        }
+        if req_done_len(st) == 0u64 {
+            st.ready_announced = false
+        }
+        (count, rel)
+    }
+    if released {
+        r.consumed_a.store(true, .Release)
+    }
+    n
+}
+
+pub fn Requests.bind_result_window(r: Requests, id: u64, window: ResultWindow) {
+    r.inner.with { mut st =>
+        if req_find(st, id) is .Some(idx) {
+            if st.slots[idx].state == .InProgress {
+                st.slots[idx].result_window = .Some(window)
+            }
+        }
+    }
+}
+
+fn req_invalidate(r: Requests, registration: Option<u64>, slot_index: u32, generation: u32) {
+    r.inner.with { mut st =>
+        for i in 0u64..REQ_MAX_OUTSTANDING {
+            if st.slots[i].result_window is .Some(w) {
+                let reg_ok = if registration is .Some(reg) { reg == w.registration } else { true }
+                if w.index == slot_index && w.generation == generation && reg_ok {
+                    st.slots[i].result_invalidated = true
+                }
+            }
+        }
+    }
+}
+
+pub fn Requests.invalidate_window_results(r: Requests, slot_index: u32, generation: u32) {
+    req_invalidate(r, .None, slot_index, generation)
+}
+
+pub fn Requests.invalidate_registration_results(r: Requests, window: ResultWindow) {
+    req_invalidate(r, .Some(window.registration), window.index, window.generation)
+}
+
+pub fn Requests.result_pending(r: Requests, id: u64) -> bool {
+    r.inner.with { st =>
+        if req_find(st, id) is .Some(idx) {
+            st.slots[idx].state == .Taking || (st.slots[idx].state == .Completed && !st.slots[idx].result.is_empty())
+        } else {
+            false
+        }
+    }
+}
+
+/// Any thread. Copies a reported completion's result bytes into `out` (or discards with `REQ_TAKE_DISCARD`).
+pub fn Requests.take(r: Requests, id: u64, mut out: [u8], flags: u32) -> TakeResult {
+    if (flags | REQ_TAKE_DISCARD) != REQ_TAKE_DISCARD {
+        return TakeResult { status: STATUS_INVALID_ARG.raw, len: 0u32 }
+    }
+    let pre = r.inner.with { mut st =>
+        if st.closed && !st.keep_results {
+            return Result.Err(TakeResult { status: STATUS_SHUTDOWN.raw, len: 0u32 })
+        }
+        let .Some(idx) = req_find(st, id) else {
+            return Result.Err(TakeResult { status: STATUS_INVALID_ARG.raw, len: 0u32 })
+        }
+        if st.slots[idx].state != .Completed || !st.slots[idx].reported || st.slots[idx].result.is_empty() {
+            return Result.Err(TakeResult { status: STATUS_INVALID_ARG.raw, len: 0u32 })
+        }
+        if st.slots[idx].result_invalidated {
+            req_release(mut st, idx)
+            r.consumed_a.store(true, .Release)
+            return Result.Err(TakeResult { status: STATUS_STALE_HANDLE.raw, len: 0u32 })
+        }
+        let len = st.slots[idx].result.len().to_u32()
+        if (flags & REQ_TAKE_DISCARD) != 0u32 {
+            req_release(mut st, idx)
+            r.consumed_a.store(true, .Release)
+            return Result.Err(TakeResult { status: STATUS_OK.raw, len: 0u32 })
+        }
+        if out.len() < len.to_u64() {
+            return Result.Err(TakeResult { status: STATUS_LIMIT.raw, len: len })
+        }
+        st.slots[idx].state = .Taking
+        let body = std.mem.replace(mut st.slots[idx].result, [])
+        Result.Ok((idx, move body))
+    }
+    let (idx, body) = match pre {
+        .Ok(pair) => pair,
+        .Err(res) => return res,
+    }
+    let len = body.len()
+    for i in 0u64..len {
+        out[i] = body[i]
+    }
+    let invalidated = r.inner.with { mut st =>
+        st.result_bytes -= len
+        let inv = st.slots[idx].result_invalidated
+        st.slots[idx] = ReqSlot.empty()
+        inv
+    }
+    r.consumed_a.store(true, .Release)
+    if invalidated {
+        for i in 0u64..len {
+            out[i] = 0u8
+        }
+        TakeResult { status: STATUS_STALE_HANDLE.raw, len: 0u32 }
+    } else {
+        TakeResult { status: STATUS_OK.raw, len: len.to_u32() }
+    }
+}
+
+/// Owner thread, idempotent. Closes new admissions, completes queued/in-progress with SHUTDOWN.
+pub fn Requests.shutdown(r: Requests) {
+    let announce = r.inner.with { mut st =>
+        st.closed = true
+        st.queue.clear()
+        st.queue_head = 0u64
+        let ann = false
+        for i in 0u64..REQ_MAX_OUTSTANDING {
+            match st.slots[i].state {
+                .Queued => {
+                    if req_finish(mut st, i, STATUS_SHUTDOWN.raw) {
+                        ann = true
+                    }
+                },
+                .InProgress => {
+                    if req_finish(mut st, i, STATUS_SHUTDOWN.raw) {
+                        ann = true
+                    }
+                },
+                .Completed => {
+                    if !st.keep_results {
+                        if !st.slots[i].result.is_empty() {
+                            req_drop_result(mut st, i)
+                            st.slots[i].status = STATUS_SHUTDOWN.raw
+                        }
+                        if st.slots[i].reported {
+                            req_release(mut st, i)
+                        }
+                    }
+                },
+                .Free => {},
+                .Reserved => {},
+                .Taking => {},
+            }
+        }
+        ann
+    }
+    if announce {
+        r.ready_a.store(true, .Release)
+    }
+}
+
+pub fn Requests.park(r: Requests, id: u64) -> bool {
+    let ok = r.inner.with { mut st =>
+        if req_find(st, id) is .Some(idx) {
+            if st.slots[idx].state == .InProgress {
+                st.slots[idx].parked = true
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    }
+    if ok {
+        r.consumed_a.store(true, .Release)
+    }
+    ok
+}
+
+pub fn Requests.unpark(r: Requests, id: u64) {
+    r.inner.with { mut st =>
+        if req_find(st, id) is .Some(idx) {
+            st.slots[idx].parked = false
+        }
+    }
+}
+
+pub fn Requests.parked(r: Requests) -> u64 {
+    r.inner.with { st => req_count_parked(st) }
+}
+
+pub fn Requests.pending(r: Requests) -> u64 {
+    r.inner.with { st =>
+        let n: u64 = 0u64
+        for i in 0u64..REQ_MAX_OUTSTANDING {
+            if st.slots[i].state != .Free {
+                n += 1u64
+            }
+        }
+        n - req_count_parked(st)
+    }
+}
+
+pub fn Requests.outstanding(r: Requests) -> u64 {
+    r.inner.with { st =>
+        let n: u64 = 0u64
+        for i in 0u64..REQ_MAX_OUTSTANDING {
+            if st.slots[i].state != .Free {
+                n += 1u64
+            }
+        }
+        n
+    }
+}
+
+pub fn Requests.counts_by_service(r: Requests) -> ([u16; 32], [u16; 32]) {
+    r.inner.with { st =>
+        let pending_out: [u16; 32] = [0u16; 32]
+        let parked_out: [u16; 32] = [0u16; 32]
+        for i in 0u64..REQ_MAX_OUTSTANDING {
+            if st.slots[i].state == .Free || st.slots[i].service.to_u64() >= REQ_MAX_SERVICES {
+                continue
+            }
+            let svc = st.slots[i].service.to_u64()
+            let is_parked = st.slots[i].state == .InProgress && st.slots[i].parked && !st.slots[i].cancel_requested
+            if is_parked {
+                if parked_out[svc] < std.u16.MAX {
+                    parked_out[svc] += 1u16
+                }
+            } else {
+                if pending_out[svc] < std.u16.MAX {
+                    pending_out[svc] += 1u16
+                }
+            }
+        }
+        (pending_out, parked_out)
+    }
+}

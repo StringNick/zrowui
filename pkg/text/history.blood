@@ -1,0 +1,337 @@
+namespace zrowui_text
+
+// Undo/redo history with typing coalescing, step/byte limits, and two-phase prepare/commit.
+
+/// Selection anchor and focus as UTF-8 byte offsets.
+@derive(Copy, Eq, Default, Show)
+pub struct Sel {
+    pub anchor: u32
+    pub focus: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct HistoryLimits {
+    pub max_steps: u32
+    pub max_bytes: u64
+    pub coalesce_ns: u64
+}
+
+pub fn HistoryLimits.default() -> HistoryLimits {
+    HistoryLimits {
+        max_steps: 200
+        max_bytes: 4 << 20
+        coalesce_ns: 1_000_000_000
+    }
+}
+
+@repr(u8) @derive(Copy, Eq, Show)
+pub enum HistKind {
+    Typing
+    Edit
+    Merge
+}
+
+pub struct HistChange {
+    pub at8: u32
+    pub removed: Vec<u8>
+    pub inserted: Vec<u8>
+}
+
+pub fn HistChange.size(c: HistChange) -> u64 {
+    c.removed.len() + c.inserted.len()
+}
+
+/// Atom serial snapshots captured before and after a step.
+pub struct AtomSnaps {
+    pub before: Vec<u32>
+    pub after: Vec<u32>
+}
+
+pub fn AtomSnaps.empty() -> AtomSnaps {
+    AtomSnaps { before: [], after: [] }
+}
+
+pub struct HistoryStep {
+    pub changes: Vec<HistChange>
+    pub before: Sel
+    pub after: Sel
+    pub bytes: u64
+    pub atoms_before: Vec<u32>
+    pub atoms_after: Vec<u32>
+}
+
+@repr(u8) @derive(Copy, Eq)
+priv enum PendingHow {
+    NewStep
+    AddChange
+    Grow
+    DropAll
+}
+
+pub struct HistPending {
+    kind: HistKind
+    how: PendingHow
+    now: u64
+    change: Option<HistChange>
+    step: Option<HistoryStep>
+    snaps: AtomSnaps
+}
+
+/// Two-phase undo/redo stack for a text field.
+pub struct History {
+    pub limits: HistoryLimits
+    pub undo: Vec<HistoryStep>
+    pub redo: Vec<HistoryStep>
+    pub bytes: u64
+    coalescing: bool
+    last_edit_ns: u64
+}
+
+pub fn History.new(limits: HistoryLimits) -> History {
+    History {
+        limits: limits
+        undo: []
+        redo: []
+        bytes: 0
+        coalescing: false
+        last_edit_ns: 0
+    }
+}
+
+pub fn History.clear(mut h: History) {
+    h.undo.clear()
+    h.redo.clear()
+    h.bytes = 0
+    h.coalescing = false
+}
+
+pub fn History.break_coalescing(mut h: History) {
+    h.coalescing = false
+}
+
+pub fn History.can_undo(h: History) -> bool {
+    h.undo.len() > 0
+}
+
+pub fn History.can_redo(h: History) -> bool {
+    h.redo.len() > 0
+}
+
+pub fn History.undo_bytes(h: History) -> u64 {
+    if (h.undo.len() == 0) { return 0 }
+    let n: u64 = 0
+    let last = h.undo.len() - 1
+    for c in h.undo[last].changes {
+        n += c.removed.len()
+    }
+    n
+}
+
+pub fn History.redo_bytes(h: History) -> u64 {
+    if (h.redo.len() == 0) { return 0 }
+    let n: u64 = 0
+    let last = h.redo.len() - 1
+    for c in h.redo[last].changes {
+        n += c.inserted.len()
+    }
+    n
+}
+
+pub fn History.oversized(h: History, removed_len: u64, inserted_len: u64) -> bool {
+    let sum = std.u64.saturating_add(removed_len, inserted_len)
+    sum > h.limits.max_bytes
+}
+
+pub fn History.prepare_oversized(h: History, kind: HistKind, now: u64, move snaps: AtomSnaps) -> HistPending {
+    let _ = h.bytes
+    HistPending { kind: kind, how: .DropAll, now: now, change: .None, step: .None, snaps: snaps }
+}
+
+priv fn make_hist_change(at8: u32, removed: [u8], inserted: [u8]) -> HistChange {
+    let rem: Vec<u8> = Vec.with_capacity(removed.len())
+    rem.push_bytes(removed)
+    let ins: Vec<u8> = Vec.with_capacity(inserted.len())
+    ins.push_bytes(inserted)
+    HistChange { at8: at8, removed: rem, inserted: ins }
+}
+
+@overflow(wrap)
+priv fn elapsed_lt(now: u64, last: u64, limit: u64) -> bool {
+    (now - last) < limit
+}
+
+/// Allocates pending undo state before the buffer is mutated.
+pub fn History.prepare(h: History, kind: HistKind, now: u64, before: Sel, at8: u32, removed: [u8], inserted: [u8], move snaps: AtomSnaps) -> Option<HistPending> {
+    let joins = match kind {
+        .Typing => h.coalescing && h.undo.len() > 0 && elapsed_lt(now, h.last_edit_ns, h.limits.coalesce_ns)
+        .Merge => h.undo.len() > 0
+        .Edit => false
+    }
+    if (kind == .Merge && !joins) {
+        return .None
+    }
+    if (!joins) {
+        let c = make_hist_change(at8, removed, inserted)
+        let sz = c.size()
+        let changes: Vec<HistChange> = [c]
+        let step = HistoryStep {
+            changes: changes
+            before: before
+            after: before
+            bytes: sz
+            atoms_before: []
+            atoms_after: []
+        }
+        return .Some(HistPending {
+            kind: kind
+            how: .NewStep
+            now: now
+            change: .None
+            step: .Some(step)
+            snaps: snaps
+        })
+    }
+    let last_idx = h.undo.len() - 1
+    let last_changes = h.undo[last_idx].changes.view_of()
+    if (removed.len() == 0 && kind == .Typing && last_changes.len() > 0) {
+        let lc = last_changes[last_changes.len() - 1]
+        if (lc.at8 + lc.inserted.len().to_u32() == at8) {
+            return .Some(HistPending {
+                kind: kind
+                how: .Grow
+                now: now
+                change: .None
+                step: .None
+                snaps: snaps
+            })
+        }
+    }
+    let c = make_hist_change(at8, removed, inserted)
+    .Some(HistPending {
+        kind: kind
+        how: .AddChange
+        now: now
+        change: .Some(c)
+        step: .None
+        snaps: snaps
+    })
+}
+
+priv fn replace_after_snap(mut h: History, step_idx: u64, move after_snap: Vec<u32>) {
+    let old_bytes = h.undo[step_idx].atoms_after.len() * 4
+    let new_bytes = after_snap.len() * 4
+    h.undo[step_idx].atoms_after = after_snap
+    h.undo[step_idx].bytes = h.undo[step_idx].bytes - old_bytes + new_bytes
+    h.bytes = h.bytes - old_bytes + new_bytes
+}
+
+/// Commits a previously prepared pending entry after the buffer mutation succeeded.
+pub fn History.commit(mut h: History, move p: HistPending, inserted: [u8], after: Sel) {
+    h.last_edit_ns = p.now
+    h.clear_redo()
+    match p.how {
+        .Grow => {
+            let last_idx = h.undo.len() - 1
+            let lc_idx = h.undo[last_idx].changes.len() - 1
+            h.undo[last_idx].changes[lc_idx].inserted.push_bytes(inserted)
+            h.undo[last_idx].bytes += inserted.len()
+            h.bytes += inserted.len()
+            h.undo[last_idx].after = after
+            replace_after_snap(mut h, last_idx, move p.snaps.after)
+        }
+        .AddChange => {
+            let last_idx = h.undo.len() - 1
+            if p.change is .Some(c) {
+                let sz = c.size()
+                h.undo[last_idx].changes.push(c)
+                h.undo[last_idx].bytes += sz
+                h.bytes += sz
+            }
+            h.undo[last_idx].after = after
+            replace_after_snap(mut h, last_idx, move p.snaps.after)
+        }
+        .DropAll => {
+            h.clear()
+        }
+        .NewStep => {
+            if p.step is .Some(step) {
+                let s = step
+                s.after = after
+                s.atoms_before = p.snaps.before
+                s.atoms_after = p.snaps.after
+                s.bytes += (s.atoms_before.len() + s.atoms_after.len()) * 4
+                h.bytes += s.bytes
+                h.undo.push(s)
+                h.coalescing = p.kind == .Typing
+            }
+        }
+    }
+    h.evict()
+}
+
+pub fn History.take_undo(mut h: History) -> Option<HistoryStep> {
+    if (h.undo.len() == 0) { return .None }
+    h.coalescing = false
+    (try h.undo.pop()).ok()
+}
+
+pub fn History.finish_undo(mut h: History, move step: HistoryStep) {
+    h.redo.push(step)
+}
+
+pub fn History.take_redo(mut h: History) -> Option<HistoryStep> {
+    if (h.redo.len() == 0) { return .None }
+    h.coalescing = false
+    (try h.redo.pop()).ok()
+}
+
+pub fn History.finish_redo(mut h: History, move step: HistoryStep) {
+    h.undo.push(step)
+}
+
+pub fn History.discard(mut h: History, move step: HistoryStep) {
+    h.bytes -= step.bytes
+}
+
+pub fn History.restore_undo(mut h: History, move step: HistoryStep) {
+    h.undo.push(step)
+}
+
+pub fn History.restore_redo(mut h: History, move step: HistoryStep) {
+    h.redo.push(step)
+}
+
+pub fn History.clear_redo(mut h: History) {
+    for s in h.redo {
+        h.bytes -= s.bytes
+    }
+    h.redo.clear()
+}
+
+priv fn History.evict(mut h: History) {
+    let n = h.undo.len()
+    let drop: u64 = 0
+    while (drop < n && (n - drop > h.limits.max_steps.to_u64() || h.bytes > h.limits.max_bytes)) {
+        h.bytes -= h.undo[drop].bytes
+        drop += 1
+    }
+    if (drop == 0) {
+        return
+    }
+    if (drop >= n) {
+        h.undo.clear()
+        h.coalescing = false
+        return
+    }
+    // Single O(n) drain into a fresh buffer instead of O(n^2) remove(0) shifts.
+    let old = std.mem.take(mut h.undo)
+    let keep: Vec<HistoryStep> = Vec.with_capacity<HistoryStep>(n - drop)
+    let idx: u64 = 0
+    for step in move old {
+        if (idx >= drop) {
+            keep.push(move step)
+        }
+        idx += 1
+    }
+    h.undo = move keep
+}

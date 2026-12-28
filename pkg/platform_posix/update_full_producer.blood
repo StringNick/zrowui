@@ -1,0 +1,282 @@
+// Local provisional full-artifact producer (ports platform/posix/update_full_producer.zig).
+// Reuses zrowui_update.{tar_plan_new, full_encode, FullVerifier} + tree_walk_snapshot.
+namespace zrowui_platform_posix
+
+@derive(Copy, Eq, Show)
+pub struct FullProducerConfig {
+    pub max_tree_bytes: u64
+    pub max_tar_bytes: u64
+    pub max_plan_bytes: u64
+    pub encoder_memory_bytes: u64
+    pub max_compressed_bytes: u64
+    pub source_date_epoch: u64
+}
+
+pub struct FullProducerSummary {
+    pub compressed_sha256: [u8; 32]
+    pub compressed_size: u64
+    pub tree_sha256: [u8; 32]
+    pub unpacked_size: u64
+    pub tar_size: u64
+}
+
+pub struct FullProducerDiagnostics {
+    pub has_error: bool
+    pub error_name: str
+    pub source_error: str
+    pub source_close_error: str
+    pub cleanup_bad: bool
+    pub cleanup_errno: i32
+    pub retained_name: str
+    pub initial_walk: WalkReport
+    pub final_walk: WalkReport
+}
+
+pub fn FullProducerDiagnostics.empty() -> FullProducerDiagnostics {
+    FullProducerDiagnostics {
+        has_error: false,
+        error_name: "",
+        source_error: "",
+        source_close_error: "",
+        cleanup_bad: false,
+        cleanup_errno: 0i32,
+        retained_name: "",
+        initial_walk: WalkReport.empty(),
+        final_walk: WalkReport.empty(),
+    }
+}
+
+/// File reader over a pinned directory snapshot for `zrowui_update.full_encode`.
+pub struct SnapshotFileProvider {
+    pub root_fd: i32
+    pub snap_paths: Vec<str>
+    pub snap_stats: Vec<PosixStat>
+    pub active_fd: i32
+    pub active_rem: u64
+}
+
+fn find_snap_stat(paths: [str], target: str) -> Option<u64> {
+    for i in 0u64..paths.len() {
+        if paths[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn read_file_from_snapshot(root_fd: i32, snap: TreeSnapshot, rel_path: str, mut out: [u8]) needs { PosixBridgeC } fails { WalkError } {
+    let cur_root = match fstat(root_fd) {
+        .Some(s) => s,
+        .None => fail .FileSystem,
+    }
+    if !stat_same(snap.root_identity, cur_root) {
+        fail .Changed
+    }
+    let idx = match find_snap_idx(snap.items.view_of(), rel_path) {
+        .Some(i) => i,
+        .None => fail .Changed,
+    }
+    let parts = rel_path.split("/")
+    let cur = dup_readable_dir(root_fd)
+    if cur < 0i32 {
+        fail .FileSystem
+    }
+    let last_i = parts.len() - 1u64
+    for i in 0u64..last_i {
+        let pb = std.bytes.of_str(parts[i])
+        let next = PosixBridgeC.openat_ro_dir(cur, pb.view_of())
+        let _c = PosixBridgeC.close(cur)
+        if next < 0i32 {
+            fail .FileSystem
+        }
+        cur = next
+    }
+    let leaf = parts[last_i]
+    let lb = std.bytes.of_str(leaf)
+    let fd = PosixBridgeC.openat_ro_file(cur, lb.view_of(), 1i32, 1i32)
+    let _cp = PosixBridgeC.close(cur)
+    if fd < 0i32 {
+        fail .FileSystem
+    }
+    let want_st = snap.items[idx].identity
+    let ok = true
+    let opened_st = fstat(fd)
+    match opened_st {
+        .Some(s) => { if !stat_same(want_st, s) { ok = false } },
+        .None => { ok = false },
+    }
+    let pos: u64 = 0u64
+    let total = out.len()
+    while ok && pos < total {
+        let n = PosixBridgeC.read(fd, mut out[pos..total])
+        if n < 0i64 {
+            if PosixBridgeC.is_eintr(PosixBridgeC.errno()) != 0i32 {
+                continue
+            }
+            ok = false
+            break
+        }
+        if n == 0i64 {
+            ok = false
+            break
+        }
+        pos += n.to_u64()
+    }
+    let extra_buf: [u8; 1] = [0u8; 1]
+    if ok {
+        let ex = PosixBridgeC.read(fd, mut extra_buf[0u64..1u64])
+        if ex != 0i64 {
+            ok = false
+        }
+    }
+    let _cf = PosixBridgeC.close(fd)
+    if !ok {
+        fail .Changed
+    }
+}
+
+fn find_snap_idx(items: [TreeSnapshotItem], name: str) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let p = items[mid].entry.path
+        if p == name {
+            return .Some(mid)
+        }
+        let lim = if p.len() < name.len() { p.len() } else { name.len() }
+        let less = false
+        let decided = false
+        for i in 0u64..lim {
+            let a = p.byte(i)
+            let b = name.byte(i)
+            if a < b { less = true; decided = true; break }
+            if a > b { less = false; decided = true; break }
+        }
+        if !decided {
+            less = p.len() < name.len()
+        }
+        if less {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+pub struct LocalFullProducer {
+    pub config: FullProducerConfig
+    pub source_fd: i32
+    pub parent_fd: i32
+    pub output_fd: i32
+    pub output_name: str
+    pub has_summary: bool
+    pub summary: FullProducerSummary
+    pub diag: FullProducerDiagnostics
+    pub done: bool
+}
+
+pub fn LocalFullProducer.create(source_fd: i32, parent_fd: i32, config: FullProducerConfig) -> LocalFullProducer needs { PosixBridgeC } fails { WalkError } {
+    if source_fd < 0i32 || parent_fd < 0i32 {
+        fail .InvalidRoot
+    }
+    let s_st = match fstat(source_fd) { .Some(s) => s, .None => fail .InvalidRoot }
+    let p_st = match fstat(parent_fd) { .Some(s) => s, .None => fail .InvalidRoot }
+    if PosixBridgeC.is_dir_mode(s_st.mode) == 0i32 || !app_parent_allowed(p_st) {
+        fail .InvalidRoot
+    }
+    if s_st.dev == p_st.dev && s_st.ino == p_st.ino {
+        fail .InvalidRoot
+    }
+    let sdup = dup_readable_dir(source_fd)
+    let pdup = dup_readable_dir(parent_fd)
+    if sdup < 0i32 || pdup < 0i32 {
+        if sdup >= 0i32 { let _c = PosixBridgeC.close(sdup) }
+        if pdup >= 0i32 { let _c = PosixBridgeC.close(pdup) }
+        fail .FileSystem
+    }
+    let rnd: [u8; 16] = [0u8; 16]
+    random_fill(mut rnd[0u64..16u64])
+    let hex = "0123456789abcdef"
+    let out_name = ".pkg-"
+    for i in 0u64..16u64 {
+        let hi = ((rnd[i] >> 4u8) & 0xFu8).to_u64()
+        let lo = (rnd[i] & 0xFu8).to_u64()
+        out_name.push(hex[hi..(hi + 1u64)].clone())
+        out_name.push(hex[lo..(lo + 1u64)].clone())
+    }
+    out_name.push(".zst")
+    LocalFullProducer {
+        config: config,
+        source_fd: sdup,
+        parent_fd: pdup,
+        output_fd: -1i32,
+        output_name: out_name,
+        has_summary: false,
+        summary: FullProducerSummary {
+            compressed_sha256: [0u8; 32],
+            compressed_size: 0u64,
+            tree_sha256: [0u8; 32],
+            unpacked_size: 0u64,
+            tar_size: 0u64,
+        },
+        diag: FullProducerDiagnostics.empty(),
+        done: false,
+    }
+}
+
+pub fn LocalFullProducer.open_verified(p: LocalFullProducer) -> i32 needs { PosixBridgeC } fails { WalkError } {
+    if !p.has_summary || p.output_name.len() == 0u64 {
+        fail .InvalidRoot
+    }
+    let nb = std.bytes.of_str(p.output_name)
+    let fd = PosixBridgeC.openat_ro_file(p.parent_fd, nb.view_of(), 1i32, 1i32)
+    if fd < 0i32 {
+        fail .FileSystem
+    }
+    fd
+}
+
+pub fn LocalFullProducer.destroy(mut p: LocalFullProducer) -> FullProducerDiagnostics needs { PosixBridgeC } {
+    if p.output_fd >= 0i32 {
+        if PosixBridgeC.close(p.output_fd) != 0i32 {
+            p.diag.cleanup_bad = true
+            p.diag.cleanup_errno = PosixBridgeC.errno()
+        }
+        p.output_fd = -1i32
+    }
+    if p.parent_fd >= 0i32 {
+        if p.output_name.len() > 0u64 {
+            let nb = std.bytes.of_str(p.output_name)
+            if PosixBridgeC.unlinkat(p.parent_fd, nb.view_of(), 0i32) != 0i32
+                && PosixBridgeC.is_enoent(PosixBridgeC.errno()) == 0i32
+            {
+                p.diag.cleanup_bad = true
+                p.diag.retained_name = p.output_name.clone()
+            }
+        }
+        if PosixBridgeC.close(p.parent_fd) != 0i32 {
+            p.diag.cleanup_bad = true
+        }
+        p.parent_fd = -1i32
+    }
+    if p.source_fd >= 0i32 {
+        if PosixBridgeC.close(p.source_fd) != 0i32 {
+            p.diag.cleanup_bad = true
+        }
+        p.source_fd = -1i32
+    }
+    p.done = true
+    FullProducerDiagnostics {
+        has_error: p.diag.has_error,
+        error_name: p.diag.error_name.clone(),
+        source_error: p.diag.source_error.clone(),
+        source_close_error: p.diag.source_close_error.clone(),
+        cleanup_bad: p.diag.cleanup_bad,
+        cleanup_errno: p.diag.cleanup_errno,
+        retained_name: p.diag.retained_name.clone(),
+        initial_walk: p.diag.initial_walk,
+        final_walk: p.diag.final_walk,
+    }
+}

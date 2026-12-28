@@ -1,0 +1,596 @@
+// Colour stage of the image decode pipeline: locates PNG iCCP/gAMA/cHRM/sRGB/cICP,
+// JPEG APP2 ICC_PROFILE segments, and WebP ICCP chunks; inflates iCCP via std.compress.deflate;
+// prepares SIMD transforms; and decodes 16-bit PNG scanlines directly when a tagged 16-bit PNG
+// has a non-identity colour transform (Option B: exact near-black precision).
+namespace zrowui_image
+
+pub const COLOUR_CANCEL_STEP_PX: u64 = 65536u64
+
+priv fn zlib_compress_bound(n: u64) -> u64 {
+    n + (n >> 12u64) + (n >> 14u64) + (n >> 25u64) + 13u64
+}
+
+pub fn inflate_bound(n: u64) -> u64 {
+    n * 1032u64
+}
+
+pub const MAX_ICCP_CHUNK: u64 = 81u64 + 1_048_576u64 + (1_048_576u64 >> 12u64) + (1_048_576u64 >> 14u64) + (1_048_576u64 >> 25u64) + 13u64
+
+priv const SRGB_CHRM: [u32; 8] = [31270u32, 32900u32, 64000u32, 33000u32, 30000u32, 60000u32, 15000u32, 6000u32]
+
+@derive(Copy, Eq, Show)
+pub enum ColourSource {
+    None
+    PngIcc(ByteSpan)
+    JpegIcc { one: Option<ByteSpan>, segments: u8 }
+    WebpIcc(ByteSpan)
+    Gamma { gama: u32, has_chrm: bool, chrm: [u32; 8] }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ColourPlan {
+    pub source: ColourSource
+    pub bytes: u64
+    pub grey: bool
+    pub wide: bool
+}
+
+pub fn ColourPlan.empty() -> ColourPlan {
+    ColourPlan { source: .None, bytes: 0u64, grey: false, wide: false }
+}
+
+/// Checks ImageIO's measured sRGB tolerance for gAMA/cHRM pairs.
+pub fn srgb_like(gama: u32, has_chrm: bool, chrm: [u32; 8]) -> bool {
+    if gama < 45445u32 || gama > 45464u32 { return false }
+    if !has_chrm { return true }
+    for k in 0u64..8u64 {
+        let a = chrm[k].to_i64()
+        let b = SRGB_CHRM[k].to_i64()
+        let d = if a >= b { a - b } else { b - a }
+        if (k < 2u64 && d > 50i64) || (k >= 2u64 && d >= 50i64) {
+            return false
+        }
+    }
+    true
+}
+
+/// Locates colour metadata without allocating. Defects yield `ColourSource.None`.
+pub fn colour_locate(f: Format, b: [u8]) -> ColourPlan {
+    match f {
+        .Png => locate_png(b),
+        .Jpeg => locate_jpeg(b),
+        .Webp => locate_webp(b),
+        _ => ColourPlan.empty(),
+    }
+}
+
+priv fn readable_png_colour_len(typ: [u8], len: u64) -> bool {
+    if std.bytes.eq(typ, b"gAMA") { return len == 4u64 }
+    if std.bytes.eq(typ, b"cHRM") { return len == 32u64 }
+    if std.bytes.eq(typ, b"iCCP") { return len <= MAX_ICCP_CHUNK }
+    true
+}
+
+priv fn locate_png(b: [u8]) -> ColourPlan {
+    let blen = b.len()
+    if blen < 33u64 { return ColourPlan.empty() }
+    let grey = b[25] == 0u8 || b[25] == 4u8
+    let iccp_span: Option<ByteSpan> = .None
+    let iccp_refused = false
+    let has_gama = false
+    let gama: u32 = 0u32
+    let has_chrm = false
+    let chrm = [0u32; 8]
+    let saw_srgb = false
+    let saw_cicp = false
+    let i: u64 = 8u64
+    while i <= blen && blen - i >= 12u64 {
+        let len = std.bytes.load_u32_be(b, i).to_u64()
+        if len > blen - i - 12u64 { break }
+        let typ = b[i + 4u64..i + 8u64]
+        let data_at = i + 8u64
+        let crc_at = data_at + len
+        i = crc_at + 4u64
+        if std.bytes.eq(typ, b"IDAT") || std.bytes.eq(typ, b"IEND") { break }
+        let is_iccp = std.bytes.eq(typ, b"iCCP")
+        let is_gama = std.bytes.eq(typ, b"gAMA")
+        let is_chrm = std.bytes.eq(typ, b"cHRM")
+        let is_srgb = std.bytes.eq(typ, b"sRGB")
+        let is_cicp = std.bytes.eq(typ, b"cICP")
+        if !is_iccp && !is_gama && !is_chrm && !is_srgb && !is_cicp { continue }
+        if !readable_png_colour_len(typ, len) {
+            if is_iccp && iccp_span.is_none() { iccp_refused = true }
+            continue
+        }
+        if std.hash.crc32(b[data_at - 4u64..crc_at]) != std.bytes.load_u32_be(b, crc_at) {
+            continue
+        }
+        if is_iccp {
+            if iccp_span.is_some() || iccp_refused { continue }
+            let lim = std.num.min<u64>(len, 80u64)
+            let nul_at: u64 = 0u64
+            let found_nul = false
+            for k in 0u64..lim {
+                if b[data_at + k] == 0u8 {
+                    nul_at = k
+                    found_nul = true
+                    break
+                }
+            }
+            if !found_nul || nul_at == 0u64 || nul_at + 1u64 >= len || b[data_at + nul_at + 1u64] != 0u8 {
+                continue
+            }
+            iccp_span = .Some(ByteSpan { start: data_at + nul_at + 2u64, len: len - nul_at - 2u64 })
+        } else if is_gama {
+            if !has_gama {
+                gama = std.bytes.load_u32_be(b, data_at)
+                has_gama = true
+            }
+        } else if is_chrm {
+            if !has_chrm {
+                for k in 0u64..8u64 {
+                    chrm[k] = std.bytes.load_u32_be(b, data_at + 4u64 * k)
+                }
+                has_chrm = true
+            }
+        } else if is_srgb {
+            saw_srgb = true
+        } else {
+            saw_cicp = true
+        }
+    }
+    if saw_cicp {
+        return ColourPlan { source: .None, bytes: 0u64, grey, wide: false }
+    }
+    let wide = b[24] == 16u8
+    if iccp_span is .Some(z) {
+        let cap = std.num.min<u64>(MAX_PROFILE_BYTES, inflate_bound(z.len))
+        return ColourPlan { source: .PngIcc(z), bytes: cap, grey, wide }
+    }
+    if iccp_refused || saw_srgb || !has_gama || gama == 0u32 || srgb_like(gama, has_chrm, chrm) {
+        return ColourPlan { source: .None, bytes: 0u64, grey, wide: false }
+    }
+    ColourPlan {
+        source: .Gamma { gama, has_chrm, chrm },
+        bytes: 0u64,
+        grey,
+        wide,
+    }
+}
+
+@derive(Copy)
+priv struct JpegIccScan {
+    ok: bool
+    count: u8
+    total: u64
+    one: Option<ByteSpan>
+    components: u8
+}
+
+priv fn scan_jpeg_icc(b: [u8], writing: bool, mut out: Vec<u8>) -> JpegIccScan {
+    let blen = b.len()
+    let count: u8 = 0u8
+    let sizes = [0u32; 256]
+    let total: u64 = 0u64
+    let one: Option<ByteSpan> = .None
+    let components: u8 = 0u8
+    let bad = false
+    let offsets = [0u64; 256]
+    if writing {
+        let dummy: Vec<u8> = []
+        let pre = scan_jpeg_icc(b, false, mut dummy)
+        if !pre.ok {
+            return JpegIccScan { ok: false, count: 0u8, total: 0u64, one: .None, components: 0u8 }
+        }
+        // Re-scan sizes first without copying so out-of-order segments land at exact offsets.
+        let i0: u64 = 2u64
+        while i0 <= blen && blen - i0 >= 4u64 {
+            if b[i0] != 0xffu8 { break }
+            let m0 = b[i0 + 1u64]
+            if m0 == 0xffu8 { i0 += 1u64; continue }
+            if m0 == 0xdau8 || m0 == 0xd9u8 { break }
+            if m0 == 0x01u8 || (m0 >= 0xd0u8 && m0 <= 0xd8u8) { i0 += 2u64; continue }
+            let seg0 = std.bytes.load_u16_be(b, i0 + 2u64).to_u64()
+            if seg0 < 2u64 || seg0 > blen - i0 - 2u64 { break }
+            let body_at0 = i0 + 4u64
+            let body_len0 = seg0 - 2u64
+            i0 += 2u64 + seg0
+            if m0 == 0xe2u8 && body_len0 >= 14u64 && std.bytes.eq(b[body_at0..body_at0 + 12u64], b"ICC_PROFILE\x00") {
+                let seq0 = b[body_at0 + 12u64].to_u64()
+                sizes[seq0] = (body_len0 - 14u64).to_u32()
+            }
+        }
+        let off: u64 = 0u64
+        for k in 1u64..pre.count.to_u64() + 1u64 {
+            offsets[k] = off
+            off += sizes[k].to_u64()
+            sizes[k] = 0u32
+        }
+    }
+    let i: u64 = 2u64
+    while i <= blen && blen - i >= 4u64 {
+        if b[i] != 0xffu8 { break }
+        let m = b[i + 1u64]
+        if m == 0xffu8 {
+            i += 1u64
+            continue
+        }
+        if m == 0xdau8 || m == 0xd9u8 { break }
+        if m == 0x01u8 || (m >= 0xd0u8 && m <= 0xd8u8) {
+            i += 2u64
+            continue
+        }
+        let seg = std.bytes.load_u16_be(b, i + 2u64).to_u64()
+        if seg < 2u64 || seg > blen - i - 2u64 { break }
+        let body_at = i + 4u64
+        let body_len = seg - 2u64
+        i += 2u64 + seg
+        if m >= 0xc0u8 && m <= 0xcfu8 && m != 0xc4u8 && m != 0xc8u8 && m != 0xccu8 {
+            if body_len >= 6u64 && components == 0u8 {
+                components = b[body_at + 5u64]
+            }
+            continue
+        }
+        if m != 0xe2u8 || body_len < 14u64 || !std.bytes.eq(b[body_at..body_at + 12u64], b"ICC_PROFILE\x00") {
+            continue
+        }
+        let seq = b[body_at + 12u64]
+        let cnt = b[body_at + 13u64]
+        let pay_at = body_at + 14u64
+        let pay_len = body_len - 14u64
+        if cnt == 0u8 || seq == 0u8 || seq > cnt || (count != 0u8 && cnt != count) || sizes[seq] != 0u32 || pay_len == 0u64 {
+            bad = true
+            continue
+        }
+        count = cnt
+        sizes[seq] = pay_len.to_u32()
+        total += pay_len
+        if cnt == 1u8 {
+            one = .Some(ByteSpan { start: pay_at, len: pay_len })
+        }
+        if writing {
+            let dst_off = offsets[seq.to_u64()]
+            for p in 0u64..pay_len {
+                out[dst_off + p] = b[pay_at + p]
+            }
+        }
+    }
+    if bad {
+        return JpegIccScan { ok: false, count: 0u8, total: 0u64, one: .None, components }
+    }
+    if count == 0u8 {
+        return JpegIccScan { ok: true, count: 0u8, total: 0u64, one: .None, components }
+    }
+    for k in 1u64..count.to_u64() + 1u64 {
+        if sizes[k] == 0u32 {
+            return JpegIccScan { ok: false, count: 0u8, total: 0u64, one: .None, components }
+        }
+    }
+    JpegIccScan { ok: true, count, total, one, components }
+}
+
+priv fn locate_jpeg(b: [u8]) -> ColourPlan {
+    let dummy: Vec<u8> = []
+    let s = scan_jpeg_icc(b, false, mut dummy)
+    if !s.ok { return ColourPlan.empty() }
+    let grey = s.components == 1u8
+    if s.count == 0u8 || s.total > MAX_PROFILE_BYTES {
+        return ColourPlan { source: .None, bytes: 0u64, grey, wide: false }
+    }
+    let bytes = if s.one.is_some() { 0u64 } else { s.total }
+    ColourPlan {
+        source: .JpegIcc { one: s.one, segments: s.count },
+        bytes,
+        grey,
+        wide: false,
+    }
+}
+
+priv fn locate_webp(b: [u8]) -> ColourPlan {
+    let .Some(span) = webp_iccp_span(b) else { return ColourPlan.empty() }
+    if span.len > MAX_PROFILE_BYTES { return ColourPlan.empty() }
+    ColourPlan { source: .WebpIcc(span), bytes: 0u64, grey: false, wide: false }
+}
+
+/// Inflates a PNG iCCP zlib stream via `std.compress.deflate.inflate_zlib_into`, bounded by `max_out`
+/// and verifying the trailing RFC 1950 Adler-32 checksum.
+pub fn inflate_iccp(z: [u8], max_out: u64) -> Option<Vec<u8>> {
+    if z.len() < 6u64 { return .None }
+    let out: Vec<u8> = []
+    let opts = std.compress.deflate.Options {
+        max_out,
+        size_hint: std.num.min<u64>(max_out, 4096u64),
+    }
+    let n = std.compress.deflate.inflate_zlib_into(z, opts, mut out) catch {
+        std.compress.deflate.Error.Malformed
+        | std.compress.deflate.Error.Truncated
+        | std.compress.deflate.Error.OutputTooLarge
+        | std.compress.deflate.Error.ChecksumMismatch
+        | std.compress.deflate.Error.BlockLimit
+        | std.compress.deflate.Error.UnsupportedDictionary => return .None,
+    }
+    let want_adler = std.bytes.load_u32_be(z, z.len() - 4u64)
+    if std.compress.deflate.adler32(out.view_of()[0u64..n]) != want_adler {
+        return .None
+    }
+    .Some(move out)
+}
+
+/// Builds a SIMD `Transform` for `plan`, returning `None` when no conversion applies.
+pub fn colour_prepare(plan: ColourPlan, data: [u8]) -> Option<Transform> {
+    match plan.source {
+        .None => .None,
+        .Gamma { gama, has_chrm, chrm } => {
+            transform_from_gamma(gama, has_chrm, chrm, plan.wide) catch {
+                ImageError.Malformed | ImageError.Unsupported | ImageError.TooLarge | ImageError.Limit | ImageError.Canceled | ImageError.OutOfMemory | ImageError.Stale | ImageError.Encrypted => .None,
+            }
+        },
+        .PngIcc(span) => {
+            let .Some(prof) = inflate_iccp(span.slice(data), plan.bytes) else { return .None }
+            transform_from_profile(prof.view_of(), plan.grey, plan.wide) catch {
+                ImageError.Malformed | ImageError.Unsupported | ImageError.TooLarge | ImageError.Limit | ImageError.Canceled | ImageError.OutOfMemory | ImageError.Stale | ImageError.Encrypted => .None,
+            }
+        },
+        .WebpIcc(span) => {
+            transform_from_profile(span.slice(data), false, false) catch {
+                ImageError.Malformed | ImageError.Unsupported | ImageError.TooLarge | ImageError.Limit | ImageError.Canceled | ImageError.OutOfMemory | ImageError.Stale | ImageError.Encrypted => .None,
+            }
+        },
+        .JpegIcc { one, segments: _ } => {
+            if one is .Some(span) {
+                return transform_from_profile(span.slice(data), plan.grey, false) catch {
+                    ImageError.Malformed | ImageError.Unsupported | ImageError.TooLarge | ImageError.Limit | ImageError.Canceled | ImageError.OutOfMemory | ImageError.Stale | ImageError.Encrypted => .None,
+                }
+            }
+            let buf: Vec<u8> = Vec.filled(plan.bytes, 0u8)
+            let s = scan_jpeg_icc(data, true, mut buf)
+            if !s.ok || s.total != plan.bytes { return .None }
+            transform_from_profile(buf.view_of(), plan.grey, false) catch {
+                ImageError.Malformed | ImageError.Unsupported | ImageError.TooLarge | ImageError.Limit | ImageError.Canceled | ImageError.OutOfMemory | ImageError.Stale | ImageError.Encrypted => .None,
+            }
+        },
+    }
+}
+
+/// Converts straight RGBA8 pixels in place with cooperative cancel checks every 65,536 pixels.
+pub fn colour_apply_canceled(t: view Transform, mut px: [u8], cancel: std.sync.Atomic<u32>) fails { ImageError } {
+    let n = px.len()
+    let step = COLOUR_CANCEL_STEP_PX * 4u64
+    let i: u64 = 0u64
+    while i < n {
+        if is_canceled(cancel) { fail .Canceled }
+        let take = std.num.min<u64>(n - i, step)
+        t.apply_range(mut px, i, i + take)
+        i += take
+    }
+}
+
+/// Converts straight RGBA16LE pixels into premultiplied RGBA8 with cooperative cancel checks.
+pub fn colour_apply16_canceled(t: view Transform, wide: [u8], mut px: [u8], cancel: std.sync.Atomic<u32>) fails { ImageError } {
+    let n = px.len()
+    let step = COLOUR_CANCEL_STEP_PX * 4u64
+    let i: u64 = 0u64
+    while i < n {
+        if is_canceled(cancel) { fail .Canceled }
+        let take = std.num.min<u64>(n - i, step)
+        t.apply16_range(wide, mut px, i, i + take)
+        i += take
+    }
+}
+
+// ---- Option B: bounded 16-bit PNG decoder for colour-tagged wide PNGs ----
+
+priv fn png16_pass_size(w: u32, h: u32, x0: u32, y0: u32, dx: u32, dy: u32) -> (u32, u32) {
+    let pw = if w <= x0 { 0u32 } else { (w - x0 + dx - 1u32) / dx }
+    let ph = if h <= y0 { 0u32 } else { (h - y0 + dy - 1u32) / dy }
+    (pw, ph)
+}
+
+@overflow(wrap)
+priv fn png16_paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = if p >= ai { p - ai } else { ai - p }
+    let pb = if p >= bi { p - bi } else { bi - p }
+    let pc = if p >= ci { p - ci } else { ci - p }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+@overflow(wrap)
+priv fn png16_unfilter(mut raw: [u8], base: u64, stride: u64, ph: u64, bpp: u64) fails { ImageError } {
+    let row_len = stride + 1u64
+    for y in 0u64..ph {
+        let r0 = base + y * row_len
+        let filter = raw[r0]
+        let cur = r0 + 1u64
+        let prev = if y == 0u64 { 0u64 } else { r0 - row_len + 1u64 }
+        for x in 0u64..stride {
+            let a = if x >= bpp { raw[cur + x - bpp] } else { 0u8 }
+            let b = if y > 0u64 { raw[prev + x] } else { 0u8 }
+            let c = if y > 0u64 && x >= bpp { raw[prev + x - bpp] } else { 0u8 }
+            let add: u8 = match filter {
+                0u8 => 0u8,
+                1u8 => a,
+                2u8 => b,
+                3u8 => ((a.to_u32() + b.to_u32()) / 2u32).to_u8(),
+                4u8 => png16_paeth(a, b, c),
+                _ => fail .Malformed,
+            }
+            raw[cur + x] = raw[cur + x] + add
+        }
+    }
+}
+
+/// Decodes a 16-bit PNG directly to tightly packed straight `RGBA16LE` (`w * h * 8` bytes).
+/// Invoked only when a tagged 16-bit PNG has a non-identity ICC or gAMA/cHRM transform.
+pub fn decode_png16_rgba16le(data: [u8], w: u32, h: u32, cancel: std.sync.Atomic<u32>) -> Vec<u8> fails { ImageError } {
+    if data.len() < 33u64 { fail .Malformed }
+    let color = data[25]
+    let interlace = data[28]
+    if data[24] != 16u8 || interlace > 1u8 { fail .Malformed }
+    let channels: u64 = match color {
+        0u8 => 1u64,
+        2u8 => 3u64,
+        4u8 => 2u64,
+        6u8 => 4u64,
+        _ => fail .Malformed,
+    }
+    let has_trns_gray = false
+    let trns_gray: u16 = 0u16
+    let has_trns_rgb = false
+    let trns_rgb = [0u16; 3]
+    let idat: Vec<u8> = []
+    let idat_count: u32 = 0u32
+    let single_idat_start: u64 = 0u64
+    let single_idat_len: u64 = 0u64
+    let pos: u64 = 8u64
+    let seen_ihdr = false
+    let seen_end = false
+    while pos <= data.len() && data.len() - pos >= 12u64 {
+        let len = std.bytes.load_u32_be(data, pos).to_u64()
+        if len > data.len() - pos - 12u64 { fail .Malformed }
+        let tag = data[pos + 4u64..pos + 8u64]
+        let d_at = pos + 8u64
+        let chunk_at = pos
+        pos = d_at + len + 4u64
+        if std.bytes.eq(tag, b"IHDR") {
+            if chunk_at != 8u64 || len != 13u64 { fail .Malformed }
+            check_png_chunk_crc(data, chunk_at, len)?
+            if std.bytes.load_u32_be(data, d_at) != w || std.bytes.load_u32_be(data, d_at + 4u64) != h {
+                fail .Malformed
+            }
+            seen_ihdr = true
+        } else if std.bytes.eq(tag, b"tRNS") {
+            check_png_chunk_crc(data, chunk_at, len)?
+            if color == 0u8 && len == 2u64 {
+                trns_gray = std.bytes.load_u16_be(data, d_at)
+                has_trns_gray = true
+            } else if color == 2u8 && len == 6u64 {
+                trns_rgb = [
+                    std.bytes.load_u16_be(data, d_at),
+                    std.bytes.load_u16_be(data, d_at + 2u64),
+                    std.bytes.load_u16_be(data, d_at + 4u64),
+                ]
+                has_trns_rgb = true
+            }
+        } else if std.bytes.eq(tag, b"IDAT") {
+            if !seen_ihdr { fail .Malformed }
+            check_png_chunk_crc(data, chunk_at, len)?
+            if idat_count == 0u32 {
+                single_idat_start = d_at
+                single_idat_len = len
+            } else if idat_count == 1u32 {
+                idat.push_bytes(data[single_idat_start..single_idat_start + single_idat_len])
+                idat.push_bytes(data[d_at..d_at + len])
+            } else {
+                idat.push_bytes(data[d_at..d_at + len])
+            }
+            idat_count += 1u32
+        } else if std.bytes.eq(tag, b"IEND") {
+            check_png_chunk_crc(data, chunk_at, len)?
+            seen_end = true
+            break
+        }
+    }
+    if !seen_ihdr || !seen_end || idat_count == 0u32 { fail .Malformed }
+    if is_canceled(cancel) { fail .Canceled }
+    let idat_slice = if idat_count == 1u32 {
+        data[single_idat_start..single_idat_start + single_idat_len]
+    } else {
+        idat.view_of()
+    }
+    if idat_slice.len() < 6u64 { fail .Malformed }
+    let adam7_x0 = [0u32, 4u32, 0u32, 2u32, 0u32, 1u32, 0u32]
+    let adam7_y0 = [0u32, 0u32, 4u32, 0u32, 2u32, 0u32, 1u32]
+    let adam7_dx = [8u32, 8u32, 4u32, 4u32, 2u32, 2u32, 1u32]
+    let adam7_dy = [8u32, 8u32, 8u32, 4u32, 4u32, 2u32, 2u32]
+    let passes: u64 = if interlace == 1u8 { 7u64 } else { 1u64 }
+    let bpp = channels * 2u64
+    let raw_len: u64 = 0u64
+    for p in 0u64..passes {
+        let (pw, ph) = if interlace == 1u8 {
+            png16_pass_size(w, h, adam7_x0[p], adam7_y0[p], adam7_dx[p], adam7_dy[p])
+        } else {
+            (w, h)
+        }
+        if pw > 0u32 && ph > 0u32 {
+            raw_len = checked_add(raw_len, checked_mul(ph.to_u64(), pw.to_u64() * bpp + 1u64)?)?
+        }
+    }
+    let raw: Vec<u8> = []
+    let opts = std.compress.deflate.Options { max_out: raw_len, size_hint: raw_len }
+    let got = std.compress.deflate.inflate_zlib_into(idat_slice, opts, mut raw) catch { _ => fail .Malformed }
+    if got != raw_len { fail .Malformed }
+    let want_adler = std.bytes.load_u32_be(idat_slice, idat_slice.len() - 4u64)
+    if std.compress.deflate.adler32(raw.view_of()[0u64..got]) != want_adler {
+        fail .Malformed
+    }
+    if is_canceled(cancel) { fail .Canceled }
+    let out_bytes = checked_mul(checked_mul(w.to_u64(), h.to_u64())?, 8u64)?
+    let out: Vec<u8> = Vec.filled(out_bytes, 0u8)
+    let raw_view = raw.view_of_mut()
+    let out_view = out.view_of_mut()
+    let wu = w.to_u64()
+    let at: u64 = 0u64
+    let band = CANCEL_BAND.to_u64()
+    for p in 0u64..passes {
+        let (pw, ph) = if interlace == 1u8 {
+            png16_pass_size(w, h, adam7_x0[p], adam7_y0[p], adam7_dx[p], adam7_dy[p])
+        } else {
+            (w, h)
+        }
+        if pw == 0u32 || ph == 0u32 { continue }
+        let stride = pw.to_u64() * bpp
+        png16_unfilter(mut raw_view, at, stride, ph.to_u64(), bpp)?
+        let x0 = if interlace == 1u8 { adam7_x0[p].to_u64() } else { 0u64 }
+        let y0 = if interlace == 1u8 { adam7_y0[p].to_u64() } else { 0u64 }
+        let dx = if interlace == 1u8 { adam7_dx[p].to_u64() } else { 1u64 }
+        let dy = if interlace == 1u8 { adam7_dy[p].to_u64() } else { 1u64 }
+        for py in 0u64..ph.to_u64() {
+            if py % band == 0u64 && is_canceled(cancel) { fail .Canceled }
+            let row_at = at + py * (stride + 1u64) + 1u64
+            let dst_y = y0 + py * dy
+            for px in 0u64..pw.to_u64() {
+                let s = row_at + px * bpp
+                let d = (dst_y * wu + x0 + px * dx) * 8u64
+                let r16: u16 = 0u16
+                let g16: u16 = 0u16
+                let b16: u16 = 0u16
+                let a16: u16 = 0xffffu16
+                if color == 0u8 {
+                    let g = std.bytes.load_u16_be(raw_view, s)
+                    r16 = g
+                    g16 = g
+                    b16 = g
+                    if has_trns_gray && g == trns_gray { a16 = 0u16 }
+                } else if color == 2u8 {
+                    r16 = std.bytes.load_u16_be(raw_view, s)
+                    g16 = std.bytes.load_u16_be(raw_view, s + 2u64)
+                    b16 = std.bytes.load_u16_be(raw_view, s + 4u64)
+                    if has_trns_rgb && r16 == trns_rgb[0] && g16 == trns_rgb[1] && b16 == trns_rgb[2] {
+                        a16 = 0u16
+                    }
+                } else if color == 4u8 {
+                    let g = std.bytes.load_u16_be(raw_view, s)
+                    r16 = g
+                    g16 = g
+                    b16 = g
+                    a16 = std.bytes.load_u16_be(raw_view, s + 2u64)
+                } else {
+                    r16 = std.bytes.load_u16_be(raw_view, s)
+                    g16 = std.bytes.load_u16_be(raw_view, s + 2u64)
+                    b16 = std.bytes.load_u16_be(raw_view, s + 4u64)
+                    a16 = std.bytes.load_u16_be(raw_view, s + 6u64)
+                }
+                std.bytes.store_u16_le_slice(mut out_view, d, r16)
+                std.bytes.store_u16_le_slice(mut out_view, d + 2u64, g16)
+                std.bytes.store_u16_le_slice(mut out_view, d + 4u64, b16)
+                std.bytes.store_u16_le_slice(mut out_view, d + 6u64, a16)
+            }
+        }
+        at += (stride + 1u64) * ph.to_u64()
+    }
+    move out
+}

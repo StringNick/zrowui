@@ -1,0 +1,74 @@
+// Shows a frame on the window that is bound: the target of `render_frame` is copied to an image of the swapchain, so what was drawn can still be read
+// back, and the pipelines are the same with a window and without one.
+namespace zrowui_gpu_vulkan
+
+const ACQUIRE_NS: u64 = 250_000_000u64
+
+/// `.Busy`: the window has another size than the frame by now, or no image is free. The frame is due again.
+pub fn Surface.show_target(mut s: Surface, mut c: Core) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if !s.has_swap || !s.drawn || !s.usable(c) { fail .Invalid }
+    s.swap.ensure(c.inst.handle, c.phys, c.dev, c.passes.clear, c.inst.android, s.w, s.h)?
+    if s.swap.retired.len() > 0u64 {
+        // A window changes its size seldom: nothing of the old images is in use any more after this.
+        let _ = VkDlBridgeC.dev_wait_idle(c.dev)
+        for item in s.swap.retired { Swapchain.destroy_dead_now(c.dev, item) }
+        s.swap.retired.clear()
+    }
+    // The copy before this one is over, and with it the use of its semaphore.
+    begin_slot_vk(mut s, mut c, true, 0u64)?
+    let cb = s.aux.cb
+    let got = take_image(mut s, c) catch { e => { let _ = VkDlBridgeC.end_cmd_buf(c.dev, cb); fail e } }
+    let shown = s.swap.images[got.index.to_u64()]
+    let to_transfer = zrowui_vulkan_gen.VK_PIPELINE_STAGE_TRANSFER_BIT
+    // The stage before is the one `queue_submit` waits for the image in.
+    VkDlBridgeC.cmd_image_barrier(
+        c.dev, cb, zrowui_vulkan_gen.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, to_transfer, 0u32, zrowui_vulkan_gen.VK_ACCESS_TRANSFER_WRITE_BIT,
+        zrowui_vulkan_gen.VK_IMAGE_LAYOUT_UNDEFINED.raw, zrowui_vulkan_gen.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL.raw, shown.image,
+    )
+    VkDlBridgeC.cmd_image_to_image(c.dev, cb, s.target_image.image, shown.image, s.w, s.h, if s.swap.format.format == TARGET_FORMAT { 0i32 } else { 1i32 })
+    VkDlBridgeC.cmd_image_barrier(
+        c.dev, cb, to_transfer, zrowui_vulkan_gen.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, zrowui_vulkan_gen.VK_ACCESS_TRANSFER_WRITE_BIT, 0u32,
+        zrowui_vulkan_gen.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL.raw, zrowui_vulkan_gen.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR.raw, shown.image,
+    )
+    check_vk(VkDlBridgeC.end_cmd_buf(c.dev, cb), .FrameFailed)?
+    let serial = c.submit(Submission {
+        cb: cb, fence: s.aux.fence, queries: 0u64, slot_index: 0u32, has_report: false, surface_id: s.id,
+        wait_sem: s.swap.acquire[got.sem_slot.to_u64()].sem, signal_sem: shown.done, is_fx_frame: false,
+    })?
+    s.aux.serial = serial
+    if serial > s.last_serial { s.last_serial = serial }
+    s.swap.submitted(got, serial)
+    match present_outcome_of(VkDlBridgeC.queue_present(c.dev, shown.done, s.swap.handle, got.index)) {
+        // Android says `Suboptimal` for as long as the device is turned, and shows the frame.
+        .Presented | .Suboptimal => {},
+        .OutOfDate => { s.swap.stale = true; fail .Busy },
+        .SurfaceLost => { s.swap.lost = true; fail .FrameFailed },
+        .DeviceLost => { c.lost = true; fail .FrameFailed },
+        .Failed => fail .FrameFailed,
+    }
+}
+
+fn take_image(mut s: Surface, c: Core) -> Acquired needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let slot = s.swap.next_acquire
+    let i = slot.to_u64()
+    if s.swap.acquire[i].sem == 0u64 {
+        let sem: u64 = 0u64
+        check_vk(VkDlBridgeC.make_semaphore(c.dev, mut sem), .Resource)?
+        s.swap.acquire[i].sem = sem
+    }
+    let index: u32 = 0u32
+    let r = VkDlBridgeC.acquire_next_image(c.dev, s.swap.handle, ACQUIRE_NS, s.swap.acquire[i].sem, mut index)
+    if r == zrowui_vulkan_gen.VK_SUCCESS.raw || r == zrowui_vulkan_gen.VK_SUBOPTIMAL_KHR.raw {
+        let got = Acquired { index: index, sem_slot: slot }
+        s.swap.acquired = .Some(got)
+        s.swap.next_acquire = (slot + 1u32) % ACQUIRE_RING.to_u32()
+        return got
+    }
+    match present_outcome_of(r) {
+        .OutOfDate => { s.swap.stale = true; fail .Busy },
+        .SurfaceLost => { s.swap.lost = true; fail .FrameFailed },
+        .DeviceLost => fail .FrameFailed,
+        // It waited, and every image was still on the display.
+        _ => fail .Busy,
+    }
+}

@@ -1,0 +1,941 @@
+// DOM-guided stateful UI fuzzer with universal oracles and a delta shrinker.
+// Reuses `Subject`, `Step`, `Scenario`, `Happens`, `Motion`, `Happened`, `Memory`, and `audit_scene`.
+namespace zrowui_measure
+
+@derive(Eq, Show)
+pub struct Fuzz {
+    pub seed: u64
+    pub steps: u32
+    pub hz: u32
+    pub scale: f32
+    pub full_frames: bool
+    pub kept_every: u32
+    pub audit_every: u32
+    pub audit_ignore: Vec<zrowui_ai_harness.AuditKind>
+    pub check_motion: bool
+    pub may_jump: Vec<str>
+    pub endless: bool
+    pub allow_resize: bool
+    pub max_frame_k: u64
+    pub max_allocs: u64
+    pub max_slot_growth: u64
+    pub max_footprint_growth: u64
+    pub shrink_budget: u32
+    pub font_dir: str
+    /// Check duplicate keys, ambiguous anchors, ambiguous focus targets, and focus continuity across rebuilds.
+    pub check_identity: bool = true
+    /// Check engine/UI interaction lifecycle invariants (hover, press, capture, focus, state bits, text target, hit geometry).
+    pub check_invariants: bool = true
+    /// Suppression rules for intentional exceptions.
+    pub suppress: Vec<DiagSuppress> = []
+}
+
+pub fn Fuzz.new() -> Fuzz {
+    Fuzz {
+        seed: 1u64, steps: 60u32, hz: 120u32, scale: 1.0f32, full_frames: false, kept_every: 1u32, audit_every: 4u32,
+        audit_ignore: [], check_motion: true, may_jump: [], endless: false, allow_resize: true,
+        max_frame_k: 0u64, max_allocs: 0u64, max_slot_growth: 0u64, max_footprint_growth: 0u64, shrink_budget: 48u32,
+        font_dir: "", check_identity: true, check_invariants: true, suppress: [],
+    }
+}
+
+pub fn Fuzz.seed(move f: Fuzz, seed: u64) -> Fuzz { f.seed = seed; f }
+pub fn Fuzz.steps(move f: Fuzz, steps: u32) -> Fuzz { f.steps = steps; f }
+pub fn Fuzz.full(move f: Fuzz) -> Fuzz { f.full_frames = true; f }
+pub fn Fuzz.no_audit(move f: Fuzz) -> Fuzz { f.audit_every = 0u32; f }
+pub fn Fuzz.no_kept(move f: Fuzz) -> Fuzz { f.kept_every = 0u32; f }
+pub fn Fuzz.no_identity(move f: Fuzz) -> Fuzz { f.check_identity = false; f }
+pub fn Fuzz.no_invariants(move f: Fuzz) -> Fuzz { f.check_invariants = false; f }
+pub fn Fuzz.suppress_diag(move f: Fuzz, code: str, element_prefix: str) -> Fuzz { f.suppress.push(DiagSuppress.of(code, element_prefix)); f }
+pub fn Fuzz.no_resize(move f: Fuzz) -> Fuzz { f.allow_resize = false; f }
+pub fn Fuzz.endless_motion(move f: Fuzz) -> Fuzz { f.endless = true; f }
+pub fn Fuzz.may_jump(move f: Fuzz, move names: Vec<str>) -> Fuzz { f.may_jump = move names; f }
+pub fn Fuzz.audit_ignore(move f: Fuzz, move kinds: Vec<zrowui_ai_harness.AuditKind>) -> Fuzz { f.audit_ignore = move kinds; f }
+pub fn Fuzz.budgets(move f: Fuzz, max_frame_k: u64, max_allocs: u64) -> Fuzz { f.max_frame_k = max_frame_k; f.max_allocs = max_allocs; f }
+pub fn Fuzz.leak_limits(move f: Fuzz, max_slots: u64, max_bytes: u64) -> Fuzz { f.max_slot_growth = max_slots; f.max_footprint_growth = max_bytes; f }
+
+@derive(Eq, Show)
+pub enum FuzzViolation {
+    NaNOrNegativeBox { step: u64, node: u32 }
+    SyncNeverConverged { step: u64 }
+    StaleKept { step: u64, place: str, how: str }
+    MotionJerk { step: u64, jerk: Jerk }
+    Restless { step: u64, awake: str }
+    InstructionBudget { step: u64, instr_k: u64, budget_k: u64, part: str }
+    AllocBudget { step: u64, allocs: u64, budget: u64 }
+    NodeLeak { warmup_slots: u64, end_slots: u64, end_live: u64, end_tree: u64 }
+    FootprintLeak { warmup_bytes: u64, end_bytes: u64 }
+    AuditFailed { step: u64, kind: zrowui_ai_harness.AuditKind, node: u32, message: str }
+    Diagnostic { step: u64, diag: Diag }
+    SessionFailed(PlayError)
+}
+
+@derive(Eq, Show)
+pub struct FuzzSummary { pub seed: u64, pub steps_run: u64, pub visited_targets: u64, pub max_frame_k: u64, pub max_allocs: u64, pub memory: Memory }
+
+pub struct FuzzFailure<Msg> { pub seed: u64, pub violation: FuzzViolation, pub original_steps: u64, pub minimal: Scenario<Msg>, pub diag: Option<Diag> = .None }
+
+pub fn FuzzSummary.say(s: FuzzSummary, name: str) -> str {
+    "$name  OK  seed ${s.seed}, ${s.steps_run} steps, ${s.visited_targets} targets, max ${millions(s.max_frame_k)} M instr, ${s.max_allocs} allocs, ${s.memory.live_nodes} live (${s.memory.view_slots} slots, ${s.memory.tree_nodes} tree)\n"
+}
+
+priv fn mb_tenths(bytes: u64) -> str { let r = (bytes * 10u64 + 524_288u64) / 1_048_576u64; "${r / 10u64}.${r % 10u64}" }
+priv fn f32_lit(v: f32) -> str { let s = "${std.f64.round(v.to_f64() * 10.0) / 10.0}"; if s.contains(".") { "${s}f32" } else { "${s}.0f32" } }
+priv fn esc_str(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") }
+
+priv fn violation_say(v: FuzzViolation) -> str {
+    match v {
+        .NaNOrNegativeBox { step, node } => "step ${step + 1u64}: node $node laid out with NaN, infinite, or negative box",
+        .SyncNeverConverged { step } => "step ${step + 1u64}: sync loop did not converge after 5 passes",
+        .StaleKept { step, place, how } => "step ${step + 1u64}: stale kept view at $place ($how)",
+        .MotionJerk { step, jerk } => "step ${step + 1u64}: motion jerk: ${jerk.say(1000.0f32 / 120.0f32)}",
+        .Restless { step, awake } => "step ${step + 1u64}: UI never came to rest within 3000 ms: $awake",
+        .InstructionBudget { step, instr_k, budget_k, part } => "step ${step + 1u64}: frame used ${millions(instr_k)} M instructions (budget ${millions(budget_k)} M, mostly $part)",
+        .AllocBudget { step, allocs, budget } => "step ${step + 1u64}: frame made $allocs heap allocations (budget $budget)",
+        .NodeLeak { warmup_slots, end_slots, end_live, end_tree } => "node/slot leak: view slots grew $warmup_slots -> $end_slots ($end_live live, $end_tree tree nodes)",
+        .FootprintLeak { warmup_bytes, end_bytes } => "memory footprint leak: ${mb_tenths(warmup_bytes)} -> ${mb_tenths(end_bytes)} MB",
+        .AuditFailed { step, kind, node, message } => "step ${step + 1u64}: audit ${kind.name()} on node $node: $message",
+        .Diagnostic { step, diag } => "step ${step + 1u64}: ${diag.code} (${diag.owner}) at ${diag.element}: ${diag.detail}",
+        .SessionFailed(e) => "session failed: ${e.say()}",
+    }
+}
+
+priv fn step_code<Msg>(st: Step<Msg>) -> str {
+    match st {
+        .Send(_) => ".Send(msg)", .Click(id) => ".Click(\"${esc_str(id)}\")",
+        .ClickAt { x, y } => ".ClickAt { x: ${f32_lit(x)}, y: ${f32_lit(y)} }",
+        .DoubleClick(id) => ".DoubleClick(\"${esc_str(id)}\")", .Hover(id) => ".Hover(\"${esc_str(id)}\")",
+        .HoverAt { x, y } => ".HoverAt { x: ${f32_lit(x)}, y: ${f32_lit(y)} }",
+        .HoverNeutral => ".HoverNeutral", .PointerLeave => ".PointerLeave", .PointerCancel => ".PointerCancel",
+        .PressDown(id) => ".PressDown(\"${esc_str(id)}\")",
+        .PressUpAt { x, y } => ".PressUpAt { x: ${f32_lit(x)}, y: ${f32_lit(y)} }",
+        .Scroll { over, dx, dy, ms } => ".Scroll { over: \"${esc_str(over)}\", dx: ${f32_lit(dx)}, dy: ${f32_lit(dy)}, ms: ${ms}u32 }",
+        .Drag { from, to, ms } => ".Drag { from: \"${esc_str(from)}\", to: \"${esc_str(to)}\", ms: ${ms}u32 }",
+        .Key(c) => ".Key(\"${esc_str(c)}\")", .Type(s) => ".Type(\"${esc_str(s)}\")", .Focus(id) => ".Focus(\"${esc_str(id)}\")",
+        .Resize { width, height, ms } => ".Resize { width: ${width}u32, height: ${height}u32, ms: ${ms}u32 }",
+        .Beside { index, n } => ".Beside { index: ${index}u64, n: ${n}u64 }", .Wait(ms) => ".Wait(${ms}u32)", .Rest => ".Rest",
+    }
+}
+
+pub fn FuzzFailure.say<Msg>(f: FuzzFailure<Msg>, name: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("$name  FAIL  seed ${f.seed} (${f.original_steps} -> ${f.minimal.steps.len()} steps)\n  ! ${violation_say(f.violation)}\n")
+    if f.diag is .Some(d) {
+        for line in d.say().split("\n") {
+            if !line.is_empty() { b.push_str("    $line\n") }
+        }
+    }
+    for i in 0u64..f.minimal.steps.len() { b.push_str("  ${i + 1u64}. ${step_code(f.minimal.steps[i])}\n") }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+// ---- Deterministic PRNG & DOM target discovery ----
+
+@derive(Copy) priv struct Rng { state: u64 }
+
+@overflow(wrap)
+priv fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state += 0x9E3779B97F4A7C15u64
+    let z = (r.state ^ (r.state >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn Rng.bound(mut r: Rng, n: u64) -> u64 { if n <= 1u64 { 0u64 } else { r.next_u64() % n } }
+
+@derive(Copy, Eq) priv enum TargetKind { Click, Input, Scroll { axes: u8 } }
+priv struct Target { kind: TargetKind, test_id: str, x: f32, y: f32, tag: str }
+
+priv const ADVERSARIAL_TEXTS: [str; 9] = [
+    "", "   ", "cafe\u{0301} na\u{0308}ive", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}",
+    "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627} Hello \u{202E}cba\u{202C}", "\u{65E5}\u{672C}\u{8A9E}\u{30C6}\u{30B9}\u{30C8}\u{4E2D}\u{6587}",
+    "supercalifragilisticexpialidocious_unbreakable_identifier_0123456789_abcdefghij",
+    "# Title\n- item 1\n- `code` **bold**", "\u{FFFD}\u{200B}\u{202E}edge",
+]
+priv const FUZZ_CHORDS: [str; 10] = ["Escape", "Tab", "Shift+Tab", "Enter", "Backspace", "ArrowDown", "ArrowUp", "PageDown", "PageUp", "Meta+K"]
+priv const FUZZ_SIZES: [(u32, u32); 4] = [(1440u32, 900u32), (900u32, 700u32), (640u32, 480u32), (320u32, 568u32)]
+
+priv fn clip_box(mut r: [f32; 4], x: f32, y: f32, w: f32, h: f32) {
+    let (x1, y1) = (std.f32.min(r[0] + r[2], x + w), std.f32.min(r[1] + r[3], y + h))
+    r[0] = std.f32.max(r[0], x); r[1] = std.f32.max(r[1], y)
+    r[2] = std.f32.max(x1 - r[0], 0.0f32); r[3] = std.f32.max(y1 - r[1], 0.0f32)
+}
+
+priv fn hidden_in_tree(tree: zrowui_core_tree.Tree, idx: u32) -> bool {
+    let n = tree.nodes[idx.to_u64()]
+    n.gfx.has(.Hidden) || n.paint_slot != zrowui_core_wire.NONE_INDEX && n.paint_slot.to_u64() < tree.paints.len() && tree.paints[n.paint_slot.to_u64()].style.hidden
+}
+
+priv fn visible_center<Msg>(mut sess: zrowui_ui.AppSession<Msg>, h: zrowui_core_wire.Handle) -> Option<[f32; 2]> {
+    if !sess.engine.ctx.tree.is_live(h) || hidden_in_tree(sess.engine.ctx.tree, h.index) { return .None }
+    let .Some(b) = sess.engine.window_rect(h) else { return .None }
+    let eff = if sess.config.scale > 0.0f32 { sess.config.scale } else { 1.0f32 }
+    let r = [b.x, b.y, b.w, b.h]
+    clip_box(mut r, 0.0f32, 0.0f32, sess.config.width.to_f32() / eff, sess.config.height.to_f32() / eff)
+    let (cur, guard) = (sess.engine.ctx.tree.nodes[h.index.to_u64()].parent, 0u32)
+    while cur != zrowui_core_wire.NONE_INDEX && guard < 256u32 {
+        if hidden_in_tree(sess.engine.ctx.tree, cur) { return .None }
+        let n = sess.engine.ctx.tree.nodes[cur.to_u64()]
+        if cur == sess.win.index || n.paint_slot != zrowui_core_wire.NONE_INDEX && (sess.engine.ctx.tree.paints[n.paint_slot.to_u64()].style.clip || sess.engine.ctx.tree.paints[n.paint_slot.to_u64()].style.scroll != 0u16) {
+            if sess.engine.window_rect(zrowui_core_wire.Handle.new(cur, n.generation)) is .Some(c) { clip_box(mut r, c.x, c.y, c.w, c.h) }
+        }
+        cur = n.parent; guard += 1u32
+    }
+    if !std.f32.is_finite(r[0]) || !std.f32.is_finite(r[1]) || !std.f32.is_finite(r[2]) || !std.f32.is_finite(r[3]) || r[2] < 2.0f32 || r[3] < 2.0f32 { return .None }
+    let (cx, cy) = (r[0] + r[2] * 0.5f32, r[1] + r[3] * 0.5f32)
+    let .Some(hit) = sess.engine.hit_test_point(sess.win, cx, cy) else { return .None }
+    let (c, g2) = (hit, 0u32)
+    while c != zrowui_core_wire.NONE_INDEX && g2 < 256u32 {
+        if c == h.index { return .Some([cx, cy]) }
+        c = sess.engine.ctx.tree.nodes[c.to_u64()].parent; g2 += 1u32
+    }
+    .None
+}
+
+priv fn target_tag(p: str, uid: str, key: str, x: f32, y: f32) -> str {
+    if !uid.is_empty() { "$p:$uid" } else if !key.is_empty() { "$p:k:$key" } else { "$p:@${(x / 16.0f32).to_i32()},${(y / 16.0f32).to_i32()}" }
+}
+
+priv fn discover_targets<Msg>(mut sess: zrowui_ui.AppSession<Msg>) -> Vec<Target> {
+    let counts: Map<str, u64> = Map.new()
+    for i in 0u64..sess.reconciler.nodes.len() {
+        if sess.reconciler.nodes[i].alive && !sess.reconciler.nodes[i].test_id.is_empty() {
+            let tid = sess.reconciler.nodes[i].test_id
+            counts.insert(tid.clone(), (counts.lookup(tid) ?? 0u64) + 1u64)
+        }
+    }
+    let out: Vec<Target> = []
+    for i in 0u64..sess.reconciler.nodes.len() {
+        let n = sess.reconciler.nodes[i]
+        if !n.alive || n.disabled { continue }
+        let is_in = n.kind == .TextInput || n.input_id != 0u32 || n.handlers.any { h => h.on == .Input || h.on == .TextInput }
+        let is_cl = !is_in && (n.clickable || n.kind == .Button || n.handlers.any { h => h.on == .Click || h.on == .DoubleClick || h.on == .PointerDown || h.on == .Hover })
+        let axes = n.scroll_axes | match n.style.get_overflow() { .Some(.Scroll) => 3u8, .Some(.ScrollX) => 1u8, .Some(.ScrollY) => 2u8, _ => 0u8 }
+        if !is_in && !is_cl && axes == 0u8 { continue }
+        let .Some(pt) = visible_center<Msg>(mut sess, n.handle) else { continue }
+        let uid = if !n.test_id.is_empty() && (counts.lookup(n.test_id) ?? 0u64) == 1u64 { n.test_id.clone() } else { "" }
+        if is_in { out.push(Target { kind: .Input, test_id: uid.clone(), x: pt[0], y: pt[1], tag: target_tag("in", uid, n.key, pt[0], pt[1]) }) }
+        else if is_cl { out.push(Target { kind: .Click, test_id: uid.clone(), x: pt[0], y: pt[1], tag: target_tag("cl", uid, n.key, pt[0], pt[1]) }) }
+        if axes != 0u8 && !uid.is_empty() { out.push(Target { kind: .Scroll { axes: axes }, test_id: uid.clone(), x: pt[0], y: pt[1], tag: target_tag("sc", uid, n.key, pt[0], pt[1]) }) }
+    }
+    out
+}
+
+priv fn choose_target(mut rng: Rng, pool: [Target], mut visited: Set<str>) -> Target {
+    let fresh: Vec<u64> = [i for i in 0u64..pool.len() if !visited.contains(pool[i].tag)]
+    let idx = if !fresh.is_empty() && rng.bound(100u64) < 70u64 { fresh[rng.bound(fresh.len())] } else { rng.bound(pool.len()) }
+    let _ = visited.insert(pool[idx].tag.clone())
+    pool[idx].clone()
+}
+
+priv fn pick_round_trip<Msg>(
+    mut rng: Rng, mut sess: zrowui_ui.AppSession<Msg>, cfg: Fuzz, clicks: [Target], inputs: [Target], scrolls: [Target],
+    beside_len: u64, mut beside_counts: Vec<u64>, mut visited: Set<str>, mut queued: Vec<Step<Msg>>,
+) -> Option<Step<Msg>> {
+    let kind = rng.bound(10u64)
+    let neutral = find_neutral_point<Msg>(mut sess)
+    if (kind == 0u64 || kind == 1u64 || kind == 2u64) && clicks.len() > 0u64 {
+        let t = choose_target(mut rng, clicks, mut visited)
+        if t.test_id.is_empty() { return .None }
+        if kind == 0u64 {
+            // hover -> leave (or neutral)
+            queued.push(if rng.bound(2u64) == 0u64 { .PointerLeave } else { .HoverNeutral })
+            return .Some(.Hover(t.test_id))
+        }
+        if kind == 1u64 {
+            // hover -> click -> [rest if animating] -> click -> leave (expand -> collapse under cursor -> leave!)
+            queued.push(.Click(t.test_id.clone()))
+            if cfg.full_frames { queued.push(.Rest) }
+            queued.push(.Click(t.test_id.clone()))
+            queued.push(.PointerLeave)
+            return .Some(.Hover(t.test_id))
+        }
+        // hover -> click -> leave
+        queued.push(.Click(t.test_id.clone()))
+        queued.push(.PointerLeave)
+        return .Some(.Hover(t.test_id))
+    }
+    if (kind == 3u64 || kind == 4u64) && clicks.len() > 0u64 {
+        let t = choose_target(mut rng, clicks, mut visited)
+        if t.test_id.is_empty() { return .None }
+        if kind == 3u64 {
+            // press -> drag outside -> release -> leave
+            let pt = neutral ?? [1.0f32, 1.0f32]
+            queued.push(.PressUpAt { x: pt[0], y: pt[1] })
+            queued.push(.PointerLeave)
+            return .Some(.PressDown(t.test_id))
+        }
+        // press -> cancel
+        queued.push(.PointerCancel)
+        return .Some(.PressDown(t.test_id))
+    }
+    if kind == 5u64 && inputs.len() > 0u64 {
+        let t = choose_target(mut rng, inputs, mut visited)
+        if t.test_id.is_empty() { return .None }
+        if beside_len > 0u64 && rng.bound(2u64) == 0u64 {
+            // focus field -> parent rebuild/beside -> type
+            let idx = rng.bound(beside_len); let n = beside_counts[idx]; beside_counts[idx] = n + 1u64
+            queued.push(.Beside { index: idx, n: n })
+            queued.push(.Type(ADVERSARIAL_TEXTS[rng.bound(ADVERSARIAL_TEXTS.len())].clone()))
+            return .Some(.Focus(t.test_id))
+        }
+        // focus -> blur
+        if neutral is .Some(pt) { queued.push(.ClickAt { x: pt[0], y: pt[1] }) } else { queued.push(.Key("Escape")) }
+        return .Some(.Focus(t.test_id))
+    }
+    if kind == 6u64 && scrolls.len() > 0u64 {
+        let t = choose_target(mut rng, scrolls, mut visited)
+        let axes = match t.kind { .Scroll { axes } => axes, _ => 2u8 }
+        let dy = if (axes & 2u8) != 0u8 { 240.0f32 } else { 0.0f32 }
+        let dx = if (axes & 1u8) != 0u8 && dy == 0.0f32 { 180.0f32 } else { 0.0f32 }
+        if clicks.len() > 0u64 && !clicks[0].test_id.is_empty() && rng.bound(2u64) == 0u64 {
+            // hover -> scroll -> rest -> leave
+            let c = choose_target(mut rng, clicks, mut visited)
+            if !c.test_id.is_empty() {
+                queued.push(.Scroll { over: t.test_id, dx: dx, dy: dy, ms: 80u32 })
+                queued.push(.Rest)
+                queued.push(.PointerLeave)
+                return .Some(.Hover(c.test_id))
+            }
+        }
+        // scroll away -> scroll back
+        queued.push(.Scroll { over: t.test_id.clone(), dx: -dx, dy: -dy, ms: 80u32 })
+        return .Some(.Scroll { over: t.test_id, dx: dx, dy: dy, ms: 80u32 })
+    }
+    if kind == 7u64 && clicks.len() > 0u64 {
+        let t = choose_target(mut rng, clicks, mut visited)
+        if t.test_id.is_empty() { return .None }
+        if beside_len > 0u64 {
+            // hover/press -> state/reorder/remove -> leave/release
+            let idx = rng.bound(beside_len); let n = beside_counts[idx]; beside_counts[idx] = n + 1u64
+            queued.push(.Beside { index: idx, n: n })
+            queued.push(.PointerLeave)
+            return .Some(.Hover(t.test_id))
+        }
+        // open popup -> Escape
+        queued.push(.Key("Escape"))
+        return .Some(.Click(t.test_id))
+    }
+    if kind == 8u64 && cfg.allow_resize {
+        // resize -> restore size
+        let eff = if sess.config.scale > 0.0f32 { sess.config.scale } else { 1.0f32 }
+        let orig_w = std.num.max((sess.config.width.to_f32() / eff).to_u32(), 100u32)
+        let orig_h = std.num.max((sess.config.height.to_f32() / eff).to_u32(), 100u32)
+        let sz = FUZZ_SIZES[rng.bound(FUZZ_SIZES.len())]
+        queued.push(.Resize { width: orig_w, height: orig_h, ms: 40u32 })
+        return .Some(.Resize { width: sz.0, height: sz.1, ms: 40u32 })
+    }
+    if kind == 9u64 && clicks.len() >= 2u64 {
+        // switch A -> B -> A
+        let a = choose_target(mut rng, clicks, mut visited)
+        let b = choose_target(mut rng, clicks, mut visited)
+        if !a.test_id.is_empty() && !b.test_id.is_empty() && a.test_id != b.test_id {
+            queued.push(.Click(b.test_id))
+            queued.push(.Click(a.test_id.clone()))
+            queued.push(.PointerLeave)
+            return .Some(.Click(a.test_id))
+        }
+    }
+    .None
+}
+
+priv fn pick_step<Msg>(
+    mut rng: Rng, mut sess: zrowui_ui.AppSession<Msg>, cfg: Fuzz, beside_len: u64, mut beside_counts: Vec<u64>,
+    mut visited: Set<str>, mut queued: Vec<Step<Msg>>, can_queue: bool,
+) -> Step<Msg> {
+    let (clicks, inputs, scrolls): (Vec<Target>, Vec<Target>, Vec<Target>) = ([], [], [])
+    let all = discover_targets<Msg>(mut sess)
+    for t in move all {
+        match t.kind { .Click => clicks.push(move t), .Input => inputs.push(move t), .Scroll { .. } => scrolls.push(move t) }
+    }
+    let w_cl = if clicks.is_empty() { 0u64 } else { 38u64 }
+    let w_rt = if !can_queue || (clicks.is_empty() && inputs.is_empty() && scrolls.is_empty()) { 0u64 } else { 22u64 }
+    let w_sc = if scrolls.is_empty() { 0u64 } else { 18u64 }
+    let w_in = if inputs.is_empty() { 0u64 } else { 14u64 }
+    let w_be = if beside_len == 0u64 { 0u64 } else { 10u64 }
+    let w_re = if cfg.allow_resize { 4u64 } else { 0u64 }
+    let roll = rng.bound(w_cl + w_rt + w_sc + w_in + 12u64 + w_be + w_re)
+    if roll < w_cl {
+        let t = choose_target(mut rng, clicks.view_of(), mut visited)
+        if t.test_id.is_empty() { return .ClickAt { x: t.x, y: t.y } }
+        let m = rng.bound(20u64)
+        return if m < 3u64 { .Hover(t.test_id) } else if m == 3u64 { .DoubleClick(t.test_id) } else { .Click(t.test_id) }
+    }
+    roll -= w_cl
+    if roll < w_rt {
+        if pick_round_trip<Msg>(mut rng, mut sess, cfg, clicks.view_of(), inputs.view_of(), scrolls.view_of(), beside_len, mut beside_counts, mut visited, mut queued) is .Some(first) {
+            return first
+        }
+        if !clicks.is_empty() {
+            let t = choose_target(mut rng, clicks.view_of(), mut visited)
+            return if t.test_id.is_empty() { .ClickAt { x: t.x, y: t.y } } else { .Click(t.test_id) }
+        }
+        return .Key(FUZZ_CHORDS[rng.bound(FUZZ_CHORDS.len())].clone())
+    }
+    roll -= w_rt
+    if roll < w_sc {
+        let t = choose_target(mut rng, scrolls.view_of(), mut visited)
+        let axes = match t.kind { .Scroll { axes } => axes, _ => 2u8 }
+        let (dx, dy) = (if (axes & 1u8) != 0u8 { [-300.0f32, -120.0f32, 120.0f32, 300.0f32][rng.bound(4u64)] } else { 0.0f32 },
+            if (axes & 2u8) != 0u8 { [-600.0f32, -180.0f32, 180.0f32, 600.0f32][rng.bound(4u64)] } else { 0.0f32 })
+        return .Scroll { over: t.test_id, dx: dx, dy: dy, ms: 100u32 }
+    }
+    roll -= w_sc
+    if roll < w_in {
+        let t = choose_target(mut rng, inputs.view_of(), mut visited)
+        if can_queue { queued.push(.Type(ADVERSARIAL_TEXTS[rng.bound(ADVERSARIAL_TEXTS.len())].clone())) }
+        return if !t.test_id.is_empty() { .Focus(t.test_id) } else { .ClickAt { x: t.x, y: t.y } }
+    }
+    roll -= w_in
+    if roll < 12u64 { return .Key(FUZZ_CHORDS[rng.bound(FUZZ_CHORDS.len())].clone()) }
+    roll -= 12u64
+    if roll < w_be {
+        let idx = rng.bound(beside_len); let n = beside_counts[idx]; beside_counts[idx] = n + 1u64
+        return .Beside { index: idx, n: n }
+    }
+    let sz = FUZZ_SIZES[rng.bound(FUZZ_SIZES.len())]
+    .Resize { width: sz.0, height: sz.1, ms: 50u32 }
+}
+
+// ---- Unified trace runner (exploration + shrink replay) ----
+
+priv enum StepActs<Msg> { Ok(Vec<Act<Msg>>), Skip, Fail(PlayError) }
+priv fn ticks_for(ms: u32, tick_ns: u64) -> u64 { std.num.max((ms.to_u64() * 1_000_000u64 + tick_ns / 2u64) / tick_ns, 1u64) }
+
+priv fn try_point<Msg>(mut t: zrowui_ui.UiDriver<Msg>, at: u64, id: str) -> Result<Option<[f32; 2]>, PlayError> needs { zrowui_text_engine.HbC } {
+    let q = t.point_of(id) catch { why => return match why { .NotFound | .NotVisible | .Covered => .Ok(.None), _ => .Err(.Step { at: at, id: id.clone(), why: why }) } }
+    .Ok(.Some(q))
+}
+
+priv fn step_acts<Msg: std.Clone>(mut t: zrowui_ui.UiDriver<Msg>, at: u64, step: Step<Msg>, tick_ns: u64, scale: f32) -> StepActs<Msg> needs { zrowui_text_engine.HbC } {
+    let out: Vec<Act<Msg>> = []
+    match step {
+        .Send(m) => out.push(.Send(m.clone())),
+        .Hover(id) => match try_point<Msg>(mut t, at, id) { .Err(e) => return .Fail(e.clone()), .Ok(.None) => return .Skip, .Ok(.Some(q)) => out.push(.Input(at_point(.PointerMove, q[0], q[1], 0u32))) },
+        .HoverAt { x, y } => out.push(.Input(at_point(.PointerMove, x, y, 0u32))),
+        .HoverNeutral => {
+            if find_neutral_point<Msg>(mut t.sess) is .Some(pt) {
+                out.push(.Input(at_point(.PointerMove, pt[0], pt[1], 0u32)))
+            } else {
+                out.push(.Input(zrowui_engine.HostInput.new(.PointerExit)))
+            }
+        }
+        .PointerLeave => out.push(.Input(zrowui_engine.HostInput.new(.PointerExit))),
+        .PointerCancel => out.push(.Input(zrowui_engine.HostInput.new(.PointerCancel))),
+        .PressDown(id) => match try_point<Msg>(mut t, at, id) {
+            .Err(e) => return .Fail(e.clone()), .Ok(.None) => return .Skip,
+            .Ok(.Some(q)) => { out.push(.Input(at_point(.PointerMove, q[0], q[1], 0u32))); out.push(.Input(at_point(.PointerDown, q[0], q[1], 1u32))) }
+        },
+        .PressUpAt { x, y } => { out.push(.Input(at_point(.PointerMove, x, y, 0u32))); out.push(.Input(at_point(.PointerUp, x, y, 1u32))) },
+        .Click(id) | .DoubleClick(id) => match try_point<Msg>(mut t, at, id) {
+            .Err(e) => return .Fail(e.clone()), .Ok(.None) => return .Skip,
+            .Ok(.Some(q)) => {
+                out.push(.Input(at_point(.PointerMove, q[0], q[1], 0u32)))
+                for i in 1u32..(if step is .DoubleClick(_) { 3u32 } else { 2u32 }) { out.push(.Input(at_point(.PointerDown, q[0], q[1], i))); out.push(.Input(at_point(.PointerUp, q[0], q[1], i))) }
+            }
+        },
+        .ClickAt { x, y } => { out.push(.Input(at_point(.PointerMove, x, y, 0u32))); out.push(.Input(at_point(.PointerDown, x, y, 1u32))); out.push(.Input(at_point(.PointerUp, x, y, 1u32))) },
+        .Scroll { over, dx, dy, ms } => match try_point<Msg>(mut t, at, over) {
+            .Err(e) => return .Fail(e.clone()), .Ok(.None) => return .Skip,
+            .Ok(.Some(q)) => {
+                let n = ticks_for(ms, tick_ns)
+                for i in 0u64..n { out.push(.Input(wheel(q, dx / n.to_f32(), dy / n.to_f32(), if i == 0u64 { zrowui_core_ax.WHEEL_PHASE_BEGAN } else { zrowui_core_ax.WHEEL_PHASE_CHANGED }))) }
+                out.push(.Input(wheel(q, 0.0f32, 0.0f32, zrowui_core_ax.WHEEL_PHASE_ENDED)))
+            }
+        },
+        .Drag { from, to, ms } => {
+            let a = match try_point<Msg>(mut t, at, from) { .Err(e) => return .Fail(e.clone()), .Ok(.None) => return .Skip, .Ok(.Some(p)) => p }
+            let b = match try_point<Msg>(mut t, at, to) { .Err(e) => return .Fail(e.clone()), .Ok(.None) => return .Skip, .Ok(.Some(p)) => p }
+            out.push(.Input(at_point(.PointerMove, a[0], a[1], 0u32))); out.push(.Input(at_point(.PointerDown, a[0], a[1], 1u32)))
+            let n = ticks_for(ms, tick_ns)
+            for i in 1u64..n + 1u64 { let k = i.to_f32() / n.to_f32(); out.push(.Input(at_point(.PointerMove, a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, 0u32))) }
+            out.push(.Input(at_point(.PointerUp, b[0], b[1], 1u32)))
+        }
+        .Key(c) => out.push(.Key(c.clone())), .Type(s) => out.push(.Type(s.clone())),
+        .Focus(id) => { if t.sess.reconciler.handle_of_test_id(id).is_none() { return .Skip }; out.push(.Focus(id.clone())) }
+        .Resize { width, height, ms } => {
+            let (w0, h0, w1, h1) = (t.sess.config.width.to_f32(), t.sess.config.height.to_f32(), width.to_f32() * scale, height.to_f32() * scale)
+            let n = ticks_for(ms, tick_ns)
+            for i in 1u64..n + 1u64 { let k = i.to_f32() / n.to_f32(); out.push(.Size { width: std.num.max((w0 + (w1 - w0) * k).to_u32(), 1u32), height: std.num.max((h0 + (h1 - h0) * k).to_u32(), 1u32) }) }
+        }
+        .Beside { index, n } => out.push(.Tell { source: index, n: n }),
+        .Wait(ms) => { for _ in 0u64..ticks_for(ms, tick_ns) { out.push(.None) } }, .Rest => out.push(.Rest),
+    }
+    .Ok(move out)
+}
+
+fn engine_place<Msg>(sess: zrowui_ui.AppSession<Msg>, engine_idx: u32) -> str {
+    for i in 0u64..sess.reconciler.nodes.len() {
+        let n = sess.reconciler.nodes[i]
+        if n.alive && n.handle.index == engine_idx { return place_name<Msg>(sess, i.to_u32()) }
+    }
+    "node $engine_idx"
+}
+
+priv fn check_audit<Msg>(sess: zrowui_ui.AppSession<Msg>, cfg: Fuzz, step: u64) -> Option<FuzzViolation> {
+    let eff = if sess.config.scale > 0.0f32 { sess.config.scale } else { 1.0f32 }
+    for it in zrowui_ai_harness.audit_scene(sess.engine, sess.win, sess.config.width.to_f32() / eff, sess.config.height.to_f32() / eff).issues {
+        if it.severity is .Error && !cfg.audit_ignore.contains(it.kind) {
+            let where = if it.has_other { "${engine_place<Msg>(sess, it.node_index)} vs ${engine_place<Msg>(sess, it.other_index)}" } else { engine_place<Msg>(sess, it.node_index) }
+            return .Some(.AuditFailed { step: step, kind: it.kind, node: it.node_index, message: "$where: ${it.message}" })
+        }
+    }
+    .None
+}
+
+priv fn flush_motion(m: Motion, cfg: Fuzz, step: u64) -> Option<FuzzViolation> {
+    if !cfg.full_frames || !cfg.check_motion || m.frames < 6u64 { return .None }
+    let jerks = m.jerks(1000.0f32 / std.num.max(cfg.hz, 1u32).to_f32(), cfg.may_jump)
+    if jerks.is_empty() { .None } else { .Some(.MotionJerk { step: step, jerk: jerks[0].clone() }) }
+}
+
+priv fn fresh_motion<Msg>(sess: zrowui_ui.AppSession<Msg>) -> Motion {
+    let eff = if sess.config.scale > 0.0f32 { sess.config.scale } else { 1.0f32 }
+    Motion.new(sess.config.width.to_f32() / eff, sess.config.height.to_f32() / eff)
+}
+
+priv struct TraceRun<Msg> { violation: Option<FuzzViolation>, diag: Option<Diag>, trace: Vec<Step<Msg>>, summary: FuzzSummary }
+
+priv fn first_error_diag(diags: [Diag]) -> Option<Diag> {
+    for i in 0u64..diags.len() {
+        if diags[i].severity is .Error { return .Some(diags[i].clone()) }
+    }
+    .None
+}
+
+priv fn recent_trace_str<Msg>(trace: [Step<Msg>], cur: Step<Msg>) -> str {
+    let start = if trace.len() > 4u64 { trace.len() - 4u64 } else { 0u64 }
+    let parts: Vec<str> = []
+    for i in start..trace.len() { parts.push(step_code(trace[i])) }
+    if parts.is_empty() { parts.push(step_code(cur)) }
+    std.text.join(parts, " -> ")
+}
+
+priv fn run_trace<State: std.Storable, Msg: std.Clone + std.Storable>(
+    s: Subject<State>, look: (mut State, bool) -> zrowui_ui.View<Msg>,
+    take: (mut zrowui_ui.AppSession<Msg>, mut State, move Happens<Msg>) -> bool,
+    sync: (mut zrowui_ui.AppSession<Msg>, mut State) -> bool, cfg: Fuzz, replay: Option<Vec<Step<Msg>>>, unprobed_kept: bool,
+) -> TraceRun<Msg> needs {
+    zrowui_ffi_shims.EventRingC, zrowui_ffi_shims.ThreadShimC, zrowui_text_engine.HbC, zrowui_gpu_metal.MetalC, zrowui_gpu_metal.MetalShadersC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC, zrowui_gpu_vulkan.VkSpvC, std.sys.Fs, ProcessCountersC,
+} {
+    let eff = if cfg.scale > 0.0f32 { cfg.scale } else { 1.0f32 }
+    let acfg = zrowui_ui.AppConfig.default_with(s.name, (s.width.to_f32() * eff).to_u32(), (s.height.to_f32() * eff).to_u32())
+    acfg.scale = eff; acfg.clear_color = s.ground; acfg.font_dir = cfg.font_dir.clone()
+    let empty_sum = FuzzSummary { seed: cfg.seed, steps_run: 0u64, visited_targets: 0u64, max_frame_k: 0u64, max_allocs: 0u64, memory: Memory.default() }
+    let sess = zrowui_ui.AppSession.new<Msg>(acfg) catch { _ => return TraceRun { violation: .Some(.SessionFailed(.NoSession)), diag: .None, trace: [], summary: empty_sum } }
+    let t = zrowui_ui.UiDriver.new<Msg>(move sess)
+    let make = s.make
+    let state: Vec<State> = [make(if s.counts.is_empty() { 1u64 } else { s.counts[0] })]
+    let tick_ns = 1_000_000_000u64 / std.num.max(cfg.hz, 1u32).to_u64()
+    let (clock_ns, readback, start_bytes) = (1_000_000_000u64, 0u64, 0u64)
+    let rest_most = (if cfg.endless { ENDLESS_MS } else { REST_MOST_MS }) * 1_000_000u64 / tick_ns
+    let is_replay = replay.is_some()
+    let total_steps = match replay { .Some(v) => v.len(), .None => cfg.steps.to_u64() }
+    let cp1 = std.num.max(total_steps / 3u64, 1u64)
+    let cp2 = std.num.max(total_steps * 2u64 / 3u64, cp1 + 1u64)
+    let (slot_cp, dead_cp, tree_cp, mem_cp): ([u64; 3], [u64; 3], [u64; 3], [u64; 3]) = ([0u64; 3], [0u64; 3], [0u64; 3], [0u64; 3])
+    let (rng, visited, beside_counts): (Rng, Set<str>, Vec<u64>) = (Rng { state: cfg.seed }, Set.new(), [0u64 for _ in 0u64..s.beside.len()])
+    let (queued, trace): (Vec<Step<Msg>>, Vec<Step<Msg>>) = ([], [])
+    let violation: Option<FuzzViolation> = .None
+    let viol_diag: Option<Diag> = .None
+    let rebuilt_state: Map<u32, u16> = Map.new()
+    let last_kept_slots: Set<u32> = Set.new()
+    let (max_frame_k, max_allocs, steps_run, motion_step, step_idx) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    let (motion, warmed, phase_open) = (fresh_motion<Msg>(t.sess), false, true)
+
+    while violation.is_none() {
+        let is_final = !phase_open && step_idx >= total_steps
+        let cur_step: Step<Msg> = if phase_open || is_final { .Rest }
+            else if replay is .Some(rs) { rs[step_idx].clone() }
+            else if step_idx == cp1 || step_idx == cp2 || (step_idx > 0u64 && step_idx % 12u64 == 0u64) { .Rest }
+            else if !queued.is_empty() { let nxt = queued[0].clone(); queued = [queued[k].clone() for k in 1u64..queued.len()]; move nxt }
+            else { pick_step<Msg>(mut rng, mut t.sess, cfg, s.beside.len(), mut beside_counts, mut visited, mut queued, step_idx + 1u64 < total_steps) }
+        if !phase_open && !is_final && !(cur_step is .Send(_) | .Beside { .. } | .Wait(_) | .Rest) {
+            if flush_motion(motion, cfg, motion_step) is .Some(v) { violation = .Some(v); break }
+            motion = fresh_motion<Msg>(t.sess)
+        }
+        let acts: Vec<Act<Msg>> = if phase_open { [.None, .Rest] } else if is_final { [.Rest] } else {
+            match step_acts<Msg>(mut t, step_idx, cur_step, tick_ns, eff) {
+                .Ok(a) => move a, .Skip => { if is_replay { break }; step_idx += 1u64; continue }, .Fail(e) => { violation = .Some(.SessionFailed(e)); break }
+            }
+        }
+        if !phase_open && !is_final { if !is_replay { trace.push(cur_step.clone()) }; steps_run += 1u64 }
+        let is_resize = !phase_open && !is_final && cur_step is .Resize { .. }
+        let at_step = if is_final && total_steps > 0u64 { total_steps - 1u64 } else { step_idx }
+        let last_changed = false
+        for act_i in 0u64..acts.len() {
+            if violation.is_some() { break }
+            let act = acts[act_i].clone()
+            let is_rest = act is .Rest
+            let rest_left = if is_rest { if cfg.full_frames { rest_most } else { 16u64 } } else { 0u64 }
+            loop {
+                clock_ns += tick_ns
+                let (k, dirty, busy, m) = (Tick.empty(), t.sess.frame_count == 0u64, !(act is .None | .Rest), Mark.now())
+                t.now_ns = std.num.max(t.now_ns, clock_ns - tick_ns)
+                let events: Vec<zrowui_engine.HostInput> = []
+                let explicit_focus = false
+                let step_act: Act<Msg> = if is_rest { .Rest } else { act.clone() }
+                match move step_act {
+                    .None | .Rest => {}, .Send(msg) => { let _ = take(mut t.sess, mut state[0], .Message(move msg)); dirty = true },
+                    .Input(ev) => events.push(move ev),
+                    .Key(c) => { for ev in zrowui_ui.chord_inputs(c, 0u64) { events.push(ev.clone()) } },
+                    .Type(tx) => { for ev in zrowui_ui.text_inputs(tx, 0u64) { events.push(ev.clone()) } },
+                    .Tell { source, n } => if source < s.beside.len() { let tell = s.beside[source].tell; tell(mut state[0], n); dirty = true },
+                    .Focus(id) => {
+                        explicit_focus = true
+                        if warmed && cfg.check_identity {
+                            let fdiags = filter_diags(audit_focus_target<Msg>(t.sess, id, recent_trace_str(trace.view_of(), cur_step)).view_of(), cfg.suppress.view_of())
+                            if first_error_diag(fdiags.view_of()) is .Some(d) {
+                                violation = .Some(.Diagnostic { step: at_step, diag: d.clone() })
+                                viol_diag = .Some(move d)
+                            }
+                        }
+                        let _ = t.sess.run(.Focus { id: id.clone() })
+                    },
+                    .Size { width, height } => { t.sess.config.width = width; t.sess.config.height = height; dirty = true },
+                }
+                if violation.is_some() { break }
+                for ei in 0u64..events.len() {
+                    t.now_ns += 1_000u64; let ev = events[ei].clone(); ev.ts_ns = t.now_ns
+                    if events[ei].kind is .Wheel { t.sess.engine.renderer.needs_frame = true }
+                    if take(mut t.sess, mut state[0], .Input(move ev)) { dirty = true }
+                }
+                let changed = take(mut t.sess, mut state[0], .Turn(clock_ns / 1_000_000u64))
+                last_changed = changed
+                if changed { dirty = true }
+                let heard = m.lap()
+                if busy || dirty { k.parts[0] = heard }
+                clock_ns = std.num.max(clock_ns, t.now_ns); t.now_ns = clock_ns
+                let draws = dirty || t.sess.engine.renderer.wants_another_frame()
+                // Defer kept reference probes while inside a queued round-trip burst or during an unprobed verification pass.
+                let in_burst = !queued.is_empty() && !is_replay
+                let check_kept = warmed && !is_final && !unprobed_kept && !in_burst && cfg.kept_every > 0u32 && (is_replay || step_idx % cfg.kept_every.to_u64() == 0u64) && (!is_resize || act_i + 1u64 == acts.len())
+                let built_this_tick = false
+                for pass in 0u32..5u32 {
+                    if dirty {
+                        built_this_tick = true
+                        let focus_before: Option<FocusSnap> = if warmed && cfg.check_identity { .Some(snapshot_focus<Msg>(t.sess)) } else { .None }
+                        let v = look(mut state[0], false); k.parts[1] = k.parts[1].and(m.lap())
+                        t.sess.mount(move v); k.parts[2] = k.parts[2].and(m.lap())
+                        let ks = kept_slot_set<Msg>(t.sess)
+                        if cfg.kept_every > 0u32 {
+                            note_rebuilt_states<Msg>(t.sess, ks, mut rebuilt_state)
+                            last_kept_slots = ks.clone()
+                        }
+                        if check_kept {
+                            settle_styles<Msg>(mut t.sess)
+                            let fv = look(mut state[0], true)
+                            let rdiags = filter_diags(compare_ref_view<Msg>(t.sess, move fv, ks, rebuilt_state, recent_trace_str(trace.view_of(), cur_step), true).view_of(), cfg.suppress.view_of())
+                            m = Mark.now()
+                            if first_error_diag(rdiags.view_of()) is .Some(d) {
+                                violation = .Some(.StaleKept { step: at_step, place: d.element.clone(), how: d.detail.clone() })
+                                viol_diag = .Some(move d)
+                                break
+                            }
+                        }
+                        if t.sess.reconciler.stats.kept_missing > 0u64 {
+                            let whole = look(mut state[0], true); k.parts[1] = k.parts[1].and(m.lap())
+                            t.sess.mount(move whole); k.parts[2] = k.parts[2].and(m.lap())
+                        }
+                        if focus_before is .Some(fb) {
+                            let fdiags = filter_diags(check_focus_after_rebuild<Msg>(t.sess, fb, explicit_focus, recent_trace_str(trace.view_of(), cur_step)).view_of(), cfg.suppress.view_of())
+                            if first_error_diag(fdiags.view_of()) is .Some(d) {
+                                violation = .Some(.Diagnostic { step: at_step, diag: d.clone() })
+                                viol_diag = .Some(move d)
+                                break
+                            }
+                        }
+                    }
+                    if !draws { break }
+                    if pass == 0u32 { t.sess.engine.set_frame_time(t.now_ns) }
+                    settle_styles<Msg>(mut t.sess)
+                    let laid_ok = try { t.sess.layout_only_hb()?; true } catch { _ => false }
+                    if !laid_ok { violation = .Some(.SessionFailed(.Frame)); break }
+                    k.parts[3] = k.parts[3].and(m.lap())
+                    if bad_layout_node<Msg>(t.sess) is .Some(node) { violation = .Some(.NaNOrNegativeBox { step: at_step, node: node }); break }
+                    m = Mark.now(); dirty = sync(mut t.sess, mut state[0]); k.parts[0] = k.parts[0].and(m.lap())
+                    if !dirty { break }
+                }
+                if violation.is_some() { break }
+                // Catch missed rebuilds even when `dirty == false` on interactive steps!
+                if !built_this_tick && busy && check_kept {
+                    settle_styles<Msg>(mut t.sess)
+                    let fv = look(mut state[0], true)
+                    let rdiags = filter_diags(compare_ref_view<Msg>(t.sess, move fv, last_kept_slots, rebuilt_state, recent_trace_str(trace.view_of(), cur_step), false).view_of(), cfg.suppress.view_of())
+                    if first_error_diag(rdiags.view_of()) is .Some(d) {
+                        violation = .Some(.StaleKept { step: at_step, place: d.element.clone(), how: d.detail.clone() })
+                        viol_diag = .Some(move d)
+                        break
+                    }
+                }
+                if warmed && cfg.check_identity && (built_this_tick || busy) {
+                    let idiags = filter_diags(audit_identity<Msg>(t.sess, recent_trace_str(trace.view_of(), cur_step)).view_of(), cfg.suppress.view_of())
+                    if first_error_diag(idiags.view_of()) is .Some(d) {
+                        violation = .Some(.Diagnostic { step: at_step, diag: d.clone() })
+                        viol_diag = .Some(move d)
+                        break
+                    }
+                }
+                if warmed && cfg.check_invariants && (built_this_tick || busy) && !is_resize {
+                    let settled_now = !(changed || t.sess.engine.renderer.wants_another_frame() || t.sess.reconciler.has_pending(t.sess.engine))
+                    let invs = filter_diags(check_interaction_invariants<Msg>(mut t.sess, settled_now, recent_trace_str(trace.view_of(), cur_step)).view_of(), cfg.suppress.view_of())
+                    if first_error_diag(invs.view_of()) is .Some(d) {
+                        violation = .Some(.Diagnostic { step: at_step, diag: d.clone() })
+                        viol_diag = .Some(move d)
+                        break
+                    }
+                }
+                if violation.is_some() { break }
+                if draws && dirty { violation = .Some(.SyncNeverConverged { step: at_step }); break }
+                if draws {
+                    if cfg.full_frames {
+                        let r = t.sess.step_frame_laid_out(true) catch { _ => { violation = .Some(.SessionFailed(.Frame)); break } }
+                        let c = m.lap()
+                        k.parts[3].ns += r.layout_ns
+                        k.parts[4] = Cost { ns: t.sess.engine.renderer.counters.last_paint_ns + r.encode_ns, instr: less(c.instr, readback), allocs: c.allocs }
+                    } else { t.sess.frame_count += 1u64; t.sess.engine.renderer.needs_frame = false }
+                    if warmed {
+                        let all_c = k.all()
+                        max_frame_k = std.num.max(max_frame_k, all_c.instr); max_allocs = std.num.max(max_allocs, all_c.allocs)
+                        if cfg.max_frame_k > 0u64 && all_c.instr > cfg.max_frame_k {
+                            let most = 0u64
+                            for p in 1u64..5u64 { if k.parts[p].instr > k.parts[most].instr { most = p } }
+                            violation = .Some(.InstructionBudget { step: at_step, instr_k: all_c.instr, budget_k: cfg.max_frame_k, part: PARTS[most].clone() }); break
+                        }
+                        if cfg.max_allocs > 0u64 && all_c.allocs > cfg.max_allocs { violation = .Some(.AllocBudget { step: at_step, allocs: all_c.allocs, budget: cfg.max_allocs }); break }
+                    }
+                }
+                if warmed && cfg.full_frames && cfg.check_motion && !is_resize { motion.look_at<Msg>(t.sess); motion_step = at_step }
+                if !is_rest { break }
+                if !(changed || t.sess.reconciler.has_pending(t.sess.engine) || (cfg.full_frames && t.sess.engine.renderer.wants_another_frame())) { break }
+                if rest_left == 0u64 { if cfg.full_frames && !cfg.endless { violation = .Some(.Restless { step: at_step, awake: awake_by<Msg>(t.sess, changed) }) }; break }
+                rest_left -= 1u64
+            }
+        }
+        if violation.is_some() { break }
+        if phase_open {
+            if cfg.full_frames {
+                for i in 0u32..4u32 {
+                    let m = Mark.now()
+                    let ok = try { let _ = t.sess.step_frame()?; true } catch { _ => false }
+                    if !ok { violation = .Some(.SessionFailed(.Frame)); break }
+                    let c = m.lap()
+                    if i == 0u32 || c.instr < readback { readback = c.instr }
+                }
+                if violation.is_some() { break }
+            }
+            start_bytes = ProcessCountersC.footprint(); motion = fresh_motion<Msg>(t.sess); warmed = true; phase_open = false
+            if cfg.check_identity {
+                let idiags = filter_diags(audit_identity<Msg>(t.sess, "initial mount").view_of(), cfg.suppress.view_of())
+                if first_error_diag(idiags.view_of()) is .Some(d) {
+                    violation = .Some(.Diagnostic { step: 0u64, diag: d.clone() })
+                    viol_diag = .Some(move d)
+                    break
+                }
+            }
+            if cfg.audit_every > 0u32 { if check_audit<Msg>(t.sess, cfg, 0u64) is .Some(v) { violation = .Some(v); break } }
+            continue
+        }
+        if is_resize { motion = fresh_motion<Msg>(t.sess) }
+        if is_final || cur_step is .Rest {
+            if flush_motion(motion, cfg, motion_step) is .Some(v) { violation = .Some(v); break }
+            motion = fresh_motion<Msg>(t.sess)
+        }
+        if is_final && unprobed_kept && cfg.kept_every > 0u32 {
+            settle_styles<Msg>(mut t.sess)
+            let fv = look(mut state[0], true)
+            let rdiags = filter_diags(compare_ref_view<Msg>(t.sess, move fv, last_kept_slots, rebuilt_state, recent_trace_str(trace.view_of(), cur_step), true).view_of(), cfg.suppress.view_of())
+            if first_error_diag(rdiags.view_of()) is .Some(d) {
+                violation = .Some(.StaleKept { step: at_step, place: d.element.clone(), how: d.detail.clone() })
+                viol_diag = .Some(move d)
+                break
+            }
+        }
+        let settled = !(last_changed || t.sess.engine.renderer.wants_another_frame() || t.sess.reconciler.has_pending(t.sess.engine))
+        if cfg.audit_every > 0u32 && settled && (is_final || is_replay || cur_step is .Rest || step_idx % cfg.audit_every.to_u64() == 0u64) {
+            if check_audit<Msg>(t.sess, cfg, at_step) is .Some(v) { violation = .Some(v); break }
+        }
+        if total_steps >= 3u64 {
+            let live_now = t.sess.reconciler.live_count()
+            let dead_now = less(t.sess.reconciler.nodes.len(), live_now + t.sess.reconciler.free_slots.len())
+            let tree_live_now = t.sess.engine.ctx.tree.live.to_u64()
+            if !is_final && step_idx == cp1 { slot_cp[0] = live_now; dead_cp[0] = dead_now; tree_cp[0] = tree_live_now; mem_cp[0] = ProcessCountersC.footprint() }
+            if !is_final && step_idx == cp2 { slot_cp[1] = live_now; dead_cp[1] = dead_now; tree_cp[1] = tree_live_now; mem_cp[1] = ProcessCountersC.footprint() }
+            if is_final {
+                slot_cp[2] = live_now; dead_cp[2] = dead_now; tree_cp[2] = tree_live_now; mem_cp[2] = ProcessCountersC.footprint()
+                let live_grew = cfg.max_slot_growth > 0u64 && slot_cp[0] < slot_cp[1] && slot_cp[1] < slot_cp[2] && slot_cp[2] - slot_cp[0] > cfg.max_slot_growth
+                let dead_grew = cfg.max_slot_growth > 0u64 && dead_cp[0] < dead_cp[1] && dead_cp[1] < dead_cp[2] && dead_cp[2] - dead_cp[0] > cfg.max_slot_growth
+                let tree_grew = cfg.max_slot_growth > 0u64 && tree_cp[0] < tree_cp[1] && tree_cp[1] < tree_cp[2] && tree_cp[2] - tree_cp[0] > cfg.max_slot_growth
+                if live_grew || dead_grew || tree_grew {
+                    let (w_s, e_s) = if dead_grew { (dead_cp[0], dead_cp[2]) } else if tree_grew { (tree_cp[0], tree_cp[2]) } else { (slot_cp[0], slot_cp[2]) }
+                    violation = .Some(.NodeLeak { warmup_slots: w_s, end_slots: e_s, end_live: live_now, end_tree: t.sess.engine.ctx.tree.nodes.len() })
+                } else if cfg.max_footprint_growth > 0u64 && mem_cp[0] > 0u64 && mem_cp[0] < mem_cp[1] && mem_cp[1] < mem_cp[2] && mem_cp[2] - mem_cp[0] > cfg.max_footprint_growth {
+                    violation = .Some(.FootprintLeak { warmup_bytes: mem_cp[0], end_bytes: mem_cp[2] })
+                }
+            }
+        }
+        if is_final { break }
+        step_idx += 1u64
+    }
+    let summary = FuzzSummary {
+        seed: cfg.seed, steps_run: steps_run, visited_targets: visited.len(), max_frame_k: max_frame_k, max_allocs: max_allocs,
+        memory: Memory {
+            live_nodes: t.sess.reconciler.live_count(), view_slots: t.sess.reconciler.nodes.len(), tree_nodes: t.sess.engine.ctx.tree.nodes.len(),
+            start_bytes: start_bytes, end_bytes: ProcessCountersC.footprint(), peak_bytes: ProcessCountersC.footprint_peak(),
+        },
+    }
+    t.close()
+    TraceRun { violation: move violation, diag: move viol_diag, trace: move trace, summary: move summary }
+}
+
+// ---- Delta shrinker ----
+
+priv fn same_violation_kind(a: FuzzViolation, b: FuzzViolation) -> bool {
+    match (a, b) {
+        (.NaNOrNegativeBox { .. }, .NaNOrNegativeBox { .. }) | (.SyncNeverConverged { .. }, .SyncNeverConverged { .. })
+        | (.StaleKept { .. }, .StaleKept { .. }) | (.MotionJerk { .. }, .MotionJerk { .. }) | (.Restless { .. }, .Restless { .. })
+        | (.InstructionBudget { .. }, .InstructionBudget { .. }) | (.AllocBudget { .. }, .AllocBudget { .. })
+        | (.NodeLeak { .. }, .NodeLeak { .. }) | (.FootprintLeak { .. }, .FootprintLeak { .. }) | (.SessionFailed(_), .SessionFailed(_)) => true,
+        (.AuditFailed { kind: ka, .. }, .AuditFailed { kind: kb, .. }) => ka == kb,
+        (.Diagnostic { diag: da, .. }, .Diagnostic { diag: db, .. }) => da.code == db.code && da.owner == db.owner,
+        _ => false,
+    }
+}
+
+priv fn violation_step(v: FuzzViolation) -> Option<u64> {
+    match v {
+        .NaNOrNegativeBox { step, .. } | .SyncNeverConverged { step } | .StaleKept { step, .. } | .MotionJerk { step, .. }
+        | .Restless { step, .. } | .InstructionBudget { step, .. } | .AllocBudget { step, .. } | .AuditFailed { step, .. }
+        | .Diagnostic { step, .. } => .Some(step),
+        _ => .None,
+    }
+}
+
+priv fn without_range<Msg: std.Clone>(v: Vec<Step<Msg>>, from: u64, to: u64) -> Vec<Step<Msg>> { [v[i].clone() for i in 0u64..v.len() if i < from || i >= to] }
+
+priv fn shrink_trace<State: std.Storable, Msg: std.Clone + std.Storable>(
+    s: Subject<State>, look: (mut State, bool) -> zrowui_ui.View<Msg>,
+    take: (mut zrowui_ui.AppSession<Msg>, mut State, move Happens<Msg>) -> bool,
+    sync: (mut zrowui_ui.AppSession<Msg>, mut State) -> bool, cfg: Fuzz, initial: Vec<Step<Msg>>, orig_v: FuzzViolation, orig_d: Option<Diag>, unprobed_kept: bool,
+) -> (Vec<Step<Msg>>, FuzzViolation, Option<Diag>) needs {
+    zrowui_ffi_shims.EventRingC, zrowui_ffi_shims.ThreadShimC, zrowui_text_engine.HbC, zrowui_gpu_metal.MetalC, zrowui_gpu_metal.MetalShadersC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC, zrowui_gpu_vulkan.VkSpvC, std.sys.Fs, ProcessCountersC,
+} {
+    if orig_v is .NodeLeak { .. } | .FootprintLeak { .. } | .SessionFailed(.NoSession) || cfg.shrink_budget == 0u32 { return (initial.clone(), orig_v.clone(), orig_d.clone()) }
+    let (best, best_v, best_d, left) = (initial.clone(), orig_v.clone(), orig_d.clone(), cfg.shrink_budget)
+    if violation_step(best_v) is .Some(at) { if at + 1u64 < best.len() { best = [best[i].clone() for i in 0u64..at + 1u64] } }
+    if !best.is_empty() && left > 0u32 {
+        left -= 1u32
+        let r0 = run_trace<State, Msg>(s, look, take, sync, cfg, .Some([]), unprobed_kept)
+        if r0.violation is .Some(v) { if same_violation_kind(best_v, v) { return ([], move v, r0.diag) } }
+    }
+    let n = 2u64
+    while best.len() >= 2u64 && n <= best.len() && left > 0u32 {
+        let (chunk, shrunk) = ((best.len() + n - 1u64) / n, false)
+        for k in 0u64..n {
+            let from = k * chunk
+            if left == 0u32 || from >= best.len() { break }
+            left -= 1u32
+            let cand = without_range(best, from, std.num.min(from + chunk, best.len()))
+            let r = run_trace<State, Msg>(s, look, take, sync, cfg, .Some(cand.clone()), unprobed_kept)
+            if r.violation is .Some(v) {
+                if same_violation_kind(best_v, v) { best = move cand; best_v = move v; best_d = r.diag; n = std.num.max(n - 1u64, 2u64); shrunk = true; break }
+            }
+        }
+        if !shrunk { if n >= best.len() { break }; n = std.num.min(n * 2u64, best.len()) }
+    }
+    let progress = true
+    while progress && !best.is_empty() && left > 0u32 {
+        progress = false
+        let i = best.len()
+        while i > 0u64 && left > 0u32 {
+            i -= 1u64; left -= 1u32
+            let cand = without_range(best, i, i + 1u64)
+            let r = run_trace<State, Msg>(s, look, take, sync, cfg, .Some(cand.clone()), unprobed_kept)
+            if r.violation is .Some(v) {
+                if same_violation_kind(best_v, v) { best = move cand; best_v = move v; best_d = r.diag; progress = true; break }
+            }
+        }
+    }
+    for i in 0u64..best.len() {
+        while left > 0u32 {
+            let .Type(txt) = best[i] else { break }
+            if txt.len() <= 1u64 { break }
+            let mid = txt.floor_char_boundary(txt.len() / 2u64)
+            let tries: Vec<str> = if mid > 0u64 && mid < txt.len() { ["", "${txt[0u64..mid]}", "${txt[mid..txt.len()]}"] } else { [""] }
+            let cut = false
+            for shorter in move tries {
+                if left == 0u32 { break }
+                left -= 1u32
+                let cand = best.clone(); cand[i] = .Type(move shorter)
+                let r = run_trace<State, Msg>(s, look, take, sync, cfg, .Some(cand.clone()), unprobed_kept)
+                if r.violation is .Some(v) {
+                    if same_violation_kind(best_v, v) { best = move cand; best_v = move v; best_d = r.diag; cut = true; break }
+                }
+            }
+            if !cut { break }
+        }
+    }
+    (move best, move best_v, move best_d)
+}
+
+// ---- Public entrypoints ----
+
+pub fn fuzz<State: std.Storable, Msg: std.Clone + std.Storable>(
+    s: Subject<State>, view: fn(State) -> zrowui_ui.View<Msg>, update: fn(mut State, move Msg), cfg: Fuzz,
+) -> Result<FuzzSummary, FuzzFailure<Msg>> needs {
+    zrowui_ffi_shims.EventRingC, zrowui_ffi_shims.ThreadShimC, zrowui_text_engine.HbC, zrowui_gpu_metal.MetalC, zrowui_gpu_metal.MetalShadersC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC, zrowui_gpu_vulkan.VkSpvC, std.sys.Fs, ProcessCountersC,
+} {
+    fuzz_with<State, Msg>(s, { mut st, _full => view(st) }, { mut st, move m, move _e => { update(mut st, move m); true } }, { mut _s, mut _st => false }, cfg)
+}
+
+pub fn fuzz_with<State: std.Storable, Msg: std.Clone + std.Storable>(
+    s: Subject<State>, look: (mut State, bool) -> zrowui_ui.View<Msg>,
+    hear: (mut State, move Msg, move zrowui_ui.UiEvent) -> bool, sync: (mut zrowui_ui.AppSession<Msg>, mut State) -> bool, cfg: Fuzz,
+) -> Result<FuzzSummary, FuzzFailure<Msg>> needs {
+    zrowui_ffi_shims.EventRingC, zrowui_ffi_shims.ThreadShimC, zrowui_text_engine.HbC, zrowui_gpu_metal.MetalC, zrowui_gpu_metal.MetalShadersC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC, zrowui_gpu_vulkan.VkSpvC, std.sys.Fs, ProcessCountersC,
+} {
+    fuzz_app<State, Msg>(s, look, { mut sess, mut st, move what => match move what {
+        .Message(m) => hear(mut st, move m, zrowui_ui.UiEvent.of(.Click)),
+        .Input(ev) => { sess.feed(ev); hand_out<State, Msg>(mut sess, mut st, hear) }
+        .Turn(_) => hand_out<State, Msg>(mut sess, mut st, hear),
+    } }, sync, cfg)
+}
+
+pub fn fuzz_app<State: std.Storable, Msg: std.Clone + std.Storable>(
+    s: Subject<State>, look: (mut State, bool) -> zrowui_ui.View<Msg>,
+    take: (mut zrowui_ui.AppSession<Msg>, mut State, move Happens<Msg>) -> bool,
+    sync: (mut zrowui_ui.AppSession<Msg>, mut State) -> bool, cfg: Fuzz,
+) -> Result<FuzzSummary, FuzzFailure<Msg>> needs {
+    zrowui_ffi_shims.EventRingC, zrowui_ffi_shims.ThreadShimC, zrowui_text_engine.HbC, zrowui_gpu_metal.MetalC, zrowui_gpu_metal.MetalShadersC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC, zrowui_gpu_vulkan.VkSpvC, std.sys.Fs, ProcessCountersC,
+} {
+    let run = run_trace<State, Msg>(s, look, take, sync, cfg, .None, false)
+    let used_unprobed = false
+    if run.violation.is_none() && cfg.kept_every > 0u32 && run.trace.len() > 1u64 {
+        // Verify the recorded trace cleanly without any intermediate `look(state, true)` calls so cache resets cannot mask multi-step bugs.
+        let clean = run_trace<State, Msg>(s, look, take, sync, cfg, .Some(run.trace.clone()), true)
+        if clean.violation.is_some() {
+            run.violation = clean.violation
+            run.diag = clean.diag
+            used_unprobed = true
+        }
+    }
+    let .Some(v) = run.violation else { return .Ok(run.summary) }
+    let orig_len = run.trace.len()
+    let (minimal_steps, minimal_v, minimal_d) = shrink_trace<State, Msg>(s, look, take, sync, cfg, run.trace, v, run.diag, used_unprobed)
+    let sc = Scenario.new<Msg>("fuzz-repro", move minimal_steps)
+    if cfg.endless { sc = sc.endless_motion() }
+    if !cfg.may_jump.is_empty() { sc = sc.may_jump(cfg.may_jump.clone()) }
+    let final_d = minimal_d
+    if final_d is .Some(d) {
+        let rep = std.text.join([step_code(st) for st in sc.steps], " -> ")
+        let nd = d.clone()
+        nd.replay = move rep
+        final_d = .Some(move nd)
+    }
+    .Err(FuzzFailure { seed: cfg.seed, violation: move minimal_v, original_steps: orig_len, minimal: move sc, diag: move final_d })
+}

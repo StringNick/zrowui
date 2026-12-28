@@ -1,0 +1,741 @@
+// Scroll pass orchestrator, wire validation (`scroll_wire`), device-pixel snapping,
+// sticky section-header pinning, and scroll bar hit-testing / dragging.
+// Zero dependency on `core_tree`: operates on `ScrollState` and narrow flat-slice views.
+// Cleaned duplicate `base[k] = ...` assignment from `scroll.zig:654-655`.
+namespace zrowui_core_ax
+
+// ---- Wire validation (`scroll_wire.zig`) -----------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ScrollWireError {
+    Malformed
+}
+
+fn sw_zero_words(r: [u32; 8], from: u64, to: u64) fails { ScrollWireError } {
+    for i in from..to {
+        if r[i] != 0u32 {
+            fail .Malformed
+        }
+    }
+}
+
+fn sw_finite_f64(lo: u32, hi: u32) -> bool {
+    let bits = lo.to_u64() | (hi.to_u64() << 32u64)
+    std.f64.is_finite(std.f64.from_bits(bits))
+}
+
+fn sw_rd_u32_le(payload: [u8], off: u64) -> u32 {
+    payload[off].to_u32()
+        | (payload[off + 1u64].to_u32() << 8u32)
+        | (payload[off + 2u64].to_u32() << 16u32)
+        | (payload[off + 3u64].to_u32() << 24u32)
+}
+
+/// Validates a `scroll` command record (`r`: 8 words `[op, arg, a0, a1, b0, b1, c0, c1]`) and payload.
+/// Retired `SCROLL_ROWS_SHIFT` (slot 4) is explicitly rejected as `.Malformed`.
+pub fn scroll_wire_check(r: [u32; 8], payload: [u8]) fails { ScrollWireError } {
+    let arg = r[1]
+    let sub = arg & 0xffu32
+    let flags = (arg >> 8u32) & 0xffu32
+    if sub > zrowui_core_wire.SCROLL_SUB_MAX || (flags & ~zrowui_core_wire.SCROLL_FLAGS_ALL) != 0u32 {
+        fail .Malformed
+    }
+    let axes = (flags >> zrowui_abi.SCROLL_SCROLL_FLAG_AXES_SHIFT) & 3u32
+    let align_m = (flags >> zrowui_abi.SCROLL_SCROLL_FLAG_ALIGN_SHIFT) & 3u32
+    if (flags & zrowui_core_wire.SCROLL_FLAG_END) != 0u32 && sub != zrowui_core_wire.SCROLL_SET {
+        fail .Malformed
+    }
+    if (flags & zrowui_core_wire.SCROLL_FLAG_UNMOVED) != 0u32 && sub != zrowui_core_wire.SCROLL_REVEAL_ROW {
+        fail .Malformed
+    }
+    let max_row = zrowui_abi.SCROLL_VIRTUAL_MAX_ROWS.to_u64()
+    if sub == zrowui_core_wire.SCROLL_SET {
+        if align_m != 0u32 || !sw_finite_f64(r[4], r[5]) || !sw_finite_f64(r[6], r[7]) {
+            fail .Malformed
+        }
+    } else if sub == zrowui_core_wire.SCROLL_BY_KEY {
+        if axes != 0u32 || align_m != 0u32 || r[4] > zrowui_abi.SCROLL_SCROLL_KEY_TO_END {
+            fail .Malformed
+        }
+        sw_zero_words(r, 5u64, 8u64)?
+    } else if sub == zrowui_core_wire.SCROLL_REVEAL_NODE {
+        if align_m != zrowui_abi.SCROLL_SCROLL_ALIGN_NEAREST {
+            fail .Malformed
+        }
+        sw_zero_words(r, 6u64, 8u64)?
+    } else if sub == zrowui_core_wire.SCROLL_REVEAL_ROW {
+        if axes != 0u32 || r[4].to_u64() >= max_row || r[5].to_u64() > max_row || !sw_finite_f64(r[6], r[7]) {
+            fail .Malformed
+        }
+    } else if sub == zrowui_core_wire.SCROLL_ROWS_SHIFT {
+        fail .Malformed
+    } else if sub == zrowui_core_wire.SCROLL_ROWS_REMAP {
+        if flags != 0u32 {
+            fail .Malformed
+        }
+        let n = r[4].to_u64()
+        if n > zrowui_core_wire.SCROLL_REMAP_RUN_CAP.to_u64()
+            || (r[5] & ~zrowui_core_wire.SCROLL_REMAP_TRUNCATED) != 0u32
+        {
+            fail .Malformed
+        }
+        let off = r[6].to_u64()
+        let len = r[7].to_u64()
+        if len != 12u64 + 12u64 * n || off + len > payload.len() {
+            fail .Malformed
+        }
+        let keep_lo = sw_rd_u32_le(payload, off).to_u64()
+        let keep_hi = sw_rd_u32_le(payload, off + 4u64).to_u64()
+        let cnt = sw_rd_u32_le(payload, off + 8u64).to_u64()
+        if keep_lo > keep_hi || keep_hi > max_row || cnt > max_row {
+            fail .Malformed
+        }
+        let next_old: u64 = 0u64
+        for k in 0u64..n {
+            let base = off + 12u64 + 12u64 * k
+            let old_first = sw_rd_u32_le(payload, base).to_u64()
+            let run = sw_rd_u32_le(payload, base + 4u64).to_u64()
+            let new_first = sw_rd_u32_le(payload, base + 8u64).to_u64()
+            if run == 0u64 || old_first < next_old || old_first + run > max_row || new_first + run > max_row {
+                fail .Malformed
+            }
+            next_old = old_first + run
+        }
+    } else {
+        fail .Malformed
+    }
+}
+
+// ---- Shift kinds & device-pixel snapping -----------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ScrollShiftKind {
+    None
+    Flow
+    Pin
+    Deco
+    PinUp
+}
+
+pub fn scroll_shift_value(ss: ScrollState, kind: ScrollShiftKind) -> (f32, f32) {
+    match kind {
+        .None => (0.0f32, 0.0f32)
+        .Flow => (ss.dx.to_f32(), ss.dy.to_f32())
+        .Pin => (0.0f32, ss.pin_dy)
+        .Deco => (ss.dx.to_f32(), (ss.dy + ss.base_y).to_f32())
+        .PinUp => (0.0f32, ss.pin_up_dy)
+    }
+}
+
+/// FMA-exact device-pixel rounding for large virtual list bases, preserving pixel phase and signed half ties.
+pub fn snap_virtual_y(base: f64, ty: f64, k: f64) -> f64 {
+    let px = base * k
+    let phase = (px - std.f64.round(px)) + std.f64.fma(base, k, -px)
+    let local = std.f64.fma(ty, k, phase)
+    let lower = std.f64.floor(local)
+    let half = lower + 0.5f64
+    let up = local > half || (local == half && ty >= -base)
+    (if up { lower + 1.0f64 } else { lower }) - phase
+}
+
+/// Snaps `ss.tx`/`ss.ty` into whole device pixels of backing scale `k`, keeping in-range bounds exact.
+pub fn scroll_snap_drawn(mut ss: ScrollState, k: f32, is_transformed: bool, r: ScrollRange) {
+    ss.dx = ss.tx
+    ss.dy = ss.ty
+    ss.snap_k = 0.0f32
+    if !(k > 0.0f32) || !std.f32.is_finite(k) || is_transformed {
+        return
+    }
+    let kk = k.to_f64()
+    let vx = ss.tx * kk
+    let vy = ss.ty * kk
+    let max_px = 268435456.0f64 // 2^28
+    if !std.f64.is_finite(vx) || !std.f64.is_finite(vy) || std.f64.abs(vx) > max_px || std.f64.abs(vy) > max_px {
+        return
+    }
+    let origin = match ss.virt { .Some(v) => v.grid_origin, .None => 0.0f64 }
+    let grid_base = ss.base_y - origin
+    let drawn_y = if grid_base == 0.0f64 { std.f64.round(vy) } else { snap_virtual_y(grid_base, ss.ty, kk) }
+    ss.px = [std.f64.round(vx), drawn_y]
+    ss.dx = ss.px[0] / kk
+    ss.dy = ss.px[1] / kk
+    if drawn_y == std.f64.round(drawn_y) {
+        ss.snap_k = k
+    }
+    let lim_x = r.x.max
+    let lo_x = r.x.min
+    if ss.tx >= lo_x && ss.tx <= lim_x {
+        let cx = if ss.tx == lo_x || ss.tx == lim_x { ss.tx } else { std.f64.clamp(ss.dx, lo_x, lim_x) }
+        if cx != ss.dx {
+            ss.dx = cx
+            ss.snap_k = 0.0f32
+        }
+    }
+    let lim_y = r.y.max - ss.base_y
+    let lo_y = r.y.min - ss.base_y
+    if ss.ty >= lo_y && ss.ty <= lim_y {
+        let handled = false
+        if ss.virtual_rows() {
+            if ss.dy > lim_y || ss.dy < lo_y {
+                let inward = if ss.dy > lim_y { drawn_y - 1.0f64 } else { drawn_y + 1.0f64 }
+                let sh = inward / kk
+                if sh >= lo_y && sh <= lim_y {
+                    ss.px[1] = inward
+                    ss.dy = sh
+                    handled = true
+                }
+            }
+        }
+        if !handled {
+            let cy = if ss.ty == lo_y || ss.ty == lim_y { ss.ty } else { std.f64.clamp(ss.dy, lo_y, lim_y) }
+            if cy != ss.dy {
+                ss.dy = cy
+                ss.snap_k = 0.0f32
+            }
+        }
+    }
+}
+
+// ---- Section header pinning ------------------------------------------------------------------------
+
+/// Layout box `(y, h)` for a realized virtual row (provided flat by caller).
+@derive(Copy, Show, Default)
+pub struct PinnedRowBox {
+    pub y: f32
+    pub h: f32
+}
+
+/// Computes `ss.pin`/`ss.pin_dy`/`ss.pin_up`/`ss.pin_up_dy` over realized virtual rows.
+pub fn scroll_pin_headers(mut ss: ScrollState, row_boxes: [PinnedRowBox]) {
+    ss.pin = NONE_U32
+    ss.pin_dy = 0.0f32
+    ss.pin_stuck = false
+    ss.pin_up = NONE_U32
+    ss.pin_up_dy = 0.0f32
+    ss.pin_up_stuck = false
+    if !ss.virtual_rows() {
+        return
+    }
+    let .Some(v) = ss.virt else { return }
+    let n = v.rows.len()
+    if n == 0u64 || row_boxes.len() < n {
+        return
+    }
+    let hh = ss.view_h.to_f64()
+    let ty = ss.dy
+    let top = ss.inset_edges().lead_y
+    let first: Option<u64> = .None
+    for k in 0u64..n {
+        let b = row_boxes[k]
+        let y = b.y.to_f64() - ty
+        if y + b.h.to_f64() > top && y < hh {
+            first = .Some(k)
+            break
+        }
+    }
+    let .Some(f) = first else { return }
+    let hdr: Option<u64> = .None
+    let k = f + 1u64
+    while k > 0u64 {
+        k -= 1u64
+        if v.rows[k].sticky {
+            hdr = .Some(k)
+            break
+        }
+    }
+    let .Some(h_at) = hdr else { return }
+    let header_row = v.rows[h_at]
+    let hl = row_boxes[h_at]
+    let header_y = hl.y.to_f64() - ty
+    let next_y: Option<f64> = .None
+    let start_j = std.num.max(h_at, f) + 1u64
+    for j in start_j..n {
+        if v.rows[j].sticky {
+            next_y = .Some(row_boxes[j].y.to_f64() - ty)
+            break
+        }
+    }
+    if pin_y(header_y, top, hl.h.to_f64(), next_y) is .Some(placed) {
+        ss.pin = header_row.node
+        ss.pin_dy = (hl.y.to_f64() - placed).to_f32()
+        ss.pin_stuck = placed > header_y + STICKY_STUCK_EPS
+    }
+    if top > 0.0f64 {
+        let found: Option<u64> = .None
+        let uk = h_at
+        while uk > 0u64 {
+            uk -= 1u64
+            if v.rows[uk].sticky {
+                found = .Some(uk)
+                break
+            }
+        }
+        if found is .Some(ui) {
+            let up = v.rows[ui]
+            let ul = row_boxes[ui]
+            let up_y = ul.y.to_f64() - ty
+            if pin_y(up_y, top, ul.h.to_f64(), .Some(hl.y.to_f64() - ty)) is .Some(placed_up) {
+                if placed_up < top && placed_up + ul.h.to_f64() > 0.0f64 {
+                    ss.pin_up = up.node
+                    ss.pin_up_dy = (ul.y.to_f64() - placed_up).to_f32()
+                    ss.pin_up_stuck = placed_up > up_y + STICKY_STUCK_EPS
+                }
+            }
+        }
+    }
+}
+
+// ---- Container frame step & narrow orchestrator ----------------------------------------------------
+
+@derive(Copy, Eq, Show, Default)
+pub struct ScrollStepResult {
+    pub gliding: bool
+    pub animating: bool
+    pub moved: bool
+}
+
+fn clamp_f32_finite(v: f64) -> f32 {
+    let m = std.f32.MAX.to_f64()
+    std.f64.clamp(v, -m, m).to_f32()
+}
+
+pub fn scroll_move_to(mut ss: ScrollState, x: f64, y: f64, animate: bool, clock: ScrollClock) {
+    ss.motion.far = .None
+    ss.far_glide = .None
+    let taken_v = std.mem.replace(mut ss.virt, .None)
+    if taken_v is .Some(v) {
+        v.landing = .None
+        ss.virt = .Some(v)
+    }
+    if animate && !clock.instant() {
+        ss.motion.wheel = .None
+        let tx = clamp_f32_finite(x)
+        let ty = clamp_f32_finite(y)
+        if !std.f32.is_finite(tx) || !std.f32.is_finite(ty) {
+            return
+        }
+        let r = scroll_range(ss.view())
+        let lx: Option<f64> = if (ss.axes & SCROLL_AXIS_X) != 0u8 {
+            far_landing(ss.motion.x, tx.to_f64(), ss.view_w.to_f64(), r.x.min, r.x.max)
+        } else {
+            .None
+        }
+        let ly: Option<f64> = if (ss.axes & SCROLL_AXIS_Y) != 0u8 {
+            far_landing(ss.motion.y, ty.to_f64(), ss.view_h.to_f64(), r.y.min, r.y.max)
+        } else {
+            .None
+        }
+        if lx.is_some() || ly.is_some() {
+            let far = FarJump {
+                has_land_x: lx.is_some()
+                land_x: lx ?? 0.0f64
+                has_land_y: ly.is_some()
+                land_y: ly ?? 0.0f64
+                to_x: tx
+                to_y: ty
+                anim: ScrollAnim.smooth()
+                since: clock.now
+                has_row: false
+                row: 0u32
+                row_inset: 0.0f64
+                cause: ss.cause
+            }
+            if ly is .Some(ly_val) {
+                if ss.virtual_rows() {
+                    let taken_v = std.mem.replace(mut ss.virt, .None)
+                    if taken_v is .Some(v) {
+                        if v.laid && v.hs.n > 0u32 {
+                            let row = v.hs.row_at(std.f64.max(ly_val - v.pad_top, 0.0f64), v.gap)
+                            far.has_row = true
+                            far.row = row
+                            far.row_inset = ly_val - v.hs.top(row.to_i64(), v.gap)
+                        }
+                        ss.virt = .Some(v)
+                    }
+                }
+            }
+            scroll_far_apply(mut ss, far, clock.now.to_u64())
+            return
+        }
+        let _r = try ss.motion.scroll_to(tx, ty, ScrollAnim.smooth())
+    } else {
+        ss.motion.set_offset(ScrollOffset { x: x, y: y })
+    }
+}
+
+pub fn scroll_far_apply(mut ss: ScrollState, far: FarJump, now_u64: u64) {
+    let nx = if far.has_land_x { far.land_x } else { ss.motion.x }
+    let ny = if far.has_land_y { far.land_y } else { ss.motion.y }
+    ss.motion.set_offset(ScrollOffset { x: nx, y: ny })
+    let _r = try ss.motion.scroll_to(far.to_x, far.to_y, far.anim)
+    if far.has_row && far.has_land_y {
+        let taken = std.mem.replace(mut ss.virt, .None)
+        if taken is .Some(v) {
+            v.landing = .Some(RowLanding { row: far.row, inset: far.row_inset })
+            v.dir_ty = ss.motion.y
+            v.dir_ns = now_u64
+            ss.virt = .Some(v)
+        }
+        ss.far_glide = .Some(far.to_y.to_f64() - far.land_y)
+    } else {
+        let taken = std.mem.replace(mut ss.virt, .None)
+        if taken is .Some(v) {
+            v.dir_ty = ss.motion.y
+            v.dir_ns = now_u64
+            ss.virt = .Some(v)
+        }
+    }
+    ss.cause = far.cause
+    ss.cause_fresh = true
+    ss.jumped = true
+}
+
+/// Steps one scroll container for a frame (motion, follow-end, rubber-band, pixel snap, pin).
+pub fn scroll_container_step(
+    mut ss: ScrollState,
+    view_w: f32,
+    view_h: f32,
+    rtl: bool,
+    is_transformed: bool,
+    clock: ScrollClock,
+) -> ScrollStepResult {
+    if !ss.laid {
+        return ScrollStepResult.default()
+    }
+    ss.goto = .None
+    let virtual_on = ss.virtual_rows()
+    let before_x = ss.motion.x
+    let before_y = ss.motion.y
+    let before_tx = ss.tx
+    let before_ty = ss.ty
+    let before_pin = ss.pin
+    let before_pin_dy = ss.pin_dy
+    let was_to = ss.motion.to_moving()
+    let was_wheel = ss.motion.wheel_moving()
+    // The view may get smaller too: a keyboard comes up under a chat.
+    let grew_x = ss.occupied_w > ss.seen_extent[0] || view_w != ss.seen_view[0]
+    let grew_y = ss.occupied_h > ss.seen_extent[1] || view_h != ss.seen_view[1]
+    let moved_in_x = ss.motion.x != ss.last.x
+    let moved_in_y = ss.motion.y != ss.last.y
+    let follow_x = ss.follow_end && !virtual_on && ss.app_sets[0] == ss.last_app_sets[0]
+        && ss.follow_latch[0] && grew_x && !moved_in_x && ss.scrolls(SCROLL_AXIS_X)
+    let follow_y = ss.follow_end && !virtual_on && ss.app_sets[1] == ss.last_app_sets[1]
+        && ss.follow_latch[1] && grew_y && !moved_in_y && ss.scrolls(SCROLL_AXIS_Y)
+    ss.view_w = view_w
+    ss.view_h = view_h
+    ss.rtl = rtl
+    if ss.far_glide is .Some(d) {
+        let landed = match ss.virt { .Some(v) => v.landing.is_none(), .None => false }
+        if landed {
+            ss.far_glide = .None
+            if ss.row_reveal.is_none() {
+                if ss.motion.to is .Some(g0) {
+                    let g = g0
+                    g.to_y = clamp_f32_finite(ss.motion.y + d).to_f64()
+                    ss.motion.to = .Some(g)
+                }
+            }
+        }
+    }
+    let reveal_frame = false
+    if ss.row_reveal is .Some(p0) {
+        let p = p0
+        if p.animated {
+            if !p.started {
+                if p.has_target {
+                    p.started = true
+                    ss.row_reveal = .Some(p)
+                    scroll_move_to(mut ss, ss.motion.x, p.target, true, clock)
+                }
+            } else if ss.motion.to.is_none() && ss.motion.far.is_none() {
+                p.animated = false
+                ss.row_reveal = .Some(p)
+                ss.reveal_layout = true
+                reveal_frame = true
+            }
+        }
+    }
+    ss.motion.frame(clock.now, ss.view(), clock.instant())
+    let mx = max_scroll(ss.view())
+    if (follow_x && ss.motion.x != mx.x) || (follow_y && ss.motion.y != mx.y) {
+        ss.motion.move_to(ScrollOffset {
+            x: if follow_x { mx.x } else { ss.motion.x }
+            y: if follow_y { mx.y } else { ss.motion.y }
+        })
+        if ss.motion.to.is_none() && ss.motion.wheel.is_none() {
+            ss.motion.moved_in_frame = true
+        }
+    }
+    let rb = rubber_frame(mut ss, clock)
+    ss.tx = if ss.rtl && (ss.axes & SCROLL_AXIS_X) != 0u8 {
+        mx.x - ss.motion.x - ss.band[0].s
+    } else {
+        ss.motion.x + ss.band[0].s
+    }
+    ss.ty = ss.motion.y - ss.base_y + ss.band[1].s
+    let before_dx = ss.dx
+    let before_dy = ss.dy
+    scroll_snap_drawn(mut ss, clock.scale, is_transformed, scroll_range(ss.view()))
+    ss.at_end = [ss.motion.x >= mx.x - 0.5f64, ss.motion.y >= mx.y - 0.5f64]
+    let input = was_to || was_wheel || ss.motion.to_moving() || ss.motion.wheel_moving() || ss.motion.far.is_some()
+    for ax in 0u64..2u64 {
+        let scrolls = ss.scrolls(if ax == 0u64 { SCROLL_AXIS_X } else { SCROLL_AXIS_Y })
+        let moved_in = if ax == 0u64 { moved_in_x } else { moved_in_y }
+        let follow = if ax == 0u64 { follow_x } else { follow_y }
+        if !ss.follow_end || !scrolls {
+            ss.follow_latch[ax] = false
+        } else if input || (moved_in && !follow) || ss.app_sets[ax] != ss.last_app_sets[ax] {
+            ss.follow_latch[ax] = ss.at_end[ax]
+        }
+    }
+    ss.seen_extent = [ss.occupied_w, ss.occupied_h]
+    ss.seen_view = [view_w, view_h]
+    let moved = ss.motion.x != before_x || ss.motion.y != before_y
+        || ss.tx != before_tx || ss.ty != before_ty
+        || ss.dx != before_dx || ss.dy != before_dy
+        || ss.pin != before_pin || ss.pin_dy != before_pin_dy
+    if moved {
+        if ss.jumped {
+            // preserve request cause on far jump
+        } else if ss.motion.wheel_moving() || was_wheel {
+            ss.cause = zrowui_abi.SCROLL_SCROLL_CAUSE_USER.to_u8()
+        } else if ss.motion.to_moving() || was_to {
+            ss.cause = zrowui_abi.SCROLL_SCROLL_CAUSE_GLIDE.to_u8()
+        } else if !ss.cause_fresh {
+            ss.cause = zrowui_abi.SCROLL_SCROLL_CAUSE_LAYOUT.to_u8()
+        }
+    }
+    ss.cause_fresh = false
+    ss.jumped = false
+    ss.last = ss.motion.offset()
+    ss.last_app_sets = ss.app_sets
+    ScrollStepResult {
+        gliding: ss.motion.gliding() || ss.motion.far.is_some() || reveal_frame || rb.animating
+        animating: ss.motion.animating() || ss.motion.far.is_some() || reveal_frame || rb.animating
+        moved: moved || rb.repaint
+    }
+}
+
+/// Applies a `set` request onto `ss`.
+pub fn scroll_apply_set(mut ss: ScrollState, r: ScrollReq, clock: ScrollClock) {
+    let ax = r.axes()
+    let move_x = (ax == 0u8 || (ax & SCROLL_AXIS_X) != 0u8) && (ss.axes & SCROLL_AXIS_X) != 0u8
+    let move_y = (ax == 0u8 || (ax & SCROLL_AXIS_Y) != 0u8) && (ss.axes & SCROLL_AXIS_Y) != 0u8
+    let end_off = std.f32.MAX.to_f64()
+    let x = if move_x { if r.end_flag() { end_off } else { r.x } } else { ss.motion.x }
+    let y = if move_y { if r.end_flag() { end_off } else { r.y } } else { ss.motion.y }
+    ss.applied_seq = r.seq
+    ss.app_moves = wrap_inc_intent(ss.app_moves)
+    if move_x { ss.app_sets[0] = wrap_inc_intent(ss.app_sets[0]) }
+    if move_y { ss.app_sets[1] = wrap_inc_intent(ss.app_sets[1]) }
+    ss.bump_intent()
+    ss.app_intent = ss.intent
+    ss.cause = zrowui_abi.SCROLL_SCROLL_CAUSE_APP.to_u8()
+    ss.cause_fresh = true
+    scroll_move_to(mut ss, x, y, r.animate(), clock)
+    if move_y && ss.virtual_rows() && !(r.animate() && !clock.instant()) {
+        ss.goto = .Some(ScrollGoto { y: r.y, end: r.end_flag() })
+    }
+}
+
+/// Applies a `reveal_row` request onto `ss`.
+pub fn scroll_apply_reveal_row(mut ss: ScrollState, r: ScrollReq, insets: [f32; 4], clock: ScrollClock) {
+    ss.applied_seq = r.seq
+    if !ss.virtual_rows() {
+        return
+    }
+    if (r.flags & zrowui_core_wire.SCROLL_FLAG_UNMOVED.to_u8()) != 0u8 && !r.is_native() && ss.intent != ss.app_intent {
+        ss.reveal_counts.cancelled = wrap_inc_intent(ss.reveal_counts.cancelled)
+        return
+    }
+    ss.bump_intent()
+    ss.app_intent = ss.intent
+    if r.a >= ss.virt_count {
+        ss.row_reveal = .None
+        return
+    }
+    ss.motion.to = .None
+    ss.motion.far = .None
+    ss.motion.wheel = .None
+    ss.far_glide = .None
+    let taken_v = std.mem.replace(mut ss.virt, .None)
+    if taken_v is .Some(v) {
+        v.landing = .None
+        ss.virt = .Some(v)
+    }
+    ss.row_reveal = .Some(RowReveal {
+        row: r.a
+        alignment: r.align_mode()
+        edge: .Undecided
+        delta: r.y
+        has_hint: r.other > 0u32
+        hint: if r.other > 0u32 { r.other - 1u32 } else { 0u32 }
+        insets: insets
+        animated: r.animate() && !clock.instant()
+        intent: ss.intent
+        passes: 0u8
+        has_target: false
+        target: 0.0f64
+        started: false
+    })
+    ss.reveal_layout = true
+    ss.app_moves = wrap_inc_intent(ss.app_moves)
+    ss.cause = zrowui_abi.SCROLL_SCROLL_CAUSE_REVEAL.to_u8()
+    ss.cause_fresh = true
+}
+
+pub fn scroll_page_view(ss: ScrollState, axis_y: bool) -> f32 {
+    let e = ss.inset_edges()
+    if axis_y { clear_length(ss.view_h, e.lead_y, e.trail_y) } else { clear_length(ss.view_w, e.lead_x, e.trail_x) }
+}
+
+pub fn scroll_key_apply(mut ss: ScrollState, key: ScrollKey, r: ScrollReq, clock: ScrollClock) -> bool {
+    let (dx, dy) = scroll_key_delta(key, scroll_page_view(ss, true))
+    let snapped: Option<ScrollOffset> = if key == .ToStart || key == .ToEnd {
+        .None
+    } else {
+        match ss.snap {
+            .Some(t) => snap_key_target(ss.motion, ss.view(), ss.axes, t, dx, dy)
+            .None => .None
+        }
+    }
+    let to_opt: Option<ScrollOffset> = match snapped {
+        .Some(o) => .Some(o)
+        .None => scroll_by(ss.view(), ss.motion.offset(), dx, dy)
+    }
+    let .Some(to) = to_opt else { return false }
+    ss.applied_seq = r.seq
+    ss.bump_intent()
+    ss.cause = zrowui_abi.SCROLL_SCROLL_CAUSE_USER.to_u8()
+    ss.cause_fresh = true
+    scroll_move_to(mut ss, to.x, to.y, r.animate(), clock)
+    true
+}
+
+// ---- Scroll bars input & drag ----------------------------------------------------------------------
+
+pub fn scroll_bar_geometry(ss: ScrollState, bx: ScrollRect) -> ScrollBarsGeom {
+    let r = scroll_range(ss.view())
+    let cw = if ss.drag == 0u8 { (ss.view_w.to_f64() + (r.x.max - r.x.min)).to_f32() } else { ss.drag_w.to_f32() }
+    let ch = if ss.drag == 0u8 { (ss.view_h.to_f64() + (r.y.max - r.y.min)).to_f32() } else { ss.drag_h.to_f32() }
+    scroll_bars_geom(
+        bx, ss.track_inset(), cw, ch,
+        (ss.motion.x - r.x.min).to_f32(), (ss.motion.y - r.y.min).to_f32(),
+        ss.axes, ss.effective_bar_width(), ss.bar_edge, ss.rtl,
+    )
+}
+
+pub fn scroll_paint_geometry(ss: ScrollState, bx: ScrollRect) -> ScrollBarsGeom {
+    if ss.drag == 0u8 {
+        return scroll_bar_geometry(ss, bx)
+    }
+    let r = scroll_range(ss.view())
+    let x = scroll_rescale(ss.motion.x - r.x.min, r.x.max - r.x.min, ss.drag_w - bx.w.to_f64())
+    let y = scroll_rescale(ss.motion.y - r.y.min, r.y.max - r.y.min, ss.drag_h - bx.h.to_f64())
+    scroll_bars_geom(
+        bx, ss.track_inset(), ss.drag_w.to_f32(), ss.drag_h.to_f32(),
+        x.to_f32(), y.to_f32(), ss.axes, ss.effective_bar_width(), ss.bar_edge, ss.rtl,
+    )
+}
+
+pub fn scroll_over_track(ss: ScrollState, bx: ScrollRect, x: f32, y: f32) -> bool {
+    let g = scroll_bar_geometry(ss, bx)
+    (g.vertical && g.v_track.contains(x, y)) || (g.horizontal && g.h_track.contains(x, y))
+}
+
+pub fn scroll_start_drag(mut ss: ScrollState, axis: u8, pos: f32) {
+    ss.bump_intent()
+    ss.drag = axis
+    ss.drag_start = pos
+    ss.drag_from = if axis == 1u8 { ss.motion.y } else { ss.motion.x }
+    ss.drag_w = ss.content_w
+    ss.drag_h = ss.content_h
+    let r = scroll_range(ss.view())
+    let rg = if axis == 1u8 { r.y } else { r.x }
+    ss.drag_lo = rg.min
+    ss.drag_span = rg.max - rg.min
+    let g = scroll_bar_geometry(ss, ScrollRect { x: 0.0f32, y: 0.0f32, w: ss.view_w, h: ss.view_h })
+    ss.drag_travel = if axis == 1u8 {
+        g.v_track.h - 2.0f32 * SCROLL_BAR_TRACK_PAD - g.v.h
+    } else {
+        g.h_track.w - 2.0f32 * SCROLL_BAR_TRACK_PAD - g.h.w
+    }
+    ss.motion.to = .None
+    ss.motion.far = .None
+}
+
+fn scroll_user_move(mut ss: ScrollState, o: ScrollOffset) {
+    ss.bump_intent()
+    ss.motion.far = .None
+    ss.motion.move_to(o)
+    ss.cause = zrowui_abi.SCROLL_SCROLL_CAUSE_USER.to_u8()
+    ss.cause_fresh = true
+}
+
+pub fn scroll_press_bars(mut ss: ScrollState, bx: ScrollRect, x: f32, y: f32) -> bool {
+    if ss.bars_never || ss.axes == 0u8 || ss.look.visibility == .Hidden {
+        return false
+    }
+    if ss.bar.fade_value <= 0.0f32 {
+        return false
+    }
+    if ss.look.hits_only && !ss.bar.showing() {
+        return false
+    }
+    let g = scroll_bar_geometry(ss, bx)
+    ss.motion.wheel = .None
+    let r = scroll_range(ss.view())
+    if g.vertical && g.v_track.contains(x, y) {
+        if y >= g.v.y && y < g.v.y + g.v.h {
+            scroll_start_drag(mut ss, 1u8, y)
+            return true
+        }
+        let off = track_page(ss.motion.y, scroll_page_view(ss, true), r.y.min, r.y.max, !(y < g.v.y))
+        scroll_user_move(mut ss, ScrollOffset { x: ss.motion.x, y: off })
+        return true
+    }
+    if g.horizontal && g.h_track.contains(x, y) {
+        if x >= g.h.x && x < g.h.x + g.h.w {
+            scroll_start_drag(mut ss, 2u8, x)
+            return true
+        }
+        let fwd = !(x < g.h.x) != ss.rtl
+        let off = track_page(ss.motion.x, scroll_page_view(ss, false), r.x.min, r.x.max, fwd)
+        scroll_user_move(mut ss, ScrollOffset { x: off, y: ss.motion.y })
+        return true
+    }
+    false
+}
+
+pub fn scroll_drag_thumb(mut ss: ScrollState, x: f32, y: f32) -> bool {
+    if ss.drag == 0u8 {
+        return false
+    }
+    if ss.drag_travel <= 0.0f32 {
+        return true
+    }
+    if ss.drag == 1u8 {
+        let off = ss.drag_lo + scroll_drag_to(ss.drag_from - ss.drag_lo, y - ss.drag_start, ss.drag_travel, ss.drag_h - ss.view_h.to_f64(), ss.drag_span)
+        scroll_user_move(mut ss, ScrollOffset { x: ss.motion.x, y: off })
+    } else {
+        let moved = if ss.rtl { ss.drag_start - x } else { x - ss.drag_start }
+        let off = ss.drag_lo + scroll_drag_to(ss.drag_from - ss.drag_lo, moved, ss.drag_travel, ss.drag_w - ss.view_w.to_f64(), ss.drag_span)
+        scroll_user_move(mut ss, ScrollOffset { x: off, y: ss.motion.y })
+    }
+    true
+}
+
+pub fn scroll_bars_step(mut ss: ScrollState, always: bool, clock: ScrollClock) -> bool {
+    if !ss.laid {
+        return false
+    }
+    let look = ss.look
+    if ss.bars_never || ss.axes == 0u8 {
+        look.visibility = .Hidden
+    }
+    bar_step(mut ss.bar, look, BarInputs {
+        now: clock.now, snap: clock.snap, reduce: clock.reduce,
+        hovered: ss.hover, dragging: ss.drag != 0u8, always: always,
+        x: ss.motion.x, y: ss.motion.y,
+    })
+}

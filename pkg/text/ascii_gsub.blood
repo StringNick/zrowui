@@ -1,0 +1,1007 @@
+namespace zrowui_text
+
+// Pure-Blood OpenType GSUB single/contextual evaluator for printable ASCII runs
+// (programming ligatures / contextual alternates in JetBrains Mono, Fira Code, Iosevka, etc.).
+
+const NONE_DENSE: u16 = 0xFFFFu16
+const GPOS_BIT: u64 = 1u64 << 63
+const OVERFLOW_BIT: u64 = 1u64 << 62
+
+const GSUB_WHITELIST: [u32; 7] = [
+    0x63636D70, // ccmp
+    0x6C6F636C, // locl
+    0x726C6967, // rlig
+    0x72636C74, // rclt
+    0x63616C74, // calt
+    0x636C6967, // clig
+    0x6C696761, // liga
+]
+
+@derive(Copy, Eq, Show)
+pub struct GsubLimits {
+    pub build_reads: u64
+    pub glyphs: u64
+    pub lookups: u64
+    pub run_reads_base: u64
+    pub run_reads_per_char: u64
+}
+
+pub fn GsubLimits.default() -> GsubLimits {
+    GsubLimits {
+        build_reads: 4_000_000
+        glyphs: 4096
+        lookups: 4096
+        run_reads_base: 20_000
+        run_reads_per_char: 4_000
+    }
+}
+
+@derive(Copy, Eq)
+priv struct GsubLookup {
+    off: u32
+    kind: u16
+    flag: u16
+}
+
+priv fn grd_u16(b: [u8], off: u64, mut left: u64) -> u16 fails { ShaperError } {
+    if (left == 0 || off > b.len() || b.len() - off < 2) { fail .Unsupported }
+    left -= 1
+    (b[off].to_u16() << 8) | b[off + 1].to_u16()
+}
+
+priv fn grd_u32(b: [u8], off: u64, mut left: u64) -> u32 fails { ShaperError } {
+    if (left == 0 || off > b.len() || b.len() - off < 4) { fail .Unsupported }
+    left -= 1
+    (b[off].to_u32() << 24) | (b[off + 1].to_u32() << 16) | (b[off + 2].to_u32() << 8) | b[off + 3].to_u32()
+}
+
+priv fn grd_tag(b: [u8], off: u64, mut left: u64) -> u32 fails { ShaperError } {
+    if (left == 0 || off > b.len() || b.len() - off < 4) { fail .Unsupported }
+    left -= 1
+    tag_be(b[off..(off + 4)])
+}
+
+priv fn grd_coverage(b: [u8], off: u64, g: u16, mut left: u64) -> Option<u64> fails { ShaperError } {
+    let fmt = grd_u16(b, off, mut left)?
+    let n = grd_u16(b, off + 2, mut left)?.to_u64()
+    let lo: u64 = 0
+    let hi = n
+    if (fmt == 1u16) {
+        while (lo < hi) {
+            let mid = (lo + hi) / 2
+            let v = grd_u16(b, off + 4 + 2 * mid, mut left)?
+            if (v == g) { return .Some(mid) }
+            if (v < g) { lo = mid + 1 } else { hi = mid }
+        }
+        .None
+    } else if (fmt == 2u16) {
+        while (lo < hi) {
+            let mid = (lo + hi) / 2
+            let rec = off + 4 + 6 * mid
+            let a = grd_u16(b, rec, mut left)?
+            let z = grd_u16(b, rec + 2, mut left)?
+            if (g < a) {
+                hi = mid
+            } else if (g > z) {
+                lo = mid + 1
+            } else {
+                let start_idx = grd_u16(b, rec + 4, mut left)?.to_u64()
+                return .Some(start_idx + (g - a).to_u64())
+            }
+        }
+        .None
+    } else {
+        fail .Unsupported
+    }
+}
+
+priv fn grd_class(b: [u8], off: u64, g: u16, mut left: u64) -> u16 fails { ShaperError } {
+    if (off == 0) { return 0u16 }
+    let fmt = grd_u16(b, off, mut left)?
+    if (fmt == 1u16) {
+        let start = grd_u16(b, off + 2, mut left)?
+        let n = grd_u16(b, off + 4, mut left)?
+        if (g < start || g - start >= n) { return 0u16 }
+        grd_u16(b, off + 6 + 2 * (g - start).to_u64(), mut left)?
+    } else if (fmt == 2u16) {
+        let n = grd_u16(b, off + 2, mut left)?.to_u64()
+        let lo: u64 = 0
+        let hi = n
+        while (lo < hi) {
+            let mid = (lo + hi) / 2
+            let rec = off + 4 + 6 * mid
+            let a = grd_u16(b, rec, mut left)?
+            let z = grd_u16(b, rec + 2, mut left)?
+            if (g < a) {
+                hi = mid
+            } else if (g > z) {
+                lo = mid + 1
+            } else {
+                return grd_u16(b, rec + 4, mut left)?
+            }
+        }
+        0u16
+    } else {
+        fail .Unsupported
+    }
+}
+
+priv fn resolve_subtable(b: [u8], lk: u64, k: u64, ext: u16, mut left: u64) -> (u16, u64) fails { ShaperError } {
+    let t = grd_u16(b, lk, mut left)?
+    let st = lk + grd_u16(b, lk + 6 + 2 * k, mut left)?.to_u64()
+    if (t == ext) {
+        if (grd_u16(b, st, mut left)? != 1u16) { fail .Unsupported }
+        t = grd_u16(b, st + 2, mut left)?
+        if (t == ext) { fail .Unsupported }
+        st += grd_u32(b, st + 4, mut left)?.to_u64()
+    }
+    (t, st)
+}
+
+priv fn first_coverage(b: [u8], kind: u16, st: u64, is_gpos: bool, mut left: u64) -> u64 fails { ShaperError } {
+    let fmt = grd_u16(b, st, mut left)?
+    let ctx: u16 = if (is_gpos) { 7u16 } else { 5u16 }
+    let chain: u16 = if (is_gpos) { 8u16 } else { 6u16 }
+    if (kind == ctx && fmt == 3u16) {
+        return st + grd_u16(b, st + 6, mut left)?.to_u64()
+    }
+    if (kind == chain && fmt == 3u16) {
+        let nb = grd_u16(b, st + 2, mut left)?.to_u64()
+        let at = st + 4 + 2 * nb
+        if (grd_u16(b, at, mut left)? == 0u16) { fail .Unsupported }
+        return st + grd_u16(b, at + 2, mut left)?.to_u64()
+    }
+    st + grd_u16(b, st + 2, mut left)?.to_u64()
+}
+
+priv fn bit_test(words: [u64], i: u16) -> bool {
+    ((words[(i >> 6).to_u64()] >> (i & 63u16).to_u64()) & 1u64) != 0
+}
+
+priv fn find_glyph_u16(glyphs: [u16], g: u16) -> Option<u16> {
+    let lo: u64 = 0
+    let hi = glyphs.len()
+    while (lo < hi) {
+        let mid = (lo + hi) / 2
+        if (glyphs[mid] == g) { return .Some(mid.to_u16()) }
+        if (glyphs[mid] < g) { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn insert_sorted_u16(mut list: Vec<u16>, g: u16) -> bool {
+    let lo: u64 = 0
+    let hi = list.len()
+    while (lo < hi) {
+        let mid = (lo + hi) / 2
+        if (list[mid] == g) { return false }
+        if (list[mid] < g) { lo = mid + 1 } else { hi = mid }
+    }
+    let _ = try list.insert(lo, g)
+    true
+}
+
+/// Compiled OpenType GSUB program over glyphs reachable from printable ASCII.
+pub struct GsubProgram {
+    pub key: u64
+    pub refs: u32
+    gsub: Vec<u8>
+    lookup_list: u64
+    lookup_count: u64
+    lookups: Vec<GsubLookup>
+    pub glyphs: Vec<u16>
+    classes: Vec<u8>
+    cover: Vec<u64>
+    gpos_gate: Vec<u64>
+    words: u64
+    limits: GsubLimits
+    pub char_glyphs: [u16; 95]
+    char_dense: [u16; 95]
+    char_meta: [u64; 95]
+    glyph_meta: Vec<u64>
+}
+
+pub fn GsubProgram.index(p: GsubProgram, g: u16) -> Option<u16> {
+    find_glyph_u16(p.glyphs.view_of(), g)
+}
+
+/// Hash key over GSUB, GPOS, GDEF, and the 95 printable ASCII glyph IDs.
+pub fn gsub_program_key(gsub: [u8], gpos: [u8], gdef: [u8], char_glyphs: [u16; 95]) -> u64 {
+    let h = std.hash.WyHash.new(0x61736369u64)
+    let len_buf: [u8; 8] = [0u8; 8]
+    put_u64_le(mut len_buf, gsub.len())
+    h.update(len_buf)
+    h.update(gsub)
+    put_u64_le(mut len_buf, gpos.len())
+    h.update(len_buf)
+    h.update(gpos)
+    put_u64_le(mut len_buf, gdef.len())
+    h.update(len_buf)
+    h.update(gdef)
+    let cg_bytes: [u8; 190] = [0u8; 190]
+    for i in 0u64..ASCII_COUNT {
+        let g = char_glyphs[i]
+        cg_bytes[2 * i] = (g & 0xFFu16).to_u8()
+        cg_bytes[2 * i + 1] = (g >> 8).to_u8()
+    }
+    put_u64_le(mut len_buf, 190u64)
+    h.update(len_buf)
+    h.update(cg_bytes)
+    h.finish()
+}
+
+priv fn put_u64_le(mut out: [u8], v: u64) {
+    for i in 0u64..8 {
+        out[i] = ((v >> (8 * i)) & 0xFFu64).to_u8()
+    }
+}
+
+/// Shapes printable ASCII `s` into dense glyph indices `out` (`out.len() == s.len()`).
+pub fn GsubProgram.apply(p: GsubProgram, s: [u8], mut out: [u16]) -> bool {
+    assert out.len() == s.len()
+    let active: u64 = 0
+    for i in 0u64..s.len() {
+        let ci = (s[i] - ASCII_FIRST).to_u64()
+        let d = p.char_dense[ci]
+        if (d == NONE_DENSE) { return false }
+        out[i] = d
+        active = active | p.char_meta[ci]
+    }
+    if ((active & ~GPOS_BIT) == 0) {
+        return (active & GPOS_BIT) == 0
+    }
+    let left = std.u64.saturating_add(p.limits.run_reads_base, std.u64.saturating_mul(p.limits.run_reads_per_char, s.len()))
+    let substituted = false
+    let res = (try gsub_run_all(p, mut out, mut left, mut active, mut substituted))
+    if (res.is_err()) { return false }
+    if (!substituted) {
+        return (active & GPOS_BIT) == 0
+    }
+    if ((active & GPOS_BIT) != 0) {
+        for d in out {
+            if (bit_test(p.gpos_gate.view_of(), d)) { return false }
+        }
+    }
+    true
+}
+
+priv fn gsub_run_flags(p: GsubProgram, buf: [u16], flag: u16) fails { ShaperError } {
+    if ((flag & 0xFF1Eu16) == 0) { return }
+    for d in buf {
+        let cls = p.classes[d.to_u64()]
+        let unknown = cls == 0xFFu8
+        if ((flag & 0x02u16) != 0 && (cls == 1u8 || unknown)) { fail .Unsupported }
+        if ((flag & 0x04u16) != 0 && (cls == 2u8 || unknown)) { fail .Unsupported }
+        if ((flag & 0xFF18u16) != 0 && (cls == 3u8 || unknown)) { fail .Unsupported }
+    }
+}
+
+priv fn gsub_run_set(p: GsubProgram, mut buf: [u16], i: u64, g: u16, mut active: u64, mut substituted: bool) fails { ShaperError } {
+    let .Some(d) = p.index(g) else { fail .Unsupported }
+    buf[i] = d
+    active = active | p.glyph_meta[d.to_u64()]
+    substituted = true
+}
+
+priv fn gsub_run_all(p: GsubProgram, mut buf: [u16], mut left: u64, mut active: u64, mut substituted: bool) fails { ShaperError } {
+    let cv = p.cover.view_of()
+    for li in 0u64..p.lookups.len() {
+        let bit_mask: u64 = if (li < 62) { 1u64 << li } else { OVERFLOW_BIT }
+        if ((active & bit_mask) == 0) { continue }
+        let lk = p.lookups[li]
+        let cov = cv[(li * p.words)..((li + 1) * p.words)]
+        if (lk.kind == 8u16) {
+            let i = buf.len()
+            while (i > 0) {
+                i -= 1
+                if (!bit_test(cov, buf[i])) { continue }
+                gsub_run_flags(p, buf, lk.flag)?
+                let _ = gsub_lookup_at(p, lk.off.to_u64(), i, false, mut buf, mut left, mut active, mut substituted)?
+            }
+            continue
+        }
+        let i: u64 = 0
+        while (i < buf.len()) {
+            if (!bit_test(cov, buf[i])) {
+                i += 1
+                continue
+            }
+            gsub_run_flags(p, buf, lk.flag)?
+            i = match gsub_lookup_at(p, lk.off.to_u64(), i, false, mut buf, mut left, mut active, mut substituted)? {
+                .Some(next_i) => next_i
+                .None => i + 1
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn wrapping_add_u16(a: u16, b: u16) -> u16 { a + b }
+
+priv fn gsub_records(p: GsubProgram, recs: u64, count: u64, i: u64, len: u64, mut buf: [u16], mut left: u64, mut active: u64, mut substituted: bool) -> u64 fails { ShaperError } {
+    let b = p.gsub.view_of()
+    for k in 0u64..count {
+        let seq = grd_u16(b, recs + 4 * k, mut left)?.to_u64()
+        let li = grd_u16(b, recs + 4 * k + 2, mut left)?.to_u64()
+        if (seq >= len || li >= p.lookup_count) { fail .Unsupported }
+        let lk = p.lookup_list + grd_u16(b, p.lookup_list + 2 + 2 * li, mut left)?.to_u64()
+        gsub_run_flags(p, buf, grd_u16(b, lk + 2, mut left)?)?
+        let _ = gsub_lookup_at(p, lk, i + seq, true, mut buf, mut left, mut active, mut substituted)?
+    }
+    i + len
+}
+
+priv fn gsub_reverse(p: GsubProgram, st: u64, i: u64, mut buf: [u16], mut left: u64, mut active: u64, mut substituted: bool) -> bool fails { ShaperError } {
+    let b = p.gsub.view_of()
+    if (grd_u16(b, st, mut left)? != 1u16) { fail .Unsupported }
+    let cov_off = st + grd_u16(b, st + 2, mut left)?.to_u64()
+    let .Some(idx) = grd_coverage(b, cov_off, p.glyphs[buf[i].to_u64()], mut left)? else { return false }
+    let nb = grd_u16(b, st + 4, mut left)?.to_u64()
+    if (i < nb) { return false }
+    for k in 0u64..nb {
+        let bc = st + grd_u16(b, st + 6 + 2 * k, mut left)?.to_u64()
+        if (grd_coverage(b, bc, p.glyphs[buf[i - 1 - k].to_u64()], mut left)?.is_none()) { return false }
+    }
+    let la = st + 6 + 2 * nb
+    let na = grd_u16(b, la, mut left)?.to_u64()
+    if (i + 1 + na > buf.len()) { return false }
+    for k in 0u64..na {
+        let ac = st + grd_u16(b, la + 2 + 2 * k, mut left)?.to_u64()
+        if (grd_coverage(b, ac, p.glyphs[buf[i + 1 + k].to_u64()], mut left)?.is_none()) { return false }
+    }
+    let sub = la + 2 + 2 * na
+    if (idx >= grd_u16(b, sub, mut left)?.to_u64()) { fail .Unsupported }
+    let out_g = grd_u16(b, sub + 2 + 2 * idx, mut left)?
+    gsub_run_set(p, mut buf, i, out_g, mut active, mut substituted)?
+    true
+}
+
+priv fn gsub_context(p: GsubProgram, st: u64, i: u64, mut buf: [u16], mut left: u64, mut active: u64, mut substituted: bool) -> Option<u64> fails { ShaperError } {
+    let b = p.gsub.view_of()
+    let fmt = grd_u16(b, st, mut left)?
+    let g = p.glyphs[buf[i].to_u64()]
+    if (fmt == 1u16 || fmt == 2u16) {
+        let cov_off = st + grd_u16(b, st + 2, mut left)?.to_u64()
+        let .Some(idx) = grd_coverage(b, cov_off, g, mut left)? else { return .None }
+        let cd: u64 = if (fmt == 2u16) { st + grd_u16(b, st + 4, mut left)?.to_u64() } else { 0 }
+        let sets_at = st + if (fmt == 2u16) { 6u64 } else { 4u64 }
+        let key: u64 = if (fmt == 2u16) { grd_class(b, cd, g, mut left)?.to_u64() } else { idx }
+        if (key >= grd_u16(b, sets_at, mut left)?.to_u64()) { return .None }
+        let so = grd_u16(b, sets_at + 2 + 2 * key, mut left)?.to_u64()
+        if (so == 0) { return .None }
+        let rs = st + so
+        let nr = grd_u16(b, rs, mut left)?.to_u64()
+        for ri in 0u64..nr {
+            let rule = rs + grd_u16(b, rs + 2 + 2 * ri, mut left)?.to_u64()
+            let len = grd_u16(b, rule, mut left)?.to_u64()
+            let nrec = grd_u16(b, rule + 2, mut left)?.to_u64()
+            if (len == 0) { fail .Unsupported }
+            if (i + len > buf.len()) { continue }
+            let matched = true
+            let k: u64 = 1
+            while (k < len) {
+                let want = grd_u16(b, rule + 4 + 2 * (k - 1), mut left)?
+                let have = if (fmt == 2u16) { grd_class(b, cd, p.glyphs[buf[i + k].to_u64()], mut left)? } else { p.glyphs[buf[i + k].to_u64()] }
+                if (want != have) {
+                    matched = false
+                    break
+                }
+                k += 1
+            }
+            if (matched) {
+                return .Some(gsub_records(p, rule + 4 + 2 * (len - 1), nrec, i, len, mut buf, mut left, mut active, mut substituted)?)
+            }
+        }
+        .None
+    } else if (fmt == 3u16) {
+        let len = grd_u16(b, st + 2, mut left)?.to_u64()
+        let nrec = grd_u16(b, st + 4, mut left)?.to_u64()
+        if (len == 0) { fail .Unsupported }
+        if (i + len > buf.len()) { return .None }
+        for k in 0u64..len {
+            let c = st + grd_u16(b, st + 6 + 2 * k, mut left)?.to_u64()
+            if (grd_coverage(b, c, p.glyphs[buf[i + k].to_u64()], mut left)?.is_none()) { return .None }
+        }
+        .Some(gsub_records(p, st + 6 + 2 * len, nrec, i, len, mut buf, mut left, mut active, mut substituted)?)
+    } else {
+        fail .Unsupported
+    }
+}
+
+priv fn gsub_chain(p: GsubProgram, st: u64, i: u64, mut buf: [u16], mut left: u64, mut active: u64, mut substituted: bool) -> Option<u64> fails { ShaperError } {
+    let b = p.gsub.view_of()
+    let fmt = grd_u16(b, st, mut left)?
+    let g = p.glyphs[buf[i].to_u64()]
+    if (fmt == 1u16 || fmt == 2u16) {
+        let cov_off = st + grd_u16(b, st + 2, mut left)?.to_u64()
+        let .Some(idx) = grd_coverage(b, cov_off, g, mut left)? else { return .None }
+        let bcd: u64 = 0
+        let icd: u64 = 0
+        let lcd: u64 = 0
+        if (fmt == 2u16) {
+            let bo = grd_u16(b, st + 4, mut left)?.to_u64()
+            let ico = grd_u16(b, st + 6, mut left)?.to_u64()
+            let lo = grd_u16(b, st + 8, mut left)?.to_u64()
+            if (bo != 0) { bcd = st + bo }
+            if (ico != 0) { icd = st + ico }
+            if (lo != 0) { lcd = st + lo }
+        }
+        let sets_at = st + if (fmt == 2u16) { 10u64 } else { 4u64 }
+        let key: u64 = if (fmt == 2u16) { grd_class(b, icd, g, mut left)?.to_u64() } else { idx }
+        if (key >= grd_u16(b, sets_at, mut left)?.to_u64()) { return .None }
+        let so = grd_u16(b, sets_at + 2 + 2 * key, mut left)?.to_u64()
+        if (so == 0) { return .None }
+        let rs = st + so
+        let nr = grd_u16(b, rs, mut left)?.to_u64()
+        for ri in 0u64..nr {
+            let rule = rs + grd_u16(b, rs + 2 + 2 * ri, mut left)?.to_u64()
+            let nb = grd_u16(b, rule, mut left)?.to_u64()
+            if (i < nb) { continue }
+            let ok = true
+            for k in 0u64..nb {
+                let want = grd_u16(b, rule + 2 + 2 * k, mut left)?
+                let have = if (fmt == 2u16) { grd_class(b, bcd, p.glyphs[buf[i - 1 - k].to_u64()], mut left)? } else { p.glyphs[buf[i - 1 - k].to_u64()] }
+                if (want != have) {
+                    ok = false
+                    break
+                }
+            }
+            if (!ok) { continue }
+            let in_at = rule + 2 + 2 * nb
+            let len = grd_u16(b, in_at, mut left)?.to_u64()
+            if (len == 0) { fail .Unsupported }
+            if (i + len > buf.len()) { continue }
+            let k: u64 = 1
+            while (k < len) {
+                let want = grd_u16(b, in_at + 2 + 2 * (k - 1), mut left)?
+                let have = if (fmt == 2u16) { grd_class(b, icd, p.glyphs[buf[i + k].to_u64()], mut left)? } else { p.glyphs[buf[i + k].to_u64()] }
+                if (want != have) {
+                    ok = false
+                    break
+                }
+                k += 1
+            }
+            if (!ok) { continue }
+            let la_at = in_at + 2 + 2 * (len - 1)
+            let na = grd_u16(b, la_at, mut left)?.to_u64()
+            if (i + len + na > buf.len()) { continue }
+            for k2 in 0u64..na {
+                let want = grd_u16(b, la_at + 2 + 2 * k2, mut left)?
+                let have = if (fmt == 2u16) { grd_class(b, lcd, p.glyphs[buf[i + len + k2].to_u64()], mut left)? } else { p.glyphs[buf[i + len + k2].to_u64()] }
+                if (want != have) {
+                    ok = false
+                    break
+                }
+            }
+            if (!ok) { continue }
+            let rec_at = la_at + 2 + 2 * na
+            let nrec = grd_u16(b, rec_at, mut left)?.to_u64()
+            return .Some(gsub_records(p, rec_at + 2, nrec, i, len, mut buf, mut left, mut active, mut substituted)?)
+        }
+        .None
+    } else if (fmt == 3u16) {
+        let nb = grd_u16(b, st + 2, mut left)?.to_u64()
+        let in_at = st + 4 + 2 * nb
+        let len = grd_u16(b, in_at, mut left)?.to_u64()
+        let la_at = in_at + 2 + 2 * len
+        let na = grd_u16(b, la_at, mut left)?.to_u64()
+        let rec_at = la_at + 2 + 2 * na
+        if (len == 0) { fail .Unsupported }
+        if (i < nb || i + len + na > buf.len()) { return .None }
+        for k in 0u64..len {
+            let c = st + grd_u16(b, in_at + 2 + 2 * k, mut left)?.to_u64()
+            if (grd_coverage(b, c, p.glyphs[buf[i + k].to_u64()], mut left)?.is_none()) { return .None }
+        }
+        for k in 0u64..nb {
+            let c = st + grd_u16(b, st + 4 + 2 * k, mut left)?.to_u64()
+            if (grd_coverage(b, c, p.glyphs[buf[i - 1 - k].to_u64()], mut left)?.is_none()) { return .None }
+        }
+        for k in 0u64..na {
+            let c = st + grd_u16(b, la_at + 2 + 2 * k, mut left)?.to_u64()
+            if (grd_coverage(b, c, p.glyphs[buf[i + len + k].to_u64()], mut left)?.is_none()) { return .None }
+        }
+        let nrec = grd_u16(b, rec_at, mut left)?.to_u64()
+        .Some(gsub_records(p, rec_at + 2, nrec, i, len, mut buf, mut left, mut active, mut substituted)?)
+    } else {
+        fail .Unsupported
+    }
+}
+
+priv fn gsub_lookup_at(p: GsubProgram, lk: u64, i: u64, nested: bool, mut buf: [u16], mut left: u64, mut active: u64, mut substituted: bool) -> Option<u64> fails { ShaperError } {
+    let b = p.gsub.view_of()
+    let n = grd_u16(b, lk + 4, mut left)?.to_u64()
+    let g = p.glyphs[buf[i].to_u64()]
+    for k in 0u64..n {
+        let resolved = resolve_subtable(b, lk, k, 7u16, mut left)?
+        let kind = resolved.0
+        let st = resolved.1
+        if (kind == 1u16) {
+            let cov = st + grd_u16(b, st + 2, mut left)?.to_u64()
+            let .Some(idx) = grd_coverage(b, cov, g, mut left)? else { continue }
+            let fmt = grd_u16(b, st, mut left)?
+            let out_g: u16 = if (fmt == 1u16) {
+                wrapping_add_u16(g, grd_u16(b, st + 4, mut left)?)
+            } else if (fmt == 2u16) {
+                if (idx >= grd_u16(b, st + 4, mut left)?.to_u64()) { fail .Unsupported }
+                grd_u16(b, st + 6 + 2 * idx, mut left)?
+            } else {
+                fail .Unsupported
+            }
+            gsub_run_set(p, mut buf, i, out_g, mut active, mut substituted)?
+            return .Some(i + 1)
+        } else if (kind == 2u16 || kind == 3u16) {
+            let cov = st + grd_u16(b, st + 2, mut left)?.to_u64()
+            if (grd_coverage(b, cov, g, mut left)?.is_some()) { fail .Unsupported }
+        } else if (kind == 4u16) {
+            let cov = st + grd_u16(b, st + 2, mut left)?.to_u64()
+            let .Some(idx) = grd_coverage(b, cov, g, mut left)? else { continue }
+            if (grd_u16(b, st, mut left)? != 1u16 || idx >= grd_u16(b, st + 4, mut left)?.to_u64()) { fail .Unsupported }
+            let ls = st + grd_u16(b, st + 6 + 2 * idx, mut left)?.to_u64()
+            let nl = grd_u16(b, ls, mut left)?.to_u64()
+            for li in 0u64..nl {
+                let lig = ls + grd_u16(b, ls + 2 + 2 * li, mut left)?.to_u64()
+                let comps = grd_u16(b, lig + 2, mut left)?.to_u64()
+                if (comps == 0) { fail .Unsupported }
+                if (i + comps > buf.len()) { continue }
+                let all_match = true
+                let c: u64 = 1
+                while (c < comps) {
+                    if (grd_u16(b, lig + 4 + 2 * (c - 1), mut left)? != p.glyphs[buf[i + c].to_u64()]) {
+                        all_match = false
+                        break
+                    }
+                    c += 1
+                }
+                if (all_match) { fail .Unsupported }
+            }
+        } else if (kind == 5u16) {
+            if (nested) {
+                let fc = first_coverage(b, 5u16, st, false, mut left)?
+                if (grd_coverage(b, fc, g, mut left)?.is_some()) { fail .Unsupported }
+            } else {
+                if gsub_context(p, st, i, mut buf, mut left, mut active, mut substituted)? is .Some(end) {
+                    return .Some(end)
+                }
+            }
+        } else if (kind == 6u16) {
+            if (nested) {
+                let fc = first_coverage(b, 6u16, st, false, mut left)?
+                if (grd_coverage(b, fc, g, mut left)?.is_some()) { fail .Unsupported }
+            } else {
+                if gsub_chain(p, st, i, mut buf, mut left, mut active, mut substituted)? is .Some(end) {
+                    return .Some(end)
+                }
+            }
+        } else if (kind == 8u16) {
+            if (nested) {
+                let cov = st + grd_u16(b, st + 2, mut left)?.to_u64()
+                if (grd_coverage(b, cov, g, mut left)?.is_some()) { fail .Unsupported }
+            } else if (gsub_reverse(p, st, i, mut buf, mut left, mut active, mut substituted)?) {
+                return .Some(i)
+            }
+        } else {
+            fail .Unsupported
+        }
+    }
+    .None
+}
+
+priv fn langsys_lookups(b: [u8], ls: u64, features: u64, nfeatures: u64, mut stage: [u8], mut left: u64) fails { ShaperError } {
+    let req = grd_u16(b, ls + 2, mut left)?.to_u64()
+    let n = grd_u16(b, ls + 4, mut left)?.to_u64()
+    for k in 0u64..(n + 1) {
+        let fi: u64 = if (k == n) {
+            if (req == 0xFFFF) { continue } else { req }
+        } else {
+            grd_u16(b, ls + 6 + 2 * k, mut left)?.to_u64()
+        }
+        if (fi >= nfeatures) { fail .Unsupported }
+        let rec = features + 2 + 6 * fi
+        let t = grd_tag(b, rec, mut left)?
+        let s: u8 = if (t == 0x7276726Eu32) {
+            1u8
+        } else if (k == n) {
+            2u8
+        } else {
+            let whitelisted = false
+            for w in GSUB_WHITELIST {
+                if (w == t) {
+                    whitelisted = true
+                    break
+                }
+            }
+            if (whitelisted) {
+                2u8
+            } else {
+                if (applied_tag(b[rec..(rec + 4)])) { fail .Unsupported }
+                continue
+            }
+        }
+        let feat = features + grd_u16(b, rec + 4, mut left)?.to_u64()
+        let nl = grd_u16(b, feat + 2, mut left)?.to_u64()
+        for j in 0u64..nl {
+            let li = grd_u16(b, feat + 4 + 2 * j, mut left)?.to_u64()
+            if (li >= stage.len()) { fail .Unsupported }
+            if (stage[li] != 0u8 && stage[li] != s) { fail .Unsupported }
+            stage[li] = s
+        }
+    }
+}
+
+priv fn add_nested_recs(b: [u8], at: u64, n: u64, mut reach: [bool], mut grew: bool, mut left: u64) fails { ShaperError } {
+    for k in 0u64..n {
+        let li = grd_u16(b, at + 4 * k + 2, mut left)?.to_u64()
+        if (li >= reach.len()) { fail .Unsupported }
+        if (!reach[li]) {
+            reach[li] = true
+            grew = true
+        }
+    }
+}
+
+priv fn gsub_nested_lookups(b: [u8], kind: u16, st: u64, mut reach: [bool], mut left: u64) -> bool fails { ShaperError } {
+    if (kind != 5u16 && kind != 6u16) { return false }
+    let grew = false
+    let fmt = grd_u16(b, st, mut left)?
+    if (fmt == 1u16 || fmt == 2u16) {
+        let sets_at = st + if (kind == 5u16) {
+            if (fmt == 2u16) { 6u64 } else { 4u64 }
+        } else {
+            if (fmt == 2u16) { 10u64 } else { 4u64 }
+        }
+        let ns = grd_u16(b, sets_at, mut left)?.to_u64()
+        for si in 0u64..ns {
+            let so = grd_u16(b, sets_at + 2 + 2 * si, mut left)?.to_u64()
+            if (so == 0) { continue }
+            let rs = st + so
+            let nr = grd_u16(b, rs, mut left)?.to_u64()
+            for ri in 0u64..nr {
+                let rule = rs + grd_u16(b, rs + 2 + 2 * ri, mut left)?.to_u64()
+                if (kind == 5u16) {
+                    let len = grd_u16(b, rule, mut left)?.to_u64()
+                    if (len == 0) { fail .Unsupported }
+                    let nrec = grd_u16(b, rule + 2, mut left)?.to_u64()
+                    add_nested_recs(b, rule + 4 + 2 * (len - 1), nrec, mut reach, mut grew, mut left)?
+                } else {
+                    let nb = grd_u16(b, rule, mut left)?.to_u64()
+                    let in_at = rule + 2 + 2 * nb
+                    let len = grd_u16(b, in_at, mut left)?.to_u64()
+                    if (len == 0) { fail .Unsupported }
+                    let la_at = in_at + 2 + 2 * (len - 1)
+                    let na = grd_u16(b, la_at, mut left)?.to_u64()
+                    let rec_at = la_at + 2 + 2 * na
+                    let nrec = grd_u16(b, rec_at, mut left)?.to_u64()
+                    add_nested_recs(b, rec_at + 2, nrec, mut reach, mut grew, mut left)?
+                }
+            }
+        }
+    } else if (fmt == 3u16) {
+        if (kind == 5u16) {
+            let len = grd_u16(b, st + 2, mut left)?.to_u64()
+            let nrec = grd_u16(b, st + 4, mut left)?.to_u64()
+            add_nested_recs(b, st + 6 + 2 * len, nrec, mut reach, mut grew, mut left)?
+        } else {
+            let nb = grd_u16(b, st + 2, mut left)?.to_u64()
+            let in_at = st + 4 + 2 * nb
+            let len = grd_u16(b, in_at, mut left)?.to_u64()
+            let la_at = in_at + 2 + 2 * len
+            let na = grd_u16(b, la_at, mut left)?.to_u64()
+            let rec_at = la_at + 2 + 2 * na
+            let nrec = grd_u16(b, rec_at, mut left)?.to_u64()
+            add_nested_recs(b, rec_at + 2, nrec, mut reach, mut grew, mut left)?
+        }
+    } else {
+        fail .Unsupported
+    }
+    grew
+}
+
+priv fn gsub_outputs(b: [u8], kind: u16, st: u64, mut glyphs: Vec<u16>, mut left: u64) -> bool fails { ShaperError } {
+    if (kind != 1u16 && kind != 8u16) { return false }
+    let fmt = grd_u16(b, st, mut left)?
+    let cov = st + grd_u16(b, st + 2, mut left)?.to_u64()
+    let grew = false
+    let k: u64 = 0
+    while (k < glyphs.len()) {
+        let g = glyphs[k]
+        if grd_coverage(b, cov, g, mut left)? is .Some(idx) {
+            let out_g: u16 = if (kind == 1u16) {
+                if (fmt == 1u16) {
+                    wrapping_add_u16(g, grd_u16(b, st + 4, mut left)?)
+                } else if (fmt == 2u16) {
+                    if (idx >= grd_u16(b, st + 4, mut left)?.to_u64()) { fail .Unsupported }
+                    grd_u16(b, st + 6 + 2 * idx, mut left)?
+                } else {
+                    fail .Unsupported
+                }
+            } else {
+                if (fmt != 1u16) { fail .Unsupported }
+                let nb = grd_u16(b, st + 4, mut left)?.to_u64()
+                let la = st + 6 + 2 * nb
+                let na = grd_u16(b, la, mut left)?.to_u64()
+                let sub = la + 2 + 2 * na
+                if (idx >= grd_u16(b, sub, mut left)?.to_u64()) { fail .Unsupported }
+                grd_u16(b, sub + 2 + 2 * idx, mut left)?
+            }
+            if (insert_sorted_u16(mut glyphs, out_g)) { grew = true }
+        }
+        k += 1
+    }
+    grew
+}
+
+priv fn mark_cov_bits(b: [u8], off: u64, glyphs: [u16], mut bits: [u64], mut left: u64) fails { ShaperError } {
+    for i in 0u64..glyphs.len() {
+        if (grd_coverage(b, off, glyphs[i], mut left)?.is_some()) {
+            bits[i >> 6] = bits[i >> 6] | (1u64 << (i & 63))
+        }
+    }
+}
+
+priv fn gpos_required_on(b: [u8], ls: u64, mut on: [bool], mut left: u64) fails { ShaperError } {
+    let q = grd_u16(b, ls + 2, mut left)?.to_u64()
+    if (q == 0xFFFF) { return }
+    if (q >= on.len()) { fail .Unsupported }
+    on[q] = true
+}
+
+priv fn gpos_use1(b: [u8], f: u64, mut use_lk: [bool], mut left: u64) fails { ShaperError } {
+    let n = grd_u16(b, f + 2, mut left)?.to_u64()
+    for k in 0u64..n {
+        let li = grd_u16(b, f + 4 + 2 * k, mut left)?.to_u64()
+        if (li >= use_lk.len()) { fail .Unsupported }
+        use_lk[li] = true
+    }
+}
+
+priv fn build_gpos_gate(b: [u8], glyphs: [u16], mut gate: [u64], mut left: u64) fails { ShaperError } {
+    if (grd_u16(b, 0, mut left)? != 1u16) { fail .Unsupported }
+    let scripts = grd_u16(b, 4, mut left)?.to_u64()
+    let features = grd_u16(b, 6, mut left)?.to_u64()
+    let lookups = grd_u16(b, 8, mut left)?.to_u64()
+    if (features == 0 || lookups == 0) { return }
+    let nf = grd_u16(b, features, mut left)?.to_u64()
+    let nl = grd_u16(b, lookups, mut left)?.to_u64()
+    let use_lk: Vec<bool> = Vec.with_capacity(nl)
+    for _ in 0u64..nl { use_lk.push(false) }
+    let on: Vec<bool> = Vec.with_capacity(nf)
+    for i in 0u64..nf {
+        let rec = features + 2 + 6 * i
+        if (left == 0 || rec > b.len() || b.len() - rec < 4) { fail .Unsupported }
+        left -= 1
+        on.push(applied_tag(b[rec..(rec + 4)]))
+    }
+    if (scripts != 0) {
+        let ns = grd_u16(b, scripts, mut left)?.to_u64()
+        for si in 0u64..ns {
+            let so = scripts + grd_u16(b, scripts + 2 + 6 * si + 4, mut left)?.to_u64()
+            let def = grd_u16(b, so, mut left)?.to_u64()
+            if (def != 0) { gpos_required_on(b, so + def, mut on.slice_mut(0, nf), mut left)? }
+            let nlang = grd_u16(b, so + 2, mut left)?.to_u64()
+            for li in 0u64..nlang {
+                let ls = so + grd_u16(b, so + 4 + 6 * li + 4, mut left)?.to_u64()
+                gpos_required_on(b, ls, mut on.slice_mut(0, nf), mut left)?
+            }
+        }
+    }
+    for i in 0u64..nf {
+        if (on[i]) {
+            let f = features + grd_u16(b, features + 2 + 6 * i + 4, mut left)?.to_u64()
+            gpos_use1(b, f, mut use_lk.slice_mut(0, nl), mut left)?
+        }
+    }
+    if (grd_u16(b, 2, mut left)? >= 1u16) {
+        let vars = grd_u32(b, 10, mut left)?.to_u64()
+        if (vars != 0) {
+            let nrec = grd_u32(b, vars + 4, mut left)?.to_u64()
+            for k in 0u64..nrec {
+                let so = grd_u32(b, vars + 8 + 8 * k + 4, mut left)?.to_u64()
+                if (so == 0) { continue }
+                let sub = vars + so
+                let n = grd_u16(b, sub + 4, mut left)?.to_u64()
+                for j in 0u64..n {
+                    let fi = grd_u16(b, sub + 6 + 6 * j, mut left)?.to_u64()
+                    if (fi >= nf) { fail .Unsupported }
+                    if (on[fi]) {
+                        let f = sub + grd_u32(b, sub + 6 + 6 * j + 2, mut left)?.to_u64()
+                        gpos_use1(b, f, mut use_lk.slice_mut(0, nl), mut left)?
+                    }
+                }
+            }
+        }
+    }
+    for li in 0u64..nl {
+        if (!use_lk[li]) { continue }
+        let lk = lookups + grd_u16(b, lookups + 2 + 2 * li, mut left)?.to_u64()
+        let n = grd_u16(b, lk + 4, mut left)?.to_u64()
+        for k in 0u64..n {
+            let res = resolve_subtable(b, lk, k, 9u16, mut left)?
+            if (res.0 == 0u16 || res.0 > 8u16) { fail .Unsupported }
+            let fc = first_coverage(b, res.0, res.1, true, mut left)?
+            mark_cov_bits(b, fc, glyphs, mut gate, mut left)?
+        }
+    }
+}
+
+/// Builds a `GsubProgram` (`Ok(None)` when GSUB has nothing to apply to printable ASCII).
+pub fn build_gsub_program(gsub: [u8], gpos: [u8], gdef: [u8], char_glyphs: [u16; 95], limits: GsubLimits) -> Option<GsubProgram> fails { ShaperError } {
+    if (gsub.len() == 0) { return .None }
+    let left = limits.build_reads
+    if (grd_u16(gsub, 0, mut left)? != 1u16) { fail .Unsupported }
+    if (grd_u16(gsub, 2, mut left)? >= 1u16 && grd_u32(gsub, 10, mut left)? != 0) { fail .Unsupported }
+    let scripts = grd_u16(gsub, 4, mut left)?.to_u64()
+    let features = grd_u16(gsub, 6, mut left)?.to_u64()
+    let lookup_list = grd_u16(gsub, 8, mut left)?.to_u64()
+    if (scripts == 0 || features == 0 || lookup_list == 0) { return .None }
+    let nlookups = grd_u16(gsub, lookup_list, mut left)?.to_u64()
+    let nfeatures = grd_u16(gsub, features, mut left)?.to_u64()
+
+    let has_dflt = false
+    let dflt: u64 = 0
+    let has_latn = false
+    let latn: u64 = 0
+    let nscripts = grd_u16(gsub, scripts, mut left)?.to_u64()
+    for si in 0u64..nscripts {
+        let t = grd_tag(gsub, scripts + 2 + 6 * si, mut left)?
+        let so = scripts + grd_u16(gsub, scripts + 2 + 6 * si + 4, mut left)?.to_u64()
+        let def = grd_u16(gsub, so, mut left)?.to_u64()
+        if (t == 0x44464C54u32) {
+            if (def == 0) { fail .Unsupported }
+            has_dflt = true
+            dflt = so + def
+        }
+        if (t == 0x6C61746Eu32) {
+            if (def == 0) { fail .Unsupported }
+            has_latn = true
+            latn = so + def
+        }
+    }
+    if (!has_dflt) {
+        if (!has_latn) { return .None }
+        fail .Unsupported
+    }
+
+    let in_stage: Vec<u8> = Vec.with_capacity(nlookups)
+    let other: Vec<u8> = Vec.with_capacity(nlookups)
+    for _ in 0u64..nlookups {
+        in_stage.push(0u8)
+        other.push(0u8)
+    }
+    langsys_lookups(gsub, dflt, features, nfeatures, mut in_stage.slice_mut(0, nlookups), mut left)?
+    if (has_latn) {
+        langsys_lookups(gsub, latn, features, nfeatures, mut other.slice_mut(0, nlookups), mut left)?
+        for i in 0u64..nlookups {
+            if (in_stage[i] != other[i]) { fail .Unsupported }
+        }
+    }
+
+    let reach: Vec<bool> = Vec.with_capacity(nlookups)
+    for i in 0u64..nlookups { reach.push(in_stage[i] != 0u8) }
+    let grew = true
+    while (grew) {
+        grew = false
+        for li in 0u64..nlookups {
+            if (!reach[li]) { continue }
+            let lk = lookup_list + grd_u16(gsub, lookup_list + 2 + 2 * li, mut left)?.to_u64()
+            let n = grd_u16(gsub, lk + 4, mut left)?.to_u64()
+            for k in 0u64..n {
+                let res = resolve_subtable(gsub, lk, k, 7u16, mut left)?
+                if (gsub_nested_lookups(gsub, res.0, res.1, mut reach.slice_mut(0, nlookups), mut left)?) {
+                    grew = true
+                }
+            }
+        }
+    }
+
+    let glyphs: Vec<u16> = []
+    for g in char_glyphs {
+        if (g != 0) { let _ = insert_sorted_u16(mut glyphs, g) }
+    }
+    grew = true
+    while (grew) {
+        grew = false
+        for li in 0u64..nlookups {
+            if (!reach[li]) { continue }
+            let lk = lookup_list + grd_u16(gsub, lookup_list + 2 + 2 * li, mut left)?.to_u64()
+            let n = grd_u16(gsub, lk + 4, mut left)?.to_u64()
+            for k in 0u64..n {
+                let res = resolve_subtable(gsub, lk, k, 7u16, mut left)?
+                if (gsub_outputs(gsub, res.0, res.1, mut glyphs, mut left)?) { grew = true }
+                if (glyphs.len() > limits.glyphs || glyphs.len() >= NONE_DENSE.to_u64()) { fail .Unsupported }
+            }
+        }
+    }
+
+    let applied: Vec<GsubLookup> = []
+    let stages: [u8; 2] = [1u8, 2u8]
+    for stage in stages {
+        for li in 0u64..nlookups {
+            if (in_stage[li] != stage) { continue }
+            let lk = lookup_list + grd_u16(gsub, lookup_list + 2 + 2 * li, mut left)?.to_u64()
+            if (grd_u16(gsub, lk + 4, mut left)? == 0) { continue }
+            let res = resolve_subtable(gsub, lk, 0, 7u16, mut left)?
+            applied.push(GsubLookup { off: lk.to_u32(), kind: res.0, flag: grd_u16(gsub, lk + 2, mut left)? })
+            if (applied.len() > limits.lookups) { fail .Unsupported }
+        }
+    }
+    if (applied.len() == 0) { return .None }
+
+    let words = (glyphs.len() + 63) / 64
+    let cover: Vec<u64> = Vec.with_capacity(words * applied.len())
+    for _ in 0u64..(words * applied.len()) { cover.push(0u64) }
+    for ai in 0u64..applied.len() {
+        let lk = applied[ai]
+        let n = grd_u16(gsub, lk.off.to_u64() + 4, mut left)?.to_u64()
+        for k in 0u64..n {
+            let res = resolve_subtable(gsub, lk.off.to_u64(), k, 7u16, mut left)?
+            if (res.0 != lk.kind) { fail .Unsupported }
+            let fc = first_coverage(gsub, res.0, res.1, false, mut left)?
+            mark_cov_bits(gsub, fc, glyphs.view_of(), mut cover.slice_mut(ai * words, (ai + 1) * words), mut left)?
+        }
+    }
+
+    let gate: Vec<u64> = Vec.with_capacity(words)
+    for _ in 0u64..words { gate.push(0u64) }
+    if (gpos.len() != 0) {
+        let pleft = limits.build_reads
+        build_gpos_gate(gpos, glyphs.view_of(), mut gate.slice_mut(0, words), mut pleft)?
+    }
+
+    let classes: Vec<u8> = Vec.with_capacity(glyphs.len())
+    for _ in 0u64..glyphs.len() { classes.push(0xFFu8) }
+    if (gdef.len() != 0) {
+        let gleft = limits.build_reads
+        if (grd_u16(gdef, 0, mut gleft)? != 1u16) { fail .Unsupported }
+        let co = grd_u16(gdef, 4, mut gleft)?.to_u64()
+        if (co != 0) {
+            for gi in 0u64..glyphs.len() {
+                let c = grd_class(gdef, co, glyphs[gi], mut gleft)?
+                classes[gi] = if (c < 4u16) { c.to_u8() } else { 4u8 }
+            }
+        }
+    }
+
+    let glyph_meta: Vec<u64> = Vec.with_capacity(glyphs.len())
+    for gi in 0u64..glyphs.len() {
+        let di = gi.to_u16()
+        let meta: u64 = if (bit_test(gate.view_of(), di)) { GPOS_BIT } else { 0u64 }
+        for ai in 0u64..applied.len() {
+            if (bit_test(cover.view_of()[(ai * words)..((ai + 1) * words)], di)) {
+                meta = meta | if (ai < 62) { 1u64 << ai } else { OVERFLOW_BIT }
+            }
+        }
+        glyph_meta.push(meta)
+    }
+
+    let char_dense: [u16; 95] = [NONE_DENSE; 95]
+    let char_meta: [u64; 95] = [0u64; 95]
+    for ci in 0u64..ASCII_COUNT {
+        let g = char_glyphs[ci]
+        if (g == 0) { continue }
+        if find_glyph_u16(glyphs.view_of(), g) is .Some(gi) {
+            char_dense[ci] = gi
+            char_meta[ci] = glyph_meta[gi.to_u64()]
+        }
+    }
+
+    let own_gsub: Vec<u8> = Vec.with_capacity(gsub.len())
+    own_gsub.push_bytes(gsub)
+    .Some(GsubProgram {
+        key: gsub_program_key(gsub, gpos, gdef, char_glyphs)
+        refs: 1
+        gsub: own_gsub
+        lookup_list: lookup_list
+        lookup_count: nlookups
+        lookups: applied
+        glyphs: glyphs
+        classes: classes
+        cover: cover
+        gpos_gate: gate
+        words: words
+        limits: limits
+        char_glyphs: char_glyphs
+        char_dense: char_dense
+        char_meta: char_meta
+        glyph_meta: glyph_meta
+    })
+}

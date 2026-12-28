@@ -1,0 +1,124 @@
+namespace zrowui_pack
+
+// A benchmark program on a device: starts it, waits until it ends, and brings its report here. The program is one with `zrowui_measure.Bench.on_device`;
+// it writes into the folder `bench` of its data, and the file `done` last.
+
+const BENCH_DIR: str = "Library/Application Support/bench"
+
+/// How an app is signed for a real iPhone: an identity of the Keychain and the provisioning profile that names the phone.
+pub struct DeviceSigning { pub identity: str, pub profile: str }
+
+/// The exit code of the program, and what it says went wrong. `out` is replaced.
+pub struct BenchRun { pub code: u8, pub said: str }
+
+/// Empties the place for the report. Only a folder that is empty or holds a report goes.
+fn clear_out(out: str) needs { std.sys.Fs } fails { PackError } {
+    if has_file(out) {
+        let there = std.sys.Fs.list(out) catch { e => { fail io_err("list $out", e) } }
+        if !there.is_empty() && !has_file(std.path.join(out, "report.json")) && !has_file(std.path.join(out, "done")) { fail pack_err(.Config, "$out holds other things than a report") }
+        std.sys.Fs.remove_tree(out) catch { e => { fail io_err("remove $out", e) } }
+    }
+    let up = std.path.parent(out) catch { NotFound => "." }
+    std.sys.Fs.make_dir_all(up) catch { e => { fail io_err("mkdir $up", e) } }
+}
+
+fn read_done(out: str) -> BenchRun needs { std.sys.Fs } fails { PackError } {
+    let text = std.sys.Fs.read_text(std.path.join(out, "done")) catch { _ => { fail pack_err(.Process, "the program ended before it was done; its words are above") } }
+    let lines = text.split("\n")
+    let code = (std.num.parse_u64(lines[0]) catch { _ => 2u64 }).to_u8()
+    BenchRun { code: code, said: if lines.len() > 1u64 { std.text.join([l.clone() for l in lines.view_of()[1u64..lines.len()]], "\n") } else { "" } }
+}
+
+/// On a simulator. `options.args` go to the program.
+pub fn MobileBuild.bench_simulator(b: MobileBuild, app: str, options: MobileOptions, out: str) -> BenchRun needs { Builder } fails { PackError } {
+    let d = pick_simulator(options.device)?
+    clear_out(out)?
+    if !d.booted {
+        say("  starting ${d.name}")
+        let _ = run_cmd_checked("xcrun", ["simctl", "bootstatus", d.udid.clone(), "-b"], "")?
+    }
+    if !options.headless { let _ = run_cmd_checked("open", ["-a", "Simulator", "--args", "-CurrentDeviceUDID", d.udid.clone()], "")? }
+    let _ = run_cmd_checked("xcrun", ["simctl", "install", d.udid.clone(), app.clone()], "")?
+    let data = run_cmd_checked("xcrun", ["simctl", "get_app_container", d.udid.clone(), b.app_id(), "data"], "")?.stdout.trim()
+    let there = std.path.join(data, BENCH_DIR)
+    if has_file(there) { std.sys.Fs.remove_tree(there) catch { e => { fail io_err("remove $there", e) } } }
+    let args: Vec<str> = ["simctl", "launch", "--terminate-running-process", "--console-pty", d.udid.clone(), b.app_id()]
+    for a in options.args { args.push(a.clone()) }
+    say("  on ${d.name}. A simulator runs on the processor and the GPU of this Mac: it shows what the program does, not how fast a phone is")
+    let _ = run_attached("xcrun", args.view_of(), "")?
+    if !has_file(there) { fail pack_err(.Process, "the program left no report; its words are above") }
+    copy_tree(there, out)?
+    read_done(out)?
+}
+
+/// On a real iPhone that is connected and trusted.
+pub fn MobileBuild.bench_iphone(b: MobileBuild, app: str, signing: DeviceSigning, options: MobileOptions, out: str) -> BenchRun needs { Builder } fails { PackError } {
+    if options.device.is_empty() { fail pack_err(.Config, "which iPhone? xcrun devicectl list devices") }
+    if signing.identity.is_empty() || signing.profile.is_empty() { fail pack_err(.Config, "an iPhone runs only signed apps: give --identity and --provision") }
+    clear_out(out)?
+    let _ = run_cmd_checked("/bin/cp", [signing.profile.clone(), std.path.join(app, "embedded.mobileprovision")], "")?
+    let whole = std.path.join(b.work, "profile.plist")
+    let rights = std.path.join(b.work, "device.entitlements")
+    let _ = run_cmd_checked("security", ["cms", "-D", "-i", signing.profile.clone(), "-o", whole.clone()], "")?
+    let _ = run_cmd_checked("plutil", ["-extract", "Entitlements", "xml1", "-o", rights.clone(), whole.clone()], "")?
+    let _ = run_cmd_checked("codesign", ["--force", "--sign", signing.identity.clone(), "--entitlements", rights.clone(), app.clone()], "")?
+    let to = ["--device", options.device.clone()]
+    say("  on ${options.device}")
+    run_loud("xcrun", ["devicectl", "device", "install", "app", to[0].clone(), to[1].clone(), app.clone()], "")?
+    // `--` keeps the options of the program from those of devicectl.
+    let args: Vec<str> = ["devicectl", "device", "process", "launch", "--console", "--terminate-existing", to[0].clone(), to[1].clone(), b.app_id(), "--"]
+    for a in options.args { args.push(a.clone()) }
+    let _ = run_attached("xcrun", args.view_of(), "")?
+    run_loud("xcrun", [
+        "devicectl", "device", "copy", "from", to[0].clone(), to[1].clone(), "--domain-type", "appDataContainer", "--domain-identifier", b.app_id(), "--source", BENCH_DIR, "--destination", out.clone(),
+    ], "")?
+    read_done(out)?
+}
+
+/// How long a benchmark may take on Android, where nothing tells that a program has ended.
+const ANDROID_WAIT_S: u32 = 1_800u32
+
+/// On a device or an emulator with Android. The app is `debuggable`, else its files could not be read.
+pub fn MobileBuild.bench_android(b: MobileBuild, apk: str, options: MobileOptions, out: str) -> BenchRun needs { Builder } fails { PackError } {
+    let t = find_android_tools()?
+    let d = pick_android(t, options.device, options.headless)?
+    let id = b.app_id()
+    clear_out(out)?
+    // It fails when the app was never there.
+    let _ = run_cmd(t.adb, ["-s", d.clone(), "shell", "run-as", id.clone(), "rm", "-rf", "files/bench"], "")?
+    b.start_android(t, d, apk, options)?
+    let ended = false
+    for i in 0u32..ANDROID_WAIT_S {
+        if run_cmd(t.adb, ["-s", d.clone(), "shell", "run-as", id.clone(), "ls", "files/bench/done"], "")?.exit_code == 0i32 { ended = true; break }
+        // The first seconds belong to the start.
+        if i > 5u32 && run_cmd(t.adb, ["-s", d.clone(), "shell", "pidof", id.clone()], "")?.stdout.trim().is_empty() { break }
+        let _ = run_cmd_checked("/bin/sleep", ["1"], "")?
+    }
+    let _ = run_attached(t.adb, android_log(d, true).view_of(), "")?
+    let _ = run_cmd(t.adb, ["-s", d.clone(), "shell", "am", "force-stop", id.clone()], "")?
+    if !ended && run_cmd(t.adb, ["-s", d.clone(), "shell", "run-as", id.clone(), "ls", "files/bench/done"], "")?.exit_code != 0i32 { fail pack_err(.Process, "the program left no report; its words are above") }
+    std.sys.Fs.make_dir_all(out) catch { e => { fail io_err("mkdir $out", e) } }
+    let copy = "'${t.adb}' -s '$d' exec-out run-as '$id' tar -c -C files/bench . | tar -x -C ${shell_word(out)}"
+    let _ = run_cmd_checked("/bin/sh", ["-c", copy], "")?
+    read_done(out)?
+}
+
+/// On Linux arm64 in Docker, with a Vulkan driver in software: `package` is the program for computers. `args` go to it.
+pub fn bench_linux(package: str, engine: str, dev: bool, args: [str], out: str) -> BenchRun needs { Builder } fails { PackError } {
+    let root = absolute(package)?
+    let home = target_root(root)
+    let tool = std.path.join(find_engine(root, engine)?, "tools/linux/run.sh")
+    if !has_file(tool) { fail pack_err(.Config, "there is no $tool") }
+    clear_out(out)?
+    // The folder /out of the container.
+    let shared = std.path.join(home, "target/linux")
+    let there = std.path.join(shared, "bench")
+    if has_file(there) { std.sys.Fs.remove_tree(there) catch { e => { fail io_err("remove $there", e) } } }
+    let script = "blood build \"$$1\" $$2 -o /tmp/bench >&2 && shift 2 && { code=0; /tmp/bench --out /out/bench \"$$@\" || code=$$?; echo $$code > /out/bench/done; }"
+    let all: Vec<str> = ["ROOT=$home", "sh", tool, "sh", "-c", script, "bench", path_below(home, root), if dev { "--dev" } else { "--release" }]
+    for a in args { all.push(a.clone()) }
+    let _ = run_attached("/usr/bin/env", all.view_of(), "")?
+    if !has_file(there) { fail pack_err(.Process, "the program left no report; its words are above") }
+    copy_tree(there, out)?
+    read_done(out)?
+}

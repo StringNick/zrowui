@@ -1,0 +1,397 @@
+// The glyphs of a plain text, kept from frame to frame. A text that is drawn again with the same words, style, place and atlas gives the
+// same operations, so they are copied instead of shaped, looked up and placed again. Everything they depend on is compared by value:
+// no change has to be announced.
+//
+// A text that moved down or up by whole pixels (a scrolled list) is copied with that shift, when every line's baseline rounds to the
+// shifted one. Any other move draws it anew: its glyphs stand on other fractions of a pixel.
+namespace zrowui_render
+
+/// Glyphs held by all texts together; when there are more, every text is forgotten.
+const TEXT_MEMO_GLYPHS: u64 = 1u64 << 17u64
+
+@derive(Copy, Eq, Show, Default)
+struct TextMemoAt {
+    scale: u32 = 0u32
+    x: u32 = 0u32
+    w: u32 = 0u32
+    opacity: u32 = 0u32
+    fonts: u64 = 0u64
+    resources: u64 = 0u64
+    atlas: [u32; 4] = [0u32; 4]
+    lit: Option<zrowui_core_tree.TextLit>
+}
+
+/// Out-of-line held operations for a repeated text entry; allocated only once a text is drawn a second time unchanged.
+struct TextMemoHeld {
+    reach: Option<TextExtent>
+    /// Whether it may be shifted: no glyph off its line and no decoration.
+    shifts: bool
+    lines: Vec<(f32, i32)>
+    rows: Vec<(u16, bool)>
+    ops: Vec<zrowui_render_raster.RenderOp>
+    glyphs: Vec<zrowui_render_raster.PlacedGlyph>
+}
+
+fn TextMemoHeld.empty() -> TextMemoHeld {
+    TextMemoHeld { reach: .None, shifts: false, lines: [], rows: [], ops: [], glyphs: [] }
+}
+
+/// Out-of-line rich/selection metadata (0 or 1 element) so plain text entries stay compact.
+struct TextMemoRich {
+    runs: Vec<zrowui_core_text_doc.RichRun>
+    pick: Option<zrowui_core_tree.TextPick>
+}
+
+struct TextMemoEntry {
+    /// The key is set: the text was drawn like this the last time.
+    known: bool
+    /// Slot in `TextMemo.held_pool`, or `NONE_INDEX` when not held.
+    held_slot: u32
+    bytes: Vec<u8>
+    style: Option<TextPaintStyle>
+    rich: Vec<TextMemoRich>
+    at: TextMemoAt
+    y: f32
+}
+
+pub struct TextMemo {
+    slot_of: Vec<u32>
+    entries: Vec<TextMemoEntry>
+    entries_cap: u64
+    held_pool: Vec<TextMemoHeld>
+    held_free: Vec<u32>
+    glyphs: u64
+    pub hits: u64
+    pub misses: u64
+    /// Every text is drawn anew: what tests compare with.
+    pub off: bool
+}
+
+pub fn TextMemo.new() -> TextMemo {
+    TextMemo { slot_of: [], entries: [], entries_cap: 0u64, held_pool: [], held_free: [], glyphs: 0u64, hits: 0u64, misses: 0u64, off: false }
+}
+
+pub fn TextMemo.clear(mut m: TextMemo) {
+    m.slot_of.clear()
+    m.entries.clear()
+    m.held_pool.clear()
+    m.held_free.clear()
+    m.glyphs = 0u64
+}
+
+fn TextMemo.release_held(mut m: TextMemo, ei: u64) {
+    let hs = m.entries[ei].held_slot
+    if hs == zrowui_core_wire.NONE_INDEX { return }
+    let hi = hs.to_u64()
+    let ng = m.held_pool[hi].glyphs.len()
+    if m.glyphs >= ng { m.glyphs -= ng } else { m.glyphs = 0u64 }
+    m.held_pool[hi] = TextMemoHeld.empty()
+    m.held_free.push(hs)
+    m.entries[ei].held_slot = zrowui_core_wire.NONE_INDEX
+}
+
+fn TextMemo.alloc_held(mut m: TextMemo) -> u32 {
+    if !m.held_free.is_empty() {
+        return m.held_free.pop() catch { NotFound => 0u32 }
+    }
+    let s = m.held_pool.len().to_u32()
+    m.held_pool.push(TextMemoHeld.empty())
+    s
+}
+
+fn TextMemo.entry_of(mut m: TextMemo, node: u32) -> u64 {
+    let i = node.to_u64()
+    while m.slot_of.len() <= i { m.slot_of.push(zrowui_core_wire.NONE_INDEX) }
+    if m.slot_of[i] == zrowui_core_wire.NONE_INDEX {
+        let len = m.entries.len()
+        if len >= m.entries_cap {
+            let cur_cap = std.num.max(len, m.entries_cap)
+            let next: u64 = if cur_cap < 64u64 {
+                64u64
+            } else if cur_cap < 256u64 {
+                cur_cap * 2u64
+            } else {
+                ((cur_cap + std.num.max(128u64, cur_cap / 4u64) + 63u64) / 64u64) * 64u64
+            }
+            let grown: Vec<TextMemoEntry> = Vec.with_capacity(next)
+            let old = std.mem.take(mut m.entries)
+            for j in 0u64..old.len() {
+                grown.push(std.mem.replace(mut old[j], TextMemoEntry {
+                    known: false, held_slot: zrowui_core_wire.NONE_INDEX, bytes: [], style: .None, rich: [], at: TextMemoAt.default(), y: 0.0f32,
+                }))
+            }
+            m.entries = move grown
+            m.entries_cap = next
+        }
+        m.slot_of[i] = m.entries.len().to_u32()
+        m.entries.push(TextMemoEntry {
+            known: false, held_slot: zrowui_core_wire.NONE_INDEX, bytes: [], style: .None, rich: [], at: TextMemoAt.default(), y: 0.0f32,
+        })
+    }
+    m.slot_of[i].to_u64()
+}
+
+/// By how many pixels the text of entry `ei` moved to stand at `y`; `.None` when it cannot be copied there.
+fn TextMemo.shift(m: TextMemo, ei: u64, y: f32) -> Option<i32> {
+    let ey = m.entries[ei].y
+    if ey == y { return .Some(0i32) }
+    let d = std.f32.round(y - ey)
+    if y - ey != d || ey + d != y || !(std.f32.abs(d) < 4194304.0f32) { return .None }
+    let k = d.to_i32()
+    let hs = m.entries[ei].held_slot
+    if hs == zrowui_core_wire.NONE_INDEX { return .Some(k) }
+    let hi = hs.to_u64()
+    if !m.held_pool[hi].shifts { return .None }
+    for i in 0u64..m.held_pool[hi].lines.len() {
+        let .Some(base) = baseline_pixel(y + m.held_pool[hi].lines[i].0) else { return .None }
+        if base != m.held_pool[hi].lines[i].1 + k { return .None }
+    }
+    .Some(k)
+}
+
+fn TextMemo.replay(mut m: TextMemo, ei: u64, k: i32, mut atlases: GlyphAtlases, mut out: zrowui_render_raster.OpList) {
+    let hi = m.entries[ei].held_slot.to_u64()
+    for i in 0u64..m.held_pool[hi].rows.len() {
+        let (row, color) = m.held_pool[hi].rows[i]
+        let _ = if color { atlases.color.touch_row(row) } else { atlases.mask.touch_row(row) }
+    }
+    let base = out.glyphs.len().to_u32()
+    let ng = m.held_pool[hi].glyphs.len()
+    out.glyphs.reserve(ng)
+    for i in 0u64..ng {
+        let g = m.held_pool[hi].glyphs[i]
+        g.y += k
+        out.glyphs.push(g)
+    }
+    for i in 0u64..m.held_pool[hi].ops.len() {
+        let op = m.held_pool[hi].ops[i]
+        op.rect[1] += k.to_f32()
+        if op.kind == .Glyphs { op.first += base }
+        out.ops.push(op)
+    }
+}
+
+/// Keeps what was drawn from `ops0` and `glyphs0` on using pre-recorded levelness and line baselines.
+fn TextMemo.hold_meta(
+    mut m: TextMemo, ei: u64, y: f32, reach: Option<TextExtent>, meta: TextMeta, decorated: bool,
+    lost: bool, fills: [(f32, i32)], out: zrowui_render_raster.OpList, ops0: u64, glyphs0: u64,
+) {
+    m.release_held(ei)
+    if !meta.known || lost { return }
+    for i in ops0..out.ops.len() { if out.ops[i].fx != 0u32 || out.ops[i].transform != 0u32 { return } }
+    let level = !decorated && meta.level
+    let n_lines = meta.baselines.len() + fills.len()
+    let lines: Vec<(f32, i32)> = Vec.with_capacity(n_lines)
+    for i in 0u64..meta.baselines.len() {
+        match baseline_pixel(y + meta.baselines[i]) {
+            .Some(b) => lines.push((meta.baselines[i], b)),
+            .None => { level = false },
+        }
+    }
+    for i in 0u64..fills.len() { lines.push(fills[i]) }
+    let n_ops = out.ops.len() - ops0
+    let ops: Vec<zrowui_render_raster.RenderOp> = Vec.with_capacity(n_ops)
+    for i in ops0..out.ops.len() {
+        let op = out.ops[i]
+        if op.kind == .Glyphs { op.first -= glyphs0.to_u32() }
+        ops.push(op)
+    }
+    let n_glyphs = out.glyphs.len() - glyphs0
+    let glyphs: Vec<zrowui_render_raster.PlacedGlyph> = Vec.with_capacity(n_glyphs)
+    let rows: Vec<(u16, bool)> = []
+    for i in glyphs0..out.glyphs.len() {
+        let g = out.glyphs[i]
+        glyphs.push(g)
+        let seen = false
+        for r in 0u64..rows.len() { if rows[r].0 == g.ay && rows[r].1 == g.color { seen = true; break } }
+        if !seen { rows.push((g.ay, g.color)) }
+    }
+    let hs = m.alloc_held()
+    m.held_pool[hs.to_u64()] = TextMemoHeld { reach: reach, shifts: level, lines: move lines, rows: move rows, ops: move ops, glyphs: move glyphs }
+    m.entries[ei].held_slot = hs
+    m.entries[ei].y = y
+    m.glyphs += n_glyphs
+}
+
+@inline
+fn same_memo_bytes(a: Vec<u8>, b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    for i in 0u64..n {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+@inline
+fn copy_memo_bytes(mut dst: Vec<u8>, src: [u8]) {
+    let n = src.len()
+    if dst.len() == n {
+        for i in 0u64..n { dst[i] = src[i] }
+        return
+    }
+    dst.clear()
+    dst.reserve(n)
+    for i in 0u64..n { dst.push(src[i]) }
+}
+
+/// Fast kept-text path for a plain text leaf (`paint_slot == NONE_INDEX`, no runs, no pick/lit) using compact `TextPaintStyle`
+/// and raw UTF-8 `bytes` directly from `ctx.tree.texts`, avoiding `PaintStyle` copies and `str` heap allocations.
+fn paint_kept_text_ts_bytes(
+    mut p: Painter,
+    mut text: TextContext,
+    ctx: zrowui_core_tree.Context,
+    node: u32,
+    bytes: [u8],
+    ts: TextPaintStyle,
+    x: f32,
+    y: f32,
+    w: f32,
+    opacity: f32,
+    zm: ZoomState,
+    matrix: u32,
+    mut out: zrowui_render_raster.OpList,
+) -> Option<TextExtent> needs { zrowui_text_engine.HbC } {
+    let pick: Option<zrowui_core_tree.TextPick> = if ctx.tree.text_picks.is_empty() { .None } else { ctx.tree.pick_of(node) }
+    if pick.is_some() {
+        let s = (try std.text.from_utf8_slice(bytes)).ok() ?? ""
+        if s.len() == 0u64 { return .None }
+        let st = zrowui_core_tree.PaintStyle.default_style()
+        apply_inherited_to_paint_style(mut st, ts, ctx.tree.nodes[node.to_u64()].vis.has(.Rtl))
+        return paint_kept_text(mut p, mut text, ctx, node, s, st, x, y, w, opacity, zm, matrix, mut out)
+    }
+    if p.text_memo.off || zm.matrix != 0u32 || zm.bucket != 0i8 || zm.k != 1.0f32 {
+        return paint_plain_text_ts_bytes(
+            mut text.engine, mut text.shapes, mut p.atlases, mut p.glyph_scratch, text.generation, ctx.resources,
+            bytes, ts, p.scale, x, y, w, opacity, zm, mut out,
+        )
+    }
+    if p.text_memo.glyphs > TEXT_MEMO_GLYPHS { p.text_memo.clear() }
+    let at = TextMemoAt {
+        scale: std.f32.to_bits(p.scale), x: std.f32.to_bits(x), w: std.f32.to_bits(w), opacity: std.f32.to_bits(opacity),
+        fonts: text.generation, resources: ctx.resources.serial, lit: .None,
+        atlas: [p.atlases.mask.epoch, p.atlases.mask.reclaims, p.atlases.color.epoch, p.atlases.color.reclaims],
+    }
+    let node_i = node.to_u64()
+    let ei = if node_i < p.text_memo.slot_of.len() && p.text_memo.slot_of[node_i] != zrowui_core_wire.NONE_INDEX {
+        p.text_memo.slot_of[node_i].to_u64()
+    } else {
+        p.text_memo.entry_of(node)
+    }
+    let bytes_same = p.text_memo.entries[ei].known && same_memo_bytes(p.text_memo.entries[ei].bytes, bytes)
+    let shift: Option<i32> = .None
+    if bytes_same && p.text_memo.entries[ei].at == at {
+        if p.text_memo.entries[ei].style is .Some(was)
+            && was == ts
+            && p.text_memo.entries[ei].rich.is_empty()
+        {
+            shift = p.text_memo.shift(ei, y)
+        }
+    }
+    if shift is .Some(k) && p.text_memo.entries[ei].held_slot != zrowui_core_wire.NONE_INDEX {
+        p.text_memo.hits += 1u64
+        p.work.memo_hits += 1u64
+        p.text_memo.replay(ei, k, mut p.atlases, mut out)
+        return p.text_memo.held_pool[p.text_memo.entries[ei].held_slot.to_u64()].reach
+    }
+    p.text_memo.misses += 1u64
+    p.work.memo_misses += 1u64
+    let lost = p.atlases.lost
+    let ops0 = out.ops.len()
+    let glyphs0 = out.glyphs.len()
+    if !p.fill_rows.is_empty() { p.fill_rows.clear() }
+    let reach = paint_text_bytes_meta(
+        mut text.engine, mut text.shapes, mut p.atlases, mut p.glyph_scratch, text.generation, ctx.resources,
+        bytes, ts, p.scale, x, y, w, opacity, zm, mut out, mut p.text_meta,
+    )
+    if shift.is_some() {
+        p.text_memo.hold_meta(ei, y, reach, p.text_meta, ts.deco_line != 0u8, p.atlases.lost != lost, p.fill_rows, out, ops0, glyphs0)
+        return reach
+    }
+    p.text_memo.release_held(ei)
+    p.text_memo.entries[ei].known = true
+    if !bytes_same { copy_memo_bytes(mut p.text_memo.entries[ei].bytes, bytes) }
+    p.text_memo.entries[ei].style = .Some(ts)
+    if !p.text_memo.entries[ei].rich.is_empty() { p.text_memo.entries[ei].rich = [] }
+    p.text_memo.entries[ei].at = at
+    p.text_memo.entries[ei].y = y
+    reach
+}
+
+/// `paint_node_text` for the text of `node`, from what is kept where that is the same.
+fn paint_kept_text(
+    mut p: Painter,
+    mut text: TextContext,
+    ctx: zrowui_core_tree.Context,
+    node: u32,
+    s: str,
+    st: zrowui_core_tree.PaintStyle,
+    x: f32,
+    y: f32,
+    w: f32,
+    opacity: f32,
+    zm: ZoomState,
+    matrix: u32,
+    mut out: zrowui_render_raster.OpList,
+) -> Option<TextExtent> needs { zrowui_text_engine.HbC } {
+    if p.text_memo.off || zm.matrix != 0u32 || zm.bucket != 0i8 || zm.k != 1.0f32 {
+        return paint_node_text(mut p, mut text, ctx, node, s, st, x, y, w, opacity, zm, matrix, mut out)
+    }
+    if p.text_memo.glyphs > TEXT_MEMO_GLYPHS { p.text_memo.clear() }
+    let ts = TextPaintStyle.from_paint_style(st)
+    let sb = std.bytes.of_str(s)
+    let at = TextMemoAt {
+        scale: std.f32.to_bits(p.scale), x: std.f32.to_bits(x), w: std.f32.to_bits(w), opacity: std.f32.to_bits(opacity),
+        fonts: text.generation, resources: ctx.resources.serial, lit: ctx.tree.lit_of(node),
+        atlas: [p.atlases.mask.epoch, p.atlases.mask.reclaims, p.atlases.color.epoch, p.atlases.color.reclaims],
+    }
+    let ei = p.text_memo.entry_of(node)
+    let shift: Option<i32> = .None
+    if p.text_memo.entries[ei].known && p.text_memo.entries[ei].at == at && same_memo_bytes(p.text_memo.entries[ei].bytes, sb) {
+        let cur_runs = ctx.tree.runs_of(node)
+        let cur_pick = ctx.tree.pick_of(node)
+        let rich_ok = if p.text_memo.entries[ei].rich.is_empty() {
+            cur_runs.is_empty() && cur_pick.is_none()
+        } else {
+            same_core_runs(p.text_memo.entries[ei].rich[0].runs, cur_runs) && p.text_memo.entries[ei].rich[0].pick == cur_pick
+        }
+        if p.text_memo.entries[ei].style is .Some(was) && was == ts && rich_ok { shift = p.text_memo.shift(ei, y) }
+    }
+    if shift is .Some(k) && p.text_memo.entries[ei].held_slot != zrowui_core_wire.NONE_INDEX {
+        p.text_memo.hits += 1u64
+        p.work.memo_hits += 1u64
+        p.text_memo.replay(ei, k, mut p.atlases, mut out)
+        return p.text_memo.held_pool[p.text_memo.entries[ei].held_slot.to_u64()].reach
+    }
+    p.text_memo.misses += 1u64
+    p.work.memo_misses += 1u64
+    let lost = p.atlases.lost
+    let ops0 = out.ops.len()
+    let glyphs0 = out.glyphs.len()
+    let reach = paint_node_text(mut p, mut text, ctx, node, s, st, x, y, w, opacity, zm, matrix, mut out)
+    if shift.is_some() {
+        // The atlas may have moved while the glyphs were placed; the next frame then finds another stamp and draws anew.
+        p.text_memo.hold_meta(ei, y, reach, p.text_meta, st.deco_line != 0u8, p.atlases.lost != lost, p.fill_rows, out, ops0, glyphs0)
+        return reach
+    }
+    p.text_memo.release_held(ei)
+    p.text_memo.entries[ei].known = true
+    if !same_memo_bytes(p.text_memo.entries[ei].bytes, sb) {
+        copy_memo_bytes(mut p.text_memo.entries[ei].bytes, sb)
+    }
+    p.text_memo.entries[ei].style = .Some(ts)
+    let runs = ctx.tree.runs_of(node)
+    let cur_pick = ctx.tree.pick_of(node)
+    if runs.is_empty() && cur_pick.is_none() {
+        if !p.text_memo.entries[ei].rich.is_empty() { p.text_memo.entries[ei].rich = [] }
+    } else {
+        let rc: Vec<zrowui_core_text_doc.RichRun> = Vec.with_capacity(runs.len())
+        for i in 0u64..runs.len() { rc.push(runs[i]) }
+        let rv: Vec<TextMemoRich> = Vec.with_capacity(1u64)
+        rv.push(TextMemoRich { runs: move rc, pick: cur_pick })
+        p.text_memo.entries[ei].rich = move rv
+    }
+    p.text_memo.entries[ei].at = at
+    p.text_memo.entries[ei].y = y
+    reach
+}

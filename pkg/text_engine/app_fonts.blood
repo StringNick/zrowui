@@ -1,0 +1,292 @@
+// App-registered font registry with stable slot+generation handles and deferred byte reclamation.
+namespace zrowui_text_engine
+
+@derive(Copy, Eq, Show)
+pub enum AppFontsError {
+    OutOfMemory
+    Malformed
+    TooLarge
+    StaleHandle
+    TooManyConsumers
+}
+
+priv const AF_SLOT_BITS: u32 = 10
+pub const AF_MAX_SLOTS: u32 = 1u32 << 10
+priv const AF_GEN_MASK: u32 = (1u32 << 21) - 1
+pub const AF_MAX_CONSUMERS: u64 = 32
+
+@derive(Copy, Eq)
+priv enum SlotState {
+    Free
+    Live
+    Removed
+}
+
+priv struct AppFontSlot {
+    pub state: SlotState
+    pub gen: u32
+    pub family: str
+    pub ptr_raw: u64
+    pub len: u32
+    pub index: u32
+    pub weight_min: u16
+    pub weight_max: u16
+    pub italic: bool
+    pub removed_at: u64
+}
+
+pub struct AppFonts {
+    priv slots: Vec<AppFontSlot>
+    pub generation: u64
+    pub live_bytes: u64
+    pub live_count: u32
+    pub pending_bytes: u64
+    priv consumers: Vec<Option<u64>>
+}
+
+pub fn AppFonts.new() -> AppFonts {
+    let consumers: Vec<Option<u64>> = Vec.with_capacity(AF_MAX_CONSUMERS)
+    for _i in 0u64..AF_MAX_CONSUMERS {
+        consumers.push(.None)
+    }
+    AppFonts {
+        slots: [],
+        generation: 1,
+        live_bytes: 0,
+        live_count: 0,
+        pending_bytes: 0,
+        consumers,
+    }
+}
+
+priv fn af_free_slot(mut r: AppFonts, idx: u64) needs { HbC } {
+    let sl = r.slots[idx]
+    if sl.ptr_raw != 0 {
+        HbC.bytes_free(sl.ptr_raw)
+    }
+    if sl.state == .Removed {
+        r.pending_bytes -= sl.len.to_u64()
+    }
+    let next_gen: u32 = if sl.gen == AF_GEN_MASK { 1 } else { sl.gen + 1 }
+    r.slots[idx] = AppFontSlot {
+        state: .Free,
+        gen: next_gen,
+        family: "",
+        ptr_raw: 0,
+        len: 0,
+        index: 0,
+        weight_min: 0,
+        weight_max: 0,
+        italic: false,
+        removed_at: 0,
+    }
+}
+
+pub fn AppFonts.deinit(mut r: AppFonts) needs { HbC } {
+    for i in 0u64..r.slots.len() {
+        if r.slots[i].state != .Free {
+            af_free_slot(mut r, i)
+        }
+    }
+    r.slots.clear()
+}
+
+priv fn af_handle_of(i: u64, gen: u32) -> u32 {
+    (gen << AF_SLOT_BITS) | i.to_u32()
+}
+
+priv fn af_slot_index(r: AppFonts, handle: u32) -> Option<u64> {
+    if (handle >> 31) != 0 { return .None }
+    let i = (handle & (AF_MAX_SLOTS - 1)).to_u64()
+    if i >= r.slots.len() { return .None }
+    let sl = r.slots[i]
+    if sl.state != .Live || sl.gen != (handle >> AF_SLOT_BITS) {
+        return .None
+    }
+    .Some(i)
+}
+
+pub fn valid_font_face_bytes(bytes: [u8], index: u32) -> bool needs { HbC } {
+    if bytes.len() == 0 || bytes.len() > 0xFFFF_FFFF {
+        return false
+    }
+    let blob_h = HbC.blob_create_copy(bytes)
+    if blob_h == 0 { return false }
+    defer HbC.blob_destroy(blob_h)
+    if index.to_u64() >= HbC.face_count(blob_h) {
+        return false
+    }
+    let face_h = HbC.face_create(blob_h, index)
+    if face_h == 0 { return false }
+    defer HbC.face_destroy(face_h)
+    HbC.face_get_glyph_count(face_h) != 0 && HbC.face_get_upem(face_h) != 0
+}
+
+priv fn af_reclaim(mut r: AppFonts) needs { HbC } {
+    if r.pending_bytes == 0 { return }
+    let floor: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    for i in 0u64..AF_MAX_CONSUMERS {
+        if r.consumers[i] is .Some(g) && g < floor {
+            floor = g
+        }
+    }
+    for i in 0u64..r.slots.len() {
+        if r.slots[i].state == .Removed && r.slots[i].removed_at <= floor {
+            af_free_slot(mut r, i)
+        }
+    }
+}
+
+pub fn AppFonts.add(
+    mut r: AppFonts,
+    family: str,
+    bytes: [u8],
+    index: u32,
+    weight_min: u16,
+    weight_max: u16,
+    italic: bool,
+) -> u32 needs { HbC } fails { AppFontsError } {
+    if !font_valid_name(family) { fail .Malformed }
+    if weight_min < FONT_WEIGHT_MIN || weight_max > FONT_WEIGHT_MAX || weight_min > weight_max {
+        fail .Malformed
+    }
+    let blen = bytes.len()
+    if blen == 0 || blen > MAX_APP_FACE_BYTES { fail .TooLarge }
+    if r.live_count >= MAX_APP_FACES || r.live_bytes + blen > MAX_APP_FACE_BYTES_TOTAL {
+        fail .TooLarge
+    }
+    if r.pending_bytes > MAX_APP_FACE_BYTES_TOTAL { fail .TooLarge }
+    if !valid_font_face_bytes(bytes, index) { fail .Malformed }
+    let slot_idx: Option<u64> = .None
+    for i in 0u64..r.slots.len() {
+        if r.slots[i].state == .Free {
+            slot_idx = .Some(i)
+            break
+        }
+    }
+    let idx: u64 = match slot_idx {
+        .Some(i) => i
+        .None => {
+            if r.slots.len() >= AF_MAX_SLOTS.to_u64() { fail .TooLarge }
+            let k = r.slots.len()
+            r.slots.push(AppFontSlot {
+                state: .Free,
+                gen: 1,
+                family: "",
+                ptr_raw: 0,
+                len: 0,
+                index: 0,
+                weight_min: 0,
+                weight_max: 0,
+                italic: false,
+                removed_at: 0,
+            })
+            k
+        }
+    }
+    let copy_ptr = HbC.bytes_alloc_copy(bytes)
+    if copy_ptr == 0 { fail .OutOfMemory }
+    let gen = r.slots[idx].gen
+    r.slots[idx] = AppFontSlot {
+        state: .Live,
+        gen,
+        family: family.clone(),
+        ptr_raw: copy_ptr,
+        len: blen.to_u32(),
+        index,
+        weight_min,
+        weight_max,
+        italic,
+        removed_at: 0,
+    }
+    r.live_bytes += blen
+    r.live_count += 1
+    r.generation += 1
+    af_handle_of(idx, gen)
+}
+
+pub fn AppFonts.remove(mut r: AppFonts, handle: u32) needs { HbC } fails { AppFontsError } {
+    let .Some(idx) = af_slot_index(r, handle) else { fail .StaleHandle }
+    let sl = r.slots[idx].clone()
+    r.live_bytes -= sl.len.to_u64()
+    r.live_count -= 1
+    r.generation += 1
+    r.slots[idx] = AppFontSlot { state: .Removed, removed_at: r.generation, ..sl }
+    r.pending_bytes += sl.len.to_u64()
+    af_reclaim(mut r)
+}
+
+pub fn AppFonts.attach(mut r: AppFonts) -> u8 fails { AppFontsError } {
+    for i in 0u64..AF_MAX_CONSUMERS {
+        if r.consumers[i].is_none() {
+            r.consumers[i] = .Some(r.generation)
+            return i.to_u8()
+        }
+    }
+    fail .TooManyConsumers
+}
+
+pub fn AppFonts.detach(mut r: AppFonts, consumer_id: u8) needs { HbC } {
+    let idx = consumer_id.to_u64()
+    if idx < AF_MAX_CONSUMERS {
+        r.consumers[idx] = .None
+    }
+    af_reclaim(mut r)
+}
+
+pub fn AppFonts.release(mut r: AppFonts, consumer_id: u8, synced: u64) needs { HbC } {
+    assert synced <= r.generation
+    let idx = consumer_id.to_u64()
+    if r.consumers[idx] is .Some(cur) {
+        r.consumers[idx] = .Some(std.num.max(cur, synced))
+    }
+    af_reclaim(mut r)
+}
+
+pub fn AppFonts.choose(r: AppFonts, family: str, weight: u16, italic: bool) -> Option<u32> {
+    let best: Option<u32> = .None
+    let best_style = false
+    let best_rank = WeightRank { group: 255, distance: 0xFFFF_FFFF }
+    for i in 0u64..r.slots.len() {
+        let e = r.slots[i]
+        if e.state != .Live || !font_same_name(e.family, family) { continue }
+        let style = e.italic == italic
+        let rank = font_weight_rank(weight.to_u32(), e.weight_min.to_u32(), e.weight_max.to_u32())
+        let better = if best.is_none() {
+            true
+        } else if style != best_style {
+            style
+        } else {
+            rank.group < best_rank.group || (rank.group == best_rank.group && rank.distance < best_rank.distance)
+        }
+        if better {
+            best = .Some(af_handle_of(i, e.gen))
+            best_style = style
+            best_rank = rank
+        }
+    }
+    best
+}
+
+pub fn AppFonts.face(r: AppFonts, handle: u32) -> Option<FaceData> {
+    let .Some(idx) = af_slot_index(r, handle) else { return .None }
+    let e = r.slots[idx]
+    let w: u16 = if e.weight_min <= 400 && 400 <= e.weight_max { 400 } else { e.weight_min }
+    .Some(FaceData {
+        ptr_raw: e.ptr_raw,
+        len: e.len,
+        index: e.index,
+        weight: w,
+        italic: e.italic,
+        weight_range: .Some([e.weight_min, e.weight_max]),
+        preset: .None,
+    })
+}
+
+pub fn AppFonts.pending_count(r: AppFonts) -> u32 {
+    let n: u32 = 0
+    for i in 0u64..r.slots.len() {
+        if r.slots[i].state == .Removed { n += 1 }
+    }
+    n
+}

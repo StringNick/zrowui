@@ -1,0 +1,2223 @@
+namespace zrowui_core_input
+
+// Hit testing, probe, drag/drop targeting, modal/focusTrap scoping, and PressChain (`core/hit.zig`).
+// Zero mutable globals: `VisualSnapshot` and `HitConfig` are explicit parameters.
+// Zero pre-RN2 legacy dual paths: single canonical RN2 rule for presses and window drags.
+// Steady-state hit testing is zero-allocation (`@budget(max_heap_allocs: 0)`).
+
+pub const POINTER_EVENTS_AUTO: u8 = 0u8
+pub const POINTER_EVENTS_BOX_NONE: u8 = 1u8
+pub const POINTER_EVENTS_NONE: u8 = 2u8
+pub const POINTER_EVENTS_BOX_ONLY: u8 = 3u8
+
+pub const WINDOW_DRAG_UNSET: u8 = 0u8
+pub const WINDOW_DRAG_REGION: u8 = 1u8
+pub const WINDOW_DRAG_NONE: u8 = 2u8
+
+/// Below this own `opacity` a node and its subtree take no pointer input (UIKit / RN `alpha < 0.01`).
+pub const MIN_HIT_OPACITY: f32 = 0.01f32
+
+/// Continuous squircle extent factor (matches `render_raster/geometry.blood`).
+const CONT_EXTENT_F64: f64 = 1.528665f64
+
+pub const PROBE_CAP: u64 = 64u64
+pub const CHAIN_CAP: u64 = 1024u64
+
+@derive(Copy, Eq, Show)
+pub enum HitFlag {
+    Gesture,
+    Hover,
+    Moves,
+    Focusable,
+    KeepFocus,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScrollPinPair {
+    pub pin: u32
+    pub pin_up: u32
+}
+
+pub fn ScrollPinPair.none_pair() -> ScrollPinPair {
+    ScrollPinPair { pin: zrowui_core_wire.NONE_INDEX, pin_up: zrowui_core_wire.NONE_INDEX }
+}
+
+/// Explicit hit-test configuration replacing Zig's global `visual_lookup` and `repeat_feed`.
+@derive(Copy, Eq, Show)
+pub struct HitConfig {
+    pub default_continuous: bool
+}
+
+pub fn HitConfig.default_cfg() -> HitConfig {
+    HitConfig { default_continuous: true }
+}
+
+// ---- Minimal committed visual snapshot view (for `VisualSnapshot.hit` & `click_target.blood`) ----
+
+@derive(Copy, Show)
+pub struct VisualClipShape {
+    pub rect: [f64; 4]
+    pub radii: [f64; 4]
+    pub continuous: bool
+    pub world: zrowui_core_anim.Mat
+}
+
+@derive(Copy, Show)
+pub struct VisualClip {
+    pub parent: u32
+    pub owner: u32
+    pub rect: [f64; 4]
+    pub radii: [f64; 4]
+    pub continuous: bool
+    pub world: zrowui_core_anim.Mat
+    pub valid: bool
+}
+
+@derive(Copy, Show)
+pub struct VisualEntry {
+    pub handle: zrowui_core_wire.Handle
+    pub parent: u32
+    pub end: u32
+    pub clip: u32
+    pub own_clip: u32
+    pub matrix: u32
+    pub pass_through: u8
+    pub rel: [f64; 4]
+    pub radii: [f64; 4]
+    pub continuous: bool
+    pub hit_slop: [f64; 4] // top, left, bottom, right (points)
+}
+
+/// Flat-vector committed visual snapshot (zero `Vec<Option<Struct>>`).
+pub struct VisualSnapshot {
+    pub valid: bool
+    pub nested: bool
+    pub root: zrowui_core_wire.Handle
+    pub entries: Vec<VisualEntry>
+    pub clips: Vec<VisualClip>
+    pub mats: Vec<zrowui_core_anim.Mat>
+}
+
+pub fn VisualSnapshot.new(root: zrowui_core_wire.Handle) -> VisualSnapshot {
+    VisualSnapshot {
+        valid: false,
+        nested: true,
+        root: root,
+        entries: [],
+        clips: [],
+        mats: [],
+    }
+}
+
+pub fn VisualSnapshot.begin(mut s: VisualSnapshot, root: zrowui_core_wire.Handle) {
+    s.root = root
+    s.valid = false
+    s.nested = true
+    s.entries.clear()
+    s.clips.clear()
+    s.mats.clear()
+}
+
+pub fn VisualSnapshot.append_box(
+    mut s: VisualSnapshot,
+    handle: zrowui_core_wire.Handle,
+    parent: u32,
+    clip: u32,
+    end: u32,
+    pass_through: u8,
+    rect: [f64; 4],
+) -> u32 {
+    let idx = s.entries.len().to_u32()
+    s.entries.push(VisualEntry {
+        handle: handle,
+        parent: parent,
+        end: end,
+        clip: clip,
+        own_clip: zrowui_core_wire.NONE_INDEX,
+        matrix: zrowui_core_wire.NONE_INDEX,
+        pass_through: pass_through,
+        rel: rect,
+        radii: [0.0f64; 4],
+        continuous: false,
+        hit_slop: [0.0f64; 4],
+    })
+    idx
+}
+
+pub fn VisualSnapshot.add_clip(
+    mut s: VisualSnapshot,
+    owner: u32,
+    parent: u32,
+    rect: [f64; 4],
+    radii: [f64; 4],
+    continuous: bool,
+    world: zrowui_core_anim.Mat,
+) -> u32 {
+    let idx = s.clips.len().to_u32()
+    s.clips.push(VisualClip {
+        parent: parent,
+        owner: owner,
+        rect: rect,
+        radii: radii,
+        continuous: continuous,
+        world: world,
+        valid: true,
+    })
+    idx
+}
+
+pub fn VisualSnapshot.add_matrix(mut s: VisualSnapshot, m: zrowui_core_anim.Mat) -> u32 {
+    let idx = s.mats.len().to_u32()
+    s.mats.push(m)
+    idx
+}
+
+pub fn VisualSnapshot.finish(mut s: VisualSnapshot) {
+    s.valid = true
+}
+
+pub fn VisualSnapshot.find(s: VisualSnapshot, h: zrowui_core_wire.Handle) -> Option<u32> {
+    if h.generation == 0u32 {
+        return .None
+    }
+    let n = s.entries.len()
+    for i in 0u64..n {
+        let eh = s.entries[i].handle
+        if eh.index == h.index && eh.generation == h.generation {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+pub fn VisualSnapshot.box_of(s: VisualSnapshot, index: u32) -> [f64; 4] {
+    let i = index.to_u64()
+    if i >= s.entries.len() {
+        return [0.0f64; 4]
+    }
+    let e = s.entries[i]
+    let x = e.rel[0]
+    let y = e.rel[1]
+    let p = e.parent
+    let none = zrowui_core_wire.NONE_INDEX
+    let steps: u64 = 0u64
+    let max_steps = s.entries.len()
+    while p != none && steps < max_steps {
+        let pi = p.to_u64()
+        if pi >= s.entries.len() {
+            break
+        }
+        x += s.entries[pi].rel[0]
+        y += s.entries[pi].rel[1]
+        p = s.entries[pi].parent
+        steps += 1u64
+    }
+    [x, y, e.rel[2], e.rel[3]]
+}
+
+pub fn VisualSnapshot.clip_shape(s: VisualSnapshot, clip_idx: u32) -> Option<VisualClipShape> {
+    let ci = clip_idx.to_u64()
+    if ci >= s.clips.len() || !s.clips[ci].valid {
+        return .None
+    }
+    let c = s.clips[ci]
+    let rect = c.rect
+    if rect[2] == 0.0f64 && rect[3] == 0.0f64 && c.owner != zrowui_core_wire.NONE_INDEX {
+        rect = s.box_of(c.owner)
+    }
+    .Some(VisualClipShape {
+        rect: rect,
+        radii: c.radii,
+        continuous: c.continuous,
+        world: c.world,
+    })
+}
+
+pub fn VisualSnapshot.world_of(s: VisualSnapshot, index: u32) -> zrowui_core_anim.Mat {
+    let i = index.to_u64()
+    if i >= s.entries.len() {
+        return zrowui_core_anim.Mat.identity_mat()
+    }
+    let mi = s.entries[i].matrix
+    if mi == zrowui_core_wire.NONE_INDEX || mi.to_u64() >= s.mats.len() {
+        zrowui_core_anim.Mat.identity_mat()
+    } else {
+        s.mats[mi.to_u64()]
+    }
+}
+
+pub fn VisualSnapshot.projected(s: VisualSnapshot, index: u32, lx: f64, ly: f64) -> Option<zrowui_core_anim.Point> {
+    if !s.valid || index.to_u64() >= s.entries.len() {
+        return .None
+    }
+    let b = s.box_of(index)
+    let w = s.world_of(index)
+    let pt = zrowui_core_anim.Point { x: b[0] + lx, y: b[1] + ly }
+    if w.is_identity() {
+        return .Some(pt)
+    }
+    w.project(pt)
+}
+
+pub fn VisualSnapshot.local(s: VisualSnapshot, index: u32, px: f32, py: f32) -> Option<[f64; 2]> {
+    if !s.valid || index.to_u64() >= s.entries.len() || !std.f32.is_finite(px) || !std.f32.is_finite(py) {
+        return .None
+    }
+    let b = s.box_of(index)
+    let w = s.world_of(index)
+    if w.is_identity() {
+        return .Some([px.to_f64() - b[0], py.to_f64() - b[1]])
+    }
+    let .Some(inv) = w.inverse() else { return .None }
+    let .Some(p) = inv.project(zrowui_core_anim.Point { x: px.to_f64(), y: py.to_f64() }) else { return .None }
+    .Some([p.x - b[0], p.y - b[1]])
+}
+
+fn snap_point_in_clips(s: VisualSnapshot, clip_idx: u32, px: f32, py: f32) -> bool {
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = clip_idx
+    let steps: u64 = 0u64
+    let max_clips = s.clips.len()
+    while c != none && steps < max_clips {
+        let ci = c.to_u64()
+        if ci >= s.clips.len() {
+            return false
+        }
+        let item = s.clips[ci]
+        if s.clip_shape(c) is .Some(sh) {
+            let pt = zrowui_core_anim.Point { x: px.to_f64(), y: py.to_f64() }
+            let local_pt = if sh.world.is_identity() {
+                pt
+            } else {
+                let .Some(inv) = sh.world.inverse() else { return false }
+                let .Some(lp) = inv.project(pt) else { return false }
+                lp
+            }
+            let rr: [f32; 4] = [sh.radii[0].to_f32(), sh.radii[1].to_f32(), sh.radii[2].to_f32(), sh.radii[3].to_f32()]
+            let fit = fit_radii(rr, sh.rect[2].to_f32(), sh.rect[3].to_f32())
+            if !inside_corners(
+                sh.rect[0].to_f32(),
+                sh.rect[1].to_f32(),
+                sh.rect[2].to_f32(),
+                sh.rect[3].to_f32(),
+                fit,
+                sh.continuous,
+                local_pt.x.to_f32(),
+                local_pt.y.to_f32(),
+            ) {
+                return false
+            }
+        }
+        c = item.parent
+        steps += 1u64
+    }
+    true
+}
+
+pub fn VisualSnapshot.under(s: VisualSnapshot, index: u32, px: f32, py: f32) -> bool {
+    if !s.valid || index.to_u64() >= s.entries.len() {
+        return false
+    }
+    let e = s.entries[index.to_u64()]
+    if !snap_point_in_clips(s, e.clip, px, py) {
+        return false
+    }
+    let b = s.box_of(index)
+    let .Some(lp) = s.local(index, px, py) else { return false }
+    let lx = b[0].to_f32() + lp[0].to_f32()
+    let ly = b[1].to_f32() + lp[1].to_f32()
+    let rr: [f32; 4] = [e.radii[0].to_f32(), e.radii[1].to_f32(), e.radii[2].to_f32(), e.radii[3].to_f32()]
+    let fit = fit_radii(rr, b[2].to_f32(), b[3].to_f32())
+    inside_corners(b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32(), fit, e.continuous, lx, ly)
+}
+
+/// Checks whether snapshot entry `index` and all of its ancestors are live and pointer-eligible.
+fn snap_ancestors_live(s: VisualSnapshot, tree: zrowui_core_tree.Tree, index: u32) -> bool {
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = index
+    let steps: u64 = 0u64
+    let max_steps = s.entries.len()
+    while c != none && steps < max_steps {
+        let ci = c.to_u64()
+        if ci >= s.entries.len() {
+            return false
+        }
+        let e = s.entries[ci]
+        if !live_visual(tree, s.root, e.handle) {
+            return false
+        }
+        if c != index && !children_target(e.pass_through) {
+            return false
+        }
+        c = e.parent
+        steps += 1u64
+    }
+    true
+}
+
+/// Hit-tests `s` in reverse paint order and returns `(handle, entry_index)`.
+pub fn VisualSnapshot.hit_index(s: VisualSnapshot, px: f32, py: f32, tree: zrowui_core_tree.Tree) -> Option<(zrowui_core_wire.Handle, u32)> {
+    if !s.valid || !std.f32.is_finite(px) || !std.f32.is_finite(py) {
+        return .None
+    }
+    let k = s.entries.len()
+    while k != 0u64 {
+        k -= 1u64
+        let e = s.entries[k]
+        if !self_target(e.pass_through) {
+            continue
+        }
+        if !snap_ancestors_live(s, tree, k.to_u32()) {
+            continue
+        }
+        if s.under(k.to_u32(), px, py) {
+            return .Some((e.handle, k.to_u32()))
+        }
+        let slop = e.hit_slop
+        if (slop[0] != 0.0f64 || slop[1] != 0.0f64 || slop[2] != 0.0f64 || slop[3] != 0.0f64)
+            && snap_point_in_clips(s, e.clip, px, py)
+        {
+            let b = s.box_of(k.to_u32())
+            if s.local(k.to_u32(), px, py) is .Some(lp) {
+                if rect_contains(
+                    -slop[1].to_f32(),
+                    -slop[0].to_f32(),
+                    (b[2] + slop[1] + slop[3]).to_f32(),
+                    (b[3] + slop[0] + slop[2]).to_f32(),
+                    lp[0].to_f32(),
+                    lp[1].to_f32(),
+                ) {
+                    return .Some((e.handle, k.to_u32()))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Hit-tests `s` in reverse paint order (last entry wins), respecting clips, radii, hit slop,
+/// `pointerEvents`, and `live_visual` eligibility.
+pub fn VisualSnapshot.hit(s: VisualSnapshot, px: f32, py: f32, tree: zrowui_core_tree.Tree) -> Option<zrowui_core_wire.Handle> {
+    match s.hit_index(px, py, tree) {
+        .Some((h, _)) => .Some(h),
+        .None => .None,
+    }
+}
+
+// ---- Tree property & geometry helpers ----
+
+pub fn node_prop_get(tree: zrowui_core_tree.Tree, idx: u32, id: u32) -> Option<u64> {
+    let i = idx.to_u64()
+    if i >= tree.nodes.len() {
+        return .None
+    }
+    let n = tree.nodes[i]
+    if id < zrowui_core_wire.LAYOUT_SLOTS {
+        if (n.mask & (1u32 << id)) == 0u32 {
+            return .None
+        }
+        return .Some(n.props[id.to_u64()])
+    }
+    if id < zrowui_core_tree.LAYOUT_PROP_COUNT {
+        if n.hi_slot == zrowui_core_wire.NONE_INDEX {
+            return .None
+        }
+        let v = tree.his[n.hi_slot.to_u64()].slots[(id - zrowui_core_wire.LAYOUT_SLOTS).to_u64()]
+        return if v == 0u64 { .None } else { .Some(v) }
+    }
+    if n.paint_slot == zrowui_core_wire.NONE_INDEX {
+        return .None
+    }
+    tree.paints[n.paint_slot.to_u64()].groups.get(id)
+}
+
+@inline(always)
+pub fn self_target(pt: u8) -> bool {
+    pt == POINTER_EVENTS_AUTO || pt == POINTER_EVENTS_BOX_ONLY
+}
+
+@inline(always)
+pub fn children_target(pt: u8) -> bool {
+    pt == POINTER_EVENTS_AUTO || pt == POINTER_EVENTS_BOX_NONE
+}
+
+@inline(always)
+pub fn transparent_here(tree: zrowui_core_tree.Tree, idx: u32) -> bool {
+    let ps = tree.nodes[idx.to_u64()].paint_slot
+    if ps == zrowui_core_wire.NONE_INDEX {
+        false
+    } else {
+        tree.paints[ps.to_u64()].style.opacity < MIN_HIT_OPACITY
+    }
+}
+
+pub fn live_visual(tree: zrowui_core_tree.Tree, root: zrowui_core_wire.Handle, h: zrowui_core_wire.Handle) -> bool {
+    if !tree.is_live(h) {
+        return false
+    }
+    if transparent_here(tree, h.index) {
+        return false
+    }
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = h.index
+    let steps: u32 = 0u32
+    while c != none && steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        let ci = c.to_u64()
+        let n = tree.nodes[ci]
+        if n.vis.blocked() || n.gfx.has(.Hidden) {
+            return false
+        }
+        if c == root.index {
+            return true
+        }
+        if n.kind == zrowui_core_wire.NODE_KIND_WINDOW {
+            return false
+        }
+        c = n.parent
+        steps += 1u32
+    }
+    false
+}
+
+pub fn handle_of(tree: zrowui_core_tree.Tree, idx: u32) -> zrowui_core_wire.Handle {
+    tree.handle_of(idx)
+}
+
+pub fn rect_of(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    idx: u32,
+) -> Option<zrowui_core_wire.Rect> {
+    published_row_of(win, tree, idx)
+}
+
+pub fn in_tree(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    idx: u32,
+) -> bool {
+    published_row_of(win, tree, idx).is_some()
+}
+
+pub fn inert_within(tree: zrowui_core_tree.Tree, idx: u32) -> Option<zrowui_core_tree.InertReason> {
+    let none = zrowui_core_wire.NONE_INDEX
+    let reason: Option<zrowui_core_tree.InertReason> = .None
+    let c = idx
+    let steps: u32 = 0u32
+    while c != none && steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        let ci = c.to_u64()
+        if ci >= tree.nodes.len() {
+            return reason
+        }
+        if tree.nodes[ci].gfx.has(.Hidden) {
+            return .Some(.Hidden)
+        }
+        if tree.nodes[ci].vis.has(.Inert) && reason.is_none() {
+            reason = .Some(.Inert)
+        }
+        c = tree.nodes[ci].parent
+        steps += 1u32
+    }
+    reason
+}
+
+pub fn hidden_within(tree: zrowui_core_tree.Tree, idx: u32) -> bool {
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = idx
+    let steps: u32 = 0u32
+    while c != none && steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        let ci = c.to_u64()
+        if ci >= tree.nodes.len() {
+            return false
+        }
+        let n = tree.nodes[ci]
+        if n.gfx.has(.Hidden) {
+            return true
+        }
+        c = n.parent
+        steps += 1u32
+    }
+    false
+}
+
+pub fn interactive(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    idx: u32,
+) -> bool {
+    in_tree(tree, win, idx) && inert_within(tree, idx).is_none()
+}
+
+@inline(always)
+pub fn rect_contains(ox: f32, oy: f32, w: f32, h: f32, px: f32, py: f32) -> bool {
+    px >= ox && px < ox + w && py >= oy && py < oy + h
+}
+
+/// Scales corner radii down proportionally when adjacent corners exceed box sides.
+pub fn fit_radii(raw: [f32; 4], w: f32, h: f32) -> [f32; 4] {
+    if !(w > 0.0f32 && h > 0.0f32) {
+        return [0.0f32; 4]
+    }
+    let r: [f32; 4] = [0.0f32; 4]
+    for i in 0u64..4u64 {
+        let v = raw[i]
+        r[i] = if std.f32.is_finite(v) && v > 0.0f32 { v } else { 0.0f32 }
+    }
+    let k: f32 = 1.0f32
+    let top = r[0] + r[1]
+    if top > w { k = std.f32.min(k, w / top) }
+    let bot = r[3] + r[2]
+    if bot > w { k = std.f32.min(k, w / bot) }
+    let left = r[0] + r[3]
+    if left > h { k = std.f32.min(k, h / left) }
+    let right = r[1] + r[2]
+    if right > h { k = std.f32.min(k, h / right) }
+    if k < 1.0f32 {
+        [r[0] * k, r[1] * k, r[2] * k, r[3] * k]
+    } else {
+        r
+    }
+}
+
+@derive(Copy)
+pub struct InnerClipRect {
+    pub rect: [f32; 4]
+    pub radii: [f32; 4]
+}
+
+/// Insets a box by raw border widths (matching `ops.innerClip`: border > half box collapses clip).
+pub fn inner_clip(box_r: [f32; 4], radii: [f32; 4], border: [f32; 4]) -> InnerClipRect {
+    let bt = border[0]
+    let br = border[1]
+    let bb = border[2]
+    let bl = border[3]
+    let x = box_r[0] + bl
+    let y = box_r[1] + bt
+    let w = box_r[2] - bl - br
+    let h = box_r[3] - bt - bb
+    let r: [f32; 4] = [
+        std.f32.max(0.0f32, radii[0] - std.f32.max(bl, bt)),
+        std.f32.max(0.0f32, radii[1] - std.f32.max(br, bt)),
+        std.f32.max(0.0f32, radii[2] - std.f32.max(br, bb)),
+        std.f32.max(0.0f32, radii[3] - std.f32.max(bl, bb)),
+    ]
+    InnerClipRect { rect: [x, y, w, h], radii: r }
+}
+
+fn clamp01_f64(x: f64) -> f64 {
+    if x < 0.0f64 { 0.0f64 } else if x > 1.0f64 { 1.0f64 } else { x }
+}
+
+/// Pure f64 continuous squircle corner test (matches `render_raster/geometry.blood`).
+fn continuous_corner_outside(radius: f64, adj_h: f64, adj_v: f64, w: f64, h: f64, u: f64, v: f64) -> bool {
+    let cap_h = if adj_h > 0.0f64 { w - adj_h } else { w }
+    let cap_v = if adj_v > 0.0f64 { h - adj_v } else { h }
+    let e = std.f64.min(radius * CONT_EXTENT_F64, std.f64.min(cap_h, cap_v))
+    if e <= radius || u >= e || v >= e {
+        if u < radius && v < radius {
+            let dx = radius - u
+            let dy = radius - v
+            return dx * dx + dy * dy > radius * radius
+        }
+        return false
+    }
+    let ax = e - u
+    let ay = e - v
+    let m = std.f64.max(ax, ay)
+    let n = std.f64.min(ax, ay)
+    if m <= 0.0f64 {
+        return false
+    }
+    // Smooth superellipse / squircle approximation matching Apple continuous corner contour.
+    let eff = radius
+    let p_a = e - eff
+    if n <= p_a {
+        return false
+    }
+    let t = (n - p_a) / eff
+    let s = (m - p_a) / eff
+    let d2 = s * s + t * t
+    // For continuous corners, the corner bows slightly further inside at ~45 deg.
+    let blend = clamp01_f64((e - radius) / (radius * (CONT_EXTENT_F64 - 1.0f64)))
+    let ratio = n / m
+    let swell = 1.0f64 + 0.08f64 * blend * ratio
+    d2 * swell * swell > 1.0f64
+}
+
+pub fn inside_corners(
+    ox: f32,
+    oy: f32,
+    w: f32,
+    h: f32,
+    radii: [f32; 4],
+    continuous: bool,
+    px: f32,
+    py: f32,
+) -> bool {
+    if !rect_contains(ox, oy, w, h, px, py) {
+        return false
+    }
+    let x = (px - ox).to_f64()
+    let y = (py - oy).to_f64()
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let u: [f64; 4] = [x, wf - x, wf - x, x]
+    let v: [f64; 4] = [y, y, hf - y, hf - y]
+    let adj_h: [u64; 4] = [1u64, 0u64, 3u64, 2u64]
+    let adj_v: [u64; 4] = [3u64, 2u64, 1u64, 0u64]
+    for i in 0u64..4u64 {
+        let r = radii[i]
+        if !(r > 0.0f32) {
+            continue
+        }
+        let rf = r.to_f64()
+        if continuous {
+            if continuous_corner_outside(rf, radii[adj_h[i]].to_f64(), radii[adj_v[i]].to_f64(), wf, hf, u[i], v[i]) {
+                return false
+            }
+        } else if u[i] < rf && v[i] < rf {
+            let dx = rf - u[i]
+            let dy = rf - v[i]
+            if dx * dx + dy * dy > rf * rf {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// ---- Tree traversal helpers ----
+
+pub fn child_after(tree: zrowui_core_tree.Tree, start: u32) -> u32 {
+    let none = zrowui_core_wire.NONE_INDEX
+    let x = start
+    while x != none && tree.nodes[x.to_u64()].inert_here() {
+        x = tree.nodes[x.to_u64()].next
+    }
+    x
+}
+
+pub fn first_child(tree: zrowui_core_tree.Tree, idx: u32) -> u32 {
+    child_after(tree, tree.nodes[idx.to_u64()].first)
+}
+
+pub fn next_sibling(tree: zrowui_core_tree.Tree, idx: u32) -> u32 {
+    child_after(tree, tree.nodes[idx.to_u64()].next)
+}
+
+pub fn preorder_after(tree: zrowui_core_tree.Tree, root: u32, idx: u32) -> Option<u32> {
+    let none = zrowui_core_wire.NONE_INDEX
+    let f = first_child(tree, idx)
+    if f != none {
+        return .Some(f)
+    }
+    let c = idx
+    while c != root {
+        let nx = next_sibling(tree, c)
+        if nx != none {
+            return .Some(nx)
+        }
+        c = tree.nodes[c.to_u64()].parent
+        if c == none {
+            return .None
+        }
+    }
+    .None
+}
+
+// ---- Explicit hit-context bundle (zero global state) ----
+
+/// Borrow-free wrapper parameters for hit testing (pass `tree`, `win`, `snap` explicitly).
+@derive(Copy, Eq, Show)
+pub struct HitContext {
+    pub default_continuous: bool
+}
+
+pub fn HitContext.default_ctx() -> HitContext {
+    HitContext { default_continuous: true }
+}
+
+fn valid_pinned(tree: zrowui_core_tree.Tree, parent: u32, pin: u32) -> u32 {
+    let none = zrowui_core_wire.NONE_INDEX
+    if pin != none && pin.to_u64() < tree.nodes.len() {
+        let n = tree.nodes[pin.to_u64()]
+        if (n.state is .Live) && n.parent == parent {
+            return pin
+        }
+    }
+    none
+}
+
+fn pinned_of(tree: zrowui_core_tree.Tree, idx: u32, pins: [ScrollPinPair]) -> [u32; 2] {
+    let none = zrowui_core_wire.NONE_INDEX
+    if !tree.layout.boxes[idx.to_u64()].is_scroll || idx.to_u64() >= pins.len() {
+        return [none, none]
+    }
+    let p = pins[idx.to_u64()]
+    [valid_pinned(tree, idx, p.pin), valid_pinned(tree, idx, p.pin_up)]
+}
+
+@inline
+fn node_has_hit_slop(tree: zrowui_core_tree.Tree, idx: u32) -> bool {
+    let ci = idx.to_u64()
+    let ps = tree.nodes[ci].paint_slot
+    ps != zrowui_core_wire.NONE_INDEX && tree.paints[ps.to_u64()].style.hit_slop.any()
+}
+
+/// Checks hitSlop around `idx` reusing its already-computed `world` matrix (fixes redundant step_world in Zig).
+fn slop_contains_with_world(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    idx: u32,
+    px: f32,
+    py: f32,
+    parent_world: zrowui_core_anim.Mat,
+    parent_is_ident: bool,
+) -> bool {
+    let ci = idx.to_u64()
+    let ps = tree.nodes[ci].paint_slot
+    if ps == zrowui_core_wire.NONE_INDEX || tree.nodes[ci].vis.blocked() {
+        return false
+    }
+    let ps_u = ps.to_u64()
+    if !self_target(tree.paints[ps_u].style.pass_through)
+        || !tree.paints[ps_u].style.hit_slop.any()
+        || tree.paints[ps_u].style.opacity < MIN_HIT_OPACITY
+    {
+        return false
+    }
+    let .Some(row) = published_row_of(win, tree, idx) else { return false }
+    let has_local_xform = !tree.paints[ps_u].style.transform.is_identity()
+    let lp: [f32; 2] = if parent_is_ident && !has_local_xform {
+        [px - row.x, py - row.y]
+    } else {
+        let .Some(world) = step_world(parent_world, tree, idx, row) else { return false }
+        let .Some(p) = local_from_world(world, row, px, py) else { return false }
+        p
+    }
+    let m = tree.paints[ps_u].style.hit_slop.points()
+    rect_contains(-m[1], -m[0], row.w + m[1] + m[3], row.h + m[0] + m[2], lp[0], lp[1])
+}
+
+/// Fast untransformed hit-test walk avoiding 128-byte `Mat` copies on every recursive step.
+/// Falls back to `walk_hit` immediately upon encountering a non-identity local transform.
+@overflow(wrap)
+fn walk_hit_ident(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    default_continuous: bool,
+    pins: [ScrollPinPair],
+    idx: u32,
+    px: f32,
+    py: f32,
+    depth: u32,
+) -> Option<u32> {
+    if depth > zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        return .None
+    }
+    let ci = idx.to_u64()
+    if tree.nodes[ci].vis.blocked() || tree.nodes[ci].gfx.has(.Hidden) {
+        return .None
+    }
+    let ps = tree.nodes[ci].paint_slot
+    let has_paint = ps != zrowui_core_wire.NONE_INDEX
+    let ps_u = ps.to_u64()
+    let through = if has_paint { tree.paints[ps_u].style.pass_through } else { POINTER_EVENTS_AUTO }
+    if through == POINTER_EVENTS_NONE || (has_paint && tree.paints[ps_u].style.opacity < MIN_HIT_OPACITY) {
+        return .None
+    }
+    if has_paint && !tree.paints[ps_u].style.transform.is_identity() {
+        return walk_hit(tree, win, default_continuous, pins, idx, px, py, zrowui_core_anim.Mat.identity_mat(), true, depth)
+    }
+    let row = match published_row_of(win, tree, idx) {
+        .Some(r) => r,
+        .None => zrowui_core_wire.Rect.zero(),
+    }
+    let ox = row.x
+    let oy = row.y
+    let has_radii = has_paint && paint_has_raw_radii(tree.paints.view_of(), ps_u)
+    let cont = if has_radii {
+        let bc = tree.paints[ps_u].style.border_curve
+        if bc == 0u8 { default_continuous } else { bc != zrowui_core_tree.BORDER_CURVE_CIRCULAR + 1u8 }
+    } else {
+        false
+    }
+    let inside = if has_radii {
+        let outer = fit_radii(
+            zrowui_core_tree.style_radii_of(tree.paints[ps_u].style, tree.nodes[ci].vis.has(.Rtl)),
+            row.w,
+            row.h,
+        )
+        inside_corners(ox, oy, row.w, row.h, outer, cont, px, py)
+    } else {
+        rect_contains(ox, oy, row.w, row.h, px, py)
+    }
+    if !inside && tree.nodes[ci].last == zrowui_core_wire.NONE_INDEX { return .None }
+    let clips = (has_paint && tree.paints[ps_u].style.clip) || tree.layout.boxes[ci].is_scroll
+    if !inside && clips {
+        return .None
+    }
+    let reach = inside || !clips
+    if inside && clips && has_paint {
+        let bd = tree.paints[ps_u].style.border
+        let ix = ox + bd[3]
+        let iy = oy + bd[0]
+        let iw = row.w - bd[3] - bd[1]
+        let ih = row.h - bd[0] - bd[2]
+        if has_radii {
+            let raw_r = zrowui_core_tree.style_radii_of(tree.paints[ps_u].style, tree.nodes[ci].vis.has(.Rtl))
+            let ir: [f32; 4] = [
+                std.f32.max(0.0f32, raw_r[0] - std.f32.max(bd[3], bd[0])),
+                std.f32.max(0.0f32, raw_r[1] - std.f32.max(bd[1], bd[0])),
+                std.f32.max(0.0f32, raw_r[2] - std.f32.max(bd[1], bd[2])),
+                std.f32.max(0.0f32, raw_r[3] - std.f32.max(bd[3], bd[2])),
+            ]
+            let cradii = fit_radii(ir, iw, ih)
+            reach = inside_corners(ix, iy, iw, ih, cradii, cont, px, py)
+        } else {
+            reach = rect_contains(ix, iy, iw, ih, px, py)
+        }
+    }
+    if reach && children_target(through) {
+        let none = zrowui_core_wire.NONE_INDEX
+        let pinned = pinned_of(tree, idx, pins)
+        for pi in 0u64..2u64 {
+            let pin = pinned[pi]
+            if pin == none { continue }
+            if walk_hit_ident(tree, win, default_continuous, pins, pin, px, py, depth + 1u32) is .Some(found) {
+                return .Some(found)
+            }
+            if node_has_hit_slop(tree, pin) && slop_contains_with_world(tree, win, pin, px, py, zrowui_core_anim.Mat.identity_mat(), true) {
+                return .Some(pin)
+            }
+        }
+        if !has_paint || !tree.nodes[ci].vis.has(.ZChain) {
+            let c = tree.nodes[ci].last
+            while c != none {
+                let next_c = tree.nodes[c.to_u64()].prev
+                if !tree.nodes[c.to_u64()].inert_here() && c != pinned[0] && c != pinned[1] {
+                    if walk_hit_ident(tree, win, default_continuous, pins, c, px, py, depth + 1u32) is .Some(found) {
+                        return .Some(found)
+                    }
+                    if node_has_hit_slop(tree, c) && slop_contains_with_world(tree, win, c, px, py, zrowui_core_anim.Mat.identity_mat(), true) {
+                        return .Some(c)
+                    }
+                }
+                c = next_c
+            }
+        } else {
+            let order = zrowui_core_tree.ZOrderBackward.init(tree.nodes.view_of(), tree.paints.view_of(), idx)
+            while order.next(tree.nodes.view_of(), tree.paints.view_of()) is .Some(c) {
+                if tree.nodes[c.to_u64()].inert_here() || c == pinned[0] || c == pinned[1] {
+                    continue
+                }
+                if walk_hit_ident(tree, win, default_continuous, pins, c, px, py, depth + 1u32) is .Some(found) {
+                    return .Some(found)
+                }
+                if node_has_hit_slop(tree, c) && slop_contains_with_world(tree, win, c, px, py, zrowui_core_anim.Mat.identity_mat(), true) {
+                    return .Some(c)
+                }
+            }
+        }
+    }
+    if inside && self_target(through) { .Some(idx) } else { .None }
+}
+
+@inline
+fn paint_has_raw_radii(paints: [zrowui_core_tree.PaintBlock], ps_u: u64) -> bool {
+    let cs = paints[ps_u].style.corner_set
+    let base = paints[ps_u].style.radius
+    if cs == 0u8 {
+        return base > 0.0f32 && std.f32.is_finite(base)
+    }
+    if base > 0.0f32 && std.f32.is_finite(base) {
+        return true
+    }
+    let cp = paints[ps_u].style.corner_phys
+    let cl = paints[ps_u].style.corner_logical
+    (cp[0] > 0.0f32) || (cp[1] > 0.0f32) || (cp[2] > 0.0f32) || (cp[3] > 0.0f32)
+        || (cl[0] > 0.0f32) || (cl[1] > 0.0f32) || (cl[2] > 0.0f32) || (cl[3] > 0.0f32)
+}
+
+@overflow(wrap)
+fn walk_hit(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    default_continuous: bool,
+    pins: [ScrollPinPair],
+    idx: u32,
+    px: f32,
+    py: f32,
+    parent_world: zrowui_core_anim.Mat,
+    parent_is_ident: bool,
+    depth: u32,
+) -> Option<u32> {
+    if depth > zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        return .None
+    }
+    let ci = idx.to_u64()
+    if tree.nodes[ci].vis.blocked() || tree.nodes[ci].gfx.has(.Hidden) {
+        return .None
+    }
+    let ps = tree.nodes[ci].paint_slot
+    let has_paint = ps != zrowui_core_wire.NONE_INDEX
+    let ps_u = ps.to_u64()
+    let through = if has_paint { tree.paints[ps_u].style.pass_through } else { POINTER_EVENTS_AUTO }
+    if through == POINTER_EVENTS_NONE || (has_paint && tree.paints[ps_u].style.opacity < MIN_HIT_OPACITY) {
+        return .None
+    }
+    let row = match published_row_of(win, tree, idx) {
+        .Some(r) => r,
+        .None => zrowui_core_wire.Rect.zero(),
+    }
+    let has_local_xform = has_paint && !tree.paints[ps_u].style.transform.is_identity()
+    let world_is_ident = parent_is_ident && !has_local_xform
+    let world = parent_world
+    let ox = row.x
+    let oy = row.y
+    let lx = px
+    let ly = py
+    if !world_is_ident {
+        let .Some(w) = step_world(parent_world, tree, idx, row) else { return .None }
+        let .Some(lp) = local_from_world(w, row, px, py) else { return .None }
+        world = w
+        lx = ox + lp[0]
+        ly = oy + lp[1]
+    }
+    let has_radii = has_paint && paint_has_raw_radii(tree.paints.view_of(), ps_u)
+    let cont = if has_radii {
+        let bc = tree.paints[ps_u].style.border_curve
+        if bc == 0u8 { default_continuous } else { bc != zrowui_core_tree.BORDER_CURVE_CIRCULAR + 1u8 }
+    } else {
+        false
+    }
+    let inside = if has_radii {
+        let outer = fit_radii(
+            zrowui_core_tree.style_radii_of(tree.paints[ps_u].style, tree.nodes[ci].vis.has(.Rtl)),
+            row.w,
+            row.h,
+        )
+        inside_corners(ox, oy, row.w, row.h, outer, cont, lx, ly)
+    } else {
+        rect_contains(ox, oy, row.w, row.h, lx, ly)
+    }
+    if !inside && tree.nodes[ci].last == zrowui_core_wire.NONE_INDEX { return .None }
+    // Only read `style.border` when `has_paint` is true.
+    let clips = (has_paint && tree.paints[ps_u].style.clip) || tree.layout.boxes[ci].is_scroll
+    if !inside && clips {
+        return .None
+    }
+    let reach = inside || !clips
+    if inside && clips && has_paint {
+        let bd = tree.paints[ps_u].style.border
+        let ix = ox + bd[3]
+        let iy = oy + bd[0]
+        let iw = row.w - bd[3] - bd[1]
+        let ih = row.h - bd[0] - bd[2]
+        if has_radii {
+            let raw_r = zrowui_core_tree.style_radii_of(tree.paints[ps_u].style, tree.nodes[ci].vis.has(.Rtl))
+            let ir: [f32; 4] = [
+                std.f32.max(0.0f32, raw_r[0] - std.f32.max(bd[3], bd[0])),
+                std.f32.max(0.0f32, raw_r[1] - std.f32.max(bd[1], bd[0])),
+                std.f32.max(0.0f32, raw_r[2] - std.f32.max(bd[1], bd[2])),
+                std.f32.max(0.0f32, raw_r[3] - std.f32.max(bd[3], bd[2])),
+            ]
+            let cradii = fit_radii(ir, iw, ih)
+            reach = inside_corners(ix, iy, iw, ih, cradii, cont, lx, ly)
+        } else {
+            reach = rect_contains(ix, iy, iw, ih, lx, ly)
+        }
+    }
+    if reach && children_target(through) {
+        let pinned = pinned_of(tree, idx, pins)
+        let none = zrowui_core_wire.NONE_INDEX
+        for pi in 0u64..2u64 {
+            let pin = pinned[pi]
+            if pin == none {
+                continue
+            }
+            if walk_hit(tree, win, default_continuous, pins, pin, px, py, world, world_is_ident, depth + 1u32) is .Some(found) {
+                return .Some(found)
+            }
+            if node_has_hit_slop(tree, pin) && slop_contains_with_world(tree, win, pin, px, py, world, world_is_ident) {
+                return .Some(pin)
+            }
+        }
+        let order = zrowui_core_tree.ZOrderBackward.init(tree.nodes.view_of(), tree.paints.view_of(), idx)
+        while order.next(tree.nodes.view_of(), tree.paints.view_of()) is .Some(c) {
+            if tree.nodes[c.to_u64()].inert_here() || c == pinned[0] || c == pinned[1] {
+                continue
+            }
+            if walk_hit(tree, win, default_continuous, pins, c, px, py, world, world_is_ident, depth + 1u32) is .Some(found) {
+                return .Some(found)
+            }
+            if node_has_hit_slop(tree, c) && slop_contains_with_world(tree, win, c, px, py, world, world_is_ident) {
+                return .Some(c)
+            }
+        }
+    }
+    if inside && self_target(through) { .Some(idx) } else { .None }
+}
+
+@inline
+fn hit_grid_point_in_clips(
+    grid: zrowui_core_tree.HitGrid,
+    clip_idx: u32,
+    px: f32,
+    py: f32,
+    default_continuous: bool,
+) -> bool {
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = clip_idx
+    let steps: u32 = 0u32
+    let max_clips = grid.clips.len().to_u32()
+    while c != none && steps <= max_clips {
+        let ci = c.to_u64()
+        let mat_idx = grid.clips[ci].mat_idx
+        let lx = px
+        let ly = py
+        if mat_idx != none {
+            let m = grid.mats[mat_idx.to_u64()]
+            let .Some(inv) = m.inverse() else { return false }
+            let .Some(p) = inv.project(zrowui_core_anim.Point { x: px.to_f64(), y: py.to_f64() }) else {
+                return false
+            }
+            if m.project(p).is_none() {
+                return false
+            }
+            lx = p.x.to_f32()
+            ly = p.y.to_f32()
+            if !std.f32.is_finite(lx) || !std.f32.is_finite(ly) {
+                return false
+            }
+        }
+        let bc = grid.clips[ci].border_curve
+        let cont = if bc == 0u8 {
+            default_continuous
+        } else {
+            bc != zrowui_core_tree.BORDER_CURVE_CIRCULAR + 1u8
+        }
+        if grid.clips[ci].has_outer_radii {
+            if !inside_corners(
+                grid.clips[ci].outer_x,
+                grid.clips[ci].outer_y,
+                grid.clips[ci].outer_w,
+                grid.clips[ci].outer_h,
+                grid.clips[ci].outer_radii,
+                cont,
+                lx,
+                ly,
+            ) {
+                return false
+            }
+        } else if !rect_contains(
+            grid.clips[ci].outer_x,
+            grid.clips[ci].outer_y,
+            grid.clips[ci].outer_w,
+            grid.clips[ci].outer_h,
+            lx,
+            ly,
+        ) {
+            return false
+        }
+        if grid.clips[ci].has_inner {
+            if grid.clips[ci].has_inner_radii {
+                if !inside_corners(
+                    grid.clips[ci].inner_x,
+                    grid.clips[ci].inner_y,
+                    grid.clips[ci].inner_w,
+                    grid.clips[ci].inner_h,
+                    grid.clips[ci].inner_radii,
+                    cont,
+                    lx,
+                    ly,
+                ) {
+                    return false
+                }
+            } else if !rect_contains(
+                grid.clips[ci].inner_x,
+                grid.clips[ci].inner_y,
+                grid.clips[ci].inner_w,
+                grid.clips[ci].inner_h,
+                lx,
+                ly,
+            ) {
+                return false
+            }
+        }
+        c = grid.clips[ci].parent_clip
+        steps += 1u32
+    }
+    true
+}
+
+@inline
+fn hit_grid_node_live(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root_idx: u32,
+    idx: u32,
+) -> bool {
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = idx
+    let steps: u32 = 0u32
+    while c != none && steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        let ci = c.to_u64()
+        if ci >= tree.nodes.len() || ci >= win.gen.len() {
+            return false
+        }
+        if !(tree.nodes[ci].state is .Live) || tree.nodes[ci].generation != win.gen[ci] {
+            return false
+        }
+        if tree.nodes[ci].vis.blocked() || tree.nodes[ci].gfx.has(.Hidden) {
+            return false
+        }
+        let ps = tree.nodes[ci].paint_slot
+        if ps != none {
+            let ps_u = ps.to_u64()
+            if tree.paints[ps_u].style.opacity < MIN_HIT_OPACITY {
+                return false
+            }
+            let pt = tree.paints[ps_u].style.pass_through
+            if c == idx {
+                if !self_target(pt) { return false }
+            } else if !children_target(pt) {
+                return false
+            }
+        }
+        if c == root_idx {
+            return true
+        }
+        if tree.nodes[ci].kind == zrowui_core_wire.NODE_KIND_WINDOW {
+            return false
+        }
+        c = tree.nodes[ci].parent
+        steps += 1u32
+    }
+    false
+}
+
+@overflow(wrap)
+fn hit_grid_query(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root_idx: u32,
+    px: f32,
+    py: f32,
+    default_continuous: bool,
+) -> Option<u32> {
+    let tx = zrowui_core_tree.hit_grid_tile_coord(px, win.hit_grid.origin_x, win.hit_grid.inv_tw, win.hit_grid.max_tx)
+    let ty = zrowui_core_tree.hit_grid_tile_coord(py, win.hit_grid.origin_y, win.hit_grid.inv_th, win.hit_grid.max_ty)
+    let t = ty.to_u64() * win.hit_grid.gx.to_u64() + tx.to_u64()
+    let a = win.hit_grid.tile_off[t].to_u64()
+    let a_end = win.hit_grid.tile_off[t + 1u64].to_u64()
+    let b: u64 = 0u64
+    let b_end = win.hit_grid.oversized.len()
+    while a < a_end || b < b_end {
+        let ei: u32 = if a >= a_end {
+            let v = win.hit_grid.oversized[b]
+            b += 1u64
+            v
+        } else if b >= b_end {
+            let v = win.hit_grid.tile_items[a]
+            a += 1u64
+            v
+        } else {
+            let ea = win.hit_grid.tile_items[a]
+            let eb = win.hit_grid.oversized[b]
+            if win.hit_grid.entries[ea.to_u64()].paint_order >= win.hit_grid.entries[eb.to_u64()].paint_order {
+                a += 1u64
+                ea
+            } else {
+                b += 1u64
+                eb
+            }
+        }
+        let eu = ei.to_u64()
+        let x0 = win.hit_grid.entries[eu].x0
+        let y0 = win.hit_grid.entries[eu].y0
+        let x1 = win.hit_grid.entries[eu].x1
+        let y1 = win.hit_grid.entries[eu].y1
+        if !(px >= x0 && px < x1 && py >= y0 && py < y1) {
+            continue
+        }
+        let flags = win.hit_grid.entries[eu].flags
+        let node_idx = win.hit_grid.entries[eu].node_idx
+        if flags != 0u32 {
+            let au = win.hit_grid.entries[eu].aux_idx.to_u64()
+            if (flags & zrowui_core_tree.HIT_FLAG_CLIP) != 0u32 {
+                if !hit_grid_point_in_clips(win.hit_grid, win.hit_grid.aux[au].clip_idx, px, py, default_continuous) {
+                    continue
+                }
+            }
+            let rx = win.hit_grid.aux[au].row_x
+            let ry = win.hit_grid.aux[au].row_y
+            let rw = win.hit_grid.aux[au].row_w
+            let rh = win.hit_grid.aux[au].row_h
+            let lp0 = px - rx
+            let lp1 = py - ry
+            if (flags & zrowui_core_tree.HIT_FLAG_TRANSFORM) != 0u32 {
+                let row = zrowui_core_wire.Rect.new(rx, ry, rw, rh)
+                let .Some(lp) = local_from_world(win.hit_grid.mats[win.hit_grid.aux[au].mat_idx.to_u64()], row, px, py) else {
+                    continue
+                }
+                lp0 = lp[0]
+                lp1 = lp[1]
+            }
+            let hit_self = if (flags & zrowui_core_tree.HIT_FLAG_RADII) != 0u32 {
+                let bc = win.hit_grid.aux[au].border_curve
+                let cont = if bc == 0u8 {
+                    default_continuous
+                } else {
+                    bc != zrowui_core_tree.BORDER_CURVE_CIRCULAR + 1u8
+                }
+                inside_corners(rx, ry, rw, rh, win.hit_grid.aux[au].radii, cont, rx + lp0, ry + lp1)
+            } else {
+                rect_contains(0.0f32, 0.0f32, rw, rh, lp0, lp1)
+            }
+            if !hit_self && (flags & zrowui_core_tree.HIT_FLAG_SLOP) != 0u32 {
+                let m = win.hit_grid.aux[au].slop
+                hit_self = rect_contains(-m[1], -m[0], rw + m[1] + m[3], rh + m[0] + m[2], lp0, lp1)
+            }
+            if !hit_self {
+                continue
+            }
+        }
+        if hit_grid_node_live(tree, win, root_idx, node_idx) {
+            return .Some(node_idx)
+        }
+    }
+    .None
+}
+
+/// Steady-state zero-allocation hit test over the published tree (uses CSR HitGrid when valid).
+pub fn hit_test(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    px: f32,
+    py: f32,
+    default_continuous: bool,
+    pins: [ScrollPinPair],
+) -> Option<u32> {
+    if !tree.is_live(root) || !std.f32.is_finite(px) || !std.f32.is_finite(py) {
+        return .None
+    }
+    if win.hit_grid.valid
+        && win.hit_grid.root == root.index
+        && pins.is_empty()
+        && tree.commits == win.commits
+        && tree.structural_serial == win.stamp
+        && tree.shape_serial == win.shape
+        && tree.link_epoch == win.link_epoch
+        && tree.inert_count == win.inert_count
+    {
+        return hit_grid_query(tree, win, root.index, px, py, default_continuous)
+    }
+    walk_hit_ident(
+        tree,
+        win,
+        default_continuous,
+        pins,
+        root.index,
+        px,
+        py,
+        1u32,
+    )
+}
+
+/// Window-to-local coordinates for node `idx` (uses `snap` when provided, else `hit_transform`).
+pub fn local_point_with_snap(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    idx: u32,
+    px: f32,
+    py: f32,
+    snap: Option<view VisualSnapshot>,
+) -> Option<[f32; 2]> {
+    if !in_tree(tree, win, idx) {
+        return .None
+    }
+    if snap is .Some(s) {
+        let .Some(si) = s.find(handle_of(tree, idx)) else { return .None }
+        let .Some(p) = s.local(si, px, py) else { return .None }
+        return .Some([p[0].to_f32(), p[1].to_f32()])
+    }
+    transform_local_point(tree, win, root, idx, px, py)
+}
+
+/// Visual bounding box in window coordinates for node `idx`.
+pub fn visual_bounds_with_snap(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    idx: u32,
+    snap: Option<view VisualSnapshot>,
+) -> Option<zrowui_core_wire.Rect> {
+    if !in_tree(tree, win, idx) {
+        return .None
+    }
+    if snap is .Some(s) {
+        let .Some(si) = s.find(handle_of(tree, idx)) else { return .None }
+        return bounds_of(s, si)
+    }
+    transform_visual_bounds(tree, win, root, idx)
+}
+
+pub fn bounds_of(s: VisualSnapshot, index: u32) -> Option<zrowui_core_wire.Rect> {
+    if !s.valid || index.to_u64() >= s.entries.len() {
+        return .None
+    }
+    let box_r = s.box_of(index)
+    let lo_x = std.f64.INFINITY
+    let lo_y = std.f64.INFINITY
+    let hi_x = std.f64.NEG_INFINITY
+    let hi_y = std.f64.NEG_INFINITY
+    let corners: [[f64; 2]; 4] = [
+        [0.0f64, 0.0f64],
+        [box_r[2], 0.0f64],
+        [0.0f64, box_r[3]],
+        [box_r[2], box_r[3]],
+    ]
+    for i in 0u64..4u64 {
+        let .Some(p) = s.projected(index, corners[i][0], corners[i][1]) else { return .None }
+        if p.x < lo_x { lo_x = p.x }
+        if p.y < lo_y { lo_y = p.y }
+        if p.x > hi_x { hi_x = p.x }
+        if p.y > hi_y { hi_y = p.y }
+    }
+    let res = zrowui_core_wire.Rect.new(
+        lo_x.to_f32(),
+        lo_y.to_f32(),
+        (hi_x - lo_x).to_f32(),
+        (hi_y - lo_y).to_f32(),
+    )
+    if !std.f32.is_finite(res.x) || !std.f32.is_finite(res.y)
+        || !std.f32.is_finite(res.w) || !std.f32.is_finite(res.h)
+    {
+        return .None
+    }
+    .Some(res)
+}
+
+// ---- Probe & exclusion diagnostics ----
+
+@derive(Copy, Eq, Show)
+pub enum HitVerdict {
+    Receives,
+    Below,
+    BoxNone,
+    None_,
+    NoneAncestor,
+    BoxOnlyAncestor,
+    Transparent,
+    TransparentAncestor,
+    Inert,
+    Leaving,
+    ModalBlocked,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProbeItem {
+    pub node: u32
+    pub verdict: HitVerdict
+    pub by: u32
+}
+
+pub struct HitProbe {
+    pub items: [ProbeItem; 64]
+    pub len: u32
+    pub truncated: bool
+    pub receiver: Option<u32>
+    pub scope: Option<u32>
+}
+
+pub fn HitProbe.empty() -> HitProbe {
+    let none = zrowui_core_wire.NONE_INDEX
+    HitProbe {
+        items: [ProbeItem { node: none, verdict: .Below, by: none }; 64],
+        len: 0u32,
+        truncated: false,
+        receiver: .None,
+        scope: .None,
+    }
+}
+
+fn probe_add(mut p: HitProbe, node: u32) {
+    for i in 0u64..p.len.to_u64() {
+        if p.items[i].node == node {
+            return
+        }
+    }
+    if p.len.to_u64() == PROBE_CAP {
+        p.truncated = true
+        return
+    }
+    p.items[p.len.to_u64()] = ProbeItem { node: node, verdict: .Below, by: zrowui_core_wire.NONE_INDEX }
+    p.len += 1u32
+}
+
+pub fn exclusion_of(tree: zrowui_core_tree.Tree, root: zrowui_core_wire.Handle, idx: u32) -> Option<ProbeItem> {
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = idx
+    let steps: u32 = 0u32
+    while c != none && steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        let ci = c.to_u64()
+        let n = tree.nodes[ci]
+        let pt = if n.paint_slot != none { tree.paints[n.paint_slot.to_u64()].style.pass_through } else { POINTER_EVENTS_AUTO }
+        if tree.nodes[ci].vis.has(.Leaving) {
+            return .Some(ProbeItem { node: idx, verdict: .Leaving, by: c })
+        }
+        if tree.nodes[ci].vis.has(.Inert) || tree.nodes[ci].gfx.has(.Hidden) {
+            return .Some(ProbeItem { node: idx, verdict: .Inert, by: c })
+        }
+        if c == idx {
+            if pt == POINTER_EVENTS_NONE {
+                return .Some(ProbeItem { node: idx, verdict: .None_, by: c })
+            }
+            if transparent_here(tree, c) {
+                return .Some(ProbeItem { node: idx, verdict: .Transparent, by: c })
+            }
+            if pt == POINTER_EVENTS_BOX_NONE {
+                return .Some(ProbeItem { node: idx, verdict: .BoxNone, by: c })
+            }
+        } else {
+            if pt == POINTER_EVENTS_NONE {
+                return .Some(ProbeItem { node: idx, verdict: .NoneAncestor, by: c })
+            }
+            if pt == POINTER_EVENTS_BOX_ONLY {
+                return .Some(ProbeItem { node: idx, verdict: .BoxOnlyAncestor, by: c })
+            }
+            if transparent_here(tree, c) {
+                return .Some(ProbeItem { node: idx, verdict: .TransparentAncestor, by: c })
+            }
+        }
+        if c == root.index {
+            break
+        }
+        c = n.parent
+        steps += 1u32
+    }
+    .None
+}
+
+fn collect_probe(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    default_continuous: bool,
+    pins: [ScrollPinPair],
+    idx: u32,
+    px: f32,
+    py: f32,
+    parent_world: zrowui_core_anim.Mat,
+    depth: u32,
+    mut out: HitProbe,
+) {
+    if depth > zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        return
+    }
+    let ci = idx.to_u64()
+    let n = tree.nodes[ci]
+    let .Some(row) = published_row_of(win, tree, idx) else { return }
+    let .Some(world) = step_world(parent_world, tree, idx, row) else { return }
+    let .Some(lp) = local_from_world(world, row, px, py) else { return }
+    let lx = row.x + lp[0]
+    let ly = row.y + lp[1]
+    let has_paint = n.paint_slot != zrowui_core_wire.NONE_INDEX
+    let radii: [f32; 4] = if has_paint {
+        fit_radii(
+            zrowui_core_tree.style_radii_of(tree.paints[n.paint_slot.to_u64()].style, n.vis.has(.Rtl)),
+            row.w,
+            row.h,
+        )
+    } else {
+        [0.0f32; 4]
+    }
+    let cont = if has_paint {
+        zrowui_core_tree.style_continuous_of(tree.paints[n.paint_slot.to_u64()].style, default_continuous)
+    } else {
+        false
+    }
+    let inside = inside_corners(row.x, row.y, row.w, row.h, radii, cont, lx, ly)
+    let clips = (has_paint && tree.paints[n.paint_slot.to_u64()].style.clip) || tree.layout.boxes[ci].is_scroll
+    if !inside && clips {
+        return
+    }
+    let reach = true
+    if clips && has_paint {
+        let st = tree.paints[n.paint_slot.to_u64()].style
+        let clip = inner_clip(
+            [row.x, row.y, row.w, row.h],
+            zrowui_core_tree.style_radii_of(st, n.vis.has(.Rtl)),
+            st.border,
+        )
+        reach = inside_corners(clip.rect[0], clip.rect[1], clip.rect[2], clip.rect[3], fit_radii(clip.radii, clip.rect[2], clip.rect[3]), cont, lx, ly)
+    }
+    if reach {
+        let none = zrowui_core_wire.NONE_INDEX
+        let pinned = pinned_of(tree, idx, pins)
+        for pi in 0u64..2u64 {
+            if pinned[pi] != none {
+                collect_probe(tree, win, default_continuous, pins, pinned[pi], px, py, world, depth + 1u32, mut out)
+            }
+        }
+        let order = zrowui_core_tree.ZOrderBackward.init(tree.nodes.view_of(), tree.paints.view_of(), idx)
+        while order.next(tree.nodes.view_of(), tree.paints.view_of()) is .Some(c) {
+            if tree.nodes[c.to_u64()].kind == zrowui_core_wire.NODE_KIND_WINDOW || c == pinned[0] || c == pinned[1] {
+                continue
+            }
+            collect_probe(tree, win, default_continuous, pins, c, px, py, world, depth + 1u32, mut out)
+            if slop_contains_with_world(tree, win, c, px, py, world, world.is_identity()) {
+                probe_add(mut out, c)
+            }
+        }
+    }
+    if inside {
+        probe_add(mut out, idx)
+    }
+}
+
+pub fn probe_hit(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    px: f32,
+    py: f32,
+    default_continuous: bool,
+    pins: [ScrollPinPair],
+    snap: Option<view VisualSnapshot>,
+) -> HitProbe {
+    let out = HitProbe.empty()
+    if !tree.is_live(root) || !std.f32.is_finite(px) || !std.f32.is_finite(py) {
+        return out
+    }
+    let real: Option<u32> = .None
+    if snap is .Some(s) {
+        let k = s.entries.len()
+        while k != 0u64 {
+            k -= 1u64
+            if !s.under(k.to_u32(), px, py) {
+                continue
+            }
+            let h = s.entries[k].handle
+            if tree.is_live(h) && in_tree(tree, win, h.index) {
+                probe_add(mut out, h.index)
+            }
+        }
+        real = match s.hit(px, py, tree) { .Some(h) => .Some(h.index), .None => .None }
+    } else {
+        collect_probe(tree, win, default_continuous, pins, root.index, px, py, zrowui_core_anim.Mat.identity_mat(), 1u32, mut out)
+        real = hit_test(tree, win, root, px, py, default_continuous, pins)
+    }
+    out.scope = top_modal(tree, win, root)
+    let blocked = false
+    if real is .Some(r) {
+        if out.scope is .Some(m) {
+            blocked = !in_scope(tree, root, m, r)
+        }
+        out.receiver = if blocked { .None } else { .Some(r) }
+        let listed = false
+        for i in 0u64..out.len.to_u64() {
+            if out.items[i].node == r {
+                listed = true
+            }
+        }
+        if !listed {
+            if out.len.to_u64() == PROBE_CAP {
+                out.len -= 1u32
+            }
+            let j = out.len.to_u64()
+            while j > 0u64 {
+                out.items[j] = out.items[j - 1u64]
+                j -= 1u64
+            }
+            out.items[0] = ProbeItem { node: r, verdict: .Below, by: zrowui_core_wire.NONE_INDEX }
+            out.len += 1u32
+        }
+    }
+    for i in 0u64..out.len.to_u64() {
+        let node = out.items[i].node
+        if real is .Some(r) {
+            if node == r {
+                out.items[i] = if blocked {
+                    let sc = out.scope ?? zrowui_core_wire.NONE_INDEX
+                    ProbeItem { node: node, verdict: .ModalBlocked, by: sc }
+                } else {
+                    ProbeItem { node: node, verdict: .Receives, by: zrowui_core_wire.NONE_INDEX }
+                }
+                continue
+            }
+        }
+        if exclusion_of(tree, root, node) is .Some(why) {
+            out.items[i] = why
+        }
+    }
+    out
+}
+
+pub fn effective_opacity(tree: zrowui_core_tree.Tree, root: zrowui_core_wire.Handle, idx: u32) -> f32 {
+    let o: f32 = 1.0f32
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = idx
+    let steps: u32 = 0u32
+    while c != none && steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        let ps = tree.nodes[c.to_u64()].paint_slot
+        if ps != none {
+            o = o * tree.paints[ps.to_u64()].style.opacity
+        }
+        if c == root.index {
+            break
+        }
+        c = tree.nodes[c.to_u64()].parent
+        steps += 1u32
+    }
+    o
+}
+
+// ---- Interaction flags, window drag, drop & drag-out targets ----
+
+pub fn has_flag(tree: zrowui_core_tree.Tree, idx: u32, flag: HitFlag) -> bool {
+    let ci = idx.to_u64()
+    if ci >= tree.nodes.len() {
+        return false
+    }
+    let ps = tree.nodes[ci].paint_slot
+    if ps == zrowui_core_wire.NONE_INDEX {
+        return false
+    }
+    let pb = tree.paints[ps.to_u64()]
+    let inline_stops = (node_prop_get(tree, idx, zrowui_core_tree.PROP_INNER_STOPS) ?? 0u64) != 0u64
+    match flag {
+        .Gesture => pb.style.gesture || inline_stops,
+        .Hover => pb.style.hover || inline_stops,
+        .Moves => pb.style.moves || inline_stops,
+        .Focusable => pb.style.focusable || inline_stops,
+        .KeepFocus => pb.style.keep_focus,
+    }
+}
+
+pub fn nearest(
+    tree: zrowui_core_tree.Tree,
+    root: zrowui_core_wire.Handle,
+    idx: u32,
+    flag: HitFlag,
+) -> Option<u32> {
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = idx
+    let steps: u32 = 0u32
+    while steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        if has_flag(tree, c, flag) {
+            return .Some(c)
+        }
+        if c == root.index {
+            return .None
+        }
+        c = tree.nodes[c.to_u64()].parent
+        if c == none {
+            return .None
+        }
+        steps += 1u32
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum WindowDragKind {
+    Region,
+    None_,
+    Interactive,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WindowDragDecision {
+    pub kind: WindowDragKind
+    pub node: Option<u32>
+}
+
+/// Checks if `idx` takes its own presses under the canonical RN2 rule (no `Rule.legacy` hover-only steal).
+fn takes_press(tree: zrowui_core_tree.Tree, idx: u32, native_owners: [zrowui_core_wire.Handle]) -> bool {
+    if has_flag(tree, idx, .Gesture)
+        || has_flag(tree, idx, .Focusable)
+        || tree.layout.boxes[idx.to_u64()].is_scroll
+        || node_is_gesture_interactive(tree, idx)
+    {
+        return true
+    }
+    let h = handle_of(tree, idx)
+    for i in 0u64..native_owners.len() {
+        if native_owners[i].generation != 0u32 && native_owners[i] == h {
+            return true
+        }
+    }
+    false
+}
+
+/// Single canonical RN2 window-drag decision (`windowDragAt` shares this exact predicate).
+pub fn window_drag_decision(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    px: f32,
+    py: f32,
+    default_continuous: bool,
+    pins: [ScrollPinPair],
+    native_owners: [zrowui_core_wire.Handle],
+) -> WindowDragDecision {
+    let .Some(hit_node) = hit_test(tree, win, root, px, py, default_continuous, pins) else {
+        return WindowDragDecision { kind: .None_, node: .None }
+    }
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = hit_node
+    let steps: u32 = 0u32
+    while steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        let ps = tree.nodes[c.to_u64()].paint_slot
+        let mode = if ps != none { tree.paints[ps.to_u64()].style.window_drag } else { WINDOW_DRAG_UNSET }
+        if mode == WINDOW_DRAG_NONE {
+            return WindowDragDecision { kind: .None_, node: .Some(c) }
+        }
+        if takes_press(tree, c, native_owners) {
+            return WindowDragDecision { kind: .Interactive, node: .Some(c) }
+        }
+        if mode == WINDOW_DRAG_REGION {
+            return WindowDragDecision { kind: .Region, node: .Some(c) }
+        }
+        if c == root.index {
+            break
+        }
+        c = tree.nodes[c.to_u64()].parent
+        if c == none {
+            break
+        }
+        steps += 1u32
+    }
+    WindowDragDecision { kind: .None_, node: .None }
+}
+
+pub fn window_drag_at(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    px: f32,
+    py: f32,
+    default_continuous: bool,
+    pins: [ScrollPinPair],
+    native_owners: [zrowui_core_wire.Handle],
+) -> bool {
+    window_drag_decision(tree, win, root, px, py, default_continuous, pins, native_owners).kind == .Region
+}
+
+@derive(Copy, Eq, Show)
+pub struct DropTarget {
+    pub index: u32
+    pub accept: u32
+}
+
+pub fn drop_target_at(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    px: f32,
+    py: f32,
+    default_continuous: bool,
+    pins: [ScrollPinPair],
+) -> Option<DropTarget> {
+    let .Some(deepest) = hit_test(tree, win, root, px, py, default_continuous, pins) else {
+        return .None
+    }
+    let scope = top_modal(tree, win, root)
+    if scope is .Some(m) {
+        if !in_scope(tree, root, m, deepest) {
+            return .None
+        }
+    }
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = deepest
+    let steps: u32 = 0u32
+    while steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        let ps = tree.nodes[c.to_u64()].paint_slot
+        if ps != none {
+            let acc = tree.paints[ps.to_u64()].style.drop_accept.to_u32()
+            if acc != 0u32 {
+                if scope is .Some(m) {
+                    if !in_scope(tree, root, m, c) {
+                        return .None
+                    }
+                }
+                return .Some(DropTarget { index: c, accept: acc })
+            }
+        }
+        if c == root.index {
+            return .None
+        }
+        c = tree.nodes[c.to_u64()].parent
+        if c == none {
+            return .None
+        }
+        steps += 1u32
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct DragOutTarget {
+    pub index: u32
+    pub config: zrowui_core_tree.DragOutPropConfig
+}
+
+pub fn drag_out_target_at(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    deepest_opt: Option<u32>,
+) -> Option<DragOutTarget> {
+    let .Some(deepest) = deepest_opt else { return .None }
+    let scope = top_modal(tree, win, root)
+    if scope is .Some(m) {
+        if !in_scope(tree, root, m, deepest) {
+            return .None
+        }
+    }
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = deepest
+    let steps: u32 = 0u32
+    while steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        let n = tree.nodes[c.to_u64()]
+        if n.paint_slot != none {
+            let pb = tree.paints[n.paint_slot.to_u64()]
+            if pb.field_slot != none {
+                return .None // a text field owns its primary pointer drag
+            }
+            if pb.groups.get(zrowui_core_tree.PROP_DRAG_OUT) is .Some(raw_w) {
+                let cfg = zrowui_core_tree.drag_out_decode_prop(raw_w)
+                if cfg.operations != 0u8 {
+                    if scope is .Some(m) {
+                        if !in_scope(tree, root, m, c) {
+                            return .None
+                        }
+                    }
+                    return .Some(DragOutTarget { index: c, config: cfg })
+                }
+            }
+        }
+        if c == root.index {
+            return .None
+        }
+        c = n.parent
+        if c == none {
+            return .None
+        }
+        steps += 1u32
+    }
+    .None
+}
+
+// ---- Anchor/owner links, PressChain, paint order, modal & focusTrap scoping ----
+
+fn resolve_link_u64(tree: zrowui_core_tree.Tree, a: u64) -> Option<u32> {
+    if a == 0u64 {
+        return .None
+    }
+    let idx = (a & 0xFFFF_FFFFu64).to_u32()
+    let gen = (a >> 32u64).to_u32()
+    if gen == 0u32 || idx.to_u64() >= tree.nodes.len() {
+        return .None
+    }
+    let n = tree.nodes[idx.to_u64()]
+    if (n.state is .Live) && n.generation == gen {
+        .Some(idx)
+    } else {
+        .None
+    }
+}
+
+pub fn anchor_of(tree: zrowui_core_tree.Tree, idx: u32) -> Option<u32> {
+    let ps = tree.nodes[idx.to_u64()].paint_slot
+    if ps == zrowui_core_wire.NONE_INDEX {
+        return .None
+    }
+    resolve_link_u64(tree, tree.paints[ps.to_u64()].style.anchor)
+}
+
+pub fn owner_of(tree: zrowui_core_tree.Tree, idx: u32) -> Option<u32> {
+    let ps = tree.nodes[idx.to_u64()].paint_slot
+    if ps == zrowui_core_wire.NONE_INDEX {
+        return .None
+    }
+    resolve_link_u64(tree, tree.paints[ps.to_u64()].style.owner)
+}
+
+/// Built once per press and queried per outside-press layer in O(log chain).
+pub struct PressChain {
+    pub nodes: [u32; 1024]
+    pub len: u32
+}
+
+pub fn PressChain.empty() -> PressChain {
+    PressChain { nodes: [0u32; 1024], len: 0u32 }
+}
+
+fn sort_u32_slice(mut arr: [u32], len: u64) {
+    // Insertion sort is fast for typical shallow chains (< 32); Shell sort gap sequence keeps O(n log n) worst case for 1024 cycles.
+    let gap = len / 2u64
+    while gap > 0u64 {
+        for i in gap..len {
+            let tmp = arr[i]
+            let j = i
+            while j >= gap && arr[j - gap] > tmp {
+                arr[j] = arr[j - gap]
+                j -= gap
+            }
+            arr[j] = tmp
+        }
+        gap = gap / 2u64
+    }
+}
+
+pub fn PressChain.build(
+    mut st: PressChain,
+    tree: zrowui_core_tree.Tree,
+    root: zrowui_core_wire.Handle,
+    hit_node: Option<u32>,
+) {
+    st.len = 0u32
+    let .Some(c0) = hit_node else { return }
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = c0
+    let steps: u64 = 0u64
+    while steps < CHAIN_CAP {
+        st.nodes[st.len.to_u64()] = c
+        st.len += 1u32
+        let next = match anchor_of(tree, c) {
+            .Some(a) => a,
+            .None => match owner_of(tree, c) {
+                .Some(o) => o,
+                .None => {
+                    if c == root.index {
+                        break
+                    }
+                    tree.nodes[c.to_u64()].parent
+                },
+            },
+        }
+        if next == none || next == c {
+            break
+        }
+        c = next
+        steps += 1u64
+    }
+    sort_u32_slice(mut st.nodes[0u64..1024u64], st.len.to_u64())
+}
+
+fn PressChain.has(st: PressChain, node: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi = st.len.to_u64()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = st.nodes[mid]
+        if v == node {
+            return true
+        }
+        if v < node {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+pub fn PressChain.within(st: PressChain, tree: zrowui_core_tree.Tree, layer: u32) -> bool {
+    if st.len == 0u32 {
+        return false
+    }
+    if st.has(layer) {
+        return true
+    }
+    let .Some(own) = anchor_of(tree, layer) else { return false }
+    st.has(own)
+}
+
+fn reaches_walk(
+    tree: zrowui_core_tree.Tree,
+    root: zrowui_core_wire.Handle,
+    idx: u32,
+    m: u32,
+    mut budget: u32,
+) -> bool {
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = idx
+    while budget > 0u32 {
+        budget -= 1u32
+        if c == m {
+            return true
+        }
+        if c == root.index {
+            break
+        }
+        let p = tree.nodes[c.to_u64()].parent
+        if p == none {
+            break
+        }
+        c = p
+    }
+    c = idx
+    while budget > 0u32 {
+        budget -= 1u32
+        let link = match anchor_of(tree, c) { .Some(a) => Option.Some(a), .None => owner_of(tree, c) }
+        if link is .Some(l) {
+            if l != c && reaches_walk(tree, root, l, m, mut budget) {
+                return true
+            }
+        }
+        if c == root.index {
+            return false
+        }
+        let p = tree.nodes[c.to_u64()].parent
+        if p == none {
+            return false
+        }
+        c = p
+    }
+    false
+}
+
+pub fn reaches(tree: zrowui_core_tree.Tree, root: zrowui_core_wire.Handle, idx: u32, m: u32) -> bool {
+    let budget: u32 = CHAIN_CAP.to_u32()
+    reaches_walk(tree, root, idx, m, mut budget)
+}
+
+/// True when `a` comes strictly before `b` in tree pre-order (paint order).
+pub fn precedes(tree: zrowui_core_tree.Tree, a: u32, b: u32) -> bool {
+    if a == b {
+        return false
+    }
+    let none = zrowui_core_wire.NONE_INDEX
+    let da: u32 = 0u32
+    let x = a
+    while tree.nodes[x.to_u64()].parent != none && da <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        x = tree.nodes[x.to_u64()].parent
+        da += 1u32
+    }
+    let db: u32 = 0u32
+    let y = b
+    while tree.nodes[y.to_u64()].parent != none && db <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        y = tree.nodes[y.to_u64()].parent
+        db += 1u32
+    }
+    x = a
+    y = b
+    let ia = da
+    let ib = db
+    while ia > ib {
+        x = tree.nodes[x.to_u64()].parent
+        ia -= 1u32
+    }
+    while ib > ia {
+        y = tree.nodes[y.to_u64()].parent
+        ib -= 1u32
+    }
+    if x == y {
+        return da < db
+    }
+    while tree.nodes[x.to_u64()].parent != tree.nodes[y.to_u64()].parent {
+        x = tree.nodes[x.to_u64()].parent
+        y = tree.nodes[y.to_u64()].parent
+    }
+    let c = tree.nodes[x.to_u64()].next
+    while c != none {
+        if c == y {
+            return true
+        }
+        c = tree.nodes[c.to_u64()].next
+    }
+    false
+}
+
+pub fn top_modal(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+) -> Option<u32> {
+    let n = tree.modal_nodes.len()
+    if n == 0u64 {
+        return .None
+    }
+    let _ = root
+    let top: Option<u32> = .None
+    for k in 0u64..n {
+        let m = tree.modal_nodes[k]
+        if !interactive(tree, win, m) {
+            continue
+        }
+        if top is .Some(t) {
+            if precedes(tree, t, m) {
+                top = .Some(m)
+            }
+        } else {
+            top = .Some(m)
+        }
+    }
+    top
+}
+
+fn top_tab_scope_walk(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    start: u32,
+    mut budget: u32,
+) -> Option<u32> {
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = start
+    while budget > 0u32 && c != none && c.to_u64() < tree.nodes.len() {
+        budget -= 1u32
+        let ci = c.to_u64()
+        let ps = tree.nodes[ci].paint_slot
+        if (tree.nodes[ci].state is .Live) && ps != none {
+            let layer = tree.paints[ps.to_u64()].style.layer
+            if (layer & zrowui_core_tree.LAYER_FOCUS_TRAP) != 0u8 && interactive(tree, win, c) {
+                return .Some(c)
+            }
+        }
+        // Follow anchor/owner links before falling back to physical parent so popovers
+        // raised to the window root remain trapped inside their opener's focus trap.
+        if anchor_of(tree, c) is .Some(a) {
+            if a != c {
+                if top_tab_scope_walk(tree, win, root, a, mut budget) is .Some(t) {
+                    return .Some(t)
+                }
+            }
+        }
+        if owner_of(tree, c) is .Some(o) {
+            if o != c {
+                if top_tab_scope_walk(tree, win, root, o, mut budget) is .Some(t) {
+                    return .Some(t)
+                }
+            }
+        }
+        if c == root.index {
+            break
+        }
+        c = tree.nodes[ci].parent
+    }
+    .None
+}
+
+pub fn top_tab_scope(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    cur: Option<u32>,
+) -> Option<u32> {
+    if top_modal(tree, win, root) is .Some(m) {
+        return .Some(m)
+    }
+    let .Some(c0) = cur else { return .None }
+    let budget: u32 = CHAIN_CAP.to_u32()
+    top_tab_scope_walk(tree, win, root, c0, mut budget)
+}
+
+pub fn in_scope(tree: zrowui_core_tree.Tree, root: zrowui_core_wire.Handle, m: u32, idx: u32) -> bool {
+    reaches(tree, root, idx, m) || precedes(tree, m, idx)
+}

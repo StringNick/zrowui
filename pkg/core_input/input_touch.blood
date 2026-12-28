@@ -1,0 +1,530 @@
+namespace zrowui_core_input
+
+// Multi-touch tracker, raw touch event emitter, and 2-finger geometric pinch/rotate feeder
+// (`core/input_touch.zig`, input v50). Uses single-pass O(depth) `find_touch_listener`.
+
+@derive(Copy, Eq, Show)
+pub enum TouchAction {
+    Start,
+    Move,
+    End,
+    Cancel,
+}
+
+pub fn TouchAction.to_wire(a: TouchAction) -> u32 {
+    match a {
+        .Start => zrowui_core_wire.TOUCH_ACTION_START,
+        .Move => zrowui_core_wire.TOUCH_ACTION_MOVE,
+        .End => zrowui_core_wire.TOUCH_ACTION_END,
+        .Cancel => zrowui_core_wire.TOUCH_ACTION_CANCEL,
+    }
+}
+
+@derive(Copy, Show)
+pub struct RawTouch {
+    pub os_id: u64
+    pub action: TouchAction
+    pub x: f32
+    pub y: f32
+    pub force: f32
+    pub radius_x: f32
+    pub radius_y: f32
+    pub indirect: bool
+    pub modifiers: u32
+    pub timestamp_ns: u64
+    pub synth_pointer: bool
+}
+
+pub fn RawTouch.new(os_id: u64, action: TouchAction, x: f32, y: f32, ts: u64) -> RawTouch {
+    RawTouch {
+        os_id: os_id,
+        action: action,
+        x: x,
+        y: y,
+        force: 0.0f32,
+        radius_x: 0.0f32,
+        radius_y: 0.0f32,
+        indirect: false,
+        modifiers: 0u32,
+        timestamp_ns: ts,
+        synth_pointer: false,
+    }
+}
+
+const PI_F32: f32 = 3.1415927f32
+const TWO_PI_F32: f32 = 6.2831855f32
+
+fn wrap_pi(delta: f32) -> f32 {
+    let d = delta
+    while d > PI_F32 { d -= TWO_PI_F32 }
+    while d < -PI_F32 { d += TWO_PI_F32 }
+    d
+}
+
+fn atan2_f32(y: f32, x: f32) -> f32 {
+    std.f64.atan2(y.to_f64(), x.to_f64()).to_f32()
+}
+
+pub fn find_touch_listener(
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    deepest: Option<u32>,
+) -> Option<u32> {
+    let .Some(c0) = deepest else { return .None }
+    let scope = top_modal(tree, win, root)
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = c0
+    let steps: u32 = 0u32
+    while c != none && steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        if scope is .Some(m) {
+            if !in_scope(tree, root, m, c) {
+                break
+            }
+        }
+        let ge = node_prop_get(tree, c, zrowui_abi.INPUT_PROP_GESTURE_EVENTS) ?? 0u64
+        if (ge & zrowui_core_wire.GESTURE_EVT_TOUCH.to_u64()) != 0u64 {
+            return .Some(c)
+        }
+        if c == root.index {
+            break
+        }
+        c = tree.nodes[c.to_u64()].parent
+        steps += 1u32
+    }
+    .None
+}
+
+fn direct_pair_indices(s: TouchState) -> Option<[u64; 2]> {
+    let out: [u64; 2] = [0u64, 0u64]
+    let n: u64 = 0u64
+    for i in 0u64..TOUCH_MAX_SLOTS {
+        let sl = s.slots[i]
+        if sl.active && !sl.indirect {
+            out[n] = i
+            n += 1u64
+            if n == 2u64 {
+                return .Some(out)
+            }
+        }
+    }
+    .None
+}
+
+fn emit_touch_batch(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    listener_h: zrowui_core_wire.Handle,
+    action: TouchAction,
+    changed_mask: u16,
+    ts: u64,
+) {
+    let .Some(li) = st.live_index(tree, win, listener_h) else { return }
+    let ge = node_prop_get(tree, li, zrowui_abi.INPUT_PROP_GESTURE_EVENTS) ?? 0u64
+    if (ge & zrowui_core_wire.GESTURE_EVT_TOUCH.to_u64()) == 0u64 {
+        return
+    }
+    let max_pts = zrowui_core_wire.TOUCH_MAX_POINTS.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity<u8>(24u64 + max_pts * 36u64)
+    for _i in 0u64..24u64 { buf.push(0u8) }
+    let count: u32 = 0u32
+    for idx in 0u64..TOUCH_MAX_SLOTS {
+        let sl = st.touch.slots[idx]
+        if !sl.active {
+            continue
+        }
+        if count.to_u64() >= max_pts {
+            break
+        }
+        let lp = match local_point_with_snap(tree, win, root, li, sl.x, sl.y, .None) {
+            .Some(p) => p,
+            .None => [sl.x, sl.y],
+        }
+        let pf: u32 = 0u32
+        if (changed_mask & (1u16 << idx.to_u16())) != 0u16 {
+            pf = pf | zrowui_core_wire.TOUCH_POINT_CHANGED
+        }
+        if sl.listener.generation != 0u32 && sl.listener.index == li && sl.listener.generation == listener_h.generation {
+            pf = pf | zrowui_core_wire.TOUCH_POINT_TARGET
+        }
+        if sl.indirect {
+            pf = pf | zrowui_core_wire.TOUCH_POINT_INDIRECT
+        }
+        let base = buf.len()
+        for _j in 0u64..36u64 { buf.push(0u8) }
+        let s = buf.slice_mut(base, base + 36u64)
+        put_u32_le(mut s, 0u64, sl.stable_id)
+        put_f32_le(mut s, 4u64, lp[0])
+        put_f32_le(mut s, 8u64, lp[1])
+        put_f32_le(mut s, 12u64, sl.x)
+        put_f32_le(mut s, 16u64, sl.y)
+        put_f32_le(mut s, 20u64, sl.force)
+        put_f32_le(mut s, 24u64, sl.radius_x)
+        put_f32_le(mut s, 28u64, sl.radius_y)
+        put_u32_le(mut s, 32u64, pf)
+        count += 1u32
+    }
+    if count == 0u32 {
+        return
+    }
+    let hs = buf.slice_mut(0u64, 24u64)
+    put_u32_le(mut hs, 0u64, listener_h.index)
+    put_u32_le(mut hs, 4u64, listener_h.generation)
+    put_u32_le(mut hs, 8u64, action.to_wire())
+    put_u32_le(mut hs, 12u64, count)
+    put_u32_le(mut hs, 16u64, (ts & 0xFFFF_FFFFu64).to_u32())
+    put_u32_le(mut hs, 20u64, (ts >> 32u64).to_u32())
+    let _ = emit_critical_accepted(mut st, EVT_TOUCH, buf.view_of())
+}
+
+fn touch_cancel_mask(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    selected: u16,
+    preserve_synthesis: u32,
+    modifiers: u32,
+    ts_in: u64,
+) {
+    let ts = st.ts_of(ts_in)
+    let mask: u16 = 0u16
+    let listeners: [zrowui_core_wire.Handle; 8] = [zrowui_core_wire.Handle.null(); 8]
+    let n_listeners: u64 = 0u64
+    let cancels_pair = false
+    for idx in 0u64..TOUCH_MAX_SLOTS {
+        let bit = 1u16 << idx.to_u16()
+        let sl = st.touch.slots[idx]
+        if !sl.active || (selected & bit) == 0u16 {
+            continue
+        }
+        mask = mask | bit
+        if sl.stable_id == st.touch.two_finger_ids[0] || sl.stable_id == st.touch.two_finger_ids[1] {
+            cancels_pair = true
+        }
+        if sl.listener.generation != 0u32 {
+            let seen = false
+            for j in 0u64..n_listeners {
+                if listeners[j] == sl.listener {
+                    seen = true
+                    break
+                }
+            }
+            if !seen && n_listeners < TOUCH_MAX_SLOTS {
+                listeners[n_listeners] = sl.listener
+                n_listeners += 1u64
+            }
+        }
+    }
+    for j in 0u64..n_listeners {
+        emit_touch_batch(mut st, tree, win, root, listeners[j], .Cancel, mask, ts)
+    }
+    if st.touch.two_finger_active && cancels_pair {
+        gesture_touch_end(mut st, tree, win, true, st.touch.last_mx, st.touch.last_my, modifiers, ts)
+        st.touch.two_finger_active = false
+    }
+    for idx in 0u64..TOUCH_MAX_SLOTS {
+        let bit = 1u16 << idx.to_u16()
+        if (mask & bit) == 0u16 {
+            continue
+        }
+        if st.touch.slots[idx].stable_id == preserve_synthesis {
+            st.touch.slots[idx].listener = zrowui_core_wire.Handle.null()
+        } else {
+            st.touch.slots[idx].active = false
+        }
+    }
+}
+
+pub fn touch_cancel_all(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    modifiers: u32,
+    ts_in: u64,
+) {
+    let sx = st.last_x
+    let sy = st.last_y
+    let synth_id = st.touch.synth_touch_id
+    if synth_id != 0u32 {
+        if st.touch.find_stable_idx(synth_id) is .Some(si) {
+            sx = st.touch.slots[si].x
+            sy = st.touch.slots[si].y
+        }
+    }
+    touch_cancel_mask(mut st, mut tree, win, root, 0xFFFFu16, 0u32, modifiers, ts_in)
+    if synth_id != 0u32 {
+        st.touch.synth_touch_id = 0u32
+        let cr = RawInput.pointer(.Cancel, sx, sy, 0u32, modifiers, ts_in)
+        cr.cancel_scope = .PointerDevice
+        cr.pointer_type = POINTER_TYPE_TOUCH
+        abort_pointer_only(mut st, mut tree, win, root, cr)
+    }
+}
+
+pub fn touch_cancel_stable(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    contact: u32,
+    modifiers: u32,
+    ts: u64,
+) {
+    for i in 0u64..TOUCH_MAX_SLOTS {
+        let sl = st.touch.slots[i]
+        if !sl.active || sl.stable_id != contact {
+            continue
+        }
+        touch_cancel_mask(mut st, mut tree, win, root, 1u16 << i.to_u16(), 0u32, modifiers, ts)
+        if st.touch.synth_touch_id == contact {
+            st.touch.synth_touch_id = 0u32
+            let c = RawInput.pointer(.Cancel, sl.x, sl.y, 0u32, modifiers, st.ts_of(ts))
+            c.cancel_scope = .PointerButton
+            c.pointer_type = POINTER_TYPE_TOUCH
+            abort_pointer_only(mut st, mut tree, win, root, c)
+        }
+        return
+    }
+}
+
+pub fn touch_cancel_outside_scope(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    modal: u32,
+    modifiers: u32,
+    ts: u64,
+) {
+    let mask: u16 = 0u16
+    for idx in 0u64..TOUCH_MAX_SLOTS {
+        let sl = st.touch.slots[idx]
+        if !sl.active {
+            continue
+        }
+        let owner = if sl.listener.generation != 0u32 { sl.listener } else { sl.target }
+        if st.live_index(tree, win, owner) is .Some(i) {
+            if in_scope(tree, root, modal, i) {
+                continue
+            }
+        }
+        mask = mask | (1u16 << idx.to_u16())
+    }
+    if mask == 0u16 {
+        return
+    }
+    let preserve_synthesis: u32 = 0u32
+    if st.touch.synth_touch_id != 0u32 {
+        if st.live_index(tree, win, st.capture) is .Some(c) {
+            if in_scope(tree, root, modal, c) {
+                preserve_synthesis = st.touch.synth_touch_id
+            }
+        }
+        if preserve_synthesis == 0u32 {
+            for idx in 0u64..TOUCH_MAX_SLOTS {
+                if st.touch.slots[idx].stable_id == st.touch.synth_touch_id && (mask & (1u16 << idx.to_u16())) != 0u16 {
+                    let cr = RawInput.pointer(.Cancel, st.last_x, st.last_y, 0u32, modifiers, ts)
+                    cr.cancel_scope = .PointerButton
+                    cr.pointer_type = POINTER_TYPE_TOUCH
+                    abort_pointer_only(mut st, mut tree, win, root, cr)
+                    break
+                }
+            }
+        }
+    }
+    touch_cancel_mask(mut st, mut tree, win, root, mask, preserve_synthesis, modifiers, ts)
+}
+
+fn finish_synth_pointer(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    raw: RawTouch,
+    ts: u64,
+) {
+    st.touch.synth_touch_id = 0u32
+    let kind = if raw.action is .End { InputKind.ButtonUp } else { InputKind.Cancel }
+    let r = RawInput.pointer(kind, raw.x, raw.y, 0u32, raw.modifiers, ts)
+    r.cancel_scope = .PointerDevice
+    r.pointer_type = POINTER_TYPE_TOUCH
+    if !handle_accepted(mut st, mut tree, win, r) {
+        return
+    }
+    if st.held == 0u32 {
+        let ex = RawInput.pointer(.Exit, st.last_x, st.last_y, 0u32, raw.modifiers, ts)
+        ex.pointer_type = POINTER_TYPE_TOUCH
+        let _ = handle_accepted(mut st, mut tree, win, ex)
+    }
+}
+
+/// Handles one touch update (or cancel-all when `action == .Cancel && os_id == 0`).
+pub fn handle_touch(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    raw: RawTouch,
+) {
+    let ts = st.ts_of(raw.timestamp_ns)
+    if (raw.action is .Cancel) && raw.os_id == 0u64 {
+        touch_cancel_all(mut st, mut tree, win, root, raw.modifiers, ts)
+        return
+    }
+    match raw.action {
+        .Start => {
+            if st.touch.find_os(raw.os_id) is .Some(old_idx) {
+                let old_sl = st.touch.slots[old_idx]
+                let old_stable = old_sl.stable_id
+                let old_listener = old_sl.listener
+                let old_x = old_sl.x
+                let old_y = old_sl.y
+                let old_changed = 1u16 << old_idx.to_u16()
+                if old_listener.generation != 0u32 {
+                    emit_touch_batch(mut st, tree, win, root, old_listener, .Cancel, old_changed, ts)
+                }
+                if st.touch.two_finger_active
+                    && (old_stable == st.touch.two_finger_ids[0] || old_stable == st.touch.two_finger_ids[1])
+                {
+                    gesture_touch_end(mut st, tree, win, true, st.touch.last_mx, st.touch.last_my, raw.modifiers, ts)
+                    st.touch.two_finger_active = false
+                }
+                st.touch.slots[old_idx].active = false
+                if st.touch.synth_touch_id == old_stable {
+                    let cancel_raw = RawTouch.new(raw.os_id, .Cancel, old_x, old_y, ts)
+                    cancel_raw.modifiers = raw.modifiers
+                    finish_synth_pointer(mut st, mut tree, win, cancel_raw, ts)
+                }
+            }
+            let .Some(slot_idx) = st.touch.alloc_slot(raw.os_id) else { return }
+            let top = top_modal(tree, win, root)
+            let deepest = hit_scoped(tree, win, root, top, raw.x, raw.y, st.default_continuous, st.scroll_pins.view_of()).deepest
+            let listener = find_touch_listener(tree, win, root, deepest)
+            let t_h = match deepest { .Some(d) => handle_of(tree, d), .None => zrowui_core_wire.Handle.null() }
+            let l_h = match listener { .Some(l) => handle_of(tree, l), .None => zrowui_core_wire.Handle.null() }
+            let sl = st.touch.slots[slot_idx]
+            sl.target = t_h
+            sl.listener = l_h
+            sl.x = raw.x
+            sl.y = raw.y
+            sl.force = raw.force
+            sl.radius_x = raw.radius_x
+            sl.radius_y = raw.radius_y
+            sl.indirect = raw.indirect
+            st.touch.slots[slot_idx] = sl
+            let changed = 1u16 << slot_idx.to_u16()
+            if l_h.generation != 0u32 {
+                emit_touch_batch(mut st, tree, win, root, l_h, .Start, changed, ts)
+            }
+            if raw.synth_pointer && !raw.indirect && st.touch.synth_touch_id == 0u32 && !st.touch.two_finger_active {
+                let direct_n: u32 = 0u32
+                for i in 0u64..TOUCH_MAX_SLOTS {
+                    if st.touch.slots[i].active && !st.touch.slots[i].indirect { direct_n += 1u32 }
+                }
+                if direct_n == 1u32 {
+                    let dr = RawInput.pointer(.ButtonDown, raw.x, raw.y, 0u32, raw.modifiers, ts)
+                    dr.pointer_type = POINTER_TYPE_TOUCH
+                    if handle_accepted(mut st, mut tree, win, dr) {
+                        st.touch.synth_touch_id = sl.stable_id
+                        st.touch.synth_modifiers = raw.modifiers
+                    }
+                }
+            }
+            if !st.touch.two_finger_active {
+                if direct_pair_indices(st.touch) is .Some(pair) {
+                    if st.touch.synth_touch_id != 0u32 {
+                        st.touch.synth_touch_id = 0u32
+                        let cr = RawInput.pointer(.Cancel, raw.x, raw.y, 0u32, raw.modifiers, ts)
+                        cr.pointer_type = POINTER_TYPE_TOUCH
+                        abort_pointer_only(mut st, mut tree, win, root, cr)
+                    }
+                    let p0 = st.touch.slots[pair[0]]
+                    let p1 = st.touch.slots[pair[1]]
+                    let mx = (p0.x + p1.x) * 0.5f32
+                    let my = (p0.y + p1.y) * 0.5f32
+                    let dx = p1.x - p0.x
+                    let dy = p1.y - p0.y
+                    st.touch.two_finger_active = true
+                    st.touch.two_finger_ids = [p0.stable_id, p1.stable_id]
+                    st.touch.prev_dist = std.f32.max(std.f64.sqrt((dx * dx + dy * dy).to_f64()).to_f32(), 1.0f32)
+                    st.touch.prev_angle = atan2_f32(dy, dx)
+                    st.touch.last_mx = mx
+                    st.touch.last_my = my
+                    gesture_touch_begin(mut st, tree, win, mx, my, raw.modifiers, ts)
+                }
+            }
+        },
+        .Move => {
+            let .Some(slot_idx) = st.touch.find_os(raw.os_id) else { return }
+            let sl = st.touch.slots[slot_idx]
+            sl.x = raw.x
+            sl.y = raw.y
+            sl.force = raw.force
+            sl.radius_x = raw.radius_x
+            sl.radius_y = raw.radius_y
+            st.touch.slots[slot_idx] = sl
+            let changed = 1u16 << slot_idx.to_u16()
+            if sl.listener.generation != 0u32 {
+                emit_touch_batch(mut st, tree, win, root, sl.listener, .Move, changed, ts)
+            }
+            if st.touch.two_finger_active
+                && (sl.stable_id == st.touch.two_finger_ids[0] || sl.stable_id == st.touch.two_finger_ids[1])
+            {
+                let a_opt = st.touch.find_stable_idx(st.touch.two_finger_ids[0])
+                let b_opt = st.touch.find_stable_idx(st.touch.two_finger_ids[1])
+                if a_opt is .Some(ai) {
+                    if b_opt is .Some(bi) {
+                        let p0 = st.touch.slots[ai]
+                        let p1 = st.touch.slots[bi]
+                        let mx = (p0.x + p1.x) * 0.5f32
+                        let my = (p0.y + p1.y) * 0.5f32
+                        let dx = p1.x - p0.x
+                        let dy = p1.y - p0.y
+                        let dist = std.f32.max(std.f64.sqrt((dx * dx + dy * dy).to_f64()).to_f32(), 1.0f32)
+                        let angle = atan2_f32(dy, dx)
+                        let mag = (dist / st.touch.prev_dist) - 1.0f32
+                        let drot = wrap_pi(angle - st.touch.prev_angle)
+                        st.touch.prev_dist = dist
+                        st.touch.prev_angle = angle
+                        st.touch.last_mx = mx
+                        st.touch.last_my = my
+                        gesture_touch_update(mut st, tree, win, mx, my, mag, drot, raw.modifiers, ts)
+                    }
+                }
+            } else if raw.synth_pointer && st.touch.synth_touch_id == sl.stable_id {
+                let mr = RawInput.pointer(.Move, raw.x, raw.y, 0u32, raw.modifiers, ts)
+                mr.pointer_type = POINTER_TYPE_TOUCH
+                let _ = handle_accepted(mut st, mut tree, win, mr)
+            }
+        },
+        .End | .Cancel => {
+            let .Some(slot_idx) = st.touch.find_os(raw.os_id) else { return }
+            let sl = st.touch.slots[slot_idx]
+            sl.x = raw.x
+            sl.y = raw.y
+            sl.force = raw.force
+            sl.radius_x = raw.radius_x
+            sl.radius_y = raw.radius_y
+            let stable = sl.stable_id
+            let listener_h = sl.listener
+            st.touch.slots[slot_idx] = sl
+            let changed = 1u16 << slot_idx.to_u16()
+            if listener_h.generation != 0u32 {
+                emit_touch_batch(mut st, tree, win, root, listener_h, raw.action, changed, ts)
+            }
+            if st.touch.two_finger_active
+                && (stable == st.touch.two_finger_ids[0] || stable == st.touch.two_finger_ids[1])
+            {
+                gesture_touch_end(mut st, tree, win, raw.action is .Cancel, st.touch.last_mx, st.touch.last_my, raw.modifiers, ts)
+                st.touch.two_finger_active = false
+            }
+            st.touch.slots[slot_idx].active = false
+            if st.touch.synth_touch_id == stable {
+                finish_synth_pointer(mut st, mut tree, win, raw, ts)
+            }
+        },
+    }
+}

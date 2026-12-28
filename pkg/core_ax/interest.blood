@@ -1,0 +1,896 @@
+// Interest delivery registry (S2): generation-checked flat slots, per-kind dirty bitsets,
+// three intrusive FIFO queues (`first`, `update`, `ordered`), press_outside list with lazy sort,
+// window publish epochs, and thread-safe atomic counters via borrow helpers (Wave 1 rule).
+namespace zrowui_core_ax
+
+pub const INTEREST_NONE: u32 = 0xffff_ffffu32
+pub const INTEREST_KIND_COUNT: u64 = 10u64
+pub const INTEREST_AGE_WALK_CAP: u32 = 4096u32
+pub const INTEREST_MAX_WINDOWS: u64 = 64u64
+pub const INTEREST_MAX_SCOPES: u64 = 16u64
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum InterestKind {
+    Layout
+    Scroll
+    Range
+    WindowState
+    TextSelect
+    PressOutside
+    ScrollEdge
+    HoverRow
+    WindowLayout
+    GridTracks
+}
+
+pub fn interest_kind_index(k: InterestKind) -> u64 {
+    match k {
+        .Layout => 0u64
+        .Scroll => 1u64
+        .Range => 2u64
+        .WindowState => 3u64
+        .TextSelect => 4u64
+        .PressOutside => 5u64
+        .ScrollEdge => 6u64
+        .HoverRow => 7u64
+        .WindowLayout => 8u64
+        .GridTracks => 9u64
+    }
+}
+
+pub fn interest_kind_from_index(i: u64) -> Option<InterestKind> {
+    match i {
+        0u64 => .Some(.Layout)
+        1u64 => .Some(.Scroll)
+        2u64 => .Some(.Range)
+        3u64 => .Some(.WindowState)
+        4u64 => .Some(.TextSelect)
+        5u64 => .Some(.PressOutside)
+        6u64 => .Some(.ScrollEdge)
+        7u64 => .Some(.HoverRow)
+        8u64 => .Some(.WindowLayout)
+        9u64 => .Some(.GridTracks)
+        _ => .None
+    }
+}
+
+pub fn interest_bit(k: InterestKind) -> u16 {
+    1u16 << interest_kind_index(k).to_u16()
+}
+
+pub const INTEREST_COALESCED_MASK: u16 =
+    (1u16 << 0u16) | (1u16 << 1u16) | (1u16 << 2u16) | (1u16 << 6u16)
+    | (1u16 << 7u16) | (1u16 << 8u16) | (1u16 << 9u16)
+pub const INTEREST_ORDERED_MASK: u16 = (1u16 << 3u16) | (1u16 << 4u16)
+pub const INTEREST_REPORT_MASK: u16 = INTEREST_COALESCED_MASK | INTEREST_ORDERED_MASK
+
+pub const INTEREST_FLAG_QUEUED_FIRST: u8 = 1u8
+pub const INTEREST_FLAG_QUEUED_UPDATE: u8 = 2u8
+pub const INTEREST_FLAG_QUEUED_ORDERED: u8 = 4u8
+pub const INTEREST_FLAG_QUEUED_ANY: u8 = 7u8
+pub const INTEREST_FLAG_IN_TREE: u8 = 8u8
+pub const INTEREST_FLAG_DEAD: u8 = 16u8
+
+@derive(Copy, Eq, Show)
+pub enum InterestQueueId {
+    First
+    Update
+    Ordered
+}
+
+fn queue_idx(q: InterestQueueId) -> u64 {
+    match q { .First => 0u64, .Update => 1u64, .Ordered => 2u64 }
+}
+
+fn queue_flag(q: InterestQueueId) -> u8 {
+    match q {
+        .First => INTEREST_FLAG_QUEUED_FIRST
+        .Update => INTEREST_FLAG_QUEUED_UPDATE
+        .Ordered => INTEREST_FLAG_QUEUED_ORDERED
+    }
+}
+
+fn queue_mask(q: InterestQueueId) -> u16 {
+    match q {
+        .First => INTEREST_COALESCED_MASK
+        .Update => INTEREST_COALESCED_MASK
+        .Ordered => INTEREST_ORDERED_MASK
+    }
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct InterestHandle {
+    pub slot: u32
+    pub gen: u32
+}
+
+pub fn InterestHandle.null_handle() -> InterestHandle {
+    InterestHandle { slot: 0u32, gen: 0u32 }
+}
+
+@derive(Copy, Show)
+pub struct InterestSlot {
+    pub node: u32
+    pub node_gen: u32
+    pub gen: u32
+    pub kinds: u16
+    pub dirty: u16
+    pub sent: u16
+    pub flags: u8
+    pub next_first: u32
+    pub next_update: u32
+    pub next_ordered: u32
+    pub window: u32
+    pub epoch: u32
+    pub order: u32
+    pub dirty_since_pass: u32
+    pub press_pos: u32
+    pub last: [f32; 4]
+    pub now: [f32; 4]
+    pub box_last: [f32; 4]
+    pub box_now: [f32; 4]
+    pub frame_seq: u64
+}
+
+fn slot_fresh(node: u32, node_gen: u32, gen: u32) -> InterestSlot {
+    InterestSlot {
+        node: node, node_gen: node_gen, gen: gen,
+        kinds: 0u16, dirty: 0u16, sent: 0u16, flags: 0u8,
+        next_first: INTEREST_NONE, next_update: INTEREST_NONE, next_ordered: INTEREST_NONE,
+        window: INTEREST_NONE, epoch: 0u32, order: 0u32, dirty_since_pass: 0u32, press_pos: INTEREST_NONE,
+        last: [0.0f32; 4], now: [0.0f32; 4], box_last: [0.0f32; 4], box_now: [0.0f32; 4],
+        frame_seq: 0u64,
+    }
+}
+
+fn slot_next(s: InterestSlot, q: InterestQueueId) -> u32 {
+    match q { .First => s.next_first, .Update => s.next_update, .Ordered => s.next_ordered }
+}
+
+fn slot_set_next(mut s: InterestSlot, q: InterestQueueId, v: u32) -> InterestSlot {
+    match q {
+        .First => s.next_first = v
+        .Update => s.next_update = v
+        .Ordered => s.next_ordered = v
+    }
+    s
+}
+
+@derive(Copy, Show)
+struct InterestQueue {
+    head: u32
+    tail: u32
+    len: u32
+}
+
+fn InterestQueue.empty() -> InterestQueue {
+    InterestQueue { head: INTEREST_NONE, tail: INTEREST_NONE, len: 0u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct InterestServed {
+    pub slot: u32
+    pub kinds: u16
+    pub firsts: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct InterestPublished {
+    pub window: u32
+    pub epoch: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct InterestPublishStamp {
+    pub window: u32
+    pub epoch: u32
+    pub prev: u32
+}
+
+@derive(Copy, Show, Default)
+pub struct InterestStatsCounters {
+    pub compares_last_publish: u32
+    pub serialized_total: u64
+    pub firsts_total: u64
+    pub deferred_passes: u64
+}
+
+// Atomic borrow helpers (Wave 1 rule: never call atomic ops directly on `view Atomic<T>` from `Vec.get_view`).
+fn atomic_load_u32(a: std.sync.Atomic<u32>) -> u32 {
+    a.load(.Relaxed)
+}
+
+fn atomic_store_u32(a: std.sync.Atomic<u32>, v: u32) {
+    a.store(v, .Relaxed)
+}
+
+fn atomic_load_u64(a: std.sync.Atomic<u64>) -> u64 {
+    a.load(.Relaxed)
+}
+
+fn atomic_store_u64(a: std.sync.Atomic<u64>, v: u64) {
+    a.store(v, .Relaxed)
+}
+
+@overflow(wrap)
+fn atomic_inc_u32(a: std.sync.Atomic<u32>) {
+    atomic_store_u32(a, atomic_load_u32(a) + 1u32)
+}
+
+@overflow(wrap)
+fn atomic_dec_u32(a: std.sync.Atomic<u32>) {
+    atomic_store_u32(a, atomic_load_u32(a) - 1u32)
+}
+
+/// Thread-readable per-kind and per-registry statistics counters (owner thread writes).
+pub struct InterestCounts {
+    pub live: Vec<std.sync.Atomic<u32>>
+    pub high: Vec<std.sync.Atomic<u32>>
+    pub queued: Vec<std.sync.Atomic<u32>>
+    pub deferred: Vec<std.sync.Atomic<u32>>
+    pub oldest: Vec<std.sync.Atomic<u32>>
+    pub serialized_total: std.sync.Atomic<u64>
+    pub firsts_total: std.sync.Atomic<u64>
+    pub deferred_passes: std.sync.Atomic<u64>
+    pub compares_last_frame: std.sync.Atomic<u32>
+    pub press_spills: std.sync.Atomic<u32>
+    pub slots: std.sync.Atomic<u32>
+    pub pass: std.sync.Atomic<u32>
+}
+
+pub fn InterestCounts.new() -> InterestCounts {
+    let live: Vec<std.sync.Atomic<u32>> = []
+    let high: Vec<std.sync.Atomic<u32>> = []
+    let queued: Vec<std.sync.Atomic<u32>> = []
+    let deferred: Vec<std.sync.Atomic<u32>> = []
+    let oldest: Vec<std.sync.Atomic<u32>> = []
+    for _ in 0u64..INTEREST_KIND_COUNT {
+        live.push(std.sync.Atomic.new(0u32))
+        high.push(std.sync.Atomic.new(0u32))
+        queued.push(std.sync.Atomic.new(0u32))
+        deferred.push(std.sync.Atomic.new(0u32))
+        oldest.push(std.sync.Atomic.new(0u32))
+    }
+    InterestCounts {
+        live: live, high: high, queued: queued, deferred: deferred, oldest: oldest,
+        serialized_total: std.sync.Atomic.new(0u64),
+        firsts_total: std.sync.Atomic.new(0u64),
+        deferred_passes: std.sync.Atomic.new(0u64),
+        compares_last_frame: std.sync.Atomic.new(0u32),
+        press_spills: std.sync.Atomic.new(0u32),
+        slots: std.sync.Atomic.new(0u32),
+        pass: std.sync.Atomic.new(0u32),
+    }
+}
+
+@derive(Copy, Show)
+struct WindowEpoch {
+    root: u32
+    generation: u32
+    epoch: u32
+    used: u64
+    scope_n: u32
+    scope_nodes: [u32; 16]
+    scope_orders: [u32; 16]
+    fed: u64
+}
+
+fn WindowEpoch.empty() -> WindowEpoch {
+    WindowEpoch {
+        root: INTEREST_NONE, generation: 0u32, epoch: 0u32, used: 0u64,
+        scope_n: 0u32, scope_nodes: [0u32; 16], scope_orders: [0u32; 16], fed: 0u64,
+    }
+}
+
+pub struct InterestRegistry {
+    pub slots: Vec<InterestSlot>
+    pub free_head: u32
+    pub free_count: u32
+    queues: [InterestQueue; 3]
+    pub press_list: Vec<u32>
+    pub press_sorted: bool
+    pub live: u32
+    pub pass: u32
+    pub stats: InterestStatsCounters
+    pub counts: InterestCounts
+    pub publishes_seen: u64
+    pub aged: bool
+    pub probe_set: bool
+    pub published_serialized: u64
+    pub published_deferred: u64
+    windows: Vec<WindowEpoch>
+    pub publishes: u64
+    pub serial: u64
+}
+
+pub fn InterestRegistry.new() -> InterestRegistry {
+    let windows: Vec<WindowEpoch> = []
+    for _ in 0u64..INTEREST_MAX_WINDOWS {
+        windows.push(WindowEpoch.empty())
+    }
+    InterestRegistry {
+        slots: []
+        free_head: INTEREST_NONE
+        free_count: 0u32
+        queues: [InterestQueue.empty(), InterestQueue.empty(), InterestQueue.empty()]
+        press_list: []
+        press_sorted: true
+        live: 0u32
+        pass: 0u32
+        stats: InterestStatsCounters.default()
+        counts: InterestCounts.new()
+        publishes_seen: 0u64
+        aged: false
+        probe_set: false
+        published_serialized: 0u64
+        published_deferred: 0u64
+        windows: windows
+        publishes: 0u64
+        serial: 0u64
+    }
+}
+
+fn f32_rect4_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+pub fn interest_window_differs(s: InterestSlot) -> bool {
+    if (s.sent & interest_bit(.WindowLayout)) == 0u16 {
+        return true
+    }
+    !f32_rect4_eq(s.now, s.last)
+}
+
+pub fn interest_box_differs(s: InterestSlot) -> bool {
+    if (s.sent & interest_bit(.Layout)) == 0u16 {
+        return true
+    }
+    !f32_rect4_eq(s.box_now, s.box_last)
+}
+
+@overflow(wrap)
+fn wrap_next_nonzero_u32(v: u32) -> u32 {
+    let n = v + 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+@overflow(wrap)
+fn wrap_sub_u32_ir(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+@overflow(wrap)
+fn wrap_add_u64_ir(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+pub fn InterestRegistry.begin_publish(mut r: InterestRegistry, root: u32, generation: u32) -> InterestPublishStamp {
+    r.publishes += 1u64
+    let victim: u64 = 0u64
+    for i in 0u64..INTEREST_MAX_WINDOWS {
+        let w = r.windows[i]
+        if w.root == root && w.generation == generation {
+            let prev = w.epoch
+            w.used = r.publishes
+            w.scope_n = 0u32
+            w.epoch = wrap_next_nonzero_u32(w.epoch)
+            r.windows[i] = w
+            return InterestPublishStamp { window: i.to_u32(), epoch: w.epoch, prev: prev }
+        }
+        if w.used < r.windows[victim].used {
+            victim = i
+        }
+    }
+    let epoch = wrap_next_nonzero_u32(r.windows[victim].epoch)
+    let nw = WindowEpoch.empty()
+    nw.root = root
+    nw.generation = generation
+    nw.epoch = epoch
+    nw.used = r.publishes
+    r.windows[victim] = nw
+    InterestPublishStamp { window: victim.to_u32(), epoch: epoch, prev: 0u32 }
+}
+
+pub fn InterestRegistry.repeat_publish(mut r: InterestRegistry, root: u32, generation: u32) -> bool {
+    for i in 0u64..INTEREST_MAX_WINDOWS {
+        let w = r.windows[i]
+        if w.root != root || w.generation != generation || w.epoch == 0u32 {
+            continue
+        }
+        if w.fed != wrap_add_u64_ir(r.serial, 1u64) {
+            return false
+        }
+        r.publishes += 1u64
+        w.used = r.publishes
+        r.windows[i] = w
+        r.stats.compares_last_publish = 0u32
+        return true
+    }
+    false
+}
+
+pub fn InterestRegistry.mark_fed(mut r: InterestRegistry, window: u32) {
+    r.windows[window.to_u64()].fed = wrap_add_u64_ir(r.serial, 1u64)
+}
+
+pub fn interest_in_publish(s: InterestSlot, p: InterestPublished) -> bool {
+    s.window == p.window && s.epoch == p.epoch && (s.flags & INTEREST_FLAG_IN_TREE) != 0u8
+}
+
+pub fn interest_painted_above(s: InterestSlot, scope_order: u32) -> bool {
+    s.order > scope_order
+}
+
+pub fn InterestRegistry.published_stamp(r: InterestRegistry, root: u32, generation: u32) -> Option<InterestPublished> {
+    for i in 0u64..INTEREST_MAX_WINDOWS {
+        let w = r.windows[i]
+        if w.epoch != 0u32 && w.root == root && w.generation == generation {
+            return .Some(InterestPublished { window: i.to_u32(), epoch: w.epoch })
+        }
+    }
+    .None
+}
+
+pub fn InterestRegistry.note_scope(mut r: InterestRegistry, window: u32, node: u32, order: u32) {
+    let w = r.windows[window.to_u64()]
+    if w.scope_n.to_u64() < INTEREST_MAX_SCOPES {
+        let at = w.scope_n.to_u64()
+        w.scope_nodes[at] = node
+        w.scope_orders[at] = order
+        w.scope_n += 1u32
+        r.windows[window.to_u64()] = w
+    }
+}
+
+pub fn InterestRegistry.scope_order(r: InterestRegistry, window: u32, node: u32) -> Option<u32> {
+    let w = r.windows[window.to_u64()]
+    for i in 0u64..w.scope_n.to_u64() {
+        if w.scope_nodes[i] == node {
+            return .Some(w.scope_orders[i])
+        }
+    }
+    .None
+}
+
+fn reg_take_slot(mut r: InterestRegistry, node: u32, node_gen: u32) -> u32 {
+    if r.free_head != INTEREST_NONE {
+        let i = r.free_head
+        let old = r.slots[i.to_u64()]
+        r.free_head = old.next_first
+        r.free_count -= 1u32
+        r.slots[i.to_u64()] = slot_fresh(node, node_gen, old.gen)
+        return i
+    }
+    let idx = r.slots.len().to_u32()
+    r.slots.push(slot_fresh(node, node_gen, 1u32))
+    idx
+}
+
+fn reg_free_slot(mut r: InterestRegistry, i: u32) {
+    let s = r.slots[i.to_u64()]
+    s.next_first = r.free_head
+    r.slots[i.to_u64()] = s
+    r.free_head = i
+    r.free_count += 1u32
+}
+
+fn reg_count_live(mut r: InterestRegistry, k_idx: u64, added: bool) {
+    if added {
+        atomic_inc_u32(r.counts.live[k_idx])
+        let now = atomic_load_u32(r.counts.live[k_idx])
+        if now > atomic_load_u32(r.counts.high[k_idx]) {
+            atomic_store_u32(r.counts.high[k_idx], now)
+        }
+    } else {
+        atomic_dec_u32(r.counts.live[k_idx])
+    }
+}
+
+pub fn InterestRegistry.clear_dirty(mut r: InterestRegistry, i: u32, mask: u16) {
+    let gone = r.slots[i.to_u64()].dirty & mask
+    r.slots[i.to_u64()].dirty &= ~mask
+    for k in 0u64..INTEREST_KIND_COUNT {
+        if ((gone >> k.to_u16()) & 1u16) != 0u16 {
+            atomic_dec_u32(r.counts.queued[k])
+        }
+    }
+}
+
+fn reg_clear_kind(mut r: InterestRegistry, i: u32, kind: InterestKind) {
+    let b = interest_bit(kind)
+    r.clear_dirty(i, b)
+    let s = r.slots[i.to_u64()]
+    s.kinds &= ~b
+    s.sent &= ~b
+    reg_count_live(mut r, interest_kind_index(kind), false)
+    match kind {
+        .WindowLayout => {
+            s.last = [0.0f32; 4]
+            s.now = [0.0f32; 4]
+        }
+        .Layout => {
+            s.box_last = [0.0f32; 4]
+            s.box_now = [0.0f32; 4]
+        }
+        .PressOutside => {
+            let pos = s.press_pos.to_u64()
+            let last = r.press_list.len() - 1u64
+            if pos < last {
+                let moved_slot = r.press_list[last]
+                r.press_list[pos] = moved_slot
+                r.slots[moved_slot.to_u64()].press_pos = pos.to_u32()
+            }
+            let _ = r.press_list.pop() catch { NotFound => 0u32 }
+            s.press_pos = INTEREST_NONE
+            r.press_sorted = false
+        }
+        _ => {}
+    }
+    r.slots[i.to_u64()] = s
+}
+
+/// Attaches `kind` to the node's interest slot (allocating a slot if `link == INTEREST_NONE`).
+/// Returns the updated `link`.
+pub fn InterestRegistry.attach(mut r: InterestRegistry, node: u32, node_gen: u32, link_in: u32, kind: InterestKind) -> u32 {
+    r.serial = wrap_add_u64_ir(r.serial, 1u64)
+    let link = link_in
+    if link == INTEREST_NONE {
+        link = reg_take_slot(mut r, node, node_gen)
+        r.live += 1u32
+        atomic_inc_u32(r.counts.slots)
+    }
+    let b = interest_bit(kind)
+    let s = r.slots[link.to_u64()]
+    if (s.kinds & b) != 0u16 {
+        return link
+    }
+    s.kinds |= b
+    s.sent &= ~b
+    reg_count_live(mut r, interest_kind_index(kind), true)
+    if kind == .PressOutside {
+        s.press_pos = r.press_list.len().to_u32()
+        r.press_list.push(link)
+        r.press_sorted = false
+    }
+    r.slots[link.to_u64()] = s
+    link
+}
+
+fn reg_kill(mut r: InterestRegistry, i: u32) {
+    let s = r.slots[i.to_u64()]
+    s.sent = 0u16
+    s.flags = (s.flags | INTEREST_FLAG_DEAD) & ~INTEREST_FLAG_IN_TREE
+    s.gen = wrap_next_nonzero_u32(s.gen)
+    r.slots[i.to_u64()] = s
+    r.live -= 1u32
+    atomic_dec_u32(r.counts.slots)
+    if (s.flags & INTEREST_FLAG_QUEUED_ANY) == 0u8 {
+        reg_free_slot(mut r, i)
+    }
+}
+
+fn reg_drop_slot(mut r: InterestRegistry, i: u32) {
+    if (r.slots[i.to_u64()].flags & INTEREST_FLAG_DEAD) != 0u8 {
+        return
+    }
+    for k in 0u64..INTEREST_KIND_COUNT {
+        if interest_kind_from_index(k) is .Some(kind) {
+            if (r.slots[i.to_u64()].kinds & interest_bit(kind)) != 0u16 {
+                reg_clear_kind(mut r, i, kind)
+            }
+        }
+    }
+    reg_kill(mut r, i)
+}
+
+/// Removes one kind from `link`; returns `INTEREST_NONE` if the slot was killed.
+pub fn InterestRegistry.detach(mut r: InterestRegistry, link: u32, kind: InterestKind) -> u32 {
+    r.serial = wrap_add_u64_ir(r.serial, 1u64)
+    if link == INTEREST_NONE {
+        return INTEREST_NONE
+    }
+    if (r.slots[link.to_u64()].kinds & interest_bit(kind)) == 0u16 {
+        return link
+    }
+    reg_clear_kind(mut r, link, kind)
+    if r.slots[link.to_u64()].kinds == 0u16 {
+        reg_kill(mut r, link)
+        return INTEREST_NONE
+    }
+    link
+}
+
+/// Drops the slot for a released node. Always returns `INTEREST_NONE`.
+pub fn InterestRegistry.drop(mut r: InterestRegistry, link: u32) -> u32 {
+    r.serial = wrap_add_u64_ir(r.serial, 1u64)
+    if link == INTEREST_NONE {
+        return INTEREST_NONE
+    }
+    reg_drop_slot(mut r, link)
+    INTEREST_NONE
+}
+
+pub fn InterestRegistry.handle_of(r: InterestRegistry, i: u32) -> InterestHandle {
+    InterestHandle { slot: i, gen: r.slots[i.to_u64()].gen }
+}
+
+pub fn InterestRegistry.resolve_index(r: InterestRegistry, h: InterestHandle) -> Option<u32> {
+    if h.gen == 0u32 || h.slot.to_u64() >= r.slots.len() {
+        return .None
+    }
+    let s = r.slots[h.slot.to_u64()]
+    if s.gen != h.gen || (s.flags & INTEREST_FLAG_DEAD) != 0u8 {
+        return .None
+    }
+    .Some(h.slot)
+}
+
+fn reg_push(mut r: InterestRegistry, q: InterestQueueId, i: u32) {
+    let qi = queue_idx(q)
+    let s = r.slots[i.to_u64()]
+    if (s.flags & INTEREST_FLAG_QUEUED_ANY) == 0u8 {
+        s.dirty_since_pass = r.pass
+    }
+    s.flags |= queue_flag(q)
+    s = slot_set_next(mut s, q, INTEREST_NONE)
+    r.slots[i.to_u64()] = s
+    let tail = r.queues[qi].tail
+    if tail != INTEREST_NONE {
+        r.slots[tail.to_u64()] = slot_set_next(mut r.slots[tail.to_u64()], q, i)
+    } else {
+        r.queues[qi].head = i
+    }
+    r.queues[qi].tail = i
+    r.queues[qi].len += 1u32
+}
+
+fn reg_pop_head(mut r: InterestRegistry, q: InterestQueueId) {
+    let qi = queue_idx(q)
+    let i = r.queues[qi].head
+    let s = r.slots[i.to_u64()]
+    let next = slot_next(s, q)
+    r.queues[qi].head = next
+    if next == INTEREST_NONE {
+        r.queues[qi].tail = INTEREST_NONE
+    }
+    r.queues[qi].len -= 1u32
+    s = slot_set_next(mut s, q, INTEREST_NONE)
+    s.flags &= ~queue_flag(q)
+    r.slots[i.to_u64()] = s
+    if (s.flags & INTEREST_FLAG_DEAD) != 0u8 && (s.flags & INTEREST_FLAG_QUEUED_ANY) == 0u8 {
+        reg_free_slot(mut r, i)
+    }
+}
+
+/// Marks `kind` of slot `i` dirty and enqueues it (zero heap allocation).
+pub fn InterestRegistry.mark(mut r: InterestRegistry, i: u32, kind: InterestKind) -> bool {
+    let b = interest_bit(kind)
+    let s = r.slots[i.to_u64()]
+    if (s.flags & INTEREST_FLAG_DEAD) != 0u8 || (s.kinds & b) == 0u16 || (b & INTEREST_REPORT_MASK) == 0u16 {
+        return false
+    }
+    if (s.dirty & b) == 0u16 {
+        atomic_inc_u32(r.counts.queued[interest_kind_index(kind)])
+    }
+    r.slots[i.to_u64()].dirty |= b
+    if (b & INTEREST_ORDERED_MASK) != 0u16 {
+        if (s.flags & INTEREST_FLAG_QUEUED_ORDERED) == 0u8 {
+            reg_push(mut r, .Ordered, i)
+        }
+        return true
+    }
+    if (s.flags & INTEREST_FLAG_QUEUED_FIRST) != 0u8 {
+        return true
+    }
+    if (s.sent & b) == 0u16 {
+        reg_push(mut r, .First, i)
+    } else if (s.flags & INTEREST_FLAG_QUEUED_UPDATE) == 0u8 {
+        reg_push(mut r, .Update, i)
+    }
+    true
+}
+
+pub fn InterestRegistry.mark_all(mut r: InterestRegistry, i: u32) {
+    let held = r.slots[i.to_u64()].kinds & INTEREST_REPORT_MASK
+    for k in 0u64..INTEREST_KIND_COUNT {
+        if interest_kind_from_index(k) is .Some(kind) {
+            if (held & interest_bit(kind)) != 0u16 {
+                let _ = r.mark(i, kind)
+            }
+        }
+    }
+}
+
+pub fn InterestRegistry.any_queued(r: InterestRegistry) -> bool {
+    (r.queues[0].len | r.queues[1].len | r.queues[2].len) != 0u32
+}
+
+pub fn InterestRegistry.queue_len(r: InterestRegistry, q: InterestQueueId) -> u32 {
+    r.queues[queue_idx(q)].len
+}
+
+pub fn InterestRegistry.head_age(r: InterestRegistry, q: InterestQueueId) -> u32 {
+    let h = r.queues[queue_idx(q)].head
+    if h == INTEREST_NONE { 0u32 } else { wrap_sub_u32_ir(r.pass, r.slots[h.to_u64()].dirty_since_pass) }
+}
+
+/// Returns the first live actionable slot at the head of `q`, lazily dropping dead/empty entries.
+/// Caller supplies `live_flags` indexed by node index (or empty slice to skip node-liveness check).
+pub fn InterestRegistry.front(mut r: InterestRegistry, q: InterestQueueId, live_nodes: [bool]) -> u32 {
+    let qi = queue_idx(q)
+    let mask = queue_mask(q)
+    while r.queues[qi].head != INTEREST_NONE {
+        let i = r.queues[qi].head
+        let s = r.slots[i.to_u64()]
+        if (s.flags & INTEREST_FLAG_DEAD) == 0u8 && live_nodes.len() > 0u64 {
+            let alive = s.node.to_u64() < live_nodes.len() && live_nodes[s.node.to_u64()]
+            if !alive {
+                reg_drop_slot(mut r, i)
+                s = r.slots[i.to_u64()]
+            }
+        }
+        let skip = (s.flags & INTEREST_FLAG_DEAD) != 0u8
+            || (s.dirty & mask) == 0u16
+            || (q == .Update && (s.flags & INTEREST_FLAG_QUEUED_FIRST) != 0u8)
+        if !skip {
+            return i
+        }
+        reg_pop_head(mut r, q)
+    }
+    INTEREST_NONE
+}
+
+/// Generation-checked variant of `front`: `live_gens[node]` holds the node's live generation (0 = dead).
+pub fn InterestRegistry.front_gen(mut r: InterestRegistry, q: InterestQueueId, live_gens: [u32]) -> u32 {
+    let qi = queue_idx(q)
+    let mask = queue_mask(q)
+    while r.queues[qi].head != INTEREST_NONE {
+        let i = r.queues[qi].head
+        let s = r.slots[i.to_u64()]
+        if (s.flags & INTEREST_FLAG_DEAD) == 0u8 && live_gens.len() > 0u64 {
+            let alive = s.node.to_u64() < live_gens.len()
+                && live_gens[s.node.to_u64()] != 0u32
+                && live_gens[s.node.to_u64()] == s.node_gen
+            if !alive {
+                reg_drop_slot(mut r, i)
+                s = r.slots[i.to_u64()]
+            }
+        }
+        let skip = (s.flags & INTEREST_FLAG_DEAD) != 0u8
+            || (s.dirty & mask) == 0u16
+            || (q == .Update && (s.flags & INTEREST_FLAG_QUEUED_FIRST) != 0u8)
+        if !skip {
+            return i
+        }
+        reg_pop_head(mut r, q)
+    }
+    INTEREST_NONE
+}
+
+/// Pops the head slot of `q` and marks its dirty kinds for `q` clean and sent.
+pub fn InterestRegistry.serve(mut r: InterestRegistry, q: InterestQueueId) -> InterestServed {
+    let i = r.queues[queue_idx(q)].head
+    let mask = queue_mask(q)
+    let s = r.slots[i.to_u64()]
+    let kinds = s.dirty & mask
+    let firsts = kinds & ~s.sent
+    r.clear_dirty(i, kinds)
+    r.slots[i.to_u64()].sent |= kinds
+    reg_pop_head(mut r, q)
+    InterestServed { slot: i, kinds: kinds, firsts: firsts }
+}
+
+pub fn InterestRegistry.clear_queues(mut r: InterestRegistry) {
+    r.serial = wrap_add_u64_ir(r.serial, 1u64)
+    let qs: [InterestQueueId; 3] = [.First, .Update, .Ordered]
+    for qi in 0u64..3u64 {
+        let q = qs[qi]
+        while r.queues[qi].head != INTEREST_NONE {
+            let i = r.queues[qi].head
+            r.clear_dirty(i, queue_mask(q))
+            reg_pop_head(mut r, q)
+        }
+    }
+}
+
+/// Publishes deferred counts, oldest entry ages, totals, and idle probe at end of a report pass.
+pub fn InterestRegistry.pass_end(mut r: InterestRegistry, deferred: bool) {
+    let published = r.publishes != r.publishes_seen
+    if published || r.probe_set {
+        r.publishes_seen = r.publishes
+        let compares = if published { r.stats.compares_last_publish } else { 0u32 }
+        atomic_store_u32(r.counts.compares_last_frame, compares)
+        r.probe_set = compares != 0u32
+    }
+    if r.stats.serialized_total != r.published_serialized || r.stats.deferred_passes != r.published_deferred {
+        r.published_serialized = r.stats.serialized_total
+        r.published_deferred = r.stats.deferred_passes
+        atomic_store_u64(r.counts.serialized_total, r.stats.serialized_total)
+        atomic_store_u64(r.counts.firsts_total, r.stats.firsts_total)
+        atomic_store_u64(r.counts.deferred_passes, r.stats.deferred_passes)
+    }
+    if atomic_load_u32(r.counts.pass) != r.pass {
+        atomic_store_u32(r.counts.pass, r.pass)
+    }
+    if !r.any_queued() {
+        if r.aged {
+            for k in 0u64..INTEREST_KIND_COUNT {
+                atomic_store_u32(r.counts.deferred[k], 0u32)
+                atomic_store_u32(r.counts.oldest[k], 0u32)
+            }
+            r.aged = false
+        }
+        return
+    }
+    r.aged = true
+    let ages: [u32; 10] = [0u32; 10]
+    let owed: u16 = 0u16
+    for k in 0u64..INTEREST_KIND_COUNT {
+        let n = atomic_load_u32(r.counts.queued[k])
+        atomic_store_u32(r.counts.deferred[k], if deferred { n } else { 0u32 })
+        if n != 0u32 {
+            owed |= 1u16 << k.to_u16()
+        }
+    }
+    let qs: [InterestQueueId; 3] = [.First, .Update, .Ordered]
+    for qi in 0u64..3u64 {
+        let q = qs[qi]
+        let qm = queue_mask(q)
+        let want = owed & qm
+        let i = r.queues[qi].head
+        let seen: u32 = 0u32
+        let last: u32 = 0u32
+        while i != INTEREST_NONE && want != 0u16 && seen < INTEREST_AGE_WALK_CAP {
+            let s = r.slots[i.to_u64()]
+            last = wrap_sub_u32_ir(r.pass, s.dirty_since_pass)
+            if (s.flags & INTEREST_FLAG_DEAD) == 0u8 {
+                let held = s.dirty & qm & want
+                for k in 0u64..INTEREST_KIND_COUNT {
+                    let bit = 1u16 << k.to_u16()
+                    if (held & bit) != 0u16 {
+                        if last > ages[k] {
+                            ages[k] = last
+                        }
+                        want &= ~bit
+                    }
+                }
+            }
+            i = slot_next(s, q)
+            seen += 1u32
+        }
+        if want != 0u16 && i != INTEREST_NONE {
+            for k in 0u64..INTEREST_KIND_COUNT {
+                if ((want >> k.to_u16()) & 1u16) != 0u16 {
+                    if last > ages[k] {
+                        ages[k] = last
+                    }
+                }
+            }
+        }
+    }
+    for k in 0u64..INTEREST_KIND_COUNT {
+        atomic_store_u32(r.counts.oldest[k], ages[k])
+    }
+}
+
+/// Returns `press_outside` slots sorted by ascending node index (lazy insertion sort).
+pub fn InterestRegistry.press_slots(mut r: InterestRegistry) -> [u32] {
+    if !r.press_sorted {
+        let n = r.press_list.len()
+        for i in 1u64..n {
+            let key_slot = r.press_list[i]
+            let key_node = r.slots[key_slot.to_u64()].node
+            let j = i
+            while j > 0u64 && r.slots[r.press_list[j - 1u64].to_u64()].node > key_node {
+                r.press_list[j] = r.press_list[j - 1u64]
+                j -= 1u64
+            }
+            r.press_list[j] = key_slot
+        }
+        for pos in 0u64..n {
+            r.slots[r.press_list[pos].to_u64()].press_pos = pos.to_u32()
+        }
+        r.press_sorted = true
+    }
+    r.press_list.view_of()
+}

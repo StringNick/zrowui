@@ -1,0 +1,1459 @@
+// Motion graph core (owner-thread DAG of scalar/derived values, topological depth buckets,
+// diffClamp snappers, reduced-motion transitions, and lock-free atomic seqlock peek table).
+namespace zrowui_core_anim
+
+pub const MOTION_NONE: u32 = 0xffffffffu32
+pub const MOTION_MAX_VALUES: u32 = 65536u32
+pub const MOTION_MAX_RUNS: u32 = 16384u32
+pub const MOTION_MAX_PROGRAM_NODES: u32 = 4096u32
+pub const MOTION_MAX_PROGRAM_DEPTH: u32 = 16u32
+pub const MOTION_MAX_DEPTH: u64 = 16u64
+pub const MOTION_MAX_STOPS: u64 = 16u64
+pub const MOTION_MAX_LISTENED: u32 = 256u32
+pub const MOTION_NATIVE_RUN_BASE: u32 = 0x80000000u32
+pub const MOTION_SNAP_NS: u64 = 200u64 * NS_PER_MS
+
+pub const MOTION_FLAG_CHANGED: u8 = 1u8
+pub const MOTION_FLAG_TOUCHED: u8 = 2u8
+pub const MOTION_FLAG_VALUE_PENDING: u8 = 4u8
+pub const MOTION_FLAG_SOURCE: u8 = 8u8
+pub const MOTION_FLAG_COLOR: u8 = 16u8
+pub const MOTION_FLAG_QUEUED: u8 = 32u8
+pub const MOTION_FLAG_PEEK: u8 = 64u8
+
+pub const MOTION_PEEK_RECORD_BYTES: u64 = 24u64
+pub const MOTION_PEEK_FLAG_LIVE: u32 = 1u32
+pub const MOTION_PEEK_FLAG_ACTIVE: u32 = 2u32
+pub const MOTION_PEEK_MAX_COUNT: u32 = 4096u32
+pub const MOTION_PEEK_PAGE_BITS: u32 = 10u32
+pub const MOTION_PEEK_PAGE_SIZE: u64 = 1024u64
+pub const MOTION_PEEK_PAGE_MASK: u64 = 1023u64
+pub const MOTION_PEEK_MAX_PAGES: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+pub enum MotionValueKind {
+    Free
+    State
+    Interpolate
+    Math
+    Clamp
+    DiffClamp
+    Velocity
+}
+
+@derive(Copy, Eq, Show)
+pub enum MotionMathOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+}
+
+@derive(Copy, Eq, Show)
+pub enum MotionExtrapolate {
+    Extend
+    Clamp
+    Identity
+}
+
+@derive(Copy, Eq, Show)
+pub enum MotionOffsetMode {
+    Set
+    Flatten
+    Extract
+}
+
+pub fn motion_math_op_from_u32(v: u32) -> Option<MotionMathOp> {
+    match v {
+        0u32 => .Some(.Add)
+        1u32 => .Some(.Sub)
+        2u32 => .Some(.Mul)
+        3u32 => .Some(.Div)
+        4u32 => .Some(.Mod)
+        _ => .None
+    }
+}
+
+pub fn motion_extrap_from_u8(v: u8) -> Option<MotionExtrapolate> {
+    match v {
+        0u8 => .Some(.Extend)
+        1u8 => .Some(.Clamp)
+        2u8 => .Some(.Identity)
+        _ => .None
+    }
+}
+
+@derive(Copy, Show)
+pub struct MotionOperand {
+    pub value: Option<Handle> = .None
+    pub constant: f64 = 0.0f64
+}
+
+pub fn motion_operand_const(c: f64) -> MotionOperand {
+    MotionOperand { value: .None, constant: c }
+}
+
+pub fn motion_operand_val(h: Handle) -> MotionOperand {
+    MotionOperand { value: .Some(h), constant: 0.0f64 }
+}
+
+/// SoA-friendly value slot columns matching `core/motion/graph.zig`.
+@derive(Copy, Show)
+pub struct MotionValueSlot {
+    pub kind: MotionValueKind
+    pub flags: u8
+    pub depth: u8
+    pub generation: u32
+    pub cur: f64
+    pub vel: f64
+    pub offset: f64
+    pub color: u32
+    pub changed: u64
+    pub driver_run: u32
+    pub driver_leaf: u32
+    pub bind_head: u32
+    pub deps_head: u32
+    pub refs_head: u32
+    pub listeners: u16
+    pub aux: u32
+    pub next_free: u32
+}
+
+pub fn motion_value_slot_new(gen: u32) -> MotionValueSlot {
+    MotionValueSlot {
+        kind: .Free, flags: 0u8, depth: 0u8, generation: gen
+        cur: 0.0f64, vel: 0.0f64, offset: 0.0f64, color: 0u32, changed: 0u64
+        driver_run: MOTION_NONE, driver_leaf: MOTION_NONE
+        bind_head: MOTION_NONE, deps_head: MOTION_NONE, refs_head: MOTION_NONE
+        listeners: 0u16, aux: MOTION_NONE, next_free: MOTION_NONE
+    }
+}
+
+@derive(Copy, Show)
+pub struct MotionDerived {
+    pub input: Handle
+    pub a: MotionOperand
+    pub b: MotionOperand
+    pub op: MotionMathOp
+    pub n: u8
+    pub left: MotionExtrapolate
+    pub right: MotionExtrapolate
+    pub is_color: bool
+    pub ease: MotionEasing
+    pub sample_count: u8
+    pub samples: [f32; 64]
+    pub in_stops: [f64; 16]
+    pub out_stops: [f32; 16]
+    pub colors: [u32; 16]
+    pub min_v: f64
+    pub max_v: f64
+    pub snap: bool
+    pub last_in: f64
+    pub own: f64
+    pub was_active: bool
+    pub snapping: bool
+    pub snap_from: f64
+    pub snap_to: f64
+    pub snap_start: u64
+    pub next_free: u32
+}
+
+pub fn motion_derived_new() -> MotionDerived {
+    MotionDerived {
+        input: Handle { index: 0u32, generation: 0u32 }
+        a: motion_operand_const(0.0f64)
+        b: motion_operand_const(0.0f64)
+        op: .Add
+        n: 0u8
+        left: .Extend
+        right: .Extend
+        is_color: false
+        ease: motion_easing_linear()
+        sample_count: 0u8
+        samples: [0.0f32; 64]
+        in_stops: [0.0f64; 16]
+        out_stops: [0.0f32; 16]
+        colors: [0u32; 16]
+        min_v: 0.0f64
+        max_v: 0.0f64
+        snap: false
+        last_in: 0.0f64
+        own: 0.0f64
+        was_active: false
+        snapping: false
+        snap_from: 0.0f64
+        snap_to: 0.0f64
+        snap_start: 0u64
+        next_free: MOTION_NONE
+    }
+}
+
+@derive(Copy, Show)
+pub struct MotionEdge {
+    pub to: u32
+    pub next: u32
+}
+
+@derive(Copy, Show)
+pub struct MotionRef {
+    pub run: u32
+    pub next: u32
+}
+
+@derive(Copy, Show)
+pub struct MotionEnd {
+    pub run: u32
+    pub finished: bool
+    pub value: f64
+    pub velocity: f64
+}
+
+@derive(Copy, Show)
+pub struct MotionRead {
+    pub request: u32
+    pub ok: bool
+    pub value: f64
+    pub velocity: f64
+}
+
+@derive(Copy, Show)
+pub struct MotionSample {
+    pub value: f64
+    pub velocity: f64
+    pub color: u32
+    pub is_color: bool
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct MotionStats {
+    pub values: u32 = 0u32
+    pub drivers: u32 = 0u32
+    pub programs: u32 = 0u32
+    pub ticks: u64 = 0u64
+    pub evaluations: u64 = 0u64
+    pub changed: u64 = 0u64
+    pub layout_tracks: u32 = 0u32
+    pub layout_frames: u64 = 0u64
+    pub refused: u64 = 0u64
+    pub listened: u32 = 0u32
+}
+
+@derive(Copy, Show)
+pub struct ActiveTiming {
+    pub run: u32
+    pub node: u32
+    pub vi: u32
+    pub origin_ns: u64
+    pub end_ns: u64
+    pub hold: f64
+    pub from: f64
+    pub span: f64
+    pub inv_dur: f64
+    pub inv_dur_s: f64
+    pub easing: MotionEasing
+}
+
+@derive(Copy, Show)
+pub struct ActiveSpring {
+    pub run: u32
+    pub node: u32
+    pub vi: u32
+    pub origin_ns: u64
+    pub end_ns: u64
+    pub hold: f64
+    pub spring: SpringDriver
+}
+
+/// Lock-free chunked seqlock snapshot page using Blood `std.sync.Atomic` columns.
+pub struct PeekPage {
+    pub seq: Vec<std.sync.Atomic<u64>>
+    pub generation: Vec<std.sync.Atomic<u32>>
+    pub flags: Vec<std.sync.Atomic<u32>>
+    pub value: Vec<std.sync.Atomic<u64>>
+    pub vel: Vec<std.sync.Atomic<u64>>
+}
+
+pub fn peek_page_new() -> PeekPage {
+    PeekPage {
+        seq: Vec.zeroed_atomic_u64(MOTION_PEEK_PAGE_SIZE)
+        generation: Vec.zeroed_atomic_u32(MOTION_PEEK_PAGE_SIZE)
+        flags: Vec.zeroed_atomic_u32(MOTION_PEEK_PAGE_SIZE)
+        value: Vec.zeroed_atomic_u64(MOTION_PEEK_PAGE_SIZE)
+        vel: Vec.zeroed_atomic_u64(MOTION_PEEK_PAGE_SIZE)
+    }
+}
+
+@derive(Copy, Show, Default)
+pub struct PeekRecord {
+    pub value: f64 = 0.0f64
+    pub velocity: f64 = 0.0f64
+    pub flags: u32 = 0u32
+    pub reserved: u32 = 0u32
+}
+
+pub struct PeekTable {
+    pub pages: Vec<PeekPage>
+    pub page_slots: Vec<std.sync.Atomic<u32>>
+}
+
+pub fn peek_table_new() -> PeekTable {
+    PeekTable {
+        pages: Vec.with_capacity<PeekPage>(MOTION_PEEK_MAX_PAGES)
+        page_slots: Vec.zeroed_atomic_u32(MOTION_PEEK_MAX_PAGES)
+    }
+}
+
+fn cell_u64_load(a: std.sync.Atomic<u64>, order: std.sync.Ordering) -> u64 { std.sync.Atomic.load(a, order) }
+fn cell_u64_store(a: std.sync.Atomic<u64>, val: u64, order: std.sync.Ordering) { std.sync.Atomic.store(a, val, order) }
+fn cell_u32_load(a: std.sync.Atomic<u32>, order: std.sync.Ordering) -> u32 { std.sync.Atomic.load(a, order) }
+fn cell_u32_store(a: std.sync.Atomic<u32>, val: u32, order: std.sync.Ordering) { std.sync.Atomic.store(a, val, order) }
+
+fn atomic_u64_load_at(v: Vec<std.sync.Atomic<u64>>, slot: u64, order: std.sync.Ordering) -> u64 {
+    match v.get_view(slot) {
+        .Some(cell) => cell_u64_load(cell, order)
+        .None => 0u64
+    }
+}
+
+fn atomic_u64_store_at(v: Vec<std.sync.Atomic<u64>>, slot: u64, val: u64, order: std.sync.Ordering) {
+    match v.get_view(slot) {
+        .Some(cell) => cell_u64_store(cell, val, order)
+        .None => {}
+    }
+}
+
+fn atomic_u32_load_at(v: Vec<std.sync.Atomic<u32>>, slot: u64, order: std.sync.Ordering) -> u32 {
+    match v.get_view(slot) {
+        .Some(cell) => cell_u32_load(cell, order)
+        .None => 0u32
+    }
+}
+
+fn atomic_u32_store_at(v: Vec<std.sync.Atomic<u32>>, slot: u64, val: u32, order: std.sync.Ordering) {
+    match v.get_view(slot) {
+        .Some(cell) => cell_u32_store(cell, val, order)
+        .None => {}
+    }
+}
+
+@overflow(wrap)
+fn peek_page_write(p: PeekPage, slot: u64, gen: u32, flags: u32, value: f64, vel: f64) {
+    let cur = atomic_u64_load_at(p.seq, slot, .Relaxed)
+    atomic_u64_store_at(p.seq, slot, cur + 1u64, .SeqCst)
+    atomic_u32_store_at(p.generation, slot, gen, .Relaxed)
+    atomic_u32_store_at(p.flags, slot, flags, .Relaxed)
+    atomic_u64_store_at(p.value, slot, std.f64.to_bits(value), .Relaxed)
+    atomic_u64_store_at(p.vel, slot, std.f64.to_bits(vel), .Relaxed)
+    atomic_u64_store_at(p.seq, slot, cur + 2u64, .Release)
+}
+
+fn peek_page_read(p: PeekPage, slot: u64, gen: u32) -> PeekRecord {
+    for _ in 0u32..64u32 {
+        let s1 = atomic_u64_load_at(p.seq, slot, .Acquire)
+        if (s1 & 1u64) != 0u64 {
+            continue
+        }
+        let g = atomic_u32_load_at(p.generation, slot, .Relaxed)
+        let f = atomic_u32_load_at(p.flags, slot, .Relaxed)
+        let val_bits = atomic_u64_load_at(p.value, slot, .Relaxed)
+        let vel_bits = atomic_u64_load_at(p.vel, slot, .Relaxed)
+        let s2 = atomic_u64_load_at(p.seq, slot, .SeqCst)
+        if s1 == s2 {
+            if g != gen || (f & MOTION_PEEK_FLAG_LIVE) == 0u32 {
+                return PeekRecord { value: 0.0f64, velocity: 0.0f64, flags: 0u32, reserved: 0u32 }
+            }
+            return PeekRecord {
+                value: std.f64.from_bits(val_bits)
+                velocity: std.f64.from_bits(vel_bits)
+                flags: f
+                reserved: 0u32
+            }
+        }
+    }
+    PeekRecord { value: 0.0f64, velocity: 0.0f64, flags: 0u32, reserved: 0u32 }
+}
+
+@overflow(wrap)
+pub fn peek_table_write_slot(mut t: PeekTable, index: u32, gen: u32, flags: u32, value: f64, vel: f64) {
+    let page_idx = (index >> MOTION_PEEK_PAGE_BITS).to_u64()
+    if page_idx >= MOTION_PEEK_MAX_PAGES {
+        return
+    }
+    let pid_plus1 = atomic_u32_load_at(t.page_slots, page_idx, .Acquire)
+    if pid_plus1 == 0u32 {
+        if t.pages.len() >= MOTION_PEEK_MAX_PAGES {
+            return
+        }
+        let pid = t.pages.len().to_u32()
+        t.pages.push(peek_page_new())
+        pid_plus1 = pid + 1u32
+        atomic_u32_store_at(t.page_slots, page_idx, pid_plus1, .Release)
+    }
+    let slot = index.to_u64() & MOTION_PEEK_PAGE_MASK
+    match t.pages.get_view((pid_plus1 - 1u32).to_u64()) {
+        .Some(p) => peek_page_write(p, slot, gen, flags, value, vel)
+        .None => {}
+    }
+}
+
+pub fn peek_table_read_slot(t: PeekTable, index: u32, gen: u32) -> PeekRecord {
+    if gen == 0u32 || index >= MOTION_MAX_VALUES {
+        return PeekRecord { value: 0.0f64, velocity: 0.0f64, flags: 0u32, reserved: 0u32 }
+    }
+    let page_idx = (index >> MOTION_PEEK_PAGE_BITS).to_u64()
+    let pid_plus1 = atomic_u32_load_at(t.page_slots, page_idx, .Acquire)
+    if pid_plus1 == 0u32 {
+        return PeekRecord { value: 0.0f64, velocity: 0.0f64, flags: 0u32, reserved: 0u32 }
+    }
+    let slot = index.to_u64() & MOTION_PEEK_PAGE_MASK
+    match t.pages.get_view((pid_plus1 - 1u32).to_u64()) {
+        .Some(p) => peek_page_read(p, slot, gen)
+        .None => PeekRecord { value: 0.0f64, velocity: 0.0f64, flags: 0u32, reserved: 0u32 }
+    }
+}
+
+pub fn peek_table_into(t: PeekTable, handles: [u8], count: u32, mut out: [u8]) fails { AnimError } {
+    if count > MOTION_PEEK_MAX_COUNT {
+        fail .TooLarge
+    }
+    let need_in = count.to_u64() * 8u64
+    let need_out = count.to_u64() * MOTION_PEEK_RECORD_BYTES
+    if handles.len() < need_in || out.len() < need_out {
+        fail .Malformed
+    }
+    for k in 0u64..count.to_u64() {
+        let h_off = k * 8u64
+        let idx = read_u32_le(handles, h_off)
+        let gen = read_u32_le(handles, h_off + 4u64)
+        let rec = peek_table_read_slot(t, idx, gen)
+        let o_off = k * MOTION_PEEK_RECORD_BYTES
+        write_f64_le(mut out, o_off, rec.value)
+        write_f64_le(mut out, o_off + 8u64, rec.velocity)
+        write_u32_le(mut out, o_off + 16u64, rec.flags)
+        write_u32_le(mut out, o_off + 20u64, 0u32)
+    }
+}
+
+/// Complete motion graph state for one context.
+pub struct MotionGraph {
+    pub values: Vec<MotionValueSlot>
+    pub free_head: u32
+    pub live: u32
+    pub derived: Vec<MotionDerived>
+    pub derived_free: u32
+    pub edges: Vec<MotionEdge>
+    pub edges_free: u32
+    pub refs: Vec<MotionRef>
+    pub refs_free: u32
+    pub runs: Vec<MotionRun>
+    pub runs_free: u32
+    pub run_ids: Map<u32, u32>
+    pub active: Vec<u32>
+    pub order: Vec<u32>
+    pub dirty_runs: Vec<u32>
+    pub active_timings: Vec<ActiveTiming>
+    pub active_springs: Vec<ActiveSpring>
+    pub fast_all: bool
+    pub fast_min_boundary: u64
+    pub snappers: Vec<u32>
+    pub ends: Vec<MotionEnd>
+    pub reads: Vec<MotionRead>
+    pub value_events: Vec<u32>
+    pub changed_list: Vec<u32>
+    pub touched: Vec<u32>
+    pub buckets: Vec<Vec<u32>>
+    pub pending_free: Vec<u32>
+    pub listened: u32
+    pub source_count: u32
+    pub derived_live: u32
+    pub now: u64
+    pub ticked: bool
+    pub serial: u64
+    pub next_due: Option<u64>
+    pub stats: MotionStats
+    pub native_next: u32
+    pub peek: PeekTable
+    pub peek_dirty: Vec<u32>
+    pub in_tick: bool
+    pub commit_touched: bool
+    pub last_reduced: bool
+}
+
+pub fn motion_graph_new() -> MotionGraph {
+    let buckets: Vec<Vec<u32>> = Vec.with_capacity(MOTION_MAX_DEPTH + 1u64)
+    for _ in 0u64..(MOTION_MAX_DEPTH + 1u64) {
+        buckets.push(Vec.new())
+    }
+    MotionGraph {
+        values: Vec.new(), free_head: MOTION_NONE, live: 0u32
+        derived: Vec.new(), derived_free: MOTION_NONE
+        edges: Vec.new(), edges_free: MOTION_NONE
+        refs: Vec.new(), refs_free: MOTION_NONE
+        runs: Vec.new(), runs_free: MOTION_NONE
+        run_ids: Map.new()
+        active: Vec.new(), order: Vec.new(), dirty_runs: Vec.new()
+        active_timings: Vec.new(), active_springs: Vec.new()
+        fast_all: false, fast_min_boundary: 0u64
+        snappers: Vec.new(), ends: Vec.new(), reads: Vec.new()
+        value_events: Vec.new(), changed_list: Vec.new(), touched: Vec.new()
+        buckets: buckets, pending_free: Vec.new()
+        listened: 0u32, source_count: 0u32, derived_live: 0u32
+        now: 0u64, ticked: false, serial: 1u64, next_due: .None
+        stats: MotionStats {
+            values: 0u32, drivers: 0u32, programs: 0u32, ticks: 0u64
+            evaluations: 0u64, changed: 0u64, layout_tracks: 0u32
+            layout_frames: 0u64, refused: 0u64, listened: 0u32
+        }
+        native_next: MOTION_NATIVE_RUN_BASE
+        peek: peek_table_new(), peek_dirty: Vec.new()
+        in_tick: false, commit_touched: false, last_reduced: false
+    }
+}
+
+pub fn motion_graph_index_of(g: MotionGraph, h: Handle) -> Option<u32> {
+    let idx = h.index.to_u64()
+    if idx >= g.values.len() || h.generation == 0u32 {
+        return .None
+    }
+    let s = g.values[idx]
+    if s.kind == .Free || s.generation != h.generation {
+        return .None
+    }
+    .Some(h.index)
+}
+
+pub fn motion_graph_handle_of(g: MotionGraph, index: u32) -> Handle {
+    Handle { index: index, generation: g.values[index.to_u64()].generation }
+}
+
+pub fn motion_graph_value_at(g: MotionGraph, index: u32) -> f64 {
+    let s = g.values[index.to_u64()]
+    s.cur + s.offset
+}
+
+pub fn motion_graph_operand(g: MotionGraph, o: MotionOperand) -> Option<f64> {
+    let .Some(h) = o.value else { return .Some(o.constant) }
+    let .Some(i) = motion_graph_index_of(g, h) else { return .None }
+    .Some(motion_graph_value_at(g, i))
+}
+
+fn motion_graph_operand_vel(g: MotionGraph, o: MotionOperand) -> f64 {
+    let .Some(h) = o.value else { return 0.0f64 }
+    let .Some(i) = motion_graph_index_of(g, h) else { return 0.0f64 }
+    g.values[i.to_u64()].vel
+}
+
+pub fn motion_graph_next_handle(g: MotionGraph) -> Handle {
+    if g.free_head != MOTION_NONE {
+        return motion_graph_handle_of(g, g.free_head)
+    }
+    Handle { index: g.values.len().to_u32(), generation: 1u32 }
+}
+
+pub fn motion_graph_note_due(mut g: MotionGraph, at: u64) {
+    g.next_due = match g.next_due {
+        .Some(d) => .Some(if at < d { at } else { d })
+        .None => .Some(at)
+    }
+}
+
+fn motion_graph_mark_peek(mut g: MotionGraph, index: u32) {
+    let idx = index.to_u64()
+    if (g.values[idx].flags & MOTION_FLAG_PEEK) == 0u8 {
+        g.values[idx].flags = g.values[idx].flags | MOTION_FLAG_PEEK
+        g.peek_dirty.push(index)
+    }
+}
+
+pub fn motion_graph_mark_changed(mut g: MotionGraph, index: u32) {
+    let idx = index.to_u64()
+    g.values[idx].changed = g.serial
+    g.stats.changed += 1u64
+    let f = g.values[idx].flags
+    if (f & MOTION_FLAG_CHANGED) == 0u8 {
+        g.values[idx].flags = g.values[idx].flags | MOTION_FLAG_CHANGED
+        g.changed_list.push(index)
+    }
+    if (f & MOTION_FLAG_TOUCHED) == 0u8 && (!g.in_tick || g.values[idx].deps_head != MOTION_NONE) {
+        g.values[idx].flags = g.values[idx].flags | MOTION_FLAG_TOUCHED
+        g.touched.push(index)
+    }
+    if g.values[idx].listeners != 0u16 && (f & MOTION_FLAG_VALUE_PENDING) == 0u8 {
+        g.values[idx].flags = g.values[idx].flags | MOTION_FLAG_VALUE_PENDING
+        g.value_events.push(index)
+    }
+    motion_graph_mark_peek(mut g, index)
+    if !g.in_tick {
+        g.commit_touched = true
+    }
+}
+
+pub fn motion_graph_write_state(mut g: MotionGraph, index: u32, x: f64, v: f64) {
+    let idx = index.to_u64()
+    let new_vel = if std.f64.is_finite(v) { v } else { 0.0f64 }
+    let vel_changed = std.f64.to_bits(g.values[idx].vel) != std.f64.to_bits(new_vel)
+    g.values[idx].vel = new_vel
+    let val_changed = std.f64.is_finite(x) && std.f64.to_bits(g.values[idx].cur) != std.f64.to_bits(x)
+    if val_changed {
+        g.values[idx].cur = x
+    }
+    if val_changed || vel_changed {
+        motion_graph_mark_changed(mut g, index)
+    }
+}
+
+fn motion_graph_take_slot(mut g: MotionGraph) -> u32 {
+    let i = if g.free_head != MOTION_NONE {
+        let f = g.free_head
+        g.free_head = g.values[f.to_u64()].next_free
+        f
+    } else {
+        let idx = g.values.len().to_u32()
+        g.values.push(motion_value_slot_new(1u32))
+        idx
+    }
+    let gen = g.values[i.to_u64()].generation
+    g.values[i.to_u64()] = motion_value_slot_new(gen)
+    g.live += 1u32
+    g.stats.values = g.live
+    i
+}
+
+pub fn motion_graph_create_state(mut g: MotionGraph, initial: f64) -> Handle {
+    let i = motion_graph_take_slot(mut g)
+    g.values[i.to_u64()].kind = .State
+    g.values[i.to_u64()].cur = initial
+    motion_graph_mark_changed(mut g, i)
+    motion_graph_handle_of(g, i)
+}
+
+fn motion_graph_take_derived(mut g: MotionGraph) -> u32 {
+    if g.derived_free != MOTION_NONE {
+        let f = g.derived_free
+        g.derived_free = g.derived[f.to_u64()].next_free
+        return f
+    }
+    let idx = g.derived.len().to_u32()
+    g.derived.push(motion_derived_new())
+    idx
+}
+
+fn motion_graph_add_edge(mut g: MotionGraph, from: u32, to: u32) {
+    let e = if g.edges_free != MOTION_NONE {
+        let f = g.edges_free
+        g.edges_free = g.edges[f.to_u64()].next
+        f
+    } else {
+        let idx = g.edges.len().to_u32()
+        g.edges.push(MotionEdge { to: 0u32, next: MOTION_NONE })
+        idx
+    }
+    let head = g.values[from.to_u64()].deps_head
+    g.edges[e.to_u64()] = MotionEdge { to: to, next: head }
+    g.values[from.to_u64()].deps_head = e
+}
+
+fn motion_graph_remove_edge(mut g: MotionGraph, from: u32, to: u32) {
+    let prev = MOTION_NONE
+    let e = g.values[from.to_u64()].deps_head
+    while e != MOTION_NONE {
+        let next = g.edges[e.to_u64()].next
+        if g.edges[e.to_u64()].to == to {
+            if prev == MOTION_NONE {
+                g.values[from.to_u64()].deps_head = next
+            } else {
+                g.edges[prev.to_u64()].next = next
+            }
+            g.edges[e.to_u64()].next = g.edges_free
+            g.edges_free = e
+            return
+        }
+        prev = e
+        e = next
+    }
+}
+
+pub fn motion_graph_add_ref(mut g: MotionGraph, index: u32, run: u32) {
+    let r = if g.refs_free != MOTION_NONE {
+        let f = g.refs_free
+        g.refs_free = g.refs[f.to_u64()].next
+        f
+    } else {
+        let idx = g.refs.len().to_u32()
+        g.refs.push(MotionRef { run: 0u32, next: MOTION_NONE })
+        idx
+    }
+    let head = g.values[index.to_u64()].refs_head
+    g.refs[r.to_u64()] = MotionRef { run: run, next: head }
+    g.values[index.to_u64()].refs_head = r
+}
+
+pub fn motion_graph_remove_ref(mut g: MotionGraph, index: u32, run: u32) {
+    let prev = MOTION_NONE
+    let r = g.values[index.to_u64()].refs_head
+    while r != MOTION_NONE {
+        let next = g.refs[r.to_u64()].next
+        if g.refs[r.to_u64()].run == run {
+            if prev == MOTION_NONE {
+                g.values[index.to_u64()].refs_head = next
+            } else {
+                g.refs[prev.to_u64()].next = next
+            }
+            g.refs[r.to_u64()].next = g.refs_free
+            g.refs_free = r
+            return
+        }
+        prev = r
+        r = next
+    }
+}
+
+pub fn motion_graph_create_derived(mut g: MotionGraph, kind: MotionValueKind, d: MotionDerived) -> Handle {
+    let i = motion_graph_take_slot(mut g)
+    let aux = motion_graph_take_derived(mut g)
+    let dv = d
+    dv.next_free = MOTION_NONE
+    g.derived[aux.to_u64()] = dv
+    g.derived_live += 1u32
+    let depth: u8 = 0u8
+    let inp0: Option<Handle> = if kind == .Math { .None } else { .Some(d.input) }
+    let inputs: [Option<Handle>; 3] = [inp0, d.a.value, d.b.value]
+    for k in 0u64..3u64 {
+        if inputs[k] is .Some(h) {
+            if motion_graph_index_of(g, h) is .Some(in_idx) {
+                let d_in = g.values[in_idx.to_u64()].depth
+                if d_in > depth { depth = d_in }
+                motion_graph_add_edge(mut g, in_idx, i)
+            }
+        }
+    }
+    let idx = i.to_u64()
+    g.values[idx].kind = kind
+    g.values[idx].aux = aux
+    let next_depth = depth + 1u8
+    g.values[idx].depth = if next_depth.to_u64() < MOTION_MAX_DEPTH { next_depth } else { MOTION_MAX_DEPTH.to_u8() }
+    if kind == .Interpolate && d.is_color {
+        g.values[idx].flags = g.values[idx].flags | MOTION_FLAG_COLOR
+    }
+    if kind == .DiffClamp {
+        let x = match motion_graph_index_of(g, d.input) {
+            .Some(in_idx) => motion_graph_value_at(g, in_idx)
+            .None => 0.0f64
+        }
+        g.derived[aux.to_u64()].last_in = x
+        g.derived[aux.to_u64()].own = std.f64.clamp(x, d.min_v, d.max_v)
+        if d.snap {
+            g.snappers.push(i)
+        }
+    }
+    motion_graph_evaluate(mut g, i)
+    motion_graph_mark_changed(mut g, i)
+    motion_graph_handle_of(g, i)
+}
+
+pub fn motion_graph_is_active(g: MotionGraph, index: u32) -> bool {
+    let s = g.values[index.to_u64()]
+    if (s.flags & MOTION_FLAG_SOURCE) != 0u8 {
+        return true
+    }
+    match s.kind {
+        .Free => false
+        .State => {
+            if s.driver_run == MOTION_NONE { return false }
+            motion_program_leaf_moving(g, s.driver_run, s.driver_leaf)
+        }
+        _ => {
+            let aux = s.aux.to_u64()
+            if s.kind == .DiffClamp && g.derived[aux].snapping {
+                return true
+            }
+            let inp0: Option<Handle> = if s.kind == .Math { .None } else { .Some(g.derived[aux].input) }
+            let inputs: [Option<Handle>; 3] = [inp0, g.derived[aux].a.value, g.derived[aux].b.value]
+            for k in 0u64..3u64 {
+                if inputs[k] is .Some(h) {
+                    if motion_graph_index_of(g, h) is .Some(in_idx) {
+                        if motion_graph_is_active(g, in_idx) {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+pub fn motion_graph_source_held(g: MotionGraph, index: u32) -> bool {
+    (g.values[index.to_u64()].flags & MOTION_FLAG_SOURCE) != 0u8
+}
+
+pub fn motion_graph_publish_peek(mut g: MotionGraph) {
+    let clen = g.changed_list.len()
+    for k in 0u64..clen {
+        let idx = g.changed_list[k]
+        if idx.to_u64() >= g.values.len() { continue }
+        g.values[idx.to_u64()].flags = g.values[idx.to_u64()].flags & (0xffu8 ^ MOTION_FLAG_PEEK)
+        let s = g.values[idx.to_u64()]
+        if s.kind == .Free || s.generation == 0u32 {
+            peek_table_write_slot(mut g.peek, idx, 0u32, 0u32, 0.0f64, 0.0f64)
+            continue
+        }
+        let f = MOTION_PEEK_FLAG_LIVE | (if motion_graph_is_active(g, idx) { MOTION_PEEK_FLAG_ACTIVE } else { 0u32 })
+        peek_table_write_slot(mut g.peek, idx, s.generation, f, motion_graph_value_at(g, idx), s.vel)
+    }
+    let plen = g.peek_dirty.len()
+    for k in 0u64..plen {
+        let idx = g.peek_dirty[k]
+        if idx.to_u64() >= g.values.len() { continue }
+        g.values[idx.to_u64()].flags = g.values[idx.to_u64()].flags & (0xffu8 ^ MOTION_FLAG_PEEK)
+        let s = g.values[idx.to_u64()]
+        if s.kind == .Free || s.generation == 0u32 {
+            peek_table_write_slot(mut g.peek, idx, 0u32, 0u32, 0.0f64, 0.0f64)
+            continue
+        }
+        let f = MOTION_PEEK_FLAG_LIVE | (if motion_graph_is_active(g, idx) { MOTION_PEEK_FLAG_ACTIVE } else { 0u32 })
+        peek_table_write_slot(mut g.peek, idx, s.generation, f, motion_graph_value_at(g, idx), s.vel)
+    }
+    g.peek_dirty.clear()
+}
+
+pub fn motion_graph_interrupt_value(mut g: MotionGraph, index: u32, except: u32) {
+    let r = g.values[index.to_u64()].refs_head
+    while r != MOTION_NONE {
+        let next = g.refs[r.to_u64()].next
+        let run = g.refs[r.to_u64()].run
+        if run != except {
+            motion_program_interrupt(mut g, run, index)
+        }
+        r = next
+    }
+}
+
+pub fn motion_graph_settle(mut g: MotionGraph) {
+    while g.dirty_runs.len() > 0u64 {
+        let run = g.dirty_runs.pop() catch { NotFound => return }
+        motion_program_advance_run(mut g, run, g.now)
+    }
+}
+
+pub fn motion_graph_set_value(mut g: MotionGraph, index: u32, v: f64) {
+    motion_graph_interrupt_value(mut g, index, MOTION_NONE)
+    let idx = index.to_u64()
+    g.values[idx].cur = v
+    g.values[idx].vel = 0.0f64
+    motion_graph_mark_changed(mut g, index)
+}
+
+pub fn motion_graph_offset_value(mut g: MotionGraph, index: u32, mode: MotionOffsetMode, v: f64) {
+    let idx = index.to_u64()
+    match mode {
+        .Set => g.values[idx].offset = v
+        .Flatten => {
+            g.values[idx].cur += g.values[idx].offset
+            g.values[idx].offset = 0.0f64
+        }
+        .Extract => {
+            g.values[idx].offset += g.values[idx].cur
+            g.values[idx].cur = 0.0f64
+        }
+    }
+    motion_graph_mark_changed(mut g, index)
+}
+
+fn vec_swap_remove_u32(mut v: Vec<u32>, k: u64) {
+    let last = v.len() - 1u64
+    if k != last {
+        v[k] = v[last]
+    }
+    let _ = v.pop() catch { NotFound => 0u32 }
+}
+
+fn vec_ordered_remove_u32(mut v: Vec<u32>, k: u64) {
+    let n = v.len()
+    let i = k
+    while i + 1u64 < n {
+        v[i] = v[i + 1u64]
+        i += 1u64
+    }
+    let _ = v.pop() catch { NotFound => 0u32 }
+}
+
+@overflow(wrap)
+pub fn motion_graph_release_value(mut g: MotionGraph, index: u32) {
+    while g.values[index.to_u64()].refs_head != MOTION_NONE {
+        let head = g.values[index.to_u64()].refs_head
+        let run = g.refs[head.to_u64()].run
+        motion_program_cancel(mut g, run, false)
+    }
+    let idx = index.to_u64()
+    let s = g.values[idx]
+    if s.kind != .State && s.kind != .Free {
+        let aux = s.aux
+        let aux_u = aux.to_u64()
+        let inp0: Option<Handle> = if s.kind == .Math { .None } else { .Some(g.derived[aux_u].input) }
+        let inputs: [Option<Handle>; 3] = [inp0, g.derived[aux_u].a.value, g.derived[aux_u].b.value]
+        for k in 0u64..3u64 {
+            if inputs[k] is .Some(h) {
+                if motion_graph_index_of(g, h) is .Some(in_idx) {
+                    motion_graph_remove_edge(mut g, in_idx, index)
+                }
+            }
+        }
+        if s.kind == .DiffClamp && g.derived[aux_u].snap {
+            for k in 0u64..g.snappers.len() {
+                if g.snappers[k] == index {
+                    vec_swap_remove_u32(mut g.snappers, k)
+                    break
+                }
+            }
+        }
+        g.derived[aux.to_u64()].next_free = g.derived_free
+        g.derived_free = aux
+        g.derived_live -= 1u32
+    }
+    let e = g.values[idx].deps_head
+    while e != MOTION_NONE {
+        let next = g.edges[e.to_u64()].next
+        g.edges[e.to_u64()].next = g.edges_free
+        g.edges_free = e
+        e = next
+    }
+    g.values[idx].deps_head = MOTION_NONE
+    if (s.flags & MOTION_FLAG_SOURCE) != 0u8 { g.source_count -= 1u32 }
+    if s.listeners != 0u16 { g.listened -= 1u32 }
+    if (s.flags & MOTION_FLAG_VALUE_PENDING) != 0u8 {
+        for k in 0u64..g.value_events.len() {
+            if g.value_events[k] == index {
+                vec_ordered_remove_u32(mut g.value_events, k)
+                break
+            }
+        }
+    }
+    if (s.flags & MOTION_FLAG_CHANGED) != 0u8 {
+        for k in 0u64..g.changed_list.len() {
+            if g.changed_list[k] == index {
+                vec_swap_remove_u32(mut g.changed_list, k)
+                break
+            }
+        }
+    }
+    if (s.flags & MOTION_FLAG_TOUCHED) != 0u8 {
+        for k in 0u64..g.touched.len() {
+            if g.touched[k] == index {
+                vec_swap_remove_u32(mut g.touched, k)
+                break
+            }
+        }
+    }
+    let next_gen = s.generation + 1u32
+    g.values[idx] = motion_value_slot_new(if next_gen == 0u32 { 1u32 } else { next_gen })
+    motion_graph_mark_peek(mut g, index)
+    g.live -= 1u32
+    g.stats.values = g.live
+    g.pending_free.push(index)
+}
+
+pub fn motion_graph_finish_commit(mut g: MotionGraph) {
+    motion_graph_publish_peek(mut g)
+    for k in 0u64..g.pending_free.len() {
+        let i = g.pending_free[k]
+        g.values[i.to_u64()].next_free = g.free_head
+        g.free_head = i
+    }
+    g.pending_free.clear()
+}
+
+pub fn motion_graph_listen(mut g: MotionGraph, index: u32, on: bool) {
+    let idx = index.to_u64()
+    if on {
+        if g.values[idx].listeners == 0u16 { g.listened += 1u32 }
+        if g.values[idx].listeners < std.u16.MAX {
+            g.values[idx].listeners += 1u16
+        }
+    } else if g.values[idx].listeners != 0u16 {
+        g.values[idx].listeners -= 1u16
+        if g.values[idx].listeners == 0u16 { g.listened -= 1u32 }
+    }
+}
+
+pub fn motion_graph_set_external(mut g: MotionGraph, index: u32, value: f64, velocity: f64) {
+    let off = g.values[index.to_u64()].offset
+    motion_graph_write_state(mut g, index, value - off, velocity)
+    if !g.in_tick { motion_graph_publish_peek(mut g) }
+}
+
+pub fn motion_graph_set_source(mut g: MotionGraph, index: u32, active: bool) {
+    let idx = index.to_u64()
+    if active {
+        if (g.values[idx].flags & MOTION_FLAG_SOURCE) == 0u8 {
+            g.source_count += 1u32
+            motion_graph_interrupt_value(mut g, index, MOTION_NONE)
+            motion_graph_settle(mut g)
+            g.values[idx].flags = g.values[idx].flags | MOTION_FLAG_SOURCE
+        }
+    } else if (g.values[idx].flags & MOTION_FLAG_SOURCE) != 0u8 {
+        g.source_count -= 1u32
+        g.values[idx].flags = g.values[idx].flags & (0xffu8 ^ MOTION_FLAG_SOURCE)
+    }
+    motion_graph_mark_peek(mut g, index)
+    if !g.in_tick { motion_graph_publish_peek(mut g) }
+}
+
+pub fn motion_graph_sample(g: MotionGraph, h: Handle) -> Option<MotionSample> {
+    let .Some(i) = motion_graph_index_of(g, h) else { return .None }
+    let s = g.values[i.to_u64()]
+    .Some(MotionSample {
+        value: motion_graph_value_at(g, i)
+        velocity: s.vel
+        color: s.color
+        is_color: (s.flags & MOTION_FLAG_COLOR) != 0u8
+    })
+}
+
+pub fn motion_graph_clear_changed(mut g: MotionGraph) {
+    for k in 0u64..g.changed_list.len() {
+        let i = g.changed_list[k].to_u64()
+        g.values[i].flags = g.values[i].flags & (0xffu8 ^ MOTION_FLAG_CHANGED)
+    }
+    g.changed_list.clear()
+}
+
+pub fn motion_graph_deadline(g: MotionGraph) -> Option<u64> {
+    for k in 0u64..g.active.len() {
+        let r = g.runs[g.active[k].to_u64()]
+        if r.pending && !r.held {
+            return .Some(0u64)
+        }
+    }
+    if g.active.len() == 0u64 {
+        for k in 0u64..g.snappers.len() {
+            let idx = g.snappers[k].to_u64()
+            if g.derived[g.values[idx].aux.to_u64()].snapping {
+                return g.next_due
+            }
+        }
+        return .None
+    }
+    g.next_due
+}
+
+fn motion_find_range(d: MotionDerived, x: f64) -> u64 {
+    let i: u64 = 1u64
+    let n = d.n.to_u64()
+    while i < n - 1u64 {
+        if d.in_stops[i] >= x {
+            break
+        }
+        i += 1u64
+    }
+    i - 1u64
+}
+
+fn motion_segment(
+    x_in: f64
+    in_min: f64
+    in_max: f64
+    out_min: f64
+    out_max: f64
+    e: MotionEasing
+    stops: [f32]
+    left: MotionExtrapolate
+    right: MotionExtrapolate
+) -> (f64, f64) {
+    let x = x_in
+    if x < in_min {
+        match left {
+            .Identity => return (x, 1.0f64)
+            .Clamp => x = in_min
+            .Extend => {}
+        }
+    }
+    if x > in_max {
+        match right {
+            .Identity => return (x, 1.0f64)
+            .Clamp => x = in_max
+            .Extend => {}
+        }
+    }
+    if out_min == out_max {
+        return (out_min, 0.0f64)
+    }
+    if in_min == in_max {
+        return (if x_in <= in_min { out_min } else { out_max }, 0.0f64)
+    }
+    let u = (x - in_min) / (in_max - in_min)
+    let eased = motion_easing_apply(e, stops, u)
+    let slope = if x != x_in {
+        0.0f64
+    } else {
+        motion_easing_slope(e, stops, std.f64.clamp(u, 0.0f64, 1.0f64)) * (out_max - out_min) / (in_max - in_min)
+    }
+    (eased * (out_max - out_min) + out_min, slope)
+}
+
+pub fn motion_interpolate_number(d: MotionDerived, x: f64) -> (f64, f64) {
+    let r = motion_find_range(d, x)
+    let sl = d.samples[0u64..d.sample_count.to_u64()]
+    motion_segment(x, d.in_stops[r], d.in_stops[r + 1u64], d.out_stops[r].to_f64(), d.out_stops[r + 1u64].to_f64(), d.ease, sl, d.left, d.right)
+}
+
+pub fn motion_interpolate_color(d: MotionDerived, x: f64) -> u32 {
+    let r = motion_find_range(d, x)
+    let left = if d.left == .Identity { MotionExtrapolate.Clamp } else { d.left }
+    let right = if d.right == .Identity { MotionExtrapolate.Clamp } else { d.right }
+    let sl = d.samples[0u64..d.sample_count.to_u64()]
+    let out: u32 = 0u32
+    for ch in 0u32..4u32 {
+        let shift = ch * 8u32
+        let a = ((d.colors[r] >> shift) & 0xffu32).to_f64()
+        let b = ((d.colors[r + 1u64] >> shift) & 0xffu32).to_f64()
+        let (y, _) = motion_segment(x, d.in_stops[r], d.in_stops[r + 1u64], a, b, d.ease, sl, left, right)
+        let c = std.f64.clamp(std.f64.round(y), 0.0f64, 255.0f64).to_u32()
+        out = out | (c << shift)
+    }
+    out
+}
+
+pub fn motion_graph_evaluate(mut g: MotionGraph, i: u32) {
+    g.stats.evaluations += 1u64
+    let idx = i.to_u64()
+    let kind = g.values[idx].kind
+    let aux = g.values[idx].aux.to_u64()
+    match kind {
+        .Interpolate => {
+            let .Some(in_i) = motion_graph_index_of(g, g.derived[aux].input) else { return }
+            let x = motion_graph_value_at(g, in_i)
+            let vin = g.values[in_i.to_u64()].vel
+            if g.derived[aux].is_color {
+                let c = motion_interpolate_color(g.derived[aux], x)
+                g.values[idx].color = c
+                g.values[idx].cur = c.to_f64()
+                g.values[idx].vel = 0.0f64
+            } else {
+                let (y, dy) = motion_interpolate_number(g.derived[aux], x)
+                g.values[idx].cur = y
+                g.values[idx].vel = dy * vin
+            }
+        }
+        .Math => {
+            let .Some(a) = motion_graph_operand(g, g.derived[aux].a) else { return }
+            let .Some(b) = motion_graph_operand(g, g.derived[aux].b) else { return }
+            let va = motion_graph_operand_vel(g, g.derived[aux].a)
+            let vb = motion_graph_operand_vel(g, g.derived[aux].b)
+            let y = 0.0f64
+            let v = 0.0f64
+            match g.derived[aux].op {
+                .Add => { y = a + b; v = va + vb }
+                .Sub => { y = a - b; v = va - vb }
+                .Mul => { y = a * b; v = va * b + a * vb }
+                .Div => {
+                    if b == 0.0f64 {
+                        y = 0.0f64
+                        g.stats.refused += 1u64
+                    } else {
+                        y = a / b
+                        v = (va * b - a * vb) / (b * b)
+                    }
+                }
+                .Mod => {
+                    if b == 0.0f64 {
+                        y = 0.0f64
+                        g.stats.refused += 1u64
+                    } else {
+                        y = fmod_pos(a, b)
+                        v = va
+                    }
+                }
+            }
+            g.values[idx].cur = if std.f64.is_finite(y) { y } else { 0.0f64 }
+            g.values[idx].vel = if std.f64.is_finite(v) { v } else { 0.0f64 }
+        }
+        .Clamp => {
+            let .Some(in_i) = motion_graph_index_of(g, g.derived[aux].input) else { return }
+            let x = motion_graph_value_at(g, in_i)
+            let .Some(lo) = motion_graph_operand(g, g.derived[aux].a) else { return }
+            let .Some(hi) = motion_graph_operand(g, g.derived[aux].b) else { return }
+            let y = std.f64.max(lo, std.f64.min(hi, x))
+            g.values[idx].cur = y
+            g.values[idx].vel = if y == x { g.values[in_i.to_u64()].vel } else { 0.0f64 }
+        }
+        .DiffClamp => {
+            let .Some(in_i) = motion_graph_index_of(g, g.derived[aux].input) else { return }
+            let x = motion_graph_value_at(g, in_i)
+            let delta = x - g.derived[aux].last_in
+            g.derived[aux].last_in = x
+            if delta != 0.0f64 { g.derived[aux].snapping = false }
+            let cand = g.derived[aux].own + delta
+            let y = std.f64.clamp(cand, g.derived[aux].min_v, g.derived[aux].max_v)
+            let free = y == cand
+            g.derived[aux].own = y
+            g.values[idx].cur = y
+            g.values[idx].vel = if free { g.values[in_i.to_u64()].vel } else { 0.0f64 }
+        }
+        .Velocity => {
+            let .Some(in_i) = motion_graph_index_of(g, g.derived[aux].input) else { return }
+            g.values[idx].cur = g.values[in_i.to_u64()].vel
+            g.values[idx].vel = 0.0f64
+        }
+        _ => {}
+    }
+}
+
+fn motion_graph_queue_dependents(mut g: MotionGraph, i: u32) {
+    let e = g.values[i.to_u64()].deps_head
+    while e != MOTION_NONE {
+        let to = g.edges[e.to_u64()].to
+        let ti = to.to_u64()
+        if (g.values[ti].flags & MOTION_FLAG_QUEUED) == 0u8 {
+            g.values[ti].flags = g.values[ti].flags | MOTION_FLAG_QUEUED
+            let depth = g.values[ti].depth.to_u64()
+            g.buckets[depth].push(to)
+        }
+        e = g.edges[e.to_u64()].next
+    }
+}
+
+pub fn motion_graph_propagate(mut g: MotionGraph) {
+    for k in 0u64..g.touched.len() {
+        let i = g.touched[k].to_u64()
+        g.values[i].flags = g.values[i].flags & (0xffu8 ^ MOTION_FLAG_TOUCHED)
+    }
+    for k in 0u64..g.touched.len() {
+        motion_graph_queue_dependents(mut g, g.touched[k])
+    }
+    g.touched.clear()
+    for depth in 0u64..(MOTION_MAX_DEPTH + 1u64) {
+        let k: u64 = 0u64
+        while k < g.buckets[depth].len() {
+            let i = g.buckets[depth][k]
+            let idx = i.to_u64()
+            g.values[idx].flags = g.values[idx].flags & (0xffu8 ^ MOTION_FLAG_QUEUED)
+            let before_cur = std.f64.to_bits(g.values[idx].cur)
+            let before_vel = std.f64.to_bits(g.values[idx].vel)
+            let before_color = g.values[idx].color
+            motion_graph_evaluate(mut g, i)
+            if std.f64.to_bits(g.values[idx].cur) != before_cur
+                || std.f64.to_bits(g.values[idx].vel) != before_vel
+                || g.values[idx].color != before_color
+            {
+                motion_graph_mark_changed(mut g, i)
+                g.values[idx].flags = g.values[idx].flags & (0xffu8 ^ MOTION_FLAG_TOUCHED)
+                let _ = g.touched.pop() catch { NotFound => 0u32 }
+                motion_graph_queue_dependents(mut g, i)
+            }
+            k += 1u64
+        }
+        g.buckets[depth].clear()
+    }
+}
+
+fn motion_graph_step_snappers(mut g: MotionGraph, now: u64) {
+    for k in 0u64..g.snappers.len() {
+        let index = g.snappers[k]
+        let aux = g.values[index.to_u64()].aux.to_u64()
+        let active = match motion_graph_index_of(g, g.derived[aux].input) {
+            .Some(in_i) => motion_graph_is_active(g, in_i)
+            .None => false
+        }
+        if active {
+            g.derived[aux].snapping = false
+        } else if g.derived[aux].was_active && !g.derived[aux].snapping && g.derived[aux].own > g.derived[aux].min_v && g.derived[aux].own < g.derived[aux].max_v {
+            let own = g.derived[aux].own
+            let min_v = g.derived[aux].min_v
+            let max_v = g.derived[aux].max_v
+            g.derived[aux].snapping = true
+            g.derived[aux].snap_from = own
+            g.derived[aux].snap_to = if own - min_v < max_v - own { min_v } else { max_v }
+            g.derived[aux].snap_start = now
+        }
+        g.derived[aux].was_active = active
+        if g.derived[aux].snapping {
+            let snap_start = g.derived[aux].snap_start
+            let snap_from = g.derived[aux].snap_from
+            let snap_to = g.derived[aux].snap_to
+            let rel = sat_sub_u64(now, snap_start)
+            let done = rel >= MOTION_SNAP_NS
+            let u = if done { 1.0f32 } else { (rel.to_f64() / MOTION_SNAP_NS.to_f64()).to_f32() }
+            let next_own = if done { snap_to } else { snap_from + (snap_to - snap_from) * curve_ease(.EaseOut, u).to_f64() }
+            g.derived[aux].own = next_own
+            if done {
+                g.derived[aux].snapping = false
+            } else {
+                motion_graph_note_due(mut g, sat_add_u64(snap_start, MOTION_SNAP_NS))
+            }
+            let idx = index.to_u64()
+            if std.f64.to_bits(g.values[idx].cur) != std.f64.to_bits(next_own) {
+                g.values[idx].cur = next_own
+                g.values[idx].vel = 0.0f64
+                motion_graph_mark_changed(mut g, index)
+            }
+        }
+    }
+}
+
+pub fn motion_graph_refresh_fast_all(mut g: MotionGraph) {
+    let all = g.active.len() != 0u64
+    let min_b = std.u64.MAX
+    for k in 0u64..g.active.len() {
+        let slot = g.active[k]
+        let r = g.runs[slot.to_u64()]
+        if !r.live { continue }
+        if r.pending || r.held || !r.fast_only {
+            all = false
+            break
+        }
+        if r.boundary_ns < min_b { min_b = r.boundary_ns }
+    }
+    g.fast_all = all
+    g.fast_min_boundary = min_b
+}
+
+/// Runs once per frame clock value (or when a commit touched values/runs since `g.now`).
+pub fn motion_graph_tick(mut g: MotionGraph, now: u64) -> bool {
+    if g.ticked && (now < g.now || (now == g.now && !g.commit_touched)) {
+        return false
+    }
+    g.commit_touched = false
+    g.in_tick = true
+    g.now = now
+    g.ticked = true
+    g.serial += 1u64
+    g.stats.ticks += 1u64
+    g.next_due = .None
+    if g.fast_all && now < g.fast_min_boundary {
+        motion_program_step_all_soa(mut g, now)
+    } else {
+        g.order.clear()
+        for k in 0u64..g.active.len() {
+            g.order.push(g.active[k])
+        }
+        let has_derived = false
+        for k in 0u64..g.order.len() {
+            let run = g.order[k]
+            let r = g.runs[run.to_u64()]
+            if r.tracks_derived {
+                if r.live { has_derived = true }
+                continue
+            }
+            if r.live && !r.pending && !r.held {
+                if r.fast_only && now < r.boundary_ns {
+                    motion_program_step_run_fast(mut g, run, now)
+                } else {
+                    motion_program_advance_run(mut g, run, now)
+                }
+            }
+            if g.dirty_runs.len() != 0u64 { motion_graph_settle(mut g) }
+        }
+        for k in 0u64..g.order.len() {
+            let run = g.order[k]
+            let r = g.runs[run.to_u64()]
+            if r.tracks_derived {
+                if r.live { has_derived = true }
+                continue
+            }
+            if r.live && r.pending {
+                motion_program_start_run(mut g, run, now)
+            }
+            if g.dirty_runs.len() != 0u64 { motion_graph_settle(mut g) }
+        }
+        if has_derived {
+            if g.touched.len() != 0u64 { motion_graph_propagate(mut g) }
+            for k in 0u64..g.order.len() {
+                let run = g.order[k]
+                let r = g.runs[run.to_u64()]
+                if !r.live || !r.tracks_derived { continue }
+                if !r.pending && !r.held {
+                    motion_program_advance_run(mut g, run, now)
+                } else if r.pending {
+                    motion_program_start_run(mut g, run, now)
+                }
+                if g.dirty_runs.len() != 0u64 { motion_graph_settle(mut g) }
+            }
+        }
+        motion_graph_refresh_fast_all(mut g)
+    }
+    motion_graph_step_snappers(mut g, now)
+    if g.touched.len() != 0u64 { motion_graph_propagate(mut g) }
+    motion_graph_publish_peek(mut g)
+    g.in_tick = false
+    true
+}
+
+pub fn motion_graph_reduce_running(mut g: MotionGraph, now: u64) -> bool {
+    g.last_reduced = true
+    g.fast_all = false
+    if g.active.len() == 0u64 { return false }
+    let at = if g.ticked && now < g.now { g.now } else { now }
+    g.serial += 1u64
+    g.next_due = .None
+    g.order.clear()
+    for k in 0u64..g.active.len() {
+        g.order.push(g.active[k])
+    }
+    let has_derived = false
+    for k in 0u64..g.order.len() {
+        let slot = g.order[k]
+        let ri = slot.to_u64()
+        if !g.runs[ri].live || g.runs[ri].held || g.runs[ri].reduce_mode == .Never { continue }
+        if g.runs[ri].tracks_derived { has_derived = true; continue }
+        if g.runs[ri].pending {
+            g.runs[ri].pending = false
+            for vi in 0u64..g.runs[ri].values.len() {
+                let vs = g.runs[ri].values[vi]
+                g.runs[ri].values[vi].x = match motion_graph_index_of(g, Handle { index: vs.index, generation: vs.generation }) {
+                    .Some(i) => g.values[i.to_u64()].cur
+                    .None => 0.0f64
+                }
+            }
+        }
+        motion_program_reduce_run(mut g, slot, at)
+        motion_graph_settle(mut g)
+    }
+    if has_derived {
+        if g.touched.len() != 0u64 { motion_graph_propagate(mut g) }
+        for k in 0u64..g.order.len() {
+            let slot = g.order[k]
+            let ri = slot.to_u64()
+            if !g.runs[ri].live || g.runs[ri].held || g.runs[ri].reduce_mode == .Never || !g.runs[ri].tracks_derived { continue }
+            if g.runs[ri].pending {
+                g.runs[ri].pending = false
+                for vi in 0u64..g.runs[ri].values.len() {
+                    let vs = g.runs[ri].values[vi]
+                    g.runs[ri].values[vi].x = match motion_graph_index_of(g, Handle { index: vs.index, generation: vs.generation }) {
+                        .Some(i) => g.values[i.to_u64()].cur
+                        .None => 0.0f64
+                    }
+                }
+            }
+            motion_program_reduce_run(mut g, slot, at)
+            motion_graph_settle(mut g)
+        }
+    }
+    for k in 0u64..g.active.len() {
+        motion_program_collect_due(mut g, g.active[k])
+    }
+    for k in 0u64..g.snappers.len() {
+        let idx = g.snappers[k].to_u64()
+        let d = g.derived[g.values[idx].aux.to_u64()]
+        if d.snapping { motion_graph_note_due(mut g, sat_add_u64(d.snap_start, MOTION_SNAP_NS)) }
+    }
+    if g.touched.len() != 0u64 { motion_graph_propagate(mut g) }
+    motion_graph_publish_peek(mut g)
+    g.ends.len() != 0u64 || g.value_events.len() != 0u64 || g.changed_list.len() != 0u64
+}
+
+pub fn motion_graph_stats_snapshot(g: MotionGraph, refused_ops: u64) -> MotionStats {
+    MotionStats {
+        values: g.live
+        drivers: g.stats.drivers
+        programs: g.stats.programs
+        ticks: g.stats.ticks
+        evaluations: g.stats.evaluations
+        changed: g.stats.changed
+        layout_tracks: g.stats.layout_tracks
+        layout_frames: g.stats.layout_frames
+        refused: refused_ops
+        listened: g.listened
+    }
+}

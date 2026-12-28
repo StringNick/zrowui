@@ -1,0 +1,593 @@
+namespace zrowui_services
+
+// WebView v1 policy matcher, URL/origin parser, and create/rules/headers decoder
+// (`services/webview.zig` lines 62-270 and 1440-1610).
+
+@derive(Copy, Eq, Show)
+pub enum WebViewError {
+    InvalidArg,
+    TooLarge,
+    Limit,
+    StaleHandle,
+    Unavailable,
+    PlatformFailed,
+    OutOfMemory,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NavDecision {
+    Allow,
+    BlockHost,
+    BlockScheme,
+    BlockNavigation,
+    BlockPopup,
+    BlockExternalOpened,
+}
+
+pub struct HeaderPair {
+    pub name: Vec<u8>
+    pub value: Vec<u8>
+}
+
+pub struct WebViewCreateConfig {
+    pub header: WebViewCreateHeader
+    pub source: Vec<u8>
+    pub base_url: Vec<u8>
+    pub headers: Vec<HeaderPair>
+    pub user_agent: Vec<u8>
+    pub profile_name: Vec<u8>
+    pub script_after: Vec<u8>
+    pub script_before: Vec<u8>
+    pub hosts: Vec<Vec<u8>>
+    pub bridge_origins: Vec<Vec<u8>>
+}
+
+pub struct ParsedUrl {
+    pub scheme: Vec<u8>
+    pub host: Vec<u8>
+    pub port: Option<u16>
+    pub path: Vec<u8>
+}
+
+fn wv_parse_port(s: [u8]) -> Option<u16> {
+    if s.is_empty() || s.len() > 5u64 { return .None }
+    let val: u32 = 0u32
+    for i in 0u64..s.len() {
+        let c = s[i]
+        if !sw_is_ascii_digit(c) { return .None }
+        val = val * 10u32 + (c - 48u8).to_u32()
+    }
+    if val > 65535u32 { return .None }
+    .Some(val.to_u16())
+}
+
+fn wv_is_ascii_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+}
+
+fn wv_trim_ws(b: [u8]) -> [u8] {
+    let lo: u64 = 0u64
+    let hi: u64 = b.len()
+    while lo < hi && wv_is_ascii_ws(b[lo]) { lo += 1u64 }
+    while hi > lo && wv_is_ascii_ws(b[hi - 1u64]) { hi -= 1u64 }
+    b[lo..hi]
+}
+
+fn wv_trim_trailing_dots(b: [u8]) -> [u8] {
+    let hi: u64 = b.len()
+    while hi > 0u64 && b[hi - 1u64] == 46u8 { hi -= 1u64 }
+    b[0u64..hi]
+}
+
+fn wv_authority_slice(raw: [u8]) -> Option<[u8]> {
+    let colon: u64 = std.u64.MAX
+    for i in 0u64..raw.len() {
+        if raw[i] == 58u8 { colon = i; break () }
+    }
+    if colon == std.u64.MAX || colon == 0u64 { return .None }
+    let rest = raw[(colon + 1u64)..raw.len()]
+    if !sw_starts_with_ci_str(rest, "//") { return .None }
+    let after = rest[2u64..rest.len()]
+    let auth_end = after.len()
+    for i in 0u64..after.len() {
+        let c = after[i]
+        if c == 47u8 || c == 63u8 || c == 35u8 || c == 92u8 {
+            auth_end = i
+            break ()
+        }
+    }
+    .Some(after[0u64..auth_end])
+}
+
+fn wv_authority_has_userinfo(raw: [u8]) -> bool {
+    let .Some(auth) = wv_authority_slice(raw) else { return false }
+    for i in 0u64..auth.len() {
+        if auth[i] == 64u8 { return true }
+    }
+    false
+}
+
+/// Parses a URL for policy matching. Rejects backslashes/whitespace anywhere in authority
+/// (before userinfo parsing) and requires `//` with a non-empty host for `http`/`https`/`app`.
+pub fn wv_parse_url(raw: [u8]) -> Option<ParsedUrl> {
+    if raw.is_empty() || raw.len() > WEBVIEW_MAX_URI_BYTES { return .None }
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c == 0u8 || c < 0x20u8 || c == 0x7Fu8 { return .None }
+    }
+    let colon: u64 = std.u64.MAX
+    for i in 0u64..raw.len() {
+        if raw[i] == 58u8 { colon = i; break () }
+    }
+    if colon == std.u64.MAX || colon == 0u64 { return .None }
+    let scheme = raw[0u64..colon]
+    for i in 0u64..scheme.len() {
+        let c = scheme[i]
+        if !(sw_is_ascii_alnum(c) || c == 43u8 || c == 45u8 || c == 46u8) { return .None }
+    }
+    let rest = raw[(colon + 1u64)..raw.len()]
+    if sw_eq_ascii_ci_str(scheme, "about") || sw_eq_ascii_ci_str(scheme, "data") || sw_eq_ascii_ci_str(scheme, "blob") {
+        return .Some(ParsedUrl { scheme: sw_copy_vec(scheme), host: [], port: .None, path: sw_copy_vec(rest) })
+    }
+    if !sw_starts_with_ci_str(rest, "//") {
+        if sw_eq_ascii_ci_str(scheme, "http") || sw_eq_ascii_ci_str(scheme, "https") || sw_eq_ascii_ci_str(scheme, "app") {
+            return .None
+        }
+        return .Some(ParsedUrl { scheme: sw_copy_vec(scheme), host: [], port: .None, path: sw_copy_vec(rest) })
+    }
+    let after = rest[2u64..rest.len()]
+    let auth_end = after.len()
+    for i in 0u64..after.len() {
+        let c = after[i]
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            auth_end = i
+            break ()
+        }
+    }
+    let authority = after[0u64..auth_end]
+    let path = after[auth_end..after.len()]
+    // Reject backslashes and ASCII whitespace across the entire authority before inspecting userinfo `@`.
+    for i in 0u64..authority.len() {
+        if wv_is_ascii_ws(authority[i]) || authority[i] == 92u8 { return .None }
+    }
+    let at_pos: u64 = std.u64.MAX
+    for i in 0u64..authority.len() {
+        if authority[i] == 64u8 { at_pos = i }
+    }
+    if at_pos != std.u64.MAX {
+        authority = authority[(at_pos + 1u64)..authority.len()]
+    }
+    if authority.is_empty() {
+        return .None
+    }
+    let host = authority
+    let port: Option<u16> = .None
+    if authority[0] == 91u8 {
+        let close_pos: u64 = std.u64.MAX
+        for i in 1u64..authority.len() {
+            if authority[i] == 93u8 { close_pos = i; break () }
+        }
+        if close_pos == std.u64.MAX { return .None }
+        host = authority[1u64..close_pos]
+        if close_pos + 1u64 < authority.len() {
+            if authority[close_pos + 1u64] != 58u8 { return .None }
+            let .Some(p) = wv_parse_port(authority[(close_pos + 2u64)..authority.len()]) else { return .None }
+            port = .Some(p)
+        }
+    } else {
+        let colon_pos: u64 = std.u64.MAX
+        for i in 0u64..authority.len() {
+            if authority[i] == 58u8 { colon_pos = i }
+        }
+        if colon_pos != std.u64.MAX {
+            host = authority[0u64..colon_pos]
+            let .Some(p) = wv_parse_port(authority[(colon_pos + 1u64)..authority.len()]) else { return .None }
+            port = .Some(p)
+        }
+    }
+    host = wv_trim_trailing_dots(host)
+    if host.is_empty() { return .None }
+    for i in 0u64..host.len() {
+        if wv_is_ascii_ws(host[i]) || host[i] == 92u8 { return .None }
+    }
+    .Some(ParsedUrl { scheme: sw_copy_vec(scheme), host: sw_copy_vec(host), port: port, path: sw_copy_vec(path) })
+}
+
+fn wv_effective_port(u: ParsedUrl) -> Option<u16> {
+    if u.port is .Some(p) { return .Some(p) }
+    if sw_eq_ascii_ci_str(u.scheme.view_of(), "https") { return .Some(443u16) }
+    if sw_eq_ascii_ci_str(u.scheme.view_of(), "http") { return .Some(80u16) }
+    .None
+}
+
+pub fn wv_origin_of_url(raw: [u8]) -> Option<Vec<u8>> {
+    if sw_eq_ascii_ci_str(raw, "null") && raw.len() == 4u64 && raw[0] == 110u8 {
+        return .Some(sw_copy_vec(raw))
+    }
+    let .Some(u) = wv_parse_url(raw) else { return .None }
+    if sw_eq_ascii_ci_str(u.scheme.view_of(), "about")
+        || sw_eq_ascii_ci_str(u.scheme.view_of(), "data")
+        || u.host.is_empty()
+    {
+        return .Some(std.bytes.of_str("null"))
+    }
+    let buf = std.bytes.Bytes.with_capacity(u.scheme.len() + 3u64 + u.host.len() + 6u64)
+    for i in 0u64..u.scheme.len() { buf.push_byte(sw_ascii_lower(u.scheme[i])) }
+    buf.push_str("://")
+    for i in 0u64..u.host.len() { buf.push_byte(sw_ascii_lower(u.host[i])) }
+    if u.port is .Some(p) {
+        let is_default = (sw_eq_ascii_ci_str(u.scheme.view_of(), "https") && p == 443u16)
+            || (sw_eq_ascii_ci_str(u.scheme.view_of(), "http") && p == 80u16)
+        if !is_default {
+            buf.push_byte(58u8)
+            buf.push_u64(p.to_u64())
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+fn wv_is_about_safe(u: ParsedUrl) -> bool {
+    sw_eq_ascii_ci_str(u.scheme.view_of(), "about")
+        && (sw_eq_ascii_ci_str(u.path.view_of(), "blank") || sw_eq_ascii_ci_str(u.path.view_of(), "srcdoc"))
+}
+
+fn wv_is_null_origin(b: [u8]) -> bool {
+    b.len() == 4u64 && b[0] == 110u8 && b[1] == 117u8 && b[2] == 108u8 && b[3] == 108u8
+}
+
+fn wv_origin_matches_url(origin: [u8], u: ParsedUrl) -> bool {
+    if wv_is_null_origin(origin) {
+        return wv_is_about_safe(u)
+    }
+    if u.host.is_empty() { return false }
+    let .Some(o) = wv_parse_url(origin) else { return false }
+    if o.host.is_empty() { return false }
+    if !sw_eq_ascii_ci(o.scheme.view_of(), u.scheme.view_of()) { return false }
+    if !sw_eq_ascii_ci(o.host.view_of(), u.host.view_of()) { return false }
+    wv_effective_port(o) == wv_effective_port(u)
+}
+
+fn wv_host_matches_pattern(pattern_raw: [u8], host: [u8]) -> bool {
+    if host.is_empty() || pattern_raw.is_empty() { return false }
+    let pattern = wv_trim_trailing_dots(pattern_raw)
+    if pattern.len() >= 2u64 && pattern[0] == 42u8 && pattern[1] == 46u8 {
+        let suffix = pattern[1u64..pattern.len()]
+        if host.len() <= suffix.len() { return false }
+        let tail = host[(host.len() - suffix.len())..host.len()]
+        return sw_eq_ascii_ci(tail, suffix)
+    }
+    sw_eq_ascii_ci(pattern, host)
+}
+
+fn wv_pattern_matches_url(pattern_raw: [u8], u: ParsedUrl) -> bool {
+    let pattern = wv_trim_ws(pattern_raw)
+    if pattern.is_empty() { return false }
+    if sw_eq_ascii_ci_str(pattern, "any-https") {
+        return sw_eq_ascii_ci_str(u.scheme.view_of(), "https") && !u.host.is_empty()
+    }
+    let has_sep = false
+    if pattern.len() >= 3u64 {
+        for i in 0u64..(pattern.len() - 2u64) {
+            if pattern[i] == 58u8 && pattern[i + 1u64] == 47u8 && pattern[i + 2u64] == 47u8 {
+                has_sep = true
+                break ()
+            }
+        }
+    }
+    if has_sep {
+        if wv_authority_has_userinfo(pattern) { return false }
+        let .Some(pu) = wv_parse_url(pattern) else { return false }
+        if !sw_eq_ascii_ci(pu.scheme.view_of(), u.scheme.view_of()) { return false }
+        if !wv_host_matches_pattern(pu.host.view_of(), u.host.view_of()) { return false }
+        return pu.port.is_none() || wv_effective_port(pu) == wv_effective_port(u)
+    }
+    if !sw_eq_ascii_ci_str(u.scheme.view_of(), "https") { return false }
+    wv_host_matches_pattern(pattern, u.host.view_of())
+}
+
+pub struct RuleSet {
+    pub hosts_mode: WebViewAllowHostsMode
+    pub nav_mode: WebViewNavigationMode
+    pub external_mode: WebViewExternalMode
+    pub popup_mode: WebViewPopupMode
+    pub bridge_mode: WebViewBridgeMode
+    pub source_origin: Option<Vec<u8>>
+    pub hosts: Vec<Vec<u8>>
+    pub bridge_origins: Vec<Vec<u8>>
+}
+
+pub fn RuleSet.empty() -> RuleSet {
+    RuleSet {
+        hosts_mode: .SourceOrigin,
+        nav_mode: .AllowedHosts,
+        external_mode: .Block,
+        popup_mode: .Block,
+        bridge_mode: .SourceOrigin,
+        source_origin: .None,
+        hosts: [],
+        bridge_origins: [],
+    }
+}
+
+pub fn RuleSet.check_navigation(rs: RuleSet, url: [u8], is_main_frame: bool, is_popup: bool) -> NavDecision {
+    let .Some(u) = wv_parse_url(url) else { return .BlockScheme }
+    let sc = u.scheme.view_of()
+    if sw_eq_ascii_ci_str(sc, "file") || sw_eq_ascii_ci_str(sc, "javascript") || sw_eq_ascii_ci_str(sc, "data") {
+        return .BlockScheme
+    }
+    if is_popup {
+        if wv_authority_has_userinfo(url) { return .BlockScheme }
+        if rs.popup_mode == .External && (sw_eq_ascii_ci_str(sc, "https") || sw_eq_ascii_ci_str(sc, "http")) {
+            return .BlockExternalOpened
+        }
+        return .BlockPopup
+    }
+    if wv_is_about_safe(u) {
+        return .Allow
+    }
+    if sw_eq_ascii_ci_str(sc, "blob") {
+        let inner = u.path.view_of()
+        if wv_authority_has_userinfo(inner) { return .BlockScheme }
+        let .Some(iu) = wv_parse_url(inner) else { return .BlockScheme }
+        let isc = iu.scheme.view_of()
+        if !(sw_eq_ascii_ci_str(isc, "https") || sw_eq_ascii_ci_str(isc, "http") || sw_eq_ascii_ci_str(isc, "app")) || iu.host.is_empty() {
+            return .BlockScheme
+        }
+        let .Some(orig) = rs.source_origin else { return .BlockScheme }
+        if wv_is_null_origin(orig.view_of()) || !wv_origin_matches_url(orig.view_of(), iu) {
+            return .BlockScheme
+        }
+        return .Allow
+    }
+    if wv_authority_has_userinfo(url) {
+        return .BlockScheme
+    }
+    let is_http_family = sw_eq_ascii_ci_str(sc, "https") || sw_eq_ascii_ci_str(sc, "http") || sw_eq_ascii_ci_str(sc, "app")
+    if !is_http_family || u.host.is_empty() { return .BlockScheme }
+    let same = match rs.source_origin {
+        .Some(orig) => wv_origin_matches_url(orig.view_of(), u),
+        .None => false,
+    }
+    let host_ok = same || match rs.hosts_mode {
+        .SourceOrigin => same,
+        .AnyHttps => sw_eq_ascii_ci_str(sc, "https"),
+        .List => {
+            let found = false
+            for i in 0u64..rs.hosts.len() {
+                if wv_pattern_matches_url(rs.hosts[i].view_of(), u) {
+                    found = true
+                    break ()
+                }
+            }
+            found
+        },
+    }
+    let is_ext_http = sw_eq_ascii_ci_str(sc, "https") || sw_eq_ascii_ci_str(sc, "http")
+    if is_main_frame {
+        if rs.nav_mode == .SameOrigin {
+            if same { return .Allow }
+            if rs.external_mode == .Open && is_ext_http { return .BlockExternalOpened }
+            return .BlockNavigation
+        }
+        if !host_ok {
+            if rs.external_mode == .Open && is_ext_http { return .BlockExternalOpened }
+            return .BlockHost
+        }
+        return .Allow
+    }
+    if host_ok { .Allow } else { .BlockHost }
+}
+
+pub fn RuleSet.check_bridge_origin(rs: RuleSet, origin_raw: [u8]) -> bool {
+    let origin = wv_trim_ws(origin_raw)
+    if origin.is_empty() || wv_is_null_origin(origin) || wv_authority_has_userinfo(origin) {
+        return false
+    }
+    match rs.bridge_mode {
+        .None => false,
+        .SourceOrigin => {
+            let .Some(so) = rs.source_origin else { return false }
+            if wv_is_null_origin(so.view_of()) {
+                return false
+            }
+            let .Some(ou) = wv_parse_url(origin) else { return false }
+            if ou.host.is_empty() { return false }
+            wv_origin_matches_url(so.view_of(), ou)
+        },
+        .List => {
+            let .Some(parsed) = wv_parse_url(origin) else { return false }
+            if parsed.host.is_empty() { return false }
+            for i in 0u64..rs.bridge_origins.len() {
+                let allowed = rs.bridge_origins[i].view_of()
+                if wv_is_null_origin(allowed) { continue }
+                if sw_bytes_eq(allowed, origin) { return true }
+                if wv_origin_matches_url(allowed, parsed) { return true }
+            }
+            false
+        },
+    }
+}
+
+fn wv_hex_val(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
+    if c >= 65u8 && c <= 70u8 { return (c - 55u8).to_i32() }
+    if c >= 97u8 && c <= 102u8 { return (c - 87u8).to_i32() }
+    -1i32
+}
+
+fn wv_asset_has_bad_escape(source: [u8]) -> bool {
+    let i: u64 = 0u64
+    let prev_dot = false
+    while i < source.len() {
+        let c = source[i]
+        if c < 0x20u8 || c == 0x7Fu8 || c == 92u8 || c == 58u8 {
+            return true
+        }
+        let decoded = c
+        if c == 37u8 {
+            if i + 2u64 >= source.len() { return true }
+            let hi = wv_hex_val(source[i + 1u64])
+            let lo = wv_hex_val(source[i + 2u64])
+            if hi < 0i32 || lo < 0i32 { return true }
+            decoded = ((hi << 4i32) | lo).to_u8()
+            if decoded < 0x20u8 || decoded == 0x7Fu8 || decoded == 92u8 || decoded == 47u8 || decoded == 58u8 {
+                return true
+            }
+            i += 3u64
+        } else {
+            i += 1u64
+        }
+        if decoded == 46u8 {
+            if prev_dot { return true }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    false
+}
+
+pub fn wv_validate_source(kind: WebViewSourceKind, source: [u8], base_url: [u8]) fails { WebViewError } {
+    match kind {
+        .Uri => {
+            if source.is_empty() || source.len() > WEBVIEW_MAX_URI_BYTES { fail .InvalidArg }
+            if wv_authority_has_userinfo(source) { fail .InvalidArg }
+            let .Some(u) = wv_parse_url(source) else { fail .InvalidArg }
+            let sc = u.scheme.view_of()
+            let ok = ((sw_eq_ascii_ci_str(sc, "https") || sw_eq_ascii_ci_str(sc, "app") || sw_eq_ascii_ci_str(sc, "http")) && !u.host.is_empty())
+                || wv_is_about_safe(u)
+            if !ok { fail .InvalidArg }
+        },
+        .Html => {
+            if source.len() > WEBVIEW_MAX_HTML_BYTES { fail .TooLarge }
+            if !base_url.is_empty() {
+                if base_url.len() > WEBVIEW_MAX_URI_BYTES { fail .InvalidArg }
+                if wv_authority_has_userinfo(base_url) { fail .InvalidArg }
+                let .Some(u) = wv_parse_url(base_url) else { fail .InvalidArg }
+                let sc = u.scheme.view_of()
+                let ok = (sw_eq_ascii_ci_str(sc, "https") || sw_eq_ascii_ci_str(sc, "app") || sw_eq_ascii_ci_str(sc, "http"))
+                    && !u.host.is_empty()
+                if !ok { fail .InvalidArg }
+            }
+        },
+        .Asset => {
+            if source.is_empty() || source.len() > WEBVIEW_MAX_URI_BYTES { fail .InvalidArg }
+            if wv_asset_has_bad_escape(source) { fail .InvalidArg }
+        },
+    }
+}
+
+pub fn wv_compute_source_origin(kind: WebViewSourceKind, source: [u8], base_url: [u8]) -> Option<Vec<u8>> {
+    match kind {
+        .Uri => wv_origin_of_url(source),
+        .Html => if !base_url.is_empty() { wv_origin_of_url(base_url) } else { .Some(std.bytes.of_str("null")) },
+        .Asset => .Some(std.bytes.of_str("app://app")),
+    }
+}
+
+pub fn wv_parse_headers(bytes: [u8], count: u32) -> Vec<HeaderPair> fails { WebViewError } {
+    if count == 0u32 {
+        if bytes.is_empty() { return [] }
+        fail .InvalidArg
+    }
+    if count > 128u32 { fail .Limit }
+    let out: Vec<HeaderPair> = Vec.with_capacity<HeaderPair>(count.to_u64())
+    let off: u64 = 0u64
+    for _i in 0u32..count {
+        if off + 8u64 > bytes.len() { fail .InvalidArg }
+        let kl = sw_u32_le(bytes, off).to_u64()
+        let vl = sw_u32_le(bytes, off + 4u64).to_u64()
+        off += 8u64
+        if kl == 0u64 || off + kl + vl > bytes.len() { fail .InvalidArg }
+        let name = bytes[off..(off + kl)]
+        let value = bytes[(off + kl)..(off + kl + vl)]
+        for j in 0u64..name.len() {
+            let c = name[j]
+            if c == 0u8 || c == 13u8 || c == 10u8 { fail .InvalidArg }
+        }
+        for j in 0u64..value.len() {
+            let c = value[j]
+            if c == 0u8 || c == 13u8 || c == 10u8 { fail .InvalidArg }
+        }
+        out.push(HeaderPair { name: sw_copy_vec(name), value: sw_copy_vec(value) })
+        off += kl + vl
+    }
+    if off != bytes.len() { fail .InvalidArg }
+    out
+}
+
+pub fn wv_parse_string_list(bytes: [u8], count: u32) -> Vec<Vec<u8>> fails { WebViewError } {
+    if count == 0u32 {
+        if bytes.is_empty() { return [] }
+        fail .InvalidArg
+    }
+    if count > 256u32 { fail .Limit }
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(count.to_u64())
+    let off: u64 = 0u64
+    for _i in 0u32..count {
+        if off + 4u64 > bytes.len() { fail .InvalidArg }
+        let l = sw_u32_le(bytes, off).to_u64()
+        off += 4u64
+        if off + l > bytes.len() { fail .InvalidArg }
+        out.push(sw_copy_vec(bytes[off..(off + l)]))
+        off += l
+    }
+    if off != bytes.len() { fail .InvalidArg }
+    out
+}
+
+pub fn wv_parse_create_args(args: [u8]) -> WebViewCreateConfig fails { WebViewError } {
+    let hdr_sz = zrowui_core_tree.WEBVIEW_CREATE_HEADER_SIZE.to_u64()
+    if args.len() < hdr_sz { fail .InvalidArg }
+    let h = wv_decode_create_header(args[0u64..hdr_sz])
+    if h.version != 1u32 { fail .InvalidArg }
+    if !std.f64.is_finite(h.zoom) || h.zoom < 0.25f64 || h.zoom > 5.0f64 { fail .InvalidArg }
+    let total = hdr_sz + h.source_len.to_u64() + h.base_url_len.to_u64() + h.headers_len.to_u64()
+        + h.hosts_len.to_u64() + h.bridge_len.to_u64() + h.user_agent_len.to_u64()
+        + h.profile_name_len.to_u64() + h.script_after_len.to_u64() + h.script_before_len.to_u64()
+    if total != args.len() { fail .InvalidArg }
+    let .Some(_) = WebViewSourceKind.from_u32(h.source_kind) else { fail .InvalidArg }
+    let .Some(_) = WebViewProfileKind.from_u32(h.profile_kind) else { fail .InvalidArg }
+    let .Some(_) = WebViewAllowHostsMode.from_u32(h.hosts_mode) else { fail .InvalidArg }
+    let .Some(_) = WebViewNavigationMode.from_u32(h.nav_mode) else { fail .InvalidArg }
+    let .Some(_) = WebViewExternalMode.from_u32(h.external_mode) else { fail .InvalidArg }
+    let .Some(_) = WebViewPopupMode.from_u32(h.popup_mode) else { fail .InvalidArg }
+    let .Some(_) = WebViewBridgeMode.from_u32(h.bridge_mode) else { fail .InvalidArg }
+    if h.script_after_len.to_u64() > WEBVIEW_MAX_SCRIPT_BYTES || h.script_before_len.to_u64() > WEBVIEW_MAX_SCRIPT_BYTES {
+        fail .TooLarge
+    }
+    let off = hdr_sz
+    let source = args[off..(off + h.source_len.to_u64())]
+    off += h.source_len.to_u64()
+    let base_url = args[off..(off + h.base_url_len.to_u64())]
+    off += h.base_url_len.to_u64()
+    let headers_raw = args[off..(off + h.headers_len.to_u64())]
+    off += h.headers_len.to_u64()
+    let hosts_raw = args[off..(off + h.hosts_len.to_u64())]
+    off += h.hosts_len.to_u64()
+    let bridge_raw = args[off..(off + h.bridge_len.to_u64())]
+    off += h.bridge_len.to_u64()
+    let user_agent = args[off..(off + h.user_agent_len.to_u64())]
+    off += h.user_agent_len.to_u64()
+    let profile_name = args[off..(off + h.profile_name_len.to_u64())]
+    off += h.profile_name_len.to_u64()
+    let script_after = args[off..(off + h.script_after_len.to_u64())]
+    off += h.script_after_len.to_u64()
+    let script_before = args[off..(off + h.script_before_len.to_u64())]
+
+    let headers = wv_parse_headers(headers_raw, h.header_count)?
+    let hosts = wv_parse_string_list(hosts_raw, h.hosts_count)?
+    let bridge = wv_parse_string_list(bridge_raw, h.bridge_count)?
+    WebViewCreateConfig {
+        header: h,
+        source: sw_copy_vec(source),
+        base_url: sw_copy_vec(base_url),
+        headers: move headers,
+        user_agent: sw_copy_vec(user_agent),
+        profile_name: sw_copy_vec(profile_name),
+        script_after: sw_copy_vec(script_after),
+        script_before: sw_copy_vec(script_before),
+        hosts: move hosts,
+        bridge_origins: move bridge,
+    }
+}

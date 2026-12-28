@@ -1,0 +1,383 @@
+namespace zrowui_engine
+
+// Pan-zoom areas: a viewport whose one content the engine moves and scales by itself. Hands, wheels and pinches reach an area from `feed`, before
+// scrolling and before the nodes; `step_pan_zooms` runs in every frame after layout and writes the view into the transform of the content. The app
+// builds nothing while a hand moves it. How it moves is in `zrowui_core_ax.PanZoomArea`.
+
+pub struct PanZoomSlot {
+    pub viewport: zrowui_core_wire.Handle
+    pub content: zrowui_core_wire.Handle
+    pub area: zrowui_core_ax.PanZoomArea
+    spec: zrowui_core_ax.PanZoomSpec
+    /// The view to begin with, from an app that kept it.
+    kept: Option<zrowui_core_ax.PanZoomNow>
+    /// Number of the last command that was run.
+    serial: u32
+    ask: Option<zrowui_core_ax.PanZoomDo>
+}
+
+pub struct PanZoomHost {
+    pub areas: Vec<PanZoomSlot>
+    /// The area that has the wheel gesture, until its momentum is over. A gesture that began elsewhere stays there.
+    wheel: zrowui_core_wire.Handle
+    wheel_away: bool
+    wheel_zooms: bool
+    pinch: zrowui_core_wire.Handle
+    drag: zrowui_core_wire.Handle
+    drag_from: [f32; 2]
+    drag_at: [f32; 2]
+    /// It went far enough to be a drag and no click.
+    drag_on: bool
+    /// The nodes saw the press.
+    drag_told: bool
+    space: bool
+    /// Space held the hand: its release clicks nothing.
+    pub space_used: bool
+    /// Text that can be selected lies under this press: it is not for the hand.
+    pub spare: bool
+}
+
+pub fn PanZoomHost.new() -> PanZoomHost {
+    let none = zrowui_core_wire.Handle.null()
+    PanZoomHost {
+        areas: [], wheel: none, wheel_away: false, wheel_zooms: false, pinch: none, drag: none, drag_from: [0.0f32, 0.0f32], drag_at: [0.0f32, 0.0f32],
+        drag_on: false, drag_told: false, space: false, space_used: false, spare: false,
+    }
+}
+
+const CURSOR_GRAB: u8 = 5u8
+const CURSOR_GRABBING: u8 = 6u8
+/// A press that moves less than this, in points, is a click.
+const DRAG_SLOP: f32 = 3.0f32
+
+pub fn PanZoomHost.is_dragging(h: PanZoomHost) -> bool { h.drag.generation != 0u32 && h.drag_on }
+
+fn PanZoomHost.find(h: PanZoomHost, viewport: zrowui_core_wire.Handle) -> Option<u64> {
+    if viewport.generation == 0u32 { return .None }
+    for i in 0u64..h.areas.len() { if h.areas[i].viewport == viewport { return .Some(i) } }
+    .None
+}
+
+/// Makes `viewport` a pan-zoom area over `content`, its child at the corner, or tells it what changed. `ask` is run once for its number; the number an
+/// area begins with was run before it was there.
+pub fn EngineContext.set_pan_zoom(
+    mut e: EngineContext, viewport: zrowui_core_wire.Handle, content: zrowui_core_wire.Handle, spec: zrowui_core_ax.PanZoomSpec,
+    ground: zrowui_core_tree.PanGround, kept: Option<zrowui_core_ax.PanZoomNow>, serial: u32, ask: Option<zrowui_core_ax.PanZoomDo>,
+) {
+    if !e.ctx.tree.is_live(viewport) || !e.ctx.tree.is_live(content) { return }
+    let word = ground.to_word()
+    if (e.style_prop(viewport, zrowui_core_tree.PROP_PAN_GROUND) ?? 0u64) != word {
+        let _ = e.set_style_prop(viewport, zrowui_core_tree.PROP_PAN_GROUND, word)
+    }
+    if e.pump.zoom.find(viewport) is .Some(i) {
+        e.pump.zoom.areas[i].content = content
+        e.pump.zoom.areas[i].spec = spec
+        if e.pump.zoom.areas[i].serial != serial {
+            e.pump.zoom.areas[i].serial = serial
+            e.pump.zoom.areas[i].ask = ask
+        }
+        return
+    }
+    e.pump.zoom.areas.push(PanZoomSlot {
+        viewport: viewport, content: content, area: zrowui_core_ax.PanZoomArea.new(spec), spec: spec, kept: kept, serial: serial, ask: .None,
+    })
+}
+
+/// The viewport is an ordinary box again.
+pub fn EngineContext.drop_pan_zoom(mut e: EngineContext, viewport: zrowui_core_wire.Handle) {
+    let .Some(i) = e.pump.zoom.find(viewport) else { return }
+    let content = e.pump.zoom.areas[i].content
+    let _ = e.pump.zoom.areas.remove(i) catch { _ => return }
+    let _ = e.unset_style_prop(viewport, zrowui_core_tree.PROP_PAN_GROUND)
+    let _ = e.unset_style_prop(content, zrowui_core_tree.PROP_PAN_ZOOM_STATE)
+    if e.ctx.tree.is_live(content) { let _ = write_view(mut e.ctx.tree, content.index, 1.0f32, 0.0f32, 0.0f32) }
+}
+
+/// Where an area stands, `.None` for a node that is none or was not laid out yet.
+pub fn EngineContext.pan_zoom_info(e: EngineContext, viewport: zrowui_core_wire.Handle) -> Option<zrowui_core_ax.PanZoomNow> {
+    let .Some(i) = e.pump.zoom.find(viewport) else { return .None }
+    let n = e.pump.zoom.areas[i].area.now()
+    if n.view_w > 0.0f32 { .Some(n) } else { .None }
+}
+
+/// Runs a command in the next frame.
+pub fn EngineContext.pan_zoom_run(mut e: EngineContext, viewport: zrowui_core_wire.Handle, what: zrowui_core_ax.PanZoomDo) -> bool {
+    let .Some(i) = e.pump.zoom.find(viewport) else { return false }
+    e.pump.zoom.areas[i].ask = .Some(what)
+    e.renderer.needs_frame = true
+    true
+}
+
+/// Takes a box from the content of an area to the viewport. `idx` is any node on the way up.
+fn zoom_box(e: EngineContext, idx: u32, mut x: f32, mut y: f32, mut k: f32) {
+    for i in 0u64..e.pump.zoom.areas.len() {
+        if e.pump.zoom.areas[i].content.index != idx { continue }
+        let n = e.pump.zoom.areas[i].area.now()
+        // About the corner of the content, which the border of the viewport moves in.
+        let at = e.ctx.tree.layout.boxes[idx.to_u64()]
+        x = at.x + (x - at.x) * n.scale + n.x
+        y = at.y + (y - at.y) * n.scale + n.y
+        k *= n.scale
+        return
+    }
+}
+
+/// The area around node `idx`, and whether a scroll area lies between the two.
+fn zoom_around(e: EngineContext, idx: u32) -> Option<(u64, bool)> {
+    if e.pump.zoom.areas.is_empty() { return .None }
+    let scrolls = false
+    let c = idx
+    while c != zrowui_core_wire.NONE_INDEX {
+        if e.pump.zoom.find(zrowui_core_wire.Handle.new(c, e.ctx.tree.nodes[c.to_u64()].generation)) is .Some(i) { return .Some((i, scrolls)) }
+        if scroll_slot_of(e, c).is_some() { scrolls = true }
+        c = e.ctx.tree.nodes[c.to_u64()].parent
+    }
+    .None
+}
+
+fn zoom_under(mut e: EngineContext, win: zrowui_core_wire.Handle, x: f32, y: f32) -> Option<(u64, bool)> {
+    let .Some(d) = deepest_at(mut e, win, x, y) else { return .None }
+    zoom_around(e, d)
+}
+
+/// A node inside the area takes this press.
+fn press_taken(e: EngineContext, deep: u32, area: u64) -> bool {
+    let c = deep
+    while c != zrowui_core_wire.NONE_INDEX && c != e.pump.zoom.areas[area].viewport.index {
+        if zrowui_core_input.has_flag(e.ctx.tree, c, .Gesture) || zrowui_core_input.has_flag(e.ctx.tree, c, .Focusable) { return true }
+        c = e.ctx.tree.nodes[c.to_u64()].parent
+    }
+    false
+}
+
+fn zoom_local(e: EngineContext, area: u64, x: f32, y: f32) -> [f32; 2] {
+    let .Some(r) = e.window_rect(e.pump.zoom.areas[area].viewport) else { return [x, y] }
+    let at = e.ctx.tree.layout.boxes[e.pump.zoom.areas[area].content.index.to_u64()]
+    [x - r.x - at.x, y - r.y - at.y]
+}
+
+fn zoom_px(e: EngineContext) -> f64 { std.f64.max(e.scale.to_f64(), 1.0f64) }
+
+/// The area a wheel is for; `.None`: it is for the scroll areas.
+fn zoom_route(mut e: EngineContext, win: zrowui_core_wire.Handle, ev: HostInput) -> Option<u64> {
+    if e.pump.zoom.areas.is_empty() { return .None }
+    let phase = zrowui_core_ax.wheel_phase_of(ev.phase)
+    let begins = phase == .Began || phase == .MayBegin
+    let goes_on = ev.precise && !begins && (phase != .None || ev.momentum != 0u32)
+    if goes_on && e.pump.zoom.wheel_away { return .None }
+    let area: Option<u64> = if goes_on { e.pump.zoom.find(e.pump.zoom.wheel) } else { .None }
+    if area.is_some() { return area }
+    if zoom_under(mut e, win, ev.x, ev.y) is .Some((i, scrolls)) {
+        if wheel_scales(ev) || (!scrolls && e.pump.zoom.areas[i].spec.wheel == .Pan) { area = .Some(i) }
+    }
+    e.pump.zoom.wheel = match area { .Some(i) => e.pump.zoom.areas[i].viewport, .None => zrowui_core_wire.Handle.null() }
+    e.pump.zoom.wheel_away = area.is_none()
+    area
+}
+
+fn wheel_scales(ev: HostInput) -> bool { (ev.mods & (zrowui_core_wire.INPUT_MOD_META | zrowui_core_wire.INPUT_MOD_CONTROL)) != 0u32 }
+
+/// Whether a pan-zoom area will take this wheel. For a host that scrolls something by itself: it asks before, and then feeds the event as ever.
+pub fn EngineContext.pan_zoom_takes(mut e: EngineContext, win: zrowui_core_wire.Handle, ev: HostInput) -> bool {
+    ev.kind is .Wheel && zoom_route(mut e, win, ev).is_some()
+}
+
+/// A wheel over an area. False: it is for the scroll areas.
+fn zoom_wheel(mut e: EngineContext, win: zrowui_core_wire.Handle, ev: HostInput, clock: zrowui_core_ax.ScrollClock) -> bool {
+    let .Some(i) = zoom_route(mut e, win, ev) else { return false }
+    let phase = zrowui_core_ax.wheel_phase_of(ev.phase)
+    let momentum = zrowui_core_ax.wheel_phase_of(ev.momentum)
+    // Command may be up again while the momentum of a zoom still comes.
+    if momentum == .None { e.pump.zoom.wheel_zooms = wheel_scales(ev) }
+    let shift = (ev.mods & zrowui_core_wire.INPUT_MOD_SHIFT) != 0u32
+    let (dx, dy) = zrowui_core_ax.scroll_sideways(ev.dx, ev.dy, shift && !ev.precise)
+    let p = zoom_local(e, i, ev.x, ev.y)
+    let px = zoom_px(e)
+    e.pump.zoom.areas[i].area.wheel([dx, dy], e.pump.zoom.wheel_zooms, ev.precise, phase, momentum, p, clock.now.to_u64(), clock.snap || clock.reduce, px)
+    e.renderer.needs_frame = true
+    true
+}
+
+fn zoom_pinch(mut e: EngineContext, win: zrowui_core_wire.Handle, ev: HostInput, clock: zrowui_core_ax.ScrollClock) -> bool {
+    let phase = zrowui_core_ax.wheel_phase_of(ev.phase)
+    let ends = phase == .Ended || phase == .Cancelled
+    let area: Option<u64> = if phase == .Began { .None } else { e.pump.zoom.find(e.pump.zoom.pinch) }
+    if area.is_none() && !ends {
+        let around = zoom_under(mut e, win, ev.x, ev.y)
+        if around is .Some((i, _s)) {
+            area = .Some(i)
+            e.pump.zoom.pinch = e.pump.zoom.areas[i].viewport
+        }
+    }
+    let .Some(i) = area else { return false }
+    let p = zoom_local(e, i, ev.x, ev.y)
+    let now = clock.now.to_u64()
+    let still = clock.snap || clock.reduce
+    let px = zoom_px(e)
+    if ev.magnification != 0.0f32 { e.pump.zoom.areas[i].area.pinch(zrowui_core_ax.panzoom_magnify_factor(ev.magnification), p, now, still) }
+    if ends {
+        e.pump.zoom.areas[i].area.release(now, false, still, px)
+        e.pump.zoom.pinch = zrowui_core_wire.Handle.null()
+    } else if phase == .None {
+        e.pump.zoom.areas[i].area.mark_phaseless()
+    }
+    e.renderer.needs_frame = true
+    true
+}
+
+/// Space turns the pointer into a hand, unless it types.
+fn zoom_space(mut e: EngineContext, win: zrowui_core_wire.Handle, ev: HostInput) {
+    if ev.key != " " || e.pump.zoom.areas.is_empty() { return }
+    if ev.kind is .KeyUp {
+        e.pump.zoom.space = false
+        return
+    }
+    if ev.repeat { return }
+    let types = match e.live_focus(win) { .Some(f) => e.field_of(f).is_some(), .None => false }
+    e.pump.zoom.space = !types
+    e.pump.zoom.space_used = false
+}
+
+/// The area a press at the point would take hold of.
+fn zoom_grip(mut e: EngineContext, win: zrowui_core_wire.Handle, x: f32, y: f32, button: u32) -> Option<u64> {
+    if e.pump.zoom.areas.is_empty() { return .None }
+    let .Some(deep) = deepest_at(mut e, win, x, y) else { return .None }
+    let .Some((i, _s)) = zoom_around(e, deep) else { return .None }
+    if button == 2u32 || (button == 0u32 && e.pump.zoom.space) { return .Some(i) }
+    if button != 0u32 || e.pump.zoom.areas[i].spec.drag != .Always || press_taken(e, deep, i) { return .None }
+    .Some(i)
+}
+
+fn zoom_would_drag(mut e: EngineContext, win: zrowui_core_wire.Handle, x: f32, y: f32) -> bool {
+    let .Some(i) = zoom_grip(mut e, win, x, y, 0u32) else { return false }
+    e.pump.zoom.areas[i].area.can_move()
+}
+
+/// Presses and drags of the hand. True: the nodes do not see the event.
+fn zoom_pointer(mut e: EngineContext, win: zrowui_core_wire.Handle, ev: HostInput, clock: zrowui_core_ax.ScrollClock) -> bool {
+    if e.pump.zoom.areas.is_empty() { return false }
+    let spare = e.pump.zoom.spare
+    e.pump.zoom.spare = false
+    let now = clock.now.to_u64()
+    let still = clock.snap || clock.reduce
+    let px = zoom_px(e)
+    if e.pump.zoom.find(e.pump.zoom.drag) is .Some(i) {
+        match ev.kind {
+            .PointerMove => {
+                if !e.pump.zoom.drag_on {
+                    let dx = ev.x - e.pump.zoom.drag_from[0]
+                    let dy = ev.y - e.pump.zoom.drag_from[1]
+                    if dx * dx + dy * dy < DRAG_SLOP * DRAG_SLOP { return !e.pump.zoom.drag_told }
+                    e.pump.zoom.drag_on = true
+                    e.pump.zoom.areas[i].area.grab(now)
+                    // A press that turned into a drag clicks nothing.
+                    if e.pump.zoom.drag_told { e.dispatch_raw_local(win, zrowui_core_input.RawInput.pointer(.Cancel, ev.x, ev.y, ev.button, ev.mods, ev.ts_ns)) }
+                }
+                let d: [f32; 2] = [ev.x - e.pump.zoom.drag_at[0], ev.y - e.pump.zoom.drag_at[1]]
+                e.pump.zoom.drag_at = [ev.x, ev.y]
+                e.pump.zoom.areas[i].area.pan(d, now, still)
+                e.renderer.needs_frame = true
+                return true
+            },
+            .PointerUp | .PointerCancel => {
+                let on = e.pump.zoom.drag_on
+                let told = e.pump.zoom.drag_told
+                e.pump.zoom.drag = zrowui_core_wire.Handle.null()
+                e.pump.zoom.drag_on = false
+                if on {
+                    e.pump.zoom.areas[i].area.release(now, ev.kind is .PointerUp, still, px)
+                    e.renderer.needs_frame = true
+                }
+                return on || !told
+            },
+            _ => return !e.pump.zoom.drag_told,
+        }
+    }
+    if !(ev.kind is .PointerDown) { return false }
+    let .Some(i) = zoom_grip(mut e, win, ev.x, ev.y, ev.button) else { return false }
+    let by_hand = ev.button == 2u32 || e.pump.zoom.space
+    if spare && !by_hand { return false }
+    if e.pump.zoom.space && ev.button == 0u32 { e.pump.zoom.space_used = true }
+    if !by_hand && ev.click_count == 2u32 && e.pump.zoom.areas[i].spec.double_click {
+        let p = zoom_local(e, i, ev.x, ev.y)
+        e.pump.zoom.areas[i].area.toggle(p, now, still, px)
+        e.renderer.needs_frame = true
+        return false
+    }
+    e.pump.zoom.areas[i].area.stop(now, still, px)
+    e.pump.zoom.drag = e.pump.zoom.areas[i].viewport
+    e.pump.zoom.drag_from = [ev.x, ev.y]
+    e.pump.zoom.drag_at = [ev.x, ev.y]
+    e.pump.zoom.drag_told = !by_hand
+    e.pump.zoom.drag_on = by_hand
+    if by_hand { e.pump.zoom.areas[i].area.grab(now) }
+    by_hand
+}
+
+/// Puts a view into the transform of the content. It goes into the paint alone, as a scroll offset does: no style of the app's changed.
+fn write_view(mut tree: zrowui_core_tree.Tree, idx: u32, scale: f32, x: f32, y: f32) -> bool {
+    let slot = tree.ensure_paint(idx).to_u64()
+    let t = tree.paints[slot].style.transform
+    let next = t
+    next.scale = [scale, scale]
+    next.translate = [x, y]
+    next.origin = [0.0f32, 0.0f32]
+    next.origin_units = 0u32
+    if zrowui_core_anim.transform_values_same(t, next) { return false }
+    tree.paints[slot].style.transform = next
+    tree.shape_serial += 1u64
+    tree.change_mark(idx, false)
+    true
+}
+
+/// Moves every area on by one frame. Returns whether one wants another frame, and whether something moved.
+fn step_pan_zooms(mut e: EngineContext, clock: zrowui_core_ax.ScrollClock) -> (bool, bool) {
+    let wants = false
+    let moved = false
+    let now = clock.now.to_u64()
+    let still = clock.snap || clock.reduce
+    let px = zoom_px(e)
+    let i: u64 = 0u64
+    while i < e.pump.zoom.areas.len() {
+        let vp = e.pump.zoom.areas[i].viewport
+        let ct = e.pump.zoom.areas[i].content
+        if !e.ctx.tree.is_live(vp) || !e.ctx.tree.is_live(ct) {
+            let _ = e.pump.zoom.areas.remove(i) catch { _ => break }
+            continue
+        }
+        let at = e.ctx.tree.layout.boxes[ct.index.to_u64()]
+        let port: [f32; 2] = [
+            e.ctx.tree.layout.boxes[vp.index.to_u64()].w - 2.0f32 * at.x,
+            e.ctx.tree.layout.boxes[vp.index.to_u64()].h - 2.0f32 * at.y,
+        ]
+        let laid = port[0] > 0.0f32 && port[1] > 0.0f32
+        let spec = e.pump.zoom.areas[i].spec
+        if e.pump.zoom.areas[i].kept is .Some(k) && laid {
+            e.pump.zoom.areas[i].area.restore(k, port, px)
+            e.pump.zoom.areas[i].kept = .None
+        }
+        e.pump.zoom.areas[i].area.lay(port, spec, px)
+        if e.pump.zoom.areas[i].ask is .Some(what) && laid {
+            e.pump.zoom.areas[i].ask = .None
+            e.pump.zoom.areas[i].area.run(what, now, still, px)
+        }
+        if e.pump.zoom.areas[i].area.step(now, still, px) { wants = true }
+        let n = e.pump.zoom.areas[i].area.now()
+        let state = if n.moving { zrowui_core_tree.PAN_ZOOM_MOVING } else { zrowui_core_tree.PAN_ZOOM_STILL }
+        if (e.style_prop(ct, zrowui_core_tree.PROP_PAN_ZOOM_STATE) ?? 0u64) != state {
+            let _ = e.set_style_prop(ct, zrowui_core_tree.PROP_PAN_ZOOM_STATE, state)
+        }
+        // After the property: a new paint record begins without a transform.
+        if write_view(mut e.ctx.tree, ct.index, n.scale, n.x, n.y) { moved = true }
+        i += 1u64
+    }
+    if moved {
+        for p in 0u64..e.ctx.published.len() {
+            e.ctx.published[p].hit_grid.invalidate()
+        }
+        for ls in 0u64..e.layout_states.len() {
+            e.layout_states[ls].published_dirty = true
+        }
+    }
+    (wants, moved)
+}

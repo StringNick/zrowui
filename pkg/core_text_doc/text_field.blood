@@ -1,0 +1,1264 @@
+namespace zrowui_core_text_doc
+
+// Native text field (T1e): editor wrapper, configuration props, caret blink,
+// Edit command execution, app `text_edit`, and event outbox flush.
+// Ported from core/text_field.zig over zrowui_text.{Editor, PullArena, atoms, filter}.
+
+pub const TEXT_BLINK_NS: u64 = 530_000_000u64
+pub const TEXT_BLINK_STOP_NS: u64 = 30_000_000_000u64
+pub const TEXT_MAX_BYTES: u32 = 1u32 << 24u32
+pub const TEXT_INLINE_MAX: u64 = 184u64
+pub const TEXT_CHANGE_TEXT_OFF: u64 = 72u64
+pub const TEXT_SELECT_COMPOSING: u32 = 1u32
+pub const TEXT_COMPOSE_TEXT_OFF: u64 = 56u64
+pub const TEXT_COMPOSE_INLINE_MAX: u64 = 200u64
+pub const TEXT_COMPOSE_ENDED: u32 = 1u32
+pub const TEXT_COMPOSE_TRUNCATED: u32 = 2u32
+pub const TEXT_PENDING_EDITS: u64 = 1024u64
+pub const TEXT_PENDING_BYTES: u64 = 8u64 << 20u64
+pub const TEXT_PULL_BYTES: u64 = 32u64 << 20u64
+pub const TEXT_KEEP_SELECTION: u32 = 0xFFFF_FFFFu32
+pub const EVENT_INPUT_RESERVE_ITEMS: u32 = 256u32
+pub const EVENT_INPUT_RESERVE_BYTES: u32 = 20480u32
+
+@derive(Copy, Eq, Show)
+pub enum FieldError {
+    TextRange
+    BadUtf8
+    TextTooLarge
+    TooLarge
+    OutOfMemory
+    Busy
+    ReadOnly
+    StaleVersion
+    Limit
+    NoComposition
+    NotAllowed
+    AtomLimit
+    AtomMismatch
+}
+
+pub fn field_err_from_editor(e: zrowui_text.EditorError) -> FieldError {
+    match e {
+        .TextRange => .TextRange
+        .BadUtf8 => .BadUtf8
+        .TextTooLarge => .TextTooLarge
+        .StaleVersion => .StaleVersion
+        .VersionExhausted => .StaleVersion
+        .InvalidPrepared => .TextRange
+        .TemporaryLimit => .Limit
+        .Corrupt => .TextRange
+        .AtomLimit => .AtomLimit
+        .AtomMismatch => .AtomMismatch
+        .ReadOnly => .ReadOnly
+        .Busy => .Busy
+        .NoComposition => .NoComposition
+        .NotAllowed => .NotAllowed
+    }
+}
+
+pub fn field_error_to_wire(e: FieldError) -> TextWireError {
+    match e {
+        .TextRange => .TextRange
+        .BadUtf8 => .BadUtf8
+        .TextTooLarge => .TooLarge
+        .TooLarge => .TooLarge
+        .OutOfMemory => .OutOfMemory
+        .Busy => .Busy
+        .ReadOnly => .Busy
+        .StaleVersion => .StaleVersion
+        .Limit => .Limit
+        .NoComposition => .InvalidMove
+        .NotAllowed => .Malformed
+        .AtomLimit => .Limit
+        .AtomMismatch => .Malformed
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FieldKind {
+    Single
+    Multi
+    Search
+}
+
+/// Caret phase at frame time `now` for blink restarting at `start`.
+pub fn caret_visible(start: u64, now: u64) -> bool {
+    let phase = sat_sub_u64(now, start)
+    if phase >= TEXT_BLINK_STOP_NS { return true }
+    ((phase / TEXT_BLINK_NS) & 1u64) == 0u64
+}
+
+/// Next frame time when caret visibility flips (or stops at 30 s).
+pub fn next_blink(start: u64, now: u64) -> Option<u64> {
+    let phase = sat_sub_u64(now, start)
+    if phase >= TEXT_BLINK_STOP_NS { return .None }
+    let flip = (phase / TEXT_BLINK_NS + 1u64) * TEXT_BLINK_NS
+    .Some(start + min_u64(flip, TEXT_BLINK_STOP_NS))
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct FieldProps {
+    pub mode: u32
+    pub filter_bits: u32
+    pub selection_color: Option<Color>
+    pub caret_color: Option<Color>
+    pub placeholder_color: Option<Color>
+    pub lines_min: u16
+    pub lines_max: u16
+    pub text_align: u8
+}
+
+@derive(Copy, Eq, Show)
+pub enum EditCommand {
+    Copy
+    Cut
+    Paste
+    Undo
+    Redo
+    SelectAll
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClipboardRead {
+    None
+    Text
+    Pending { ticket: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClipboardError {
+    Platform
+    OutOfMemory
+}
+
+/// Platform clipboard port (implemented by macOS/Linux shims or test fakes).
+pub trait ClipboardPort {
+    fn read(cb: Self, mut out: Vec<u8>) -> ClipboardRead fails { ClipboardError }
+    fn write(cb: Self, text: [u8]) fails { ClipboardError }
+    fn cancel(cb: Self, ticket: u64)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PasteResult {
+    Refused
+    Done
+    Pending { ticket: u64 }
+}
+
+/// Event sink port for `TextField.flush` (implemented by `zrowui_core_wire.Events` or tests).
+pub trait FieldEventSink {
+    fn emit_critical(mut s: Self, event_type: u16, bytes: [u8]) -> u8 // 0=ok, 1=full/oom, 2=shutdown
+    fn emit_critical_reserving(
+        mut s: Self,
+        event_type: u16,
+        bytes: [u8],
+        reserve_items: u32,
+        reserve_bytes: u32,
+    ) -> u8
+}
+
+/// Ordered interest-registry hook for `text_select` records.
+pub trait OrderedPort {
+    fn mark(o: Self, node: u32)
+    fn waiting(o: Self, node: u32) -> bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum FlushStatus {
+    Done
+    Blocked
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct RevealKey {
+    pub caret: u32
+    pub gen: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum FieldRole {
+    TextField
+    TextArea
+    SearchField
+    Secure
+}
+
+pub struct FieldSemantics {
+    pub role: FieldRole
+    pub redacted: bool
+    pub value_len16: u32
+    pub anchor16: u32
+    pub focus16: u32
+    pub placeholder: Vec<u8>
+    pub readonly: bool
+    pub composing: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct FieldGeo {
+    pub valid: bool
+    pub scale: f32
+    pub font_size: f32
+    pub font_weight: u16
+    pub line_height: f32
+    pub font_variant: u64
+    pub italic: bool
+    pub oblique: bool
+    pub letter_spacing: f32
+    pub font_family: u64
+    pub font_generic: FontGeneric
+    pub para: u64
+    pub font_features: u64
+    pub font_variations: u64
+    pub wrap_w: f32
+    pub ox: f32
+    pub oy: f32
+    pub content: [f32; 4]
+    pub box_rect: [f32; 4]
+}
+
+pub fn FieldGeo.default() -> FieldGeo {
+    FieldGeo {
+        valid: false
+        scale: 1.0f32
+        font_size: 0.0f32
+        font_weight: 0u16
+        line_height: 0.0f32
+        font_variant: 0u64
+        italic: false
+        oblique: false
+        letter_spacing: 0.0f32
+        font_family: 0u64
+        font_generic: .System
+        para: 0u64
+        font_features: 0u64
+        font_variations: 0u64
+        wrap_w: 0.0f32
+        ox: 0.0f32
+        oy: 0.0f32
+        content: [0.0f32; 4]
+        box_rect: [0.0f32; 4]
+    }
+}
+
+/// Latest `text_select` payload stored on the field for the report pass.
+@derive(Copy, Eq, Show, Default)
+pub struct TextSelectRecord {
+    pub target_index: u32
+    pub target_generation: u32
+    pub version_lo: u32
+    pub version_hi: u32
+    pub anchor: u32
+    pub focus: u32
+    pub flags: u32
+    pub timestamp_lo: u32
+    pub timestamp_hi: u32
+}
+
+pub struct TextField {
+    pub kind: FieldKind
+    pub node: u32
+    pub generation: u32
+    pub ed: zrowui_text.Editor
+    pub mode: u32
+    pub selection_color: Option<Color>
+    pub caret_color: Option<Color>
+    pub placeholder_color: Option<Color>
+    pub lines_min: u16
+    pub lines_max: u16
+    pub text_align: u8
+    pub placeholder: Vec<u8>
+    pub decorations: Vec<u8>
+    /// Parts of the text in another look (`field_looks.blood`), and how much of the journal they have followed.
+    pub looks: Vec<RichRun>
+    looks_seen: u64
+    // outbox
+    pub sent: u64
+    pub parked: bool
+    pub total16: u32
+    pub sel_sent_anchor: u32
+    pub sel_sent_focus: u32
+    pub sel_sent_composing: bool
+    pub sel_report: TextSelectRecord
+    pub comp_sent: bool
+    pub comp_dirty: bool
+    pub queued: bool
+    pub unmark: bool
+    pub platform_discard: bool
+    // view
+    pub view_gen: u64
+    pub display_buf: Vec<u8>
+    pub display_gen: u64
+    pub layout: LayoutStore
+    pub scroll_x: f32
+    pub blink_start_ns: u64
+    pub was_focused: bool
+    pub reveal_seen: Option<RevealKey>
+    pub pull_capacity: u64
+    pub geo: FieldGeo
+    /// What the paragraphs in `layout` were shaped for. `None` before the first frame.
+    pub cfg: Option<LayoutConfig>
+    /// It has the focus: the selection shows, the caret stays in sight.
+    pub focused: bool
+    /// The caret is in the visible half of its blink.
+    pub caret_on: bool
+    /// Where a line narrower than the field starts, in device pixels.
+    pub align_dx: f32
+}
+
+/// What the field shows as selected, in UTF-16 units of the displayed text, and where its caret is.
+@derive(Copy, Eq, Show)
+pub struct ShownSelection {
+    pub from: u32
+    pub to: u32
+    pub caret: zrowui_text.CaretPosition
+}
+
+/// While an input method composes, its own caret and selection inside the marked text.
+pub fn TextField.shown_selection(f: TextField) -> ShownSelection {
+    if f.ed.composition_info() is .Some(c) {
+        // Bullets are one unit each.
+        let m = f.ed.composition_marked()
+        let base = f.ed.buffer_to_display16(c.anchor16)
+        let a = c.sel_start16
+        let b = c.sel_start16 + c.sel_len16
+        if f.ed.opts.secure {
+            a = zrowui_text.rune_count(m[0u64..bytes_of_units(m, a)])
+            b = zrowui_text.rune_count(m[0u64..bytes_of_units(m, b)])
+        }
+        return ShownSelection { from: base + a, to: base + b, caret: zrowui_text.CaretPosition { index: base + b, affinity: .Downstream } }
+    }
+    let (anchor, focus) = f.ed.selection16()
+    let a = f.ed.buffer_to_display16(anchor)
+    let c = f.ed.buffer_to_display16(focus)
+    ShownSelection { from: min_u32(a, c), to: max_u32(a, c), caret: zrowui_text.CaretPosition { index: c, affinity: f.ed.affinity } }
+}
+
+/// The marked text of an input method in the displayed text, `None` without one.
+pub fn TextField.shown_marked(f: TextField) -> Option<(u32, u32)> {
+    let .Some(c) = f.ed.composition_info() else { return .None }
+    let base = f.ed.buffer_to_display16(c.anchor16)
+    .Some((base, base + if f.ed.opts.secure { zrowui_text.rune_count(f.ed.composition_marked()) } else { c.marked16 }))
+}
+
+/// Changes whenever the field would be drawn differently in the same place. Whoever sets its colours, its mode or its placeholder calls
+/// `invalidate`; the paragraphs that are shaped, and how wide, count as well: only those are drawn.
+@overflow(wrap)
+pub fn TextField.look(f: TextField) -> u64 {
+    let s = f.shown_selection()
+    let h = f.view_gen
+    for v in [s.from.to_u64(), s.to.to_u64(), s.caret.index.to_u64(), if s.caret.affinity == .Upstream { 1u64 } else { 0u64 },
+        if f.focused { 1u64 } else { 0u64 }, if f.focused && f.caret_on { 1u64 } else { 0u64 }, std.f32.to_bits(f.scroll_x).to_u64(), f.ed.buf.version,
+        f.node.to_u64() | (f.generation.to_u64() << 32u64), f.layout.shaped, f.layout.resets, f.layout.cache.entries.len(),
+        std.f32.to_bits(f.align_dx).to_u64() | (std.f32.to_bits(f.geo.wrap_w).to_u64() << 32u64), std.f64.to_bits(f.layout.index.total())] {
+        h = (h ^ v) * 0x9E3779B97F4A7C15u64
+        h = h ^ (h >> 29u64)
+    }
+    h
+}
+
+pub fn TextField.new(node: u32, generation: u32, kind: FieldKind) -> TextField {
+    let opts = zrowui_text.EditorOptions.default()
+    opts.multiline = kind == .Multi
+    opts.max_bytes = TEXT_MAX_BYTES
+    TextField {
+        kind: kind
+        node: node
+        generation: generation
+        ed: zrowui_text.Editor.new(opts)
+        mode: 0u32
+        selection_color: .None
+        caret_color: .None
+        placeholder_color: .None
+        lines_min: 0u16
+        lines_max: 0u16
+        text_align: ALIGN_LEFT
+        placeholder: []
+        decorations: []
+        looks: []
+        looks_seen: 0u64
+        sent: 0u64
+        parked: false
+        total16: 0u32
+        sel_sent_anchor: 0u32
+        sel_sent_focus: 0u32
+        sel_sent_composing: false
+        sel_report: TextSelectRecord.default()
+        comp_sent: false
+        comp_dirty: false
+        queued: false
+        unmark: false
+        platform_discard: false
+        view_gen: 1u64
+        display_buf: []
+        display_gen: 0u64
+        layout: LayoutStore.new()
+        scroll_x: 0.0f32
+        blink_start_ns: 0u64
+        was_focused: false
+        reveal_seen: .None
+        pull_capacity: TEXT_PULL_BYTES
+        geo: FieldGeo.default()
+        cfg: .None
+        focused: false
+        caret_on: false
+        align_dx: 0.0f32
+    }
+}
+
+pub fn TextField.configure(mut f: TextField, p: FieldProps) {
+    f.mode = p.mode
+    f.selection_color = p.selection_color
+    f.caret_color = p.caret_color
+    f.placeholder_color = p.placeholder_color
+    f.lines_min = p.lines_min
+    f.lines_max = p.lines_max
+    f.text_align = p.text_align
+    let secure_now = (p.mode & TEXT_MODE_SECURE) != 0u32 && f.kind != .Multi
+    if secure_now != f.ed.opts.secure {
+        f.invalidate(.All)
+    }
+    f.ed.opts.readonly = (p.mode & TEXT_MODE_READONLY) != 0u32
+    f.ed.opts.secure = secure_now
+    f.ed.opts.filter = zrowui_text.Filter.from_bits(p.filter_bits) ?? zrowui_text.Filter.none()
+}
+
+pub fn TextField.set_placeholder(mut f: TextField, s: [u8]) {
+    f.placeholder.clear()
+    for i in 0u64..s.len() {
+        f.placeholder.push(s[i])
+    }
+}
+
+pub fn TextField.secure(f: TextField) -> bool {
+    f.ed.opts.secure
+}
+
+pub fn TextField.disabled(f: TextField) -> bool {
+    (f.mode & TEXT_MODE_DISABLED) != 0u32
+}
+
+pub fn TextField.readonly(f: TextField) -> bool {
+    f.ed.opts.readonly
+}
+
+@overflow(wrap)
+fn bump_view_gen(mut f: TextField) {
+    f.view_gen = f.view_gen + 1u64
+}
+
+pub fn TextField.invalidate(mut f: TextField, span: ParaSpan) {
+    bump_view_gen(mut f)
+    let eff = match span {
+        .All => ParaSpan.All
+        .Span { first, old_count, new_count } => {
+            if f.ed.opts.secure && (old_count != 0u32 || new_count != 0u32) {
+                ParaSpan.Span { first: 0u32, old_count: 1u32, new_count: 1u32 }
+            } else {
+                ParaSpan.Span { first: first, old_count: old_count, new_count: new_count }
+            }
+        }
+    }
+    f.layout.apply(eff, f.ed.buf.version)
+}
+
+fn TextField.composition_span(f: TextField, before: zrowui_text.RegionLines, had: bool) -> ParaSpan {
+    let now: u32 = match f.ed.composition_lines() {
+        .Some(a) => a.display
+        .None => if had { before.buffer } else { before.display }
+    }
+    .Span { first: before.first, old_count: before.display, new_count: now }
+}
+
+fn TextField.edit_span(mut f: TextField) -> ParaSpan {
+    match f.ed.take_span() {
+        .Some(sp) => .Span { first: sp.first, old_count: sp.old_count, new_count: sp.new_count }
+        .None => ParaSpan.none()
+    }
+}
+
+pub fn TextField.touch(mut f: TextField, now: u64) {
+    f.blink_start_ns = now
+}
+
+pub fn TextField.display(mut f: TextField) -> [u8] from { f } {
+    if f.display_gen != f.view_gen {
+        f.display_buf.clear()
+        f.ed.append_display(mut f.display_buf)
+        f.display_gen = f.view_gen
+    }
+    f.display_buf.view_of()
+}
+
+pub fn TextField.is_empty(f: TextField) -> bool {
+    f.ed.buf.len8() == 0u32 && !f.ed.is_composing()
+}
+
+pub fn TextField.value_len8(f: TextField) -> u64 {
+    let n = f.ed.buf.len8().to_u64()
+    for i in 0u64..f.ed.atoms.live.len() {
+        let p = f.ed.atoms.live[i]
+        let label = f.ed.atoms.atom(p.serial).label
+        n = n - 3u64 + label.len()
+    }
+    n
+}
+
+pub fn TextField.copy_value(f: TextField, mut out: Vec<u8>) {
+    out.clear()
+    let at: u32 = 0u32
+    for i in 0u64..f.ed.atoms.live.len() {
+        let p = f.ed.atoms.live[i]
+        f.ed.buf.append_range(mut out, at, p.at8)
+        let label = f.ed.atoms.atom(p.serial).label
+        for j in 0u64..label.len() {
+            out.push(label[j])
+        }
+        at = p.at8 + 3u32
+    }
+    f.ed.buf.append_range(mut out, at, f.ed.buf.len8())
+}
+
+pub fn TextField.value_offset16(f: TextField, off16: u32) -> u32 {
+    let extra: u32 = 0u32
+    for i in 0u64..f.ed.atoms.live.len() {
+        let p = f.ed.atoms.live[i]
+        let pos = f.ed.buf.pos_of_byte(p.at8) catch { _ => continue }
+        if pos.utf16 + 1u32 <= off16 {
+            let lu = zrowui_text.utf16_units(f.ed.atoms.atom(p.serial).label)
+            extra += sat_sub_u32(lu, 1u32)
+        }
+    }
+    off16 + extra
+}
+
+pub fn TextField.semantics(f: TextField) -> FieldSemantics {
+    let (anchor, focus) = f.ed.selection16()
+    let sec = f.ed.opts.secure
+    let role: FieldRole = if sec {
+        .Secure
+    } else {
+        match f.kind {
+            .Single => .TextField
+            .Multi => .TextArea
+            .Search => .SearchField
+        }
+    }
+    let ph: Vec<u8> = Vec.with_capacity(f.placeholder.len())
+    for i in 0u64..f.placeholder.len() {
+        ph.push(f.placeholder[i])
+    }
+    FieldSemantics {
+        role: role
+        redacted: sec
+        value_len16: f.value_offset16(f.ed.buf.len16())
+        anchor16: f.value_offset16(anchor)
+        focus16: f.value_offset16(focus)
+        placeholder: move ph
+        readonly: f.ed.opts.readonly
+        composing: f.ed.is_composing()
+    }
+}
+
+pub fn TextField.append_text(f: TextField, mut out: Vec<u8>) {
+    f.ed.buf.append_range(mut out, 0u32, f.ed.buf.len8())
+}
+
+fn TextField.pending_edits(f: TextField) -> u64 {
+    f.ed.journal.len() - f.sent
+}
+
+pub fn TextField.pending_atom_bytes(f: TextField) -> u64 {
+    let n: u64 = 0u64
+    for i in f.sent..f.ed.journal.len() {
+        let a = f.ed.journal[i]
+        let ids = f.ed.journal_atoms_of(a)
+        if ids.len() == 0u64 { continue }
+        n += 4u64
+        for j in 0u64..ids.len() {
+            let at = f.ed.atoms.atom(ids[j])
+            n += zrowui_text.ATOM_RECORD_BYTES + at.id.len() + at.label.len()
+        }
+    }
+    n
+}
+
+pub fn TextField.check_room_atoms(f: TextField, incoming: u64, atom_bytes: u64) fails { FieldError } {
+    let max_t = TEXT_MAX_BYTES.to_u64()
+    if incoming > max_t || (incoming > TEXT_INLINE_MAX && incoming > f.pull_capacity) {
+        fail .TooLarge
+    }
+    if atom_bytes != 0u64 && incoming + atom_bytes > min_u64(f.pull_capacity, max_t) {
+        fail .TooLarge
+    }
+    if f.pending_edits() == 0u64 { return }
+    if f.pending_edits() >= TEXT_PENDING_EDITS
+        || f.ed.journal_text.len() + f.pending_atom_bytes() + incoming + atom_bytes > TEXT_PENDING_BYTES
+    {
+        fail .Limit
+    }
+}
+
+pub fn TextField.check_room(f: TextField, incoming: u64) fails { FieldError } {
+    f.check_room_atoms(incoming, 0u64)?
+}
+
+fn TextField.edited(mut f: TextField, now: u64) {
+    f.looks_follow()
+    let sp = f.edit_span()
+    f.invalidate(sp)
+    f.touch(now)
+}
+
+pub fn TextField.type_text(mut f: TextField, text: [u8], now: u64) fails { FieldError } {
+    f.check_room(text.len())?
+    defer f.edited(now)
+    f.ed.insert_text(text, false, now) catch { e => fail field_err_from_editor(e) }
+}
+
+pub fn TextField.paste_text(mut f: TextField, text: [u8], now: u64) fails { FieldError } {
+    f.check_room(text.len())?
+    defer f.edited(now)
+    f.ed.insert_text(text, true, now) catch { e => fail field_err_from_editor(e) }
+}
+
+pub fn TextField.insert_atom(mut f: TextField, a: zrowui_text.Atom, now: u64) fails { FieldError } {
+    let enc = zrowui_text.encoded_atoms_len([a])
+    f.check_room_atoms(3u64, enc)?
+    defer f.edited(now)
+    f.ed.insert_atom(a, now) catch { e => fail field_err_from_editor(e) }
+}
+
+pub fn TextField.delete_by(mut f: TextField, unit: zrowui_text.DeleteUnit, now: u64) fails { FieldError } {
+    f.check_room(0u64)?
+    defer f.edited(now)
+    f.ed.delete_by(unit, now) catch { e => fail field_err_from_editor(e) }
+}
+
+pub fn TextField.delete_range16(mut f: TextField, s16: u32, e16: u32, now: u64) fails { FieldError } {
+    f.check_room(0u64)?
+    defer f.edited(now)
+    f.ed.delete_range16(s16, e16, now) catch { e => fail field_err_from_editor(e) }
+}
+
+pub fn TextField.replace_range16(mut f: TextField, s16: u32, e16: u32, text: [u8], now: u64) fails { FieldError } {
+    f.check_room(text.len())?
+    defer f.edited(now)
+    f.ed.replace_range16(s16, e16, text, now) catch { e => fail field_err_from_editor(e) }
+}
+
+pub fn TextField.delete_to_line_end(mut f: TextField, now: u64) fails { FieldError } {
+    f.check_room(0u64)?
+    defer f.edited(now)
+    f.ed.delete_to_line_end(now) catch { e => fail field_err_from_editor(e) }
+}
+
+pub fn TextField.move_caret(mut f: TextField, m: zrowui_text.CaretMove, extend: bool, now: u64) fails { FieldError } {
+    defer f.touch(now)
+    f.ed.move_caret(m, extend, .None) catch { e => fail field_err_from_editor(e) }
+}
+
+pub fn TextField.move_vertical_with_layout<E: ShapePort>(
+    mut f: TextField,
+    engine: E,
+    cfg: LayoutConfig,
+    dir: i32,
+    extend: bool,
+    now: u64,
+) fails { FieldError } {
+    defer f.touch(now)
+    if f.ed.is_composing() { fail .Busy }
+    if f.ed.opts.secure {
+        f.ed.move_caret(if dir < 0i32 { .Up } else { .Down }, extend, .None) catch { e => fail field_err_from_editor(e) }
+        return
+    }
+    let (_, focus) = f.ed.selection16()
+    let from = zrowui_text.CaretPosition { index: focus, affinity: f.ed.affinity }
+    let res = (try layout_vertical_move(engine, cfg, mut f.layout, f.ed, from, dir, f.ed.goal_x)).ok() ?? .None
+    match res {
+        .Some(step) => {
+            f.ed.move_to(step.pos, extend) catch { e => fail field_err_from_editor(e) }
+            f.ed.goal_x = .Some(step.x)
+        }
+        .None => {
+            f.ed.move_caret(if dir < 0i32 { .Up } else { .Down }, extend, .None) catch { e => fail field_err_from_editor(e) }
+        }
+    }
+}
+
+pub fn TextField.visual_line_edge<E: ShapePort>(
+    mut f: TextField,
+    engine: E,
+    cfg: Option<LayoutConfig>,
+    to_end: bool,
+) -> Option<LineEdge> {
+    if f.ed.opts.secure { return .None }
+    let .Some(c) = cfg else { return .None }
+    let (_, focus) = f.ed.selection16()
+    let pos = zrowui_text.CaretPosition { index: focus, affinity: f.ed.affinity }
+    (try layout_line_edge(engine, c, mut f.layout, f.ed, pos, to_end)).ok() ?? .None
+}
+
+pub fn TextField.caret_rtl<E: ShapePort>(
+    mut f: TextField,
+    engine: E,
+    cfg: Option<LayoutConfig>,
+) -> bool {
+    if f.ed.opts.secure { return false }
+    let .Some(c) = cfg else { return false }
+    let (_, focus) = f.ed.selection16()
+    (try layout_para_rtl(engine, c, mut f.layout, f.ed, focus)).ok() ?? false
+}
+
+pub fn TextField.move_visual<E: ShapePort>(
+    mut f: TextField,
+    engine: E,
+    cfg: Option<LayoutConfig>,
+    direction: i8,
+    extend: bool,
+    now: u64,
+) fails { FieldError } {
+    if f.ed.is_composing() { fail .Busy }
+    if f.ed.opts.secure {
+        return f.move_caret(if direction < 0i8 { .Left } else { .Right }, extend, now)?
+    }
+    let .Some(c) = cfg else {
+        return f.move_caret(if direction < 0i8 { .Left } else { .Right }, extend, now)?
+    }
+    defer f.touch(now)
+    let (anchor, focus) = f.ed.selection16()
+    let z = zrowui_text.CaretPosition { index: focus, affinity: f.ed.affinity }
+    if !extend && f.ed.has_selection() {
+        let a = zrowui_text.CaretPosition { index: anchor, affinity: f.ed.anchor_affinity }
+        let pick = if f.ed.spans_lines() {
+            if (a.index < z.index) == (direction < 0i8) { a } else { z }
+        } else {
+            let ax_opt = (try layout_caret_x(engine, c, mut f.layout, f.ed, a)).ok()
+            let zx_opt = (try layout_caret_x(engine, c, mut f.layout, f.ed, z)).ok()
+            match (ax_opt, zx_opt) {
+                (.Some(ax), .Some(zx)) => if (ax < zx) == (direction < 0i8) { a } else { z }
+                _ => z
+            }
+        }
+        f.ed.move_to(pick, false) catch { e => fail field_err_from_editor(e) }
+        return
+    }
+    let next_opt = try {
+        layout_visual_next(engine, c, mut f.layout, f.ed, z, direction)?
+    } catch {
+        _ => {
+            f.ed.move_caret(if direction < 0i8 { .Left } else { .Right }, extend, .None) catch { e => fail field_err_from_editor(e) }
+            return
+        }
+    }
+    f.ed.move_to(next_opt ?? z, extend) catch { e => fail field_err_from_editor(e) }
+}
+
+pub fn TextField.move_visual_line<E: ShapePort>(
+    mut f: TextField,
+    engine: E,
+    cfg: Option<LayoutConfig>,
+    to_end: bool,
+    extend: bool,
+    now: u64,
+) fails { FieldError } {
+    if f.ed.is_composing() { fail .Busy }
+    defer f.touch(now)
+    let .Some(e) = f.visual_line_edge(engine, cfg, to_end) else {
+        f.ed.move_caret(if to_end { .LineEnd } else { .LineStart }, extend, .None) catch { er => fail field_err_from_editor(er) }
+        return
+    }
+    let (anchor, _) = f.ed.selection16()
+    f.ed.set_selection_utf16(if extend { anchor } else { e.target }, e.target) catch { er => fail field_err_from_editor(er) }
+    if e.upstream {
+        f.ed.affinity = .Upstream
+    }
+}
+
+pub fn TextField.delete_visual_line_backward<E: ShapePort>(
+    mut f: TextField,
+    engine: E,
+    cfg: Option<LayoutConfig>,
+    now: u64,
+) fails { FieldError } {
+    if f.ed.has_selection() {
+        return f.delete_by(.Backward, now)?
+    }
+    let .Some(e) = f.visual_line_edge(engine, cfg, false) else {
+        return f.delete_by(.LineBackward, now)?
+    }
+    let (_, focus) = f.ed.selection16()
+    f.delete_range16(e.target, focus, now)?
+}
+
+pub fn TextField.select_all(mut f: TextField, now: u64) fails { FieldError } {
+    defer f.touch(now)
+    f.ed.select_all() catch { e => fail field_err_from_editor(e) }
+}
+
+pub fn TextField.set_selection16(mut f: TextField, anchor: u32, focus: u32, now: u64) fails { FieldError } {
+    defer f.touch(now)
+    f.ed.set_selection_utf16(anchor, focus) catch { e => fail field_err_from_editor(e) }
+}
+
+pub fn TextField.select_word_at(mut f: TextField, at16: u32, now: u64) fails { FieldError } {
+    defer f.touch(now)
+    f.ed.select_word_at(at16) catch { e => fail field_err_from_editor(e) }
+}
+
+pub fn TextField.select_line_at(mut f: TextField, at16: u32, now: u64) fails { FieldError } {
+    defer f.touch(now)
+    f.ed.select_line_at(at16) catch { e => fail field_err_from_editor(e) }
+}
+
+pub fn TextField.undo(mut f: TextField, now: u64) fails { FieldError } {
+    f.check_room(f.ed.hist.undo_bytes())?
+    defer f.edited(now)
+    f.ed.undo() catch { e => fail field_err_from_editor(e) }
+}
+
+pub fn TextField.redo(mut f: TextField, now: u64) fails { FieldError } {
+    f.check_room(f.ed.hist.redo_bytes())?
+    defer f.edited(now)
+    f.ed.redo() catch { e => fail field_err_from_editor(e) }
+}
+
+pub fn TextField.set_marked(mut f: TextField, text: [u8], sel_start16: u32, sel_len16: u32, now: u64) fails { FieldError } {
+    defer {
+        f.comp_dirty = true
+        f.touch(now)
+    }
+    let had = f.ed.composition_lines()
+    let before = had ?? f.ed.selection_lines()
+    f.ed.set_marked(text, sel_start16, sel_len16) catch {
+        e => {
+            f.invalidate(ParaSpan.none())
+            fail field_err_from_editor(e)
+        }
+    }
+    let sp = f.composition_span(before, had.is_some())
+    f.invalidate(sp)
+}
+
+pub fn TextField.commit_marked(mut f: TextField, text: Option<[u8]>, now: u64) fails { FieldError } {
+    let incoming = match text {
+        .Some(t) => t.len()
+        .None => f.ed.composition_marked().len()
+    }
+    f.check_room(incoming)?
+    defer {
+        f.comp_dirty = true
+        f.touch(now)
+    }
+    let had = f.ed.composition_lines()
+    f.ed.commit_marked(text, now) catch {
+        e => {
+            f.invalidate(ParaSpan.none())
+            fail field_err_from_editor(e)
+        }
+    }
+    if had is .Some(c) {
+        f.invalidate(.Span { first: c.first, old_count: c.display, new_count: c.buffer })
+    }
+    let sp = f.edit_span()
+    f.invalidate(sp)
+}
+
+pub fn TextField.cancel_marked(mut f: TextField, now: u64) {
+    let .Some(had) = f.ed.composition_lines() else { return }
+    f.ed.cancel_marked()
+    f.comp_dirty = true
+    f.invalidate(.Span { first: had.first, old_count: had.display, new_count: had.buffer })
+    f.touch(now)
+}
+
+pub fn TextField.can_perform(f: TextField, cmd: EditCommand) -> bool {
+    if f.disabled() || f.ed.is_composing() { return false }
+    match cmd {
+        .Copy => f.ed.can_copy()
+        .Cut => f.ed.can_cut()
+        .Paste => f.ed.can_paste()
+        .Undo => f.ed.can_undo() && !f.ed.opts.readonly
+        .Redo => f.ed.can_redo() && !f.ed.opts.readonly
+        .SelectAll => true
+    }
+}
+
+pub fn TextField.paste_from<C: ClipboardPort>(mut f: TextField, cb: C, now: u64) -> PasteResult fails { FieldError } {
+    let text: Vec<u8> = []
+    let got = ClipboardPort.read(cb, mut text) catch {
+        ClipboardError.OutOfMemory => fail .OutOfMemory
+        ClipboardError.Platform => return .Refused
+    }
+    match got {
+        .None => return .Refused
+        .Pending { ticket } => return .Pending { ticket: ticket }
+        .Text => {}
+    }
+    if text.len() == 0u64 { return .Refused }
+    f.paste_text(text.view_of(), now)?
+    .Done
+}
+
+pub fn TextField.perform<C: ClipboardPort>(mut f: TextField, cmd: EditCommand, cb: Option<C>, now: u64) -> bool fails { FieldError } {
+    if !f.can_perform(cmd) { return false }
+    match cmd {
+        .SelectAll => f.select_all(now)?
+        .Undo => f.undo(now)?
+        .Redo => f.redo(now)?
+        .Copy => {
+            let .Some(c) = cb else { return false }
+            let out: Vec<u8> = []
+            f.ed.copy_selection(mut out) catch { e => fail field_err_from_editor(e) }
+            ClipboardPort.write(c, out.view_of()) catch {
+                ClipboardError.OutOfMemory => fail .OutOfMemory
+                ClipboardError.Platform => return false
+            }
+        }
+        .Cut => {
+            let .Some(c) = cb else { return false }
+            f.check_room(0u64)?
+            let out: Vec<u8> = []
+            f.ed.copy_selection(mut out) catch { e => fail field_err_from_editor(e) }
+            ClipboardPort.write(c, out.view_of()) catch {
+                ClipboardError.OutOfMemory => fail .OutOfMemory
+                ClipboardError.Platform => return false
+            }
+            defer f.edited(now)
+            f.ed.cut(now) catch { e => fail field_err_from_editor(e) }
+        }
+        .Paste => {
+            let .Some(c) = cb else { return false }
+            match f.paste_from(c, now)? {
+                .Refused => return false
+                .Done => return true
+                .Pending { ticket } => {
+                    ClipboardPort.cancel(c, ticket)
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+// ---- App text_edit ----
+
+pub struct AppEdit {
+    pub base: u64
+    pub start16: u32
+    pub end16: u32
+    pub anchor: u32
+    pub focus: u32
+    pub flags: u32
+    pub request_id: u32
+    pub atom_list: Vec<u8>
+}
+
+pub fn split_edit(rest: [u8], flags: u32) -> Option<(ByteSpan, ByteSpan)> {
+    if (flags & TEXT_EDIT_ATOMS) == 0u32 {
+        return .Some((ByteSpan { off: 0u32, len: rest.len().to_u32() }, ByteSpan.empty()))
+    }
+    if rest.len() < 8u64 { return .None }
+    let alen = rd_u32_le(rest, rest.len() - 4u64).to_u64()
+    if alen < 4u64 || alen > rest.len() - 4u64 { return .None }
+    let tlen = rest.len() - 4u64 - alen
+    .Some((
+        ByteSpan { off: 0u32, len: tlen.to_u32() },
+        ByteSpan { off: tlen.to_u32(), len: alen.to_u32() },
+    ))
+}
+
+pub fn TextField.app_edit(mut f: TextField, e: AppEdit, text: [u8], now: u64) -> bool fails { FieldError } {
+    let merge = (e.flags & TEXT_EDIT_MERGE_UNDO) != 0u32
+    let cancel = (e.flags & TEXT_EDIT_CANCEL_COMPOSITION) != 0u32
+    let clamp = (e.flags & TEXT_EDIT_CLAMP_SELECTION) != 0u32
+    let preserve = (e.flags & TEXT_EDIT_PRESERVE_SELECTION) != 0u32
+    let paste = (e.flags & TEXT_EDIT_PASTE) != 0u32
+    if f.ed.is_composing() && !cancel { fail .Busy }
+    if e.base != f.ed.version() { fail .StaleVersion }
+    let keep = e.anchor == TEXT_KEEP_SELECTION && e.focus == TEXT_KEEP_SELECTION
+    if !keep && (e.anchor == TEXT_KEEP_SELECTION || e.focus == TEXT_KEEP_SELECTION) {
+        fail .TextRange
+    }
+    if (e.flags & TEXT_EDIT_SELECTION_ONLY) != 0u32 {
+        if keep || text.len() != 0u64 { fail .TextRange }
+        let _ = f.ed.buf.pos_of_utf16(e.anchor, .Strict) catch { _ => fail .TextRange }
+        let _ = f.ed.buf.pos_of_utf16(e.focus, .Strict) catch { _ => fail .TextRange }
+        if cancel && f.ed.is_composing() {
+            if f.ed.composition_lines() is .Some(had) {
+                f.ed.cancel_marked()
+                f.invalidate(.Span { first: had.first, old_count: had.display, new_count: had.buffer })
+                f.comp_dirty = true
+                f.unmark = true
+            }
+        }
+        defer f.touch(now)
+        f.ed.set_selection_utf16(e.anchor, e.focus) catch { er => fail field_err_from_editor(er) }
+        return false
+    }
+    let has_atoms = (e.flags & TEXT_EDIT_ATOMS) != 0u32
+    f.check_room_atoms(text.len(), if has_atoms { e.atom_list.len() } else { 0u64 })?
+    let list: Vec<zrowui_text.Atom> = []
+    if has_atoms {
+        zrowui_text.decode_atom_list(e.atom_list.view_of(), mut list) catch { _ => fail .AtomMismatch }
+    }
+    let epoch = f.ed.atoms.epoch
+    let had = f.ed.composition_lines()
+    let flags = zrowui_text.AppEditFlags {
+        merge_undo: merge
+        cancel_composition: cancel
+        clamp_selection: clamp
+        preserve_selection: preserve
+        paste: paste
+    }
+    let sel_in: Option<zrowui_text.SelIn> = if keep {
+        .None
+    } else {
+        .Some(zrowui_text.SelIn { anchor: e.anchor, focus: e.focus })
+    }
+    let r = f.ed.app_replace_atoms(e.base, e.start16, e.end16, text, list.view_of(), flags, sel_in, now) catch {
+        er => {
+            if f.ed.atoms.epoch != epoch { f.invalidate(.All) }
+            fail field_err_from_editor(er)
+        }
+    }
+    if r.composition_cancelled {
+        if had is .Some(c) {
+            f.invalidate(.Span { first: c.first, old_count: c.display, new_count: c.buffer })
+        }
+    }
+    f.edited(now)
+    if r.composition_cancelled {
+        f.comp_dirty = true
+        f.unmark = true
+    }
+    if r.delta.is_some() {
+        let last = f.ed.journal.len() - 1u64
+        f.ed.journal[last].request_id = e.request_id
+        f.ed.journal[last].cancelled_composition = r.composition_cancelled
+        return true
+    }
+    if !keep {
+        f.ed.set_selection_utf16(e.anchor, e.focus) catch { er => fail field_err_from_editor(er) }
+    }
+    false
+}
+
+pub fn TextField.take_unmark(mut f: TextField) -> bool {
+    let u = f.unmark || f.platform_discard
+    f.unmark = false
+    f.platform_discard = false
+    u
+}
+
+pub fn TextField.owes(f: TextField) -> bool {
+    if f.sent < f.ed.journal.len() { return true }
+    if f.comp_dirty && (f.ed.is_composing() || f.comp_sent) { return true }
+    let (anchor, focus) = f.ed.selection16()
+    anchor != f.sel_sent_anchor || focus != f.sel_sent_focus || f.ed.is_composing() != f.sel_sent_composing
+}
+
+fn emit_field_event<S: FieldEventSink>(
+    mut sink: S,
+    event_type: u16,
+    bytes: [u8],
+    reserving: bool,
+) -> u8 {
+    if reserving {
+        sink.emit_critical_reserving(event_type, bytes, EVENT_INPUT_RESERVE_ITEMS, EVENT_INPUT_RESERVE_BYTES)
+    } else {
+        sink.emit_critical(event_type, bytes)
+    }
+}
+
+pub fn TextField.flush<S: FieldEventSink, O: OrderedPort>(
+    mut f: TextField,
+    mut sink: S,
+    ordered: O,
+    pull: view zrowui_text.PullArena,
+    input_pending: bool,
+    now_ns: u64,
+) -> FlushStatus {
+    let ts_lo = (now_ns & 0xFFFF_FFFFu64).to_u32()
+    let ts_hi = (now_ns >> 32u64).to_u32()
+    let key: u64 = (f.generation.to_u64() << 32u64) | f.node.to_u64()
+    let emitting = f.sent < f.ed.journal.len() || (f.comp_dirty && (f.ed.is_composing() || f.comp_sent))
+    if emitting && input_pending { return .Blocked }
+    if emitting && ordered.waiting(f.node) { return .Blocked }
+    let buf: Vec<u8> = Vec.with_capacity(TEXT_CHANGE_TEXT_OFF + TEXT_INLINE_MAX)
+    while f.sent < f.ed.journal.len() {
+        let a = f.ed.journal[f.sent]
+        let text = f.ed.journal_text_of(a)
+        let edit_atoms = f.ed.journal_atoms_of(a)
+        let flags: u32 = 0u32
+        let inline_len = text.len()
+        let atoms_len: u32 = 0u32
+        if text.len() > TEXT_INLINE_MAX || edit_atoms.len() != 0u64 {
+            if edit_atoms.len() != 0u64 {
+                let list: Vec<zrowui_text.Atom> = []
+                for j in 0u64..edit_atoms.len() {
+                    list.push(f.ed.atoms.atom(edit_atoms[j]))
+                }
+                atoms_len = zrowui_text.encoded_atoms_len(list.view_of()).to_u32()
+                if !f.parked {
+                    let blob: Vec<u8> = Vec.with_capacity(text.len() + atoms_len.to_u64())
+                    for j in 0u64..text.len() {
+                        blob.push(text[j])
+                    }
+                    zrowui_text.encode_atom_list(list.view_of(), mut blob)
+                    let ok = try {
+                        pull.put(key, a.delta.version, blob.view_of())?
+                        true
+                    } catch {
+                        _ => false
+                    }
+                    if !ok { return .Blocked }
+                    f.parked = true
+                }
+                flags = flags | TEXT_CHANGE_ATOMS
+            } else if !f.parked {
+                let ok = try {
+                    pull.put(key, a.delta.version, text)?
+                    true
+                } catch {
+                    _ => false
+                }
+                if !ok { return .Blocked }
+                f.parked = true
+            }
+            flags = flags | TEXT_CHANGE_PULL
+            inline_len = 0u64
+        }
+        if a.cancelled_composition {
+            flags = flags | TEXT_CHANGE_CANCELLED_COMPOSITION
+        }
+        let total = sat_add_u32(sat_sub_u32(f.total16, a.delta.old16), a.delta.new16)
+        buf.clear()
+        for _ in 0u64..TEXT_CHANGE_TEXT_OFF {
+            buf.push(0u8)
+        }
+        let hdr = buf.items.slice_mut(0u64, TEXT_CHANGE_TEXT_OFF)
+        wr_u32_le(mut hdr, 0u64, f.node)
+        wr_u32_le(mut hdr, 4u64, f.generation)
+        wr_u32_le(mut hdr, 8u64, (a.delta.version & 0xFFFF_FFFFu64).to_u32())
+        wr_u32_le(mut hdr, 12u64, (a.delta.version >> 32u64).to_u32())
+        wr_u32_le(mut hdr, 16u64, a.cause.to_u32())
+        wr_u32_le(mut hdr, 20u64, flags)
+        wr_u32_le(mut hdr, 24u64, a.delta.start16)
+        wr_u32_le(mut hdr, 28u64, a.delta.start8)
+        wr_u32_le(mut hdr, 32u64, a.delta.old16)
+        wr_u32_le(mut hdr, 36u64, a.delta.new16)
+        wr_u32_le(mut hdr, 40u64, a.delta.old8)
+        wr_u32_le(mut hdr, 44u64, a.delta.new8)
+        wr_u32_le(mut hdr, 48u64, a.anchor16)
+        wr_u32_le(mut hdr, 52u64, a.focus16)
+        wr_u32_le(mut hdr, 56u64, total)
+        wr_u32_le(mut hdr, 60u64, a.request_id)
+        wr_u32_le(mut hdr, 64u64, ts_lo)
+        wr_u32_le(mut hdr, 68u64, ts_hi)
+        for j in 0u64..inline_len {
+            buf.push(text[j])
+        }
+        if (flags & TEXT_CHANGE_ATOMS) != 0u32 {
+            let off = buf.len()
+            for _ in 0u64..4u64 {
+                buf.push(0u8)
+            }
+            wr_u32_le(mut buf.items.slice_mut(off, off + 4u64), 0u64, atoms_len)
+        }
+        let is_app = a.cause == zrowui_abi.TEXT_TEXT_CAUSE_APP
+        let emit_ok = emit_field_event(mut sink, zrowui_abi.TEXT_EVENT_TYPE_TEXT_CHANGE.to_u16(), buf.view_of(), is_app)
+        if emit_ok == 1u8 { return .Blocked }
+        if emit_ok == 2u8 && f.parked {
+            pull.release(key, a.delta.version)
+        }
+        f.parked = false
+        f.total16 = total
+        f.sent += 1u64
+    }
+    if f.sent != 0u64 {
+        f.ed.clear_journal()
+        f.sent = 0u64
+    }
+    if f.comp_dirty {
+        let active = f.ed.is_composing()
+        if active || f.comp_sent {
+            if !f.send_compose(mut sink, active, ts_lo, ts_hi) {
+                return .Blocked
+            }
+            f.comp_sent = active
+        }
+        f.comp_dirty = false
+    }
+    let (anchor, focus) = f.ed.selection16()
+    let composing = f.ed.is_composing()
+    if anchor != f.sel_sent_anchor || focus != f.sel_sent_focus || composing != f.sel_sent_composing {
+        let v = f.ed.version()
+        f.sel_report = TextSelectRecord {
+            target_index: f.node
+            target_generation: f.generation
+            version_lo: (v & 0xFFFF_FFFFu64).to_u32()
+            version_hi: (v >> 32u64).to_u32()
+            anchor: anchor
+            focus: focus
+            flags: if composing { TEXT_SELECT_COMPOSING } else { 0u32 }
+            timestamp_lo: ts_lo
+            timestamp_hi: ts_hi
+        }
+        ordered.mark(f.node)
+        f.sel_sent_anchor = anchor
+        f.sel_sent_focus = focus
+        f.sel_sent_composing = composing
+    }
+    .Done
+}
+
+fn TextField.send_compose<S: FieldEventSink>(
+    f: TextField,
+    mut sink: S,
+    active: bool,
+    ts_lo: u32,
+    ts_hi: u32,
+) -> bool {
+    let v = f.ed.version()
+    let (_, focus) = f.ed.selection16()
+    let info = f.ed.composition_info() ?? zrowui_text.CompositionInfo {
+        anchor16: focus
+        marked16: 0u32
+        sel_start16: 0u32
+        sel_len16: 0u32
+        replaced16: 0u32
+    }
+    let marked = f.ed.composition_marked()
+    let n = min_u64(marked.len(), TEXT_COMPOSE_INLINE_MAX)
+    while n > 0u64 && n < marked.len() && (marked[n] & 0xC0u8) == 0x80u8 {
+        n -= 1u64
+    }
+    let flags: u32 = (if active { 0u32 } else { TEXT_COMPOSE_ENDED })
+        | (if n < marked.len() { TEXT_COMPOSE_TRUNCATED } else { 0u32 })
+    let buf: Vec<u8> = Vec.with_capacity(TEXT_COMPOSE_TEXT_OFF + n)
+    for _ in 0u64..TEXT_COMPOSE_TEXT_OFF {
+        buf.push(0u8)
+    }
+    let hdr = buf.items.slice_mut(0u64, TEXT_COMPOSE_TEXT_OFF)
+    wr_u32_le(mut hdr, 0u64, f.node)
+    wr_u32_le(mut hdr, 4u64, f.generation)
+    wr_u32_le(mut hdr, 8u64, (v & 0xFFFF_FFFFu64).to_u32())
+    wr_u32_le(mut hdr, 12u64, (v >> 32u64).to_u32())
+    wr_u32_le(mut hdr, 16u64, info.anchor16)
+    wr_u32_le(mut hdr, 20u64, info.marked16)
+    wr_u32_le(mut hdr, 24u64, info.sel_start16)
+    wr_u32_le(mut hdr, 28u64, info.sel_len16)
+    wr_u32_le(mut hdr, 32u64, info.replaced16)
+    wr_u32_le(mut hdr, 36u64, flags)
+    wr_u32_le(mut hdr, 40u64, marked.len().to_u32())
+    wr_u32_le(mut hdr, 44u64, n.to_u32())
+    wr_u32_le(mut hdr, 48u64, ts_lo)
+    wr_u32_le(mut hdr, 52u64, ts_hi)
+    for j in 0u64..n {
+        buf.push(marked[j])
+    }
+    emit_field_event(mut sink, zrowui_abi.TEXT_EVENT_TYPE_TEXT_COMPOSE.to_u16(), buf.view_of(), f.unmark) != 1u8
+}

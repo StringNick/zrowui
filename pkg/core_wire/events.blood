@@ -1,0 +1,1695 @@
+namespace zrowui_core_wire
+
+/// Bulk wrap-around copy helpers implemented in `pkg/core_wire/c/ring_copy.c`.
+pub extern service RingCopyC {
+    fn write_wrap(base_ptr: u64, ring_size: u32, offset: u32, src: [u8]) -> i32 = "zrowui_cw_ring_write_wrap"
+    fn read_wrap(base_ptr: u64, ring_size: u32, offset: u32, mut dst: [u8]) -> i32 = "zrowui_cw_ring_read_wrap"
+}
+
+/// Pending coalescible event slot layout:
+/// 16 generic keys + 5 per-window slots (pointer_move, drag_over, wheel, magnify, frame_tick) + 1 diag_sample.
+pub const EVENT_SLOTS: u64 = 16u64 + 5u64 * 64u64 + 1u64
+pub const EVENT_SLOT_WORDS: u64 = 6u64
+pub const REPORT_POOL_IDLE_CAP: u64 = 4u64
+
+/// Inline 337-bit presence bitset (`[u64; 6]`, zero heap allocation).
+@derive(Copy, Eq, Show)
+pub struct SlotBits {
+    pub words: [u64; 6]
+}
+
+pub fn SlotBits.empty() -> SlotBits {
+    SlotBits { words: [0u64; 6] }
+}
+
+pub fn SlotBits.is_set(b: SlotBits, idx: u64) -> bool {
+    if idx >= EVENT_SLOTS {
+        return false
+    }
+    let w = idx / 64u64
+    let bit = idx & 63u64
+    (b.words[w] & (1u64 << bit)) != 0u64
+}
+
+pub fn SlotBits.set(mut b: SlotBits, idx: u64) {
+    if idx >= EVENT_SLOTS {
+        return
+    }
+    let w = idx / 64u64
+    let bit = idx & 63u64
+    b.words[w] = b.words[w] | (1u64 << bit)
+}
+
+pub fn SlotBits.unset(mut b: SlotBits, idx: u64) {
+    if idx >= EVENT_SLOTS {
+        return
+    }
+    let w = idx / 64u64
+    let bit = idx & 63u64
+    b.words[w] = b.words[w] & ((1u64 << bit) ^ std.u64.MAX)
+}
+
+pub fn SlotBits.count(b: SlotBits) -> u32 {
+    let total: u32 = 0u32
+    for w in 0u64..EVENT_SLOT_WORDS {
+        let v = b.words[w]
+        while v != 0u64 {
+            v = v & (v - 1u64)
+            total += 1u32
+        }
+    }
+    total
+}
+
+/// Clears all bits.
+pub fn SlotBits.clear(mut b: SlotBits) {
+    for w in 0u64..EVENT_SLOT_WORDS {
+        b.words[w] = 0u64
+    }
+}
+
+/// Slot index helpers matching Zig `Events.*Key`.
+pub fn event_wheel_key(slot: u32) -> u64 {
+    EVENT_MAX_KEYS.to_u64() + 2u64 * MAX_WINDOWS.to_u64() + slot.to_u64()
+}
+
+pub fn event_magnify_key(slot: u32) -> u64 {
+    EVENT_MAX_KEYS.to_u64() + 3u64 * MAX_WINDOWS.to_u64() + slot.to_u64()
+}
+
+pub fn event_frame_tick_key(slot: u32) -> u64 {
+    EVENT_MAX_KEYS.to_u64() + 4u64 * MAX_WINDOWS.to_u64() + slot.to_u64()
+}
+
+pub fn event_diag_sample_key() -> u64 {
+    EVENT_MAX_KEYS.to_u64() + 5u64 * MAX_WINDOWS.to_u64()
+}
+
+/// Result of attempting to write one whole frame into the EventRing.
+@derive(Copy, Eq, Show)
+pub enum RingWriteResult {
+    Written,
+    Full,
+    Closed,
+}
+
+/// Result of the reader's control call (`Events.consumed`).
+@derive(Copy, Eq, Show, Default)
+pub struct ConsumedResult {
+    pub ring: bool
+    pub valid: bool
+    pub write: u32
+    pub state: u32
+}
+
+/// Pure EventRing index & doorbell state machine (zero FFI, wrapping u32 indices).
+@derive(Copy, Eq, Show)
+pub struct EventRingState {
+    pub size: u32
+    pub mask: u32
+    pub write: u32
+    pub read: u32
+    pub armed: bool
+    pub doorbells: u32
+}
+
+pub fn EventRingState.new(size: u32) -> EventRingState {
+    assert size != 0u32 && (size & (size - 1u32)) == 0u32 && size <= (1u32 << 31u32)
+    EventRingState {
+        size: size,
+        mask: size - 1u32,
+        write: 0u32,
+        read: 0u32,
+        armed: false,
+        doorbells: 0u32,
+    }
+}
+
+@overflow(wrap)
+pub fn EventRingState.unread(s: EventRingState) -> u32 {
+    s.write - s.read
+}
+
+@overflow(wrap)
+pub fn EventRingState.free(s: EventRingState) -> u32 {
+    s.size - (s.write - s.read)
+}
+
+@overflow(wrap)
+pub fn EventRingState.release(mut s: EventRingState, read: u32) -> bool {
+    if read - s.read > s.write - s.read {
+        return false
+    }
+    s.read = read
+    true
+}
+
+pub fn EventRingState.arm_if_drained(mut s: EventRingState) -> bool {
+    if s.read != s.write {
+        return false
+    }
+    s.armed = true
+    true
+}
+
+@overflow(wrap)
+pub fn EventRingState.advance(mut s: EventRingState, n: u32) {
+    s.write += n
+}
+
+/// In-memory `Vec<u8>`-backed EventRing for pure deterministic unit tests.
+pub struct MemEventRing {
+    pub state: EventRingState
+    pub data: Vec<u8>
+    pub doorbell_rings: u32
+    pub doorbell_gone: bool
+    pub half_closed: u32
+}
+
+pub fn MemEventRing.new(size: u32) -> MemEventRing {
+    let cap = size.to_u64()
+    let data: Vec<u8> = Vec.with_capacity(cap)
+    for _i in 0u64..cap {
+        data.push(0u8)
+    }
+    MemEventRing {
+        state: EventRingState.new(size),
+        data: move data,
+        doorbell_rings: 0u32,
+        doorbell_gone: false,
+        half_closed: 0u32,
+    }
+}
+
+@overflow(wrap)
+pub fn MemEventRing.write_frame(mut r: MemEventRing, frame: [u8]) -> RingWriteResult {
+    let n = frame.len().to_u32()
+    if n == 0u32 || n > r.state.size || n > r.state.free() {
+        return .Full
+    }
+    let at = (r.state.write & r.state.mask).to_u64()
+    let size_u64 = r.state.size.to_u64()
+    let first = if frame.len() < size_u64 - at { frame.len() } else { size_u64 - at }
+    for i in 0u64..first {
+        r.data[at + i] = frame[i]
+    }
+    for i in first..frame.len() {
+        r.data[i - first] = frame[i]
+    }
+    r.state.advance(n)
+    if r.state.armed {
+        r.state.armed = false
+        if r.doorbell_gone {
+            return .Closed
+        }
+        r.doorbell_rings += 1u32
+        r.state.doorbells += 1u32
+    }
+    .Written
+}
+
+@overflow(wrap)
+pub fn MemEventRing.read_at(r: MemEventRing, from: u32, mut out: Vec<u8>, len: u64) {
+    for i in 0u64..len {
+        let idx = ((from + i.to_u32()) & r.state.mask).to_u64()
+        out.push(r.data[idx])
+    }
+}
+
+/// Production shared-memory EventRing backed by `zrowui_ffi_shims.EventRing` and `RingCopyC`.
+pub linear struct ShmEventRing {
+    pub state: EventRingState
+    pub ring: zrowui_ffi_shims.EventRing
+    pub closed: bool
+}
+
+pub fn ShmEventRing.open() -> ShmEventRing needs { zrowui_ffi_shims.EventRingC } fails { zrowui_ffi_shims.EventRingError } {
+    let ring = zrowui_ffi_shims.EventRing.open()?
+    let size = ring.size()
+    ShmEventRing {
+        state: EventRingState.new(size),
+        ring: move ring,
+        closed: false,
+    }
+}
+
+@overflow(wrap)
+pub fn ShmEventRing.write_frame(mut r: ShmEventRing, frame: [u8]) -> RingWriteResult needs { RingCopyC, zrowui_ffi_shims.EventRingC } {
+    let n = frame.len().to_u32()
+    if n == 0u32 || n > r.state.size || n > r.state.free() {
+        return .Full
+    }
+    let rc = RingCopyC.write_wrap(r.ring.base_ptr(), r.state.size, r.state.write, frame)
+    if rc != 0i32 {
+        return .Closed
+    }
+    r.state.advance(n)
+    if r.state.armed {
+        r.state.armed = false
+        let db = r.ring.ring_doorbell()
+        if db != 1i32 {
+            return .Closed
+        }
+        r.state.doorbells += 1u32
+    }
+    .Written
+}
+
+pub fn ShmEventRing.read_at(r: ShmEventRing, from: u32, mut out: [u8]) -> bool needs { RingCopyC, zrowui_ffi_shims.EventRingC } {
+    RingCopyC.read_wrap(r.ring.base_ptr(), r.state.size, from, mut out) == 0i32
+}
+
+pub fn ShmEventRing.shutdown_write(mut r: ShmEventRing) needs { zrowui_ffi_shims.EventRingC } {
+    if !r.closed {
+        r.closed = true
+        let _ = r.ring.shutdown_write()
+    }
+}
+
+pub fn ShmEventRing.close(move r: ShmEventRing) needs { zrowui_ffi_shims.EventRingC } {
+    let ShmEventRing { state: _, ring, closed: _ } = move r
+    ring.close()
+}
+
+/// Single whole-frame EventRing transport (legacy partial-write `out_off` stream removed).
+pub linear struct EventRingTransport {
+    pub has_mem: bool
+    pub mem: MemEventRing
+    pub shm: Option<ShmEventRing>
+}
+
+pub fn EventRingTransport.from_mem(move mem: MemEventRing) -> EventRingTransport {
+    EventRingTransport { has_mem: true, mem: move mem, shm: .None }
+}
+
+pub fn EventRingTransport.from_shm(move shm: ShmEventRing) -> EventRingTransport {
+    EventRingTransport { has_mem: false, mem: MemEventRing.new(64u32), shm: .Some(move shm) }
+}
+
+fn transport_unread(t: EventRingTransport) -> u32 {
+    if t.has_mem {
+        t.mem.state.unread()
+    } else if t.shm is .Some(s) {
+        s.state.unread()
+    } else {
+        0u32
+    }
+}
+
+fn transport_write_index(t: EventRingTransport) -> u32 {
+    if t.has_mem {
+        t.mem.state.write
+    } else if t.shm is .Some(s) {
+        s.state.write
+    } else {
+        0u32
+    }
+}
+
+fn transport_release(move t: EventRingTransport, read: u32) -> (EventRingTransport, bool) {
+    if t.has_mem {
+        let ok = t.mem.state.release(read)
+        (move t, ok)
+    } else {
+        let EventRingTransport { has_mem, mem, shm } = move t
+        let (next_shm, ok) = match move shm {
+            .Some(s) => {
+                let r = s.state.release(read)
+                (Option.Some(move s), r)
+            },
+            .None => (Option.None<ShmEventRing>, false),
+        }
+        (EventRingTransport { has_mem: has_mem, mem: move mem, shm: move next_shm }, ok)
+    }
+}
+
+fn transport_arm_if_drained(move t: EventRingTransport) -> (EventRingTransport, bool) {
+    if t.has_mem {
+        let ok = t.mem.state.arm_if_drained()
+        (move t, ok)
+    } else {
+        let EventRingTransport { has_mem, mem, shm } = move t
+        let (next_shm, ok) = match move shm {
+            .Some(s) => {
+                let r = s.state.arm_if_drained()
+                (Option.Some(move s), r)
+            },
+            .None => (Option.None<ShmEventRing>, false),
+        }
+        (EventRingTransport { has_mem: has_mem, mem: move mem, shm: move next_shm }, ok)
+    }
+}
+
+fn transport_write_frame(move t: EventRingTransport, frame: [u8]) -> (EventRingTransport, RingWriteResult) needs { RingCopyC, zrowui_ffi_shims.EventRingC } {
+    if t.has_mem {
+        let res = t.mem.write_frame(frame)
+        (move t, res)
+    } else {
+        let EventRingTransport { has_mem, mem, shm } = move t
+        let (next_shm, res) = match move shm {
+            .Some(s) => {
+                let r = s.write_frame(frame)
+                (Option.Some(move s), r)
+            },
+            .None => (Option.None<ShmEventRing>, RingWriteResult.Closed),
+        }
+        (EventRingTransport { has_mem: has_mem, mem: move mem, shm: move next_shm }, res)
+    }
+}
+
+fn transport_shutdown(move t: EventRingTransport) -> EventRingTransport needs { zrowui_ffi_shims.EventRingC } {
+    if t.has_mem {
+        t.mem.half_closed += 1u32
+        move t
+    } else {
+        let EventRingTransport { has_mem, mem, shm } = move t
+        let next_shm = match move shm {
+            .Some(s) => {
+                s.shutdown_write()
+                Option.Some(move s)
+            },
+            .None => Option.None<ShmEventRing>,
+        }
+        EventRingTransport { has_mem: has_mem, mem: move mem, shm: move next_shm }
+    }
+}
+
+fn transport_close(move t: EventRingTransport) needs { zrowui_ffi_shims.EventRingC } {
+    let EventRingTransport { has_mem: _, mem: _, shm } = move t
+    match move shm {
+        .Some(s) => s.close(),
+        .None => {},
+    }
+}
+
+/// Report lane partition (`core/events.zig`).
+@derive(Copy, Eq, Show)
+pub enum ReportLane {
+    Ordered,
+    Coalesced,
+}
+
+pub fn ReportLane.index(l: ReportLane) -> u64 {
+    match l {
+        .Ordered => 0u64,
+        .Coalesced => 1u64,
+    }
+}
+
+/// Record class for report-lane room accounting.
+@derive(Copy, Eq, Show)
+pub enum RecordClass {
+    First,
+    Update,
+    Ordered,
+}
+
+/// Single-slot core wakes (`ack_available`, `platform_ready`, `image_ready`, `startup_presented`).
+@derive(Copy, Eq, Show)
+pub enum WakeKind {
+    Acks,
+    Platform,
+    Images,
+    StartupPresented,
+}
+
+pub fn WakeKind.index(k: WakeKind) -> u64 {
+    match k {
+        .Acks => 0u64,
+        .Platform => 1u64,
+        .Images => 2u64,
+        .StartupPresented => 3u64,
+    }
+}
+
+fn wake_event_type(idx: u64) -> u16 {
+    match idx {
+        0u64 => EVENT_TYPE_ACK_AVAILABLE,
+        1u64 => EVENT_TYPE_PLATFORM_READY,
+        2u64 => EVENT_TYPE_IMAGE_READY,
+        _ => EVENT_STARTUP_PRESENTED,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Pumped {
+    Idle,
+    Blocked,
+    NoTransport,
+    Broken,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReportError {
+    NoRoom,
+    TooLarge,
+    Shutdown,
+    QueueFull,
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct ReportRoom {
+    pub frames: u32
+    pub bytes: u32
+    pub update_frames: u32
+    pub update_bytes: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReportStats {
+    pub frames: [u32; 2]
+    pub bytes: [u32; 2]
+    pub update_frames: u32
+    pub update_bytes: u32
+    pub pool_idle: u32
+    pub waiting: [bool; 2]
+    pub refusals: [u32; 2]
+}
+
+/// One queued report frame (16B stream header slot + up to 64 KiB batch payload).
+pub struct ReportFrame {
+    pub seq: u64
+    pub lane: ReportLane
+    pub len: u32
+    pub records: u32
+    pub flags: u16
+    pub update_bytes: u32
+    pub bytes: Vec<u8>
+}
+
+/// Zero-allocation placeholder frame for linear extraction via `std.mem.replace`.
+pub fn ReportFrame.empty() -> ReportFrame {
+    ReportFrame {
+        seq: 0u64,
+        lane: .Ordered,
+        len: 0u32,
+        records: 0u32,
+        flags: 0u16,
+        update_bytes: 0u32,
+        bytes: [],
+    }
+}
+
+pub fn ReportFrame.new(lane: ReportLane) -> ReportFrame {
+    let bytes: Vec<u8> = Vec.with_capacity(EVENT_HEADER_SIZE + REPORT_FRAME_MAX_PAYLOAD.to_u64())
+    let base_len = EVENT_HEADER_SIZE + REPORT_BATCH_HEADER_SIZE
+    for _i in 0u64..base_len {
+        bytes.push(0u8)
+    }
+    ReportFrame {
+        seq: 0u64,
+        lane: lane,
+        len: REPORT_BATCH_HEADER_SIZE.to_u32(),
+        records: 0u32,
+        flags: if lane == .Ordered { REPORT_FLAG_ORDERED } else { 0u16 },
+        update_bytes: 0u32,
+        bytes: move bytes,
+    }
+}
+
+pub fn ReportFrame.reset(mut f: ReportFrame, lane: ReportLane) {
+    f.seq = 0u64
+    f.lane = lane
+    f.len = REPORT_BATCH_HEADER_SIZE.to_u32()
+    f.records = 0u32
+    f.flags = if lane == .Ordered { REPORT_FLAG_ORDERED } else { 0u16 }
+    f.update_bytes = 0u32
+    f.bytes.clear()
+    let base_len = EVENT_HEADER_SIZE + REPORT_BATCH_HEADER_SIZE
+    for _i in 0u64..base_len {
+        f.bytes.push(0u8)
+    }
+}
+
+pub fn ReportFrame.wire_size(f: ReportFrame) -> u32 {
+    EVENT_HEADER_SIZE.to_u32() + f.len
+}
+
+fn ReportFrame.write_batch_header(mut f: ReportFrame, unit: u32) {
+    write_report_batch_header_at(
+        mut f.bytes.items.slice_mut(0u64, EVENT_HEADER_SIZE + REPORT_BATCH_HEADER_SIZE),
+        EVENT_HEADER_SIZE,
+        f.flags,
+        f.records,
+        unit,
+    )
+}
+
+/// Total wire size of one report record: 8-byte header + body padded to 8 bytes.
+pub fn report_record_size(body_len: u64) -> u64 {
+    if body_len > std.u64.MAX - 15u64 {
+        return std.u64.MAX
+    }
+    REPORT_RECORD_HEADER_SIZE + align_up_8(body_len)
+}
+
+struct EventFrame {
+    seq: u64
+    event_type: u16
+    payload: Vec<u8>
+}
+
+struct EventSlot {
+    seq: u64
+    event_type: u16
+    len: u32
+    bytes: Vec<u8>
+}
+
+fn EventSlot.empty() -> EventSlot {
+    EventSlot {
+        seq: 0u64,
+        event_type: 0u16,
+        len: 0u32,
+        bytes: [],
+    }
+}
+
+struct EventsInner {
+    transport: Option<EventRingTransport>
+    critical: Vec<EventFrame>
+    critical_head: u64
+    items: u32
+    bytes: u32
+    gesture_ends: Vec<EventFrame>
+    gesture_end_items: u32
+    gesture_end_bytes: u32
+    slots: Vec<EventSlot>
+    slot_present: SlotBits
+    wakes: [u64; 4]
+    next_seq: u64
+    work_seq: u64
+    closed: bool
+    broken: bool
+    refused: bool
+    relief_pending: bool
+    replaced: u32
+    written: u32
+    reports: Vec<ReportFrame>
+    report_head: u64
+    report_frames: [u32; 2]
+    report_bytes: [u32; 2]
+    report_update_frames: u32
+    report_update_bytes: u32
+    report_pool: Vec<ReportFrame>
+    report_waiting: [bool; 2]
+    report_refusals: [u32; 2]
+    report_room_ready: bool
+    report_dropped: bool
+    frame_scratch: Vec<u8>
+}
+
+/// Thread-safe EventRing writer (`core/events.zig`) with whole-frame ring transport.
+/// Zero legacy partial-write `out_off` dual path; inline `[u64; 6]` slot bitset.
+pub linear struct Events {
+    priv owner_tid: std.sync.Atomic<u64>
+    priv inner: std.sync.Mutex<EventsInner>
+}
+
+pub fn Events.new() -> Events {
+    let slots: Vec<EventSlot> = Vec.with_capacity(EVENT_SLOTS)
+    for _i in 0u64..EVENT_SLOTS {
+        slots.push(EventSlot.empty())
+    }
+    Events {
+        owner_tid: std.sync.Atomic.new(0u64),
+        inner: std.sync.Mutex.new(EventsInner {
+            transport: .None,
+            critical: [],
+            critical_head: 0u64,
+            items: 0u32,
+            bytes: 0u32,
+            gesture_ends: [],
+            gesture_end_items: 0u32,
+            gesture_end_bytes: 0u32,
+            slots: move slots,
+            slot_present: SlotBits.empty(),
+            wakes: [0u64; 4],
+            next_seq: 1u64,
+            work_seq: 0u64,
+            closed: false,
+            broken: false,
+            refused: false,
+            relief_pending: false,
+            replaced: 0u32,
+            written: 0u32,
+            reports: [],
+            report_head: 0u64,
+            report_frames: [0u32; 2],
+            report_bytes: [0u32; 2],
+            report_update_frames: 0u32,
+            report_update_bytes: 0u32,
+            report_pool: [],
+            report_waiting: [false; 2],
+            report_refusals: [0u32; 2],
+            report_room_ready: false,
+            report_dropped: false,
+            frame_scratch: Vec.with_capacity(EVENT_HEADER_SIZE + EVENT_MAX_PAYLOAD),
+        }),
+    }
+}
+
+pub fn Events.close(move e: Events) needs { zrowui_ffi_shims.EventRingC } {
+    let Events { owner_tid: _, inner } = move e
+    let st = std.sync.Mutex.into_inner(move inner)
+    match move st.transport {
+        .Some(t) => transport_close(move t),
+        .None => {},
+    }
+}
+
+/// Binds owner thread ID for report-lane producer assertions (0 clears).
+pub fn Events.bind_owner(e: Events, tid: u64) {
+    e.owner_tid.store(tid, .Release)
+}
+
+pub fn Events.check_owner(e: Events, tid: u64) {
+    let expected = e.owner_tid.load(.Acquire)
+    if expected != 0u64 {
+        assert expected == tid
+    }
+}
+
+fn events_state_locked(st: EventsInner) -> u32 {
+    (if st.closed { EVENTS_STATE_SHUTDOWN } else { 0u32 })
+        | (if st.broken { EVENTS_STATE_BROKEN } else { 0u32 })
+        | (if st.transport is .Some(_) { EVENTS_STATE_ATTACHED } else { 0u32 })
+}
+
+fn events_critical_room(st: EventsInner, add_items: u64, add_bytes: u64) -> bool {
+    st.items.to_u64() + st.gesture_end_items.to_u64() + add_items <= EVENT_MAX_CRITICAL_ITEMS.to_u64()
+        && st.bytes.to_u64() + st.gesture_end_bytes.to_u64() + add_bytes <= EVENT_MAX_CRITICAL_BYTES.to_u64()
+}
+
+fn events_drop_pending(mut st: EventsInner) {
+    st.critical.clear()
+    st.critical_head = 0u64
+    st.items = 0u32
+    st.bytes = 0u32
+    st.gesture_ends.clear()
+    st.gesture_end_items = 0u32
+    st.gesture_end_bytes = 0u32
+    st.slot_present.clear()
+    for i in 0u64..4u64 {
+        st.wakes[i] = 0u64
+    }
+    st.reports.clear()
+    st.report_head = 0u64
+    st.report_pool.clear()
+    st.report_frames = [0u32; 2]
+    st.report_bytes = [0u32; 2]
+    st.report_update_frames = 0u32
+    st.report_update_bytes = 0u32
+    st.report_waiting = [false; 2]
+}
+
+fn events_break_locked(mut st: EventsInner) {
+    st.broken = true
+    events_drop_pending(mut st)
+    st.report_dropped = true
+}
+
+fn events_room_locked(st: EventsInner, lane: ReportLane) -> ReportRoom {
+    let i = lane.index()
+    match lane {
+        .Ordered => ReportRoom {
+            frames: REPORT_ORDERED_RESERVE_FRAMES - st.report_frames[i],
+            bytes: REPORT_ORDERED_RESERVE_BYTES - st.report_bytes[i],
+            update_frames: 0u32,
+            update_bytes: 0u32,
+        },
+        .Coalesced => ReportRoom {
+            frames: REPORT_COALESCED_FRAMES - st.report_frames[i],
+            bytes: REPORT_COALESCED_BYTES - st.report_bytes[i],
+            update_frames: REPORT_UPDATE_ALLOWANCE_FRAMES - st.report_update_frames,
+            update_bytes: REPORT_UPDATE_ALLOWANCE_BYTES - st.report_update_bytes,
+        },
+    }
+}
+
+fn events_release_frame(mut st: EventsInner, move f: ReportFrame) {
+    let min_cap = EVENT_HEADER_SIZE + REPORT_FRAME_MAX_PAYLOAD.to_u64()
+    if f.bytes.cap() >= min_cap && st.report_pool.len() < REPORT_POOL_IDLE_CAP && !st.closed && !st.broken {
+        st.report_pool.push(move f)
+    }
+}
+
+fn events_check_room(mut st: EventsInner, lane: ReportLane) {
+    let i = lane.index()
+    if !st.report_waiting[i] {
+        return
+    }
+    let half = match lane {
+        .Ordered => st.report_frames[i] <= REPORT_ORDERED_RESERVE_FRAMES / 2u32
+            && st.report_bytes[i] <= REPORT_ORDERED_RESERVE_BYTES / 2u32,
+        .Coalesced => st.report_frames[i] <= REPORT_COALESCED_FRAMES / 2u32
+            && st.report_bytes[i] <= REPORT_COALESCED_BYTES / 2u32
+            && st.report_update_frames <= REPORT_UPDATE_ALLOWANCE_FRAMES / 2u32
+            && st.report_update_bytes <= REPORT_UPDATE_ALLOWANCE_BYTES / 2u32,
+    }
+    if half {
+        st.report_waiting[i] = false
+        st.report_room_ready = true
+    }
+}
+
+fn events_encode_scratch(mut st: EventsInner, seq: u64, event_type: u16, class: EventClass, payload: [u8]) {
+    st.frame_scratch.clear()
+    let total = EVENT_HEADER_SIZE + payload.len()
+    for _i in 0u64..EVENT_HEADER_SIZE {
+        st.frame_scratch.push(0u8)
+    }
+    write_event_header_at(
+        mut st.frame_scratch.items.slice_mut(0u64, EVENT_HEADER_SIZE),
+        0u64,
+        payload.len().to_u32(),
+        event_type,
+        class,
+        seq,
+    )
+    for i in 0u64..payload.len() {
+        st.frame_scratch.push(payload[i])
+    }
+    let _ = total
+}
+
+fn events_compact_queues(mut st: EventsInner) {
+    if st.critical_head == st.critical.len() {
+        st.critical.clear()
+        st.critical_head = 0u64
+    } else if st.critical_head >= 64u64 && st.critical_head * 2u64 >= st.critical.len() {
+        let kept: Vec<EventFrame> = Vec.with_capacity(st.critical.len() - st.critical_head)
+        for i in st.critical_head..st.critical.len() {
+            let tmp = EventFrame { seq: 0u64, event_type: 0u16, payload: [] }
+            kept.push(std.mem.replace(mut st.critical[i], move tmp))
+        }
+        st.critical = move kept
+        st.critical_head = 0u64
+    }
+    if st.report_head == st.reports.len() {
+        st.reports.clear()
+        st.report_head = 0u64
+    } else if st.report_head >= 16u64 && st.report_head * 2u64 >= st.reports.len() {
+        let kept: Vec<ReportFrame> = Vec.with_capacity(st.reports.len() - st.report_head)
+        for i in st.report_head..st.reports.len() {
+            let tmp = ReportFrame.empty()
+            kept.push(std.mem.replace(mut st.reports[i], move tmp))
+        }
+        st.reports = move kept
+        st.report_head = 0u64
+    }
+}
+
+fn events_write_transport(
+    move slot: Option<EventRingTransport>,
+    frame: [u8],
+) -> (Option<EventRingTransport>, RingWriteResult) needs { RingCopyC, zrowui_ffi_shims.EventRingC } {
+    match move slot {
+        .Some(t) => {
+            let (t2, res) = transport_write_frame(move t, frame)
+            (Option.Some(move t2), res)
+        },
+        .None => (Option.None<EventRingTransport>, RingWriteResult.Closed),
+    }
+}
+
+fn events_put_transport(mut slot: Option<EventRingTransport>, move next: Option<EventRingTransport>) needs { zrowui_ffi_shims.EventRingC } {
+    let prev = std.mem.replace(mut slot, move next)
+    match move prev {
+        .Some(old) => transport_close(move old),
+        .None => {},
+    }
+}
+
+/// Pure whole-frame pump selecting lowest sequence across critical, report, coalescible slots, and wakes.
+/// Leaves the selected frame intact if the ring returns `.Full` (no `out_off` partial-write state).
+@overflow(wrap)
+fn events_pump_locked(mut st: EventsInner, hold_back: bool) -> Pumped needs { RingCopyC, zrowui_ffi_shims.EventRingC } {
+    if st.broken {
+        return .Broken
+    }
+    let has_t = st.transport is .Some(_)
+    if !has_t {
+        return .NoTransport
+    }
+    let unread = if st.transport is .Some(t) { transport_unread(t) } else { 0u32 }
+    let hold = hold_back && unread != 0u32
+    while true {
+        let best: u64 = std.u64.MAX
+        let pick_kind: u8 = 0u8 // 0=none, 1=crit, 2=report, 3=slot, 4=wake
+        let pick_idx: u64 = 0u64
+        let has_crit = st.critical_head < st.critical.len()
+        let has_rep = st.report_head < st.reports.len()
+        if has_crit {
+            best = st.critical[st.critical_head].seq
+            pick_kind = 1u8
+        }
+        if has_rep && st.reports[st.report_head].seq < best {
+            best = st.reports[st.report_head].seq
+            pick_kind = 2u8
+        }
+        for w in 0u64..EVENT_SLOT_WORDS {
+            let bits = st.slot_present.words[w]
+            if bits == 0u64 {
+                continue
+            }
+            for b in 0u64..64u64 {
+                if (bits & (1u64 << b)) != 0u64 {
+                    let idx = w * 64u64 + b
+                    if idx < EVENT_SLOTS && st.slots[idx].seq < best {
+                        best = st.slots[idx].seq
+                        pick_kind = 3u8
+                        pick_idx = idx
+                    }
+                }
+            }
+        }
+        for k in 0u64..4u64 {
+            let seq = st.wakes[k]
+            if seq != 0u64 && seq < best {
+                best = seq
+                pick_kind = 4u8
+                pick_idx = k
+            }
+        }
+        if pick_kind == 0u8 {
+            return .Idle
+        }
+        if hold && !has_crit && !has_rep {
+            return .Idle
+        }
+        let frame_len: u64 = 0u64
+        if pick_kind == 1u8 {
+            let f_seq = st.critical[st.critical_head].seq
+            let f_type = st.critical[st.critical_head].event_type
+            let f_cls = critical_class(f_type)
+            let p_len = st.critical[st.critical_head].payload.len()
+            st.frame_scratch.clear()
+            for _i in 0u64..EVENT_HEADER_SIZE {
+                st.frame_scratch.push(0u8)
+            }
+            write_event_header_at(
+                mut st.frame_scratch.items.slice_mut(0u64, EVENT_HEADER_SIZE),
+                0u64,
+                p_len.to_u32(),
+                f_type,
+                f_cls,
+                f_seq,
+            )
+            for i in 0u64..p_len {
+                st.frame_scratch.push(st.critical[st.critical_head].payload[i])
+            }
+            frame_len = EVENT_HEADER_SIZE + p_len
+        } else if pick_kind == 2u8 {
+            let r_seq = st.reports[st.report_head].seq
+            let r_len = st.reports[st.report_head].len
+            frame_len = EVENT_HEADER_SIZE + r_len.to_u64()
+            write_event_header_at(
+                mut st.reports[st.report_head].bytes.items.slice_mut(0u64, EVENT_HEADER_SIZE),
+                0u64,
+                r_len,
+                EVENT_TYPE_REPORT_BATCH,
+                .Report,
+                r_seq,
+            )
+        } else if pick_kind == 3u8 {
+            let s_seq = st.slots[pick_idx].seq
+            let s_type = st.slots[pick_idx].event_type
+            let s_len = st.slots[pick_idx].len.to_u64()
+            st.frame_scratch.clear()
+            for _i in 0u64..EVENT_HEADER_SIZE {
+                st.frame_scratch.push(0u8)
+            }
+            write_event_header_at(
+                mut st.frame_scratch.items.slice_mut(0u64, EVENT_HEADER_SIZE),
+                0u64,
+                s_len.to_u32(),
+                s_type,
+                .Coalescible,
+                s_seq,
+            )
+            for i in 0u64..s_len {
+                st.frame_scratch.push(st.slots[pick_idx].bytes[i])
+            }
+            frame_len = EVENT_HEADER_SIZE + s_len
+        } else {
+            let w_type = wake_event_type(pick_idx)
+            st.frame_scratch.clear()
+            for _i in 0u64..EVENT_HEADER_SIZE {
+                st.frame_scratch.push(0u8)
+            }
+            write_event_header_at(
+                mut st.frame_scratch.items.slice_mut(0u64, EVENT_HEADER_SIZE),
+                0u64,
+                0u32,
+                w_type,
+                .Critical,
+                best,
+            )
+            frame_len = EVENT_HEADER_SIZE
+        }
+        let taken_t = std.mem.replace(mut st.transport, .None)
+        let (back_t, wr) = if pick_kind == 2u8 {
+            events_write_transport(move taken_t, st.reports[st.report_head].bytes.items.slice_mut(0u64, frame_len))
+        } else {
+            events_write_transport(move taken_t, st.frame_scratch.items.slice_mut(0u64, frame_len))
+        }
+        events_put_transport(mut st.transport, move back_t)
+        match wr {
+            .Written => {
+                if pick_kind == 1u8 {
+                    let wire_sz = EVENT_HEADER_SIZE.to_u32() + st.critical[st.critical_head].payload.len().to_u32()
+                    let tmp = EventFrame { seq: 0u64, event_type: 0u16, payload: [] }
+                    let _ = std.mem.replace(mut st.critical[st.critical_head], move tmp)
+                    st.critical_head += 1u64
+                    st.items -= 1u32
+                    st.bytes -= wire_sz
+                } else if pick_kind == 2u8 {
+                    let tmp = ReportFrame.empty()
+                    let done = std.mem.replace(mut st.reports[st.report_head], move tmp)
+                    st.report_head += 1u64
+                    let li = done.lane.index()
+                    st.report_frames[li] -= 1u32
+                    st.report_bytes[li] -= done.wire_size()
+                    if done.update_bytes > 0u32 {
+                        st.report_update_frames -= 1u32
+                        st.report_update_bytes -= done.update_bytes
+                    }
+                    let done_lane = done.lane
+                    events_release_frame(mut st, move done)
+                    events_check_room(mut st, done_lane)
+                } else if pick_kind == 3u8 {
+                    st.slot_present.unset(pick_idx)
+                } else {
+                    st.wakes[pick_idx] = 0u64
+                }
+                st.written += 1u32
+                events_compact_queues(mut st)
+            },
+            .Full => {
+                st.refused = true
+                return .Blocked
+            },
+            .Closed => {
+                events_break_locked(mut st)
+                return .Broken
+            },
+        }
+    }
+    .Idle
+}
+
+/// Attaches the ring transport once and flushes pending frames.
+pub fn Events.attach(e: Events, move t: EventRingTransport) -> () needs { RingCopyC, zrowui_ffi_shims.EventRingC } fails { WireError } {
+    let pending_t: Option<EventRingTransport> = .Some(move t)
+    let err = e.inner.with { mut st =>
+        if st.closed {
+            events_put_transport(mut pending_t, .None)
+            Option.Some(WireError.Shutdown)
+        } else if st.transport is .Some(_) {
+            events_put_transport(mut pending_t, .None)
+            Option.Some(WireError.Busy)
+        } else {
+            let next_t = std.mem.replace(mut pending_t, .None)
+            events_put_transport(mut st.transport, move next_t)
+            let _ = events_pump_locked(mut st, true)
+            Option.None
+        }
+    }
+    match move pending_t {
+        .Some(left) => transport_close(move left),
+        .None => {},
+    }
+    if err is .Some(werr) {
+        fail werr
+    }
+}
+
+pub fn Events.has_transport(e: Events) -> bool {
+    e.inner.with { st => st.transport is .Some(_) }
+}
+
+pub fn Events.is_over(e: Events) -> bool {
+    e.inner.with { st => st.closed || st.broken }
+}
+
+pub fn Events.work_epoch(e: Events) -> u64 {
+    e.inner.with { st => st.work_seq }
+}
+
+pub fn Events.take_relief(e: Events) -> bool {
+    e.inner.with { mut st =>
+        let v = st.relief_pending
+        st.relief_pending = false
+        v
+    }
+}
+
+pub fn Events.take_report_room_ready(e: Events) -> bool {
+    e.inner.with { mut st =>
+        let v = st.report_room_ready
+        st.report_room_ready = false
+        v
+    }
+}
+
+pub fn Events.take_report_dropped(e: Events) -> bool {
+    e.inner.with { mut st =>
+        let v = st.report_dropped
+        st.report_dropped = false
+        v
+    }
+}
+
+fn events_emit_critical_room(
+    e: Events,
+    event_type: u16,
+    payload: [u8],
+    reserve_items: u32,
+    reserve_bytes: u32,
+) -> (u64, u64) needs { RingCopyC, zrowui_ffi_shims.EventRingC } fails { WireError } {
+    if payload.len() > EVENT_MAX_PAYLOAD {
+        fail .TooLarge
+    }
+    let size = EVENT_HEADER_SIZE + payload.len()
+    let res = e.inner.with { mut st =>
+        if st.closed || st.broken {
+            return Result.Err(WireError.Shutdown)
+        }
+        if !events_critical_room(st, reserve_items.to_u64() + 1u64, reserve_bytes.to_u64() + size) {
+            return Result.Err(WireError.QueueFull)
+        }
+        let copy: Vec<u8> = Vec.with_capacity(payload.len())
+        for i in 0u64..payload.len() {
+            copy.push(payload[i])
+        }
+        let seq = st.next_seq
+        st.next_seq += 1u64
+        if event_type != EVENT_TYPE_INSPECT_CHECKPOINT && event_type != EVENT_TYPE_DIAG_SAMPLE {
+            st.work_seq += 1u64
+        }
+        let epoch = st.work_seq
+        st.critical.push(EventFrame { seq: seq, event_type: event_type, payload: move copy })
+        st.items += 1u32
+        st.bytes += size.to_u32()
+        let _ = events_pump_locked(mut st, true)
+        .Ok((seq, epoch))
+    }
+    match res {
+        .Ok(pair) => pair,
+        .Err(err) => fail err,
+    }
+}
+
+/// Emits a critical (class 1) or extension (class 3) event in FIFO order.
+pub fn Events.emit_critical(e: Events, event_type: u16, payload: [u8]) -> u64 needs { RingCopyC, zrowui_ffi_shims.EventRingC } fails { WireError } {
+    let (seq, _) = events_emit_critical_room(e, event_type, payload, 0u32, 0u32)?
+    seq
+}
+
+/// Emits a critical event and returns `(seq, work_epoch)` captured under the same lock.
+pub fn Events.emit_critical_with_work(e: Events, event_type: u16, payload: [u8]) -> (u64, u64) needs { RingCopyC, zrowui_ffi_shims.EventRingC } fails { WireError } {
+    let pair = events_emit_critical_room(e, event_type, payload, 0u32, 0u32)?
+    pair
+}
+
+/// Emits a critical/extension event while reserving `reserve_items`/`reserve_bytes` for input.
+pub fn Events.emit_critical_reserving(
+    e: Events,
+    event_type: u16,
+    payload: [u8],
+    reserve_items: u32,
+    reserve_bytes: u32,
+) -> u64 needs { RingCopyC, zrowui_ffi_shims.EventRingC } fails { WireError } {
+    let (seq, _) = events_emit_critical_room(e, event_type, payload, reserve_items, reserve_bytes)?
+    seq
+}
+
+/// Reserves both start and terminal gesture frames atomically before publishing start.
+pub fn Events.begin_gesture(e: Events, event_type: u16, payload: [u8]) -> u64 needs { RingCopyC, zrowui_ffi_shims.EventRingC } fails { WireError } {
+    if payload.len() > EVENT_MAX_PAYLOAD {
+        fail .Malformed
+    }
+    let size = EVENT_HEADER_SIZE + payload.len()
+    let res = e.inner.with { mut st =>
+        if st.closed || st.broken {
+            return Result.Err(WireError.Shutdown)
+        }
+        if !events_critical_room(st, 2u64, 2u64 * size) {
+            return Result.Err(WireError.QueueFull)
+        }
+        let start_copy: Vec<u8> = Vec.with_capacity(payload.len())
+        let end_copy: Vec<u8> = Vec.with_capacity(payload.len())
+        for i in 0u64..payload.len() {
+            start_copy.push(payload[i])
+            end_copy.push(payload[i])
+        }
+        let seq = st.next_seq
+        st.next_seq += 1u64
+        st.work_seq += 1u64
+        st.gesture_ends.push(EventFrame { seq: seq, event_type: event_type, payload: move end_copy })
+        st.gesture_end_items += 1u32
+        st.gesture_end_bytes += size.to_u32()
+        st.critical.push(EventFrame { seq: seq, event_type: event_type, payload: move start_copy })
+        st.items += 1u32
+        st.bytes += size.to_u32()
+        let _ = events_pump_locked(mut st, true)
+        .Ok(seq)
+    }
+    match res {
+        .Ok(seq) => seq,
+        .Err(err) => fail err,
+    }
+}
+
+/// Consumes a gesture start's pre-reserved terminal credit exactly once.
+pub fn Events.commit_gesture_end(e: Events, start_seq: u64, payload: [u8]) -> u64 needs { RingCopyC, zrowui_ffi_shims.EventRingC } fails { WireError } {
+    let res = e.inner.with { mut st =>
+        if st.closed || st.broken {
+            return Result.Err(WireError.Shutdown)
+        }
+        let found: Option<u64> = .None
+        for i in 0u64..st.gesture_ends.len() {
+            if st.gesture_ends[i].seq == start_seq {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else { return Result.Err(WireError.Malformed) }
+        if st.gesture_ends[idx].payload.len() != payload.len() {
+            return Result.Err(WireError.Malformed)
+        }
+        let last = st.gesture_ends.len() - 1u64
+        let tmp = EventFrame { seq: 0u64, event_type: 0u16, payload: [] }
+        let frame = std.mem.replace(mut st.gesture_ends[idx], move tmp)
+        if idx != last {
+            let mv = EventFrame { seq: 0u64, event_type: 0u16, payload: [] }
+            let tail = std.mem.replace(mut st.gesture_ends[last], move mv)
+            st.gesture_ends[idx] = move tail
+        }
+        let _ = st.gesture_ends.pop() catch { NotFound => EventFrame { seq: 0u64, event_type: 0u16, payload: [] } }
+        let size = EVENT_HEADER_SIZE.to_u32() + payload.len().to_u32()
+        st.gesture_end_items -= 1u32
+        st.gesture_end_bytes -= size
+        frame.payload.clear()
+        for i in 0u64..payload.len() {
+            frame.payload.push(payload[i])
+        }
+        let seq = st.next_seq
+        st.next_seq += 1u64
+        st.work_seq += 1u64
+        frame.seq = seq
+        st.critical.push(move frame)
+        st.items += 1u32
+        st.bytes += size
+        let _ = events_pump_locked(mut st, true)
+        .Ok(seq)
+    }
+    match res {
+        .Ok(seq) => seq,
+        .Err(err) => fail err,
+    }
+}
+
+fn events_emit_slot(e: Events, key: u64, event_type: u16, payload: [u8]) -> u64 needs { RingCopyC, zrowui_ffi_shims.EventRingC } fails { WireError } {
+    if key >= EVENT_SLOTS {
+        fail .Malformed
+    }
+    if payload.len() > EVENT_MAX_PAYLOAD {
+        fail .TooLarge
+    }
+    let res = e.inner.with { mut st =>
+        if st.closed || st.broken {
+            return Result.Err(WireError.Shutdown)
+        }
+        let seq = st.next_seq
+        st.next_seq += 1u64
+        if event_type != EVENT_TYPE_INSPECT_CHECKPOINT && event_type != EVENT_TYPE_DIAG_SAMPLE {
+            st.work_seq += 1u64
+        }
+        if st.slot_present.is_set(key) {
+            st.replaced += 1u32
+        }
+        st.slots[key].seq = seq
+        st.slots[key].event_type = event_type
+        st.slots[key].len = payload.len().to_u32()
+        st.slots[key].bytes.clear()
+        for i in 0u64..payload.len() {
+            st.slots[key].bytes.push(payload[i])
+        }
+        st.slot_present.set(key)
+        let _ = events_pump_locked(mut st, true)
+        Result.Ok(seq)
+    }
+    match res {
+        .Ok(seq) => seq,
+        .Err(err) => fail err,
+    }
+}
+
+pub fn Events.emit_coalescible(e: Events, key: u32, event_type: u16, payload: [u8]) -> u64 needs { RingCopyC, zrowui_ffi_shims.EventRingC } fails { WireError } {
+    if key >= EVENT_MAX_KEYS {
+        fail .Malformed
+    }
+    let seq = events_emit_slot(e, key.to_u64(), event_type, payload)?
+    seq
+}
+
+pub fn Events.emit_pointer_move(e: Events, slot: u32, payload: [u8]) -> u64 needs { RingCopyC, zrowui_ffi_shims.EventRingC } fails { WireError } {
+    if slot >= MAX_WINDOWS {
+        fail .Malformed
+    }
+    let seq = events_emit_slot(e, EVENT_MAX_KEYS.to_u64() + slot.to_u64(), EVENT_TYPE_POINTER_MOVE, payload)?
+    seq
+}
+
+pub fn Events.emit_drag_over(e: Events, slot: u32, payload: [u8]) -> u64 needs { RingCopyC, zrowui_ffi_shims.EventRingC } fails { WireError } {
+    if slot >= MAX_WINDOWS {
+        fail .Malformed
+    }
+    let seq = events_emit_slot(e, EVENT_MAX_KEYS.to_u64() + MAX_WINDOWS.to_u64() + slot.to_u64(), EVENT_TYPE_DRAG_OVER, payload)?
+    seq
+}
+
+pub fn Events.emit_keyed(e: Events, key: u64, event_type: u16, payload: [u8]) -> u64 needs { RingCopyC, zrowui_ffi_shims.EventRingC } fails { WireError } {
+    let seq = events_emit_slot(e, key, event_type, payload)?
+    seq
+}
+
+/// Takes a pending coalescible slot's payload out (caller re-emits it as critical in order).
+pub fn Events.take_pending(e: Events, key: u64, mut out: Vec<u8>) -> Option<u16> {
+    if key >= EVENT_SLOTS {
+        return .None
+    }
+    e.inner.with { mut st =>
+        if !st.slot_present.is_set(key) {
+            return .None
+        }
+        st.slot_present.unset(key)
+        let len = st.slots[key].len.to_u64()
+        for i in 0u64..len {
+            out.push(st.slots[key].bytes[i])
+        }
+        .Some(st.slots[key].event_type)
+    }
+}
+
+/// Merges a frame-tick bitmask OR into `frame_tick` slot `key` if pending with matching target handle.
+@overflow(wrap)
+pub fn Events.merge_pending_frame_tick(e: Events, key: u64, payload: [u8]) -> bool {
+    if key >= EVENT_SLOTS {
+        return false
+    }
+    e.inner.with { mut st =>
+        if st.closed || st.broken || !st.slot_present.is_set(key) {
+            return false
+        }
+        if st.slots[key].event_type != EVENT_TYPE_FRAME_TICK {
+            return false
+        }
+        let len = st.slots[key].len.to_u64()
+        if merge_frame_tick_bytes(mut st.slots[key].bytes.items.slice_mut(0u64, len), payload) {
+            st.replaced += 1u32
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn events_wake(e: Events, kind: WakeKind) needs { RingCopyC, zrowui_ffi_shims.EventRingC } {
+    e.inner.with { mut st =>
+        if st.closed || st.broken {
+            return
+        }
+        if kind == .Platform || kind == .Images {
+            st.work_seq += 1u64
+        }
+        let idx = kind.index()
+        if st.wakes[idx] == 0u64 {
+            st.wakes[idx] = st.next_seq
+            st.next_seq += 1u64
+        }
+        let _ = events_pump_locked(mut st, true)
+    }
+}
+
+pub fn Events.ack_wake(e: Events) needs { RingCopyC, zrowui_ffi_shims.EventRingC } {
+    events_wake(e, .Acks)
+}
+
+pub fn Events.platform_wake(e: Events) needs { RingCopyC, zrowui_ffi_shims.EventRingC } {
+    events_wake(e, .Platform)
+}
+
+pub fn Events.image_wake(e: Events) needs { RingCopyC, zrowui_ffi_shims.EventRingC } {
+    events_wake(e, .Images)
+}
+
+pub fn Events.startup_presented_wake(e: Events) needs { RingCopyC, zrowui_ffi_shims.EventRingC } {
+    events_wake(e, .StartupPresented)
+}
+
+pub fn Events.pump(e: Events) -> Pumped needs { RingCopyC, zrowui_ffi_shims.EventRingC } {
+    e.inner.with { mut st =>
+        events_pump_locked(mut st, true)
+    }
+}
+
+/// Reader's control call: validates `read` strictly inside unread span (never clamps),
+/// pumps pending frames (releasing hold-back coalesced events once caught up), and arms doorbell.
+pub fn Events.consumed(e: Events, read: u32) -> ConsumedResult needs { RingCopyC, zrowui_ffi_shims.EventRingC } {
+    e.inner.with { mut st =>
+        let has_t = st.transport is .Some(_)
+        if !has_t {
+            return ConsumedResult { ring: false, valid: true, write: 0u32, state: events_state_locked(st) }
+        }
+        let taken_ok = std.mem.replace(mut st.transport, .None)
+        let ok = match move taken_ok {
+            .Some(t) => {
+                let (t2, r) = transport_release(move t, read)
+                events_put_transport(mut st.transport, Option.Some(move t2))
+                r
+            },
+            .None => false,
+        }
+        if !ok {
+            if !st.broken && !st.closed {
+                events_break_locked(mut st)
+            }
+            let w = if st.transport is .Some(t) { transport_write_index(t) } else { 0u32 }
+            return ConsumedResult { ring: true, valid: false, write: w, state: events_state_locked(st) }
+        }
+        if !st.closed && !st.broken {
+            let was_refused = st.refused
+            let written_before = st.written
+            st.refused = false
+            let _ = events_pump_locked(mut st, true)
+            if !st.broken {
+                let taken_arm = std.mem.replace(mut st.transport, .None)
+                match move taken_arm {
+                    .Some(t) => {
+                        let (t2, _) = transport_arm_if_drained(move t)
+                        events_put_transport(mut st.transport, Option.Some(move t2))
+                    },
+                    .None => {},
+                }
+            }
+            if was_refused && (st.written != written_before || !st.refused) {
+                st.relief_pending = true
+            }
+        }
+        let w = if st.transport is .Some(t) { transport_write_index(t) } else { 0u32 }
+        ConsumedResult { ring: true, valid: true, write: w, state: events_state_locked(st) }
+    }
+}
+
+/// Idempotent shutdown: best-effort flush (hold_back = false), drop remainder, half-close transport.
+pub fn Events.shutdown(e: Events) needs { RingCopyC, zrowui_ffi_shims.EventRingC } {
+    e.inner.with { mut st =>
+        if st.closed {
+            return
+        }
+        let _ = events_pump_locked(mut st, false)
+        st.closed = true
+        events_drop_pending(mut st)
+        let taken_sd = std.mem.replace(mut st.transport, .None)
+        match move taken_sd {
+            .Some(t) => {
+                let t2 = transport_shutdown(move t)
+                events_put_transport(mut st.transport, Option.Some(move t2))
+            },
+            .None => {},
+        }
+        st.report_dropped = true
+    }
+}
+
+pub fn Events.stats(e: Events) -> EventStats {
+    e.inner.with { st =>
+        let pending = st.slot_present.count()
+        for k in 0u64..4u64 {
+            if st.wakes[k] != 0u64 {
+                pending += 1u32
+            }
+        }
+        EventStats {
+            critical_items: st.items,
+            critical_bytes: st.bytes,
+            coalesced_pending: pending,
+            coalesced_replaced: st.replaced,
+            frames_written: st.written,
+            state: events_state_locked(st),
+        }
+    }
+}
+
+// ---- Report lane (class 4) ----
+
+pub fn Events.report_room(e: Events, lane: ReportLane) -> ReportRoom {
+    e.inner.with { st =>
+        if st.closed || st.broken {
+            ReportRoom { frames: 0u32, bytes: 0u32, update_frames: 0u32, update_bytes: 0u32 }
+        } else {
+            events_room_locked(st, lane)
+        }
+    }
+}
+
+pub fn Events.report_stats(e: Events) -> ReportStats {
+    e.inner.with { st =>
+        ReportStats {
+            frames: st.report_frames,
+            bytes: st.report_bytes,
+            update_frames: st.report_update_frames,
+            update_bytes: st.report_update_bytes,
+            pool_idle: st.report_pool.len().to_u32(),
+            waiting: st.report_waiting,
+            refusals: st.report_refusals,
+        }
+    }
+}
+
+fn Events.acquire_report_frame(e: Events, lane: ReportLane) -> ReportFrame {
+    e.inner.with { mut st =>
+        try {
+            let f = st.report_pool.pop()?
+            f.reset(lane)
+            move f
+        } catch {
+            _ => ReportFrame.new(lane),
+        }
+    }
+}
+
+fn Events.enqueue_report(
+    e: Events,
+    lane: ReportLane,
+    mut chain: Vec<ReportFrame>,
+    size: ReportRoom,
+    refused: bool,
+) -> u64 needs { RingCopyC, zrowui_ffi_shims.EventRingC } fails { WireError } {
+    let res = e.inner.with { mut st =>
+        if st.closed || st.broken {
+            for i in 0u64..chain.len() {
+                let tmp = ReportFrame.empty()
+                let f = std.mem.replace(mut chain[i], move tmp)
+                events_release_frame(mut st, move f)
+            }
+            return Result.Err(WireError.Shutdown)
+        }
+        let room = events_room_locked(st, lane)
+        if size.frames > room.frames || size.bytes > room.bytes
+            || size.update_frames > room.update_frames || size.update_bytes > room.update_bytes
+        {
+            for i in 0u64..chain.len() {
+                let tmp = ReportFrame.empty()
+                let f = std.mem.replace(mut chain[i], move tmp)
+                events_release_frame(mut st, move f)
+            }
+            return Result.Err(WireError.QueueFull)
+        }
+        let first = st.next_seq
+        for i in 0u64..chain.len() {
+            let tmp = ReportFrame.empty()
+            let f = std.mem.replace(mut chain[i], move tmp)
+            f.seq = st.next_seq
+            st.next_seq += 1u64
+            st.work_seq += 1u64
+            st.reports.push(move f)
+        }
+        let li = lane.index()
+        st.report_frames[li] += size.frames
+        st.report_bytes[li] += size.bytes
+        st.report_update_frames += size.update_frames
+        st.report_update_bytes += size.update_bytes
+        if refused {
+            st.report_waiting[li] = true
+            st.report_refusals[li] += 1u32
+        }
+        let _ = events_pump_locked(mut st, true)
+        Result.Ok(first)
+    }
+    match res {
+        .Ok(seq) => seq,
+        .Err(err) => fail err,
+    }
+}
+
+/// Emits one raw report batch frame payload (for tests / injection).
+pub fn Events.emit_report_frame(e: Events, lane: ReportLane, payload: [u8]) -> u64 needs { RingCopyC, zrowui_ffi_shims.EventRingC } fails { WireError } {
+    if payload.len() > REPORT_FRAME_MAX_PAYLOAD.to_u64() {
+        fail .TooLarge
+    }
+    let f = e.acquire_report_frame(lane)
+    f.len = payload.len().to_u32()
+    f.bytes.clear()
+    for _i in 0u64..EVENT_HEADER_SIZE {
+        f.bytes.push(0u8)
+    }
+    for i in 0u64..payload.len() {
+        f.bytes.push(payload[i])
+    }
+    let chain: Vec<ReportFrame> = []
+    chain.push(move f)
+    let size = ReportRoom {
+        frames: 1u32,
+        bytes: EVENT_HEADER_SIZE.to_u32() + payload.len().to_u32(),
+        update_frames: 0u32,
+        update_bytes: 0u32,
+    }
+    let seq = e.enqueue_report(lane, mut chain, size, false)?
+    seq
+}
+
+/// Builds one atomic report unit against a room snapshot before committing under one lock hold.
+pub struct ReportUnit {
+    pub lane: ReportLane
+    pub id: u32
+    pub room: ReportRoom
+    pub frames: Vec<ReportFrame>
+    pub wire_bytes: u32
+    pub update_frames: u32
+    pub update_bytes: u32
+    pub records: u32
+    pub refused: bool
+}
+
+pub fn Events.begin_report(e: Events, lane: ReportLane, unit_id: u32, tid: u64) -> ReportUnit {
+    e.check_owner(tid)
+    ReportUnit {
+        lane: lane,
+        id: unit_id,
+        room: e.report_room(lane),
+        frames: [],
+        wire_bytes: 0u32,
+        update_frames: 0u32,
+        update_bytes: 0u32,
+        records: 0u32,
+        refused: false,
+    }
+}
+
+pub fn ReportUnit.record(mut u: ReportUnit, e: Events, class: RecordClass, kind: u16, body: [u8]) -> () fails { ReportError } {
+    assert (class == .Ordered) == (u.lane == .Ordered)
+    let max_records = REPORT_FRAME_MAX_PAYLOAD.to_u64() - REPORT_BATCH_HEADER_SIZE
+    let size = report_record_size(body.len())
+    if size > max_records {
+        fail .TooLarge
+    }
+    let size32 = size.to_u32()
+    let open_new = if u.frames.is_empty() {
+        true
+    } else {
+        u.frames[u.frames.len() - 1u64].len + size32 > REPORT_FRAME_MAX_PAYLOAD
+    }
+    let add_frames: u32 = if open_new { 1u32 } else { 0u32 }
+    let overhead = EVENT_HEADER_SIZE.to_u32() + REPORT_BATCH_HEADER_SIZE.to_u32()
+    let add_bytes = size32 + (if open_new { overhead } else { 0u32 })
+    if u.frames.len().to_u32() + add_frames > u.room.frames || u.wire_bytes + add_bytes > u.room.bytes {
+        u.refused = true
+        fail .NoRoom
+    }
+    let is_update = class == .Update
+    let new_update_frame = is_update && (open_new || u.frames[u.frames.len() - 1u64].update_bytes == 0u32)
+    let add_uf: u32 = if new_update_frame { 1u32 } else { 0u32 }
+    if is_update && (u.update_frames + add_uf > u.room.update_frames || u.update_bytes + size32 > u.room.update_bytes) {
+        u.refused = true
+        fail .NoRoom
+    }
+    if open_new {
+        u.frames.push(e.acquire_report_frame(u.lane))
+    }
+    let last_idx = u.frames.len() - 1u64
+    let at = EVENT_HEADER_SIZE + u.frames[last_idx].len.to_u64()
+    for _i in 0u64..size {
+        u.frames[last_idx].bytes.push(0u8)
+    }
+    let _ = write_report_record_at(
+        mut u.frames[last_idx].bytes.items.slice_mut(0u64, at + size),
+        at,
+        kind,
+        body,
+    )
+    u.frames[last_idx].len += size32
+    u.frames[last_idx].records += 1u32
+    u.wire_bytes += add_bytes
+    u.records += 1u32
+    match class {
+        .First => {
+            u.frames[last_idx].flags = u.frames[last_idx].flags | REPORT_FLAG_FIRST
+        },
+        .Update => {
+            u.frames[last_idx].update_bytes += size32
+            u.update_bytes += size32
+            u.update_frames += add_uf
+        },
+        .Ordered => {},
+    }
+}
+
+@overflow(wrap)
+pub fn ReportUnit.commit(mut u: ReportUnit, e: Events, tid: u64) -> Option<u64> needs { RingCopyC, zrowui_ffi_shims.EventRingC } fails { WireError } {
+    e.check_owner(tid)
+    if u.frames.is_empty() {
+        if u.refused {
+            let li = u.lane.index()
+            e.inner.with { mut st =>
+                st.report_waiting[li] = true
+                st.report_refusals[li] += 1u32
+            }
+        }
+        return .None
+    }
+    let last = u.frames.len() - 1u64
+    u.frames[last].flags = u.frames[last].flags | REPORT_FLAG_LAST
+    for i in 0u64..u.frames.len() {
+        u.frames[i].write_batch_header(u.id)
+    }
+    let chain = std.mem.replace(mut u.frames, [])
+    let size = ReportRoom {
+        frames: chain.len().to_u32(),
+        bytes: u.wire_bytes,
+        update_frames: u.update_frames,
+        update_bytes: u.update_bytes,
+    }
+    let seq = e.enqueue_report(u.lane, mut chain, size, u.refused)?
+    .Some(seq)
+}
+
+pub fn ReportUnit.abandon(mut u: ReportUnit, e: Events, tid: u64) {
+    e.check_owner(tid)
+    let li = u.lane.index()
+    e.inner.with { mut st =>
+        for i in 0u64..u.frames.len() {
+            let tmp = ReportFrame.empty()
+            let f = std.mem.replace(mut u.frames[i], move tmp)
+            events_release_frame(mut st, move f)
+        }
+        u.frames.clear()
+        if u.refused {
+            st.report_waiting[li] = true
+            st.report_refusals[li] += 1u32
+        }
+    }
+}

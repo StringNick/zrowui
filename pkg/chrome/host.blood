@@ -1,0 +1,276 @@
+namespace zrowui_chrome
+
+// Chrome kit host owning a private `zrowui_core_tree.Context`, transaction builder,
+// and flat list of open chrome surfaces (`packages/native/src/chrome/host.zig`).
+// Zero globals; zero `Vec<Option<Struct>>` mutations; texture key space 1 keeps chrome
+// tiles isolated from application texture key space 0.
+
+pub const TEXTURE_KEY_SPACE: u64 = 1u64
+pub const MAX_SURFACES: u64 = 256u64
+
+@derive(Copy, Eq, Show)
+pub enum ChromeKind {
+    Header,
+    Shadow,
+    Menu,
+    Alert,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChromeChange {
+    Opened,
+    Closed,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChromeInfo {
+    pub id: u32
+    pub kind: ChromeKind
+    pub has_owner: bool
+    pub owner: zrowui_core_wire.Handle
+    pub root: zrowui_core_wire.Handle
+    pub bounds: [f32; 4]
+}
+
+@derive(Copy, Eq, Show)
+pub enum SurfacePresenterKind {
+    Gpu,
+    Strip,
+}
+
+pub struct ChromeSurfaceEntry {
+    pub alive: bool
+    pub info: ChromeInfo
+    pub presenter: SurfacePresenterKind
+    pub gpu: ChromeGpuSurface
+    pub strip: ChromeStripSurface
+}
+
+pub struct ChromeHost {
+    pub ctx: zrowui_core_tree.Context
+    pub txn: ChromeTxn
+    pub surfaces: Vec<ChromeSurfaceEntry>
+    pub next_id: u32
+    pub has_atlas_set: bool
+    pub atlas_set_id: u64
+    pub live_count: u64
+    pub changes: Vec<(ChromeChange, ChromeInfo)>
+}
+
+pub fn ChromeHost.new() -> ChromeHost {
+    ChromeHost {
+        ctx: zrowui_core_tree.Context.new(),
+        txn: ChromeTxn.new(),
+        surfaces: [],
+        next_id: 1u32,
+        has_atlas_set: false,
+        atlas_set_id: 0u64,
+        live_count: 0u64,
+        changes: [],
+    }
+}
+
+pub fn ChromeHost.theme(h: ChromeHost, sample: zrowui_core_tree.AppearanceSample, window_appearance: u32, has_font_size: bool, font_size: f32) -> ThemeTokens {
+    let _ = h.live_count
+    theme_compute(ThemeInput {
+        sample: sample,
+        window_appearance: window_appearance,
+        has_font_size: has_font_size,
+        font_size: font_size,
+    })
+}
+
+@overflow(wrap)
+fn ChromeHost.open_surface(
+    mut h: ChromeHost,
+    kind: ChromeKind,
+    owner: Option<zrowui_core_wire.Handle>,
+    root: zrowui_core_wire.Handle,
+    presenter: SurfacePresenterKind,
+) -> u32 fails { zrowui_core_wire.WireError } {
+    if h.live_count >= MAX_SURFACES {
+        fail .Limit
+    }
+    let _idx = h.ctx.tree.get_index(root)?
+    let id = h.next_id
+    h.next_id += 1u32
+    if h.next_id == 0u32 {
+        h.next_id = 1u32
+    }
+    let info = ChromeInfo {
+        id: id,
+        kind: kind,
+        has_owner: owner.is_some(),
+        owner: owner ?? zrowui_core_wire.Handle.null(),
+        root: root,
+        bounds: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+    }
+    let entry = ChromeSurfaceEntry {
+        alive: true,
+        info: info,
+        presenter: presenter,
+        gpu: ChromeGpuSurface.new(),
+        strip: ChromeStripSurface.new(),
+    }
+    let reused_idx: Option<u64> = .None
+    for i in 0u64..h.surfaces.len() {
+        if !h.surfaces[i].alive {
+            reused_idx = .Some(i)
+            break
+        }
+    }
+    if reused_idx is .Some(i) {
+        h.surfaces[i] = move entry
+    } else {
+        h.surfaces.push(move entry)
+    }
+    h.live_count += 1u64
+    h.changes.push((.Opened, info))
+    id
+}
+
+pub fn ChromeHost.open_gpu(mut h: ChromeHost, kind: ChromeKind, owner: Option<zrowui_core_wire.Handle>, root: zrowui_core_wire.Handle) -> u32 fails { zrowui_core_wire.WireError } {
+    h.open_surface(kind, owner, root, .Gpu)?
+}
+
+pub fn ChromeHost.open_strip(mut h: ChromeHost, kind: ChromeKind, owner: Option<zrowui_core_wire.Handle>, root: zrowui_core_wire.Handle) -> u32 fails { zrowui_core_wire.WireError } {
+    h.open_surface(kind, owner, root, .Strip)?
+}
+
+pub fn ChromeHost.find_slot(h: ChromeHost, surface_id: u32) -> Option<u64> {
+    for i in 0u64..h.surfaces.len() {
+        if h.surfaces[i].alive && h.surfaces[i].info.id == surface_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ChromeHost.close(mut h: ChromeHost, surface_id: u32) -> bool {
+    let .Some(idx) = h.find_slot(surface_id) else {
+        return false
+    }
+    let info = h.surfaces[idx].info
+    h.surfaces[idx].gpu.unbind()
+    h.surfaces[idx].strip.deinit()
+    h.surfaces[idx].alive = false
+    h.live_count -= 1u64
+    h.changes.push((.Closed, info))
+    true
+}
+
+pub fn ChromeHost.list_surfaces(h: ChromeHost, mut out: Vec<ChromeInfo>) -> u64 {
+    out.clear()
+    for i in 0u64..h.surfaces.len() {
+        if h.surfaces[i].alive {
+            out.push(h.surfaces[i].info)
+        }
+    }
+    out.len()
+}
+
+pub fn ChromeHost.record_draw(
+    mut h: ChromeHost,
+    surface_id: u32,
+    w_px: u32,
+    h_px: u32,
+    scale: f32,
+    is_capture: bool,
+) -> SurfaceOutcome fails { zrowui_core_wire.WireError } {
+    let .Some(idx) = h.find_slot(surface_id) else {
+        fail .StaleHandle
+    }
+    if !(h.surfaces[idx].presenter is .Gpu) {
+        fail .InvalidMove
+    }
+    if !h.surfaces[idx].gpu.has_native {
+        fail .Unavailable
+    }
+    if !is_capture {
+        if !h.surfaces[idx].gpu.dirty {
+            return .Clean
+        }
+        if h.surfaces[idx].gpu.waiting {
+            return .Paced
+        }
+    }
+    if w_px == 0u32 || h_px == 0u32 || !(scale >= 1.0f32 && scale <= 8.0f32) {
+        fail .Limit
+    }
+    h.surfaces[idx].gpu.dirty = false
+    if !is_capture {
+        h.surfaces[idx].gpu.waiting = true
+    }
+    h.surfaces[idx].info.bounds = [0.0f32, 0.0f32, w_px.to_f32() / scale, h_px.to_f32() / scale]
+    .Drawn
+}
+
+pub fn ChromeHost.record_strip(
+    mut h: ChromeHost,
+    surface_id: u32,
+    w_px: u32,
+    h_px: u32,
+    scale: f32,
+    mut rgba_out: [u8],
+) fails { zrowui_core_wire.WireError } {
+    let .Some(idx) = h.find_slot(surface_id) else {
+        fail .StaleHandle
+    }
+    if !(h.surfaces[idx].presenter is .Strip) {
+        fail .InvalidMove
+    }
+    if w_px == 0u32 || h_px == 0u32 || !(scale >= 1.0f32 && scale <= 8.0f32) {
+        fail .Limit
+    }
+    let wu = w_px.to_u64()
+    let hu = h_px.to_u64()
+    if wu > std.u64.MAX / hu {
+        fail .Limit
+    }
+    let px = wu * hu
+    if px > std.u64.MAX / 4u64 {
+        fail .Limit
+    }
+    let need = px * 4u64
+    if rgba_out.len() != need {
+        fail .Malformed
+    }
+    h.surfaces[idx].strip.ensure_size(w_px, h_px)
+    premultiply_rgba(mut rgba_out)
+    h.surfaces[idx].info.bounds = [0.0f32, 0.0f32, w_px.to_f32() / scale, h_px.to_f32() / scale]
+}
+
+pub fn ChromeHost.take_changes(mut h: ChromeHost) -> Vec<(ChromeChange, ChromeInfo)> {
+    std.mem.replace(mut h.changes, [])
+}
+
+pub fn ChromeHost.clear_changes(mut h: ChromeHost) {
+    h.changes.clear()
+}
+
+pub fn ChromeHost.destroy(mut h: ChromeHost) {
+    for i in 0u64..h.surfaces.len() {
+        if h.surfaces[i].alive {
+            let info = h.surfaces[i].info
+            h.surfaces[i].gpu.unbind()
+            h.surfaces[i].strip.deinit()
+            h.surfaces[i].alive = false
+            h.changes.push((.Closed, info))
+        }
+    }
+    h.live_count = 0u64
+    h.has_atlas_set = false
+    h.txn.reset()
+}
+
+pub fn ChromeHost.close_host(move h: ChromeHost) needs { zrowui_ffi_shims.EventRingC } {
+    let ChromeHost { ctx, txn, surfaces, next_id, has_atlas_set, atlas_set_id, live_count, changes } = h
+    let _ = txn
+    let _ = surfaces
+    let _ = next_id
+    let _ = has_atlas_set
+    let _ = atlas_set_id
+    let _ = live_count
+    let _ = changes
+    ctx.close()
+}

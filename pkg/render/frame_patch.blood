@@ -1,0 +1,1303 @@
+// Retained frame batch patching for transform-only and opacity-only updates (`render/frame_patch.zig`).
+// Patches `BatchFrame.instances` and `VisualSnapshot.matrices` in place in O(dirty) work,
+// falling back cleanly to full rebuild on any structural, layout, scroll, effect, clip, or cull change.
+namespace zrowui_render
+
+pub const PATCH_NONE: u32 = 0xFFFF_FFFFu32
+pub const PATCH_KIND_FILL: u8 = 0u8
+pub const PATCH_KIND_SHADOW: u8 = 1u8
+pub const PATCH_KIND_GLYPHS: u8 = 2u8
+
+/// Alpha class for solid-rect background color fast patching (`0 = invisible`, `1 = translucent`, `2 = opaque`).
+pub fn bg_alpha_class(has_bg: bool, a: u8) -> u8 {
+    if !has_bg || a == 0u8 {
+        0u8
+    } else if a == 255u8 {
+        2u8
+    } else {
+        1u8
+    }
+}
+
+fn f32_same_bits(a: f32, b: f32) -> bool {
+    std.f32.to_bits(a) == std.f32.to_bits(b)
+}
+
+fn f32x2_same(a: [f32; 2], b: [f32; 2]) -> bool {
+    f32_same_bits(a[0], b[0]) && f32_same_bits(a[1], b[1])
+}
+
+fn f32x4_same(a: [f32; 4], b: [f32; 4]) -> bool {
+    f32_same_bits(a[0], b[0]) && f32_same_bits(a[1], b[1]) && f32_same_bits(a[2], b[2]) && f32_same_bits(a[3], b[3])
+}
+
+fn shadow_same(a: zrowui_core_tree.Shadow, b: zrowui_core_tree.Shadow) -> bool {
+    f32_same_bits(a.dx, b.dx)
+        && f32_same_bits(a.dy, b.dy)
+        && f32_same_bits(a.blur, b.blur)
+        && f32_same_bits(a.spread, b.spread)
+        && a.color == b.color
+        && a.inset == b.inset
+}
+
+fn paint_style_non_bg_eq(a: zrowui_core_tree.PaintStyle, b: zrowui_core_tree.PaintStyle) -> bool {
+    a.has_wide_background == b.has_wide_background
+        && a.wide_background == b.wide_background
+        && f32_same_bits(a.radius, b.radius)
+        && a.corner_set == b.corner_set
+        && f32x4_same(a.corner_phys, b.corner_phys)
+        && f32x4_same(a.corner_logical, b.corner_logical)
+        && f32x4_same(a.border, b.border)
+        && a.border_color == b.border_color
+        && a.side_color_set == b.side_color_set
+        && a.side_color_phys[0] == b.side_color_phys[0]
+        && a.side_color_phys[1] == b.side_color_phys[1]
+        && a.side_color_phys[2] == b.side_color_phys[2]
+        && a.side_color_phys[3] == b.side_color_phys[3]
+        && a.side_color_logical[0] == b.side_color_logical[0]
+        && a.side_color_logical[1] == b.side_color_logical[1]
+        && f32_same_bits(a.outline_width, b.outline_width)
+        && f32_same_bits(a.outline_offset, b.outline_offset)
+        && a.outline_color == b.outline_color
+        && a.outline_style == b.outline_style
+        && a.border_style == b.border_style
+        && a.border_curve == b.border_curve
+        && a.background_clip == b.background_clip
+        && a.pixel_snap == b.pixel_snap
+        && a.has_shadow == b.has_shadow
+        && (!a.has_shadow || shadow_same(a.shadow, b.shadow))
+        && a.clip == b.clip
+        && a.text_color == b.text_color
+        && f32_same_bits(a.font_size, b.font_size)
+        && a.font_weight == b.font_weight
+        && f32_same_bits(a.line_height, b.line_height)
+        && a.font_variant == b.font_variant
+        && f32_same_bits(a.letter_spacing, b.letter_spacing)
+        && a.letter_spacing_em == b.letter_spacing_em
+        && a.italic == b.italic
+        && a.oblique == b.oblique
+        && a.text_align == b.text_align
+        && a.font_family == b.font_family
+        && a.font_family_slot == b.font_family_slot
+        && a.font_features_slot == b.font_features_slot
+        && a.font_variations_slot == b.font_variations_slot
+        && a.wrap == b.wrap
+        && a.max_lines == b.max_lines
+        && a.ellipsis == b.ellipsis
+        && a.text_set == b.text_set
+        && a.has_tint == b.has_tint
+        && a.tint == b.tint
+        && a.deco_line == b.deco_line
+        && a.has_deco_color == b.has_deco_color
+        && a.deco_color == b.deco_color
+        && a.deco_style == b.deco_style
+        && f32_same_bits(a.deco_thickness, b.deco_thickness)
+        && f32_same_bits(a.underline_offset, b.underline_offset)
+        && a.text_transform == b.text_transform
+        && a.has_text_shadow_color == b.has_text_shadow_color
+        && a.text_shadow_color == b.text_shadow_color
+        && f32_same_bits(a.text_shadow_dx, b.text_shadow_dx)
+        && f32_same_bits(a.text_shadow_dy, b.text_shadow_dy)
+        && f32_same_bits(a.text_shadow_radius, b.text_shadow_radius)
+        && a.text_shadows_slot == b.text_shadows_slot
+        && a.scroll == b.scroll
+        && f32_same_bits(a.opacity, b.opacity)
+        && zrowui_core_anim.transform_values_same(a.transform, b.transform)
+        && f32_same_bits(a.blur, b.blur)
+        && a.material == b.material
+        && a.effect == b.effect
+        && a.isolate == b.isolate
+        && a.blur_first == b.blur_first
+        && a.image == b.image
+        && a.vector == b.vector
+        && a.z_index == b.z_index
+        && a.hidden == b.hidden
+}
+
+@overflow(wrap)
+/// The resources a node draws with. They are not in its `PaintStyle`, so a changed handle has to be told apart here.
+@overflow(wrap)
+fn node_resource_key(ctx: zrowui_core_tree.Context, idx: u32) -> u64 {
+    let ps = ctx.tree.nodes[idx.to_u64()].paint_slot
+    if ps == zrowui_core_wire.NONE_INDEX { return 0u64 }
+    let ids: [u32; 9] = [
+        zrowui_core_tree.PROP_VECTOR, zrowui_core_tree.PROP_IMAGE, zrowui_core_tree.PROP_SHADOWS,
+        zrowui_core_tree.PROP_BACKGROUND_PAINT, zrowui_core_tree.PROP_TEXT_PAINT, zrowui_core_tree.PROP_EFFECT,
+        zrowui_core_tree.PROP_EFFECT_BACKDROP_FILTER, zrowui_core_tree.PROP_EDGE_FADE, zrowui_core_tree.PROP_TEXT_SHIMMER,
+    ]
+    let h: u64 = 0u64
+    for i in 0u64..ids.len() {
+        let v = ctx.tree.paints[ps.to_u64()].groups.get(ids[i]) ?? 0u64
+        h = (h ^ v) * 0x9E37_79B9_7F4A_7C15u64 + i
+    }
+    h
+}
+
+@overflow(wrap)
+fn node_text_hash(ctx: zrowui_core_tree.Context, idx: u32) -> u64 {
+    let n = ctx.tree.nodes[idx.to_u64()]
+    if n.text_slot == zrowui_core_wire.NONE_INDEX || n.text_len == 0u32 {
+        return 0u64
+    }
+    let bytes = ctx.tree.texts[n.text_slot.to_u64()].bytes.view_of()
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in 0u64..bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * 0x0000_0100_0000_01B3u64
+    }
+    h
+}
+
+@derive(Copy, Show)
+pub struct ColorPatchNode {
+    pub is_live: bool
+    pub node: u32
+    pub generation: u32
+    pub paint_slot: u32
+    pub gfx_raw: u8
+    pub vis_raw: u8
+    pub text_len: u32
+    pub text_hash: u64
+    pub res_key: u64
+    pub box_pt: [f32; 4]
+    pub pad_pt: [f32; 4]
+    pub solid_bg_inst: u32
+    pub prev_bg_alpha_class: u8
+    pub prev_style: zrowui_core_tree.PaintStyle
+}
+
+@derive(Copy, Eq, Show)
+pub struct ColorPatchUpdate {
+    pub cn_idx: u64
+    pub inst_idx: u64
+    pub color: zrowui_core_tree.Color
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct PatchStats {
+    pub hits: u64 = 0u64
+    pub misses: u64 = 0u64
+    pub captures: u64 = 0u64
+    pub patched_nodes: u64 = 0u64
+    pub color_hits: u64 = 0u64
+}
+
+@derive(Copy, Show)
+pub struct PatchTarget {
+    pub kind: u8
+    pub batch: u32
+    pub inst_first: u32
+    pub inst_count: u32
+    pub desc: u32
+    pub cov: u32
+    pub ext: u32
+    pub glyph_stride: u8
+    pub is_proj: bool
+    pub base_rect: [f32; 4]
+    pub glyph_bounds: [f64; 4]
+    pub glyph_bounds_ok: bool
+    pub is_occluder_shape: bool
+    pub area: f32
+    pub color_a: u8
+    pub ext_always: bool
+}
+
+@derive(Copy, Show)
+pub struct PatchNodeWork {
+    pub points: zrowui_core_anim.Mat
+    pub points_inv: zrowui_core_anim.Mat
+    pub composed: zrowui_core_anim.Mat
+    pub gpu_m: zrowui_core_anim.Mat
+    pub tr: zrowui_core_anim.TransformValues
+    pub new_o: f32
+    pub dx_px: f32
+    pub dy_px: f32
+}
+
+@derive(Copy, Show)
+pub struct PatchTargetWork {
+    pub fringe: f32
+    pub fp: zrowui_render_raster.Scissor
+}
+
+@derive(Copy, Show)
+pub struct PatchSlot {
+    pub node: u32
+    pub generation: u32
+    pub eligible: bool
+    pub visible: bool
+    pub parent_identity: bool
+    pub is_proj: bool
+    pub has_glyphs: bool
+    pub zoom_bucket: i8
+    pub origin: [f32; 2]
+    pub box_rect: [f32; 4]
+    pub cull_in: [f32; 4]
+    pub ext: [f32; 4]
+    pub culled_box_px: [f32; 4]
+    pub has_ext_cull: bool
+    pub has_children: bool
+    pub culled_leaf: bool
+    pub check_values: bool
+    pub parent_opacity: f32
+    pub mat_idx: u32
+    pub target_first: u32
+    pub target_count: u32
+}
+
+pub struct PatchPlan {
+    pub valid: bool
+    pub patched_any: bool
+    pub root: zrowui_core_wire.Handle
+    pub w_px: u32
+    pub h_px: u32
+    pub scale: f32
+    pub clear: zrowui_core_anim.Color
+    pub cull: bool
+    pub animated: bool
+    pub wide_on: bool
+    pub wide_content: bool
+    pub vibrancy: bool
+    pub focus: u32
+    pub key_window: bool
+    pub has_serial: bool
+    pub structural_serial: u64
+    pub shape_serial: u64
+    pub text_epoch: u64
+    pub continuous: bool
+    pub snap: bool
+    pub viewport: [f32; 4]
+    pub color_eligible: bool
+    pub texts_look: u64
+    pub color_nodes: Vec<ColorPatchNode>
+    pub color_updates: Vec<ColorPatchUpdate>
+    pub other_gen: u64
+    pub xo_gen: u64
+    pub no_culled_ops: bool
+    pub slots: Vec<PatchSlot>
+    pub slots_cap: u64 = 0u64
+    pub targets: Vec<PatchTarget>
+    pub slot_of: Vec<u32>
+    pub mark_of: Vec<u32>
+    pub op_to_patch: Vec<u32>
+    pub work_nodes: Vec<PatchNodeWork>
+    pub work_targets: Vec<PatchTargetWork>
+    pub last_texts_written: u64
+    pub text_churn_streak: u32
+    pub stats: PatchStats
+}
+
+/// Fields draw their own text, and runs and a selection leave no trace in a style: a frame is patched only while none looks different.
+@overflow(wrap)
+fn texts_look(tree: zrowui_core_tree.Tree, fields: [zrowui_core_text_doc.TextField]) -> u64 {
+    let h = tree.text_look
+    for i in 0u64..fields.len() { h = h * 31u64 + fields[i].look() }
+    h
+}
+
+pub fn PatchPlan.new() -> PatchPlan {
+    PatchPlan {
+        valid: false,
+        patched_any: false,
+        root: zrowui_core_wire.Handle.new(0u32, 0u32),
+        w_px: 0u32,
+        h_px: 0u32,
+        scale: 1.0f32,
+        clear: zrowui_core_anim.COLOR_CLEAR,
+        cull: true,
+        animated: false,
+        wide_on: false,
+        wide_content: false,
+        vibrancy: false,
+        focus: zrowui_core_wire.NONE_INDEX,
+        key_window: true,
+        has_serial: false,
+        structural_serial: 0u64,
+        shape_serial: 0u64,
+        text_epoch: 0u64,
+        continuous: false,
+        snap: true,
+        viewport: [0.0f32; 4],
+        color_eligible: false,
+        texts_look: 0u64,
+        color_nodes: [],
+        color_updates: [],
+        other_gen: 0u64,
+        xo_gen: 0u64,
+        no_culled_ops: false,
+        slots: [],
+        slots_cap: 0u64,
+        targets: [],
+        slot_of: [],
+        mark_of: [],
+        op_to_patch: [],
+        work_nodes: [],
+        work_targets: [],
+        last_texts_written: 0u64,
+        text_churn_streak: 0u32,
+        stats: PatchStats.default(),
+    }
+}
+
+pub fn PatchPlan.invalidate(mut p: PatchPlan) {
+    p.valid = false
+    p.color_eligible = false
+}
+
+/// Whether a frame of this tree can be patched at all. With transitions, scrollers with a state, anchors or fields every change goes
+/// through a full paint, and what a patch needs is not worth making.
+pub fn patch_possible(ctx: zrowui_core_tree.Context) -> bool {
+    ctx.tree.sticky_nodes.is_empty() && ctx.tree.anchor_nodes.is_empty() && ctx.tree.leaves.is_empty() && ctx.tree.transition_nodes.is_empty()
+        && ctx.tree.hover_fills.is_empty() && ctx.tree.field_nodes.is_empty() && ctx.tree.structural_stamp().is_some()
+}
+
+pub fn PatchPlan.capture(
+    mut p: PatchPlan,
+    ctx: zrowui_core_tree.Context,
+    root: zrowui_core_wire.Handle,
+    w_px: u32,
+    h_px: u32,
+    scale: f32,
+    clear: zrowui_core_anim.Color,
+    env: PaintEnv,
+    text_epoch: u64,
+    wide_on: bool,
+    vibrancy: bool,
+    list: zrowui_render_raster.OpList,
+    frame: zrowui_render_raster.BatchFrame,
+    staged: VisualSnapshot,
+) {
+    let cull = env.cull
+    let animated = env.animated
+    let focus = env.focus
+    let key_window = env.key_window
+    p.valid = false
+    p.color_eligible = false
+    p.patched_any = false
+    p.texts_look = texts_look(ctx.tree, env.fields.view_of())
+    if !frame.effects.is_empty() || !list.effects.is_empty() {
+        return
+    }
+    if !staged.scrollers.is_empty() || !ctx.tree.sticky_nodes.is_empty() {
+        return
+    }
+    let .Some(stamp) = ctx.tree.structural_stamp() else {
+        return
+    }
+    if !ctx.tree.anchor_nodes.is_empty()
+        || !ctx.tree.leaves.is_empty()
+        || !ctx.tree.transition_nodes.is_empty()
+        || !ctx.tree.hover_fills.is_empty()
+        || !ctx.tree.field_nodes.is_empty()
+    {
+        return
+    }
+    let n_marks = list.node_marks.len()
+    if n_marks > p.slots_cap {
+        let cap = ((n_marks + n_marks / 8u64 + 63u64) / 64u64) * 64u64
+        p.slots = Vec.with_capacity(cap)
+        p.slots_cap = cap
+    } else {
+        p.slots.clear()
+    }
+    p.targets.clear()
+    p.slot_of.clear()
+    p.mark_of.clear()
+    for _i in 0u64..ctx.tree.nodes.len() {
+        p.slot_of.push(PATCH_NONE)
+        p.mark_of.push(PATCH_NONE)
+    }
+    p.op_to_patch.clear()
+    for _i in 0u64..list.ops.len() {
+        p.op_to_patch.push(PATCH_NONE)
+    }
+    for pi in 0u64..frame.patch_ops.len() {
+        let po = frame.patch_ops[pi]
+        if po.op.to_u64() < p.op_to_patch.len() {
+            p.op_to_patch[po.op.to_u64()] = pi.to_u32()
+        }
+    }
+    for mi in 0u64..list.node_marks.len() {
+        let mark = list.node_marks[mi]
+        if mark.node.to_u64() >= p.slot_of.len() {
+            continue
+        }
+        if p.mark_of[mark.node.to_u64()] == PATCH_NONE {
+            p.mark_of[mark.node.to_u64()] = mi.to_u32()
+        }
+        let node = ctx.tree.nodes[mark.node.to_u64()]
+        if !(node.state is .Live) {
+            continue
+        }
+        let slot = PatchSlot {
+            node: mark.node,
+            generation: node.generation,
+            eligible: false,
+            visible: mark.visible,
+            parent_identity: mark.parent_identity,
+            is_proj: false,
+            has_glyphs: false,
+            zoom_bucket: mark.zoom_bucket,
+            origin: mark.origin,
+            box_rect: mark.box,
+            cull_in: mark.cull_in,
+            ext: mark.ext,
+            culled_box_px: [0.0f32; 4],
+            has_ext_cull: mark.has_ext_cull,
+            has_children: mark.has_children,
+            culled_leaf: false,
+            check_values: mark.check_values,
+            parent_opacity: mark.parent_opacity,
+            mat_idx: VISUAL_NONE,
+            target_first: p.targets.len().to_u32(),
+            target_count: 0u32,
+        }
+        let slot_idx = p.slots.len().to_u32()
+        if mark.visible && mark.clean_sub && mark.parent_identity && !mark.clips && mark.op_end > mark.op_first {
+            let ok = true
+            let any_proj = false
+            let all_proj = true
+            let slot_has_glyphs = false
+            let saved_targets = p.targets.len()
+            for op_idx in mark.op_first.to_u64()..mark.op_end.to_u64() {
+                if op_idx >= p.op_to_patch.len() {
+                    ok = false
+                    break
+                }
+                let pi = p.op_to_patch[op_idx]
+                if pi == PATCH_NONE {
+                    ok = false
+                    break
+                }
+                let po = frame.patch_ops[pi.to_u64()]
+                let op = list.ops[op_idx]
+                if po.clipped || op.transform != mark.matrix || op.opacity != mark.encoded_opacity {
+                    ok = false
+                    break
+                }
+                let tgt_kind: u8 = PATCH_KIND_FILL
+                let ext_always = false
+                if op.kind == .Fill {
+                    if op.fx != 0u32 {
+                        ok = false
+                        break
+                    }
+                } else if op.kind == .Shadow {
+                    if !po.is_proj {
+                        ok = false
+                        break
+                    }
+                    let fx = zrowui_render_raster.fx_of(op, list.fx.view_of())
+                    if fx.inset {
+                        ok = false
+                        break
+                    }
+                    tgt_kind = PATCH_KIND_SHADOW
+                    ext_always = zrowui_render_raster.rect_nonempty(fx.cast)
+                } else if op.kind == .Glyphs {
+                    if !po.is_proj
+                        || op.fx != 0u32
+                        || (po.glyph_stride != 1u8 && po.glyph_stride != 2u8)
+                        || po.inst_count == 0u32
+                        || (po.inst_count % po.glyph_stride.to_u32()) != 0u32
+                    {
+                        ok = false
+                        break
+                    }
+                    tgt_kind = PATCH_KIND_GLYPHS
+                    slot_has_glyphs = true
+                } else {
+                    ok = false
+                    break
+                }
+                if !po.is_proj {
+                    if po.batch.to_u64() >= frame.batches.len() {
+                        ok = false
+                        break
+                    }
+                    let bt = frame.batches[po.batch.to_u64()]
+                    if (bt.class & zrowui_vulkan_gen.CLASS_OPAQUE) != 0u32
+                        || bt.x != 0u32
+                        || bt.y != 0u32
+                        || bt.w != w_px
+                        || bt.h != h_px
+                    {
+                        ok = false
+                        break
+                    }
+                }
+                if po.is_proj { any_proj = true } else { all_proj = false }
+                let area = op.rect[2] * op.rect[3]
+                let eff_o = zrowui_render_raster.eff_opacity(op.opacity)
+                let is_occ = tgt_kind == PATCH_KIND_FILL && op.color.a == 255u8 && eff_o == 1.0f32 && area >= zrowui_render_raster.MIN_OCCLUDER_AREA
+                let gbounds: [f64; 4] = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+                let gbounds_ok = false
+                if tgt_kind == PATCH_KIND_GLYPHS {
+                    let g0 = po.inst_first.to_u64()
+                    let g1 = g0 + po.inst_count.to_u64()
+                    if g1 <= frame.instances.len() {
+                        let lo_x = std.f64.INFINITY
+                        let lo_y = std.f64.INFINITY
+                        let hi_x = std.f64.NEG_INFINITY
+                        let hi_y = std.f64.NEG_INFINITY
+                        let all_pos = true
+                        let gi = g0
+                        let st_u = po.glyph_stride.to_u64()
+                        while gi < g1 {
+                            let gr = frame.instances[gi].rect
+                            let gx0 = gr[0].to_f64()
+                            let gy0 = gr[1].to_f64()
+                            let gw = gr[2].to_f64()
+                            let gh = gr[3].to_f64()
+                            if !(gw > 0.0f64 && gh > 0.0f64) || !gx0.is_finite() || !gy0.is_finite() || !(gx0 + gw).is_finite() || !(gy0 + gh).is_finite() {
+                                all_pos = false
+                                break
+                            }
+                            if gx0 < lo_x { lo_x = gx0 }
+                            if gy0 < lo_y { lo_y = gy0 }
+                            if gx0 + gw > hi_x { hi_x = gx0 + gw }
+                            if gy0 + gh > hi_y { hi_y = gy0 + gh }
+                            gi += st_u
+                        }
+                        if all_pos && hi_x > lo_x && hi_y > lo_y {
+                            gbounds = [lo_x, lo_y, hi_x, hi_y]
+                            gbounds_ok = true
+                        }
+                    }
+                }
+                p.targets.push(PatchTarget {
+                    kind: tgt_kind,
+                    batch: po.batch,
+                    inst_first: po.inst_first,
+                    inst_count: po.inst_count,
+                    desc: po.desc,
+                    cov: po.cov,
+                    ext: po.ext,
+                    glyph_stride: po.glyph_stride,
+                    is_proj: po.is_proj,
+                    base_rect: op.rect,
+                    glyph_bounds: gbounds,
+                    glyph_bounds_ok: gbounds_ok,
+                    is_occluder_shape: is_occ,
+                    area: area,
+                    color_a: op.color.a,
+                    ext_always: ext_always,
+                })
+            }
+            if ok && (all_proj || (!any_proj && !mark.has_children)) {
+                let mat_ok = true
+                if mark.own_transform {
+                    if staged.valid && mark.node.to_u64() < staged.pos.len() {
+                        let e_idx = staged.pos[mark.node.to_u64()]
+                        if e_idx != VISUAL_NONE && e_idx.to_u64() < staged.entries.len() {
+                            let ent = staged.entries[e_idx.to_u64()]
+                            if ent.own_matrix && ent.matrix != VISUAL_NONE {
+                                slot.mat_idx = ent.matrix
+                            } else if all_proj {
+                                mat_ok = false
+                            }
+                        } else if all_proj {
+                            mat_ok = false
+                        }
+                    } else if all_proj {
+                        mat_ok = false
+                    }
+                } else if all_proj {
+                    mat_ok = false
+                }
+                if mat_ok {
+                    slot.eligible = true
+                    slot.is_proj = all_proj
+                    slot.has_glyphs = slot_has_glyphs
+                    slot.target_count = (p.targets.len() - saved_targets).to_u32()
+                } else {
+                    while p.targets.len() > saved_targets {
+                        let _ = p.targets.pop() catch { NotFound => break }
+                    }
+                }
+            } else {
+                while p.targets.len() > saved_targets {
+                    let _ = p.targets.pop() catch { NotFound => break }
+                }
+            }
+        }
+        p.slot_of[mark.node.to_u64()] = slot_idx
+        p.slots.push(slot)
+    }
+    let wide_content = false
+    for i in 0u64..list.ops.len() {
+        let op = list.ops[i]
+        if op.kind == .Fill {
+            let fx = zrowui_render_raster.fx_of(op, list.fx.view_of())
+            if fx.has_wide_background && ((fx.wide_background >> 48u64) & 0xFFu64) != 0u64 {
+                wide_content = true
+                break
+            }
+        }
+    }
+    // Capture per-node state for general paint-only solid-background color in-place patching.
+    // Pre-check that every live node has a paint_slot before allocating/copying any ColorPatchNode.
+    p.color_updates.clear()
+    let color_ok = !animated
+        && env.media.is_empty()
+        && env.holes.is_empty()
+        && list.effects.is_empty()
+        && frame.effects.is_empty()
+        && !wide_content
+        && frame.shades.is_empty()
+    if color_ok {
+        for ni in 0u64..ctx.tree.nodes.len() {
+            let n = ctx.tree.nodes[ni]
+            if (n.state is .Live) && n.paint_slot == zrowui_core_wire.NONE_INDEX {
+                color_ok = false
+                break
+            }
+        }
+    }
+    if !color_ok {
+        if !p.color_nodes.is_empty() { p.color_nodes = [] }
+    } else {
+        p.color_nodes.clear()
+        for ni in 0u64..ctx.tree.nodes.len() {
+            let n = ctx.tree.nodes[ni]
+            if !(n.state is .Live) || n.paint_slot == zrowui_core_wire.NONE_INDEX {
+                if !(n.state is .Live) {
+                    p.color_nodes.push(ColorPatchNode {
+                        is_live: false,
+                        node: ni.to_u32(),
+                        generation: n.generation,
+                        paint_slot: n.paint_slot,
+                        gfx_raw: n.gfx.raw(),
+                        vis_raw: n.vis.raw(),
+                        text_len: 0u32,
+                        text_hash: 0u64,
+                        res_key: 0u64,
+                        box_pt: [0.0f32; 4],
+                        pad_pt: [0.0f32; 4],
+                        solid_bg_inst: PATCH_NONE,
+                        prev_bg_alpha_class: 0u8,
+                        prev_style: zrowui_core_tree.PaintStyle.default_style(),
+                    })
+                    continue
+                }
+                color_ok = false
+                break
+            }
+            let st = ctx.tree.paints[n.paint_slot.to_u64()].style
+            let cls = bg_alpha_class(st.has_background, st.background.a)
+            let solid_inst = PATCH_NONE
+            if cls != 0u8
+                && !st.has_wide_background
+                && st.background_clip != zrowui_core_tree.BACKGROUND_CLIP_PADDING_BOX
+                && st.border_style == zrowui_core_tree.BORDER_STYLE_SOLID
+                && st.side_color_set == 0u8
+            {
+                let mi_u32 = p.mark_of[ni]
+                if mi_u32 != PATCH_NONE {
+                    let mark = list.node_marks[mi_u32.to_u64()]
+                    if mark.op_end > mark.op_first {
+                        let fill_op_idx = mark.op_first.to_u64()
+                        if fill_op_idx < list.ops.len() && list.ops[fill_op_idx].kind == .Shadow {
+                            fill_op_idx += 1u64
+                        }
+                        if fill_op_idx < mark.op_end.to_u64() && fill_op_idx < p.op_to_patch.len() {
+                            let op = list.ops[fill_op_idx]
+                            let pi = p.op_to_patch[fill_op_idx]
+                            if pi != PATCH_NONE && pi.to_u64() < frame.patch_ops.len() {
+                                let po = frame.patch_ops[pi.to_u64()]
+                                if op.kind == .Fill
+                                    && op.fx == 0u32
+                                    && !po.is_proj
+                                    && po.inst_first.to_u64() < frame.instances.len()
+                                    && op.color == to_anim_color(st.background)
+                                {
+                                    solid_inst = po.inst_first
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let bpt: [f32; 4] = if ni < ctx.tree.layout.boxes.len() {
+                let b = ctx.tree.layout.boxes[ni]
+                [b.x, b.y, b.w, b.h]
+            } else {
+                [0.0f32; 4]
+            }
+            p.color_nodes.push(ColorPatchNode {
+                is_live: true,
+                node: ni.to_u32(),
+                generation: n.generation,
+                paint_slot: n.paint_slot,
+                gfx_raw: n.gfx.raw(),
+                vis_raw: n.vis.raw(),
+                text_len: n.text_len,
+                text_hash: node_text_hash(ctx, ni.to_u32()),
+                res_key: node_resource_key(ctx, ni.to_u32()),
+                box_pt: bpt,
+                pad_pt: node_padding(ctx, ni.to_u32()),
+                solid_bg_inst: solid_inst,
+                prev_bg_alpha_class: cls,
+                prev_style: st,
+            })
+        }
+    }
+
+    p.root = root
+    p.w_px = w_px
+    p.h_px = h_px
+    p.scale = scale
+    p.clear = clear
+    p.cull = cull
+    p.animated = animated
+    p.wide_on = wide_on
+    p.wide_content = wide_content
+    p.vibrancy = vibrancy
+    p.focus = focus
+    p.key_window = key_window
+    p.has_serial = true
+    p.structural_serial = stamp
+    p.shape_serial = ctx.tree.shape_serial
+    p.text_epoch = text_epoch
+    p.continuous = env.continuous
+    p.snap = env.snap
+    p.viewport = env.viewport
+    p.color_eligible = color_ok
+    p.other_gen = ctx.tree.patch_other_gen
+    p.xo_gen = ctx.tree.patch_xo_gen
+    p.no_culled_ops = frame.culled_ops == 0u32
+    p.valid = true
+    p.stats.captures += 1u64
+}
+
+/// Fast paint-only solid-background color patch when layout, structure, scroll, text,
+/// viewport, scale, effects, animations, and every changed node's alpha class are unchanged.
+/// Returns `false` if any invariant fails so the caller runs a full paint + batch rebuild.
+pub fn PatchPlan.try_color_patch(
+    mut p: PatchPlan,
+    ctx: zrowui_core_tree.Context,
+    anim_store: RenderAnimStore,
+    root: zrowui_core_wire.Handle,
+    w_px: u32,
+    h_px: u32,
+    scale: f32,
+    clear: zrowui_core_anim.Color,
+    env: PaintEnv,
+    text_epoch: u64,
+    wide_on: bool,
+    mut frame: zrowui_render_raster.BatchFrame,
+) -> bool {
+    if !p.valid || !p.color_eligible || frame.batches.is_empty() {
+        return false
+    }
+    if env.animated
+        || p.texts_look != texts_look(ctx.tree, env.fields.view_of())
+        || !env.media.is_empty()
+        || !env.holes.is_empty()
+        || !ctx.tree.sticky_nodes.is_empty()
+        || !ctx.tree.anchor_nodes.is_empty()
+        || !ctx.tree.leaves.is_empty()
+        || !ctx.tree.transition_nodes.is_empty()
+        || !ctx.tree.hover_fills.is_empty()
+        || !ctx.tree.field_nodes.is_empty()
+    {
+        return false
+    }
+    let .Some(stamp) = ctx.tree.structural_stamp() else {
+        return false
+    }
+    if !p.has_serial
+        || p.structural_serial != stamp
+        || p.shape_serial != ctx.tree.shape_serial
+        || p.text_epoch != text_epoch
+        || !same_wire_handle(p.root, root)
+        || p.w_px != w_px
+        || p.h_px != h_px
+        || !f32_same_bits(p.scale, scale)
+        || p.clear != clear
+        || p.cull != env.cull
+        || p.animated != env.animated
+        || p.wide_on != wide_on
+        || p.focus != env.focus
+        || p.key_window != env.key_window
+        || p.continuous != env.continuous
+        || p.snap != env.snap
+        || !f32x4_same(p.viewport, env.viewport)
+    {
+        return false
+    }
+    if ctx.tree.nodes.len() != p.color_nodes.len() {
+        return false
+    }
+    p.color_updates.clear()
+    for i in 0u64..p.color_nodes.len() {
+        let cn = p.color_nodes[i]
+        let n = ctx.tree.nodes[i]
+        if !cn.is_live {
+            if (n.state is .Live) || n.generation != cn.generation {
+                return false
+            }
+            continue
+        }
+        if !(n.state is .Live)
+            || n.generation != cn.generation
+            || n.paint_slot != cn.paint_slot
+            || n.gfx.raw() != cn.gfx_raw
+            || n.vis.raw() != cn.vis_raw
+            || n.text_len != cn.text_len
+            || n.text_pending
+        {
+            return false
+        }
+        if n.paint_slot == zrowui_core_wire.NONE_INDEX || n.paint_slot.to_u64() >= ctx.tree.paints.len() {
+            return false
+        }
+        let sc_slot = ctx.tree.paints[n.paint_slot.to_u64()].scroll_slot
+        if anim_store.scroll_has(sc_slot) {
+            return false
+        }
+        let bpt: [f32; 4] = if i < ctx.tree.layout.boxes.len() {
+            let b = ctx.tree.layout.boxes[i]
+            [b.x, b.y, b.w, b.h]
+        } else {
+            [0.0f32; 4]
+        }
+        if !f32x4_same(bpt, cn.box_pt) {
+            return false
+        }
+        if !f32x4_same(node_padding(ctx, i.to_u32()), cn.pad_pt) {
+            return false
+        }
+        if node_text_hash(ctx, i.to_u32()) != cn.text_hash || node_resource_key(ctx, i.to_u32()) != cn.res_key {
+            return false
+        }
+        let st = ctx.tree.paints[n.paint_slot.to_u64()].style
+        if !paint_style_non_bg_eq(st, cn.prev_style) {
+            return false
+        }
+        if st.has_background != cn.prev_style.has_background || st.background != cn.prev_style.background {
+            let cur_cls = bg_alpha_class(st.has_background, st.background.a)
+            if cur_cls != cn.prev_bg_alpha_class {
+                return false
+            }
+            if cur_cls != 0u8 {
+                if cn.solid_bg_inst == PATCH_NONE || cn.solid_bg_inst.to_u64() >= frame.instances.len() {
+                    return false
+                }
+                p.color_updates.push(ColorPatchUpdate {
+                    cn_idx: i,
+                    inst_idx: cn.solid_bg_inst.to_u64(),
+                    color: st.background,
+                })
+            }
+        }
+    }
+    let count = p.color_updates.len()
+    for ui in 0u64..count {
+        let u = p.color_updates[ui]
+        frame.instances[u.inst_idx].color = zrowui_render_raster.color_unit(to_anim_color(u.color))
+        p.color_nodes[u.cn_idx].prev_style.background = u.color
+        p.color_nodes[u.cn_idx].prev_style.has_background = true
+    }
+    p.patched_any = count > 0u64
+    p.stats.hits += 1u64
+    p.stats.color_hits += 1u64
+    p.stats.patched_nodes += count
+    true
+}
+
+pub fn PatchPlan.can_patch(
+    p: PatchPlan,
+    ctx: zrowui_core_tree.Context,
+    root: zrowui_core_wire.Handle,
+    w_px: u32,
+    h_px: u32,
+    scale: f32,
+    clear: zrowui_core_anim.Color,
+    cull: bool,
+    animated: bool,
+    wide_on: bool,
+    focus: u32,
+    key_window: bool,
+    staged: VisualSnapshot,
+    frame_batches_len: u64,
+) -> bool {
+    if !p.valid || frame_batches_len == 0u64 {
+        return false
+    }
+    if ctx.tree.patch_overflow || ctx.tree.patch_other_gen != p.other_gen || ctx.tree.patch_xo_gen == p.xo_gen {
+        return false
+    }
+    if !staged.scrollers.is_empty() || !ctx.tree.sticky_nodes.is_empty() {
+        return false
+    }
+    if !ctx.tree.anchor_nodes.is_empty()
+        || !ctx.tree.leaves.is_empty()
+        || !ctx.tree.transition_nodes.is_empty()
+        || !ctx.tree.hover_fills.is_empty()
+        || !ctx.tree.field_nodes.is_empty()
+    {
+        return false
+    }
+    let .Some(stamp) = ctx.tree.structural_stamp() else {
+        return false
+    }
+    if !p.has_serial || p.structural_serial != stamp {
+        return false
+    }
+    if !same_wire_handle(p.root, root)
+        || p.w_px != w_px
+        || p.h_px != h_px
+        || p.scale != scale
+        || p.cull != cull
+        || p.clear != clear
+        || p.animated != animated
+        || p.wide_on != wide_on
+        || p.focus != focus
+        || p.key_window != key_window
+    {
+        return false
+    }
+    staged.complete && same_wire_handle(staged.root, root) && staged.scale == scale && !staged.entries.is_empty()
+}
+
+/// Rounds a 3x3 matrix identically to `zrowui_render_raster.gpu_world`.
+fn round_gpu_mat(m: zrowui_core_anim.Mat) -> Option<zrowui_core_anim.Mat> {
+    let out = m
+    for i in 0u64..9u64 {
+        let f = out.v[i].to_f32()
+        if !f.is_finite() {
+            return .None
+        }
+        out.v[i] = f.to_f64()
+    }
+    if out.inverse().is_none() {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Applies dirty transform-only / opacity-only mutations in place on `frame.instances` and `staged.matrices`.
+/// Returns `false` if any dirty node is ineligible (caller falls back to full rebuild) without partial mutations.
+pub fn PatchPlan.try_patch(
+    mut p: PatchPlan,
+    ctx: zrowui_core_tree.Context,
+    anim_store: RenderAnimStore,
+    mut frame: zrowui_render_raster.BatchFrame,
+    mut staged: VisualSnapshot,
+) -> bool {
+    if ctx.tree.patch_dirty.is_empty() {
+        p.stats.misses += 1u64
+        return false
+    }
+    p.work_nodes.clear()
+    p.work_targets.clear()
+    // Pass 1: validate every dirty node and target before mutating any GPU/visual buffer,
+    // caching computed matrices, fringes, and scissors for O(1) application in Pass 2.
+    for di in 0u64..ctx.tree.patch_dirty.len() {
+        let ni = ctx.tree.patch_dirty[di]
+        if ni.to_u64() >= p.slot_of.len() {
+            p.stats.misses += 1u64
+            return false
+        }
+        let si = p.slot_of[ni.to_u64()]
+        if si == PATCH_NONE || si.to_u64() >= p.slots.len() {
+            p.stats.misses += 1u64
+            return false
+        }
+        let slot = p.slots[si.to_u64()]
+        let node = ctx.tree.nodes[ni.to_u64()]
+        if !(node.state is .Live) || node.generation != slot.generation || !slot.eligible {
+            p.stats.misses += 1u64
+            return false
+        }
+        let st = displayed_style(ctx, anim_store, p.animated, ni)
+        let composed_op = slot.parent_opacity * std.f32.clamp(st.opacity, 0.0f32, 1.0f32)
+        if composed_op <= OPACITY_CUTOFF || (slot.has_children && !slot.is_proj) {
+            p.stats.misses += 1u64
+            return false
+        }
+        let enc_op = zrowui_render_raster.encode_opacity(composed_op)
+        let new_o = zrowui_render_raster.eff_opacity(enc_op)
+        let tr = st.transform
+        let is_trans_only = translation_only(tr)
+        let ident = zrowui_core_anim.Mat.identity_mat()
+        let pts_m = ident
+        let pts_inv = ident
+        let comp_m = ident
+        let gpu_m = ident
+        let dx_px: f32 = tr.translate[0] * p.scale
+        let dy_px: f32 = tr.translate[1] * p.scale
+        if slot.is_proj {
+            if is_trans_only || slot.mat_idx == VISUAL_NONE || slot.mat_idx.to_u64() >= staged.matrices.len() {
+                p.stats.misses += 1u64
+                return false
+            }
+            let corner: [f32; 2] = [(slot.origin[0] + slot.box_rect[0]) * p.scale, (slot.origin[1] + slot.box_rect[1]) * p.scale]
+            let .Some(nw) = (try node_world_ctx(ctx, ident, corner, slot.box_rect, tr, p.scale)).ok() else {
+                p.stats.misses += 1u64
+                return false
+            }
+            if nw.points.is_identity() || nw.composed.is_identity() {
+                p.stats.misses += 1u64
+                return false
+            }
+            if slot.has_glyphs && zoom_bucket(nw.composed) != slot.zoom_bucket {
+                p.stats.misses += 1u64
+                return false
+            }
+            let .Some(pinv) = nw.points.inverse() else {
+                p.stats.misses += 1u64
+                return false
+            }
+            let .Some(gm) = round_gpu_mat(nw.composed) else {
+                p.stats.misses += 1u64
+                return false
+            }
+            pts_m = nw.points
+            pts_inv = pinv
+            comp_m = nw.composed
+            gpu_m = gm
+        } else {
+            if !is_trans_only {
+                p.stats.misses += 1u64
+                return false
+            }
+            if !tr.translate[0].is_finite() || !tr.translate[1].is_finite() {
+                p.stats.misses += 1u64
+                return false
+            }
+            if !p.no_culled_ops && (dx_px != 0.0f32 || dy_px != 0.0f32) {
+                p.stats.misses += 1u64
+                return false
+            }
+        }
+        p.work_nodes.push(PatchNodeWork {
+            points: pts_m,
+            points_inv: pts_inv,
+            composed: comp_m,
+            gpu_m: gpu_m,
+            tr: tr,
+            new_o: new_o,
+            dx_px: dx_px,
+            dy_px: dy_px,
+        })
+        let t0 = slot.target_first.to_u64()
+        let t1 = t0 + slot.target_count.to_u64()
+        for ti in t0..t1 {
+            let tgt = p.targets[ti]
+            if tgt.inst_first.to_u64() >= frame.instances.len() {
+                p.stats.misses += 1u64
+                return false
+            }
+            if tgt.is_occluder_shape && new_o < 1.0f32 && !p.no_culled_ops {
+                p.stats.misses += 1u64
+                return false
+            }
+            // Do not flip EXT_FLAG presence in place (except outer shadows with a non-empty cast which always emit EXT_FLAG).
+            if tgt.ext != zrowui_render_raster.NONE_U32 {
+                if tgt.ext.to_u64() >= frame.instances.len() || (!tgt.ext_always && new_o == 1.0f32) {
+                    p.stats.misses += 1u64
+                    return false
+                }
+            } else if new_o != 1.0f32 {
+                p.stats.misses += 1u64
+                return false
+            }
+            if slot.is_proj {
+                if tgt.desc == zrowui_render_raster.NONE_U32
+                    || tgt.desc.to_u64() >= frame.instances.len()
+                    || tgt.batch.to_u64() >= frame.batches.len()
+                    || frame.batches[tgt.batch.to_u64()].first != tgt.inst_first
+                    || frame.batches[tgt.batch.to_u64()].count != tgt.inst_count
+                    || tgt.inst_first.to_u64() + tgt.inst_count.to_u64() > frame.instances.len()
+                {
+                    p.stats.misses += 1u64
+                    return false
+                }
+                if tgt.kind == PATCH_KIND_GLYPHS {
+                    // O(1) exact union scissor for axis-aligned positive-scale transforms inside viewport:
+                    // `x -> floor(a*x + tx)` and `ceil(a*x + tx)` are monotone for `a > 0`, so the union of
+                    // individual glyph boxes equals the box of the precomputed local glyph union.
+                    let mv = gpu_m.v
+                    let fast_done = false
+                    let span = zrowui_render_raster.NO_SCISSOR
+                    if tgt.glyph_bounds_ok
+                        && mv[0] > 0.0f64 && mv[4] > 0.0f64
+                        && mv[1] == 0.0f64 && mv[3] == 0.0f64
+                        && mv[6] == 0.0f64 && mv[7] == 0.0f64 && mv[8] == 1.0f64
+                    {
+                        let gb = tgt.glyph_bounds
+                        let px0 = mv[0] * gb[0] + mv[2]
+                        let px1 = mv[0] * gb[2] + mv[2]
+                        let py0 = mv[4] * gb[1] + mv[5]
+                        let py1 = mv[4] * gb[3] + mv[5]
+                        if px0.is_finite() && px1.is_finite() && py0.is_finite() && py1.is_finite()
+                            && px0 >= 0.0f64 && py0 >= 0.0f64
+                            && px1 <= p.w_px.to_f64() && py1 <= p.h_px.to_f64()
+                            && px1 > px0 && py1 > py0
+                        {
+                            let fp = zrowui_render_raster.scissor_box(
+                                std.f64.floor(px0).to_i64(),
+                                std.f64.floor(py0).to_i64(),
+                                std.f64.ceil(px1).to_i64(),
+                                std.f64.ceil(py1).to_i64(),
+                            )
+                            if fp.x1 > fp.x0 && fp.y1 > fp.y0 && fp.area() <= zrowui_render_raster.GLYPH_BATCH_PIXELS {
+                                span = fp
+                                fast_done = true
+                            }
+                        }
+                    }
+                    if !fast_done {
+                        let stride = tgt.glyph_stride.to_u64()
+                        let g0 = tgt.inst_first.to_u64()
+                        let g1 = g0 + tgt.inst_count.to_u64()
+                        let has_span = false
+                        let gi = g0
+                        while gi < g1 {
+                            let ginst = frame.instances[gi]
+                            let .Some(b) = (try zrowui_render_raster.projected_quad_with(ginst, 0.0f32, gpu_m, p.w_px, p.h_px)).ok() else {
+                                p.stats.misses += 1u64
+                                return false
+                            }
+                            if b.w == 0.0f64 || b.h == 0.0f64 {
+                                p.stats.misses += 1u64
+                                return false
+                            }
+                            let fp = zrowui_render_raster.pixel_box(b)
+                            if fp.x1 <= fp.x0 || fp.y1 <= fp.y0 {
+                                p.stats.misses += 1u64
+                                return false
+                            }
+                            if has_span {
+                                let u = zrowui_render_raster.scissor_box(
+                                    std.num.min(span.x0, fp.x0),
+                                    std.num.min(span.y0, fp.y0),
+                                    std.num.max(span.x1, fp.x1),
+                                    std.num.max(span.y1, fp.y1),
+                                )
+                                if u.area() > zrowui_render_raster.GLYPH_BATCH_PIXELS && span.area() > 0i64 {
+                                    p.stats.misses += 1u64
+                                    return false
+                                }
+                                span = u
+                            } else {
+                                span = fp
+                                has_span = true
+                            }
+                            gi += stride
+                        }
+                        if !has_span {
+                            p.stats.misses += 1u64
+                            return false
+                        }
+                    }
+                    p.work_targets.push(PatchTargetWork { fringe: 0.0f32, fp: span })
+                } else {
+                    let inst = frame.instances[tgt.inst_first.to_u64()]
+                    let .Some(fringe) = (try zrowui_render_raster.projected_fringe(inst, gpu_m)).ok() else {
+                        p.stats.misses += 1u64
+                        return false
+                    }
+                    let .Some(b) = (try zrowui_render_raster.projected_quad_with(inst, fringe, gpu_m, p.w_px, p.h_px)).ok() else {
+                        p.stats.misses += 1u64
+                        return false
+                    }
+                    if b.w == 0.0f64 || b.h == 0.0f64 {
+                        p.stats.misses += 1u64
+                        return false
+                    }
+                    let fp = zrowui_render_raster.pixel_box(b)
+                    if fp.x1 <= fp.x0 || fp.y1 <= fp.y0 {
+                        p.stats.misses += 1u64
+                        return false
+                    }
+                    p.work_targets.push(PatchTargetWork { fringe: fringe, fp: fp })
+                }
+            }
+        }
+    }
+    // Pass 2: all dirty nodes are valid; apply cached updates atomically.
+    let patched_this: u64 = 0u64
+    let wt: u64 = 0u64
+    for di in 0u64..ctx.tree.patch_dirty.len() {
+        let ni = ctx.tree.patch_dirty[di]
+        let si = p.slot_of[ni.to_u64()]
+        let slot = p.slots[si.to_u64()]
+        let nw = p.work_nodes[di]
+        let op_bits = std.f32.to_bits(nw.new_o)
+        if slot.is_proj {
+            staged.matrices[slot.mat_idx.to_u64()] = VisualMatrix { world: nw.points, inverse: nw.points_inv }
+            if slot.mat_idx.to_u64() < staged.mat_src.len() {
+                staged.mat_src[slot.mat_idx.to_u64()].composed = nw.composed
+                staged.mat_src[slot.mat_idx.to_u64()].values = nw.tr
+            }
+        } else if slot.mat_idx != VISUAL_NONE && slot.mat_idx.to_u64() < staged.matrices.len() {
+            let tm = zrowui_core_anim.Mat { v: [1.0f64, 0.0f64, nw.dx_px.to_f64(), 0.0f64, 1.0f64, nw.dy_px.to_f64(), 0.0f64, 0.0f64, 1.0f64] }
+            let ti_m = zrowui_core_anim.Mat { v: [1.0f64, 0.0f64, (-nw.dx_px).to_f64(), 0.0f64, 1.0f64, (-nw.dy_px).to_f64(), 0.0f64, 0.0f64, 1.0f64] }
+            staged.matrices[slot.mat_idx.to_u64()] = VisualMatrix { world: tm, inverse: ti_m }
+            if slot.mat_idx.to_u64() < staged.mat_src.len() {
+                staged.mat_src[slot.mat_idx.to_u64()].composed = tm
+                staged.mat_src[slot.mat_idx.to_u64()].values = nw.tr
+            }
+        } else if ni.to_u64() < staged.pos.len() {
+            let e_idx = staged.pos[ni.to_u64()]
+            if e_idx != VISUAL_NONE && e_idx.to_u64() < staged.entries.len() {
+                staged.entries[e_idx.to_u64()].rel = [
+                    (slot.origin[0] + slot.box_rect[0]) * p.scale + nw.dx_px,
+                    (slot.origin[1] + slot.box_rect[1]) * p.scale + nw.dy_px,
+                ]
+                staged.mark_touched_entry(e_idx)
+            }
+        }
+        let v = nw.gpu_m.v
+        let r_rect: [f32; 4] = [v[0].to_f32(), v[1].to_f32(), v[2].to_f32(), v[3].to_f32()]
+        let r_radii: [f32; 4] = [v[4].to_f32(), v[5].to_f32(), v[6].to_f32(), v[7].to_f32()]
+        let v8 = v[8].to_f32()
+        let t0 = slot.target_first.to_u64()
+        let t1 = t0 + slot.target_count.to_u64()
+        for ti in t0..t1 {
+            let tgt = p.targets[ti]
+            if slot.is_proj {
+                if tgt.kind == PATCH_KIND_GLYPHS {
+                    if tgt.glyph_stride == 2u8 {
+                        let gi = tgt.inst_first.to_u64()
+                        let g1 = gi + tgt.inst_count.to_u64()
+                        while gi < g1 {
+                            frame.instances[gi + 1u64].clip = op_bits
+                            gi += 2u64
+                        }
+                    }
+                } else if tgt.ext != zrowui_render_raster.NONE_U32 {
+                    frame.instances[tgt.ext.to_u64()].clip = op_bits
+                }
+                let tw = p.work_targets[wt]
+                wt += 1u64
+                let dinst = frame.instances[tgt.desc.to_u64()]
+                dinst.rect = r_rect
+                dinst.radii = r_radii
+                dinst.color[0] = v8
+                dinst.color[1] = tw.fringe
+                frame.instances[tgt.desc.to_u64()] = dinst
+                let bt = frame.batches[tgt.batch.to_u64()]
+                bt.x = tw.fp.x0.to_u32()
+                bt.y = tw.fp.y0.to_u32()
+                bt.w = (tw.fp.x1 - tw.fp.x0).to_u32()
+                bt.h = (tw.fp.y1 - tw.fp.y0).to_u32()
+                frame.batches[tgt.batch.to_u64()] = bt
+            } else {
+                if tgt.ext != zrowui_render_raster.NONE_U32 {
+                    frame.instances[tgt.ext.to_u64()].clip = op_bits
+                }
+                frame.instances[tgt.inst_first.to_u64()].rect[0] = tgt.base_rect[0] + nw.dx_px
+                frame.instances[tgt.inst_first.to_u64()].rect[1] = tgt.base_rect[1] + nw.dy_px
+            }
+        }
+        patched_this += 1u64
+    }
+    p.xo_gen = ctx.tree.patch_xo_gen
+    p.patched_any = true
+    p.stats.hits += 1u64
+    p.stats.patched_nodes += patched_this
+    true
+}

@@ -1,0 +1,536 @@
+// FX6a effect plan (CE1): lowers a frame's RenderEffect records into ordered backend steps.
+// Directly reuses `zrowui_vulkan_gen.Fx6aArgs` (40 bytes, std430).
+namespace zrowui_render_raster
+
+pub const EFFECT_CANVAS: u32 = 0u32
+pub const EFFECT_INPUT_BACKDROP: u32 = 1u32
+pub const EFFECT_INPUT_CONTENT: u32 = 2u32
+pub const EFFECT_INPUT_BACKDROP_BLUR: u32 = 4u32
+pub const EFFECT_INPUT_CONTENT_BLUR: u32 = 8u32
+/// Alone in a shade's inputs: the pass draws into the target itself and publishes no picture.
+pub const EFFECT_INPUT_NONE: u32 = 64u32
+pub const EFFECT_COMPOSITE_FLAG: u32 = 2u32
+
+pub fn effect_source_of(i: u32) -> u32 { 1u32 + 4u32 * i }
+pub fn effect_down_of(i: u32) -> u32 { 2u32 + 4u32 * i }
+pub fn effect_horizontal_of(i: u32) -> u32 { 3u32 + 4u32 * i }
+pub fn effect_vertical_of(i: u32) -> u32 { 4u32 + 4u32 * i }
+
+@derive(Copy, Eq, Show)
+pub enum EffectStepKind {
+    Need
+    Draw
+    Kernel
+    Publish
+    Present
+    Shade
+}
+
+@derive(Copy, Eq, Show)
+pub enum EffectPass {
+    Down
+    Gaussian
+}
+
+pub fn fx6a_args_default() -> zrowui_vulkan_gen.Fx6aArgs {
+    zrowui_vulkan_gen.Fx6aArgs {
+        d: 1u32
+        radius: 0u32
+        sigma: 0.0f32
+        vertical: 0u32
+        origin: [0i32, 0i32]
+        tint: 0u32
+        rgba: 0u32
+        dst: [0i32, 0i32]
+    }
+}
+
+@derive(Copy)
+pub struct EffectStep {
+    pub kind: EffectStepKind
+    pub op: EffectPass = .Down
+    pub target: u32 = 0u32
+    pub source: u32 = 0u32
+    pub first: u32 = 0u32
+    pub end: u32 = 0u32
+    pub image: u32 = 0u32
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub flag: u32 = 0u32
+    pub args: zrowui_vulkan_gen.Fx6aArgs
+}
+
+fn effect_step_zero(kind: EffectStepKind) -> EffectStep {
+    EffectStep {
+        kind: kind
+        op: .Down
+        target: 0u32
+        source: 0u32
+        first: 0u32
+        end: 0u32
+        image: 0u32
+        w: 0u32
+        h: 0u32
+        flag: 0u32
+        args: fx6a_args_default()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EffectRefusal {
+    None
+    Malformed
+    Kernel
+    Scratch
+    Samples
+}
+
+@derive(Copy, Eq, Show, Default)
+struct OpenLayer {
+    i: u32 = 0u32
+    cursor: u32 = 0u32
+    holes: u32 = 0u32
+    fresh: bool = true
+    hole_start: u64 = 0u64
+}
+
+pub struct EffectPlan {
+    pub steps: Vec<EffectStep>
+    pub refusal: EffectRefusal = .None
+    hole_pairs: Vec<[u32; 2]>
+    open: Vec<OpenLayer>
+}
+
+pub fn EffectPlan.new() -> EffectPlan {
+    EffectPlan { steps: Vec.new(), refusal: .None, hole_pairs: Vec.new(), open: Vec.with_capacity(64u64) }
+}
+
+pub fn EffectPlan.clear(mut p: EffectPlan) {
+    p.steps.clear()
+    p.refusal = .None
+}
+
+pub fn effect_plan_check(effects: [RenderEffect], batches: u32, images: u32, pad: u32, shades: [RenderShade]) -> EffectRefusal {
+    if effects.len() == 0u64 {
+        return .None
+    }
+    if effects.len() > MAX_EFFECTS.to_u64() || pad != CANVAS_PAD {
+        return .Malformed
+    }
+    for si in 0u64..shades.len() {
+        let sh = shades[si]
+        if sh.images[0] > images || sh.images[1] > images {
+            return .Malformed
+        }
+    }
+    let stack: [u32; 64] = [0u32; 64]
+    let depth: u64 = 0u64
+    let last: u32 = 0u32
+    let bytes: u64 = 0u64
+    let samples: u64 = 0u64
+    let splits: u32 = 0u32
+    for i in 0u64..effects.len() {
+        let e = effects[i]
+        if e.first < last || e.end < e.first || e.end > batches || (e.image == 0u32) != is_direct_shade(e, shades) || e.image > images || e.kind > EFFECT_KIND_GROUP {
+            return .Malformed
+        }
+        if (e.kind == EFFECT_KIND_MATERIAL || e.kind == EFFECT_KIND_SHADE) && e.end != e.first {
+            return .Malformed
+        }
+        let blurred_shade = e.kind == EFFECT_KIND_SHADE && e.shade.to_u64() < shades.len() && (shades[e.shade.to_u64()].inputs & EFFECT_INPUT_BACKDROP_BLUR) != 0u32
+        if e.kind == EFFECT_KIND_SHADE && (e.shade.to_u64() >= shades.len() || (!blurred_shade && (e.downsample != 1u32 || e.radius != 0u32 || e.sigma != 0.0f32))) {
+            return .Malformed
+        }
+        if blurred_shade && e.sigma == 0.0f32 && e.downsample != 1u32 {
+            return .Malformed
+        }
+        let shaded = e.kind == EFFECT_KIND_GROUP && e.shade != EFFECT_NO_SHADE
+        let blurred_group = shaded && e.shade.to_u64() < shades.len() && (shades[e.shade.to_u64()].inputs & EFFECT_INPUT_CONTENT_BLUR) != 0u32
+        if e.kind == EFFECT_KIND_GROUP && !blurred_group && (e.downsample != 1u32 || e.radius != 0u32 || e.sigma != 0.0f32) {
+            return .Malformed
+        }
+        if shaded && (e.shade.to_u64() >= shades.len() || (shades[e.shade.to_u64()].inputs & EFFECT_INPUT_CONTENT) == 0u32) {
+            return .Malformed
+        }
+        if e.kind == EFFECT_KIND_SHADE && (e.shade.to_u64() >= shades.len() || (shades[e.shade.to_u64()].inputs & EFFECT_INPUT_CONTENT_BLUR) != 0u32) {
+            return .Malformed
+        }
+        while depth > 0u64 && effects[stack[depth - 1u64].to_u64()].end <= e.first {
+            depth -= 1u64
+        }
+        if depth > 0u64 {
+            let parent = effects[stack[depth - 1u64].to_u64()]
+            if e.end > parent.end {
+                return .Malformed
+            }
+            let reads_backdrop = e.kind == EFFECT_KIND_MATERIAL || e.kind == EFFECT_KIND_SHADE || (shaded && (shades[e.shade.to_u64()].inputs & EFFECT_INPUT_BACKDROP) != 0u32)
+            if reads_backdrop && effect_tiled(false, parent.w, parent.h) {
+                return .Malformed
+            }
+        }
+        if e.kind == EFFECT_KIND_MATERIAL || e.kind == EFFECT_KIND_SHADE || (shaded && (shades[e.shade.to_u64()].inputs & EFFECT_INPUT_BACKDROP) != 0u32) {
+            splits += 1u32
+            if splits > MAX_SPLITS {
+                return .Malformed
+            }
+        }
+        if e.w == 0u32 || e.h == 0u32 || e.w > MAX_LAYER_SIDE || e.h > MAX_LAYER_SIDE
+            || !std.f32.is_finite(e.sigma) || e.sigma < 0.0f32 || e.sigma > 64.0f32
+            || e.downsample == 0u32 || e.downsample > MAX_DOWNSAMPLE
+            || (e.downsample & (e.downsample - 1u32)) != 0u32
+            || e.radius > 24u32 {
+            return .Kernel
+        }
+        let expected: u32 = 1u32
+        while e.sigma / expected.to_f32() > 8.0f32 {
+            expected *= 2u32
+        }
+        if e.downsample < expected || e.radius != effect_kernel_at(e.sigma, e.downsample).radius {
+            return .Malformed
+        }
+        let direct = is_direct_shade(e, shades)
+        let lw = (e.w + e.downsample - 1u32) / e.downsample
+        let lh = (e.h + e.downsample - 1u32) / e.downsample
+        if !direct && (lw > TEXTURE_SIDE || lh > TEXTURE_SIDE || lw.to_u64() * lh.to_u64() > TEXTURE_PIXELS) {
+            return .Kernel
+        }
+        let cost_opt = if e.kind == EFFECT_KIND_GROUP {
+            effect_group_cost(e.w, e.h, shaded, e.downsample, e.radius, blurred_group)
+        } else if direct {
+            effect_direct_cost(e.w, e.h)
+        } else if e.kind == EFFECT_KIND_SHADE {
+            effect_shade_cost(e.w, e.h, e.downsample, e.radius, blurred_shade)
+        } else {
+            effect_layer_cost(e.kind != EFFECT_KIND_LAYER, e.w, e.h, e.downsample, e.radius)
+        }
+        let .Some(c) = cost_opt else { return .Kernel }
+        bytes += c.bytes
+        samples += c.samples
+        if e.opens_source() {
+            stack[depth] = i.to_u32()
+            depth += 1u64
+        }
+        last = e.first
+    }
+    if bytes > EFFECT_FRAME_BYTES {
+        return .Scratch
+    }
+    if samples > EFFECT_MAX_SAMPLES {
+        return .Samples
+    }
+    .None
+}
+
+struct PlanEmitter {
+    steps: Vec<EffectStep>
+    hole_pairs: Vec<[u32; 2]>
+    open: Vec<OpenLayer>
+    canvas_at: u32 = 0u32
+    canvas_fresh: bool = true
+}
+
+fn emit_need(mut em: PlanEmitter, target: u32, w: u32, h: u32, budgeted: bool) {
+    let st = effect_step_zero(.Need)
+    st.target = target
+    st.w = w
+    st.h = h
+    st.flag = if budgeted { 1u32 } else { 0u32 }
+    em.steps.push(st)
+}
+
+fn emit_draw(mut em: PlanEmitter, target: u32, ox: i32, oy: i32, first: u32, end: u32, clear: bool) {
+    let st = effect_step_zero(.Draw)
+    st.target = target
+    st.first = first
+    st.end = end
+    st.flag = if clear { 1u32 } else { 0u32 }
+    st.args.origin = [ox, oy]
+    em.steps.push(st)
+}
+
+fn emit_kernel(mut em: PlanEmitter, op: EffectPass, source: u32, target: u32, args: zrowui_vulkan_gen.Fx6aArgs, w: u32, h: u32) {
+    let st = effect_step_zero(.Kernel)
+    st.op = op
+    st.source = source
+    st.target = target
+    st.w = w
+    st.h = h
+    st.args = args
+    em.steps.push(st)
+}
+
+fn emit_publish(mut em: PlanEmitter, target: u32, image: u32, w: u32, h: u32) {
+    let st = effect_step_zero(.Publish)
+    st.target = target
+    st.image = image
+    st.w = w
+    st.h = h
+    em.steps.push(st)
+}
+
+fn emit_advance(mut em: PlanEmitter, eff: [RenderEffect], to: u32) {
+    if em.open.is_empty() {
+        let pad = CANVAS_PAD.to_i32()
+        if em.canvas_fresh || em.canvas_at < to {
+            emit_draw(mut em, EFFECT_CANVAS, pad, pad, em.canvas_at, to, em.canvas_fresh)
+        }
+        em.canvas_fresh = false
+        em.canvas_at = to
+        return
+    }
+    let top = em.open.len() - 1u64
+    let o = em.open[top]
+    let e = eff[o.i.to_u64()]
+    if !effect_tiled(false, e.w, e.h) && (o.fresh || o.cursor < to) {
+        emit_draw(mut em, effect_source_of(o.i), e.x, e.y, o.cursor, to, o.fresh)
+        em.open[top].fresh = false
+    }
+    em.open[top].cursor = to
+}
+
+fn is_direct_shade(e: RenderEffect, shades: [RenderShade]) -> bool {
+    e.kind == EFFECT_KIND_SHADE && e.shade.to_u64() < shades.len() && shades[e.shade.to_u64()].inputs == EFFECT_INPUT_NONE
+}
+
+fn is_blurred_group(e: RenderEffect, shades: [RenderShade]) -> bool {
+    e.kind == EFFECT_KIND_GROUP
+        && e.shade != EFFECT_NO_SHADE
+        && (shades[e.shade.to_u64()].inputs & EFFECT_INPUT_CONTENT_BLUR) != 0u32
+}
+
+fn emit_pop(mut em: PlanEmitter, eff: [RenderEffect], closed_i: u32) {
+    let ce = eff[closed_i.to_u64()]
+    let _ = em.open.pop() catch { NotFound { .. } => OpenLayer { i: 0u32, cursor: 0u32, holes: 0u32, fresh: false, hole_start: 0u64 } }
+    if em.open.is_empty() {
+        em.canvas_at = ce.end
+    } else {
+        let top = em.open.len() - 1u64
+        em.open[top].cursor = ce.end
+        let pe = eff[em.open[top].i.to_u64()]
+        if effect_tiled(false, pe.w, pe.h) {
+            em.hole_pairs[em.open[top].hole_start + em.open[top].holes.to_u64()] = [ce.first, ce.end]
+            em.open[top].holes += 1u32
+        }
+    }
+}
+
+fn emit_close(mut em: PlanEmitter, eff: [RenderEffect], shades: [RenderShade]) {
+    let pad = CANVAS_PAD.to_i32()
+    let top = em.open.len() - 1u64
+    let c = em.open[top]
+    let ce = eff[c.i.to_u64()]
+    if ce.kind == EFFECT_KIND_GROUP {
+        emit_advance(mut em, eff, ce.end)
+        if ce.shade == EFFECT_NO_SHADE {
+            emit_publish(mut em, effect_source_of(c.i), ce.image, ce.w, ce.h)
+        } else {
+            let backdrop: u32 = if top > 0u64 { effect_source_of(em.open[top - 1u64].i) } else { EFFECT_CANVAS }
+            let bx: i32 = if top > 0u64 { eff[em.open[top - 1u64].i.to_u64()].x } else { pad }
+            let by: i32 = if top > 0u64 { eff[em.open[top - 1u64].i.to_u64()].y } else { pad }
+            let blur: u32 = 0u32
+            if is_blurred_group(ce, shades) {
+                blur = effect_down_of(c.i)
+                let d = ce.downsample
+                let a = fx6a_args_default()
+                a.d = d
+                a.radius = ce.radius
+                a.sigma = ce.sigma / d.to_f32()
+                let lw = (ce.w + d - 1u32) / d
+                let lh = (ce.h + d - 1u32) / d
+                emit_kernel(mut em, .Down, effect_source_of(c.i), effect_down_of(c.i), a, lw, lh)
+                emit_kernel(mut em, .Gaussian, effect_down_of(c.i), effect_horizontal_of(c.i), a, lw, lh)
+                let v = a
+                v.vertical = 1u32
+                emit_kernel(mut em, .Gaussian, effect_horizontal_of(c.i), effect_down_of(c.i), v, lw, lh)
+            }
+            let st = effect_step_zero(.Shade)
+            st.target = effect_vertical_of(c.i)
+            st.source = backdrop
+            st.image = blur
+            st.first = ce.shade
+            st.end = effect_source_of(c.i)
+            st.flag = shades[ce.shade.to_u64()].inputs
+            st.w = ce.w
+            st.h = ce.h
+            st.args.origin = [ce.x - bx, ce.y - by]
+            em.steps.push(st)
+            emit_publish(mut em, effect_vertical_of(c.i), ce.image, ce.w, ce.h)
+        }
+        emit_pop(mut em, eff, c.i)
+        return
+    }
+    let d = ce.downsample
+    let lw = (ce.w + d - 1u32) / d
+    let lh = (ce.h + d - 1u32) / d
+    let a = fx6a_args_default()
+    a.d = d
+    a.radius = ce.radius
+    a.sigma = ce.sigma / d.to_f32()
+    a.rgba = ce.tint
+    let src = effect_source_of(c.i)
+    let dn = effect_down_of(c.i)
+    if !effect_tiled(false, ce.w, ce.h) {
+        emit_advance(mut em, eff, ce.end)
+        emit_kernel(mut em, .Down, src, dn, a, lw, lh)
+    } else {
+        let tile_w = std.num.min(ce.w, TILE_SIDE)
+        let tile_h = std.num.min(ce.h, TILE_SIDE)
+        let ty: u32 = 0u32
+        while ty < ce.h {
+            let tx: u32 = 0u32
+            while tx < ce.w {
+                let at = ce.first
+                for k in 0u32..(c.holes + 1u32) {
+                    let to = if k < c.holes { em.hole_pairs[c.hole_start + k.to_u64()][0] } else { ce.end }
+                    if k == 0u32 || at < to {
+                        emit_draw(mut em, src, ce.x + tx.to_i32(), ce.y + ty.to_i32(), at, to, k == 0u32)
+                    }
+                    if k < c.holes {
+                        at = em.hole_pairs[c.hole_start + k.to_u64()][1]
+                    }
+                }
+                a.dst = [(tx / d).to_i32(), (ty / d).to_i32()]
+                let tw = std.num.min(lw - tx / d, (tile_w + d - 1u32) / d)
+                let th = std.num.min(lh - ty / d, (tile_h + d - 1u32) / d)
+                emit_kernel(mut em, .Down, src, dn, a, tw, th)
+                tx += tile_w
+            }
+            ty += tile_h
+        }
+        a.dst = [0i32, 0i32]
+    }
+    emit_kernel(mut em, .Gaussian, dn, effect_horizontal_of(c.i), a, lw, lh)
+    a.vertical = 1u32
+    emit_kernel(mut em, .Gaussian, effect_horizontal_of(c.i), effect_vertical_of(c.i), a, lw, lh)
+    emit_publish(mut em, effect_vertical_of(c.i), ce.image, lw, lh)
+    emit_pop(mut em, eff, c.i)
+}
+
+pub fn effect_plan_build(mut plan: EffectPlan, effects: [RenderEffect], batches: u32, images: u32, pad: u32, shades: [RenderShade]) {
+    plan.steps.clear()
+    plan.refusal = effect_plan_check(effects, batches, images, pad, shades)
+    if plan.refusal != .None || effects.len() == 0u64 {
+        return
+    }
+    let need_holes = effects.len() * MAX_EFFECTS.to_u64()
+    plan.hole_pairs.clear()
+    for _i in 0u64..need_holes {
+        plan.hole_pairs.push([0u32, 0u32])
+    }
+    plan.open.clear()
+    let em = PlanEmitter {
+        steps: std.mem.take(mut plan.steps)
+        hole_pairs: std.mem.take(mut plan.hole_pairs)
+        open: std.mem.take(mut plan.open)
+        canvas_at: 0u32
+        canvas_fresh: true
+    }
+    let pad_i = CANVAS_PAD.to_i32()
+    emit_need(mut em, EFFECT_CANVAS, 0u32, 0u32, false)
+    for i_u64 in 0u64..effects.len() {
+        let i = i_u64.to_u32()
+        let e = effects[i_u64]
+        let lw = (e.w + e.downsample - 1u32) / e.downsample
+        let lh = (e.h + e.downsample - 1u32) / e.downsample
+        if e.kind == EFFECT_KIND_LAYER {
+            let tiled = effect_tiled(false, e.w, e.h)
+            let sw = if tiled { std.num.min(e.w, TILE_SIDE) } else { e.w }
+            let sh = if tiled { std.num.min(e.h, TILE_SIDE) } else { e.h }
+            emit_need(mut em, effect_source_of(i), sw, sh, true)
+        }
+        if e.kind == EFFECT_KIND_GROUP {
+            emit_need(mut em, effect_source_of(i), e.w, e.h, true)
+            if e.shade != EFFECT_NO_SHADE {
+                emit_need(mut em, effect_vertical_of(i), e.w, e.h, true)
+            }
+            if is_blurred_group(e, shades) {
+                emit_need(mut em, effect_down_of(i), lw, lh, true)
+                emit_need(mut em, effect_horizontal_of(i), lw, lh, true)
+            }
+        }
+        let direct = is_direct_shade(e, shades)
+        if e.kind == EFFECT_KIND_SHADE && !direct {
+            emit_need(mut em, effect_vertical_of(i), e.w, e.h, true)
+            if (shades[e.shade.to_u64()].inputs & EFFECT_INPUT_BACKDROP_BLUR) != 0u32 {
+                emit_need(mut em, effect_down_of(i), lw, lh, true)
+                if e.radius != 0u32 {
+                    emit_need(mut em, effect_horizontal_of(i), lw, lh, true)
+                }
+            }
+        } else if e.kind != EFFECT_KIND_GROUP && !direct {
+            emit_need(mut em, effect_down_of(i), lw, lh, true)
+            emit_need(mut em, effect_horizontal_of(i), lw, lh, true)
+            emit_need(mut em, effect_vertical_of(i), lw, lh, true)
+        }
+        while !em.open.is_empty() && effects[em.open[em.open.len() - 1u64].i.to_u64()].end <= e.first {
+            emit_close(mut em, effects, shades)
+        }
+        emit_advance(mut em, effects, e.first)
+        if e.kind == EFFECT_KIND_SHADE {
+            let depth = em.open.len()
+            let backdrop: u32 = if depth > 0u64 { effect_source_of(em.open[depth - 1u64].i) } else { EFFECT_CANVAS }
+            let bx: i32 = if depth > 0u64 { effects[em.open[depth - 1u64].i.to_u64()].x } else { pad_i }
+            let by: i32 = if depth > 0u64 { effects[em.open[depth - 1u64].i.to_u64()].y } else { pad_i }
+            let ox = e.x - bx
+            let oy = e.y - by
+            let blur: u32 = 0u32
+            if (shades[e.shade.to_u64()].inputs & EFFECT_INPUT_BACKDROP_BLUR) != 0u32 {
+                blur = effect_down_of(i)
+                let a = fx6a_args_default()
+                a.d = e.downsample
+                a.radius = e.radius
+                a.sigma = e.sigma / e.downsample.to_f32()
+                a.origin = [ox, oy]
+                a.tint = 1u32
+                emit_kernel(mut em, .Down, backdrop, effect_down_of(i), a, lw, lh)
+                if e.radius != 0u32 {
+                    a.origin = [0i32, 0i32]
+                    emit_kernel(mut em, .Gaussian, effect_down_of(i), effect_horizontal_of(i), a, lw, lh)
+                    a.vertical = 1u32
+                    emit_kernel(mut em, .Gaussian, effect_horizontal_of(i), effect_down_of(i), a, lw, lh)
+                }
+            }
+            let st = effect_step_zero(.Shade)
+            st.target = if direct { backdrop } else { effect_vertical_of(i) }
+            st.source = backdrop
+            st.image = blur
+            st.first = e.shade
+            st.flag = if direct { 0u32 } else { shades[e.shade.to_u64()].inputs }
+            st.w = e.w
+            st.h = e.h
+            st.args.origin = [ox, oy]
+            em.steps.push(st)
+            if !direct { emit_publish(mut em, effect_vertical_of(i), e.image, e.w, e.h) }
+        } else if e.kind == EFFECT_KIND_MATERIAL {
+            let depth = em.open.len()
+            let backdrop: u32 = if depth > 0u64 { effect_source_of(em.open[depth - 1u64].i) } else { EFFECT_CANVAS }
+            let bx: i32 = if depth > 0u64 { effects[em.open[depth - 1u64].i.to_u64()].x } else { pad_i }
+            let by: i32 = if depth > 0u64 { effects[em.open[depth - 1u64].i.to_u64()].y } else { pad_i }
+            let a = fx6a_args_default()
+            a.d = e.downsample
+            a.radius = e.radius
+            a.sigma = e.sigma / e.downsample.to_f32()
+            a.origin = [e.x - bx, e.y - by]
+            a.tint = 1u32
+            a.rgba = e.tint
+            emit_kernel(mut em, .Down, backdrop, effect_down_of(i), a, lw, lh)
+            a.origin = [0i32, 0i32]
+            emit_kernel(mut em, .Gaussian, effect_down_of(i), effect_horizontal_of(i), a, lw, lh)
+            a.vertical = 1u32
+            emit_kernel(mut em, .Gaussian, effect_horizontal_of(i), effect_vertical_of(i), a, lw, lh)
+            emit_publish(mut em, effect_vertical_of(i), e.image, lw, lh)
+        } else {
+            em.open.push(OpenLayer { i: i, cursor: e.first, holes: 0u32, fresh: true, hole_start: i_u64 * MAX_EFFECTS.to_u64() })
+        }
+    }
+    while !em.open.is_empty() {
+        emit_close(mut em, effects, shades)
+    }
+    emit_draw(mut em, EFFECT_CANVAS, pad_i, pad_i, em.canvas_at, batches, em.canvas_fresh)
+    let last_idx = em.steps.len() - 1u64
+    em.steps[last_idx].flag |= EFFECT_COMPOSITE_FLAG
+    em.steps.push(effect_step_zero(.Present))
+    plan.steps = em.steps
+    plan.hole_pairs = em.hole_pairs
+    plan.open = em.open
+}

@@ -1,0 +1,166 @@
+namespace zrowui_ai_harness
+
+// #2 Deterministic `.zrepro` Time-Travel Replay Bundle:
+// Serializes seed + viewport + fps + scene name + scripted events via `@derive(std.Json)`
+// and replays to any exact target frame with bit-identical RGBA SHA-256 verification.
+
+@derive(std.Json)
+pub struct ReproBundle {
+    pub version: u32
+    pub seed: u64
+    pub width: u32
+    pub height: u32
+    pub scale: f32
+    pub fps: u32
+    pub scene_name: str
+    pub events: Vec<StepEvent>
+}
+
+pub fn ReproBundle.new(
+    seed: u64,
+    width: u32,
+    height: u32,
+    scale: f32,
+    fps: u32,
+    scene_name: str,
+    move events: Vec<StepEvent>,
+) -> ReproBundle {
+    ReproBundle {
+        version: 1u32,
+        seed: seed,
+        width: width,
+        height: height,
+        scale: if scale > 0.0f32 { scale } else { 1.0f32 },
+        fps: if fps > 0u32 { fps } else { 60u32 },
+        scene_name: scene_name.clone(),
+        events: move events,
+    }
+}
+
+pub fn repro_encode_json(bundle: ReproBundle) -> str {
+    std.json.encode_pretty<ReproBundle>(bundle)
+}
+
+pub fn repro_decode_json(text: str) -> ReproBundle fails { HarnessError } {
+    std.json.decode<ReproBundle>(text) catch { _ => fail .JsonFailed }
+}
+
+pub fn repro_save(path: str, bundle: ReproBundle) needs { std.sys.Fs } fails { HarnessError } {
+    write_file_text(path, repro_encode_json(bundle))?
+}
+
+pub fn repro_load(path: str) -> ReproBundle needs { std.sys.Fs } fails { HarnessError } {
+    let text = read_file_text(path)?
+    repro_decode_json(text)?
+}
+
+pub struct ReplayResult {
+    pub frame: u32
+    pub width: u32
+    pub height: u32
+    pub backend_name: str
+    pub rgba: Vec<u8>
+    pub png: Vec<u8>
+    pub sha256_hex: str
+    pub dom_json: str
+    pub times: zrowui_gpu_core.FrameTimes
+}
+
+/// Deterministically builds `bundle.scene_name`, freezes the virtual clock at `bundle.seed`,
+/// steps frame `0..=target_frame` on `gpu_backend`, and returns RGBA, PNG, SHA-256 hex digest, and DOM JSON.
+pub fn repro_replay_to_frame_with_backend(
+    bundle: ReproBundle,
+    target_frame: u32,
+    fonts_dir: str,
+    gpu_backend: zrowui_render.GpuBackendKind,
+) -> ReplayResult needs {
+    zrowui_text_engine.HbC,
+    zrowui_gpu_metal.MetalC,
+    zrowui_gpu_metal.MetalShadersC,
+    zrowui_gpu_d3d12.D3D12C,
+    zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC,
+    zrowui_gpu_vulkan.VkSpvC,
+    zrowui_ffi_shims.ThreadShimC,
+    zrowui_ffi_shims.EventRingC,
+    std.sys.Fs,
+    std.sys.Env,
+} fails { HarnessError } {
+    let e = zrowui_engine.EngineContext.new()
+    defer e.close()
+    e.set_gpu_backend(gpu_backend)
+    let backend_name = e.active_gpu_backend_name()
+    let tc = make_text_ctx(fonts_dir)?
+    e.set_text_context(move tc)
+    e.clock_freeze_at(bundle.seed)
+
+    let scene = build_scene(mut e, bundle.scene_name, bundle.width, bundle.height)?
+    let eff_scale = if bundle.scale > 0.0f32 { bundle.scale } else { 1.0f32 }
+    let w_pt = bundle.width.to_f32() / eff_scale
+    let h_pt = bundle.height.to_f32() / eff_scale
+    let fps = if bundle.fps > 0u32 { bundle.fps } else { 60u32 }
+    let dt_ns = 1_000_000_000u64 / fps.to_u64()
+    let now_ns = bundle.seed
+    let n_bytes = bundle.width.to_u64() * bundle.height.to_u64() * 4u64
+    let rgba = zero_rgba(bundle.width, bundle.height)
+    let last_times = zrowui_gpu_core.FrameTimes { encode_ns: 0u64, gpu_ns: 0u64 }
+
+    for fi in 0u32..=target_frame {
+        for ei in 0u64..bundle.events.len() {
+            if bundle.events[ei].frame == fi {
+                apply_step_event(mut e, scene.win, bundle.events[ei], now_ns)
+            }
+        }
+        e.scale = eff_scale
+        e.compute_layout_hb(scene.win, w_pt, h_pt) catch { _ => fail .RenderFailed }
+        last_times = e.render_offscreen_rgba(
+            scene.win, bundle.width, bundle.height, scene.clear,
+            mut rgba.items.slice_mut(0u64, n_bytes),
+        ) catch {
+            err => {
+                if err == .Unavailable { fail .GpuUnavailable }
+                fail .RenderFailed
+            },
+        }
+        now_ns += dt_ns
+        let _ = e.clock_advance(dt_ns)
+    }
+
+    let hash = sha256_hex(rgba.view_of())
+    let png = zrowui_image.png_encode_rgba(bundle.width, bundle.height, rgba.view_of()) catch {
+        _ => fail .EncodeFailed,
+    }
+    let flags = zrowui_abi.INSPECT_INSPECT_FLAG_INCLUDE_SEMANTIC | zrowui_abi.INSPECT_INSPECT_FLAG_COUNTERS
+    let dom = e.inspect_snapshot_json(scene.win, 32u32, flags) catch { _ => "{}" }
+    ReplayResult {
+        frame: target_frame,
+        width: bundle.width,
+        height: bundle.height,
+        backend_name: backend_name,
+        rgba: move rgba,
+        png: move png,
+        sha256_hex: hash,
+        dom_json: dom,
+        times: last_times,
+    }
+}
+
+pub fn repro_replay_to_frame(
+    bundle: ReproBundle,
+    target_frame: u32,
+    fonts_dir: str,
+) -> ReplayResult needs {
+    zrowui_text_engine.HbC,
+    zrowui_gpu_metal.MetalC,
+    zrowui_gpu_metal.MetalShadersC,
+    zrowui_gpu_d3d12.D3D12C,
+    zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC,
+    zrowui_gpu_vulkan.VkSpvC,
+    zrowui_ffi_shims.ThreadShimC,
+    zrowui_ffi_shims.EventRingC,
+    std.sys.Fs,
+    std.sys.Env,
+} fails { HarnessError } {
+    repro_replay_to_frame_with_backend(bundle, target_frame, fonts_dir, .Auto)?
+}

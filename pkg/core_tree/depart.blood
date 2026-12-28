@@ -1,0 +1,246 @@
+namespace zrowui_core_tree
+
+// Exit presence: the records of removed nodes that still show (`core/depart.zig`, `core/tree_registries.zig` `depart*`).
+// A node removed with an exit from a drawn parent stays alive and detached; the frame draws it on its way to the exit pose
+// (`render/animate_presence.blood`). The record is active while it plays, then owed until the engine hands the end on: a wire node is
+// reported once (`exit_done`) and released by its owner, a node removed through the direct path is released by the engine.
+// Every change is written to `undo`, so a rolled-back transaction leaves the records as they were.
+
+/// The seq of a departure the direct path made: nobody waits for a report, the engine releases the subtree itself.
+pub const DEPART_SEQ_DIRECT: u32 = 0xFFFF_FFFFu32
+
+fn depart_undo(tag: UndoTag, node: u32) -> Undo {
+    let u = Undo.default()
+    u.tag_raw = undo_tag_raw(tag)
+    u.node = node
+    u
+}
+
+/// Adds the record of `node`, just removed from `parent`. `live`: it plays its exit; otherwise its end is owed at once.
+fn Tree.depart_add(mut t: Tree, node: u32, parent: u32, seq: u32, live: bool, collapse: bool) {
+    let idx = t.departures.len().to_u32()
+    t.departures.push(Departure {
+        node: node,
+        node_generation: t.nodes[node.to_u64()].generation,
+        parent: parent,
+        parent_generation: t.nodes[parent.to_u64()].generation,
+        seq: seq,
+        ended: !live,
+        begun: false,
+        collapse: collapse,
+        stood: .None,
+        place: .None,
+    })
+    let ps = t.ensure_paint(node)
+    t.paints[ps.to_u64()].departure = idx
+    if live {
+        t.departures_active += 1u64
+        t.depart_count_update(parent, true)
+    } else {
+        t.departures_owed += 1u64
+    }
+}
+
+/// Puts back a record an undo entry took out.
+fn Tree.depart_restore(mut t: Tree, d: Departure) {
+    let idx = t.departures.len().to_u32()
+    t.departures.push(d)
+    let ps = t.nodes[d.node.to_u64()].paint_slot
+    if ps != zrowui_core_wire.NONE_INDEX { t.paints[ps.to_u64()].departure = idx }
+    if d.ended {
+        t.departures_owed += 1u64
+    } else {
+        t.departures_active += 1u64
+        t.depart_count_update(d.parent, true)
+    }
+}
+
+/// Whether `idx` and every node above it were laid out since they were attached: a surface draws them.
+pub fn Tree.drawn(t: Tree, idx: u32) -> bool {
+    let x = idx
+    for _d in 0u32..MAX_LAYOUT_DEPTH {
+        if x == zrowui_core_wire.NONE_INDEX { return true }
+        if !t.nodes[x.to_u64()].gfx.has(.Laid) { return false }
+        x = t.nodes[x.to_u64()].parent
+    }
+    false
+}
+
+/// A structural change under a detached subtree ends the exit of its top: the copy cannot show the change.
+fn Tree.depart_structural(mut t: Tree, at: u32, mut undo: Vec<Undo>) {
+    if t.departures_active == 0u64 { return }
+    let top = at
+    while t.nodes[top.to_u64()].parent != zrowui_core_wire.NONE_INDEX { top = t.nodes[top.to_u64()].parent }
+    let k = t.depart_index_of(top)
+    if k == zrowui_core_wire.NONE_INDEX || t.departures[k.to_u64()].ended { return }
+    t.depart_end(k)
+    undo.push(depart_undo(.DepartEnd, top))
+}
+
+/// The subtree of `top` stops being drawn where it is: the exits of the nodes that left it end now.
+fn Tree.depart_detach(mut t: Tree, top: u32, mut undo: Vec<Undo>) {
+    if t.departures_active == 0u64 { return }
+    for k in 0u64..t.departures.len() {
+        let d = t.departures[k]
+        if d.ended || t.nodes[d.parent.to_u64()].generation != d.parent_generation { continue }
+        let x = d.parent
+        while x != zrowui_core_wire.NONE_INDEX && x != top { x = t.nodes[x.to_u64()].parent }
+        if x != top { continue }
+        t.depart_end(k.to_u32())
+        undo.push(depart_undo(.DepartEnd, d.node))
+    }
+}
+
+/// A departing node that comes back or is released loses its record without a report.
+fn Tree.depart_forget(mut t: Tree, node: u32, mut undo: Vec<Undo>) {
+    let k = t.depart_index_of(node)
+    if k == zrowui_core_wire.NONE_INDEX { return }
+    let d = t.depart_remove_at(k)
+    let u = depart_undo(.DepartDel, node)
+    u.a = d.node_generation
+    u.b = d.parent
+    u.c = d.parent_generation
+    u.d = d.seq
+    u.v = d.pack_flags()
+    undo.push(u)
+}
+
+/// Called after `node` was unlinked from `parent`; `seq` 0: it leaves at once. Returns whether its exit plays: it has one, it and
+/// everything above it were drawn, and there is room among the active ones.
+fn Tree.depart_removed(mut t: Tree, node: u32, parent: u32, seq: u32, was_laid: bool, mut undo: Vec<Undo>) -> bool {
+    t.depart_structural(parent, mut undo)
+    if seq == 0u32 { return false }
+    let live = false
+    let collapse = false
+    let ps = t.nodes[node.to_u64()].paint_slot
+    if was_laid && ps != zrowui_core_wire.NONE_INDEX && t.departures_active < DEPARTURE_CAP && t.drawn(parent) {
+        if exit_decode(t.paints[ps.to_u64()].groups) is .Some(sp) {
+            live = true
+            collapse = sp.collapse
+        }
+    }
+    t.depart_add(node, parent, seq, live, collapse)
+    undo.push(depart_undo(.DepartAdd, node))
+    live
+}
+
+/// Undo of a `Depart*` entry.
+fn Tree.depart_rollback(mut t: Tree, u: Undo) {
+    if u.tag_raw == undo_tag_raw(.DepartAdd) {
+        let k = t.depart_index_of(u.node)
+        if k != zrowui_core_wire.NONE_INDEX { let _ = t.depart_remove_at(k) }
+    } else if u.tag_raw == undo_tag_raw(.DepartEnd) {
+        t.depart_undo_end(u.node)
+    } else {
+        t.depart_restore(Departure.unpack(u.node, u.a, u.b, u.c, u.d, u.v))
+    }
+}
+
+/// A motion state an exit left on a node without a transition goes with the record; `node` shows its committed look again.
+pub fn Tree.depart_drop_state(mut t: Tree, node: u32, generation: u32) {
+    if t.nodes[node.to_u64()].generation != generation { return }
+    let ps = t.nodes[node.to_u64()].paint_slot
+    if ps == zrowui_core_wire.NONE_INDEX || t.paints[ps.to_u64()].style.has_transition() { return }
+    if t.depart_index_of(node) == zrowui_core_wire.NONE_INDEX { t.anim_slot_drop(node) }
+}
+
+/// Takes `h` from its parent. With an exit that can play it stays on screen, with its children, until it has left; then the engine
+/// releases them all. Returns whether it plays; if not, `h` is detached and nothing else happened to it.
+pub fn Tree.remove_with_exit(mut t: Tree, h: zrowui_core_wire.Handle) -> bool {
+    if !t.is_live(h) { return false }
+    let parent = t.nodes[h.index.to_u64()].parent
+    if parent == zrowui_core_wire.NONE_INDEX { return false }
+    let undo: Vec<Undo> = []
+    let was_laid = t.nodes[h.index.to_u64()].gfx.has(.Laid)
+    t.depart_detach(h.index, mut undo)
+    t.unlink(h.index)
+    if t.depart_removed(h.index, parent, DEPART_SEQ_DIRECT, was_laid, mut undo) { return true }
+    let k = t.depart_index_of(h.index)
+    if k != zrowui_core_wire.NONE_INDEX { let _ = t.depart_remove_at(k) }
+    false
+}
+
+/// Before the direct path links `child` under `parent`: a departing node that comes back plays on from what it shows.
+pub fn Tree.settle_link(mut t: Tree, parent: u32, child: u32) {
+    if t.departures.is_empty() { return }
+    let undo: Vec<Undo> = []
+    if t.nodes[child.to_u64()].parent == zrowui_core_wire.NONE_INDEX { t.depart_forget(child, mut undo) }
+    t.depart_detach(child, mut undo)
+    t.depart_structural(parent, mut undo)
+    let gen = t.nodes[child.to_u64()].generation
+    t.depart_drop_state(child, gen)
+}
+
+/// Whether the layout of its parent places `n` after its neighbours.
+pub fn Tree.in_line(t: Tree, n: u32) -> bool {
+    if t.nodes[n.to_u64()].out_of_flow() { return false }
+    match (try t.prop(t.handle_of(n), PROP_POSITION)) {
+        .Ok(p) => p != POSITION_ABSOLUTE.to_u64(),
+        .Err(_e) => true,
+    }
+}
+
+/// The place of `idx` in the line of its parent, read before the node is taken out.
+pub fn Tree.place_of(t: Tree, idx: u32) -> Option<ExitPlace> {
+    if !t.in_line(idx) { return .None }
+    let after = t.before_in_line(idx)
+    let rank: u32 = 0u32
+    for k in 0u64..t.departures.len() {
+        if t.departures[k].place is .Some(p) && p.after == after && t.departures[k].parent == t.nodes[idx.to_u64()].parent { rank += 1u32 }
+    }
+    let b = t.layout.box_of(idx)
+    .Some(ExitPlace { after: after, rank: rank, laid: [b.w, b.h], from: [0.0f32, 0.0f32] })
+}
+
+/// The last sibling before `idx` in the line; generation 0 when it is the first.
+fn Tree.before_in_line(t: Tree, idx: u32) -> zrowui_core_wire.Handle {
+    let n = t.nodes[idx.to_u64()].prev
+    while n != zrowui_core_wire.NONE_INDEX && !t.in_line(n) { n = t.nodes[n.to_u64()].prev }
+    if n == zrowui_core_wire.NONE_INDEX { zrowui_core_wire.Handle { index: n, generation: 0u32 } } else { t.handle_of(n) }
+}
+
+/// `idx` is about to leave its place: the closing nodes that stood after it stand after the one before it from now on, behind `idx`
+/// itself (`leaves`) and behind those that stood there already.
+fn Tree.place_skip(mut t: Tree, idx: u32) {
+    let h = t.handle_of(idx)
+    let parent = t.nodes[idx.to_u64()].parent
+    let after = t.before_in_line(idx)
+    let there: u32 = 1u32
+    for k in 0u64..t.departures.len() {
+        if t.departures[k].place is .Some(p) && p.after == after && t.departures[k].parent == parent { there += 1u32 }
+    }
+    for k in 0u64..t.departures.len() {
+        let .Some(p) = t.departures[k].place else { continue }
+        if p.after != h { continue }
+        p.after = after
+        p.rank += there
+        t.departures[k].place = .Some(p)
+    }
+}
+
+/// Puts the closing node of record `k` back into the line for the length of a reflow. Nothing else hears of it; `place_leave` takes it out
+/// again. Those with the same node before them have to come in by falling `rank`.
+pub fn Tree.place_enter(mut t: Tree, k: u64) -> bool {
+    let none = zrowui_core_wire.NONE_INDEX
+    let d = t.departures[k]
+    let .Some(p) = d.place else { return false }
+    if t.nodes[d.node.to_u64()].parent != none || t.nodes[d.parent.to_u64()].generation != d.parent_generation { return false }
+    let prev = if t.is_live(p.after) && t.nodes[p.after.index.to_u64()].parent == d.parent { p.after.index } else { none }
+    let next = if prev == none { t.nodes[d.parent.to_u64()].first } else { t.nodes[prev.to_u64()].next }
+    t.nodes[d.node.to_u64()].parent = d.parent
+    t.nodes[d.node.to_u64()].prev = prev
+    t.nodes[d.node.to_u64()].next = next
+    if prev == none { t.nodes[d.parent.to_u64()].first = d.node } else { t.nodes[prev.to_u64()].next = d.node }
+    if next == none { t.nodes[d.parent.to_u64()].last = d.node } else { t.nodes[next.to_u64()].prev = d.node }
+    true
+}
+
+pub fn Tree.place_leave(mut t: Tree, node: u32) {
+    let none = zrowui_core_wire.NONE_INDEX
+    let n = t.nodes[node.to_u64()]
+    if n.prev == none { t.nodes[n.parent.to_u64()].first = n.next } else { t.nodes[n.prev.to_u64()].next = n.next }
+    if n.next == none { t.nodes[n.parent.to_u64()].last = n.prev } else { t.nodes[n.next.to_u64()].prev = n.prev }
+    t.nodes[node.to_u64()].parent = none
+    t.nodes[node.to_u64()].prev = none
+    t.nodes[node.to_u64()].next = none
+}

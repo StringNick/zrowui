@@ -1,0 +1,317 @@
+namespace zrowui_core_text_doc
+
+// Paint-only range decorations on a native TextField (Text v31, §11).
+// Validates packed `str_text_decorations` records, maps UTF-16 buffer offsets safely
+// through `Editor.buffer_to_display16`, and merges them with inline-atom `RichRun`s.
+
+pub const DECO_HEADER_BYTES: u64 = 8u64
+pub const DECO_RECORD_BYTES: u64 = 28u64
+pub const DECO_VERSION: u32 = 1u32
+pub const DECO_MAX: u32 = 1024u32
+
+pub const DECO_FLAG_COLOR: u32 = 1u32
+pub const DECO_FLAG_BACKGROUND: u32 = 2u32
+pub const DECO_FLAG_UNDERLINE: u32 = 4u32
+pub const DECO_FLAG_STRIKETHROUGH: u32 = 8u32
+pub const DECO_FLAG_LINE_COLOR: u32 = 16u32
+pub const DECO_FLAG_LINE_STYLE: u32 = 32u32
+pub const DECO_FLAG_LINE_SET: u32 = 64u32
+
+pub const DECO_FLAG_ALL: u32 = DECO_FLAG_COLOR
+    | DECO_FLAG_BACKGROUND
+    | DECO_FLAG_UNDERLINE
+    | DECO_FLAG_STRIKETHROUGH
+    | DECO_FLAG_LINE_COLOR
+    | DECO_FLAG_LINE_STYLE
+    | DECO_FLAG_LINE_SET
+
+@derive(Copy, Eq, Show, Default)
+pub struct DecorationRecord {
+    pub start: u32
+    pub end: u32
+    pub flags: u32
+    pub color: u32
+    pub background: u32
+    pub line_color: u32
+    pub line_style: u32
+}
+
+pub fn deco_record_count(bytes: [u8]) -> u64 {
+    if bytes.len() < DECO_HEADER_BYTES { return 0u64 }
+    rd_u32_le(bytes, 4u64).to_u64()
+}
+
+pub fn deco_read_record(bytes: [u8], idx: u64) -> DecorationRecord {
+    let off = DECO_HEADER_BYTES + idx * DECO_RECORD_BYTES
+    DecorationRecord {
+        start: rd_u32_le(bytes, off)
+        end: rd_u32_le(bytes, off + 4u64)
+        flags: rd_u32_le(bytes, off + 8u64)
+        color: rd_u32_le(bytes, off + 12u64)
+        background: rd_u32_le(bytes, off + 16u64)
+        line_color: rd_u32_le(bytes, off + 20u64)
+        line_style: rd_u32_le(bytes, off + 24u64)
+    }
+}
+
+/// Validates a packed `str_text_decorations` payload (empty slice clears decorations).
+pub fn validate_decorations(bytes: [u8]) fails { TextWireError } {
+    if bytes.len() == 0u64 { return }
+    if bytes.len() < DECO_HEADER_BYTES { fail .Malformed }
+    let version = rd_u32_le(bytes, 0u64)
+    let count = rd_u32_le(bytes, 4u64)
+    if version != DECO_VERSION { fail .Malformed }
+    if count > DECO_MAX { fail .Limit }
+    if bytes.len() != DECO_HEADER_BYTES + count.to_u64() * DECO_RECORD_BYTES {
+        fail .Malformed
+    }
+    let inv_all = DECO_FLAG_ALL ^ std.u32.MAX
+    for i in 0u64..count.to_u64() {
+        let rec = deco_read_record(bytes, i)
+        if (rec.flags & inv_all) != 0u32 { fail .Malformed }
+        if (rec.flags & DECO_FLAG_COLOR) == 0u32 && rec.color != 0u32 { fail .Malformed }
+        if (rec.flags & DECO_FLAG_BACKGROUND) == 0u32 && rec.background != 0u32 { fail .Malformed }
+        if (rec.flags & DECO_FLAG_LINE_COLOR) == 0u32 && rec.line_color != 0u32 { fail .Malformed }
+        if (rec.flags & DECO_FLAG_LINE_STYLE) == 0u32 && rec.line_style != 0u32 { fail .Malformed }
+        if (rec.flags & DECO_FLAG_LINE_STYLE) != 0u32 && rec.line_style > RICH_DECO_WAVY {
+            fail .BadProp
+        }
+    }
+}
+
+fn has_non_ascii(s: [u8]) -> bool {
+    for i in 0u64..s.len() {
+        if s[i] >= 0x80u8 { return true }
+    }
+    false
+}
+
+fn snap_down_boundary16(s: [u8], non_ascii: bool, target16: u32) -> u32 {
+    if !non_ascii {
+        return min_u32(target16, s.len().to_u32())
+    }
+    let i: u64 = 0u64
+    let u16_off: u32 = 0u32
+    while i < s.len() {
+        let raw_seq = utf8_seq_len(s[i]).to_u64()
+        let seq = if raw_seq == 0u64 { 1u64 } else { raw_seq }
+        let step = min_u64(seq, s.len() - i)
+        let u16_step: u32 = if step == 4u64 { 2u32 } else { 1u32 }
+        if u16_off + u16_step > target16 { return u16_off }
+        u16_off += u16_step
+        i += step
+    }
+    u16_off
+}
+
+fn atom_containing(atoms: [RichRun], start: u32, end: u32) -> Option<RichRun> {
+    for i in 0u64..atoms.len() {
+        let a = atoms[i]
+        if a.start <= start && end <= a.end {
+            return .Some(a)
+        }
+    }
+    .None
+}
+
+fn runs_mergeable(a: RichRun, b: RichRun) -> bool {
+    a.end == b.start
+        && a.mask == b.mask
+        && (a.mask & RICH_INLINE_OBJECT) == 0u32
+        && a.color == b.color
+        && a.background == b.background
+        && a.underline == b.underline
+        && a.strike == b.strike
+        && a.deco_style == b.deco_style
+}
+
+@derive(Copy)
+struct MappedDeco {
+    start: u32
+    end: u32
+    rec: DecorationRecord
+}
+
+/// Builds paragraph-local `RichRun`s merging `decorations` over `base_runs` (`atom_runs`).
+/// Leaves `out` empty when no decorations apply so callers can fast-path `base_runs`.
+pub fn build_para_runs_from(
+    decorations: [u8],
+    secure: bool,
+    ed: zrowui_text.Editor,
+    para: [u8],
+    para_u16: u32,
+    base_runs: [RichRun],
+    mut out: Vec<RichRun>,
+) {
+    out.clear()
+    if decorations.len() == 0u64 || secure || para.len() == 0u64 { return }
+    let count = deco_record_count(decorations)
+    if count == 0u64 { return }
+
+    let para_len16 = zrowui_text.utf16_units(para)
+    if para_len16 == 0u32 { return }
+    let para_end16 = sat_add_u32(para_u16, para_len16)
+    let buf_len16 = ed.buf.len16()
+    if buf_len16 == 0u32 { return }
+    let non_ascii = has_non_ascii(para)
+
+    let mapped: Vec<MappedDeco> = []
+    for idx in 0u64..count {
+        let rec = deco_read_record(decorations, idx)
+        let bs = min_u32(rec.start, buf_len16)
+        let be = min_u32(rec.end, buf_len16)
+        if bs >= be { continue }
+
+        let ds = ed.buffer_to_display16(bs)
+        let de = ed.buffer_to_display16(be)
+        if de <= para_u16 || ds >= para_end16 || ds >= de { continue }
+
+        let ls = snap_down_boundary16(
+            para,
+            non_ascii,
+            if ds <= para_u16 { 0u32 } else { ds - para_u16 },
+        )
+        let le = snap_down_boundary16(para, non_ascii, min_u32(de - para_u16, para_len16))
+        if ls >= le { continue }
+
+        // Decorations never alter an inline-object atom run.
+        for ai in 0u64..base_runs.len() {
+            let a = base_runs[ai]
+            if ls > a.start && ls < a.end { ls = a.end }
+            if le > a.start && le < a.end { le = a.start }
+        }
+        if ls >= le { continue }
+        mapped.push(MappedDeco { start: ls, end: le, rec: rec })
+    }
+
+    if mapped.len() == 0u64 { return }
+
+    let pts: Vec<u32> = Vec.with_capacity(mapped.len() * 2u64 + base_runs.len() * 2u64)
+    for i in 0u64..mapped.len() {
+        pts.push(mapped[i].start)
+        pts.push(mapped[i].end)
+    }
+    for i in 0u64..base_runs.len() {
+        pts.push(base_runs[i].start)
+        pts.push(base_runs[i].end)
+    }
+    pts.sort()
+
+    let boundaries: Vec<u32> = Vec.with_capacity(pts.len())
+    for i in 0u64..pts.len() {
+        let p = pts[i]
+        if boundaries.len() == 0u64 || boundaries[boundaries.len() - 1u64] != p {
+            boundaries.push(p)
+        }
+    }
+    if boundaries.len() < 2u64 { return }
+
+    let max_deco_runs = sat_sub_u64(RICH_MAX_RUNS, base_runs.len())
+    let emitted_atoms: u64 = 0u64
+    let line_bits = DECO_FLAG_UNDERLINE | DECO_FLAG_STRIKETHROUGH
+
+    for k in 0u64..(boundaries.len() - 1u64) {
+        let p0 = boundaries[k]
+        let p1 = boundaries[k + 1u64]
+        if p0 >= p1 { continue }
+
+        if atom_containing(base_runs, p0, p1) is .Some(atom) {
+            let ok_emit = emitted_atoms == 0u64 || out[out.len() - 1u64].end <= atom.start
+            if p0 == atom.start && ok_emit {
+                out.push(atom)
+                emitted_atoms += 1u64
+            }
+            continue
+        }
+        if out.len() - emitted_atoms >= max_deco_runs { continue }
+
+        let has_color = false
+        let color: u32 = 0u32
+        let has_bg = false
+        let background: u32 = 0u32
+        let line_set = false
+        let underline = false
+        let strike = false
+        let has_line_color = false
+        let line_color: u32 = 0u32
+        let has_line_style = false
+        let line_style: u32 = 0u32
+
+        for mi in 0u64..mapped.len() {
+            let m = mapped[mi]
+            if m.start > p0 || m.end < p1 { continue }
+            let flags = m.rec.flags
+            if (flags & DECO_FLAG_COLOR) != 0u32 {
+                has_color = true
+                color = m.rec.color
+            }
+            if (flags & DECO_FLAG_BACKGROUND) != 0u32 {
+                has_bg = true
+                background = m.rec.background
+            }
+            if (flags & DECO_FLAG_LINE_SET) != 0u32 || (flags & line_bits) != 0u32 {
+                line_set = true
+                underline = (flags & DECO_FLAG_UNDERLINE) != 0u32
+                strike = (flags & DECO_FLAG_STRIKETHROUGH) != 0u32
+            }
+            if (flags & DECO_FLAG_LINE_COLOR) != 0u32 {
+                has_line_color = true
+                line_color = m.rec.line_color
+            }
+            if (flags & DECO_FLAG_LINE_STYLE) != 0u32 {
+                has_line_style = true
+                line_style = m.rec.line_style
+            }
+        }
+
+        if !has_color && !has_bg && !line_set && !has_line_color && !has_line_style { continue }
+
+        let run = RichRun.default()
+        run.start = p0
+        run.end = p1
+        if has_color {
+            run.mask = run.mask | 16u32
+            run.color = color
+        }
+        if has_bg {
+            run.mask = run.mask | 256u32
+            run.background = background
+        }
+        if line_set {
+            run.mask = run.mask | RICH_DECORATION_SET
+            if underline {
+                run.mask = run.mask | 32u32
+                if has_line_color {
+                    run.underline = line_color
+                } else {
+                    run.mask = run.mask | RICH_UNDERLINE_OWNER
+                }
+            }
+            if strike {
+                run.mask = run.mask | 64u32
+                if has_line_color {
+                    run.strike = line_color
+                } else {
+                    run.mask = run.mask | RICH_STRIKE_OWNER
+                }
+            }
+        } else if has_line_color {
+            run.mask = run.mask | RICH_DECORATION_COLOR
+            run.underline = line_color
+        }
+        if has_line_style {
+            run.mask = run.mask | RICH_DECORATION_STYLE
+            run.deco_style = line_style
+        }
+        if run.mask == 0u32 { continue }
+
+        if out.len() > 0u64 && runs_mergeable(out[out.len() - 1u64], run) {
+            let last_idx = out.len() - 1u64
+            let merged = out[last_idx]
+            merged.end = run.end
+            out[last_idx] = merged
+        } else {
+            out.push(run)
+        }
+    }
+}

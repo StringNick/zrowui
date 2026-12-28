@@ -1,0 +1,461 @@
+// LIVE END-TO-END APPLE SILICON METAL SCENE TEST:
+// Real zrowui_core_tree.Tree -> paint_frame_ops (with HarfBuzz 15.1.0 shaping & atlas rasterization)
+// -> zrowui_render_raster.batch_build -> renderer_gpu (sync_atlases + build_gpu_frame + MetalGpu)
+// -> MetalSurface.read_rgba offscreen readback -> exact RGBA pixel verification on live GPU hardware.
+namespace zrowui_render
+
+fn live_px_at(px: [u8], w: u32, x: u32, y: u32, ch: u64) -> u8 {
+    px[(y.to_u64() * w.to_u64() + x.to_u64()) * 4u64 + ch]
+}
+
+fn live_abs_diff(a: u8, b: u8) -> u32 {
+    let ai = a.to_u32()
+    let bi = b.to_u32()
+    if ai >= bi { ai - bi } else { bi - ai }
+}
+
+test "LIVE METAL SCENE: Tree -> paint -> HarfBuzz text -> batch -> MetalGpu RGBA readback" {
+    provide {
+        zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC,
+        zrowui_gpu_metal.MetalShadersC,
+        zrowui_gpu_d3d12.D3D12C,
+        zrowui_gpu_d3d12.D3D12ShadersC,
+        zrowui_gpu_vulkan.VkDlBridgeC,
+        zrowui_gpu_vulkan.VkSpvC,
+        zrowui_ffi_shims.ThreadShimC,
+        zrowui_ffi_shims.EventRingC,
+        std.sys.Host,
+    } {
+        let w: u32 = 256u32
+        let h: u32 = 160u32
+        let tc = render_test_make_text_ctx()?
+        defer tc.deinit()
+
+        let ctx = zrowui_core_tree.Context.new()
+        defer ctx.close()
+
+        // Root background (0, 0, 256, 160): dark slate (16, 24, 36).
+        let root = render_test_add_node(mut ctx, zrowui_core_wire.NONE_INDEX, 0.0f32, 0.0f32, 256.0f32, 160.0f32)
+        let rps = render_test_style_of(mut ctx, root.index)
+        ctx.tree.paints[rps.to_u64()].style.has_background = true
+        ctx.tree.paints[rps.to_u64()].style.background = zrowui_core_tree.Color { r: 16u8, g: 24u8, b: 36u8, a: 255u8 }
+        ctx.tree.paints[rps.to_u64()].style.font_size = 24.0f32
+        ctx.tree.paints[rps.to_u64()].style.text_set = ctx.tree.paints[rps.to_u64()].style.text_set | zrowui_core_tree.FONT_BIT
+
+        // Nested rounded card (16, 16, 224, 128), radius=16, fill (32, 48, 72), border 3px (80, 180, 255), clip=true.
+        let card = render_test_add_node(mut ctx, root.index, 16.0f32, 16.0f32, 224.0f32, 128.0f32)
+        let cps = render_test_style_of(mut ctx, card.index)
+        ctx.tree.paints[cps.to_u64()].style.has_background = true
+        ctx.tree.paints[cps.to_u64()].style.background = zrowui_core_tree.Color { r: 32u8, g: 48u8, b: 72u8, a: 255u8 }
+        ctx.tree.paints[cps.to_u64()].style.radius = 16.0f32
+        ctx.tree.paints[cps.to_u64()].style.corner_set = 0u8
+        ctx.tree.paints[cps.to_u64()].style.border = [3.0f32, 3.0f32, 3.0f32, 3.0f32]
+        ctx.tree.paints[cps.to_u64()].style.border_color = zrowui_core_tree.Color { r: 80u8, g: 180u8, b: 255u8, a: 255u8 }
+        ctx.tree.paints[cps.to_u64()].style.border_style = zrowui_core_tree.BORDER_STYLE_SOLID
+        ctx.tree.paints[cps.to_u64()].style.clip = true
+
+        // Translucent red child extending past card's right clip edge:
+        // local (170, 24, 80, 48) -> global (186..266, 40..88), clipped at card inner right (~237).
+        let badge = render_test_add_node(mut ctx, card.index, 170.0f32, 24.0f32, 80.0f32, 48.0f32)
+        let bps = render_test_style_of(mut ctx, badge.index)
+        ctx.tree.paints[bps.to_u64()].style.has_background = true
+        ctx.tree.paints[bps.to_u64()].style.background = zrowui_core_tree.Color { r: 240u8, g: 64u8, b: 64u8, a: 255u8 }
+        ctx.tree.paints[bps.to_u64()].style.opacity = 0.5f32
+
+        // Real HarfBuzz-shaped white text node inside card: local (20, 28, 140, 48) -> global (36..176, 44..92).
+        let label = render_test_add_node(mut ctx, card.index, 20.0f32, 28.0f32, 140.0f32, 48.0f32)
+        render_test_set_text(mut ctx, label.index, "Hello")
+        let lps = render_test_style_of(mut ctx, label.index)
+        ctx.tree.paints[lps.to_u64()].style.font_size = 24.0f32
+        ctx.tree.paints[lps.to_u64()].style.text_color = zrowui_core_tree.Color { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
+        ctx.tree.paints[lps.to_u64()].style.text_set = ctx.tree.paints[lps.to_u64()].style.text_set
+            | zrowui_core_tree.FONT_BIT
+            | zrowui_core_tree.TEXT_COLOR_BIT
+
+        let renderer = Renderer.new(1.0f32, 1024u64 * 1024u64)
+        defer renderer.deinit()
+        let env = PaintEnv.default_for(w, h, 1.0f32)
+        let clear = zrowui_core_anim.Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+        let no_imgs: [GpuImagePayload; 0] = []
+        let n_bytes = w.to_u64() * h.to_u64() * 4u64
+        let out_rgba: Vec<u8> = Vec.with_capacity(n_bytes)
+        for _i in 0u64..n_bytes {
+            out_rgba.push(0u8)
+        }
+
+        let times = renderer.render_rgba(
+            mut ctx,
+            mut tc,
+            root,
+            w,
+            h,
+            clear,
+            env,
+            no_imgs,
+            mut out_rgba.items.slice_mut(0u64, n_bytes),
+        )?
+        assert times.encode_ns > 0u64
+        assert renderer.counters.full_paints == 1u64
+        assert renderer.counters.batch_builds == 1u64
+        assert renderer.counters.gpu_submits == 1u64
+        assert renderer.counters.last_instances >= 4u64
+        assert renderer.painter.work.text_ops >= 1u64
+        assert renderer.lists.ops.glyphs.len() >= 5u64
+        assert renderer.gpu.atlas_uploads >= 1u64
+
+        let px = out_rgba.view_of()
+
+        // 1) Root background pixel (4, 4) == (16, 24, 36, 255).
+        assert live_abs_diff(live_px_at(px, w, 4u32, 4u32, 0u64), 16u8) <= 2u32
+        assert live_abs_diff(live_px_at(px, w, 4u32, 4u32, 1u64), 24u8) <= 2u32
+        assert live_abs_diff(live_px_at(px, w, 4u32, 4u32, 2u64), 36u8) <= 2u32
+        assert live_px_at(px, w, 4u32, 4u32, 3u64) == 255u8
+
+        // 2) Card rounded-away corner (16, 16) MUST remain root background (16, 24, 36)!
+        assert live_abs_diff(live_px_at(px, w, 16u32, 16u32, 0u64), 16u8) <= 2u32
+        assert live_abs_diff(live_px_at(px, w, 16u32, 16u32, 1u64), 24u8) <= 2u32
+        assert live_abs_diff(live_px_at(px, w, 16u32, 16u32, 2u64), 36u8) <= 2u32
+
+        // 3) Card border ring pixel (17, 64) == cyan (80, 180, 255).
+        assert live_abs_diff(live_px_at(px, w, 17u32, 64u32, 0u64), 80u8) <= 4u32
+        assert live_abs_diff(live_px_at(px, w, 17u32, 64u32, 1u64), 180u8) <= 4u32
+        assert live_abs_diff(live_px_at(px, w, 17u32, 64u32, 2u64), 255u8) <= 4u32
+
+        // 4) Card interior pixel (120, 120) == (32, 48, 72).
+        assert live_abs_diff(live_px_at(px, w, 120u32, 120u32, 0u64), 32u8) <= 2u32
+        assert live_abs_diff(live_px_at(px, w, 120u32, 120u32, 1u64), 48u8) <= 2u32
+        assert live_abs_diff(live_px_at(px, w, 120u32, 120u32, 2u64), 72u8) <= 2u32
+
+        // 5) Translucent child box (opacity=0.5 red 240,64,64 over card 32,48,72) inside clip (210, 60):
+        //    expected ~= (136, 56, 68).
+        assert live_abs_diff(live_px_at(px, w, 210u32, 60u32, 0u64), 136u8) <= 6u32
+        assert live_abs_diff(live_px_at(px, w, 210u32, 60u32, 1u64), 56u8) <= 6u32
+        assert live_abs_diff(live_px_at(px, w, 210u32, 60u32, 2u64), 68u8) <= 6u32
+
+        // 6) Overflowing right side of child box (248, 60) MUST be clipped back to root bg (16, 24, 36)!
+        assert live_abs_diff(live_px_at(px, w, 248u32, 60u32, 0u64), 16u8) <= 2u32
+        assert live_abs_diff(live_px_at(px, w, 248u32, 60u32, 1u64), 24u8) <= 2u32
+        assert live_abs_diff(live_px_at(px, w, 248u32, 60u32, 2u64), 36u8) <= 2u32
+
+        // 7) Real HarfBuzz-shaped white "Hello" glyph ink pixels inside (36..176, 44..92).
+        let bright_ink: u32 = 0u32
+        for y in 44u32..92u32 {
+            for x in 36u32..176u32 {
+                let r = live_px_at(px, w, x, y, 0u64)
+                let g = live_px_at(px, w, x, y, 1u64)
+                let b = live_px_at(px, w, x, y, 2u64)
+                if r >= 180u8 && g >= 180u8 && b >= 180u8 {
+                    bright_ink += 1u32
+                }
+            }
+        }
+        assert bright_ink >= 40u32
+        let _ = dbg("LIVE_METAL_SCENE_OK")
+        let _ = dbg(bright_ink)
+        let _ = dbg(times.encode_ns)
+        let _ = dbg(times.gpu_ns)
+        let _ = dbg(renderer.counters.last_instances)
+        let _ = dbg(renderer.counters.last_batches)
+        let _ = dbg(renderer.lists.ops.glyphs.len())
+        let _ = dbg(renderer.gpu.atlas_uploads)
+    }
+}
+
+test "GPU backend selection: Auto resolves per OS, parse/name contract" {
+    assert GpuBackendKind.parse("auto") == .Some(.Auto)
+    assert GpuBackendKind.parse("metal") == .Some(.Metal)
+    assert GpuBackendKind.parse("vulkan") == .Some(.Vulkan)
+    assert GpuBackendKind.parse("d3d12") == .Some(.D3D12)
+    // WebGL2 is now wired as a first-class GpuBackendKind for wasm32-unknown-unknown.
+    assert GpuBackendKind.parse("webgl2") == .Some(.WebGL2)
+    assert GpuBackendKind.parse("unknown").is_none()
+    assert GpuBackendKind.parse("").is_none()
+    assert GpuBackendKind.name(.Auto) == "auto"
+    assert GpuBackendKind.name(.Metal) == "metal"
+    assert GpuBackendKind.name(.Vulkan) == "vulkan"
+    assert GpuBackendKind.name(.D3D12) == "d3d12"
+    assert GpuBackendKind.name(.WebGL2) == "webgl2"
+    let expected_auto = match std.os.target() {
+        .MacOs => GpuBackendKind.Metal,
+        .Windows => GpuBackendKind.D3D12,
+        .Wasm => GpuBackendKind.WebGL2,
+        _ => GpuBackendKind.Vulkan,
+    }
+    assert GpuBackendKind.resolve_auto() == expected_auto
+    assert GpuBackendKind.resolve(.Auto) == expected_auto
+    assert GpuBackendKind.resolve(.Metal) == .Metal
+    assert GpuBackendKind.resolve(.Vulkan) == .Vulkan
+    assert GpuBackendKind.resolve(.D3D12) == .D3D12
+    assert GpuBackendKind.resolve(.WebGL2) == .WebGL2
+
+    let r_auto = Renderer.new(1.0f32, 1024u64)
+    assert r_auto.gpu_backend() == .Auto
+    assert r_auto.active_backend_name() == GpuBackendKind.name(expected_auto)
+    provide { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_vulkan.VkDlBridgeC } {
+        r_auto.deinit()
+    }
+}
+
+test "GPU backend Vulkan path: real MoltenVK render OR honest GpuError.Unavailable" {
+    provide {
+        zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC,
+        zrowui_gpu_metal.MetalShadersC,
+        zrowui_gpu_d3d12.D3D12C,
+        zrowui_gpu_d3d12.D3D12ShadersC,
+        zrowui_gpu_vulkan.VkDlBridgeC,
+        zrowui_gpu_vulkan.VkSpvC,
+        zrowui_ffi_shims.ThreadShimC,
+        zrowui_ffi_shims.EventRingC,
+        std.sys.Host,
+    } {
+        let vk_avail = Renderer.vulkan_available()
+        let w: u32 = 64u32
+        let h: u32 = 64u32
+        let tc = render_test_make_text_ctx()?
+        defer tc.deinit()
+
+        let ctx = zrowui_core_tree.Context.new()
+        defer ctx.close()
+
+        let root = render_test_add_node(mut ctx, zrowui_core_wire.NONE_INDEX, 0.0f32, 0.0f32, 64.0f32, 64.0f32)
+        let rps = render_test_style_of(mut ctx, root.index)
+        ctx.tree.paints[rps.to_u64()].style.has_background = true
+        ctx.tree.paints[rps.to_u64()].style.background = zrowui_core_tree.Color { r: 16u8, g: 120u8, b: 220u8, a: 255u8 }
+
+        let renderer = Renderer.new_with_backend(1.0f32, 1024u64 * 1024u64, .Vulkan)
+        defer renderer.deinit()
+        assert renderer.gpu_backend() == .Vulkan
+        assert renderer.active_backend_name() == "vulkan"
+
+        let env = PaintEnv.default_for(w, h, 1.0f32)
+        let clear = zrowui_core_anim.Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+        let no_imgs: [GpuImagePayload; 0] = []
+        let n_bytes = w.to_u64() * h.to_u64() * 4u64
+        let out_rgba = Vec.filled(n_bytes, 0u8)
+
+        let res: Result<zrowui_gpu_core.FrameTimes, zrowui_gpu_core.GpuError> = try {
+            .Ok(renderer.render_rgba(
+                mut ctx, mut tc, root, w, h, clear, env, no_imgs,
+                mut out_rgba.items.slice_mut(0u64, n_bytes),
+            )?)
+        } catch { e => .Err(e) }
+
+        if vk_avail {
+            match res {
+                .Ok(times) => {
+                    assert times.encode_ns > 0u64
+                    assert live_abs_diff(live_px_at(out_rgba.view_of(), w, 32u32, 32u32, 0u64), 16u8) <= 3u32
+                    assert live_abs_diff(live_px_at(out_rgba.view_of(), w, 32u32, 32u32, 1u64), 120u8) <= 3u32
+                    assert live_abs_diff(live_px_at(out_rgba.view_of(), w, 32u32, 32u32, 2u64), 220u8) <= 3u32
+                    let _ = dbg("LIVE_VULKAN_SCENE_OK")
+                },
+                .Err(e) => {
+                    // Honest failure if loader existed without usable ICD/GPU.
+                    assert e == .Unavailable
+                    let _ = dbg("VULKAN_UNAVAILABLE_NO_ICD")
+                },
+            }
+        } else {
+            match res {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == .Unavailable,
+            }
+            assert renderer.gpu.phase == .Failed
+            assert renderer.gpu.last_error.len() > 0u64
+            let _ = dbg("VULKAN_HONEST_UNAVAILABLE_OK")
+        }
+    }
+}
+
+test "LIVE METAL SCENE: PatchPlan solid-bg color fast path + all 4 alpha-class transitions byte-exact" {
+    provide {
+        zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC,
+        zrowui_gpu_metal.MetalShadersC,
+        zrowui_gpu_d3d12.D3D12C,
+        zrowui_gpu_d3d12.D3D12ShadersC,
+        zrowui_gpu_vulkan.VkDlBridgeC,
+        zrowui_gpu_vulkan.VkSpvC,
+        zrowui_ffi_shims.ThreadShimC,
+        zrowui_ffi_shims.EventRingC,
+        std.sys.Host,
+    } {
+        let w: u32 = 128u32
+        let h: u32 = 128u32
+        let n_bytes = w.to_u64() * h.to_u64() * 4u64
+        let tc = render_test_make_text_ctx()?
+        defer tc.deinit()
+        let ctx = zrowui_core_tree.Context.new()
+        defer ctx.close()
+
+        let root = render_test_add_node(mut ctx, zrowui_core_wire.NONE_INDEX, 0.0f32, 0.0f32, 128.0f32, 128.0f32)
+        let rps = render_test_style_of(mut ctx, root.index)
+        ctx.tree.paints[rps.to_u64()].style.has_background = true
+        ctx.tree.paints[rps.to_u64()].style.background = zrowui_core_tree.Color { r: 10u8, g: 20u8, b: 30u8, a: 255u8 }
+
+        // Underlying green sibling occluded by `top` when `top` is opaque (alpha=255).
+        let under = render_test_add_node(mut ctx, root.index, 16.0f32, 16.0f32, 80.0f32, 80.0f32)
+        let ups = render_test_style_of(mut ctx, under.index)
+        ctx.tree.paints[ups.to_u64()].style.has_background = true
+        ctx.tree.paints[ups.to_u64()].style.background = zrowui_core_tree.Color { r: 0u8, g: 220u8, b: 40u8, a: 255u8 }
+
+        let top = render_test_add_node(mut ctx, root.index, 16.0f32, 16.0f32, 80.0f32, 80.0f32)
+        let tps = render_test_style_of(mut ctx, top.index)
+        ctx.tree.paints[tps.to_u64()].style.has_background = true
+        ctx.tree.paints[tps.to_u64()].style.background = zrowui_core_tree.Color { r: 220u8, g: 40u8, b: 40u8, a: 255u8 }
+
+        let r = Renderer.new(1.0f32, 1024u64 * 1024u64)
+        defer r.deinit()
+        let r_ref = Renderer.new(1.0f32, 1024u64 * 1024u64)
+        defer r_ref.deinit()
+        let env = PaintEnv.default_for(w, h, 1.0f32)
+        let clear = zrowui_core_anim.Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+        let no_imgs: [GpuImagePayload; 0] = []
+        let buf = std.Vec.zeroed_u8(n_bytes)
+        let buf_ref = std.Vec.zeroed_u8(n_bytes)
+
+        // Initial full paint (top alpha=255).
+        let _ = r.render_rgba(mut ctx, mut tc, root, w, h, clear, env, no_imgs, mut buf.items.slice_mut(0u64, n_bytes))?
+        assert r.counters.full_paints == 1u64
+        assert r.patch.stats.color_hits == 0u64
+
+        // Same alpha-class transition 255->255: MUST hit PatchPlan color fast path (no full paint/batch).
+        ctx.tree.paints[tps.to_u64()].style.background = zrowui_core_tree.Color { r: 40u8, g: 90u8, b: 230u8, a: 255u8 }
+        let _ = r.render_rgba(mut ctx, mut tc, root, w, h, clear, env, no_imgs, mut buf.items.slice_mut(0u64, n_bytes))?
+        assert r.counters.full_paints == 1u64
+        assert r.patch.stats.color_hits == 1u64
+        r_ref.patch.invalidate()
+        let _ = r_ref.render_rgba(mut ctx, mut tc, root, w, h, clear, env, no_imgs, mut buf_ref.items.slice_mut(0u64, n_bytes))?
+        assert buf.view_of() == buf_ref.view_of()
+
+        // 1) Alpha-class transition 255->128 over occluded green sibling.
+        let fp1 = r.counters.full_paints
+        ctx.tree.paints[tps.to_u64()].style.background = zrowui_core_tree.Color { r: 220u8, g: 40u8, b: 40u8, a: 128u8 }
+        let _ = r.render_rgba(mut ctx, mut tc, root, w, h, clear, env, no_imgs, mut buf.items.slice_mut(0u64, n_bytes))?
+        assert r.counters.full_paints == fp1 + 1u64
+        r_ref.patch.invalidate()
+        let _ = r_ref.render_rgba(mut ctx, mut tc, root, w, h, clear, env, no_imgs, mut buf_ref.items.slice_mut(0u64, n_bytes))?
+        assert buf.view_of() == buf_ref.view_of()
+
+        // 2) Alpha-class transition 128->255.
+        let fp2 = r.counters.full_paints
+        ctx.tree.paints[tps.to_u64()].style.background = zrowui_core_tree.Color { r: 200u8, g: 180u8, b: 20u8, a: 255u8 }
+        let _ = r.render_rgba(mut ctx, mut tc, root, w, h, clear, env, no_imgs, mut buf.items.slice_mut(0u64, n_bytes))?
+        assert r.counters.full_paints == fp2 + 1u64
+        r_ref.patch.invalidate()
+        let _ = r_ref.render_rgba(mut ctx, mut tc, root, w, h, clear, env, no_imgs, mut buf_ref.items.slice_mut(0u64, n_bytes))?
+        assert buf.view_of() == buf_ref.view_of()
+
+        // 3) Alpha-class transition 255->0 (reveals green sibling completely!).
+        let fp3 = r.counters.full_paints
+        ctx.tree.paints[tps.to_u64()].style.background = zrowui_core_tree.Color { r: 0u8, g: 0u8, b: 0u8, a: 0u8 }
+        let _ = r.render_rgba(mut ctx, mut tc, root, w, h, clear, env, no_imgs, mut buf.items.slice_mut(0u64, n_bytes))?
+        assert r.counters.full_paints == fp3 + 1u64
+        r_ref.patch.invalidate()
+        let _ = r_ref.render_rgba(mut ctx, mut tc, root, w, h, clear, env, no_imgs, mut buf_ref.items.slice_mut(0u64, n_bytes))?
+        assert buf.view_of() == buf_ref.view_of()
+
+        // 4) Alpha-class transition 0->255.
+        let fp4 = r.counters.full_paints
+        ctx.tree.paints[tps.to_u64()].style.background = zrowui_core_tree.Color { r: 180u8, g: 20u8, b: 220u8, a: 255u8 }
+        let _ = r.render_rgba(mut ctx, mut tc, root, w, h, clear, env, no_imgs, mut buf.items.slice_mut(0u64, n_bytes))?
+        assert r.counters.full_paints == fp4 + 1u64
+        r_ref.patch.invalidate()
+        let _ = r_ref.render_rgba(mut ctx, mut tc, root, w, h, clear, env, no_imgs, mut buf_ref.items.slice_mut(0u64, n_bytes))?
+        assert buf.view_of() == buf_ref.view_of()
+    }
+}
+
+test "gpu: what Vulkan compiled is kept on disk and found by the next start" {
+    provide { std.sys.Host, zrowui_gpu_metal.MetalC, zrowui_gpu_metal.MetalShadersC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_d3d12.D3D12ShadersC, zrowui_gpu_vulkan.VkDlBridgeC, zrowui_gpu_vulkan.VkSpvC, zrowui_ffi_shims.ThreadShimC } {
+        // A Mac has no Vulkan of its own; tools/linux/run.sh has one in software.
+        if !GpuState.vulkan_available() { return }
+        let dir = "/tmp/zrowui-pipelines-${zrowui_ffi_shims.ThreadShimC.monotonic_ns()}"
+        let was: Vec<bool> = []
+        for _i in 0u32..2u32 {
+            let g = GpuState.new_with_backend(.Vulkan)
+            g.start_prep_kept(dir) catch { _ => { assert false; return } }
+            if g.vk_prep is .Some(p) { was.push(p.info().archive == .Hit) }
+            g.ensure_device(64u32, 64u32, 16u32) catch { _ => { assert false; return } }
+            g.deinit()
+        }
+        assert was == [false, true]
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "LIVE METAL SCENE: GpuState.sync_atlases uses incremental update_atlas and handles atlas growth cleanly" {
+    provide {
+        zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC,
+        zrowui_gpu_metal.MetalShadersC,
+        zrowui_gpu_d3d12.D3D12C,
+        zrowui_gpu_d3d12.D3D12ShadersC,
+        zrowui_gpu_vulkan.VkDlBridgeC,
+        zrowui_gpu_vulkan.VkSpvC,
+        zrowui_ffi_shims.ThreadShimC,
+        zrowui_ffi_shims.EventRingC,
+        std.sys.Host,
+    } {
+        let w: u32 = 240u32
+        let h: u32 = 80u32
+        let n_bytes = w.to_u64() * h.to_u64() * 4u64
+        let tc = render_test_make_text_ctx()?
+        defer tc.deinit()
+        let ctx = zrowui_core_tree.Context.new()
+        defer ctx.close()
+
+        let root = render_test_add_node(mut ctx, zrowui_core_wire.NONE_INDEX, 0.0f32, 0.0f32, 240.0f32, 80.0f32)
+        let rps = render_test_style_of(mut ctx, root.index)
+        ctx.tree.paints[rps.to_u64()].style.has_background = true
+        ctx.tree.paints[rps.to_u64()].style.background = zrowui_core_tree.Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+        let tn = render_test_add_node(mut ctx, root.index, 8.0f32, 12.0f32, 220.0f32, 48.0f32)
+        render_test_set_text(mut ctx, tn.index, "AAA")
+        let tps = render_test_style_of(mut ctx, tn.index)
+        ctx.tree.paints[tps.to_u64()].style.font_size = 22.0f32
+        ctx.tree.paints[tps.to_u64()].style.text_color = zrowui_core_tree.Color { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
+        ctx.tree.paints[tps.to_u64()].style.text_set = ctx.tree.paints[tps.to_u64()].style.text_set
+            | zrowui_core_tree.FONT_BIT
+            | zrowui_core_tree.TEXT_COLOR_BIT
+
+        let r = Renderer.new(1.0f32, 1024u64 * 1024u64)
+        defer r.deinit()
+        let env = PaintEnv.default_for(w, h, 1.0f32)
+        let clear = zrowui_core_anim.Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+        let no_imgs: [GpuImagePayload; 0] = []
+        let buf = Vec.filled(n_bytes, 0u8)
+
+        let _ = r.render_rgba(mut ctx, mut tc, root, w, h, clear, env, no_imgs, mut buf.items.slice_mut(0u64, n_bytes))?
+        let ep1 = r.gpu.seen_mask_epoch
+        let up1 = r.gpu.atlas_uploads
+        assert up1 >= 1u64
+
+        // Optimization path: adding new glyphs within the same atlas epoch uploads incrementally via update_atlas.
+        render_test_set_text(mut ctx, tn.index, "XYZ 789")
+        let _ = r.render_rgba(mut ctx, mut tc, root, w, h, clear, env, no_imgs, mut buf.items.slice_mut(0u64, n_bytes))?
+        assert r.gpu.seen_mask_epoch == ep1
+        assert r.gpu.atlas_uploads == up1 + 1u64
+        let lit: u32 = 0u32
+        for y in 0u32..h {
+            for x in 0u32..w {
+                if live_px_at(buf.view_of(), w, x, y, 0u64) > 120u8 { lit += 1u32 }
+            }
+        }
+        assert lit >= 30u32
+
+        // Broken-assumption path: resetting the mask atlas bumps epoch and forces full texture replacement cleanly.
+        r.painter.atlases.mask.reset()
+        r.forget_frame()
+        let _ = r.render_rgba(mut ctx, mut tc, root, w, h, clear, env, no_imgs, mut buf.items.slice_mut(0u64, n_bytes))?
+        assert r.gpu.seen_mask_epoch > ep1
+        let lit2: u32 = 0u32
+        for y in 0u32..h {
+            for x in 0u32..w {
+                if live_px_at(buf.view_of(), w, x, y, 0u64) > 120u8 { lit2 += 1u32 }
+            }
+        }
+        assert lit2 == lit
+    }
+}

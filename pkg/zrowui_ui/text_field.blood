@@ -1,0 +1,568 @@
+// A text field that edits by itself: `text_input` and `text_field`. The engine's `TextField` holds the text, the caret, the selection and the
+// undo steps; this file brings it keys, text, the pointer and the clipboard, and tells the app what changed.
+//
+// Who owns the value: with `on_change` the app does. The field shows what the user typed at once, and the value of the next mount after a change
+// is the truth: the same text leaves caret, selection and undo alone, another one replaces only what differs. Without `on_change` the field keeps
+// its text itself, a new `value` replaces it. A node that takes typed text with `on_text_input` draws its own text, none of this is for it.
+namespace zrowui_ui
+
+/// What a field asks for beside its value.
+@derive(Copy, Eq)
+pub struct FieldAsk {
+    pub read_only: bool
+    pub caret: Option<zrowui_core_tree.Color>
+    pub selection: Option<zrowui_core_tree.Color>
+    pub placeholder: Option<zrowui_core_tree.Color>
+}
+
+pub fn FieldAsk.none() -> FieldAsk { FieldAsk { read_only: false, caret: .None, selection: .None, placeholder: .None } }
+
+/// A chip in the text of a field: a mention, a file. It counts as one character, `U+FFFC` in the value; the caret steps over it, Backspace
+/// deletes it whole.
+@derive(Eq, Show)
+pub struct FieldChip {
+    pub id: str
+    pub label: str
+}
+
+struct FieldEntry {
+    node: zrowui_core_wire.Handle
+    leaf: zrowui_core_wire.Handle
+    /// The app has heard of a change: its next value is the truth.
+    told: bool
+    /// The app passes another value than before.
+    renewed: bool
+    ask: FieldAsk
+}
+
+pub struct FieldsState {
+    list: Vec<FieldEntry>
+    /// The field whose text is being selected with the pointer.
+    held: zrowui_core_wire.Handle
+    held_as: zrowui_core_text_doc.InputDrag
+    at: [f32; 2]
+    held_tick: f64
+    /// Time of the last host event: undo groups typing by it.
+    now_ns: u64
+    /// The caret starts its blink again.
+    stir: bool
+    lit: zrowui_core_wire.Handle
+    since: f64
+    /// When the caret changes next, in ms of the frame clock.
+    wake: Option<f64>
+    /// For the clipboard.
+    copied: Option<str>
+    wants_paste: bool
+}
+
+pub fn FieldsState.new() -> FieldsState {
+    let none = zrowui_core_wire.Handle.null()
+    FieldsState {
+        list: [], held: none, held_as: zrowui_core_text_doc.InputDrag.default(), at: [0.0f32; 2], held_tick: 0.0f64, now_ns: 0u64, stir: false,
+        lit: none, since: 0.0f64, wake: .None, copied: .None, wants_paste: false,
+    }
+}
+
+// ---- Views ----
+
+/// `text_input` under a name: `id` is its key and its test id.
+pub fn text_field<Msg>(id: str, value: str, placeholder: str, style: Style) -> View<Msg> {
+    let n: u32 = 2_166_136_261u32
+    for i in 0u64..id.len() { n = (n ^ id.byte(i).to_u32()).wrapping_mul(16_777_619u32) }
+    text_input<Msg>(n | 1u32, value, placeholder, style).with_key(id).with_test_id(id)
+}
+
+/// The text changed by the user or by a command: `ev.value` is all of it, `ev.sel_start..ev.sel_end` the selection in UTF-8 bytes. Give the text
+/// back as the value; another value corrects the user (a filter, a format).
+pub fn View.on_change<Msg>(move v: View<Msg>, move msg: Msg) -> View<Msg> {
+    let r = v.root.to_u64()
+    upsert_handler<Msg>(mut v.nodes[r].handlers, .Input, move msg)
+    v
+}
+
+/// The caret or the selection moved, `ev.sel_start..ev.sel_end`.
+pub fn View.on_selection_change<Msg>(move v: View<Msg>, move msg: Msg) -> View<Msg> {
+    let r = v.root.to_u64()
+    upsert_handler<Msg>(mut v.nodes[r].handlers, .SelectionChange, move msg)
+    v
+}
+
+fn View.ask_field<Msg>(mut v: View<Msg>) -> u64 { v.extras.behaviour_of(v.root) }
+
+/// Its text can be selected and copied, not changed.
+pub fn View.read_only<Msg>(move v: View<Msg>, on: bool) -> View<Msg> {
+    let b = v.ask_field()
+    v.extras.behaviours[b].asks.field.read_only = on
+    v
+}
+pub fn View.caret_color<Msg>(move v: View<Msg>, c: zrowui_core_tree.Color) -> View<Msg> {
+    let b = v.ask_field()
+    v.extras.behaviours[b].asks.field.caret = .Some(c)
+    v
+}
+pub fn View.selection_color<Msg>(move v: View<Msg>, c: zrowui_core_tree.Color) -> View<Msg> {
+    let b = v.ask_field()
+    v.extras.behaviours[b].asks.field.selection = .Some(c)
+    v
+}
+/// Without it the placeholder has the color of the text at less than half its strength.
+pub fn View.placeholder_color<Msg>(move v: View<Msg>, c: zrowui_core_tree.Color) -> View<Msg> {
+    let b = v.ask_field()
+    v.extras.behaviours[b].asks.field.placeholder = .Some(c)
+    v
+}
+
+/// Parts of the text of a field in another look, as in `rich_text`: `start..end` are bytes of the value. They are part of the layout: a larger
+/// or bolder run moves the letters, the lines and the caret. Links do nothing here. Give them with the value they were made for, with every
+/// mount; until the app answers an edit the field moves them along with the text.
+pub fn View.with_field_runs<Msg>(move v: View<Msg>, runs: [TextRun]) -> View<Msg> {
+    let b = v.ask_field()
+    let own: Vec<TextRun> = Vec.with_capacity(runs.len())
+    for i in 0u64..runs.len() { own.push(runs[i].clone()) }
+    v.extras.behaviours[b].asks.field_runs = move own
+    v
+}
+
+// ---- Mounts ----
+
+/// The node is a field that edits by itself.
+fn edits_itself<Msg>(n: MountedNode<Msg>) -> bool { n.alive && n.kind == .TextInput && !any_handler<Msg>(n.handlers, .TextInput) }
+
+/// The text leaf of such a field: the field draws, the leaf has no text of its own.
+fn is_field_leaf<Msg>(r: Reconciler<Msg>, slot: u32) -> bool {
+    let p = r.nodes[slot.to_u64()].parent
+    r.nodes[slot.to_u64()].kind == .Text && p != zrowui_core_wire.NONE_INDEX && edits_itself<Msg>(r.nodes[p.to_u64()])
+}
+
+fn settle_fields<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext) {
+    for b in 0u64..r.extras.acts.born.len() {
+        let i = r.extras.acts.born[b].to_u64()
+        if i >= r.nodes.len() || !edits_itself<Msg>(r.nodes[i]) || r.nodes[i].children.is_empty() { continue }
+        let leaf = r.nodes[r.nodes[i].children[0].to_u64()].handle
+        r.extras.acts.fields.list.push(FieldEntry { node: r.nodes[i].handle, leaf: leaf, told: false, renewed: false, ask: FieldAsk.none() })
+    }
+    let keep = 0u64
+    for e in 0u64..r.extras.acts.fields.list.len() {
+        let slot = slot_of_live<Msg>(r, r.extras.acts.fields.list[e].node)
+        if slot == zrowui_core_wire.NONE_INDEX || !edits_itself<Msg>(r.nodes[slot.to_u64()]) { continue }
+        settle_field<Msg>(mut r, mut engine, e, slot)
+        if keep != e {
+            let gone = FieldEntry { node: zrowui_core_wire.Handle.null(), leaf: zrowui_core_wire.Handle.null(), told: false, renewed: false, ask: FieldAsk.none() }
+            r.extras.acts.fields.list[keep] = std.mem.replace(mut r.extras.acts.fields.list[e], move gone)
+        }
+        keep += 1u64
+    }
+    r.extras.acts.fields.list.truncate(keep)
+}
+
+fn doc_color(c: Option<zrowui_core_tree.Color>) -> Option<zrowui_core_text_doc.Color> {
+    match c { .Some(v) => .Some(zrowui_core_text_doc.Color { r: v.r, g: v.g, b: v.b, a: v.a }), .None => .None }
+}
+
+fn settle_field<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, e: u64, slot: u32) {
+    let i = slot.to_u64()
+    let leaf = r.extras.acts.fields.list[e].leaf
+    let (several, ask) = match r.extras.acts.by_slot.get_view(slot) { .Some(b) => (b.multiline.is_some(), b.field), .None => (false, FieldAsk.none()) }
+    let kind: zrowui_core_text_doc.FieldKind = if several { .Multi } else { .Single }
+    let had = engine.field_of(leaf)
+    let .Some(fslot) = engine.field_ensure(leaf, kind) else { return }
+    let fi = fslot.to_u64()
+    let fresh = had.is_none()
+    if engine.fields[fi].kind != kind {
+        engine.fields[fi] = zrowui_core_text_doc.TextField.new(leaf.index, leaf.generation, kind)
+        fresh = true
+    }
+    let mode = (if r.nodes[i].disabled { zrowui_core_text_doc.TEXT_MODE_DISABLED } else { 0u32 })
+        | (if ask.read_only { zrowui_core_text_doc.TEXT_MODE_READONLY } else { 0u32 })
+        | (if r.nodes[i].secure && !several { zrowui_core_text_doc.TEXT_MODE_SECURE } else { 0u32 })
+    if fresh || engine.fields[fi].mode != mode || r.extras.acts.fields.list[e].ask != ask {
+        r.extras.acts.fields.list[e].ask = ask
+        let p = zrowui_core_text_doc.FieldProps.default()
+        p.mode = mode
+        p.caret_color = doc_color(ask.caret)
+        p.selection_color = doc_color(ask.selection)
+        p.placeholder_color = doc_color(ask.placeholder)
+        engine.fields[fi].configure(p)
+        engine.fields[fi].invalidate(.All)
+    }
+    let hint = std.bytes.of_str(r.nodes[i].placeholder)
+    if !zrowui_core_text_doc.bytes_eq(engine.fields[fi].placeholder.view_of(), hint.view_of()) {
+        engine.fields[fi].set_placeholder(hint.view_of())
+        engine.fields[fi].invalidate(.All)
+    }
+    let told = r.extras.acts.fields.list[e].told && any_handler<Msg>(r.nodes[i].handlers, .Input)
+    let due = fresh || told || r.extras.acts.fields.list[e].renewed
+    r.extras.acts.fields.list[e].renewed = false
+    r.extras.acts.fields.list[e].told = false
+    if due {
+        set_field_text(mut engine.fields[fi], r.nodes[i].text, fresh, told, r.extras.acts.fields.now_ns)
+        engine.renderer.needs_frame = true
+    }
+    let runs: Vec<TextRun> = []
+    if r.extras.acts.by_slot.get_view(slot) is .Some(b) { for k in 0u64..b.field_runs.len() { runs.push(b.field_runs[k].clone()) } }
+    if runs.is_empty() && engine.fields[fi].looks.is_empty() { return }
+    let flat = runs_apart(runs, engine.fields[fi].ed.buf.len8())
+    let mono = mono_of<Msg>(mut r, mut engine, flat)
+    let looks: Vec<zrowui_core_text_doc.RichRun> = Vec.with_capacity(flat.len())
+    for k in 0u64..flat.len() {
+        let e = engine_run(flat[k], mono)
+        e.start = utf16_of(engine.fields[fi], flat[k].start.to_u64())
+        e.end = utf16_of(engine.fields[fi], flat[k].end.to_u64())
+        if e.end > e.start { looks.push(e) }
+    }
+    if engine.fields[fi].set_looks(move looks) {
+        engine.renderer.needs_frame = true
+        let _ = engine.ctx.tree.propagate_dirty(leaf.index, zrowui_core_wire.Dirty.paint_only(), mut engine.ctx.windows)
+    }
+}
+
+/// The reconciler saw another value on a field.
+fn field_renewed<Msg>(mut r: Reconciler<Msg>, slot: u32) {
+    let h = r.nodes[slot.to_u64()].handle
+    for e in 0u64..r.extras.acts.fields.list.len() { if r.extras.acts.fields.list[e].node == h { r.extras.acts.fields.list[e].renewed = true } }
+}
+
+fn text_of(f: zrowui_core_text_doc.TextField) -> str {
+    let out: Vec<u8> = []
+    f.append_text(mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn forget_journal(mut f: zrowui_core_text_doc.TextField) {
+    f.drop_journal()
+    f.sent = 0u64
+}
+
+fn utf16_of(f: zrowui_core_text_doc.TextField, at: u64) -> u32 {
+    let i = std.num.min(at, f.ed.buf.len8().to_u64()).to_u32()
+    // Inside a character: back to its start.
+    loop () {
+        if (try f.ed.buf.pos_of_byte(i)).ok() is .Some(p) { return p.utf16 }
+        if i == 0u32 { return 0u32 }
+        i -= 1u32
+    }
+}
+
+fn starts_char(b: [u8], i: u64) -> bool { i >= b.len() || (b[i] & 0xC0u8) != 0x80u8 }
+
+/// Where a place goes when `start..end` becomes `units` long.
+fn carried(at: u32, start: u32, end: u32, units: u32) -> u32 { if at < start { at } else if at > end { at - end + start + units } else { start + units } }
+
+/// Puts the app's text in. One that `corrects` what the user just did is undone together with it. Only what differs is replaced: a caret elsewhere stays with its text, a caret in the replaced part goes to its end.
+fn set_field_text(mut f: zrowui_core_text_doc.TextField, value: str, first: bool, corrects: bool, now: u64) {
+    let new = std.bytes.of_str(value)
+    let old: Vec<u8> = []
+    f.append_text(mut old)
+    if zrowui_core_text_doc.bytes_eq(old.view_of(), new.view_of()) { return }
+    let most = std.num.min(old.len(), new.len())
+    let a = 0u64
+    while a < most && old[a] == new[a] { a += 1u64 }
+    while a > 0u64 && !(starts_char(old.view_of(), a) && starts_char(new.view_of(), a)) { a -= 1u64 }
+    let z = 0u64
+    while z < most - a && old[old.len() - 1u64 - z] == new[new.len() - 1u64 - z] { z += 1u64 }
+    while z > 0u64 && !(starts_char(old.view_of(), old.len() - z) && starts_char(new.view_of(), new.len() - z)) { z -= 1u64 }
+    let start = utf16_of(f, a)
+    let end = utf16_of(f, old.len() - z)
+    let part = new.view_of()[a..new.len() - z]
+    let units = zrowui_text.utf16_units(part)
+    let (anchor, focus) = f.ed.selection16()
+    let edit = zrowui_core_text_doc.AppEdit {
+        base: f.ed.version(), start16: start, end16: end, anchor: carried(anchor, start, end, units), focus: carried(focus, start, end, units),
+        flags: zrowui_core_text_doc.TEXT_EDIT_CANCEL_COMPOSITION | (if corrects { zrowui_core_text_doc.TEXT_EDIT_MERGE_UNDO } else { 0u32 }), request_id: 0u32, atom_list: [],
+    }
+    let _ = try f.app_edit(edit, part, now)
+    if first { f.ed.hist = zrowui_text.History.new(f.ed.opts.history) }
+    forget_journal(mut f)
+}
+
+// ---- One field ----
+
+/// Entry of the field on `slot`.
+fn field_at<Msg>(r: Reconciler<Msg>, slot: u32) -> Option<u64> {
+    if slot == zrowui_core_wire.NONE_INDEX || !edits_itself<Msg>(r.nodes[slot.to_u64()]) { return .None }
+    let h = r.nodes[slot.to_u64()].handle
+    for e in 0u64..r.extras.acts.fields.list.len() { if r.extras.acts.fields.list[e].node == h { return .Some(e) } }
+    .None
+}
+
+/// Index in `engine.fields` of the field on `slot`.
+fn doc_at<Msg>(r: Reconciler<Msg>, engine: zrowui_engine.EngineContext, slot: u32) -> Option<u64> {
+    let .Some(e) = field_at<Msg>(r, slot) else { return .None }
+    engine.field_of(r.extras.acts.fields.list[e].leaf)
+}
+
+@derive(Copy)
+struct FieldMark { version: u64, sel: (u32, u32), marked: bool }
+
+fn mark_field(f: zrowui_core_text_doc.TextField) -> FieldMark { FieldMark { version: f.ed.version(), sel: f.ed.selection16(), marked: f.ed.is_composing() } }
+
+fn byte_sel(f: zrowui_core_text_doc.TextField) -> (u32, u32) {
+    if f.ed.anchor < f.ed.focus { (f.ed.anchor, f.ed.focus) } else { (f.ed.focus, f.ed.anchor) }
+}
+
+/// Tells the app what is new since `was`. Its message comes before the events that are already waiting: they happened later.
+fn field_changed<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, slot: u32, fi: u64, was: FieldMark) {
+    let now = mark_field(engine.fields[fi])
+    r.extras.acts.fields.stir = true
+    engine.renderer.needs_frame = true
+    forget_journal(mut engine.fields[fi])
+    let i = slot.to_u64()
+    let h = r.nodes[i].handle
+    let (from, to) = byte_sel(engine.fields[fi])
+    if (now.sel != was.sel || now.version != was.version) && any_handler<Msg>(r.nodes[i].handlers, .SelectionChange) {
+        let ev = UiEvent.of(.SelectionChange)
+        ev.sel_start = from
+        ev.sel_end = to
+        r.inbox.put_next(h, .Target, move ev)
+    }
+    if now.version != was.version && any_handler<Msg>(r.nodes[i].handlers, .Input) {
+        let ev = UiEvent.of(.Input)
+        ev.value = text_of(engine.fields[fi])
+        ev.sel_start = from
+        ev.sel_end = to
+        r.inbox.put_next(h, .Target, move ev)
+    }
+}
+
+/// The app is about to hear of a change.
+fn field_told<Msg>(mut r: Reconciler<Msg>, slot: u32) {
+    if field_at<Msg>(r, slot) is .Some(e) { r.extras.acts.fields.list[e].told = true }
+}
+
+/// Text for the field at `at`: typed, or finished by an input method. Returns whether there is a field.
+fn field_types<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, slot: u32, text: str) -> bool {
+    let .Some(fi) = doc_at<Msg>(r, engine, slot) else { return false }
+    if engine.fields[fi].disabled() || engine.fields[fi].readonly() { return true }
+    let was = mark_field(engine.fields[fi])
+    let bytes = std.bytes.of_str(text)
+    let now = r.extras.acts.fields.now_ns
+    let _ = try zrowui_core_text_doc.ime_insert(mut engine.fields[fi], bytes.view_of(), .None, now)
+    field_changed<Msg>(mut r, mut engine, slot, fi, was)
+    true
+}
+
+// ---- Keys ----
+
+fn key_profile() -> zrowui_core_text_doc.KeyProfile { match std.os.target() { .MacOs => .Mac, _ => .Pc } }
+
+/// What the field on `slot` does with a key. `None` leaves it to the nodes around the field.
+fn field_command<Msg>(r: Reconciler<Msg>, engine: zrowui_engine.EngineContext, slot: u32, ev: UiEvent) -> Option<zrowui_core_text_doc.Keyed> {
+    let .Some(fi) = doc_at<Msg>(r, engine, slot) else { return .None }
+    match zrowui_core_text_doc.route_as(key_profile(), engine.fields[fi], ev.key, ev.mods()) { .Run { keyed } => .Some(keyed), _ => .None }
+}
+
+struct NoBoard {}
+impl zrowui_core_text_doc.ClipboardPort for NoBoard {
+    fn read(_c: NoBoard, mut _out: Vec<u8>) -> zrowui_core_text_doc.ClipboardRead fails { zrowui_core_text_doc.ClipboardError } { .None }
+    fn write(_c: NoBoard, _text: [u8]) fails { zrowui_core_text_doc.ClipboardError } {}
+    fn cancel(_c: NoBoard, _ticket: u64) {}
+}
+
+fn field_runs<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, slot: u32, k: zrowui_core_text_doc.Keyed) {
+    let .Some(fi) = doc_at<Msg>(r, engine, slot) else { return }
+    let was = mark_field(engine.fields[fi])
+    let now = r.extras.acts.fields.now_ns
+    match k.cmd {
+        .Copy | .Cut => {
+            if !engine.fields[fi].can_perform(if k.cmd == .Cut { .Cut } else { .Copy }) { return }
+            let out: Vec<u8> = []
+            let _ = try engine.fields[fi].ed.copy_selection(mut out)
+            r.extras.acts.fields.copied = .Some(std.text.from_utf8_lossy(out.view_of()))
+            if k.cmd == .Copy { return }
+            let _ = try engine.fields[fi].delete_by(.Backward, now)
+        },
+        .Paste => {
+            // The host reads the clipboard and answers with `paste`.
+            r.extras.acts.fields.wants_paste = engine.fields[fi].can_perform(.Paste)
+            return
+        },
+        _ => {
+            let laid = engine.field_laid(fi)
+            let cfg = engine.fields[fi].cfg
+            let lines = page_lines<Msg>(r, engine, slot, fi)
+            let _ = try zrowui_core_text_doc.run_command<zrowui_render.FieldLaid, NoBoard>(mut engine.fields[fi], k, now, lines, laid, cfg, .None)
+        },
+    }
+    field_changed<Msg>(mut r, mut engine, slot, fi, was)
+}
+
+fn page_lines<Msg>(r: Reconciler<Msg>, engine: zrowui_engine.EngineContext, slot: u32, fi: u64) -> u32 {
+    let line = engine.fields[fi].layout.empty_h / engine.scale
+    let .Some(b) = engine.window_rect(r.nodes[slot.to_u64()].handle) else { return 1u32 }
+    if line <= 0.0f32 { 1u32 } else { std.num.max((b.h / line).to_u32(), 2u32) - 1u32 }
+}
+
+/// For the handlers of a field: where its caret is when a key comes. `at_start` and `at_end` say that it stands in the first or the last line
+/// with nothing selected.
+fn describe_caret<Msg>(r: Reconciler<Msg>, engine: zrowui_engine.EngineContext, slot: u32, mut ev: UiEvent) {
+    let .Some(fi) = doc_at<Msg>(r, engine, slot) else { return }
+    let (from, to) = byte_sel(engine.fields[fi])
+    ev.sel_start = from
+    ev.sel_end = to
+    ev.from_text_field = true
+    if from != to { return }
+    ev.at_start = zrowui_core_text_doc.at_vertical_edge(engine.fields[fi], true)
+    ev.at_end = zrowui_core_text_doc.at_vertical_edge(engine.fields[fi], false)
+}
+
+// ---- Pointer ----
+
+fn field_pointer<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, ev: zrowui_engine.HostInput) {
+    let none = zrowui_core_wire.Handle.null()
+    match ev.kind {
+        .PointerDown => {
+            if ev.button != 0u32 || engine.pump.bar_drag != zrowui_core_wire.NONE_INDEX { return }
+            let s = slot_under_pointer<Msg>(r, engine)
+            while s != zrowui_core_wire.NONE_INDEX && !edits_itself<Msg>(r.nodes[s.to_u64()]) {
+                if takes_presses<Msg>(r.nodes[s.to_u64()]) { return }
+                s = r.nodes[s.to_u64()].parent
+            }
+            let .Some(fi) = doc_at<Msg>(r, engine, s) else { return }
+            if engine.fields[fi].disabled() { return }
+            let .Some(e) = field_at<Msg>(r, s) else { return }
+            let .Some(hit) = engine.field_hit(r.extras.acts.fields.list[e].leaf, ev.x, ev.y) else { return }
+            let was = mark_field(engine.fields[fi])
+            let laid = engine.field_laid(fi)
+            let cfg = engine.fields[fi].cfg
+            let extend = (ev.mods & zrowui_core_wire.INPUT_MOD_SHIFT) != 0u32
+            let held = try zrowui_core_text_doc.input_press(mut engine.fields[fi], laid, cfg, hit, ev.click_count, extend, ev.ts_ns)
+            let .Ok(d) = held else { return }
+            r.extras.acts.fields.held = r.nodes[s.to_u64()].handle
+            r.extras.acts.fields.held_as = d
+            r.extras.acts.fields.at = [ev.x, ev.y]
+            r.extras.acts.fields.held_tick = 0.0f64 - 1.0f64
+            field_changed<Msg>(mut r, mut engine, s, fi, was)
+        },
+        .PointerMove => {
+            if r.extras.acts.fields.held == none { return }
+            r.extras.acts.fields.at = [ev.x, ev.y]
+            // A place outside is left to the frames: they scroll there.
+            if outside_field<Msg>(r, engine) == [0.0f32, 0.0f32] { select_to<Msg>(mut r, mut engine, ev.x, ev.y) }
+            engine.renderer.needs_frame = true
+        },
+        .PointerUp | .PointerCancel => { r.extras.acts.fields.held = none },
+        _ => {},
+    }
+}
+
+fn select_to<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, x: f32, y: f32) {
+    let s = slot_of_live<Msg>(r, r.extras.acts.fields.held)
+    let .Some(e) = field_at<Msg>(r, s) else { return }
+    let .Some(fi) = engine.field_of(r.extras.acts.fields.list[e].leaf) else { return }
+    let .Some(hit) = engine.field_hit(r.extras.acts.fields.list[e].leaf, x, y) else { return }
+    let was = mark_field(engine.fields[fi])
+    let _ = try zrowui_core_text_doc.input_drag(mut engine.fields[fi], r.extras.acts.fields.held_as, hit, r.extras.acts.fields.now_ns)
+    if mark_field(engine.fields[fi]).sel != was.sel { field_changed<Msg>(mut r, mut engine, s, fi, was) }
+}
+
+/// What of a field can be seen: the box of several lines, the line of a single one.
+fn seen_of_field<Msg>(r: Reconciler<Msg>, engine: zrowui_engine.EngineContext, s: u32) -> Option<zrowui_core_wire.Rect> {
+    let .Some(e) = field_at<Msg>(r, s) else { return .None }
+    let .Some(fi) = engine.field_of(r.extras.acts.fields.list[e].leaf) else { return .None }
+    engine.window_rect(if engine.fields[fi].kind == .Multi { r.nodes[s.to_u64()].handle } else { r.extras.acts.fields.list[e].leaf })
+}
+
+/// How far the pointer is outside of the field it selects in, in the directions that field scrolls.
+fn outside_field<Msg>(r: Reconciler<Msg>, engine: zrowui_engine.EngineContext) -> [f32; 2] {
+    let s = slot_of_live<Msg>(r, r.extras.acts.fields.held)
+    let .Some(b) = seen_of_field<Msg>(r, engine, s) else { return [0.0f32, 0.0f32] }
+    let .Some(fi) = doc_at<Msg>(r, engine, s) else { return [0.0f32, 0.0f32] }
+    let at = r.extras.acts.fields.at
+    if engine.fields[fi].kind == .Multi { [0.0f32, past(at[1], b.y, b.h)] } else { [past(at[0], b.x, b.w), 0.0f32] }
+}
+
+fn past(at: f32, from: f32, room: f32) -> f32 { if at < from { at - from } else if at > from + room { at - from - room } else { 0.0f32 } }
+
+/// A pointer held outside scrolls, the further the faster, and selects what comes into view.
+fn tick_held<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, now_ms: f64) -> bool {
+    if r.extras.acts.fields.held == zrowui_core_wire.Handle.null() { return false }
+    let last = r.extras.acts.fields.held_tick
+    r.extras.acts.fields.held_tick = now_ms
+    let out = outside_field<Msg>(r, engine)
+    if out == [0.0f32, 0.0f32] { return false }
+    if last < 0.0f64 || now_ms <= last { return true }
+    let s = slot_of_live<Msg>(r, r.extras.acts.fields.held)
+    let .Some(b) = seen_of_field<Msg>(r, engine, s) else { return false }
+    let .Some(fi) = doc_at<Msg>(r, engine, s) else { return false }
+    let h = r.nodes[s.to_u64()].handle
+    let at = r.extras.acts.fields.at
+    let pace = 0.012f32 * std.f64.min(now_ms - last, 50.0f64).to_f32()
+    if engine.fields[fi].kind == .Multi {
+        let .Some(i) = engine.scroll_info(h) else { return false }
+        let y = std.f64.clamp(i.y + (std.f32.clamp(out[1], 0.0f32 - 60.0f32, 60.0f32) * pace).to_f64(), 0.0f64, std.f64.max(i.max_y, 0.0f64))
+        if y != i.y { let _ = engine.scroll_set_offset(h, i.x, y) }
+        select_to<Msg>(mut r, mut engine, at[0], std.f32.clamp(at[1], b.y + 1.0f32, b.y + b.h - 1.0f32))
+        return y != i.y
+    }
+    let was = engine.fields[fi].scroll_x
+    let line_w = if engine.fields[fi].layout.cache.find_index(0u32) is .Some(ci) {
+        engine.fields[fi].layout.cache.entries[ci].blk.width
+    } else {
+        0.0f32
+    }
+    let max_x = std.f32.max(line_w + zrowui_render.field_caret_width(engine.scale) - b.w * engine.scale, 0.0f32)
+    engine.fields[fi].scroll_x = std.f32.clamp(was + std.f32.clamp(out[0], 0.0f32 - 60.0f32, 60.0f32) * pace * engine.scale, 0.0f32, max_x)
+    select_to<Msg>(mut r, mut engine, std.f32.clamp(at[0], b.x, b.x + b.w), at[1])
+    engine.fields[fi].scroll_x != was
+}
+
+// ---- Focus and the caret ----
+
+/// Tab into a single line selects it.
+fn select_on_tab<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext) {
+    let s = slot_of_focus<Msg>(r, engine)
+    let .Some(fi) = doc_at<Msg>(r, engine, s) else { return }
+    if engine.fields[fi].kind == .Multi || engine.fields[fi].focused { return }
+    select_field<Msg>(mut r, mut engine, s)
+}
+
+/// Selects all text of the field in `slot`.
+fn select_field<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, slot: u32) {
+    let .Some(fi) = doc_at<Msg>(r, engine, slot) else { return }
+    let was = mark_field(engine.fields[fi])
+    let _ = try engine.fields[fi].select_all(r.extras.acts.fields.now_ns)
+    field_changed<Msg>(mut r, mut engine, slot, fi, was)
+}
+
+/// Keeps `engine.fields[fi].focused` synchronized with `engine.live_focus(win)` even outside full GPU frame ticks.
+fn sync_field_focus<Msg>(r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext) {
+    if r.extras.acts.fields.list.is_empty() { return }
+    let focus = engine.live_focus(r.inbox.win) ?? zrowui_core_wire.Handle.null()
+    for e in 0u64..r.extras.acts.fields.list.len() {
+        let .Some(fi) = engine.field_of(r.extras.acts.fields.list[e].leaf) else { continue }
+        engine.fields[fi].focused = r.extras.acts.fields.list[e].node == focus
+    }
+}
+
+/// Before the layout of a frame. A caret at rest asks for no frames: `wake` says when it changes next.
+fn tick_fields<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, now_ms: f64) -> bool {
+    if r.extras.acts.fields.list.is_empty() { r.extras.acts.fields.wake = .None; return false }
+    let more = tick_held<Msg>(mut r, mut engine, now_ms)
+    let focus = engine.live_focus(r.inbox.win) ?? zrowui_core_wire.Handle.null()
+    r.extras.acts.fields.wake = .None
+    if r.extras.acts.fields.lit != focus { r.extras.acts.fields.stir = true }
+    r.extras.acts.fields.lit = focus
+    if r.extras.acts.fields.stir || now_ms < r.extras.acts.fields.since { r.extras.acts.fields.since = now_ms }
+    r.extras.acts.fields.stir = false
+    for e in 0u64..r.extras.acts.fields.list.len() {
+        let .Some(fi) = engine.field_of(r.extras.acts.fields.list[e].leaf) else { continue }
+        let on = r.extras.acts.fields.list[e].node == focus
+        if !on {
+            if engine.fields[fi].focused && engine.fields[fi].ed.is_composing() {
+                let was = mark_field(engine.fields[fi])
+                let _ = try zrowui_core_text_doc.ime_unmark(mut engine.fields[fi], r.extras.acts.fields.now_ns)
+                field_changed<Msg>(mut r, mut engine, slot_of_live<Msg>(r, r.extras.acts.fields.list[e].node), fi, was)
+            }
+            engine.fields[fi].focused = false
+            continue
+        }
+        engine.fields[fi].focused = true
+        if engine.fields[fi].disabled() || engine.fields[fi].readonly() { engine.fields[fi].caret_on = false; continue }
+        let start = (r.extras.acts.fields.since * 1_000_000.0f64).to_u64()
+        let now = (now_ms * 1_000_000.0f64).to_u64()
+        engine.fields[fi].caret_on = zrowui_core_text_doc.caret_visible(start, now)
+        if engine.fields[fi].ed.has_selection() { continue }
+        if zrowui_core_text_doc.next_blink(start, now) is .Some(at) { r.extras.acts.fields.wake = .Some(at.to_f64() / 1_000_000.0f64) }
+    }
+    more
+}

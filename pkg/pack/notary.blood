@@ -1,0 +1,201 @@
+namespace zrowui_pack
+
+// Dual macOS notarization (app + DMG), stapling, and Gatekeeper/syspolicy pre-flight verification.
+
+@derive(Eq, Show)
+pub struct NotaryCreds {
+    pub keychain_profile: str
+    pub apple_id: str
+    pub team_id: str
+    pub password: str
+}
+
+priv fn first_env(names: Vec<str>) -> str needs { std.sys.Env } {
+    for n in names {
+        let v = (std.sys.Env.var(n) ?? "").trim()
+        if !v.is_empty() { return v.clone() }
+    }
+    ""
+}
+
+pub fn notary_creds_from_env() -> NotaryCreds needs { std.sys.Env } {
+    let profile = match std.sys.Env.var("NOTARY_KEYCHAIN_PROFILE") {
+        .Some(v) if v.trim().len() > 0u64 => v.trim()
+        _ => match std.sys.Env.var("APPLE_NOTARY_PROFILE") {
+            .Some(v) if v.trim().len() > 0u64 => v.trim()
+            _ => ""
+        }
+    }
+    let apple_id = first_env(["APPLE_ID", "NOTARY_APPLE_ID"])
+    let team_id = first_env(["APPLE_TEAM_ID", "NOTARY_TEAM_ID"])
+    let password = first_env(["APPLE_APP_SPECIFIC_PASSWORD", "APPLE_PASSWORD", "NOTARY_PASSWORD"])
+    NotaryCreds {
+        keychain_profile: profile
+        apple_id: apple_id
+        team_id: team_id
+        password: password
+    }
+}
+
+pub fn notary_auth_args(creds: NotaryCreds) -> Vec<str> fails { PackError } {
+    if creds.keychain_profile.len() > 0u64 {
+        return ["--keychain-profile", creds.keychain_profile.clone()]
+    }
+    if creds.apple_id.len() > 0u64 && creds.team_id.len() > 0u64 && creds.password.len() > 0u64 {
+        return [
+            "--apple-id", creds.apple_id.clone(),
+            "--team-id", creds.team_id.clone(),
+            "--password", creds.password.clone(),
+        ]
+    }
+    fail pack_err(.Notary, "missing notarization credentials: set NOTARY_KEYCHAIN_PROFILE (or APPLE_ID + APPLE_TEAM_ID + APPLE_APP_SPECIFIC_PASSWORD)")
+}
+
+/// Submits `<app_path>` as a zip archive via `ditto` -> `xcrun notarytool submit --wait`, then staples `<app_path>`.
+pub fn notarize_and_staple_app(
+    app_path: str,
+    creds: NotaryCreds,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { PackError } {
+    notarize_and_staple_app_report(app_path, creds) { move _event => () }?
+}
+
+fn notarize_and_staple_app_report(
+    app_path: str,
+    creds: NotaryCreds,
+    report: (move ReleaseProgress) -> (),
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { PackError } {
+    let auth = notary_auth_args(creds)?
+    let tmp_dir = create_private_temp_dir("zrowui-notary")?
+    defer {
+        std.sys.Fs.remove_tree(tmp_dir) catch { _ => {} }
+    }
+    let zip_path = std.path.join(tmp_dir, "notarize.zip")
+    let ditto_args: Vec<str> = ["-c", "-k", "--keepParent", app_path.clone(), zip_path.clone()]
+    report(.Stage("Preparing the app for notarization"))
+    let _ = run_cmd_checked("ditto", ditto_args.view_of(), "")?
+
+    let submit_args: Vec<str> = ["notarytool", "submit", zip_path.clone()]
+    for i in 0u64..auth.len() { submit_args.push(auth[i].clone()) }
+    submit_args.push("--wait")
+    report(.Stage("Submitting the app and waiting for Apple notarization"))
+    let _ = run_cmd_checked("xcrun", submit_args.view_of(), "")?
+
+    report(.Stage("Stapling the app ticket"))
+    let staple_args: Vec<str> = ["stapler", "staple", app_path.clone()]
+    let _ = run_cmd_checked("xcrun", staple_args.view_of(), "")?
+}
+
+/// Submits `<dmg_path>` directly via `xcrun notarytool submit --wait`, then staples `<dmg_path>`.
+pub fn notarize_and_staple_dmg(
+    dmg_path: str,
+    creds: NotaryCreds,
+) needs { std.sys.Process } fails { PackError } {
+    notarize_and_staple_dmg_report(dmg_path, creds) { move _event => () }?
+}
+
+fn notarize_and_staple_dmg_report(
+    dmg_path: str,
+    creds: NotaryCreds,
+    report: (move ReleaseProgress) -> (),
+) needs { std.sys.Process } fails { PackError } {
+    let auth = notary_auth_args(creds)?
+    let submit_args: Vec<str> = ["notarytool", "submit", dmg_path.clone()]
+    for i in 0u64..auth.len() { submit_args.push(auth[i].clone()) }
+    submit_args.push("--wait")
+    report(.Stage("Submitting the DMG and waiting for Apple notarization"))
+    let _ = run_cmd_checked("xcrun", submit_args.view_of(), "")?
+
+    report(.Stage("Stapling the DMG ticket"))
+    let staple_args: Vec<str> = ["stapler", "staple", dmg_path.clone()]
+    let _ = run_cmd_checked("xcrun", staple_args.view_of(), "")?
+}
+
+/// Submits a standalone component binary (zipped via `ditto`) to `xcrun notarytool submit --wait`.
+/// Standalone Mach-O binaries cannot be stapled directly; Gatekeeper checks Apple's online ticket via CDHash.
+pub fn notarize_standalone_binary(
+    bin_path: str,
+    creds: NotaryCreds,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { PackError } {
+    notarize_standalone_binary_report(bin_path, creds) { move _event => () }?
+}
+
+fn notarize_standalone_binary_report(
+    bin_path: str,
+    creds: NotaryCreds,
+    report: (move ReleaseProgress) -> (),
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { PackError } {
+    let auth = notary_auth_args(creds)?
+    let tmp_dir = create_private_temp_dir("zrowui-notary-bin")?
+    defer {
+        std.sys.Fs.remove_tree(tmp_dir) catch { _ => {} }
+    }
+    let zip_path = std.path.join(tmp_dir, "component.zip")
+    let ditto_args: Vec<str> = ["-c", "-k", bin_path.clone(), zip_path.clone()]
+    report(.Stage("Preparing the component for notarization"))
+    let _ = run_cmd_checked("ditto", ditto_args.view_of(), "")?
+
+    let submit_args: Vec<str> = ["notarytool", "submit", zip_path.clone()]
+    for i in 0u64..auth.len() { submit_args.push(auth[i].clone()) }
+    submit_args.push("--wait")
+    report(.Stage("Submitting the component and waiting for Apple notarization"))
+    let _ = run_cmd_checked("xcrun", submit_args.view_of(), "")?
+}
+
+@derive(Eq, Show)
+pub struct PreflightReport {
+    pub codesign_ok: bool
+    pub spctl_ok: bool
+    pub syspolicy_checked: bool
+    pub syspolicy_ok: bool
+    pub messages: Vec<str>
+}
+
+pub fn preflight_distribution(app_path: str) -> PreflightReport needs { std.sys.Fs, std.sys.Process } fails { PackError } {
+    let msgs: Vec<str> = []
+
+    // 1. codesign --verify --deep --strict --verbose=2
+    let cs_args: Vec<str> = ["--verify", "--deep", "--strict", "--verbose=2", app_path.clone()]
+    let cs_res = run_cmd("codesign", cs_args.view_of(), "")?
+    let cs_ok = cs_res.exit_code == 0i32
+    if !cs_ok {
+        msgs.push("codesign verify failed (exit ${cs_res.exit_code}): ${cs_res.stderr.trim()}")
+    } else {
+        msgs.push("codesign verify: ok")
+    }
+
+    // 2. spctl -a -t exec -vv
+    let sp_args: Vec<str> = ["-a", "-t", "exec", "-vv", app_path.clone()]
+    let sp_res = run_cmd("spctl", sp_args.view_of(), "")?
+    let sp_ok = sp_res.exit_code == 0i32
+    if !sp_ok {
+        msgs.push("spctl assess failed (exit ${sp_res.exit_code}): ${sp_res.stderr.trim()}")
+    } else {
+        msgs.push("spctl assess: ok")
+    }
+
+    // 3. syspolicy_check distribution (when available on host macOS)
+    let syspolicy_path = "/usr/bin/syspolicy_check"
+    let has_syspolicy = std.sys.Fs.exists(syspolicy_path) catch { _ => false }
+    let sys_checked = false
+    let sys_ok = true
+    if has_syspolicy {
+        sys_checked = true
+        let sc_args: Vec<str> = ["distribution", app_path.clone()]
+        let sc_res = run_cmd(syspolicy_path, sc_args.view_of(), "")?
+        sys_ok = sc_res.exit_code == 0i32
+        if !sys_ok {
+            let detail = if sc_res.stderr.trim().len() > 0u64 { sc_res.stderr.trim() } else { sc_res.stdout.trim() }
+            msgs.push("syspolicy_check distribution failed (exit ${sc_res.exit_code}): $detail")
+        } else {
+            msgs.push("syspolicy_check distribution: ok")
+        }
+    }
+
+    PreflightReport {
+        codesign_ok: cs_ok
+        spctl_ok: sp_ok
+        syspolicy_checked: sys_checked
+        syspolicy_ok: sys_ok
+        messages: move msgs
+    }
+}

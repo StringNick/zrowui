@@ -1,0 +1,270 @@
+// Where the characters of a text node are on the screen: its wrapped lines, the character under a point, the box of a caret and of a
+// selection. All of it comes from the shaping the painter uses (one cache entry) and from the same boxes, scroll offsets and transforms.
+namespace zrowui_render
+
+/// A place in a text. `offset` is a UTF-8 offset and `offset16` the same one in UTF-16 units; both are always between whole characters.
+/// `side` tells the two places apart that one offset has where a line wraps: `.Upstream` is the end of the line above, `.Downstream` the
+/// start of the line below.
+@derive(Copy, Eq, Show)
+pub struct TextPoint {
+    pub offset: u32
+    pub offset16: u32
+    pub side: zrowui_text.Affinity
+    pub line: u32
+}
+
+/// One wrapped line, in window points. It shows the bytes `from..to`; the next line starts at `next`, past a line feed.
+@derive(Copy, Show)
+pub struct TextLineBox {
+    pub from: u32
+    pub to: u32
+    pub next: u32
+    pub x: f32
+    pub top: f32
+    pub width: f32
+    pub height: f32
+    /// Window y of the baseline.
+    pub baseline: f32
+    pub rtl: bool
+}
+
+/// The shaped lines of one text node, laid out in window points before the transforms in `world`.
+pub struct TextPlace {
+    pub block: zrowui_core_text_doc.LayoutBlock
+    pub line_x: Vec<f32>
+    pub baselines: Vec<f32>
+    pub len: u32
+    pub font_size: f32
+    pub world: zrowui_core_anim.Mat
+}
+
+/// An ellipsis stands for a part of the text.
+pub fn TextPlace.is_cut(p: TextPlace) -> bool {
+    for l in p.block.lines { if l.truncated != 0u8 { return true } }
+    false
+}
+
+/// How the painter shapes the text of a node whose content is `w` device pixels wide.
+pub fn text_shape_opts(st: zrowui_core_tree.PaintStyle, scale: f32, w: f32) -> zrowui_text_engine.ShapeOpts {
+    let opts = zrowui_text_engine.ShapeOpts.default()
+    opts.max_width = if text_wraps(st) || st.ellipsis { w } else { 0.0f32 }
+    opts.max_lines = if st.ellipsis && st.max_lines == 0u32 { 1u32 } else { st.max_lines }
+    opts.ellipsis = st.ellipsis
+    opts.truncate = to_engine_truncate(st.truncate)
+    opts.paragraph = paragraph_of(st, scale)
+    opts
+}
+
+/// Origin of the box of `idx` in window points and the transforms above and on it, as the walk composes them.
+pub fn node_origin(ctx: zrowui_core_tree.Context, anim_store: RenderAnimStore, idx: u32, depth: u32) -> Option<([f32; 2], zrowui_core_anim.Mat)> {
+    if depth > zrowui_core_tree.MAX_LAYOUT_DEPTH { return .None }
+    let none = zrowui_core_wire.NONE_INDEX
+    let n = ctx.tree.nodes[idx.to_u64()]
+    if !(n.state is .Live) || n.gfx.has(.Hidden) { return .None }
+    let origin = [0.0f32, 0.0f32]
+    let world = zrowui_core_anim.Mat.identity_mat()
+    if n.parent != none {
+        let .Some((o, w)) = node_origin(ctx, anim_store, n.parent, depth + 1u32) else { return .None }
+        origin = o
+        world = w
+        let ps = ctx.tree.nodes[n.parent.to_u64()].paint_slot
+        if ps != none {
+            let slot = ctx.tree.paints[ps.to_u64()].scroll_slot
+            if anim_store.scroll_has(slot) {
+                origin[0] -= anim_store.scrolls[slot.to_u64()].tx.to_f32()
+                origin[1] -= anim_store.scrolls[slot.to_u64()].ty.to_f32()
+            }
+        }
+    }
+    let b = displayed_box_ctx(ctx, anim_store, true, idx)
+    let tr = displayed_style(ctx, anim_store, true, idx).transform
+    if style_has_transform(tr) {
+        let nw = node_world_ctx(ctx, world, [origin[0] + b[0], origin[1] + b[1]], b, tr, 1.0f32) catch { _ => NodeWorldResult { points: world, composed: world } }
+        world = nw.composed
+    }
+    .Some(([origin[0] + b[0], origin[1] + b[1]], world))
+}
+
+/// The text of live node `idx` as it is on the screen. An empty text has one empty line. `.None` for a hidden or detached node.
+pub fn text_place(
+    ctx: zrowui_core_tree.Context,
+    anim_store: RenderAnimStore,
+    mut text: TextContext,
+    scale: f32,
+    idx: u32,
+) -> Option<TextPlace> needs { zrowui_text_engine.HbC } {
+    if !scale.is_finite() || scale <= 0.0f32 || idx.to_u64() >= ctx.tree.nodes.len() { return .None }
+    let .Some((origin, world)) = node_origin(ctx, anim_store, idx, 0u32) else { return .None }
+    let st = displayed_style(ctx, anim_store, true, idx)
+    let b = displayed_box_ctx(ctx, anim_store, true, idx)
+    let content = content_box(node_padding(ctx, idx), st.border, [origin[0], origin[1], b[2], b[3]], scale)
+    let s = node_text_str(ctx, idx)
+    let empty = s.len() == 0u64
+    let .Some(shaped) = shape_node_text(mut text, ctx, idx, if empty { "x" } else { s }, st, scale, content[2], true) else { return .None }
+    let align = LineAlign { mode: st.text_align, width: content[2] }
+    let inv = 1.0f32 / scale
+    let p = TextPlace {
+        block: zrowui_core_text_doc.LayoutBlock.empty(), line_x: [], baselines: [], len: s.len().to_u32(), font_size: st.font_size, world: world,
+    }
+    for li in 0u64..std.num.min(shaped.lines.len(), shaped.caret_lines.len()) {
+        let line = shaped.lines[li]
+        let cl = shaped.caret_lines[li]
+        let first = p.block.stops.len().to_u32()
+        if empty {
+            line.width = 0.0f32
+            line.rtl = ctx.tree.nodes[idx.to_u64()].vis.has(.Rtl)
+        }
+        let dx = align.shift(line)
+        if empty {
+            let x = (content[0] + dx) * inv
+            p.block.stops.push(zrowui_text.CaretStop { utf16: 0u32, utf8: 0u32, lead: x, trail: x })
+        } else {
+            for i in cl.first..(cl.first + cl.count) {
+                let c = shaped.caret_stops[i.to_u64()]
+                p.block.stops.push(zrowui_text.CaretStop {
+                    utf16: c.utf16, utf8: c.utf8, lead: (content[0] + dx + c.lead) * inv, trail: (content[0] + dx + c.trail) * inv,
+                })
+            }
+        }
+        p.block.lines.push(zrowui_text.CaretLine {
+            first: first, count: p.block.stops.len().to_u32() - first, rtl: if line.rtl { 1u8 } else { 0u8 },
+            truncated: if cl.truncated { 1u8 } else { 0u8 }, _pad: [0u8; 6],
+        })
+        p.block.line_top.push((content[1] + line.top) * inv)
+        p.block.line_height.push(line.height * inv)
+        p.block.line_width.push(line.width * inv)
+        p.line_x.push((content[0] + dx) * inv)
+        p.baselines.push((content[1] + line.baseline) * inv)
+        if empty { break }
+    }
+    if p.block.lines.is_empty() { .None } else { .Some(p) }
+}
+
+/// Bounds of a box (points before `world`) in the window.
+fn TextPlace.shown(p: TextPlace, x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
+    if p.world.is_identity() { return [x, y, w, h] }
+    let lo = [std.f64.INFINITY, std.f64.INFINITY]
+    let hi = [-std.f64.INFINITY, -std.f64.INFINITY]
+    for c in 0u32..4u32 {
+        let cx = if (c & 1u32) == 0u32 { x } else { x + w }
+        let cy = if (c & 2u32) == 0u32 { y } else { y + h }
+        let .Some(q) = p.world.project(zrowui_core_anim.Point { x: cx.to_f64(), y: cy.to_f64() }) else { return [x, y, w, h] }
+        lo = [std.f64.min(lo[0], q.x), std.f64.min(lo[1], q.y)]
+        hi = [std.f64.max(hi[0], q.x), std.f64.max(hi[1], q.y)]
+    }
+    [lo[0].to_f32(), lo[1].to_f32(), (hi[0] - lo[0]).to_f32(), (hi[1] - lo[1]).to_f32()]
+}
+
+/// The last place between whole characters at or before UTF-8 offset `at`.
+fn TextPlace.stop_at(p: TextPlace, at: u32) -> zrowui_text.CaretStop {
+    let best = p.block.stops[0]
+    for i in 1u64..p.block.stops.len() {
+        if p.block.stops[i].utf8 <= at && p.block.stops[i].utf8 >= best.utf8 { best = p.block.stops[i] }
+    }
+    best
+}
+
+fn TextPlace.to_point(p: TextPlace, pos: zrowui_text.CaretPosition) -> TextPoint {
+    let v = p.block.view()
+    let line = zrowui_text.caret_line_of(v, pos)
+    // The upstream place is told apart only where it is another place.
+    let down = zrowui_text.CaretPosition { index: pos.index, affinity: .Downstream }
+    let side = if zrowui_text.caret_line_of(v, down) == line && zrowui_text.caret_x(v, down) == zrowui_text.caret_x(v, pos) {
+        zrowui_text.Affinity.Downstream
+    } else {
+        pos.affinity
+    }
+    let utf8 = 0u32
+    for i in 0u64..p.block.stops.len() { if p.block.stops[i].utf16 == pos.index { utf8 = p.block.stops[i].utf8 } }
+    TextPoint { offset: utf8, offset16: pos.index, side: side, line: line.to_u32() }
+}
+
+/// The place on line `line` nearest to window `x`: Up and Down give the `x` the caret started from.
+pub fn TextPlace.on_line(p: TextPlace, line: u32, x: f32) -> TextPoint {
+    let li = std.num.min(line.to_u64(), p.block.lines.len() - 1u64)
+    let px = x
+    if !p.world.is_identity() && p.world.inverse() is .Some(inv) {
+        let y = p.block.line_top[li] + p.block.line_height[li] / 2.0f32
+        if p.world.project(zrowui_core_anim.Point { x: p.line_x[li].to_f64(), y: y.to_f64() }) is .Some(on) {
+            if inv.project(zrowui_core_anim.Point { x: x.to_f64(), y: on.y }) is .Some(q) { px = q.x.to_f32() }
+        }
+    }
+    p.to_point(zrowui_text.caret_position_at(p.block.view(), li, px))
+}
+
+/// The place nearest to window point (`x`, `y`). Above the text is its first line, below it the last one, beside it the end of the line.
+pub fn TextPlace.at(p: TextPlace, x: f32, y: f32) -> TextPoint {
+    let px = if x.is_finite() { x } else { 0.0f32 }
+    let py = if y.is_finite() { y } else { 0.0f32 }
+    if !p.world.is_identity() && p.world.inverse() is .Some(inv) {
+        if inv.project(zrowui_core_anim.Point { x: px.to_f64(), y: py.to_f64() }) is .Some(q) {
+            px = q.x.to_f32()
+            py = q.y.to_f32()
+        }
+    }
+    let li = 0u64
+    while li + 1u64 < p.block.lines.len() && py >= p.block.line_top[li + 1u64] { li += 1u64 }
+    p.to_point(zrowui_text.caret_position_at(p.block.view(), li, px))
+}
+
+/// The UTF-16 offset of the character drawn at window point (`x`, `y`), `.None` beside the text.
+pub fn TextPlace.char_at(p: TextPlace, x: f32, y: f32) -> Option<u32> {
+    let px = x
+    let py = y
+    if !p.world.is_identity() {
+        let .Some(inv) = p.world.inverse() else { return .None }
+        let .Some(q) = inv.project(zrowui_core_anim.Point { x: x.to_f64(), y: y.to_f64() }) else { return .None }
+        px = q.x.to_f32()
+        py = q.y.to_f32()
+    }
+    let v = p.block.view()
+    for li in 0u64..p.block.lines.len() {
+        if py < p.block.line_top[li] || py >= p.block.line_top[li] + p.block.line_height[li] { continue }
+        let ls = v.line_stops(li)
+        for i in 1u64..ls.len() {
+            let a = ls[i - 1u64]
+            let b = ls[i]
+            if b.utf16 > a.utf16 && px >= std.f32.min(a.lead, b.trail) && px < std.f32.max(a.lead, b.trail) { return .Some(a.utf16) }
+        }
+    }
+    .None
+}
+
+pub fn TextPlace.lines(p: TextPlace) -> Vec<TextLineBox> {
+    let out: Vec<TextLineBox> = []
+    let v = p.block.view()
+    for li in 0u64..p.block.lines.len() {
+        let stops = v.line_stops(li)
+        let r = p.shown(p.line_x[li], p.block.line_top[li], p.block.line_width[li], p.block.line_height[li])
+        let base = p.shown(p.line_x[li], p.baselines[li], 0.0f32, 0.0f32)
+        out.push(TextLineBox {
+            from: stops[0].utf8,
+            to: stops[stops.len() - 1u64].utf8,
+            next: if li + 1u64 < p.block.lines.len() { v.line_stops(li + 1u64)[0].utf8 } else { p.len },
+            x: r[0], top: r[1], width: r[2], height: r[3], baseline: base[1],
+            rtl: p.block.lines[li].rtl != 0u8,
+        })
+    }
+    out
+}
+
+/// The caret at UTF-8 `offset`: `[x, y, 0, height]` in window points. An offset inside a character counts as the one before it.
+pub fn TextPlace.caret(p: TextPlace, offset: u32, side: zrowui_text.Affinity) -> [f32; 4] {
+    let v = p.block.view()
+    let pos = zrowui_text.CaretPosition { index: p.stop_at(offset).utf16, affinity: side }
+    let li = zrowui_text.caret_line_of(v, pos)
+    let x = zrowui_text.caret_x(v, pos) ?? p.line_x[li]
+    p.shown(x, p.block.line_top[li], 0.0f32, p.block.line_height[li])
+}
+
+/// What a selection of the UTF-8 range `from..to` covers, in window points: one box a line, more where the writing direction changes, and
+/// a narrow one for a selected line feed.
+pub fn TextPlace.selection(p: TextPlace, from: u32, to: u32) -> Vec<[f32; 4]> {
+    let rects: Vec<zrowui_core_text_doc.Rect> = []
+    zrowui_core_text_doc.rects_in(
+        p.block, 0.0f32, 0u32, 0u64, p.block.lines.len(), p.stop_at(from).utf16, p.stop_at(to).utf16, p.font_size, false, mut rects,
+    )
+    let out: Vec<[f32; 4]> = Vec.with_capacity(rects.len())
+    for r in rects { out.push(p.shown(r.x, r.y, r.w, r.h)) }
+    out
+}

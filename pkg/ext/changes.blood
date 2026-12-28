@@ -1,0 +1,413 @@
+// Shared change sequence and coalesced attachment/resource change tables
+// (parity with ext/change_sequence.zig, attachment_changes.zig, resource_changes.zig).
+namespace zrowui_ext
+
+pub const RESOURCE_CHANGE_CAPACITY: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+pub struct ChangeSequence {
+    pub next: u64
+}
+
+pub fn ChangeSequence.new() -> ChangeSequence {
+    ChangeSequence { next: 1u64 }
+}
+
+pub fn ChangeSequence.exhausted(s: ChangeSequence) -> bool {
+    s.next == std.u64.MAX
+}
+
+pub fn ChangeSequence.advance(mut s: ChangeSequence) {
+    assert !s.exhausted()
+    s.next += 1u64
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct AttachmentChange {
+    pub token: AttachmentToken
+    pub reasons: u32
+    pub sequence: u64
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct AttachmentChangeCounters {
+    pub marks: u64
+    pub coalesced: u64
+    pub delivered: u64
+    pub deferred: u64
+    pub discarded: u64
+}
+
+pub struct AttachmentChangeTable {
+    pub generations: Vec<u32>
+    pub reasons: Vec<u32>
+    pub pending_bits: [u64; 4]
+    pub cursor: u32
+    pub counters: AttachmentChangeCounters
+}
+
+pub fn AttachmentChangeTable.new() -> AttachmentChangeTable {
+    let cap = ATTACHMENT_CAPACITY.to_u64()
+    let gens: Vec<u32> = Vec.with_capacity(cap)
+    let rs: Vec<u32> = Vec.with_capacity(cap)
+    for _i in 0u64..cap {
+        gens.push(0u32)
+        rs.push(0u32)
+    }
+    AttachmentChangeTable {
+        generations: move gens,
+        reasons: move rs,
+        pending_bits: [0u64; 4],
+        cursor: 0u32,
+        counters: AttachmentChangeCounters.default(),
+    }
+}
+
+fn bit_is_set_256(words: [u64; 4], slot: u32) -> bool {
+    let w = (slot / 64u32).to_u64()
+    let b = (slot & 63u32).to_u64()
+    (words[w] & (1u64 << b)) != 0u64
+}
+
+fn bit_set_256(mut words: [u64; 4], slot: u32) {
+    let w = (slot / 64u32).to_u64()
+    let b = (slot & 63u32).to_u64()
+    words[w] = words[w] | (1u64 << b)
+}
+
+fn bit_unset_256(mut words: [u64; 4], slot: u32) {
+    let w = (slot / 64u32).to_u64()
+    let b = (slot & 63u32).to_u64()
+    words[w] = words[w] & ((1u64 << b) ^ std.u64.MAX)
+}
+
+fn popcount_u64(v: u64) -> u64 {
+    let x = v
+    let n: u64 = 0u64
+    while x != 0u64 {
+        x = x & (x - 1u64)
+        n += 1u64
+    }
+    n
+}
+
+pub fn AttachmentChangeTable.pending_count(t: AttachmentChangeTable) -> u64 {
+    popcount_u64(t.pending_bits[0])
+        + popcount_u64(t.pending_bits[1])
+        + popcount_u64(t.pending_bits[2])
+        + popcount_u64(t.pending_bits[3])
+}
+
+pub fn AttachmentChangeTable.is_pending(t: AttachmentChangeTable, token: AttachmentToken) -> bool {
+    token.slot < ATTACHMENT_CAPACITY
+        && bit_is_set_256(t.pending_bits, token.slot)
+        && t.generations[token.slot.to_u64()] == token.generation
+}
+
+pub fn AttachmentChangeTable.mark(
+    mut t: AttachmentChangeTable,
+    token: AttachmentToken,
+    reasons: u32,
+    seq: ChangeSequence,
+) fails { ExtError } {
+    if reasons == 0u32 || token.slot >= ATTACHMENT_CAPACITY || token.generation == 0u32 {
+        fail .Malformed
+    }
+    if seq.exhausted() {
+        fail .Limit
+    }
+    let idx = token.slot.to_u64()
+    t.counters.marks = t.counters.marks.saturating_add(1u64)
+    if bit_is_set_256(t.pending_bits, token.slot) && t.generations[idx] == token.generation {
+        t.reasons[idx] = t.reasons[idx] | reasons
+        t.counters.coalesced = t.counters.coalesced.saturating_add(1u64)
+        return
+    }
+    if bit_is_set_256(t.pending_bits, token.slot) {
+        t.counters.discarded = t.counters.discarded.saturating_add(1u64)
+    }
+    t.generations[idx] = token.generation
+    t.reasons[idx] = reasons
+    let w = (token.slot / 64u32).to_u64()
+    let b = (token.slot & 63u32).to_u64()
+    t.pending_bits[w] = t.pending_bits[w] | (1u64 << b)
+}
+
+pub fn AttachmentChangeTable.reset(mut t: AttachmentChangeTable) {
+    t.counters.discarded = t.counters.discarded.saturating_add(t.pending_count())
+    t.pending_bits = [0u64; 4]
+    t.cursor = 0u32
+}
+
+/// Peeks the next valid pending change starting at `t.cursor`, discarding stale detached entries.
+pub fn AttachmentChangeTable.peek_next(
+    mut t: AttachmentChangeTable,
+    registry: AttachmentRegistry,
+    seq: ChangeSequence,
+) -> Option<AttachmentChange> {
+    if t.pending_count() == 0u64 || seq.exhausted() {
+        return .None
+    }
+    let start = t.cursor
+    for offset in 0u32..ATTACHMENT_CAPACITY {
+        let slot = (start + offset) % ATTACHMENT_CAPACITY
+        if !bit_is_set_256(t.pending_bits, slot) {
+            continue
+        }
+        let token = AttachmentToken {
+            context: registry.context,
+            registration_generation: registry.registration_generation,
+            slot: slot,
+            generation: t.generations[slot.to_u64()],
+        }
+        let ok = try {
+            let _ = registry.validate(token)?
+            true
+        } catch {
+            _ => false
+        }
+        if !ok {
+            let w = (slot / 64u32).to_u64()
+            let b = (slot & 63u32).to_u64()
+            t.pending_bits[w] = t.pending_bits[w] & ((1u64 << b) ^ std.u64.MAX)
+            t.counters.discarded = t.counters.discarded.saturating_add(1u64)
+            continue
+        }
+        return .Some(AttachmentChange {
+            token: token,
+            reasons: t.reasons[slot.to_u64()],
+            sequence: seq.next,
+        })
+    }
+    .None
+}
+
+pub fn AttachmentChangeTable.commit_delivered(
+    mut t: AttachmentChangeTable,
+    slot: u32,
+    mut seq: ChangeSequence,
+) {
+    let w = (slot / 64u32).to_u64()
+    let b = (slot & 63u32).to_u64()
+    t.pending_bits[w] = t.pending_bits[w] & ((1u64 << b) ^ std.u64.MAX)
+    seq.advance()
+    t.counters.delivered = t.counters.delivered.saturating_add(1u64)
+    t.cursor = (slot + 1u32) % ATTACHMENT_CAPACITY
+}
+
+pub fn AttachmentChangeTable.note_deferred(mut t: AttachmentChangeTable, slot: u32) {
+    t.cursor = slot % ATTACHMENT_CAPACITY
+    t.counters.deferred = t.counters.deferred.saturating_add(1u64)
+}
+
+pub fn AttachmentChangeTable.deliver_to_vec(
+    mut t: AttachmentChangeTable,
+    registry: AttachmentRegistry,
+    mut seq: ChangeSequence,
+    room: u64,
+    mut out: Vec<AttachmentChange>,
+) -> u32 {
+    let delivered: u32 = 0u32
+    while true {
+        let .Some(change) = t.peek_next(registry, seq) else {
+            break
+        }
+        if delivered.to_u64() >= room {
+            t.note_deferred(change.token.slot)
+            break
+        }
+        t.commit_delivered(change.token.slot, mut seq)
+        out.push(change)
+        delivered += 1u32
+    }
+    delivered
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct ResourceChange {
+    pub resource: u64
+    pub reasons: u32
+    pub sequence: u64
+    pub resync: bool
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct ResourceChangeCounters {
+    pub marks: u64
+    pub coalesced: u64
+    pub overflowed: u64
+    pub delivered: u64
+    pub resyncs: u64
+    pub deferred: u64
+    pub discarded: u64
+}
+
+pub struct ResourceChangeTable {
+    pub resources: Vec<u64>
+    pub reasons: Vec<u32>
+    pub pending_bits: u64
+    pub overflow: u32
+    pub cursor: u64
+    pub counters: ResourceChangeCounters
+}
+
+pub fn ResourceChangeTable.new() -> ResourceChangeTable {
+    let res: Vec<u64> = Vec.with_capacity(RESOURCE_CHANGE_CAPACITY)
+    let rs: Vec<u32> = Vec.with_capacity(RESOURCE_CHANGE_CAPACITY)
+    for _i in 0u64..RESOURCE_CHANGE_CAPACITY {
+        res.push(0u64)
+        rs.push(0u32)
+    }
+    ResourceChangeTable {
+        resources: move res,
+        reasons: move rs,
+        pending_bits: 0u64,
+        overflow: 0u32,
+        cursor: 0u64,
+        counters: ResourceChangeCounters.default(),
+    }
+}
+
+pub fn ResourceChangeTable.pending_count(t: ResourceChangeTable) -> u64 {
+    popcount_u64(t.pending_bits)
+}
+
+pub fn ResourceChangeTable.has_pending(t: ResourceChangeTable) -> bool {
+    t.pending_bits != 0u64 || t.overflow != 0u32
+}
+
+fn ResourceChangeTable.slot_of(t: ResourceChangeTable, resource: u64) -> Option<u64> {
+    for i in 0u64..RESOURCE_CHANGE_CAPACITY {
+        if (t.pending_bits & (1u64 << i)) != 0u64 && t.resources[i] == resource {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ResourceChangeTable.is_pending(t: ResourceChangeTable, resource: u64) -> bool {
+    t.slot_of(resource).is_some()
+}
+
+pub fn ResourceChangeTable.mark(
+    mut t: ResourceChangeTable,
+    resource: u64,
+    reasons: u32,
+    seq: ChangeSequence,
+) fails { ExtError } {
+    if resource == 0u64 || reasons == 0u32 {
+        fail .Malformed
+    }
+    if seq.exhausted() {
+        fail .Limit
+    }
+    t.counters.marks = t.counters.marks.saturating_add(1u64)
+    if t.slot_of(resource) is .Some(slot) {
+        t.reasons[slot] = t.reasons[slot] | reasons
+        t.counters.coalesced = t.counters.coalesced.saturating_add(1u64)
+        return
+    }
+    let found_free = false
+    let free_slot: u64 = 0u64
+    for i in 0u64..RESOURCE_CHANGE_CAPACITY {
+        if (t.pending_bits & (1u64 << i)) == 0u64 {
+            found_free = true
+            free_slot = i
+            break
+        }
+    }
+    if !found_free {
+        t.overflow = t.overflow | reasons
+        t.counters.overflowed = t.counters.overflowed.saturating_add(1u64)
+        return
+    }
+    t.resources[free_slot] = resource
+    t.reasons[free_slot] = reasons
+    t.pending_bits = t.pending_bits | (1u64 << free_slot)
+}
+
+pub fn ResourceChangeTable.reset(mut t: ResourceChangeTable) {
+    let extra = if t.overflow != 0u32 { 1u64 } else { 0u64 }
+    t.counters.discarded = t.counters.discarded.saturating_add(t.pending_count() + extra)
+    t.pending_bits = 0u64
+    t.overflow = 0u32
+    t.cursor = 0u64
+}
+
+pub fn ResourceChangeTable.peek_next(
+    t: ResourceChangeTable,
+    seq: ChangeSequence,
+) -> Option<(u64, ResourceChange)> {
+    if seq.exhausted() {
+        return .None
+    }
+    if t.pending_bits != 0u64 {
+        let start = t.cursor
+        for offset in 0u64..RESOURCE_CHANGE_CAPACITY {
+            let slot = (start + offset) % RESOURCE_CHANGE_CAPACITY
+            if (t.pending_bits & (1u64 << slot)) == 0u64 {
+                continue
+            }
+            return .Some((slot, ResourceChange {
+                resource: t.resources[slot],
+                reasons: t.reasons[slot],
+                sequence: seq.next,
+                resync: false,
+            }))
+        }
+    }
+    if t.overflow != 0u32 {
+        return .Some((RESOURCE_CHANGE_CAPACITY, ResourceChange {
+            resource: 0u64,
+            reasons: t.overflow,
+            sequence: seq.next,
+            resync: true,
+        }))
+    }
+    .None
+}
+
+pub fn ResourceChangeTable.commit_delivered(
+    mut t: ResourceChangeTable,
+    slot: u64,
+    mut seq: ChangeSequence,
+) {
+    seq.advance()
+    if slot >= RESOURCE_CHANGE_CAPACITY {
+        t.overflow = 0u32
+        t.counters.resyncs = t.counters.resyncs.saturating_add(1u64)
+    } else {
+        t.pending_bits = t.pending_bits & ((1u64 << slot) ^ std.u64.MAX)
+        t.counters.delivered = t.counters.delivered.saturating_add(1u64)
+        t.cursor = (slot + 1u64) % RESOURCE_CHANGE_CAPACITY
+    }
+}
+
+pub fn ResourceChangeTable.note_deferred(mut t: ResourceChangeTable, slot: u64) {
+    if slot < RESOURCE_CHANGE_CAPACITY {
+        t.cursor = slot
+    }
+    t.counters.deferred = t.counters.deferred.saturating_add(1u64)
+}
+
+pub fn ResourceChangeTable.deliver_to_vec(
+    mut t: ResourceChangeTable,
+    mut seq: ChangeSequence,
+    room: u64,
+    mut out: Vec<ResourceChange>,
+) -> u32 {
+    let delivered: u32 = 0u32
+    while true {
+        let .Some((slot, change)) = t.peek_next(seq) else {
+            break
+        }
+        if delivered.to_u64() >= room {
+            t.note_deferred(slot)
+            break
+        }
+        t.commit_delivered(slot, mut seq)
+        out.push(change)
+        delivered += 1u32
+    }
+    delivered
+}

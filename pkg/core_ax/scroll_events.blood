@@ -1,0 +1,498 @@
+// `scroll` (34), `range` (35), and `scroll_edge` (240) interest evaluators & wire record builders.
+// Fixed bug from `scroll_events.zig:119-123`: `edge_now` compares against `r.x.min + 0.5` /
+// `r.y.min + 0.5` and computes `start = max(m - r.min, 0)` per `scroll-insets.md` R1 (instead of
+// hardcoded `0`, which broke `at_start` and `start` distance whenever `contentInset > 0`).
+namespace zrowui_core_ax
+
+pub const RANGE_OVERSCAN_ROWS: u32 = SCROLL_LIST_OVERSCAN
+pub const RANGE_MAX_ROWS: u32 = SCROLL_LIST_MAX_ROWS
+pub const RANGE_TRIGGER_MILLI: u32 = 500u32
+pub const RANGE_AHEAD_MILLI: u32 = 1500u32
+pub const RANGE_BEHIND_MILLI: u32 = 500u32
+pub const RANGE_REACH_CAP_MILLI: u32 = 8000u32
+pub const RANGE_LATENCY_NS: u64 = 100_000_000u64
+pub const RANGE_SPEED_WINDOW_NS: u64 = 250_000_000u64
+
+@derive(Copy, Eq, Show, Default)
+pub struct RangeEvalMetrics {
+    pub scroll_blank_frames: u64
+    pub range_requests: u64
+    pub range_rows_new_total: u64
+    pub range_rows_new_max: u32
+}
+
+fn scroll_now(ss: ScrollState) -> ScrollSent {
+    let m = ss.motion
+    let mx = max_scroll(ss.view())
+    let flags: u32 = 0u32
+    if m.gliding() { flags |= zrowui_abi.SCROLL_SCROLL_EV_ANIMATING }
+    if ss.gesture { flags |= zrowui_abi.SCROLL_SCROLL_EV_GESTURE }
+    if ss.momentum { flags |= zrowui_abi.SCROLL_SCROLL_EV_MOMENTUM }
+    if ss.at_end[0] { flags |= zrowui_abi.SCROLL_SCROLL_EV_AT_END_X }
+    if ss.at_end[1] { flags |= zrowui_abi.SCROLL_SCROLL_EV_AT_END_Y }
+    ScrollSent {
+        x: m.x, y: m.y, max_x: mx.x, max_y: mx.y,
+        view_w: ss.view_w, view_h: ss.view_h,
+        flags: flags, applied_seq: ss.applied_seq, inset: ss.content_inset,
+    }
+}
+
+fn evaluate_scroll_state(mut reg: InterestRegistry, link: u32, mut ss: ScrollState) {
+    let cur = scroll_now(ss)
+    if ss.sent_valid && ss.sent == cur {
+        ss.pend_valid = false
+        return
+    }
+    if ss.pend_valid && ss.pend == cur {
+        return
+    }
+    ss.pend = cur
+    ss.pend_cause = ss.cause
+    ss.pend_valid = true
+    let _ = reg.mark(link, .Scroll)
+}
+
+/// Computes `ScrollEdge` relative to `scroll_range(ss.view())` (`min = -lead`, `max = far end`).
+pub fn scroll_edge_now(ss: ScrollState) -> ScrollEdge {
+    let m = ss.motion
+    let r = scroll_range(ss.view())
+    let flags: u32 = 0u32
+    if m.x <= r.x.min + 0.5f64 { flags |= zrowui_abi.SCROLL_SCROLL_EDGE_AT_START_X }
+    if ss.at_end[0] { flags |= zrowui_abi.SCROLL_SCROLL_EDGE_AT_END_X }
+    if m.y <= r.y.min + 0.5f64 { flags |= zrowui_abi.SCROLL_SCROLL_EDGE_AT_START_Y }
+    if ss.at_end[1] { flags |= zrowui_abi.SCROLL_SCROLL_EDGE_AT_END_Y }
+    let start_x = std.f64.max(m.x - r.x.min, 0.0f64).to_f32()
+    let start_y = std.f64.max(m.y - r.y.min, 0.0f64).to_f32()
+    let end_x = std.f64.max(r.x.max - m.x, 0.0f64).to_f32()
+    let end_y = std.f64.max(r.y.max - m.y, 0.0f64).to_f32()
+    let sx = ss.scrolls(SCROLL_AXIS_X)
+    let sy = ss.scrolls(SCROLL_AXIS_Y)
+    let key_x = if sx { std.f32.to_bits(ss.content_w.to_f32()) } else { 0u32 }
+    let key_y = if sy {
+        if ss.virtual_rows() { ss.virt_count } else { std.f32.to_bits(ss.content_h.to_f32()) }
+    } else {
+        0u32
+    }
+    if ss.follow_end && sx && ss.follow_latch[0] { flags |= zrowui_abi.SCROLL_SCROLL_EDGE_FOLLOW_X }
+    if ss.follow_end && sy && ss.follow_latch[1] { flags |= zrowui_abi.SCROLL_SCROLL_EDGE_FOLLOW_Y }
+    if ss.laid {
+        if sx {
+            if ss.edge_start_threshold >= 0.0f32 && start_x <= ss.edge_start_threshold * ss.view_w + 0.5f32 {
+                flags |= zrowui_abi.SCROLL_SCROLL_EDGE_NEAR_START_X
+            }
+            if ss.edge_end_threshold >= 0.0f32 && end_x <= ss.edge_end_threshold * ss.view_w + 0.5f32 {
+                flags |= zrowui_abi.SCROLL_SCROLL_EDGE_NEAR_END_X
+            }
+        }
+        if sy {
+            if ss.edge_start_threshold >= 0.0f32 && start_y <= ss.edge_start_threshold * ss.view_h + 0.5f32 {
+                flags |= zrowui_abi.SCROLL_SCROLL_EDGE_NEAR_START_Y
+            }
+            if ss.edge_end_threshold >= 0.0f32 && end_y <= ss.edge_end_threshold * ss.view_h + 0.5f32 {
+                flags |= zrowui_abi.SCROLL_SCROLL_EDGE_NEAR_END_Y
+            }
+        }
+    }
+    ScrollEdge {
+        flags: flags, start_x: start_x, start_y: start_y, end_x: end_x, end_y: end_y,
+        key_x: key_x, key_y: key_y, thr_start: ss.edge_start_threshold, thr_end: ss.edge_end_threshold,
+    }
+}
+
+fn edge_owed(sent: ScrollEdge, cur: ScrollEdge) -> bool {
+    if sent.flags != cur.flags {
+        return true
+    }
+    let near_x = zrowui_abi.SCROLL_SCROLL_EDGE_NEAR_START_X | zrowui_abi.SCROLL_SCROLL_EDGE_NEAR_END_X
+    let near_y = zrowui_abi.SCROLL_SCROLL_EDGE_NEAR_START_Y | zrowui_abi.SCROLL_SCROLL_EDGE_NEAR_END_Y
+    if (cur.flags & near_x) != 0u32 && sent.key_x != cur.key_x {
+        return true
+    }
+    if (cur.flags & near_y) != 0u32 && sent.key_y != cur.key_y {
+        return true
+    }
+    false
+}
+
+fn evaluate_edge_state(mut reg: InterestRegistry, link: u32, mut ss: ScrollState) {
+    let cur = scroll_edge_now(ss)
+    if ss.edge_sent_valid && !edge_owed(ss.edge_sent, cur) {
+        ss.edge_pend_valid = false
+        return
+    }
+    let was_owed = ss.edge_pend_valid
+    ss.edge_pend = cur
+    ss.edge_pend_valid = true
+    if !was_owed {
+        let _ = reg.mark(link, .ScrollEdge)
+    }
+}
+
+pub fn scroll_record(i: u32, generation: u32, ss: ScrollState, now: u64) -> Option<zrowui_core_wire.ScrollEvent> {
+    if !ss.pend_valid {
+        return .None
+    }
+    let c = ss.pend
+    .Some(zrowui_core_wire.ScrollEvent {
+        target_index: i, target_generation: generation,
+        x: c.x, y: c.y, max_x: c.max_x, max_y: c.max_y,
+        view_w: c.view_w, view_h: c.view_h,
+        applied_seq: c.applied_seq.to_u32(), cause: ss.pend_cause.to_u32(),
+        flags: c.flags, reserved: 0u32, timestamp_ns: now,
+        inset_top: c.inset[0], inset_left: c.inset[1], inset_bottom: c.inset[2], inset_right: c.inset[3],
+    })
+}
+
+pub fn scroll_sent(mut ss: ScrollState) {
+    ss.sent = ss.pend
+    ss.sent_valid = true
+    ss.pend_valid = false
+}
+
+pub fn edge_record(i: u32, generation: u32, ss: ScrollState, now: u64) -> Option<zrowui_core_wire.ScrollEdgeEvent> {
+    if !ss.edge_pend_valid {
+        return .None
+    }
+    let e = ss.edge_pend
+    .Some(zrowui_core_wire.ScrollEdgeEvent {
+        target_index: i, target_generation: generation,
+        flags: e.flags, reserved: 0u32, timestamp_ns: now,
+        start_x: e.start_x, start_y: e.start_y, end_x: e.end_x, end_y: e.end_y,
+        key_x: e.key_x, key_y: e.key_y, thr_start: e.thr_start, thr_end: e.thr_end,
+    })
+}
+
+pub fn edge_sent(mut ss: ScrollState) {
+    ss.edge_sent = ss.edge_pend
+    ss.edge_sent_valid = true
+    ss.edge_pend_valid = false
+}
+
+@overflow(wrap)
+fn wrap_inc_range_seq(v: u32) -> u32 {
+    v + 1u32
+}
+
+pub fn range_record(i: u32, generation: u32, v: VirtualState, now: u64) -> Option<zrowui_core_wire.RangeEvent> {
+    if !v.pend_valid {
+        return .None
+    }
+    .Some(zrowui_core_wire.RangeEvent {
+        target_index: i, target_generation: generation,
+        first: v.pend_first, last: v.pend_last,
+        vis_first: v.pend_vis_first, vis_last: v.pend_vis_last,
+        count: v.pend_count,
+        range_seq: if v.pend_request { wrap_inc_range_seq(v.range_seq) } else { v.range_seq },
+        timestamp_ns: now, vis_first_offset: v.pend_vis_offset, reserved: 0u32,
+    })
+}
+
+pub fn range_sent(mut v: VirtualState) {
+    if v.pend_request {
+        v.range_seq = wrap_inc_range_seq(v.range_seq)
+    }
+    v.sent_vis_first = v.pend_vis_first
+    v.sent_vis_first_offset = v.pend_vis_offset
+    v.pend_valid = false
+}
+
+pub fn invalidate_range(mut ss: ScrollState) {
+    let taken = std.mem.replace(mut ss.virt, .None)
+    if taken is .Some(v) {
+        v.checked = false
+        ss.virt = .Some(v)
+    }
+}
+
+/// Inclusive row range `[first, last]` intersecting `[v0, v1)` in index coordinates.
+pub fn visible_rows(mut v: VirtualState, v0: f64, v1: f64) -> Option<(u32, u32)> {
+    if v.hs.n == 0u32 || !(v1 > v0) {
+        return .None
+    }
+    let gap = v.gap
+    let a = v.hs.row_at(std.f64.max(v0, 0.0f64), gap)
+    if v.hs.top(a.to_i64(), gap) + v.hs.height(a.to_i64()) <= v0 && a + 1u32 < v.hs.n {
+        a += 1u32
+    }
+    if v.hs.top(a.to_i64(), gap) >= v1 || v.hs.top(a.to_i64(), gap) + v.hs.height(a.to_i64()) <= v0 {
+        return .None
+    }
+    let b = v.hs.row_at(v1, gap)
+    if b > a && v.hs.top(b.to_i64(), gap) >= v1 {
+        b -= 1u32
+    }
+    .Some((a, std.num.max(a, b)))
+}
+
+fn row_lower_bound(rows: [VirtualRow], index: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi = rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if rows[mid].index < index {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn range_moved(
+    mut reg: InterestRegistry,
+    link: u32,
+    range_offsets: bool,
+    mut v: VirtualState,
+    cnt: u32,
+    has_held: bool,
+    held_first: u32,
+    held_last: u32,
+) {
+    v.checked = true
+    if !has_held {
+        v.pend_valid = false
+        return
+    }
+    let pend_covers = v.vis_first > v.vis_last || (v.pend_first <= v.vis_first && v.vis_last < v.pend_last)
+    if v.pend_valid && v.pend_request && !pend_covers {
+        v.req_valid = false
+    }
+    if v.pend_valid && v.pend_request && pend_covers {
+        v.pend_vis_first = v.vis_first
+        v.pend_vis_last = v.vis_last
+        v.pend_vis_offset = v.vis_first_offset
+        v.pend_count = cnt
+        return
+    }
+    let changed = v.vis_first != v.sent_vis_first || (range_offsets && v.vis_first_offset != v.sent_vis_first_offset)
+    if !changed {
+        v.pend_valid = false
+        return
+    }
+    v.pend_valid = true
+    v.pend_request = false
+    v.pend_first = held_first
+    v.pend_last = held_last
+    v.pend_vis_first = v.vis_first
+    v.pend_vis_last = v.vis_last
+    v.pend_count = cnt
+    v.pend_vis_offset = v.vis_first_offset
+    let _ = reg.mark(link, .Range)
+}
+
+fn evaluate_range_state(
+    mut reg: InterestRegistry,
+    link: u32,
+    ss: ScrollState,
+    mut v: VirtualState,
+    now: u64,
+    count_blank: bool,
+    mut metrics: RangeEvalMetrics,
+) {
+    let cnt = ss.virt_count
+    let hh = ss.view_h.to_f64()
+    let m = ss.motion
+    let probe: Option<f64> = match m.far {
+        .Some(f) => if f.has_land_y { .Some(f.land_y) } else { .None }
+        .None => .None
+    }
+    let target: Option<f64> = if probe.is_some() { .None } else { m.glide_target_y(ss.view()) }
+    let tgt = match probe {
+        .Some(p) => -2.0f64 - p
+        .None => target ?? -1.0f64
+    }
+    if v.checked && v.chk_layouts == v.layouts && v.chk_ty == ss.ty && v.chk_h == hh && v.chk_n == cnt && v.chk_tgt == tgt {
+        return
+    }
+    let speed = 0.0f64
+    let abs_y = m.y
+    let laid_moved = v.chk_layouts != v.layouts
+        && (v.chk_n != cnt || (abs_y != v.dir_ty && v.following))
+        && !m.gliding()
+    let cause_user = zrowui_abi.SCROLL_SCROLL_CAUSE_USER.to_u8()
+    if abs_y != v.dir_ty && (v.layouts == v.dir_layouts || ss.cause == cause_user || m.gliding()) {
+        v.dir = if abs_y > v.dir_ty { 1i8 } else { -1i8 }
+        if (ss.cause == cause_user || m.gliding()) && now > v.dir_ns && now - v.dir_ns <= RANGE_SPEED_WINDOW_NS {
+            speed = std.f64.abs(abs_y - v.dir_ty) * 1e9f64 / (now - v.dir_ns).to_f64()
+        }
+    }
+    v.dir_ty = abs_y
+    v.dir_layouts = v.layouts
+    v.dir_ns = now
+    let to_go = 0.0f64
+    if target is .Some(t) {
+        to_go = t - m.y
+        if std.f64.abs(to_go) >= 1.0f64 {
+            v.dir = if to_go > 0.0f64 { 1i8 } else { -1i8 }
+        } else {
+            to_go = 0.0f64
+        }
+    }
+    if probe is .Some(p) {
+        v.dir = if p > m.y { 1i8 } else { -1i8 }
+    }
+    let v0 = match probe { .Some(p) => p - v.pad_top, .None => ss.ty - v.origin }
+    let v1 = v0 + hh
+    let vis = visible_rows(mut v, v0, v1)
+    if vis is .Some((vf, vl)) {
+        v.vis_first = vf
+        v.vis_last = vl
+        let vis_off = std.f64.max(scroll_range(ss.view()).y.min, v0 - v.hs.top(vf.to_i64(), v.gap))
+        v.vis_first_offset = if vis_off == 0.0f64 { 0.0f32 } else { vis_off.to_f32() }
+    } else {
+        v.vis_first = 1u32
+        v.vis_last = 0u32
+        v.vis_first_offset = 0.0f32
+    }
+    v.chk_layouts = v.layouts
+    v.chk_ty = ss.ty
+    v.chk_h = hh
+    v.chk_n = cnt
+    v.chk_tgt = tgt
+    let rows_n = std.num.min(cnt, v.hs.n)
+    if cnt == 0u32 || v.hs.n == 0u32 {
+        v.checked = true
+        v.pend_valid = false
+        return
+    }
+    let gap = v.gap
+    let anchor = match vis {
+        .Some((vf, _)) => vf
+        .None => v.hs.row_at(std.f64.max(v0, 0.0f64), gap)
+    }
+    let rows = v.rows.view_of()
+    let lo_row: u32 = 0u32
+    let hi_row: u32 = 0u32
+    let covered = false
+    let l = row_lower_bound(rows, anchor)
+    if l < rows.len() && rows[l].index == anchor {
+        let a = l
+        while a > 0u64 && rows[a - 1u64].index + 1u32 == rows[a].index {
+            a -= 1u64
+        }
+        let b = l
+        while b + 1u64 < rows.len() && rows[b].index + 1u32 == rows[b + 1u64].index {
+            b += 1u64
+        }
+        lo_row = rows[a].index
+        hi_row = rows[b].index
+        covered = true
+    }
+    let inf = std.f64.INFINITY
+    let up = -inf
+    let down = -inf
+    if covered {
+        up = if lo_row == 0u32 { inf } else { v0 - v.hs.top(lo_row.to_i64(), gap) }
+        down = if hi_row + 1u32 >= rows_n { inf } else { (v.hs.top((hi_row + 1u32).to_i64(), gap) - gap) - v1 }
+    }
+    let view_last = match vis { .Some((_, vl)) => vl, .None => anchor }
+    if count_blank && probe.is_none() && vis.is_some() && !(covered && hi_row >= view_last) {
+        metrics.scroll_blank_frames += 1u64
+    }
+    let base = hh * RANGE_TRIGGER_MILLI.to_f64() / 1000.0f64
+    let cap = hh * RANGE_REACH_CAP_MILLI.to_f64() / 1000.0f64
+    let travel = speed * RANGE_LATENCY_NS.to_f64() / 1e9f64
+    let reach = if to_go != 0.0f64 {
+        std.f64.min(std.f64.abs(to_go), std.f64.max(cap, travel)) + base
+    } else {
+        std.f64.max(base, std.f64.min(travel, cap))
+    }
+    let lead = if v.dir > 0i8 { down } else { up }
+    let trail = if v.dir > 0i8 { up } else { down }
+    if v.req_valid && v.req_count != cnt {
+        v.req_valid = false
+    }
+    let req_covers = v.req_valid && (vis.is_none() || (v.req_first <= v.vis_first && v.vis_last < v.req_last))
+    let has_held = req_covers || (covered && vis.is_some())
+    let held_first = if req_covers { v.req_first } else { lo_row }
+    let held_last = if req_covers { v.req_last } else { hi_row + 1u32 }
+    let ahead = std.f64.max(hh * RANGE_AHEAD_MILLI.to_f64() / 1000.0f64, reach + base)
+    let behind = hh * RANGE_BEHIND_MILLI.to_f64() / 1000.0f64
+    let up_want = if v.dir > 0i8 { behind } else { ahead }
+    let down_want = if v.dir > 0i8 { ahead } else { behind }
+    let f0 = v.hs.row_at(std.f64.max(v0 - up_want, 0.0f64), gap)
+    let first = if f0 > RANGE_OVERSCAN_ROWS { f0 - RANGE_OVERSCAN_ROWS } else { 0u32 }
+    let l0 = v.hs.row_at(v1 + down_want, gap) + 1u32 + RANGE_OVERSCAN_ROWS
+    let last = std.num.min(rows_n, l0)
+    if last - first > RANGE_MAX_ROWS {
+        let excess = (last - first) - RANGE_MAX_ROWS
+        if v.dir > 0i8 {
+            let anch_min = if anchor > RANGE_OVERSCAN_ROWS { anchor - RANGE_OVERSCAN_ROWS } else { 0u32 }
+            first = std.num.min(first + excess, anch_min)
+            last = std.num.min(last, first + RANGE_MAX_ROWS)
+        } else {
+            let keep_max = std.num.min(rows_n, view_last + 1u32 + RANGE_OVERSCAN_ROWS)
+            let shrunk = if last > excess { last - excess } else { 0u32 }
+            last = std.num.max(shrunk, keep_max)
+            first = if last > RANGE_MAX_ROWS { std.num.max(first, last - RANGE_MAX_ROWS) } else { 0u32 }
+        }
+    }
+    let trim = laid_moved && probe.is_none() && covered
+        && (lo_row + RANGE_OVERSCAN_ROWS < first || hi_row + 1u32 > last + RANGE_OVERSCAN_ROWS)
+    if !(lead < reach || trail < 0.0f64 || trim) {
+        range_moved(mut reg, link, ss.range_offsets, mut v, cnt, has_held, held_first, held_last)
+        return
+    }
+    if v.req_valid && v.req_layouts == v.layouts && v.req_last <= rows_n && first >= v.req_first && last <= v.req_last {
+        range_moved(mut reg, link, ss.range_offsets, mut v, cnt, has_held, held_first, held_last)
+        return
+    }
+    let lo_b = row_lower_bound(rows, first)
+    let hi_b = row_lower_bound(rows, last)
+    let have = (hi_b - lo_b).to_u32()
+    let span_len = last - first
+    let fresh = span_len - std.num.min(have, span_len)
+    metrics.range_requests += 1u64
+    metrics.range_rows_new_total += fresh.to_u64()
+    if fresh > metrics.range_rows_new_max {
+        metrics.range_rows_new_max = fresh
+    }
+    v.pend_valid = true
+    v.pend_request = true
+    v.pend_first = first
+    v.pend_last = last
+    v.pend_vis_first = v.vis_first
+    v.pend_vis_last = v.vis_last
+    v.pend_count = cnt
+    v.pend_vis_offset = v.vis_first_offset
+    v.req_valid = true
+    v.req_first = first
+    v.req_last = last
+    v.req_count = cnt
+    v.req_layouts = v.layouts
+    v.checked = true
+    let _ = reg.mark(link, .Range)
+}
+
+/// Evaluates `scroll`, `scroll_edge`, and `range` interests for container slot `link`.
+pub fn evaluate_scroll_interests(
+    mut reg: InterestRegistry,
+    link: u32,
+    mut ss: ScrollState,
+    now: u64,
+    force: bool,
+    mut metrics: RangeEvalMetrics,
+) {
+    if link == INTEREST_NONE {
+        return
+    }
+    let held = reg.slots[link.to_u64()].kinds
+    if (held & interest_bit(.Scroll)) != 0u16 {
+        evaluate_scroll_state(mut reg, link, mut ss)
+    }
+    if (held & interest_bit(.ScrollEdge)) != 0u16 {
+        evaluate_edge_state(mut reg, link, mut ss)
+    }
+    if (held & interest_bit(.Range)) != 0u16 && ss.virtual_rows() {
+        let taken = std.mem.replace(mut ss.virt, .None)
+        if taken is .Some(v) {
+            if v.laid {
+                if force {
+                    v.checked = false
+                }
+                evaluate_range_state(mut reg, link, ss, mut v, now, !force, mut metrics)
+            }
+            ss.virt = .Some(v)
+        }
+    }
+}

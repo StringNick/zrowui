@@ -1,0 +1,393 @@
+// Tests for attached surfaces: descriptor validation, budgets/ledgers, paint sink,
+// input gating/hover coalescing, lifecycle retry, retention/journal, text collector, and layout table.
+namespace zrowui_ext
+
+fn test_info(slot: u32, gen: u32) -> AttachmentInfo {
+    AttachmentInfo {
+        token: AttachmentToken { context: 7u64, registration_generation: 1u32, slot: slot, generation: gen },
+        node: AttachmentNode { index: slot + 1u32, generation: 1u32 },
+        view_id: 99u64,
+    }
+}
+
+fn test_viewport() -> Viewport {
+    Viewport {
+        window_id: 1u64,
+        size: Point { x: 400.0f32, y: 300.0f32 },
+        visible: Rect { x: 0.0f32, y: 0.0f32, w: 400.0f32, h: 300.0f32 },
+        scale: 2.0f32,
+        geometry_generation: 1u64,
+    }
+}
+
+test "validate_font_cell_path_and_shape_descriptors" {
+    let f = FontDesc.monospace(13.0f32)
+    f.families.push("Menlo")
+    f.features.push(FeatureDesc { tag: [0x6cu8, 0x69u8, 0x67u8, 0x61u8], value: 1u16, reserved: 0u16 })
+    let _ = validate_font_desc(f)?
+
+    // Duplicate feature tag rejected.
+    f.features.push(FeatureDesc { tag: [0x6cu8, 0x69u8, 0x67u8, 0x61u8], value: 0u16, reserved: 0u16 })
+    let dup_res: Option<ExtError> = try {
+        validate_font_desc(f)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert dup_res == .Some(.Malformed)
+
+    // Reserved field on feature rejected.
+    let f2 = FontDesc.default()
+    f2.features.push(FeatureDesc { tag: [0x6bu8, 0x65u8, 0x72u8, 0x6eu8], value: 1u16, reserved: 1u16 })
+    let resv_res: Option<ExtError> = try {
+        validate_font_desc(f2)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert resv_res == .Some(.Malformed)
+
+    // Control byte family rejected.
+    let bad_font = FontDesc.default()
+    bad_font.families.push("bad\nname")
+    let bad_fam_res: Option<ExtError> = try {
+        validate_font_desc(bad_font)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_fam_res == .Some(.Malformed)
+    let _ = validate_cell_grid(CellGrid { advance: 8u32, height: 16u32, baseline: 12u32 })?
+
+    let bg1 = Rgba { r: 10u8, g: 20u8, b: 30u8, a: 255u8 }
+    let bg2 = Rgba { r: 40u8, g: 50u8, b: 60u8, a: 255u8 }
+    let cells = [
+        Cell.from_utf8(0u16, 1u8, 0u8, std.bytes.of_str("a").view_of(), Rgba.default(), bg1)?,
+        Cell.from_utf8(1u16, 1u8, 0u8, std.bytes.of_str("b").view_of(), Rgba.default(), bg1)?,
+        Cell.from_utf8(2u16, 2u8, 0u8, std.bytes.of_str("中").view_of(), Rgba.default(), bg2)?,
+    ]
+    let _ = validate_cells(cells)?
+    let runs = collect_background_runs(cells)
+    assert runs.len() == 2u64
+    assert runs[0].column == 0u32 && runs[0].end_col == 2u32
+    assert runs[1].column == 2u32 && runs[1].end_col == 4u32
+
+    // Overlapping column rejected.
+    let overlap = [
+        Cell.from_utf8(0u16, 2u8, 0u8, std.bytes.of_str("a").view_of(), Rgba.default(), bg1)?,
+        Cell.from_utf8(1u16, 1u8, 0u8, std.bytes.of_str("b").view_of(), Rgba.default(), bg1)?,
+    ]
+    let ov_res: Option<ExtError> = try {
+        validate_cells(overlap)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert ov_res == .Some(.Malformed)
+
+    // Path ops must begin with Move.
+    let bad_path = [PathOpDesc {
+        kind: zrowui_abi.EXT_PATH_OP_KIND_LINE,
+        reserved: 0u32,
+        p0: Point { x: 1.0f32, y: 1.0f32 },
+        p1: Point { x: 0.0f32, y: 0.0f32 },
+        p2: Point { x: 0.0f32, y: 0.0f32 },
+    }]
+    let path_res: Option<ExtError> = try {
+        validate_path_ops(bad_path)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert path_res == .Some(.Malformed)
+
+    let stroke = StrokeDesc { width: 2.0f32, cap: .Butt, join: .Miter, miter_limit: 4.0f32 }
+    let _ = validate_stroke_desc(stroke)?
+    let bad_stroke = StrokeDesc { width: 0.0f32, cap: .Butt, join: .Miter, miter_limit: 4.0f32 }
+    let st_res: Option<ExtError> = try {
+        validate_stroke_desc(bad_stroke)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert st_res == .Some(.Malformed)
+
+    let ok_shape = validate_shape_params(
+        std.bytes.of_str("hello").view_of(),
+        FontDesc.monospace(12.0f32),
+        100.0f32,
+        16.0f32,
+        0.0f32,
+        LayoutLimits.default(),
+    )?
+    assert ok_shape > 0u32
+}
+
+test "split_pool_rotation_and_ledgers" {
+    let out = [0u32; 3]
+    let w = [1u32, 2u32, 1u32]
+    split_pool(mut out, 100u32, w, true, 0u64)
+    assert out[0] + out[1] + out[2] == 100u32
+    assert out[1] >= out[0]
+
+    let rot = RotationOrder.new()
+    let t0 = test_info(0u32, 1u32).token
+    let t1 = test_info(1u32, 1u32).token
+    let t2 = test_info(2u32, 1u32).token
+    rot.has_last = true
+    rot.last = t0
+    rot.remember([t0, t1, t2])
+    let start = rot.start_index([t0, t1, t2])
+    assert start == 1u64
+
+    let q = DisplayQuota.new(t0, Cost { commands: 2u32, bytes: 2048u32 })
+    q.preflight(Cost { commands: 1u32, bytes: 512u32 })?
+    q.charge(Cost { commands: 1u32, bytes: 512u32 })
+    assert q.remaining().commands_left == 1u32
+    let diag = q.diagnostic()?
+    assert diag.commands > 0u32
+
+    let over_res: Option<ExtError> = try {
+        q.preflight(Cost { commands: 5u32, bytes: 512u32 })?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert over_res == .Some(.LayoutLimit)
+    assert is_retryable_surface_error(.Busy)
+    assert !is_retryable_surface_error(.LayoutLimit)
+
+    // ShapeLedger exhaustion and retry.
+    let sl = ShapeLedger.new()
+    let lim = FrameLimits.default()
+    sl.begin([t0, t1], lim, 1000u64)?
+    let n0 = sl.next(1000u64)
+    assert n0 == .Some(t0)
+    sl.preflight(1024u32, 1000u64)?
+    sl.finish(true, false)
+    let n1 = sl.next(1000u64)
+    assert n1 == .Some(t1)
+    sl.finish(true, false)
+    assert sl.next(1000u64).is_none()
+}
+
+test "paint_sink_commands_and_retain_exclusivity" {
+    let tid = 100u64
+    let surf = SurfaceState.new(tid)
+    let info = test_info(0u32, 1u32)
+    let scope = surf.begin(tid, .Paint, info, test_viewport())?
+    let quota = DisplayQuota.new(info.token, Cost { commands: 64u32, bytes: 65536u32 })
+    let sink = PaintSink.new()
+
+    let _ = PaintSink.budget(surf, tid, scope, quota)?
+    sink.fill_rect(surf, tid, scope, mut quota, Rect { x: 0.0f32, y: 0.0f32, w: 10.0f32, h: 10.0f32 }, Rgba { r: 255u8, g: 0u8, b: 0u8, a: 255u8 })?
+    sink.fill_rects(surf, tid, scope, mut quota, [Rect { x: 1.0f32, y: 1.0f32, w: 4.0f32, h: 4.0f32 }], Rgba.default())?
+    sink.fill_rects_colored(surf, tid, scope, mut quota, [FillItem { rect: Rect { x: 2.0f32, y: 2.0f32, w: 5.0f32, h: 5.0f32 }, color: Rgba.default() }])?
+    let fonts = CellFonts.from_regular(move FontDesc.monospace(12.0f32))
+    let cells = [Cell.blank(0u16, Rgba { r: 1u8, g: 2u8, b: 3u8, a: 255u8 })]
+    sink.draw_cells(surf, tid, scope, mut quota, Point { x: 0.0f32, y: 0.0f32 }, CellGrid { advance: 8u32, height: 16u32, baseline: 12u32 }, move fonts, cells)?
+    let ops = [
+        PathOpDesc { kind: zrowui_abi.EXT_PATH_OP_KIND_MOVE, reserved: 0u32, p0: Point { x: 0.0f32, y: 0.0f32 }, p1: Point { x: 0.0f32, y: 0.0f32 }, p2: Point { x: 0.0f32, y: 0.0f32 } },
+        PathOpDesc { kind: zrowui_abi.EXT_PATH_OP_KIND_LINE, reserved: 0u32, p0: Point { x: 5.0f32, y: 5.0f32 }, p1: Point { x: 0.0f32, y: 0.0f32 }, p2: Point { x: 0.0f32, y: 0.0f32 } },
+    ]
+    sink.fill_path(surf, tid, scope, mut quota, Point { x: 0.0f32, y: 0.0f32 }, ops, .Nonzero, Rgba.default())?
+    sink.stroke_path(surf, tid, scope, mut quota, Point { x: 0.0f32, y: 0.0f32 }, ops, StrokeDesc { width: 1.0f32, cap: .Butt, join: .Miter, miter_limit: 4.0f32 }, Rgba.default())?
+    sink.draw_layout(surf, tid, scope, mut quota, LayoutHandle { index: 0u32, generation: 1u32 }, Point { x: 0.0f32, y: 0.0f32 }, Rgba.default(), [], 4u32)?
+    assert sink.len() == 7u64
+
+    // retain_previous refused after emitting draw commands.
+    let ret_after_draw: Option<ExtError> = try {
+        sink.retain_previous(mut surf, tid, scope, quota)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert ret_after_draw == .Some(.Busy)
+    surf.end(tid, scope.serial)
+
+    // Drawing refused after retain_previous on a clean scope.
+    let s2 = surf.begin(tid, .Paint, info, test_viewport())?
+    let q2 = DisplayQuota.new(info.token, Cost { commands: 16u32, bytes: 16384u32 })
+    let sink2 = PaintSink.new()
+    sink2.retain_previous(mut surf, tid, s2, q2)?
+    let draw_after_ret: Option<ExtError> = try {
+        sink2.fill_rect(surf, tid, s2, mut q2, Rect { x: 0.0f32, y: 0.0f32, w: 1.0f32, h: 1.0f32 }, Rgba.default())?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert draw_after_ret == .Some(.Busy)
+    surf.end(tid, s2.serial)
+}
+
+test "input_phase_gating_hover_coalescing_and_lifecycle" {
+    let focus_ev = InputEvent.Focus(FocusEvent { focused: false, reason: .Revoked })
+    let cancel_ev = InputEvent.Pointer(PointerEvent {
+        phase: zrowui_abi.EXT_POINTER_PHASE_CANCEL,
+        crossing: 0u32,
+        local: Point { x: 0.0f32, y: 0.0f32 },
+        window_point: Point { x: 0.0f32, y: 0.0f32 },
+        button: 0u32,
+        buttons: 0u32,
+        modifiers: 0u32,
+        click_count: 0u32,
+        timestamp_ns: 0u64,
+    })
+    let down_ev = InputEvent.Pointer(PointerEvent {
+        phase: zrowui_abi.EXT_POINTER_PHASE_DOWN,
+        crossing: 0u32,
+        local: Point { x: 1.0f32, y: 2.0f32 },
+        window_point: Point { x: 1.0f32, y: 2.0f32 },
+        button: 0u32,
+        buttons: 1u32,
+        modifiers: 0u32,
+        click_count: 1u32,
+        timestamp_ns: 0u64,
+    })
+    assert phase_admits_event(.Revoke, focus_ev)
+    assert phase_admits_event(.Revoke, cancel_ev)
+    assert !phase_admits_event(.Revoke, down_ev)
+    assert phase_admits_event(.Input, down_ev)
+
+    let q = HoverQueue.new()
+    let i0 = test_info(0u32, 1u32)
+    let p1 = PointerEvent {
+        phase: zrowui_abi.EXT_POINTER_PHASE_MOVE,
+        crossing: 0u32,
+        local: Point { x: 1.0f32, y: 1.0f32 },
+        window_point: Point { x: 1.0f32, y: 1.0f32 },
+        button: 0u32,
+        buttons: 0u32,
+        modifiers: 0u32,
+        click_count: 0u32,
+        timestamp_ns: 1u64,
+    }
+    let p2 = PointerEvent {
+        phase: zrowui_abi.EXT_POINTER_PHASE_MOVE,
+        crossing: 0u32,
+        local: Point { x: 9.0f32, y: 9.0f32 },
+        window_point: Point { x: 9.0f32, y: 9.0f32 },
+        button: 0u32,
+        buttons: 0u32,
+        modifiers: 0u32,
+        click_count: 0u32,
+        timestamp_ns: 2u64,
+    }
+    assert q.enqueue(i0, p1).is_none()
+    assert q.enqueue(i0, p2).is_none()
+    assert q.take() is .Some((_, ev)) && ev.local.x == 9.0f32
+    assert q.take().is_none()
+
+    let pk = placement_key(.Ok, Point { x: 10.0f32, y: 20.0f32 }, Point { x: 100.0f32, y: 50.0f32 })
+    assert pk != 0u64
+    assert pk == placement_key(.Ok, Point { x: 10.0f32, y: 20.0f32 }, Point { x: 100.0f32, y: 50.0f32 })
+
+    // Visibility BUSY retry keeps owed transition pending until allowed.
+    let reg = AttachmentRegistry.new(7u64, 1u32)
+    let tok = reg.attach(AttachmentNode { index: 5u32, generation: 1u32 }, 1u64)?
+    assert visibility_deliver_slot(mut reg, tok.slot, true, true)
+    assert !reg.is_hidden(tok.slot)
+    assert !visibility_deliver_slot(mut reg, tok.slot, true, false)
+    assert reg.is_hidden(tok.slot)
+    assert attachment_key(2u64, tok) == .Some(2u32 * ATTACHMENT_CAPACITY + tok.slot)
+}
+
+test "retained_list_and_paint_journal" {
+    let atlas = AtlasStamp { mask_epoch: 1u32, mask_reclaims: 0u32, color_epoch: 1u32, color_reclaims: 0u32 }
+    let rl = RetainedList.new()
+    let ops = [RetainedOp {
+        kind: .Fill,
+        rect: Rect { x: 10.0f32, y: 20.0f32, w: 30.0f32, h: 40.0f32 },
+        first: 0u32,
+        count: 0u32,
+        fx: 0u32,
+        transform: 0u32,
+    }]
+    let glyphs: Vec<RetainedGlyph> = []
+    rl.capture(ops, glyphs.view_of(), 0u64, 0u64, 10.0f32, 20.0f32, 2.0f32, atlas)
+    let dst_ops: Vec<RetainedOp> = []
+    let dst_glyphs: Vec<RetainedGlyph> = []
+    assert rl.present(mut dst_ops, mut dst_glyphs, 15.0f32, 25.0f32, 2.0f32, atlas) == .None
+    assert dst_ops.len() == 1u64
+    assert dst_ops[0].rect.x == 15.0f32 && dst_ops[0].rect.y == 25.0f32
+
+    // Scale mismatch invalidates retained replay.
+    dst_ops.clear()
+    assert rl.present(mut dst_ops, mut dst_glyphs, 15.0f32, 25.0f32, 3.0f32, atlas) == .ScaleChanged
+    assert rl.present(mut dst_ops, mut dst_glyphs, 15.0f32, 25.0f32, 2.0f32, atlas) == .NoSnapshot
+
+    // Re-capture and verify atlas reclaim invalidates retained replay.
+    rl.capture(ops, glyphs.view_of(), 0u64, 0u64, 10.0f32, 20.0f32, 2.0f32, atlas)
+    let atlas2 = AtlasStamp { mask_epoch: 2u32, mask_reclaims: 1u32, color_epoch: 1u32, color_reclaims: 0u32 }
+    assert rl.present(mut dst_ops, mut dst_glyphs, 15.0f32, 25.0f32, 2.0f32, atlas2) == .AtlasChanged
+
+    let j = PaintJournal.new()
+    j.begin_frame()
+    j.begin_attachment(0u32, 1u32, 1u32, Rect { x: 0.0f32, y: 0.0f32, w: 100.0f32, h: 100.0f32 }, 2.0f32)
+    let (span, trunc) = j.add_text(std.bytes.of_str("hi").view_of())
+    assert !trunc && span.len == 2u32
+    j.add_entry(JournalEntry {
+        kind: .Fill,
+        rect: Rect { x: 0.0f32, y: 0.0f32, w: 10.0f32, h: 10.0f32 },
+        color: Rgba.default(),
+        requested: 1u32,
+        emitted: 1u32,
+        glyphs: 0u32,
+        has_text: true,
+        text: span,
+        text_truncated: false,
+    })
+    j.end_attachment(true)
+    j.commit()
+    assert j.committed.attachments.len() == 1u64
+    assert j.committed.entries.len() == 1u64
+}
+
+test "text_collector_caps_utf8_cursor_and_secret" {
+    let tc = TextCollector.new(TextQuery { max_lines: 2u32, max_line_bytes: 5u32, max_bytes: 16u32 })?
+    // 2-byte UTF-8 char 'é' (c3 a9) split at byte 5 must back up to byte 4!
+    let line = [0x61u8, 0x62u8, 0x63u8, 0x64u8, 0xc3u8, 0xa9u8]
+    assert tc.push_line(line) == zrowui_abi.EXT_E_OK
+    assert tc.truncated
+    assert tc.total_bytes == 4u64
+    assert tc.set_cursor(0u32, 4u32) == zrowui_abi.EXT_E_OK
+    assert tc.set_cursor(0u32, 1u32) == zrowui_abi.EXT_E_MALFORMED
+    assert tc.push_line([0xffu8]) == zrowui_abi.EXT_E_BAD_UTF8
+    assert tc.push_line(std.bytes.of_str("ok").view_of()) == zrowui_abi.EXT_E_OK
+    assert tc.push_line(std.bytes.of_str("no").view_of()) == zrowui_abi.EXT_E_LIMIT
+
+    let sec = TextCollector.new(TextQuery.default())?
+    assert sec.mark_secret() == zrowui_abi.EXT_E_OK
+    assert sec.push_line(std.bytes.of_str("secret").view_of()) == zrowui_abi.EXT_E_OK
+    assert sec.lines.len() == 0u64 && sec.total_bytes == 0u64
+}
+
+test "layout_table_create_stale_epoch_and_budget" {
+    let lt = LayoutTable.new()
+    let lim = LayoutLimits.default()
+    let h = lt.create(lim)?
+    let stamp1 = LayoutStamp { context_id: 1u64, engine_id: 1u64, font_generation: 1u64, scale_bits: std.f32.to_bits(2.0f32) }
+    let metrics = LayoutMetrics {
+        utf8: 5u32,
+        utf16: 5u32,
+        width: 10.0f32,
+        height: 20.0f32,
+        baseline: 14.0f32,
+    }
+    lt.record_shape(h, stamp1, 4096u64, metrics, 5u32, 1u32, 1u32, 0u32)?
+    let (st0, idx0, ep0) = lt.validate_batch_epoch([h], stamp1)
+    assert st0 == zrowui_abi.EXT_E_OK && idx0 == 1u32
+    let stamp2 = LayoutStamp { context_id: 1u64, engine_id: 1u64, font_generation: 2u64, scale_bits: std.f32.to_bits(2.0f32) }
+    let (st1, _idx1, _ep1) = lt.validate_batch_epoch([h], stamp2)
+    assert st1 == zrowui_abi.EXT_E_STALE_LAYOUT
+    assert lt.epoch > ep0
+
+    lt.destroy(h)?
+    let stale_res: Option<ExtError> = try {
+        lt.admit_shape(h)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert stale_res == .Some(.StaleLayout)
+}

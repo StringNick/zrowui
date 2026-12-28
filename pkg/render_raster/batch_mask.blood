@@ -1,0 +1,874 @@
+// Projected (transformed) draws: clip-chain R8 coverage masks, stores/slots, analytic chains, and footprints.
+namespace zrowui_render_raster
+
+pub const MAX_ANALYTIC_SHAPES: u64 = 8u64
+pub const MASK_PAYLOAD_BYTES: u64 = 48u64
+pub const MASK_SAMPLE_CAP: u64 = 64u64 * 1024u64 * 1024u64
+const CPU_MASK_CAP: u64 = MASK_BYTE_CAP / 4u64
+pub const PROJECTED_ROW_CAP: u64 = (MASK_BYTE_CAP - CPU_MASK_CAP - 256u64 * 184u64) / (4u64 * 64u64)
+pub const MASK_SLOTS: u64 = 4u64
+pub const STORE_SLOTS: u64 = 4u64
+const STORE_IDLE_FRAMES: u64 = 2u64
+pub const MASK_KEPT_CAP: u64 = CPU_MASK_CAP
+const COVERAGE_TILE: i64 = 32i64
+const ROWS_PER_SHAPE: u64 = 3u64
+pub const GLYPH_BATCH_PIXELS: i64 = 1i64 << 20i64
+
+@derive(Copy, Show, Default)
+struct MaskRef {
+    first: u32 = 0u32
+    area: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    skip: bool = false
+    sparse: bool = false
+    analytic: bool = false
+    count: u64 = 0u64
+    held: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+@derive(Copy, Eq, Show)
+struct MaskForm {
+    dense: bool
+    bytes: u64
+}
+
+fn form_of_mask(area: [u32; 4], c: MaskCost) -> MaskForm {
+    let dense = area[2].to_u64() * area[3].to_u64()
+    let blocks = c.blocks * 4u64 + c.partials * PARTIAL_BLOCK_BYTES.to_u64()
+    if dense <= blocks { MaskForm { dense: true, bytes: dense } } else { MaskForm { dense: false, bytes: blocks } }
+}
+
+fn div_floor_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) { q - 1i64 } else { q }
+}
+
+pub fn pixel_rect(area: Scissor) -> [u32; 4] {
+    [area.x0.to_u32(), area.y0.to_u32(), (area.x1 - area.x0).to_u32(), (area.y1 - area.y0).to_u32()]
+}
+
+pub fn pixel_box(b: zrowui_core_anim.Rect) -> Scissor {
+    scissor_box(
+        std.f64.floor(b.x).to_i64()
+        std.f64.floor(b.y).to_i64()
+        std.f64.ceil(b.x + b.w).to_i64()
+        std.f64.ceil(b.y + b.h).to_i64()
+    )
+}
+
+pub fn chain_area(w: u32, h: u32, chain: [GeomShape]) -> Scissor fails { BatchError } {
+    let area = scissor_box(0i64, 0i64, w.to_i64(), h.to_i64())
+    let vp = zrowui_core_anim.Rect { x: 0.0f64, y: 0.0f64, w: w.to_f64(), h: h.to_f64() }
+    for i in 0u64..chain.len() {
+        let s = chain[i]
+        let .Some(b) = s.world.bounds(s.rect, vp) else { fail .InvalidGeometry }
+        area = area.intersect(pixel_box(b))
+    }
+    area
+}
+
+pub fn tiles_of(fp: Scissor, w: u32, h: u32) -> Scissor {
+    scissor_box(
+        std.num.max(0i64, div_floor_i64(fp.x0, COVERAGE_TILE) * COVERAGE_TILE)
+        std.num.max(0i64, div_floor_i64(fp.y0, COVERAGE_TILE) * COVERAGE_TILE)
+        std.num.min(w.to_i64(), div_floor_i64(fp.x1 + COVERAGE_TILE - 1i64, COVERAGE_TILE) * COVERAGE_TILE)
+        std.num.min(h.to_i64(), div_floor_i64(fp.y1 + COVERAGE_TILE - 1i64, COVERAGE_TILE) * COVERAGE_TILE)
+    )
+}
+
+pub fn store_area(w: u32, h: u32, whole: Scissor) -> Scissor {
+    let rounded = scissor_box(
+        div_floor_i64(whole.x0, COVERAGE_TILE) * COVERAGE_TILE
+        div_floor_i64(whole.y0, COVERAGE_TILE) * COVERAGE_TILE
+        div_floor_i64(whole.x1 + COVERAGE_TILE - 1i64, COVERAGE_TILE) * COVERAGE_TILE
+        div_floor_i64(whole.y1 + COVERAGE_TILE - 1i64, COVERAGE_TILE) * COVERAGE_TILE
+    )
+    rounded.intersect(scissor_box(0i64, 0i64, w.to_i64(), h.to_i64()))
+}
+
+fn store_fits(store: Scissor) -> bool {
+    let a = pixel_rect(store)
+    let blocks = blocks_wide(a[2]).to_u64() * blocks_high(a[3]).to_u64()
+    blocks * (PARTIAL_BLOCK_BYTES.to_u64() + 4u64) <= CPU_MASK_CAP
+}
+
+fn budget_left(out: BatchFrame) -> u64 {
+    zrowui_core_anim.sat_sub_u64(out.mask_budget, out.mask_work)
+}
+
+fn rows_fit(out: BatchFrame, bytes: u64) -> bool {
+    let rows = (bytes + MASK_PAYLOAD_BYTES - 1u64) / MASK_PAYLOAD_BYTES
+    out.projected_rows + rows <= PROJECTED_ROW_CAP
+}
+
+pub fn kept_bytes(out: BatchFrame) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..out.masks.len() { total += out.masks[i].mask.capacity_bytes() }
+    for i in 0u64..out.stores.len() { total += out.stores[i].mask.capacity_bytes() }
+    total
+}
+
+pub fn trim_kept(mut out: BatchFrame, keep_mask: Option<u64>, keep_store: Option<u64>) {
+    while kept_bytes(out) > MASK_KEPT_CAP {
+        let mask_v: Option<u64> = .None
+        let mask_used: u64 = std.u64.MAX
+        for i in 0u64..out.masks.len() {
+            if keep_mask is .Some(km) && km == i { continue }
+            if out.masks[i].mask.capacity_bytes() == 0u64 { continue }
+            if out.masks[i].used < mask_used {
+                mask_used = out.masks[i].used
+                mask_v = .Some(i)
+            }
+        }
+        let store_v: Option<u64> = .None
+        let store_used: u64 = std.u64.MAX
+        for i in 0u64..out.stores.len() {
+            if keep_store is .Some(ks) && ks == i { continue }
+            if out.stores[i].mask.capacity_bytes() == 0u64 { continue }
+            if out.stores[i].used < store_used {
+                store_used = out.stores[i].used
+                store_v = .Some(i)
+            }
+        }
+        if mask_v is .Some(mi) && (store_v.is_none() || mask_used <= store_used) {
+            out.masks[mi].mask.clear_release()
+            out.masks[mi].used = 0u64
+            out.masks[mi].copied = 0u64
+            out.masks[mi].payload = 0u64
+            out.masks[mi].dense = false
+            out.masks[mi].first = 0u32
+        } else if store_v is .Some(si) {
+            out.stores[si].mask.clear_release()
+            out.stores[si].used = 0u64
+        } else {
+            break
+        }
+    }
+}
+
+fn find_mask_slot(out: BatchFrame, chain: [GeomShape], a: [u32; 4], samples: u32) -> Option<u64> {
+    for i in 0u64..out.masks.len() {
+        if out.masks[i].mask.matches(chain, a, 1.0f64, samples) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn victim_mask_slot(out: BatchFrame) -> u64 {
+    let best: u64 = 0u64
+    for i in 0u64..out.masks.len() {
+        if !out.masks[i].mask.valid { return i }
+        if out.masks[i].used < out.masks[best].used { best = i }
+    }
+    best
+}
+
+@overflow(wrap)
+fn pack_f32_le(bytes: [u8], off: u64) -> f32 {
+    let b0 = if off < bytes.len() { bytes[off].to_u32() } else { 0u32 }
+    let b1 = if off + 1u64 < bytes.len() { bytes[off + 1u64].to_u32() } else { 0u32 }
+    let b2 = if off + 2u64 < bytes.len() { bytes[off + 2u64].to_u32() } else { 0u32 }
+    let b3 = if off + 3u64 < bytes.len() { bytes[off + 3u64].to_u32() } else { 0u32 }
+    std.f32.from_bits(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+fn read_mask_byte(m: ClipMask, dense: bool, idx: u64) -> u8 {
+    if dense {
+        let w = m.area[2].to_u64()
+        if w == 0u64 { return 0u8 }
+        return m.at((idx % w).to_u32(), (idx / w).to_u32())
+    }
+    let codes_bytes = m.codes.len() * 4u64
+    if idx < codes_bytes {
+        let word = m.codes[idx / 4u64]
+        let shift = ((idx % 4u64) * 8u64).to_u32()
+        ((word >> shift) & 0xFFu32).to_u8()
+    } else {
+        let pi = idx - codes_bytes
+        if pi < m.partial.len() { m.partial[pi] } else { 0u8 }
+    }
+}
+
+fn copy_mask_slot(mut out: BatchFrame, slot_idx: u64) -> MaskRef fails { BatchError } {
+    out.masks[slot_idx].used = out.mask_serial
+    if out.masks[slot_idx].copied != out.mask_serial {
+        let payload = out.masks[slot_idx].payload
+        let rows = (payload + MASK_PAYLOAD_BYTES - 1u64) / MASK_PAYLOAD_BYTES
+        if out.projected_rows + rows > PROJECTED_ROW_CAP {
+            fail .Limit
+        }
+        let first = (out.instances.len() + 1u64).to_u32()
+        let dense = out.masks[slot_idx].dense
+        let buf: [u8; 48] = [0u8; 48]
+        for ri in 0u64..rows {
+            let start = ri * MASK_PAYLOAD_BYTES
+            let n = std.num.min(MASK_PAYLOAD_BYTES, payload - start)
+            for k in 0u64..MASK_PAYLOAD_BYTES {
+                buf[k] = if k < n { read_mask_byte(out.masks[slot_idx].mask, dense, start + k) } else { 0u8 }
+            }
+            out.instances.push(zrowui_vulkan_gen.Instance {
+                rect: [pack_f32_le(buf, 0u64), pack_f32_le(buf, 4u64), pack_f32_le(buf, 8u64), pack_f32_le(buf, 12u64)]
+                radii: [pack_f32_le(buf, 16u64), pack_f32_le(buf, 20u64), pack_f32_le(buf, 24u64), pack_f32_le(buf, 28u64)]
+                color: [pack_f32_le(buf, 32u64), pack_f32_le(buf, 36u64), pack_f32_le(buf, 40u64), pack_f32_le(buf, 44u64)]
+                kind: zrowui_vulkan_gen.KIND_EXT.to_f32()
+                extra: 0.0f32
+                border: 0u32
+                clip: 0u32
+            })
+        }
+        out.projected_rows += rows
+        out.mask_rows += rows
+        out.masks[slot_idx].first = first
+        out.masks[slot_idx].copied = out.mask_serial
+    }
+    out.mask_first = out.masks[slot_idx].first
+    MaskRef {
+        first: out.masks[slot_idx].first
+        area: out.masks[slot_idx].mask.area
+        skip: false
+        sparse: !out.masks[slot_idx].dense
+        analytic: false
+        count: 0u64
+        held: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+fn build_mask_slot(mut out: BatchFrame, chain: [GeomShape], a: [u32; 4], samples: u32, keep_store: Option<u64>) -> Option<MaskRef> fails { BatchError } {
+    let i = victim_mask_slot(out)
+    let work = out.masks[i].mask.build_sampled(chain, a, 1.0f64, samples, budget_left(out)) catch {
+        GeomError.Budget => return .None
+        GeomError.InvalidGeometry => fail .InvalidGeometry
+        GeomError.Limit => fail .Limit
+    }
+    out.mask_work += work
+    let form = form_of_mask(a, MaskCost { blocks: out.masks[i].mask.codes.len(), partials: out.masks[i].mask.partial_count() })
+    out.masks[i].dense = form.dense
+    out.masks[i].payload = form.bytes
+    out.masks[i].copied = 0u64
+    let r = copy_mask_slot(mut out, i)?
+    trim_kept(mut out, .Some(i), keep_store)
+    .Some(r)
+}
+
+fn degraded_mask(mut out: BatchFrame, chain: [GeomShape], a: [u32; 4], keep_store: Option<u64>) -> MaskRef fails { BatchError } {
+    let samples = EXACT_SAMPLES / 2u32
+    while true {
+        if find_mask_slot(out, chain, a, samples) is .Some(i) {
+            out.mask_degraded += 1u64
+            return copy_mask_slot(mut out, i)?
+        }
+        if mask_sampled_work(chain, a, 1.0f64, samples) <= budget_left(out) {
+            if build_mask_slot(mut out, chain, a, samples, keep_store)? is .Some(r) {
+                out.mask_degraded += 1u64
+                return r
+            }
+        }
+        if samples == 1u32 {
+            fail .Limit
+        }
+        samples /= 2u32
+    }
+    fail .Limit
+}
+
+fn store_slot_of(mut out: BatchFrame, chain: [GeomShape], area: [u32; 4]) -> u64 fails { BatchError } {
+    for i in 0u64..out.stores.len() {
+        if out.stores[i].mask.matches(chain, area, 1.0f64, EXACT_SAMPLES) {
+            out.stores[i].used = out.mask_serial
+            return i
+        }
+    }
+    let best: u64 = 0u64
+    for i in 0u64..out.stores.len() {
+        if !out.stores[i].mask.valid {
+            best = i
+            break
+        }
+        if out.stores[i].used < out.stores[best].used {
+            best = i
+        }
+    }
+    out.stores[best].mask.init_store(chain, area, 1.0f64) catch {
+        GeomError.InvalidGeometry => fail .InvalidGeometry
+        GeomError.Limit => fail .Limit
+        GeomError.Budget => fail .Limit
+    }
+    out.stores[best].used = out.mask_serial
+    trim_kept(mut out, .None, .Some(best))
+    best
+}
+
+fn footprint_mask(mut out: BatchFrame, chain: [GeomShape], store: Scissor, tile: Scissor) -> MaskRef fails { BatchError } {
+    let a = pixel_rect(tile)
+    if find_mask_slot(out, chain, a, EXACT_SAMPLES) is .Some(i) {
+        return copy_mask_slot(mut out, i)?
+    }
+    let form = form_of_mask(a, block_cost(chain, a, 1.0f64))
+    if form.bytes > CPU_MASK_CAP || !rows_fit(out, form.bytes) {
+        fail .Limit
+    }
+    if !store_fits(store) {
+        if mask_sampled_work(chain, a, 1.0f64, EXACT_SAMPLES) <= budget_left(out) {
+            if build_mask_slot(mut out, chain, a, EXACT_SAMPLES, .None)? is .Some(r) {
+                return r
+            }
+        }
+        return degraded_mask(mut out, chain, a, .None)?
+    }
+    let si = store_slot_of(mut out, chain, pixel_rect(store))?
+    if out.stores[si].mask.unknown_work(a) > budget_left(out) {
+        return degraded_mask(mut out, chain, a, .Some(si))?
+    }
+    let taken = out.stores[si].mask.fill_unknown(a, budget_left(out)) catch {
+        GeomError.Budget => {
+            trim_kept(mut out, .None, .Some(si))
+            return degraded_mask(mut out, chain, a, .Some(si))?
+        }
+        GeomError.InvalidGeometry => fail .InvalidGeometry
+        GeomError.Limit => fail .Limit
+    }
+    out.mask_work += taken
+    trim_kept(mut out, .None, .Some(si))
+    let mi = victim_mask_slot(out)
+    let src_copy = ClipMask.new()
+    src_copy.assemble(out.stores[si].mask, a) catch {
+        GeomError.InvalidGeometry => fail .InvalidGeometry
+        GeomError.Limit => fail .Limit
+        GeomError.Budget => fail .Limit
+    }
+    out.masks[mi].mask = src_copy
+    let aform = form_of_mask(a, MaskCost { blocks: out.masks[mi].mask.codes.len(), partials: out.masks[mi].mask.partial_count() })
+    out.masks[mi].dense = aform.dense
+    out.masks[mi].payload = aform.bytes
+    out.masks[mi].copied = 0u64
+    let ref = copy_mask_slot(mut out, mi)?
+    trim_kept(mut out, .Some(mi), .Some(si))
+    ref
+}
+
+fn whole_mask(mut out: BatchFrame, chain: [GeomShape], whole: Scissor) -> Option<MaskRef> fails { BatchError } {
+    let a = pixel_rect(whole)
+    if find_mask_slot(out, chain, a, EXACT_SAMPLES) is .Some(i) {
+        return .Some(copy_mask_slot(mut out, i)?)
+    }
+    let bytes = a[2].to_u64() * a[3].to_u64()
+    let bound = bytes * chain.len() * (EXACT_SAMPLES * EXACT_SAMPLES).to_u64()
+    if bound > budget_left(out) { return .None }
+    let form = form_of_mask(a, block_cost(chain, a, 1.0f64))
+    if form.bytes > CPU_MASK_CAP || !rows_fit(out, form.bytes) { return .None }
+    build_mask_slot(mut out, chain, a, EXACT_SAMPLES, .None)?
+}
+
+fn holds_with_margin(chain: [GeomShape], b: Scissor) -> bool {
+    if b.x1 - b.x0 < 1i64 || b.y1 - b.y0 < 1i64 { return false }
+    let margin = [(b.x0 - 1i64).to_f64(), (b.y0 - 1i64).to_f64(), (b.x1 + 1i64).to_f64(), (b.y1 + 1i64).to_f64()]
+    for i in 0u64..chain.len() {
+        if cover_box(chain[i], margin) != .Inside { return false }
+    }
+    true
+}
+
+pub fn held_rect(chain: [GeomShape], whole: Scissor) -> Scissor {
+    let top = std.num.min(whole.x1 - whole.x0, whole.y1 - whole.y0) / 2i64 - 1i64
+    if top < 0i64 || !holds_with_margin(chain, scissor_box(whole.x0 + top, whole.y0 + top, whole.x1 - top, whole.y1 - top)) {
+        return NO_SCISSOR
+    }
+    let lo: i64 = 0i64
+    let hi = top
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2i64
+        if holds_with_margin(chain, scissor_box(whole.x0 + mid, whole.y0 + mid, whole.x1 - mid, whole.y1 - mid)) {
+            hi = mid
+        } else {
+            lo = mid + 1i64
+        }
+    }
+    scissor_box(whole.x0 + lo, whole.y0 + lo, whole.x1 - lo, whole.y1 - lo)
+}
+
+@derive(Copy, Show)
+pub struct ShapeSkip {
+    pub held: [f32; 4]
+    pub reach: f32
+}
+
+pub fn shape_skip(s: GeomShape) -> Option<ShapeSkip> {
+    let inv = s.inverse.v
+    let fwd = s.world.v
+    if inv[6] != 0.0f64 || inv[7] != 0.0f64 || fwd[6] != 0.0f64 || fwd[7] != 0.0f64 || !(inv[8] > 0.0f64) || !(fwd[8] > 0.0f64) {
+        return .None
+    }
+    let j00 = inv[0] / inv[8]
+    let j01 = inv[1] / inv[8]
+    let j10 = inv[3] / inv[8]
+    let j11 = inv[4] / inv[8]
+    let fp = std.f64.max(abs_f64_b(j00) + abs_f64_b(j01), abs_f64_b(j10) + abs_f64_b(j11))
+    let frob = j00 * j00 + j01 * j01 + j10 * j10 + j11 * j11
+    let det = j00 * j11 - j01 * j10
+    let sigma = std.f64.sqrt(0.5f64 * (frob + std.f64.sqrt(std.f64.max(frob * frob - 4.0f64 * det * det, 0.0f64))))
+    let half = 0.5f64 * std.f64.max(sigma, fp)
+    let margin = if s.continuous { 3.0f64 * fp } else { half * (1.0f64 + 1.0f64 / 16.0f64) }
+    let reach = if s.continuous { 2.0f64 * fp } else { half }
+    let creach = 0.0f64
+    for i in 0u64..4u64 {
+        let cr = if s.continuous { CONT_EXTENT_F64 * s.radii[i] } else { s.radii[i] }
+        creach = std.f64.max(creach, cr)
+    }
+    let x0 = s.rect.x
+    let y0 = s.rect.y
+    let x1 = s.rect.x + s.rect.w
+    let y1 = s.rect.y + s.rect.h
+    let horiz = [x0 + margin, y0 + creach + margin, x1 - margin, y1 - creach - margin]
+    let vert = [x0 + creach + margin, y0 + margin, x1 - creach - margin, y1 - margin]
+    let hw = if horiz[2] > horiz[0] && horiz[3] > horiz[1] { (horiz[2] - horiz[0]) * (horiz[3] - horiz[1]) } else { 0.0f64 }
+    let vw = if vert[2] > vert[0] && vert[3] > vert[1] { (vert[2] - vert[0]) * (vert[3] - vert[1]) } else { 0.0f64 }
+    let best = if hw >= vw { horiz } else { vert }
+    let held = if std.f64.max(hw, vw) == 0.0f64 {
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    } else {
+        [best[0].to_f32(), best[1].to_f32(), best[2].to_f32(), best[3].to_f32()]
+    }
+    .Some(ShapeSkip { held: held, reach: reach.to_f32() })
+}
+
+fn finite32_val(x: f64) -> bool {
+    abs_f64_b(x) <= std.f32.MAX.to_f64()
+}
+
+fn rows_finite(s: GeomShape) -> bool {
+    if !finite32_val(s.rect.x) || !finite32_val(s.rect.y) || !finite32_val(s.rect.w) || !finite32_val(s.rect.h) {
+        return false
+    }
+    for i in 0u64..4u64 {
+        if !finite32_val(s.radii[i]) { return false }
+    }
+    for i in 0u64..9u64 {
+        if !finite32_val(s.inverse.v[i]) || !finite32_val(s.world.v[i]) { return false }
+    }
+    true
+}
+
+fn analytic_chain(mut out: BatchFrame, chain: [GeomShape], whole: Scissor) -> MaskRef fails { BatchError } {
+    let memo = out.analytic_serial == out.mask_serial && out.analytic_gen == out.chain_gen && out.analytic_count == chain.len()
+    if !memo {
+        for i in 0u64..chain.len() {
+            if !rows_finite(chain[i]) { fail .InvalidGeometry }
+        }
+        let held = held_rect(chain, whole)
+        out.analytic_held = if held.empty() || !out.analytic_skip {
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        } else {
+            [held.x0.to_f32(), held.y0.to_f32(), held.x1.to_f32(), held.y1.to_f32()]
+        }
+        let need = ROWS_PER_SHAPE * chain.len()
+        if out.projected_rows + need > PROJECTED_ROW_CAP { fail .Limit }
+        out.analytic_first = (out.instances.len() + 1u64).to_u32()
+        let kind_ext = zrowui_vulkan_gen.KIND_EXT.to_f32()
+        for i in 0u64..chain.len() {
+            let s = chain[i]
+            let inv = s.inverse.v
+            let fwd = s.world.v
+            let sk_opt: Option<ShapeSkip> = if out.analytic_skip { shape_skip(s) } else { .None }
+            let z = inv[8]
+            let has_sk = sk_opt.is_some()
+            let sk_held = if sk_opt is .Some(k) { k.held } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+            let sk_reach = if sk_opt is .Some(k) { std.f32.to_bits(k.reach) } else { 0u32 }
+            let map = if has_sk {
+                [(inv[0] / z).to_f32(), (inv[1] / z).to_f32(), (inv[2] / z).to_f32(), (inv[3] / z).to_f32()]
+            } else {
+                [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            }
+            out.instances.push(zrowui_vulkan_gen.Instance {
+                rect: [s.rect.x.to_f32(), s.rect.y.to_f32(), s.rect.w.to_f32(), s.rect.h.to_f32()]
+                radii: sk_held
+                color: map
+                kind: kind_ext
+                extra: if has_sk { (inv[4] / z).to_f32() } else { 0.0f32 }
+                border: if has_sk { std.f32.to_bits((inv[5] / z).to_f32()) } else { 0u32 }
+                clip: sk_reach
+            })
+            let r = signed_radii([s.radii[0].to_f32(), s.radii[1].to_f32(), s.radii[2].to_f32(), s.radii[3].to_f32()], s.continuous)
+            out.instances.push(zrowui_vulkan_gen.Instance {
+                rect: [s.rect.x.to_f32(), s.rect.y.to_f32(), s.rect.w.to_f32(), s.rect.h.to_f32()]
+                radii: r
+                color: [inv[0].to_f32(), inv[1].to_f32(), inv[2].to_f32(), inv[3].to_f32()]
+                kind: kind_ext
+                extra: inv[4].to_f32()
+                border: 0u32
+                clip: 0u32
+            })
+            out.instances.push(zrowui_vulkan_gen.Instance {
+                rect: [inv[5].to_f32(), inv[6].to_f32(), inv[7].to_f32(), inv[8].to_f32()]
+                radii: [fwd[6].to_f32(), fwd[7].to_f32(), fwd[8].to_f32(), 0.0f32]
+                color: s.shared_edge
+                kind: kind_ext
+                extra: 0.0f32
+                border: 0u32
+                clip: 0u32
+            })
+        }
+        out.projected_rows += need
+        out.analytic_serial = out.mask_serial
+        out.analytic_gen = out.chain_gen
+        out.analytic_count = chain.len()
+    }
+    MaskRef {
+        first: out.analytic_first
+        area: [0u32, 0u32, 0u32, 0u32]
+        skip: false
+        sparse: false
+        analytic: true
+        count: chain.len()
+        held: out.analytic_held
+    }
+}
+
+fn prepare_coverage(w: u32, h: u32, mut out: BatchFrame, chain: [GeomShape], fp: Scissor) -> MaskRef fails { BatchError } {
+    if chain.len() == 0u64 {
+        return MaskRef { first: 0u32, area: [0u32; 4], skip: false, sparse: false, analytic: false, count: 0u64, held: [0.0f32; 4] }
+    }
+    let hull = sample_box(fp.x0.to_f64(), fp.y0.to_f64(), fp.x1.to_f64(), fp.y1.to_f64(), 1.0f64)
+    let partial = false
+    for i in 0u64..chain.len() {
+        match cover_box(chain[i], hull) {
+            .Outside => return MaskRef { first: 0u32, area: [0u32; 4], skip: true, sparse: false, analytic: false, count: 0u64, held: [0.0f32; 4] }
+            .Inside => {}
+            .Partial => partial = true
+        }
+    }
+    if !partial {
+        return MaskRef { first: 0u32, area: [0u32; 4], skip: false, sparse: false, analytic: false, count: 0u64, held: [0.0f32; 4] }
+    }
+    let whole = chain_area(w, h, chain)?
+    if whole.empty() {
+        return MaskRef { first: 0u32, area: [0u32; 4], skip: true, sparse: false, analytic: false, count: 0u64, held: [0.0f32; 4] }
+    }
+    if chain.len() <= out.analytic_max {
+        return analytic_chain(mut out, chain, whole)?
+    }
+    if whole_mask(mut out, chain, whole)? is .Some(r) {
+        return r
+    }
+    let st = store_area(w, h, whole)
+    let tile_area = st.intersect(tiles_of(fp, w, h))
+    if tile_area.empty() {
+        return MaskRef { first: 0u32, area: [0u32; 4], skip: true, sparse: false, analytic: false, count: 0u64, held: [0.0f32; 4] }
+    }
+    footprint_mask(mut out, chain, st, tile_area)?
+}
+
+fn bitmap_clip_span(chain: [GeomShape]) -> [f32; 2] {
+    if chain.len() == 0u64 { return [0.0f32, 0.0f32] }
+    let left = std.f64.NEG_INFINITY
+    let right = std.f64.INFINITY
+    for i in 0u64..chain.len() {
+        let s = chain[i]
+        let m = s.world.v
+        if m[1] != 0.0f64 || m[3] != 0.0f64 || m[6] != 0.0f64 || m[7] != 0.0f64 || m[8] != 1.0f64 {
+            return [0.0f32, 0.0f32]
+        }
+        if s.radii[0] != 0.0f64 || s.radii[1] != 0.0f64 || s.radii[2] != 0.0f64 || s.radii[3] != 0.0f64 {
+            return [0.0f32, 0.0f32]
+        }
+        let a = s.rect.x * m[0] + m[2]
+        let b = a + s.rect.w * m[0]
+        left = std.f64.max(left, std.f64.min(a, b))
+        right = std.f64.min(right, std.f64.max(a, b))
+    }
+    if left >= right || left != std.f64.floor(left) || right != std.f64.floor(right) || !finite32_val(left) || !finite32_val(right) {
+        return [0.0f32, 0.0f32]
+    }
+    [left.to_f32(), right.to_f32()]
+}
+
+fn projected_draw(scene: BatchScene, mut out: BatchFrame, world: zrowui_core_anim.Mat, chain: [GeomShape], mut rows: [zrowui_vulkan_gen.Instance], pic: PicRef) fails { BatchError } {
+    let fringe = projected_fringe(rows[0], world)?
+    let b = projected_quad_with(rows[0], fringe, world, scene.w, scene.h)?
+    if b.w == 0.0f64 || b.h == 0.0f64 { return }
+    let fp = pixel_box(b)
+    let clip = prepare_coverage(scene.w, scene.h, mut out, chain, fp)?
+    if clip.skip { return }
+    let need = 2u64 + rows.len()
+    if out.projected_rows + need > PROJECTED_ROW_CAP { fail .Limit }
+    let descriptor = (out.instances.len() + 1u64).to_u32()
+    let v = world.v
+    let span = if rows[0].kind == zrowui_vulkan_gen.KIND_IMAGE.to_f32() && (rows[0].border & zrowui_vulkan_gen.IMAGE_CENTER_EDGES) != 0u32 {
+        bitmap_clip_span(chain)
+    } else {
+        [0.0f32, 0.0f32]
+    }
+    let kind_ext = zrowui_vulkan_gen.KIND_EXT.to_f32()
+    out.instances.push(zrowui_vulkan_gen.Instance {
+        rect: [v[0].to_f32(), v[1].to_f32(), v[2].to_f32(), v[3].to_f32()]
+        radii: [v[4].to_f32(), v[5].to_f32(), v[6].to_f32(), v[7].to_f32()]
+        color: [v[8].to_f32(), fringe, span[0], span[1]]
+        kind: kind_ext
+        extra: 0.0f32
+        border: 0u32
+        clip: 0u32
+    })
+    let a = clip.area
+    if clip.analytic {
+        out.instances.push(zrowui_vulkan_gen.Instance {
+            rect: [clip.count.to_f32(), 0.0f32, 0.0f32, 0.0f32]
+            radii: clip.held
+            color: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            kind: kind_ext
+            extra: 2.0f32
+            border: clip.first
+            clip: 0u32
+        })
+    } else {
+        out.instances.push(zrowui_vulkan_gen.Instance {
+            rect: [a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32()]
+            radii: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            color: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            kind: kind_ext
+            extra: if clip.sparse { 1.0f32 } else { 0.0f32 }
+            border: clip.first
+            clip: 0u32
+        })
+    }
+    rows[0].clip = (rows[0].clip & zrowui_vulkan_gen.EXT_FLAG) | zrowui_vulkan_gen.WORLD_FLAG | descriptor
+    let first = out.instances.len().to_u32()
+    for i in 0u64..rows.len() { out.instances.push(rows[i]) }
+    out.projected_rows += need
+    let batch_idx = out.batches.len().to_u32()
+    out.batches.push(Batch {
+        first: first
+        count: rows.len().to_u32()
+        x: fp.x0.to_u32()
+        y: fp.y0.to_u32()
+        w: (fp.x1 - fp.x0).to_u32()
+        h: (fp.y1 - fp.y0).to_u32()
+        class: 0u32
+        image: pic.img_ref
+        levels: pic.levels
+    })
+    if out.record_patch {
+        out.patch_ops.push(PatchOp {
+            op: out.cur_op
+            batch: batch_idx
+            inst_first: first
+            inst_count: rows.len().to_u32()
+            desc: descriptor - 1u32
+            cov: descriptor
+            ext: if (rows[0].clip & zrowui_vulkan_gen.EXT_FLAG) != 0u32 { first + 1u32 } else { NONE_U32 }
+            glyph_stride: 0u8
+            is_proj: true
+            clipped: chain.len() != 0u64
+        })
+    }
+}
+
+fn projected_glyph_batch(scene: BatchScene, op_list: OpList, mut out: BatchFrame, op: RenderOp, world: zrowui_core_anim.Mat, chain: [GeomShape], mut rows: [zrowui_vulkan_gen.Instance], glyphs: [PlacedGlyph], fp: Scissor, record_ok: bool) fails { BatchError } {
+    let clip = prepare_coverage(scene.w, scene.h, mut out, chain, fp)?
+    if clip.skip { return }
+    if out.projected_rows + 2u64 > PROJECTED_ROW_CAP { fail .Limit }
+    let descriptor = (out.instances.len() + 1u64).to_u32()
+    let v = world.v
+    let kind_ext = zrowui_vulkan_gen.KIND_EXT.to_f32()
+    out.instances.push(zrowui_vulkan_gen.Instance {
+        rect: [v[0].to_f32(), v[1].to_f32(), v[2].to_f32(), v[3].to_f32()]
+        radii: [v[4].to_f32(), v[5].to_f32(), v[6].to_f32(), v[7].to_f32()]
+        color: [v[8].to_f32(), 0.0f32, 0.0f32, 0.0f32]
+        kind: kind_ext
+        extra: 0.0f32
+        border: 0u32
+        clip: 0u32
+    })
+    let a = clip.area
+    if clip.analytic {
+        out.instances.push(zrowui_vulkan_gen.Instance {
+            rect: [clip.count.to_f32(), 0.0f32, 0.0f32, 0.0f32]
+            radii: clip.held
+            color: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            kind: kind_ext
+            extra: 2.0f32
+            border: clip.first
+            clip: 0u32
+        })
+    } else {
+        out.instances.push(zrowui_vulkan_gen.Instance {
+            rect: [a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32()]
+            radii: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            color: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            kind: kind_ext
+            extra: if clip.sparse { 1.0f32 } else { 0.0f32 }
+            border: clip.first
+            clip: 0u32
+        })
+    }
+    out.projected_rows += 2u64
+    let first = out.instances.len().to_u32()
+    let fxs = op_list.fx.view_of()
+    let stops = op_list.stops.view_of()
+    let all_drawn = true
+    for gi in 0u64..glyphs.len() {
+        let g = glyphs[gi]
+        if g.w == 0u16 || g.h == 0u16 { continue }
+        let b = projected_quad_with(glyph_instance(g, color_unit(op.color)), 0.0f32, world, scene.w, scene.h)?
+        if b.w == 0.0f64 || b.h == 0.0f64 {
+            all_drawn = false
+            continue
+        }
+        let n = glyph_rows(op, g, fxs, stops, mut rows)
+        rows[0].clip = (rows[0].clip & zrowui_vulkan_gen.EXT_FLAG) | zrowui_vulkan_gen.WORLD_FLAG | descriptor
+        if out.projected_rows + n > PROJECTED_ROW_CAP { fail .Limit }
+        for k in 0u64..n { out.instances.push(rows[k]) }
+        out.projected_rows += n
+    }
+    let count = out.instances.len().to_u32() - first
+    let batch_idx = out.batches.len().to_u32()
+    out.batches.push(Batch {
+        first: first
+        count: count
+        x: fp.x0.to_u32()
+        y: fp.y0.to_u32()
+        w: (fp.x1 - fp.x0).to_u32()
+        h: (fp.y1 - fp.y0).to_u32()
+        class: 0u32
+        image: 0u32
+        levels: 0u32
+    })
+    if out.record_patch && record_ok && all_drawn && count > 0u32 {
+        let f = fx_of(op, fxs)
+        if !glyph_shaded(f) && f.band[1] == 0.0f32 {
+            let o = eff_opacity(op.opacity)
+            let stride: u8 = if o != 1.0f32 { 2u8 } else { 1u8 }
+            out.patch_ops.push(PatchOp {
+                op: out.cur_op
+                batch: batch_idx
+                inst_first: first
+                inst_count: count
+                desc: descriptor - 1u32
+                cov: descriptor
+                ext: if stride == 2u8 { first + 1u32 } else { NONE_U32 }
+                glyph_stride: stride
+                is_proj: true
+                clipped: chain.len() != 0u64
+            })
+        }
+    }
+}
+
+pub fn effect_boundary(effects: [RenderEffect], mut out: BatchFrame, mut run: BatchRun, op_idx: u64) {
+    let boundary = false
+    for i in 0u64..effects.len() {
+        if effects[i].first.to_u64() == op_idx || effects[i].end.to_u64() == op_idx {
+            boundary = true
+            break
+        }
+    }
+    if !boundary { return }
+    if !out.batches.is_empty() {
+        batch_join_last(mut out, mut run)
+    }
+    run.has_open = false
+    run.fence = out.batches.len()
+    let bcount = out.batches.len().to_u32()
+    for i in 0u64..effects.len() {
+        if effects[i].first.to_u64() == op_idx { out.effects[i].first = bcount }
+        if effects[i].end.to_u64() == op_idx { out.effects[i].end = bcount }
+    }
+}
+
+pub fn begin_projected(scene: BatchScene, mut out: BatchFrame) fails { BatchError } {
+    out.mask_serial += 1u64
+    if !std.f64.is_finite(scene.scale) || scene.scale <= 0.0f64 {
+        fail .InvalidGeometry
+    }
+    if out.mask_device_scale != scene.scale {
+        for i in 0u64..out.masks.len() { out.masks[i].mask.valid = false }
+        for i in 0u64..out.stores.len() { out.stores[i].mask.valid = false }
+    }
+    out.mask_device_scale = scene.scale
+    for i in 0u64..out.stores.len() {
+        if zrowui_core_anim.sat_sub_u64(out.mask_serial, out.stores[i].used) > STORE_IDLE_FRAMES {
+            out.stores[i].mask.clear_release()
+            out.stores[i].used = 0u64
+        }
+    }
+}
+
+pub fn projected_op(scene: BatchScene, op_list: OpList, mut out: BatchFrame, mut run: BatchRun, op: RenderOp, chain: [GeomShape], mut rows: [zrowui_vulkan_gen.Instance]) fails { BatchError } {
+    if !draw_geometry_finite(op, fx_of(op, op_list.fx.view_of())) {
+        fail .InvalidGeometry
+    }
+    let closed = run.area == std.f32.INFINITY
+    if run.has_open || (!out.batches.is_empty() && !closed) {
+        batch_join_last(mut out, mut run)
+    }
+    run.has_open = false
+    run.join_small = false
+    run.area = std.f32.INFINITY
+    let world = gpu_world(op_list.transforms.view_of(), op)?
+    match op.kind {
+        .Fill => {
+            let n = scene_rows(scene.wide, op_list, op, mut rows)
+            if n != 0u64 { projected_draw(scene, mut out, world, chain, mut rows[0u64..n], PicRef { img_ref: 0u32, levels: 0u32 })? }
+        }
+        .Shadow => {
+            let n = scene_rows(scene.wide, op_list, op, mut rows)
+            if n != 0u64 { projected_draw(scene, mut out, world, chain, mut rows[0u64..n], PicRef { img_ref: 0u32, levels: 0u32 })? }
+        }
+        .Image => {
+            if op.first.to_u64() >= op_list.images.len() { fail .BadImageRange }
+            let n = image_rows(op, op_list.fx.view_of(), op_list.images[op.first.to_u64()], op_list.effects.view_of(), op_list.stops.view_of(), mut rows)
+            if n != 0u64 {
+                let lvl = fx_of(op, op_list.fx.view_of()).level.to_u32() + 1u32
+                projected_draw(scene, mut out, world, chain, mut rows[0u64..n], PicRef { img_ref: op.first + 1u32, levels: lvl })?
+            }
+        }
+        .Glyphs => {
+            let end = op.first.to_u64() + op.count.to_u64()
+            if end > op_list.glyphs.len() { fail .BadGlyphRange }
+            let glyphs = op_list.glyphs.view_of()[op.first.to_u64()..end]
+            let start: u64 = 0u64
+            let split_count: u32 = 0u32
+            let has_span = false
+            let span = NO_SCISSOR
+            for i in 0u64..glyphs.len() {
+                let g = glyphs[i]
+                if g.w == 0u16 || g.h == 0u16 { continue }
+                let b = projected_quad_with(glyph_instance(g, color_unit(op.color)), 0.0f32, world, scene.w, scene.h)?
+                if b.w == 0.0f64 || b.h == 0.0f64 { continue }
+                let fp = pixel_box(b)
+                if has_span {
+                    let u = scissor_box(std.num.min(span.x0, fp.x0), std.num.min(span.y0, fp.y0), std.num.max(span.x1, fp.x1), std.num.max(span.y1, fp.y1))
+                    if u.area() > GLYPH_BATCH_PIXELS && span.area() > 0i64 {
+                        projected_glyph_batch(scene, op_list, mut out, op, world, chain, mut rows, glyphs[start..i], span, false)?
+                        split_count += 1u32
+                        start = i
+                        span = fp
+                    } else {
+                        span = u
+                    }
+                } else {
+                    span = fp
+                    has_span = true
+                }
+            }
+            if has_span {
+                projected_glyph_batch(scene, op_list, mut out, op, world, chain, mut rows, glyphs[start..glyphs.len()], span, split_count == 0u32)?
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn ensure_chain_shapes(ops: [RenderOp], transforms: [zrowui_core_anim.Mat], chain_ops: [u64], mut chain: Vec<GeomShape>) fails { BatchError } {
+    while chain.len() < chain_ops.len() {
+        let idx = chain_ops[chain.len()]
+        let op = ops[idx]
+        let world = gpu_world(transforms, op)?
+        let r4 = [op.radii[0].to_f64(), op.radii[1].to_f64(), op.radii[2].to_f64(), op.radii[3].to_f64()]
+        let sh = geom_shape_init(rect64(op.rect), r4, op.continuous, world) catch {
+            GeomError.InvalidGeometry => fail .InvalidGeometry
+            GeomError.Limit => fail .Limit
+            GeomError.Budget => fail .Limit
+        }
+        chain.push(sh)
+    }
+}

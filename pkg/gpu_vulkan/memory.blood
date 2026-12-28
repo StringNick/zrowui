@@ -1,0 +1,459 @@
+// Vulkan device memory suballocator (ports zrowui gpu/vulkan/memory.zig).
+// Buffers and images never share a block, eliminating bufferImageGranularity constraints.
+namespace zrowui_gpu_vulkan
+
+pub const MEM_BLOCK_SIZE: u64 = 32u64 << 20u64
+pub const MEM_MIN_BLOCK_SIZE: u64 = 1u64 << 20u64
+pub const MEM_MAX_TYPES: u64 = 32u64
+pub const MEM_DEDICATED_BLOCK: u32 = 0xFFFF_FFFFu32
+
+@derive(Copy, Eq, Show)
+pub enum MemKind {
+    Buffer,
+    Image,
+}
+
+pub fn MemKind.idx(k: MemKind) -> u64 {
+    match k {
+        .Buffer => 0u64,
+        .Image => 1u64,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MemError {
+    OutOfMemory,
+    Resource,
+}
+
+@derive(Copy, Eq, Show)
+pub struct MemRange {
+    pub offset: u64
+    pub size: u64
+}
+
+/// Pure bit helpers (avoid relying on stdlib power-of-two helpers).
+pub fn is_power_of_two(x: u64) -> bool {
+    x != 0u64 && (x & (x - 1u64)) == 0u64
+}
+
+pub fn align_forward(val: u64, alignment: u64) -> u64 {
+    let mask = alignment - 1u64
+    (val + mask) & ~mask
+}
+
+pub fn ceil_power_of_two(x: u64) -> u64 {
+    if x <= 1u64 {
+        return 1u64
+    }
+    let p: u64 = 1u64
+    while p < x {
+        p = p << 1u64
+    }
+    p
+}
+
+/// Sorted, non-adjacent coalescing free-range list for one memory block.
+pub struct FreeList {
+    pub ranges: Vec<MemRange>
+    pub size: u64
+    pub free_bytes: u64
+}
+
+pub fn FreeList.new(size: u64) -> FreeList {
+    let ranges: Vec<MemRange> = [MemRange { offset: 0u64, size: size }]
+    FreeList { ranges: ranges, size: size, free_bytes: size }
+}
+
+pub fn FreeList.is_empty(f: FreeList) -> bool {
+    f.free_bytes == f.size
+}
+
+fn vec_remove_range(mut v: Vec<MemRange>, idx: u64) {
+    let n = v.len()
+    for i in idx..(n - 1u64) {
+        v[i] = v[i + 1u64]
+    }
+    let _drop = v.pop() catch { NotFound => MemRange { offset: 0u64, size: 0u64 } }
+}
+
+fn vec_insert_range(mut v: Vec<MemRange>, idx: u64, item: MemRange) {
+    let n = v.len()
+    v.push(item)
+    let i = n
+    while i > idx {
+        v[i] = v[i - 1u64]
+        i -= 1u64
+    }
+    v[idx] = item
+}
+
+/// First-fit allocation aligned to a power of two; alignment padding stays free.
+pub fn FreeList.alloc(mut f: FreeList, size: u64, alignment: u64) -> Option<u64> {
+    if size == 0u64 || !is_power_of_two(alignment) {
+        return .None
+    }
+    let n = f.ranges.len()
+    for i in 0u64..n {
+        let r = f.ranges[i]
+        let start = align_forward(r.offset, alignment)
+        if start < r.offset {
+            continue
+        }
+        let pad = start - r.offset
+        if pad > r.size || r.size - pad < size {
+            continue
+        }
+        let tail = r.size - pad - size
+        if pad == 0u64 && tail == 0u64 {
+            vec_remove_range(mut f.ranges, i)
+        } else if pad == 0u64 {
+            f.ranges[i] = MemRange { offset: start + size, size: tail }
+        } else if tail == 0u64 {
+            f.ranges[i] = MemRange { offset: r.offset, size: pad }
+        } else {
+            f.ranges[i] = MemRange { offset: r.offset, size: pad }
+            vec_insert_range(mut f.ranges, i + 1u64, MemRange { offset: start + size, size: tail })
+        }
+        f.free_bytes -= size
+        return .Some(start)
+    }
+    .None
+}
+
+/// Returns `[offset, offset + size)` to the free list, coalescing with adjacent neighbours.
+pub fn FreeList.free(mut f: FreeList, offset: u64, size: u64) {
+    let n = f.ranges.len()
+    let i: u64 = 0u64
+    while i < n && f.ranges[i].offset < offset {
+        i += 1u64
+    }
+    let joins_prev = i > 0u64 && f.ranges[i - 1u64].offset + f.ranges[i - 1u64].size == offset
+    let joins_next = i < n && offset + size == f.ranges[i].offset
+    if joins_prev && joins_next {
+        let prev = f.ranges[i - 1u64]
+        let next = f.ranges[i]
+        f.ranges[i - 1u64] = MemRange { offset: prev.offset, size: prev.size + size + next.size }
+        vec_remove_range(mut f.ranges, i)
+    } else if joins_prev {
+        let prev = f.ranges[i - 1u64]
+        f.ranges[i - 1u64] = MemRange { offset: prev.offset, size: prev.size + size }
+    } else if joins_next {
+        let next = f.ranges[i]
+        f.ranges[i] = MemRange { offset: offset, size: size + next.size }
+    } else {
+        vec_insert_range(mut f.ranges, i, MemRange { offset: offset, size: size })
+    }
+    f.free_bytes += size
+}
+
+@derive(Copy, Eq, Show)
+pub struct MemRequest {
+    pub size: u64
+    pub alignment: u64
+    pub type_index: u32
+    pub kind: MemKind
+    pub dedicated: bool
+    pub image: u64
+}
+
+pub fn wants_dedicated(r: MemRequest) -> bool {
+    r.dedicated || r.size > MEM_BLOCK_SIZE / 2u64
+}
+
+pub fn block_size_for(next: u64, request: u64) -> u64 {
+    let need = ceil_power_of_two(request)
+    let base = if next > need { next } else { need }
+    if base < MEM_BLOCK_SIZE { base } else { MEM_BLOCK_SIZE }
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct MemAllocation {
+    pub memory: u64
+    pub offset: u64
+    pub size: u64
+    pub block: u32
+}
+
+struct MemBlock {
+    memory: u64
+    type_index: u32
+    kind: MemKind
+    list: FreeList
+    live: bool
+    lost: u64
+}
+
+fn MemBlock.is_empty(b: MemBlock) -> bool {
+    b.list.free_bytes + b.lost == b.list.size
+}
+
+/// Pure backend trait for unit-testing `Suballocator` without a Vulkan device.
+pub trait MemoryBackend {
+    fn allocate(mut b: Self, type_index: u32, size: u64, image: u64) -> Option<u64>
+    fn release(mut b: Self, mem: u64)
+}
+
+pub struct Suballocator {
+    pub blocks: Vec<MemBlock>
+    pub next_size: [u64; 64] // 32 types * 2 kinds
+    pub lost_bytes: u64
+    pub allocations: u32
+    pub bytes: u64
+}
+
+pub fn Suballocator.new() -> Suballocator {
+    Suballocator {
+        blocks: [],
+        next_size: [MEM_BLOCK_SIZE; 64],
+        lost_bytes: 0u64,
+        allocations: 0u32,
+        bytes: 0u64,
+    }
+}
+
+fn Suballocator.live_blocks(s: Suballocator) -> u32 {
+    let n: u32 = 0u32
+    for b in s.blocks {
+        if b.live {
+            n += 1u32
+        }
+    }
+    n
+}
+
+fn Suballocator.next_slot(type_index: u32, kind: MemKind) -> u64 {
+    type_index.to_u64() * 2u64 + kind.idx()
+}
+
+fn Suballocator.add_block(mut s: Suballocator, mem: u64, size: u64, r: MemRequest) -> u32 {
+    let blk = MemBlock {
+        memory: mem,
+        type_index: r.type_index,
+        kind: r.kind,
+        list: FreeList.new(size),
+        live: true,
+        lost: 0u64,
+    }
+    for i in 0u64..s.blocks.len() {
+        if !s.blocks[i].live {
+            s.blocks[i] = blk
+            s.allocations += 1u32
+            s.bytes += size
+            return i.to_u32()
+        }
+    }
+    let idx = s.blocks.len().to_u32()
+    s.blocks.push(blk)
+    s.allocations += 1u32
+    s.bytes += size
+    idx
+}
+
+pub fn Suballocator.alloc_with<B: MemoryBackend>(mut s: Suballocator, mut backend: B, r: MemRequest) -> MemAllocation fails { MemError } {
+    if r.type_index.to_u64() >= MEM_MAX_TYPES || r.size == 0u64 {
+        fail .Resource
+    }
+    let alignment = if r.alignment > 1u64 { r.alignment } else { 1u64 }
+    if !is_power_of_two(alignment) {
+        fail .Resource
+    }
+    if wants_dedicated(r) {
+        let .Some(m) = MemoryBackend.allocate(mut backend, r.type_index, r.size, r.image) else {
+            fail .Resource
+        }
+        s.allocations += 1u32
+        s.bytes += r.size
+        return MemAllocation { memory: m, offset: 0u64, size: r.size, block: MEM_DEDICATED_BLOCK }
+    }
+    for i in 0u64..s.blocks.len() {
+        if !s.blocks[i].live || s.blocks[i].type_index != r.type_index || s.blocks[i].kind != r.kind {
+            continue
+        }
+        let off = s.blocks[i].list.alloc(r.size, alignment)
+        if off is .Some(o) {
+            return MemAllocation { memory: s.blocks[i].memory, offset: o, size: r.size, block: i.to_u32() }
+        }
+    }
+    let ns_idx = Suballocator.next_slot(r.type_index, r.kind)
+    let size = block_size_for(s.next_size[ns_idx], r.size)
+    loop {
+        let got = MemoryBackend.allocate(mut backend, r.type_index, size, 0u64)
+        if got is .Some(m) {
+            let doubled = size * 2u64
+            s.next_size[ns_idx] = if doubled < MEM_BLOCK_SIZE { doubled } else { MEM_BLOCK_SIZE }
+            let bi = s.add_block(m, size, r)
+            let off = s.blocks[bi.to_u64()].list.alloc(r.size, alignment)
+            let .Some(o) = off else { fail .Resource }
+            return MemAllocation { memory: m, offset: o, size: r.size, block: bi }
+        }
+        let half = size / 2u64
+        if half < MEM_MIN_BLOCK_SIZE || half < r.size {
+            break
+        }
+        size = half
+        s.next_size[ns_idx] = half
+    }
+    let .Some(m) = MemoryBackend.allocate(mut backend, r.type_index, r.size, r.image) else {
+        fail .Resource
+    }
+    s.allocations += 1u32
+    s.bytes += r.size
+    MemAllocation { memory: m, offset: 0u64, size: r.size, block: MEM_DEDICATED_BLOCK }
+}
+
+pub fn Suballocator.free_with<B: MemoryBackend>(mut s: Suballocator, mut backend: B, a: MemAllocation) {
+    if a.block == MEM_DEDICATED_BLOCK {
+        MemoryBackend.release(mut backend, a.memory)
+        s.allocations -= 1u32
+        s.bytes -= a.size
+        return
+    }
+    let idx = a.block.to_u64()
+    s.blocks[idx].list.free(a.offset, a.size)
+    if !s.blocks[idx].is_empty() {
+        return
+    }
+    let b_type = s.blocks[idx].type_index
+    let b_kind = s.blocks[idx].kind
+    let siblings: u32 = 0u32
+    for o in s.blocks {
+        if o.live && o.type_index == b_type && o.kind == b_kind {
+            siblings += 1u32
+        }
+    }
+    if siblings <= 1u32 {
+        return
+    }
+    let mem = s.blocks[idx].memory
+    let bsz = s.blocks[idx].list.size
+    MemoryBackend.release(mut backend, mem)
+    s.allocations -= 1u32
+    s.bytes -= bsz
+    s.blocks[idx].list = FreeList { ranges: [], size: 0u64, free_bytes: 0u64 }
+    s.blocks[idx].live = false
+}
+
+/// Releases every live block. Returns true iff the caller freed every allocation first.
+pub fn Suballocator.deinit_with<B: MemoryBackend>(mut s: Suballocator, mut backend: B) -> bool {
+    let clean = s.allocations == s.live_blocks()
+    for i in 0u64..s.blocks.len() {
+        if !s.blocks[i].live {
+            continue
+        }
+        if !s.blocks[i].is_empty() {
+            clean = false
+        }
+        MemoryBackend.release(mut backend, s.blocks[i].memory)
+        s.blocks[i].live = false
+    }
+    s.blocks.clear()
+    s.allocations = 0u32
+    s.bytes = 0u64
+    clean
+}
+
+/// Direct Vulkan device-memory allocation helpers (used by `Core` over `VkDlBridgeC`).
+pub fn Suballocator.alloc_vk(mut s: Suballocator, dev: u64, r: MemRequest) -> MemAllocation needs { VkDlBridgeC } fails { MemError } {
+    if r.type_index.to_u64() >= MEM_MAX_TYPES || r.size == 0u64 {
+        fail .Resource
+    }
+    let alignment = if r.alignment > 1u64 { r.alignment } else { 1u64 }
+    if !is_power_of_two(alignment) {
+        fail .Resource
+    }
+    if wants_dedicated(r) {
+        let m: u64 = 0u64
+        if VkDlBridgeC.mem_alloc_image(dev, r.type_index, r.size, r.image, mut m) != 0i32 {
+            fail .Resource
+        }
+        s.allocations += 1u32
+        s.bytes += r.size
+        return MemAllocation { memory: m, offset: 0u64, size: r.size, block: MEM_DEDICATED_BLOCK }
+    }
+    for i in 0u64..s.blocks.len() {
+        if !s.blocks[i].live || s.blocks[i].type_index != r.type_index || s.blocks[i].kind != r.kind {
+            continue
+        }
+        let off = s.blocks[i].list.alloc(r.size, alignment)
+        if off is .Some(o) {
+            return MemAllocation { memory: s.blocks[i].memory, offset: o, size: r.size, block: i.to_u32() }
+        }
+    }
+    let ns_idx = Suballocator.next_slot(r.type_index, r.kind)
+    let size = block_size_for(s.next_size[ns_idx], r.size)
+    loop {
+        let m: u64 = 0u64
+        if VkDlBridgeC.mem_alloc_image(dev, r.type_index, size, 0u64, mut m) == 0i32 {
+            let doubled = size * 2u64
+            s.next_size[ns_idx] = if doubled < MEM_BLOCK_SIZE { doubled } else { MEM_BLOCK_SIZE }
+            let bi = s.add_block(m, size, r)
+            let off = s.blocks[bi.to_u64()].list.alloc(r.size, alignment)
+            let .Some(o) = off else { fail .Resource }
+            return MemAllocation { memory: m, offset: o, size: r.size, block: bi }
+        }
+        let half = size / 2u64
+        if half < MEM_MIN_BLOCK_SIZE || half < r.size {
+            break
+        }
+        size = half
+        s.next_size[ns_idx] = half
+    }
+    let m: u64 = 0u64
+    if VkDlBridgeC.mem_alloc_image(dev, r.type_index, r.size, r.image, mut m) != 0i32 {
+        fail .Resource
+    }
+    s.allocations += 1u32
+    s.bytes += r.size
+    MemAllocation { memory: m, offset: 0u64, size: r.size, block: MEM_DEDICATED_BLOCK }
+}
+
+pub fn Suballocator.free_vk(mut s: Suballocator, dev: u64, a: MemAllocation) needs { VkDlBridgeC } {
+    if a.block == MEM_DEDICATED_BLOCK {
+        VkDlBridgeC.mem_free(dev, a.memory)
+        s.allocations -= 1u32
+        s.bytes -= a.size
+        return
+    }
+    let idx = a.block.to_u64()
+    s.blocks[idx].list.free(a.offset, a.size)
+    if !s.blocks[idx].is_empty() {
+        return
+    }
+    let b_type = s.blocks[idx].type_index
+    let b_kind = s.blocks[idx].kind
+    let siblings: u32 = 0u32
+    for o in s.blocks {
+        if o.live && o.type_index == b_type && o.kind == b_kind {
+            siblings += 1u32
+        }
+    }
+    if siblings <= 1u32 {
+        return
+    }
+    let mem = s.blocks[idx].memory
+    let bsz = s.blocks[idx].list.size
+    VkDlBridgeC.mem_free(dev, mem)
+    s.allocations -= 1u32
+    s.bytes -= bsz
+    s.blocks[idx].list = FreeList { ranges: [], size: 0u64, free_bytes: 0u64 }
+    s.blocks[idx].live = false
+}
+
+pub fn Suballocator.deinit_vk(mut s: Suballocator, dev: u64) -> bool needs { VkDlBridgeC } {
+    let clean = s.allocations == s.live_blocks()
+    for i in 0u64..s.blocks.len() {
+        if !s.blocks[i].live {
+            continue
+        }
+        if !s.blocks[i].is_empty() {
+            clean = false
+        }
+        VkDlBridgeC.mem_free(dev, s.blocks[i].memory)
+        s.blocks[i].live = false
+    }
+    s.blocks.clear()
+    s.allocations = 0u32
+    s.bytes = 0u64
+    clean
+}

@@ -1,0 +1,304 @@
+// Colour stage & ICC tests: sRGB table, Display P3, grey vs RGB mismatch, curves, 16-bit
+// near-black precision, PNG chunk rules, JPEG APP2 multi-segment assembly, WebP ICCP flag,
+// zlib inflation + Adler-32 trailer validation, and all 45 real colour/manifest.txt fixtures.
+namespace zrowui_image.tests
+
+priv fn c_read_fix(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("pkg/image/fixtures/colour/$name")?
+}
+
+priv fn c_push_u32_be(mut dst: Vec<u8>, v: u32) {
+    dst.push(((v >> 24u32) & 0xffu32).to_u8())
+    dst.push(((v >> 16u32) & 0xffu32).to_u8())
+    dst.push(((v >> 8u32) & 0xffu32).to_u8())
+    dst.push((v & 0xffu32).to_u8())
+}
+
+priv fn c_push_chunk(mut dst: Vec<u8>, tag: [u8], body: [u8]) {
+    c_push_u32_be(mut dst, body.len().to_u32())
+    let crc_start = dst.len()
+    dst.push_bytes(tag)
+    dst.push_bytes(body)
+    let crc = std.hash.crc32(dst.view_of()[crc_start..dst.len()])
+    c_push_u32_be(mut dst, crc)
+}
+
+priv fn c_q15(v: f64) -> i32 {
+    std.f64.round(v * 65536.0).to_i32()
+}
+
+priv fn c_make_rgb_profile(col: zrowui_image.Matrix3, gamma_u8f8: u16, grey: bool) -> Vec<u8> {
+    let p: Vec<u8> = Vec.filled(280u64, 0u8)
+    let v = p.view_of_mut()
+    let tags: u32 = 6u32
+    let base: u64 = 132u64 + 12u64 * tags.to_u64()
+    std.bytes.store_u32_be_slice(mut v, 0u64, 280u32)
+    std.bytes.store_u32_be_slice(mut v, 8u64, 0x04300000u32)
+    let _ = std.slice.copy_bytes(mut v[12u64..16u64], b"mntr")
+    let sp = if grey { b"GRAY" } else { b"RGB " }
+    let _ = std.slice.copy_bytes(mut v[16u64..20u64], sp)
+    let _ = std.slice.copy_bytes(mut v[20u64..24u64], b"XYZ ")
+    let _ = std.slice.copy_bytes(mut v[36u64..40u64], b"acsp")
+    std.bytes.store_u32_be_slice(mut v, 128u64, tags)
+
+    let xyz_tags = [b"rXYZ", b"gXYZ", b"bXYZ"]
+    for j in 0u64..3u64 {
+        let off = base + 20u64 * j
+        let e = 132u64 + 12u64 * j
+        let _ = std.slice.copy_bytes(mut v[e..e + 4u64], xyz_tags[j])
+        std.bytes.store_u32_be_slice(mut v, e + 4u64, off.to_u32())
+        std.bytes.store_u32_be_slice(mut v, e + 8u64, 20u32)
+        let _ = std.slice.copy_bytes(mut v[off..off + 4u64], b"XYZ ")
+        for i in 0u64..3u64 {
+            let q = c_q15(col.m[i * 3u64 + j])
+            std.bytes.store_u32_be_slice(mut v, off + 8u64 + 4u64 * i, q.to_u32())
+        }
+    }
+    let curv = base + 60u64
+    let _ = std.slice.copy_bytes(mut v[curv..curv + 4u64], b"curv")
+    std.bytes.store_u32_be_slice(mut v, curv + 8u64, 1u32)
+    std.bytes.store_u16_be_slice(mut v, curv + 12u64, gamma_u8f8)
+    let trc_tags = if grey { [b"kTRC", b"gTRC", b"bTRC"] } else { [b"rTRC", b"gTRC", b"bTRC"] }
+    for k in 0u64..3u64 {
+        let e = 132u64 + 12u64 * (3u64 + k)
+        let _ = std.slice.copy_bytes(mut v[e..e + 4u64], trc_tags[k])
+        std.bytes.store_u32_be_slice(mut v, e + 4u64, curv.to_u32())
+        std.bytes.store_u32_be_slice(mut v, e + 8u64, 14u32)
+    }
+    move p
+}
+
+priv fn c_p3_colorants() -> zrowui_image.Matrix3 {
+    let prim: [f64; 6] = [0.680, 0.320, 0.265, 0.690, 0.150, 0.060]
+    let .Some(m) = zrowui_image.pcs_colorants(prim, 0.3127, 0.3290) else {
+        return zrowui_image.Matrix3 { m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
+    }
+    m
+}
+
+priv fn c_stem(name: str) -> str {
+    let dot = name.find(".") catch { NotFound { .. } => return name.clone() }
+    name[0u64..dot].clone()
+}
+
+priv fn c_premul(c: u8, a: u8) -> u8 {
+    ((c.to_u32() * a.to_u32() + 127u32) / 255u32).to_u8()
+}
+
+priv fn c_abs_i32(x: i32) -> i32 {
+    if x >= 0i32 { x } else { -x }
+}
+
+test "image icc: sRGB enc table monotonic and round-trips 0..255" {
+    let enc = zrowui_image.build_enc_table()
+    assert enc.len() == zrowui_image.ENC_LEN
+    assert enc[0] == 0u8 && enc[zrowui_image.ENC_LEN - 1u64] == 255u8
+    for i in 1u64..zrowui_image.ENC_LEN {
+        assert enc[i] >= enc[i - 1u64]
+    }
+    let denom = (zrowui_image.ENC_LEN - 1u64).to_f64()
+    for v in 0u64..256u64 {
+        let x = v.to_f64() / 255.0
+        let l = if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
+        assert enc[std.f64.round(l * denom).to_u64()] == v.to_u8()
+    }
+}
+
+test "image icc: Display P3 clips, premultiplies after convert, grey mismatch refused, sRGB identity" {
+    let p3 = c_make_rgb_profile(c_p3_colorants(), 0x0233u16, false)
+    let .Some(t) = zrowui_image.transform_from_profile(p3.view_of(), false, false)? else {
+        assert false
+        return
+    }
+    let px = [
+        255u8, 0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8, 255u8,
+        255u8, 255u8, 255u8, 255u8,
+        0u8, 0u8, 0u8, 255u8,
+        255u8, 255u8, 255u8, 128u8,
+    ]
+    let pv = px.to_vec()
+    let pm = pv.view_of_mut()
+    t.apply(mut pm)
+    assert pv[0] == 255u8 && pv[1] == 0u8 && pv[2] == 0u8
+    assert pv[8] == 255u8 && pv[9] == 255u8 && pv[10] == 255u8 && pv[11] == 255u8
+    assert pv[12] == 0u8 && pv[13] == 0u8 && pv[14] == 0u8 && pv[15] == 255u8
+    assert pv[16] == 128u8 && pv[17] == 128u8 && pv[18] == 128u8 && pv[19] == 128u8
+
+    // Grey/RGB mismatch refused.
+    let bad_grey = try { let _ = zrowui_image.transform_from_profile(p3.view_of(), true, false)?; false } catch { e => e == .Unsupported }
+    assert bad_grey
+    let gp = c_make_rgb_profile(c_p3_colorants(), 0x0233u16, true)
+    let bad_rgb = try { let _ = zrowui_image.transform_from_profile(gp.view_of(), false, false)?; false } catch { e => e == .Unsupported }
+    assert bad_rgb
+    let gt = zrowui_image.transform_from_profile(gp.view_of(), true, false)?
+    assert gt.is_some()
+
+    // sRGB parametric curve with sRGB colorants is identity (returns None).
+    let .Some(srgb_col) = zrowui_image.pcs_colorants([0.64, 0.33, 0.30, 0.60, 0.15, 0.06], 0.3127, 0.3290) else {
+        assert false
+        return
+    }
+    let srgb_curve = zrowui_image.Curve.Para {
+        kind: 3u16,
+        p: [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045, 0.0, 0.0],
+    }
+    let empty: [u8; 0] = []
+    let id_t = zrowui_image.build_transform(.Some(srgb_col), [srgb_curve, srgb_curve, srgb_curve], empty, false)?
+    assert id_t.is_none()
+}
+
+test "image icc: 16-bit near-black precision and 8-bit repeated equivalence" {
+    let empty_chrm = [0u32; 8]
+    let .Some(t_lin) = zrowui_image.transform_from_gamma(100000u32, false, empty_chrm, true)? else {
+        assert false
+        return
+    }
+    // 0x00ff linear light is ~sRGB 13 (whereas stripping low byte gives 0).
+    let src: Vec<u8> = Vec.filled(8u64, 0u8)
+    let sv = src.view_of_mut()
+    std.bytes.store_u16_le_slice(mut sv, 0u64, 0x00ffu16)
+    std.bytes.store_u16_le_slice(mut sv, 2u64, 0x00ffu16)
+    std.bytes.store_u16_le_slice(mut sv, 4u64, 0x00ffu16)
+    std.bytes.store_u16_le_slice(mut sv, 6u64, 0xffffu16)
+    let dst: Vec<u8> = Vec.filled(4u64, 0u8)
+    let dv = dst.view_of_mut()
+    t_lin.apply16(src.view_of(), mut dv)
+    assert dst[0] >= 12u8 && dst[1] >= 12u8 && dst[2] >= 12u8 && dst[3] == 255u8
+
+    // Repeated 8-bit levels in 16-bit match apply() within 1 LSB.
+    let p3 = c_make_rgb_profile(c_p3_colorants(), 0x0233u16, false)
+    let .Some(tp3) = zrowui_image.transform_from_profile(p3.view_of(), false, true)? else {
+        assert false
+        return
+    }
+    for v in 0u64..256u64 {
+        let u = v.to_u8()
+        let px8 = [u, (255u64 - v).to_u8(), (v / 2u64).to_u8(), 255u8, u, u, u, u].to_vec()
+        let src16: Vec<u8> = Vec.filled(16u64, 0u8)
+        let s16m = src16.view_of_mut()
+        for k in 0u64..8u64 {
+            std.bytes.store_u16_le_slice(mut s16m, k * 2u64, px8[k].to_u16() * 257u16)
+        }
+        let out16: Vec<u8> = Vec.filled(8u64, 0u8)
+        let o16m = out16.view_of_mut()
+        let px8m = px8.view_of_mut()
+        tp3.apply16(src16.view_of(), mut o16m)
+        tp3.apply(mut px8m)
+        for i in 0u64..8u64 {
+            assert c_abs_i32(out16[i].to_i32() - px8[i].to_i32()) <= 1i32
+        }
+        assert out16[7] == px8[7]
+    }
+}
+
+test "image colour: srgb_like boundaries, JPEG multi-segment assembly, WebP ICCP flag, inflate Adler-32" {
+    let srgb_chrm = [31270u32, 32900u32, 64000u32, 33000u32, 30000u32, 60000u32, 15000u32, 6000u32]
+    assert zrowui_image.srgb_like(45445u32, false, srgb_chrm)
+    assert zrowui_image.srgb_like(45464u32, false, srgb_chrm)
+    assert !zrowui_image.srgb_like(45440u32, false, srgb_chrm)
+    assert !zrowui_image.srgb_like(45465u32, false, srgb_chrm)
+    let c_edge = srgb_chrm
+    c_edge[0] = c_edge[0] + 50u32
+    assert zrowui_image.srgb_like(45455u32, true, c_edge)
+    c_edge[0] = c_edge[0] + 5u32
+    assert !zrowui_image.srgb_like(45455u32, true, c_edge)
+    let c_prim = srgb_chrm
+    c_prim[3] = c_prim[3] + 40u32
+    assert zrowui_image.srgb_like(45455u32, true, c_prim)
+    c_prim[3] = c_prim[3] + 10u32
+    assert !zrowui_image.srgb_like(45455u32, true, c_prim)
+
+    // deflate_zlib + inflate_iccp + corrupted Adler-32 trailer.
+    let p3 = c_make_rgb_profile(c_p3_colorants(), 0x0233u16, false)
+    let z = std.compress.deflate.deflate_zlib(p3.view_of())
+    let inflated = zrowui_image.inflate_iccp(z.view_of(), zrowui_image.MAX_PROFILE_BYTES)
+    assert inflated.is_some()
+    let bad_adler = z.clone()
+    let blen = bad_adler.len()
+    let bam = bad_adler.view_of_mut()
+    bam[blen - 1u64] = bam[blen - 1u64] ^ 1u8
+    assert zrowui_image.inflate_iccp(bad_adler.view_of(), zrowui_image.MAX_PROFILE_BYTES).is_none()
+    assert zrowui_image.inflate_iccp(z.view_of()[0u64..z.len() - 4u64], zrowui_image.MAX_PROFILE_BYTES).is_none()
+    assert zrowui_image.inflate_iccp(z.view_of(), p3.len() - 1u64).is_none()
+
+    // PNG chunk rules: iCCP overrides gAMA, bad iCCP blocks gAMA, cICP & sRGB leave stored.
+    let hdr: Vec<u8> = []
+    hdr.push_bytes(b"\x89PNG\r\n\x1a\n")
+    c_push_chunk(mut hdr, b"IHDR", b"\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00")
+    let with_gama = hdr.clone()
+    c_push_chunk(mut with_gama, b"gAMA", b"\x00\x00\xd9\x04")
+    c_push_chunk(mut with_gama, b"IDAT", b"x")
+    let pg = zrowui_image.colour_locate(.Png, with_gama.view_of())
+    assert pg.source is .Gamma { .. }
+
+    let with_srgb = hdr.clone()
+    c_push_chunk(mut with_srgb, b"sRGB", b"\x00")
+    c_push_chunk(mut with_srgb, b"gAMA", b"\x00\x00\xd9\x04")
+    c_push_chunk(mut with_srgb, b"IDAT", b"x")
+    assert zrowui_image.colour_locate(.Png, with_srgb.view_of()).source == .None
+
+    let with_cicp = hdr.clone()
+    c_push_chunk(mut with_cicp, b"cICP", b"\x09\x10\x00\x01")
+    c_push_chunk(mut with_cicp, b"gAMA", b"\x00\x00\xd9\x04")
+    c_push_chunk(mut with_cicp, b"IDAT", b"x")
+    assert zrowui_image.colour_locate(.Png, with_cicp.view_of()).source == .None
+
+    // JPEG APP2 multi-segment (seq 2 before seq 1).
+    let jpg: Vec<u8> = []
+    jpg.push_bytes(b"\xff\xd8")
+    jpg.push_bytes(b"\xff\xe2\x00\x13ICC_PROFILE\x00\x02\x02def")
+    jpg.push_bytes(b"\xff\xe2\x00\x13ICC_PROFILE\x00\x01\x02abc")
+    jpg.push_bytes(b"\xff\xda\x00\x02")
+    let jp = zrowui_image.colour_locate(.Jpeg, jpg.view_of())
+    assert jp.bytes == 6u64
+    let jbad: Vec<u8> = []
+    jbad.push_bytes(b"\xff\xd8\xff\xe2\x00\x13ICC_PROFILE\x00\x01\x02abc\xff\xda\x00\x02")
+    assert zrowui_image.colour_locate(.Jpeg, jbad.view_of()).source == .None
+
+    // WebP ICCP gated on VP8X flag 0x20.
+    let w_on = b"RIFF\x2c\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x20\x00\x00\x00\x07\x00\x00\x07\x00\x00ICCP\x04\x00\x00\x00profVP8L\x06\x00\x00\x00\x2f\x00\x00\x00\x00\x00"
+    assert zrowui_image.colour_locate(.Webp, w_on).source is .WebpIcc(_)
+    let w_off = b"RIFF\x2c\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x07\x00\x00ICCP\x04\x00\x00\x00profVP8L\x06\x00\x00\x00\x2f\x00\x00\x00\x00\x00"
+    assert zrowui_image.colour_locate(.Webp, w_off).source == .None
+}
+
+test "image colour fixtures: all 45 manifest entries match Python float64 reference pixels" {
+    provide { std.sys.Host } {
+        let none = std.sync.Atomic.new<u32>(0u32)
+        let manifest_bytes = c_read_fix("manifest.txt")?
+        let manifest = std.text.from_utf8(manifest_bytes) catch { std.Malformed => { assert false; return } }
+        let checked: u64 = 0u64
+        for line in manifest.lines() {
+            if line.is_empty() { continue }
+            let parts = line.split(" ")
+            assert parts.len() >= 3u64
+            let name = parts[0]
+            let expect = parts[1]
+            let bytes = c_read_fix(name)?
+            let d = zrowui_image.decode(bytes.view_of(), zrowui_image.MAX_IMAGE_BYTES, none)?
+            let ref_name = c_stem(name)
+            let ref_bytes = c_read_fix("$ref_name.rgba")?
+            let rw = std.bytes.load_u32_le(ref_bytes.view_of(), 4u64)
+            let rh = std.bytes.load_u32_le(ref_bytes.view_of(), 8u64)
+            assert d.width == rw && d.height == rh
+            let want = ref_bytes.view_of()[12u64..ref_bytes.len()]
+            assert want.len() == d.pixels.len()
+            // Converted fixtures: tol 1 (f32 + LUT vs float64). Stored PNGs: exact 0.
+            // Stored JPEGs: allow 1 LSB between libjpeg-turbo/pkg/image and Pillow/Wuffs.
+            let is_jpg = name.ends_with(".jpg")
+            let tol = if expect == "converted" || is_jpg { 1i32 } else { 0i32 }
+            let i: u64 = 0u64
+            while i < want.len() {
+                let a = want[i + 3u64]
+                assert c_abs_i32(d.pixels[i + 3u64].to_i32() - a.to_i32()) <= tol
+                assert c_abs_i32(d.pixels[i].to_i32() - c_premul(want[i], a).to_i32()) <= tol
+                assert c_abs_i32(d.pixels[i + 1u64].to_i32() - c_premul(want[i + 1u64], a).to_i32()) <= tol
+                assert c_abs_i32(d.pixels[i + 2u64].to_i32() - c_premul(want[i + 2u64], a).to_i32()) <= tol
+                i += 4u64
+            }
+            checked += 1u64
+        }
+        assert checked == 45u64
+    }
+}

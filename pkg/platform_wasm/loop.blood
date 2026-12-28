@@ -1,0 +1,274 @@
+// Single-threaded host-driven WebAssembly owner loop (ports platform/wasm/loop.zig).
+namespace zrowui_platform_wasm
+
+pub const MAX_MAIN_WORK: u64 = 4096u64
+
+@derive(Copy, Eq, Show)
+pub struct MainWork {
+    pub due_ns: u64
+    pub work_tag: u64
+    pub arg: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoopError {
+    Busy,
+    NotMain,
+}
+
+@derive(Copy, Eq, Show)
+pub struct LoopResult {
+    pub reason: zrowui_core_wire.LoopReason
+    pub worker_state: zrowui_core_wire.WorkerState
+    pub wake_signals: u32
+    pub drain_runs: u32
+}
+
+pub struct WasmLoop {
+    pub active_ctx: Option<u64>
+    pub attached_worker: Option<u64>
+    pub worker_state: zrowui_core_wire.WorkerState
+    pub serving: bool
+    pub stop_requested: bool
+    pub wake_pending: bool
+    pub wake_signals: u32
+    pub drain_runs: u32
+    pub reload_gen: u32
+    pub after_timer: Option<u32>
+    pub mq_timer: Option<u32>
+    pub mq_timer_due_ns: u64
+    pub timers: WasmTimers
+    pub async_work: Vec<MainWork>
+    pub delayed_work: Vec<MainWork>
+    pub ran_work: Vec<MainWork>
+}
+
+pub fn WasmLoop.new() -> WasmLoop {
+    WasmLoop {
+        active_ctx: .None,
+        attached_worker: .None,
+        worker_state: .None,
+        serving: false,
+        stop_requested: false,
+        wake_pending: false,
+        wake_signals: 0u32,
+        drain_runs: 0u32,
+        reload_gen: 0u32,
+        after_timer: .None,
+        mq_timer: .None,
+        mq_timer_due_ns: 0u64,
+        timers: WasmTimers.new(),
+        async_work: [],
+        delayed_work: [],
+        ran_work: [],
+    }
+}
+
+pub fn WasmLoop.is_main(_l: WasmLoop) -> bool {
+    true
+}
+
+pub fn WasmLoop.prewarm(_l: WasmLoop) -> u32 {
+    0u32
+}
+
+fn WasmLoop.schedule_drain<H: WasmHostPort>(mut l: WasmLoop, mut host: H) {
+    if l.wake_pending { return }
+    l.wake_pending = true
+    WasmHostPort.schedule_drain(mut host)
+}
+
+@overflow(wrap)
+pub fn WasmLoop.wake<H: WasmHostPort>(mut l: WasmLoop, mut host: H) -> bool {
+    if l.active_ctx.is_none() { return false }
+    l.wake_signals += 1u32
+    l.schedule_drain(mut host)
+    true
+}
+
+pub fn WasmLoop.bind_context<H: WasmHostPort>(mut l: WasmLoop, mut host: H, ctx: Option<u64>) {
+    l.stop_requested = false
+    l.active_ctx = ctx
+    if ctx.is_some() {
+        l.serving = true
+        let _ = l.wake(mut host)
+    } else {
+        l.serving = false
+        l.after_cancel(mut host)
+        if l.mq_timer is .Some(t) {
+            l.timers.stop(mut host, t)
+            l.mq_timer = .None
+            l.mq_timer_due_ns = 0u64
+        }
+        l.async_work.clear()
+        l.delayed_work.clear()
+        l.attached_worker = .None
+    }
+}
+
+pub fn WasmLoop.enqueue_main_async<H: WasmHostPort>(mut l: WasmLoop, mut host: H, arg: u64, work_tag: u64) -> bool {
+    if l.async_work.len() >= MAX_MAIN_WORK { return false }
+    l.async_work.push(MainWork { due_ns: 0u64, work_tag: work_tag, arg: arg })
+    l.schedule_drain(mut host)
+    true
+}
+
+pub fn WasmLoop.enqueue_main_after<H: WasmHostPort>(mut l: WasmLoop, mut host: H, delay_ns: u64, arg: u64, work_tag: u64) {
+    if delay_ns == 0u64 {
+        let _ = l.enqueue_main_async(mut host, arg, work_tag)
+        return
+    }
+    if l.delayed_work.len() >= MAX_MAIN_WORK { return }
+    let now = WasmHostPort.clock_ns(host)
+    let due = if std.u64.MAX - now < delay_ns { std.u64.MAX } else { now + delay_ns }
+    l.delayed_work.push(MainWork { due_ns: due, work_tag: work_tag, arg: arg })
+    l.rearm_delayed_timer(mut host, now)
+}
+
+fn WasmLoop.rearm_delayed_timer<H: WasmHostPort>(mut l: WasmLoop, mut host: H, now: u64) {
+    if l.delayed_work.is_empty() {
+        if l.mq_timer is .Some(t) {
+            l.timers.stop(mut host, t)
+            l.mq_timer = .None
+            l.mq_timer_due_ns = 0u64
+        }
+        return
+    }
+    let earliest: u64 = std.u64.MAX
+    for i in 0u64..l.delayed_work.len() {
+        if l.delayed_work[i].due_ns < earliest {
+            earliest = l.delayed_work[i].due_ns
+        }
+    }
+    if earliest <= now {
+        if l.mq_timer is .Some(t) {
+            l.timers.stop(mut host, t)
+            l.mq_timer = .None
+            l.mq_timer_due_ns = 0u64
+        }
+        l.schedule_drain(mut host)
+        return
+    }
+    if l.mq_timer.is_some() && earliest >= l.mq_timer_due_ns { return }
+    if l.mq_timer is .Some(old) {
+        l.timers.stop(mut host, old)
+        l.mq_timer = .None
+    }
+    let delta_ns = earliest - now
+    let ms64 = (delta_ns + 999_999u64) / 1_000_000u64
+    let ms = if ms64 == 0u64 { 1u32 } else if ms64 > std.u32.MAX.to_u64() { std.u32.MAX } else { ms64.to_u32() }
+    if l.timers.start(mut host, 1u64, 0u64, ms) is .Some(h) {
+        l.mq_timer = .Some(h)
+        l.mq_timer_due_ns = earliest
+    } else {
+        l.mq_timer_due_ns = 0u64
+    }
+}
+
+@overflow(wrap)
+pub fn WasmLoop.drain_now<H: WasmHostPort>(mut l: WasmLoop, mut host: H) -> i32 {
+    l.wake_pending = false
+    l.ran_work.clear()
+    let ran: u32 = 0u32
+    let now = WasmHostPort.clock_ns(host)
+
+    if !l.delayed_work.is_empty() {
+        let keep: Vec<MainWork> = []
+        for i in 0u64..l.delayed_work.len() {
+            let item = l.delayed_work[i]
+            if item.due_ns <= now {
+                l.ran_work.push(item)
+                ran += 1u32
+            } else {
+                keep.push(item)
+            }
+        }
+        l.delayed_work = move keep
+        l.rearm_delayed_timer(mut host, now)
+    }
+
+    if !l.async_work.is_empty() {
+        for i in 0u64..l.async_work.len() {
+            l.ran_work.push(l.async_work[i])
+            ran += 1u32
+        }
+        l.async_work.clear()
+    }
+
+    if l.active_ctx.is_some() {
+        l.drain_runs += 1u32
+        ran += 1u32
+        if l.stop_requested {
+            l.stop_requested = false
+            l.bind_context(mut host, .None)
+        }
+    }
+    ran.to_i32()
+}
+
+pub fn WasmLoop.run<H: WasmHostPort>(mut l: WasmLoop, mut host: H, ctx: u64) -> LoopResult fails { LoopError } {
+    if l.active_ctx is .Some(prev) {
+        if prev != ctx { fail .Busy }
+    }
+    l.bind_context(mut host, .Some(ctx))
+    let _ = l.drain_now(mut host)
+    let stopped = l.active_ctx.is_none()
+    LoopResult {
+        reason: if stopped { .StopRequested } else { .None },
+        worker_state: l.worker_state,
+        wake_signals: l.wake_signals,
+        drain_runs: l.drain_runs,
+    }
+}
+
+pub fn WasmLoop.request_stop<H: WasmHostPort>(mut l: WasmLoop, mut host: H, ctx: u64) -> bool {
+    let .Some(cur) = l.active_ctx else { return false }
+    if cur != ctx { return false }
+    l.stop_requested = true
+    l.schedule_drain(mut host)
+    true
+}
+
+pub fn WasmLoop.attach_worker(mut l: WasmLoop, ctx: u64) fails { LoopError } {
+    if l.attached_worker is .Some(ex) {
+        if ex != ctx { fail .Busy }
+    }
+    l.attached_worker = .Some(ctx)
+    l.worker_state = .Running
+}
+
+pub fn WasmLoop.detach_worker(mut l: WasmLoop) -> bool {
+    if l.attached_worker.is_none() { return false }
+    l.attached_worker = .None
+    l.worker_state = .ExitedClean
+    true
+}
+
+pub fn WasmLoop.is_worker_thread(l: WasmLoop, ctx: u64) -> bool {
+    l.attached_worker == .Some(ctx)
+}
+
+pub fn WasmLoop.after<H: WasmHostPort>(mut l: WasmLoop, mut host: H, ms: u32) -> bool {
+    l.after_cancel(mut host)
+    let wait_ms = if ms == 0u32 { 1u32 } else { ms }
+    l.after_timer = l.timers.start(mut host, 2u64, 0u64, wait_ms)
+    l.after_timer.is_some()
+}
+
+pub fn WasmLoop.after_cancel<H: WasmHostPort>(mut l: WasmLoop, mut host: H) {
+    if l.after_timer is .Some(h) {
+        l.timers.stop(mut host, h)
+        l.after_timer = .None
+    }
+}
+
+pub fn WasmLoop.request_reload<H: WasmHostPort>(mut l: WasmLoop, mut host: H, gen: u32) {
+    l.reload_gen = gen
+    let _ = l.wake(mut host)
+}
+
+pub fn WasmLoop.take_reload(mut l: WasmLoop) -> u32 {
+    let g = l.reload_gen
+    l.reload_gen = 0u32
+    g
+}

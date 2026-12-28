@@ -1,0 +1,235 @@
+namespace zrowui_layout
+
+// Leaf measure memo, blank-text detection, image size lookup, and text-size cutoff (`flex_leaf.zig`).
+
+/// Bit-exact float32 equality (distinguishes NaN patterns and `-0.0` vs `0.0`).
+@inline
+pub fn same_bits(a: f32, b: f32) -> bool {
+    std.f32.to_bits(a) == std.f32.to_bits(b)
+}
+
+/// CSS 2.1 blank text node: empty or only ASCII white space (space, tab, LF, CR, FF).
+/// Non-breaking spaces, text fields, and non-text nodes are never blank.
+@inline
+pub fn blank_text(tree: zrowui_core_tree.Tree, idx: u32) -> bool {
+    if tree.nodes[idx.to_u64()].kind != zrowui_core_wire.NODE_KIND_TEXT_NODE {
+        return false
+    }
+    if node_is_field(tree, idx) {
+        return false
+    }
+    let empty: [u8; 0] = []
+    let bytes = node_text_bytes(tree, idx) ?? empty
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b != 0x20u8 && b != 0x09u8 && b != 0x0Au8 && b != 0x0Du8 && b != 0x0Cu8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Probe bytes passed to `LeafMeasurer` for text fields whose size comes from their editor.
+pub fn field_probe_bytes() -> [u8; 1] {
+    [0x78u8] // "x"
+}
+
+/// Returns leaf text bytes or `fallback` when the node has no text buffer.
+@inline
+pub fn node_text_or_empty(tree: zrowui_core_tree.Tree, idx: u32, fallback: [u8]) -> [u8] from { tree, fallback } {
+    node_text_bytes(tree, idx) ?? fallback
+}
+
+/// Natural point size of a live image attached to `idx`, or `.None`.
+pub fn image_size_of(ctx: zrowui_core_tree.Context, idx: u32) -> Option<[f32; 2]> {
+    let .Some(w) = node_prop_opt(ctx.tree, idx, zrowui_core_tree.PROP_IMAGE) else {
+        return .None
+    }
+    let rid = zrowui_core_wire.ResourceId.from_u64(w)
+    let .Some(info) = ctx.resources.info(rid) else {
+        return .None
+    }
+    if info.width == 0u32 || info.height == 0u32 {
+        .None
+    } else {
+        .Some([info.width.to_f32(), info.height.to_f32()])
+    }
+}
+
+/// Ensures `eng.ink` and `eng.ink_base` hold at least `n` entries, initializing new entries to NaN.
+pub fn resize_ink(mut eng: LayoutEngine, n: u64) {
+    while eng.ink.len() < n { eng.ink.push([NAN_F32, NAN_F32]) }
+    while eng.ink_base.len() < n { eng.ink_base.push([NAN_F32, NAN_F32]) }
+}
+
+/// Bumps the per-run leaf/probe memo stamp, clearing on rare u32 wrap.
+@overflow(wrap)
+pub fn leaf_memo_bump(mut eng: LayoutEngine, n: u64) {
+    while eng.leaf.len() < n { eng.leaf.push(LeafMeasure.empty()) }
+    eng.leaf_stamp = eng.leaf_stamp + 1u32
+    if eng.leaf_stamp == 0u32 {
+        for i in 0u64..eng.leaf.len() {
+            eng.leaf[i] = LeafMeasure.empty()
+        }
+        for i in 0u64..eng.grid_states.len() {
+            eng.grid_states[i].cached_valid = false
+        }
+        eng.leaf_stamp = 1u32
+    }
+}
+
+/// Stores a measured `(avail_w, h)` in the 4-slot rotor on `eng.lays[idx]`.
+@inline
+pub fn remember_measure(mut eng: LayoutEngine, idx: u32, w: f32, h: f32) {
+    let i = idx.to_u64()
+    let nm = eng.lays[i].nmeasure
+    if nm < 4u8 {
+        eng.lays[i].measures[nm.to_u64()].avail_w = w
+        eng.lays[i].measures[nm.to_u64()].h = h
+        eng.lays[i].nmeasure = nm + 1u8
+        return
+    }
+    let intr_ok = eng.lays[i].intr_ok
+    let rotor = (intr_ok >> 2u8) & 3u8
+    eng.lays[i].measures[rotor.to_u64()].avail_w = w
+    eng.lays[i].measures[rotor.to_u64()].h = h
+    let next_r = (rotor + 1u8) & 3u8
+    eng.lays[i].intr_ok = (intr_ok & 0b11u8) | (next_r << 2u8) | INTR_INCOMPLETE
+}
+
+/// Writes ink size and first/last baselines for leaf `idx`.
+@inline
+pub fn set_ink(mut eng: LayoutEngine, idx: u32, size: [f32; 4]) {
+    if eng.in_reflow { return }
+    let i = idx.to_u64()
+    if i >= eng.ink.len() { return }
+    eng.ink[i] = [size[0], size[1]]
+    eng.ink_base[i] = [size[2], size[3]]
+}
+
+/// Measures and records ink extent for leaf `idx` at final border-box width `w`, reusing `eng.leaf`.
+pub fn measure_ink<M: LeafMeasurer>(mut eng: LayoutEngine, tree: zrowui_core_tree.Tree, m: M, idx: u32, w: f32) {
+    if !eng.has_measurer || eng.in_reflow { return }
+    let empty: [u8; 0] = []
+    let t = node_text_bytes(tree, idx) ?? empty
+    let is_fld = t.is_empty() && node_is_field(tree, idx)
+    if t.is_empty() && !is_fld { return }
+    let s = eng.lays[idx.to_u64()].s
+    let px = s.pad_x
+    let avail = if px == 0.0f32 { w } else { std.f32.max(w - px, 1.0f32) }
+    let avail_bits = std.f32.to_bits(avail)
+    let i = idx.to_u64()
+    if i < eng.leaf.len() {
+        let last = eng.leaf[i]
+        if last.stamp == eng.leaf_stamp && last.avail == avail_bits {
+            set_ink(mut eng, idx, last.size)
+            return
+        }
+    }
+    eng.n_measures += 1u64
+    let sz = if is_fld {
+        let probe: [u8; 1] = [0x78u8]
+        LeafMeasurer.measure(m, idx, probe, avail)
+    } else {
+        LeafMeasurer.measure(m, idx, t, avail)
+    }
+    set_ink(mut eng, idx, sz)
+}
+
+/// Clears cached text ink sizes for the entire subtree rooted at `root`.
+pub fn forget_ink(mut eng: LayoutEngine, tree: zrowui_core_tree.Tree, root: u32) {
+    let n = root
+    while true {
+        let ni = n.to_u64()
+        if ni < eng.ink.len() {
+            eng.ink[ni] = [NAN_F32, NAN_F32]
+        }
+        let first = tree.nodes[ni].first
+        if first != NONE_IDX {
+            n = first
+            continue
+        }
+        while true {
+            if n == root { return }
+            let nu = n.to_u64()
+            if tree.nodes[nu].next != NONE_IDX {
+                n = tree.nodes[nu].next
+                break
+            }
+            n = tree.nodes[nu].parent
+        }
+    }
+}
+
+/// Text-change size cutoff (`flex_leaf.zig` `replayText`): returns true when the new text on leaf
+/// `slot` answers every logged layout query (`intr`, `measures`, `ink`, `ink_base`) with identical bits.
+pub fn replay_text<M: LeafMeasurer>(eng: LayoutEngine, tree: zrowui_core_tree.Tree, slot: u32, m: M) -> bool {
+    let si = slot.to_u64()
+    if si >= tree.nodes.len() || si >= eng.lays.len() || si >= eng.ink.len() || si >= eng.ink_base.len() {
+        return false
+    }
+    if !(tree.nodes[si].state is .Live) || tree.nodes[si].first != NONE_IDX || !tree.nodes[si].gfx.has(.Laid) || tree.nodes[si].gfx.has(.Hidden)
+        || tree.nodes[si].gfx.has(.Image) || tree.nodes[si].kind == zrowui_core_wire.NODE_KIND_WINDOW
+    {
+        return false
+    }
+    if tree.nodes[si].dirty.has_flag(.Style) || tree.nodes[si].dirty.has_flag(.Measure) || tree.nodes[si].dirty.has_flag(.Geometry) {
+        return false
+    }
+    if node_is_field(tree, slot) || node_is_rich(tree, slot) {
+        return false
+    }
+    let empty: [u8; 0] = []
+    let t = node_text_bytes(tree, slot) ?? empty
+    if t.is_empty() || blank_text(tree, slot) {
+        return false
+    }
+    let l = eng.lays[si]
+    if (l.intr_ok & INTR_INCOMPLETE) != 0u8 {
+        return false
+    }
+    if l.s.ext != 0u32 {
+        let ei = l.s.ext.to_u64()
+        if ei >= eng.exts.len() { return false }
+        let x = eng.exts[ei]
+        if x.blank || (x.media[0] > 0.0f32 && x.media[1] > 0.0f32) {
+            return false
+        }
+    }
+    let old = eng.ink[si]
+    let old_base = eng.ink_base[si]
+    if !std.f32.is_finite(old[0]) || !std.f32.is_finite(old[1]) {
+        return false
+    }
+    let px = l.s.pad_x
+    let py = l.s.pad_y
+    for k in 0u8..2u8 {
+        if (l.intr_ok & (1u8 << k)) == 0u8 { continue }
+        let q = if k == 0u8 { INF_F32 } else { 0.0f32 }
+        let w = LeafMeasurer.measure(m, slot, t, q)[0] + px
+        if !same_bits(w, l.intr[k.to_u64()]) {
+            return false
+        }
+    }
+    let avail = if px == 0.0f32 { l.w } else { std.f32.max(l.w - px, 1.0f32) }
+    let has_at_w = false
+    let at_w: [f32; 4] = [0.0f32; 4]
+    let nm = l.nmeasure.to_u64()
+    for mi in 0u64..nm {
+        let mc = l.measures[mi]
+        let slot_avail = if px == 0.0f32 { mc.avail_w } else { std.f32.max(mc.avail_w - px, 1.0f32) }
+        let sz = LeafMeasurer.measure(m, slot, t, slot_avail)
+        if !same_bits(sz[1] + py, mc.h) {
+            return false
+        }
+        if same_bits(slot_avail, avail) {
+            has_at_w = true
+            at_w = sz
+        }
+    }
+    let ink = if has_at_w { at_w } else { LeafMeasurer.measure(m, slot, t, avail) }
+    same_bits(ink[0], old[0])
+        && same_bits(ink[1], old[1])
+        && same_bits(ink[2], old_base[0])
+        && same_bits(ink[3], old_base[1])
+}

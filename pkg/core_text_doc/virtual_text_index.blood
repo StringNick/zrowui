@@ -1,0 +1,1158 @@
+namespace zrowui_core_text_doc
+
+// Virtual text order-statistic AVL index (flat Vec arena, zero raw pointers), open-addressed
+// key map, logical selection catalog, and transactional undo journal.
+// Ported from core/virtual_text_index.zig and core/virtual_text_select.zig.
+
+pub const VNODE_NONE: u32 = 0xFFFF_FFFFu32
+pub const VIRTUAL_KEY_CAPACITY: u64 = 256u64
+
+/// Row identity key in a virtual text catalog (string bytes or finite f64).
+@derive(Eq, Show)
+pub enum VKey {
+    Str { bytes: Vec<u8> }
+    Num { value: f64 }
+}
+
+pub fn VKey.clone_key(k: VKey) -> VKey {
+    match k {
+        .Str { bytes } => {
+            let copy: Vec<u8> = Vec.with_capacity(bytes.len())
+            for i in 0u64..bytes.len() {
+                copy.push(bytes[i])
+            }
+            .Str { bytes: move copy }
+        }
+        .Num { value } => .Num { value: value }
+    }
+}
+
+pub fn VKey.from_bytes(s: [u8]) -> VKey {
+    let copy: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        copy.push(s[i])
+    }
+    .Str { bytes: move copy }
+}
+
+pub fn VKey.byte_len(k: VKey) -> u64 {
+    match k {
+        .Str { bytes } => bytes.len()
+        .Num { value: _ } => 8u64
+    }
+}
+
+pub fn VKey.valid(k: VKey) -> bool {
+    match k {
+        .Str { bytes } => bytes.len() <= VIRTUAL_KEY_CAPACITY
+        .Num { value } => std.f64.is_finite(value)
+    }
+}
+
+pub fn VKey.eql(a: VKey, b: VKey) -> bool {
+    match (a, b) {
+        (.Str { bytes: x }, .Str { bytes: y }) => bytes_eq(x.view_of(), y.view_of())
+        (.Num { value: x }, .Num { value: y }) => x == y
+        _ => false
+    }
+}
+
+@overflow(wrap)
+pub fn VKey.hash(k: VKey) -> u64 {
+    match k {
+        .Str { bytes } => hash_bytes_64(0u64, bytes.view_of())
+        .Num { value } => {
+            let bits: u64 = if value == 0.0f64 { 0u64 } else { std.f64.to_bits(value) }
+            hash_u64(1u64, bits)
+        }
+    }
+}
+
+pub struct VPos {
+    pub key: VKey
+    pub at: u32
+}
+
+pub fn VPos.clone_pos(p: VPos) -> VPos {
+    VPos { key: p.key.clone_key(), at: p.at }
+}
+
+pub struct VRowInput {
+    pub key: VKey
+    pub len16: u32
+    pub separator_after: Vec<u8>
+}
+
+pub struct VRow {
+    pub key: VKey
+    pub len16: u32
+    pub separator_after: Vec<u8>
+}
+
+pub struct VRowSplice {
+    pub index: u64
+    pub delete: u64
+    pub insert: Vec<VRowInput>
+}
+
+pub struct VTextSplice {
+    pub key: VKey
+    pub offset: u32
+    pub delete: u32
+    pub insert: u32
+}
+
+pub struct VRemap {
+    pub from: VPos
+    pub length: u32
+    pub to: VPos
+    pub include_start: bool
+    pub include_end: bool
+}
+
+pub enum VEdit {
+    Rows { splice: VRowSplice }
+    Text { splice: VTextSplice }
+    Remap { remap: VRemap }
+}
+
+pub struct VPublication {
+    pub base_revision: u64
+    pub revision: u64
+    pub edits: Vec<VEdit>
+}
+
+@derive(Copy, Eq, Show)
+pub enum VEndReason {
+    EndpointRemoved
+}
+
+pub struct VBinding {
+    pub key: VKey
+    pub node: u32
+    pub generation: u32
+    pub start: u32
+    pub len: u32
+}
+
+pub fn VBinding.clone_b(b: VBinding) -> VBinding {
+    VBinding {
+        key: b.key.clone_key()
+        node: b.node
+        generation: b.generation
+        start: b.start
+        len: b.len
+    }
+}
+
+pub struct VSelection {
+    pub anchor: VPos
+    pub focus: VPos
+    pub base_start: VPos
+    pub base_end: VPos
+}
+
+pub fn VSelection.clone_sel(s: VSelection) -> VSelection {
+    VSelection {
+        anchor: s.anchor.clone_pos()
+        focus: s.focus.clone_pos()
+        base_start: s.base_start.clone_pos()
+        base_end: s.base_end.clone_pos()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VError {
+    InvalidBounds
+    InvalidKey
+    DuplicateKey
+    UnknownKey
+    AlreadyAttached
+    Capacity
+    TransactionActive
+    StaleRevision
+    DuplicateBinding
+    AmbiguousBinding
+    OverlappingBindings
+    InvalidBinding
+    InvalidScope
+    WrongWindow
+    NoSelection
+    TooLarge
+    Busy
+    Malformed
+    Version
+}
+
+// ---- Flat-arena AVL order-statistic tree + open-addressed key map ----
+
+@derive(Copy, Eq, Show)
+enum VMapTag {
+    Empty
+    Deleted
+    Occupied
+}
+
+@derive(Copy)
+struct VMapSlot {
+    tag: VMapTag
+    node: u32
+}
+
+pub struct VNode {
+    pub alive: bool
+    pub attached: bool
+    pub key: VKey
+    pub len: u32
+    pub separator: u32
+    pub separator_after: Vec<u8>
+    pub parent: u32
+    pub left: u32
+    pub right: u32
+    pub height: u32
+    pub count: u64
+    pub units: u64
+}
+
+fn empty_vnode() -> VNode {
+    VNode {
+        alive: false
+        attached: false
+        key: .Num { value: 0.0f64 }
+        len: 0u32
+        separator: 0u32
+        separator_after: []
+        parent: VNODE_NONE
+        left: VNODE_NONE
+        right: VNODE_NONE
+        height: 1u32
+        count: 1u64
+        units: 0u64
+    }
+}
+
+pub struct VirtualIndex {
+    pub nodes: Vec<VNode>
+    pub free: Vec<u32>
+    pub root: u32
+    slots: Vec<VMapSlot>
+    map_size: u64
+    map_used: u64
+    pub work: u64
+}
+
+pub fn VirtualIndex.new() -> VirtualIndex {
+    VirtualIndex {
+        nodes: []
+        free: []
+        root: VNODE_NONE
+        slots: []
+        map_size: 0u64
+        map_used: 0u64
+        work: 0u64
+    }
+}
+
+pub fn VirtualIndex.count(ix: VirtualIndex) -> u64 {
+    ix.size_of(ix.root)
+}
+
+fn VirtualIndex.size_of(ix: VirtualIndex, id: u32) -> u64 {
+    if id == VNODE_NONE { 0u64 } else { ix.nodes[id.to_u64()].count }
+}
+
+fn VirtualIndex.height_of(ix: VirtualIndex, id: u32) -> u32 {
+    if id == VNODE_NONE { 0u32 } else { ix.nodes[id.to_u64()].height }
+}
+
+fn VirtualIndex.units_of(ix: VirtualIndex, id: u32) -> u64 {
+    if id == VNODE_NONE { 0u64 } else { ix.nodes[id.to_u64()].units }
+}
+
+fn VirtualIndex.fix(mut ix: VirtualIndex, id: u32) {
+    let left = ix.nodes[id.to_u64()].left
+    let right = ix.nodes[id.to_u64()].right
+    let nlen = ix.nodes[id.to_u64()].len.to_u64()
+    let nsep = ix.nodes[id.to_u64()].separator.to_u64()
+    let hl = ix.height_of(left)
+    let hr = ix.height_of(right)
+    let sl = ix.size_of(left)
+    let sr = ix.size_of(right)
+    let ul = ix.units_of(left)
+    let ur = ix.units_of(right)
+    ix.nodes[id.to_u64()].height = 1u32 + max_u32(hl, hr)
+    ix.nodes[id.to_u64()].count = 1u64 + sl + sr
+    ix.nodes[id.to_u64()].units = ul + ur + nlen + nsep
+}
+
+fn VirtualIndex.rotate_left(mut ix: VirtualIndex, id: u32) -> u32 {
+    let r = ix.nodes[id.to_u64()].right
+    let rl = ix.nodes[r.to_u64()].left
+    let p = ix.nodes[id.to_u64()].parent
+    ix.nodes[id.to_u64()].right = rl
+    if rl != VNODE_NONE {
+        ix.nodes[rl.to_u64()].parent = id
+    }
+    ix.nodes[r.to_u64()].parent = p
+    ix.nodes[r.to_u64()].left = id
+    ix.nodes[id.to_u64()].parent = r
+    ix.fix(id)
+    ix.fix(r)
+    r
+}
+
+fn VirtualIndex.rotate_right(mut ix: VirtualIndex, id: u32) -> u32 {
+    let l = ix.nodes[id.to_u64()].left
+    let lr = ix.nodes[l.to_u64()].right
+    let p = ix.nodes[id.to_u64()].parent
+    ix.nodes[id.to_u64()].left = lr
+    if lr != VNODE_NONE {
+        ix.nodes[lr.to_u64()].parent = id
+    }
+    ix.nodes[l.to_u64()].parent = p
+    ix.nodes[l.to_u64()].right = id
+    ix.nodes[id.to_u64()].parent = l
+    ix.fix(id)
+    ix.fix(l)
+    l
+}
+
+fn VirtualIndex.balance(mut ix: VirtualIndex, id: u32) -> u32 {
+    ix.fix(id)
+    let left = ix.nodes[id.to_u64()].left
+    let right = ix.nodes[id.to_u64()].right
+    let delta = ix.height_of(left).to_i64() - ix.height_of(right).to_i64()
+    if delta > 1i64 {
+        let lr = ix.nodes[left.to_u64()].right
+        let ll = ix.nodes[left.to_u64()].left
+        if ix.height_of(lr) > ix.height_of(ll) {
+            let nl = ix.rotate_left(left)
+            ix.nodes[id.to_u64()].left = nl
+        }
+        return ix.rotate_right(id)
+    }
+    if delta < -1i64 {
+        let rl = ix.nodes[right.to_u64()].left
+        let rr = ix.nodes[right.to_u64()].right
+        if ix.height_of(rl) > ix.height_of(rr) {
+            let nr = ix.rotate_right(right)
+            ix.nodes[id.to_u64()].right = nr
+        }
+        return ix.rotate_left(id)
+    }
+    id
+}
+
+fn VirtualIndex.insert_at(mut ix: VirtualIndex, root: u32, at: u64, added: u32, parent: u32) -> u32 {
+    ix.work += 1u64
+    if root == VNODE_NONE {
+        ix.nodes[added.to_u64()].parent = parent
+        return added
+    }
+    let left = ix.nodes[root.to_u64()].left
+    let left_sz = ix.size_of(left)
+    if at <= left_sz {
+        let nl = ix.insert_at(left, at, added, root)
+        ix.nodes[root.to_u64()].left = nl
+    } else {
+        let right = ix.nodes[root.to_u64()].right
+        let nr = ix.insert_at(right, at - left_sz - 1u64, added, root)
+        ix.nodes[root.to_u64()].right = nr
+    }
+    ix.balance(root)
+}
+
+fn VirtualIndex.take_min(mut ix: VirtualIndex, id: u32) -> (u32, u32) {
+    ix.work += 1u64
+    let left = ix.nodes[id.to_u64()].left
+    if left != VNODE_NONE {
+        let (nl, min_id) = ix.take_min(left)
+        ix.nodes[id.to_u64()].left = nl
+        if nl != VNODE_NONE {
+            ix.nodes[nl.to_u64()].parent = id
+        }
+        return (ix.balance(id), min_id)
+    }
+    let r = ix.nodes[id.to_u64()].right
+    if r != VNODE_NONE {
+        ix.nodes[r.to_u64()].parent = ix.nodes[id.to_u64()].parent
+    }
+    (r, id)
+}
+
+fn VirtualIndex.take_at(mut ix: VirtualIndex, id: u32, at: u64) -> (u32, u32) {
+    ix.work += 1u64
+    let left = ix.nodes[id.to_u64()].left
+    let left_sz = ix.size_of(left)
+    if at < left_sz {
+        let (nl, rem) = ix.take_at(left, at)
+        ix.nodes[id.to_u64()].left = nl
+        if nl != VNODE_NONE {
+            ix.nodes[nl.to_u64()].parent = id
+        }
+        return (ix.balance(id), rem)
+    }
+    if at > left_sz {
+        let right = ix.nodes[id.to_u64()].right
+        let (nr, rem) = ix.take_at(right, at - left_sz - 1u64)
+        ix.nodes[id.to_u64()].right = nr
+        if nr != VNODE_NONE {
+            ix.nodes[nr.to_u64()].parent = id
+        }
+        return (ix.balance(id), rem)
+    }
+    let right = ix.nodes[id.to_u64()].right
+    let parent = ix.nodes[id.to_u64()].parent
+    if left == VNODE_NONE || right == VNODE_NONE {
+        let child = if left != VNODE_NONE { left } else { right }
+        if child != VNODE_NONE {
+            ix.nodes[child.to_u64()].parent = parent
+        }
+        return (child, id)
+    }
+    let (new_right, next) = ix.take_min(right)
+    ix.nodes[next.to_u64()].parent = parent
+    ix.nodes[next.to_u64()].left = left
+    ix.nodes[left.to_u64()].parent = next
+    ix.nodes[next.to_u64()].right = new_right
+    if new_right != VNODE_NONE {
+        ix.nodes[new_right.to_u64()].parent = next
+    }
+    (ix.balance(next), id)
+}
+
+fn VirtualIndex.map_get(mut ix: VirtualIndex, key: VKey) -> u32 {
+    if ix.slots.len() == 0u64 { return VNODE_NONE }
+    let mask = ix.slots.len() - 1u64
+    let at = key.hash() & mask
+    while true {
+        ix.work += 1u64
+        let sl = ix.slots[at]
+        match sl.tag {
+            .Empty => return VNODE_NONE
+            .Deleted => {}
+            .Occupied => {
+                if VKey.eql(ix.nodes[sl.node.to_u64()].key, key) {
+                    return sl.node
+                }
+            }
+        }
+        at = (at + 1u64) & mask
+    }
+    VNODE_NONE
+}
+
+fn VirtualIndex.map_put(mut ix: VirtualIndex, node_id: u32) {
+    let mask = ix.slots.len() - 1u64
+    let at = ix.nodes[node_id.to_u64()].key.hash() & mask
+    let deleted: Option<u64> = .None
+    while true {
+        ix.work += 1u64
+        let sl = ix.slots[at]
+        match sl.tag {
+            .Empty => {
+                let dest = deleted ?? at
+                if deleted.is_none() {
+                    ix.map_used += 1u64
+                }
+                ix.slots[dest] = VMapSlot { tag: .Occupied, node: node_id }
+                ix.map_size += 1u64
+                return
+            }
+            .Deleted => {
+                if deleted.is_none() {
+                    deleted = .Some(at)
+                }
+            }
+            .Occupied => {}
+        }
+        at = (at + 1u64) & mask
+    }
+}
+
+fn VirtualIndex.map_remove(mut ix: VirtualIndex, key: VKey) {
+    if ix.slots.len() == 0u64 { return }
+    let mask = ix.slots.len() - 1u64
+    let at = key.hash() & mask
+    while true {
+        ix.work += 1u64
+        let sl = ix.slots[at]
+        match sl.tag {
+            .Empty => return
+            .Deleted => {}
+            .Occupied => {
+                if VKey.eql(ix.nodes[sl.node.to_u64()].key, key) {
+                    ix.slots[at] = VMapSlot { tag: .Deleted, node: VNODE_NONE }
+                    ix.map_size -= 1u64
+                    return
+                }
+            }
+        }
+        at = (at + 1u64) & mask
+    }
+}
+
+pub fn VirtualIndex.reserve(mut ix: VirtualIndex, additional: u64) fails { VError } {
+    let .Some(need) = checked_add_u64(ix.map_size, additional) else { fail .InvalidBounds }
+    if ix.slots.len() != 0u64 && need <= ix.slots.len() / 2u64 && ix.map_used + additional <= (ix.slots.len() * 3u64) / 4u64 {
+        return
+    }
+    let cap: u64 = 8u64
+    while need > cap / 2u64 {
+        let .Some(next) = checked_mul_u64(cap, 2u64) else { fail .InvalidBounds }
+        cap = next
+    }
+    let old_slots = std.mem.replace(mut ix.slots, Vec.with_capacity(cap))
+    for _ in 0u64..cap {
+        ix.slots.push(VMapSlot { tag: .Empty, node: VNODE_NONE })
+    }
+    ix.map_size = 0u64
+    ix.map_used = 0u64
+    for i in 0u64..old_slots.len() {
+        if old_slots[i].tag == .Occupied {
+            ix.map_put(old_slots[i].node)
+        }
+    }
+}
+
+fn VirtualIndex.alloc_node(mut ix: VirtualIndex, key: VKey, len: u32, sep: [u8]) -> u32 {
+    let sep16 = utf16_len(sep)
+    let sep_copy: Vec<u8> = Vec.with_capacity(sep.len())
+    for i in 0u64..sep.len() {
+        sep_copy.push(sep[i])
+    }
+    let node = VNode {
+        alive: true
+        attached: true
+        key: key.clone_key()
+        len: len
+        separator: sep16
+        separator_after: move sep_copy
+        parent: VNODE_NONE
+        left: VNODE_NONE
+        right: VNODE_NONE
+        height: 1u32
+        count: 1u64
+        units: len.to_u64() + sep16.to_u64()
+    }
+    if ix.free.len() > 0u64 {
+        let id = ix.free.pop() catch { NotFound => 0u32 }
+        ix.nodes[id.to_u64()] = move node
+        id
+    } else {
+        let id = ix.nodes.len().to_u32()
+        ix.nodes.push(move node)
+        id
+    }
+}
+
+pub fn VirtualIndex.destroy_detached(mut ix: VirtualIndex, id: u32) {
+    ix.nodes[id.to_u64()] = empty_vnode()
+    ix.free.push(id)
+}
+
+pub fn VirtualIndex.insert(mut ix: VirtualIndex, at: u64, key: VKey, len: u32, sep: [u8]) -> u32 fails { VError } {
+    if at > ix.count() { fail .InvalidBounds }
+    if !key.valid() { fail .InvalidKey }
+    if ix.map_get(key) != VNODE_NONE { fail .DuplicateKey }
+    let sep16 = utf16_len(sep)
+    let root_u = ix.units_of(ix.root)
+    if root_u > std.u64.MAX - len.to_u64() - sep16.to_u64() { fail .InvalidBounds }
+    ix.reserve(1u64)?
+    let id = ix.alloc_node(key, len, sep)
+    ix.root = ix.insert_at(ix.root, at, id, VNODE_NONE)
+    ix.map_put(id)
+    id
+}
+
+pub fn VirtualIndex.detach(mut ix: VirtualIndex, at: u64) -> u32 fails { VError } {
+    if at >= ix.count() { fail .InvalidBounds }
+    ix.detach_unchecked(at)
+}
+
+pub fn VirtualIndex.detach_unchecked(mut ix: VirtualIndex, at: u64) -> u32 {
+    let (new_root, rem) = ix.take_at(ix.root, at)
+    ix.root = new_root
+    let k = ix.nodes[rem.to_u64()].key.clone_key()
+    ix.map_remove(k)
+    ix.nodes[rem.to_u64()].attached = false
+    ix.nodes[rem.to_u64()].parent = VNODE_NONE
+    ix.nodes[rem.to_u64()].left = VNODE_NONE
+    ix.nodes[rem.to_u64()].right = VNODE_NONE
+    ix.fix(rem)
+    rem
+}
+
+pub fn VirtualIndex.attach(mut ix: VirtualIndex, at: u64, id: u32) fails { VError } {
+    if at > ix.count() { fail .InvalidBounds }
+    if ix.nodes[id.to_u64()].attached { fail .AlreadyAttached }
+    let k = ix.nodes[id.to_u64()].key.clone_key()
+    if ix.map_get(k) != VNODE_NONE { fail .DuplicateKey }
+    if ix.map_used >= ix.slots.len() { fail .Capacity }
+    if ix.units_of(ix.root) > std.u64.MAX - ix.nodes[id.to_u64()].units { fail .InvalidBounds }
+    ix.attach_unchecked(at, id)
+}
+
+pub fn VirtualIndex.attach_unchecked(mut ix: VirtualIndex, at: u64, id: u32) {
+    ix.root = ix.insert_at(ix.root, at, id, VNODE_NONE)
+    ix.map_put(id)
+    ix.nodes[id.to_u64()].attached = true
+}
+
+pub fn VirtualIndex.remove(mut ix: VirtualIndex, at: u64) fails { VError } {
+    let rem = ix.detach(at)?
+    ix.destroy_detached(rem)
+}
+
+pub fn VirtualIndex.get_id(mut ix: VirtualIndex, key: VKey) -> u32 {
+    ix.map_get(key)
+}
+
+pub fn VirtualIndex.node_at(mut ix: VirtualIndex, at_index: u64) -> u32 {
+    let n = ix.root
+    let rem = at_index
+    while n != VNODE_NONE {
+        ix.work += 1u64
+        let left = ix.nodes[n.to_u64()].left
+        let left_sz = ix.size_of(left)
+        if rem == left_sz { return n }
+        if rem < left_sz {
+            n = left
+        } else {
+            rem -= left_sz + 1u64
+            n = ix.nodes[n.to_u64()].right
+        }
+    }
+    VNODE_NONE
+}
+
+pub fn VirtualIndex.successor(mut ix: VirtualIndex, id: u32) -> u32 {
+    ix.work += 1u64
+    let r = ix.nodes[id.to_u64()].right
+    if r != VNODE_NONE {
+        let cur = r
+        while ix.nodes[cur.to_u64()].left != VNODE_NONE {
+            ix.work += 1u64
+            cur = ix.nodes[cur.to_u64()].left
+        }
+        return cur
+    }
+    let cur = id
+    while ix.nodes[cur.to_u64()].parent != VNODE_NONE {
+        ix.work += 1u64
+        let p = ix.nodes[cur.to_u64()].parent
+        if ix.nodes[p.to_u64()].left == cur { return p }
+        cur = p
+    }
+    VNODE_NONE
+}
+
+pub fn VirtualIndex.index_of_id(mut ix: VirtualIndex, id: u32) -> u64 {
+    let result = ix.size_of(ix.nodes[id.to_u64()].left)
+    let n = id
+    ix.work += 1u64
+    while ix.nodes[n.to_u64()].parent != VNODE_NONE {
+        ix.work += 1u64
+        let p = ix.nodes[n.to_u64()].parent
+        if ix.nodes[p.to_u64()].right == n {
+            result += ix.size_of(ix.nodes[p.to_u64()].left) + 1u64
+        }
+        n = p
+    }
+    result
+}
+
+pub fn VirtualIndex.index_of(mut ix: VirtualIndex, key: VKey) -> Option<u64> {
+    let id = ix.map_get(key)
+    if id == VNODE_NONE { .None } else { .Some(ix.index_of_id(id)) }
+}
+
+pub fn VirtualIndex.offset_of(mut ix: VirtualIndex, key: VKey) -> Option<u64> {
+    let id = ix.map_get(key)
+    if id == VNODE_NONE { return .None }
+    let result = ix.units_of(ix.nodes[id.to_u64()].left)
+    let n = id
+    ix.work += 1u64
+    while ix.nodes[n.to_u64()].parent != VNODE_NONE {
+        ix.work += 1u64
+        let p = ix.nodes[n.to_u64()].parent
+        if ix.nodes[p.to_u64()].right == n {
+            let pn = ix.nodes[p.to_u64()]
+            result += ix.units_of(pn.left) + pn.len.to_u64() + pn.separator.to_u64()
+        }
+        n = p
+    }
+    .Some(result)
+}
+
+pub fn VirtualIndex.update_length(mut ix: VirtualIndex, key: VKey, len: u32) fails { VError } {
+    let id = ix.map_get(key)
+    if id == VNODE_NONE { fail .UnknownKey }
+    let cur = ix.nodes[id.to_u64()].len
+    if len > cur && ix.units_of(ix.root) > std.u64.MAX - (len - cur).to_u64() {
+        fail .InvalidBounds
+    }
+    ix.set_length_unchecked(id, len)
+}
+
+pub fn VirtualIndex.set_length_unchecked(mut ix: VirtualIndex, id: u32, len: u32) {
+    ix.nodes[id.to_u64()].len = len
+    let n = id
+    while n != VNODE_NONE {
+        ix.work += 1u64
+        ix.fix(n)
+        n = ix.nodes[n.to_u64()].parent
+    }
+}
+
+// ---- Journal & Catalog ----
+
+@derive(Copy, Eq, Show)
+pub enum VUndoEntry {
+    Inserted { node: u32 }
+    Removed { node: u32, at: u64 }
+    Text { node: u32, old_len: u32 }
+}
+
+pub struct VirtualJournal {
+    pub entries: Vec<VUndoEntry>
+    pub initial_selection: Option<VSelection>
+    pub initial_ended: Option<VEndReason>
+    pub initial_revision: u64
+    pub active: bool
+}
+
+pub fn VirtualJournal.new() -> VirtualJournal {
+    VirtualJournal {
+        entries: []
+        initial_selection: .None
+        initial_ended: .None
+        initial_revision: 0u64
+        active: false
+    }
+}
+
+pub fn VirtualJournal.rollback(mut j: VirtualJournal, mut c: VirtualCatalog) {
+    if !j.active { return }
+    let k = j.entries.len()
+    while k > 0u64 {
+        k -= 1u64
+        match j.entries[k] {
+            .Inserted { node } => {
+                let at = c.index.index_of_id(node)
+                let rem = c.index.detach_unchecked(at)
+                c.index.destroy_detached(rem)
+            }
+            .Removed { node, at } => {
+                c.index.attach_unchecked(at, node)
+            }
+            .Text { node, old_len } => {
+                c.index.set_length_unchecked(node, old_len)
+            }
+        }
+    }
+    c.selection = match j.initial_selection {
+        .Some(s) => .Some(s.clone_sel())
+        .None => .None
+    }
+    c.ended = j.initial_ended
+    c.revision = j.initial_revision
+    j.entries.clear()
+    j.active = false
+    c.staged = false
+}
+
+pub fn VirtualJournal.commit(mut j: VirtualJournal, mut c: VirtualCatalog) {
+    if !j.active { return }
+    for i in 0u64..j.entries.len() {
+        if j.entries[i] is .Removed { node, at: _ } {
+            c.index.destroy_detached(node)
+        }
+    }
+    j.entries.clear()
+    j.active = false
+    c.staged = false
+}
+
+pub struct VirtualCatalog {
+    pub index: VirtualIndex
+    pub staged: bool
+    pub binding_work: u64
+    pub revision: u64
+    pub selection: Option<VSelection>
+    pub ended: Option<VEndReason>
+}
+
+pub fn VirtualCatalog.new() -> VirtualCatalog {
+    VirtualCatalog {
+        index: VirtualIndex.new()
+        staged: false
+        binding_work: 0u64
+        revision: 0u64
+        selection: .None
+        ended: .None
+    }
+}
+
+pub fn VirtualCatalog.row_count(c: VirtualCatalog) -> u64 {
+    c.index.count()
+}
+
+fn VirtualCatalog.validate_pos(mut c: VirtualCatalog, p: VPos) -> u32 fails { VError } {
+    let id = c.index.get_id(p.key)
+    if id == VNODE_NONE { fail .UnknownKey }
+    if p.at > c.index.nodes[id.to_u64()].len { fail .InvalidBounds }
+    id
+}
+
+pub fn VirtualCatalog.order_pos(mut c: VirtualCatalog, x: VPos, y: VPos) -> Ordering {
+    let i = c.index.index_of(x.key) ?? 0u64
+    let j = c.index.index_of(y.key) ?? 0u64
+    if i < j {
+        .Less
+    } else if i > j {
+        .Greater
+    } else if x.at < y.at {
+        .Less
+    } else if x.at > y.at {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn VirtualCatalog.select(mut c: VirtualCatalog, anchor: VPos, focus: VPos) fails { VError } {
+    if c.staged { fail .TransactionActive }
+    let an = c.validate_pos(anchor)?
+    let fn_id = c.validate_pos(focus)?
+    let x = VPos { key: c.index.nodes[an.to_u64()].key.clone_key(), at: anchor.at }
+    let y = VPos { key: c.index.nodes[fn_id.to_u64()].key.clone_key(), at: focus.at }
+    c.selection = .Some(VSelection {
+        anchor: x.clone_pos()
+        focus: y.clone_pos()
+        base_start: x
+        base_end: y
+    })
+    c.ended = .None
+}
+
+pub fn VirtualCatalog.select_all(mut c: VirtualCatalog) -> bool fails { VError } {
+    if c.staged { fail .TransactionActive }
+    let cnt = c.index.count()
+    if cnt == 0u64 { return false }
+    let first = c.index.node_at(0u64)
+    let last = c.index.node_at(cnt - 1u64)
+    let fk = c.index.nodes[first.to_u64()].key.clone_key()
+    let lk = c.index.nodes[last.to_u64()].key.clone_key()
+    let ll = c.index.nodes[last.to_u64()].len
+    c.select(VPos { key: fk, at: 0u32 }, VPos { key: lk, at: ll })?
+    true
+}
+
+pub fn VirtualCatalog.publish(mut c: VirtualCatalog, p: VPublication) fails { VError } {
+    let j = VirtualJournal.new()
+    c.stage(p, mut j)?
+    j.commit(mut c)
+}
+
+fn v_after_delete(at: u32, off: u32, del: u32) -> u32 {
+    if at <= off { return at }
+    if at - off >= del { at - del } else { off }
+}
+
+fn v_splice_pair(mut lo: VPos, mut hi: VPos, sp: VTextSplice) {
+    let on_lo = VKey.eql(lo.key, sp.key)
+    let on_hi = VKey.eql(hi.key, sp.key)
+    if !on_lo && !on_hi { return }
+    let l = if on_lo { v_after_delete(lo.at, sp.offset, sp.delete) } else { lo.at }
+    let h = if on_hi { v_after_delete(hi.at, sp.offset, sp.delete) } else { hi.at }
+    let collapsed = on_lo && on_hi && l == h
+    lo.at = if on_lo && l >= sp.offset { l + sp.insert } else { l }
+    hi.at = if on_hi && (h > sp.offset || (h == sp.offset && collapsed)) { h + sp.insert } else { h }
+}
+
+fn v_remap_one(mut p: VPos, rm: VRemap, target: VKey) {
+    if !VKey.eql(p.key, rm.from.key) || p.at < rm.from.at || p.at - rm.from.at > rm.length {
+        return
+    }
+    let d = p.at - rm.from.at
+    if (d == 0u32 && !rm.include_start) || (d == rm.length && !rm.include_end) {
+        return
+    }
+    p.key = target.clone_key()
+    p.at = rm.to.at + d
+}
+
+fn VirtualCatalog.apply_remap(mut c: VirtualCatalog, rm: VRemap) fails { VError } {
+    let from = c.validate_pos(rm.from)?
+    let to = c.validate_pos(rm.to)?
+    let from_len = c.index.nodes[from.to_u64()].len
+    let to_len = c.index.nodes[to.to_u64()].len
+    if rm.length > from_len - rm.from.at || rm.length > to_len - rm.to.at {
+        fail .InvalidBounds
+    }
+    if c.selection is .Some(s) {
+        let next_s = s.clone_sel()
+        let tk = c.index.nodes[to.to_u64()].key.clone_key()
+        v_remap_one(mut next_s.anchor, rm, tk)
+        v_remap_one(mut next_s.focus, rm, tk)
+        v_remap_one(mut next_s.base_start, rm, tk)
+        v_remap_one(mut next_s.base_end, rm, tk)
+        c.selection = .Some(next_s)
+    }
+}
+
+pub fn VirtualCatalog.stage(mut c: VirtualCatalog, p: VPublication, mut j: VirtualJournal) fails { VError } {
+    if c.staged || j.active { fail .TransactionActive }
+    if p.base_revision != c.revision || p.revision <= c.revision { fail .StaleRevision }
+    let inserts: u64 = 0u64
+    for i in 0u64..p.edits.len() {
+        if p.edits[i] is .Rows { splice } {
+            let .Some(next) = checked_add_u64(inserts, splice.insert.len()) else { fail .InvalidBounds }
+            inserts = next
+        }
+    }
+    if inserts > std.u32.MAX.to_u64() { fail .InvalidBounds }
+    if inserts > 0u64 {
+        c.index.reserve(inserts)?
+    }
+    j.entries.clear()
+    j.initial_selection = match c.selection {
+        .Some(s) => .Some(s.clone_sel())
+        .None => .None
+    }
+    j.initial_ended = c.ended
+    j.initial_revision = c.revision
+    j.active = true
+    c.staged = true
+    errdefer j.rollback(mut c)
+
+    for ei in 0u64..p.edits.len() {
+        match p.edits[ei] {
+            .Rows { splice } => {
+                if splice.index > c.index.count() || splice.delete > c.index.count() - splice.index {
+                    fail .InvalidBounds
+                }
+                for _ in 0u64..splice.delete {
+                    let nid = c.index.detach_unchecked(splice.index)
+                    j.entries.push(.Removed { node: nid, at: splice.index })
+                    if c.selection is .Some(s) {
+                        let k = c.index.nodes[nid.to_u64()].key
+                        if VKey.eql(k, s.anchor.key)
+                            || VKey.eql(k, s.focus.key)
+                            || VKey.eql(k, s.base_start.key)
+                            || VKey.eql(k, s.base_end.key)
+                        {
+                            c.selection = .None
+                            c.ended = .Some(.EndpointRemoved)
+                        }
+                    }
+                }
+                for k in 0u64..splice.insert.len() {
+                    let inp = splice.insert[k]
+                    if !inp.key.valid() { fail .InvalidKey }
+                    if !is_valid_utf8(inp.separator_after.view_of()) { fail .InvalidKey }
+                    let nid = c.index.insert(
+                        splice.index + k,
+                        inp.key.clone_key(),
+                        inp.len16,
+                        inp.separator_after.view_of(),
+                    )?
+                    j.entries.push(.Inserted { node: nid })
+                }
+            }
+            .Text { splice } => {
+                let id = c.index.get_id(splice.key)
+                if id == VNODE_NONE { fail .UnknownKey }
+                let old = c.index.nodes[id.to_u64()].len
+                if splice.offset > old
+                    || splice.delete > old - splice.offset
+                    || splice.insert > std.u32.MAX - (old - splice.delete)
+                {
+                    fail .InvalidBounds
+                }
+                let next_len = old - splice.delete + splice.insert
+                c.index.set_length_unchecked(id, next_len)
+                j.entries.push(.Text { node: id, old_len: old })
+                if std.mem.take(mut c.selection) is .Some(s) {
+                    if c.order_pos(s.anchor, s.focus) == .Greater {
+                        v_splice_pair(mut s.focus, mut s.anchor, splice)
+                    } else {
+                        v_splice_pair(mut s.anchor, mut s.focus, splice)
+                    }
+                    if c.order_pos(s.base_start, s.base_end) == .Greater {
+                        v_splice_pair(mut s.base_end, mut s.base_start, splice)
+                    } else {
+                        v_splice_pair(mut s.base_start, mut s.base_end, splice)
+                    }
+                    c.selection = .Some(s)
+                }
+            }
+            .Remap { remap } => {
+                c.apply_remap(remap)?
+            }
+        }
+    }
+    c.revision = p.revision
+}
+
+@derive(Copy)
+struct VPartEntry {
+    row: u32
+    start: u32
+    end: u32
+}
+
+/// Validates realized bindings for uniqueness/non-overlap (LSD radix sort on `(row, start)`)
+/// and projects the catalog selection onto realized `SelectPart`s.
+pub fn VirtualCatalog.parts(mut c: VirtualCatalog, bindings: [VBinding], mut out: Vec<SelectPart>) fails { VError } {
+    if bindings.len() == 0u64 { return }
+    let cap: u64 = 8u64
+    let .Some(required) = checked_mul_u64(bindings.len(), 2u64) else { fail .InvalidBounds }
+    while cap < required {
+        let .Some(next) = checked_mul_u64(cap, 2u64) else { fail .InvalidBounds }
+        cap = next
+    }
+    let mask = cap - 1u64
+    let node_set: Vec<Option<u32>> = Vec.with_capacity(cap)
+    let row_set: Vec<Option<u32>> = Vec.with_capacity(cap)
+    for _ in 0u64..cap {
+        node_set.push(.None)
+        row_set.push(.None)
+    }
+    c.binding_work += cap * 2u64
+    let entries: Vec<VPartEntry> = Vec.with_capacity(bindings.len())
+    let repeated_row = false
+
+    for i in 0u64..bindings.len() {
+        let b = bindings[i]
+        let rid = c.index.get_id(b.key)
+        if rid == VNODE_NONE { fail .UnknownKey }
+        let rlen = c.index.nodes[rid.to_u64()].len
+        if b.generation == 0u32 || b.start > rlen || b.len > rlen - b.start {
+            fail .InvalidBounds
+        }
+        let nslot = hash_u64(0u64, b.node.to_u64()) & mask
+        while true {
+            c.binding_work += 1u64
+            match node_set[nslot] {
+                .Some(prev) => {
+                    if prev == b.node { fail .DuplicateBinding }
+                }
+                .None => {
+                    node_set[nslot] = .Some(b.node)
+                    break
+                }
+            }
+            nslot = (nslot + 1u64) & mask
+        }
+        let rslot = hash_u64(1u64, rid.to_u64()) & mask
+        while true {
+            c.binding_work += 1u64
+            match row_set[rslot] {
+                .Some(prev) => {
+                    if prev == rid {
+                        repeated_row = true
+                        break
+                    }
+                }
+                .None => {
+                    row_set[rslot] = .Some(rid)
+                    break
+                }
+            }
+            rslot = (rslot + 1u64) & mask
+        }
+        if b.len != 0u32 {
+            entries.push(VPartEntry { row: rid, start: b.start, end: b.start + b.len })
+        }
+    }
+
+    if repeated_row && entries.len() > 1u64 {
+        let n = entries.len()
+        let src = move entries
+        let dst: Vec<VPartEntry> = Vec.with_capacity(n)
+        for _ in 0u64..n {
+            dst.push(VPartEntry { row: 0u32, start: 0u32, end: 0u32 })
+        }
+        // LSD radix by start (u32), then row id (u32): 8 byte passes.
+        for pass in 0u64..8u64 {
+            let buckets: [u64; 256] = [0u64; 256]
+            let sh = ((pass & 3u64) * 8u64).to_u32()
+            let by_row = pass >= 4u64
+            for ei in 0u64..n {
+                let e = src[ei]
+                let val = if by_row { e.row } else { e.start }
+                let bk = ((val >> sh) & 255u32).to_u64()
+                buckets[bk] += 1u64
+                c.binding_work += 1u64
+            }
+            let total: u64 = 0u64
+            for bi in 0u64..256u64 {
+                let sz = buckets[bi]
+                buckets[bi] = total
+                total += sz
+            }
+            for ei in 0u64..n {
+                let e = src[ei]
+                let val = if by_row { e.row } else { e.start }
+                let bk = ((val >> sh) & 255u32).to_u64()
+                let pos = buckets[bk]
+                dst[pos] = e
+                buckets[bk] = pos + 1u64
+                c.binding_work += 1u64
+            }
+            let tmp = move src
+            src = move dst
+            dst = move tmp
+        }
+        for i in 1u64..n {
+            c.binding_work += 1u64
+            let prev = src[i - 1u64]
+            let cur = src[i]
+            if cur.row == prev.row && cur.start < prev.end {
+                fail .OverlappingBindings
+            }
+        }
+    }
+
+    let .Some(sel) = c.selection else { return }
+    let lo = sel.anchor.clone_pos()
+    let hi = sel.focus.clone_pos()
+    if c.order_pos(lo, hi) == .Greater {
+        let tmp = move lo
+        lo = move hi
+        hi = move tmp
+    }
+    if c.order_pos(lo, hi) == .Equal { return }
+    let first = c.index.index_of(lo.key) ?? 0u64
+    let last = c.index.index_of(hi.key) ?? 0u64
+    let prior: u32 = VNODE_NONE
+    let prior_idx: u64 = 0u64
+    for i in 0u64..bindings.len() {
+        c.binding_work += 1u64
+        let b = bindings[i]
+        let rid = c.index.get_id(b.key)
+        let idx: u64 = if prior != VNODE_NONE && prior == rid {
+            prior_idx
+        } else if prior != VNODE_NONE && c.index.successor(prior) == rid {
+            prior_idx + 1u64
+        } else {
+            c.index.index_of_id(rid)
+        }
+        prior = rid
+        prior_idx = idx
+        if idx < first || idx > last { continue }
+        let rlen = c.index.nodes[rid.to_u64()].len
+        let start = max_u32(b.start, if idx == first { lo.at } else { 0u32 })
+        let end = min_u32(b.start + b.len, if idx == last { hi.at } else { rlen })
+        if end > start {
+            out.push(SelectPart {
+                node: b.node
+                generation: b.generation
+                start: start - b.start
+                end: end - b.start
+            })
+        }
+    }
+}

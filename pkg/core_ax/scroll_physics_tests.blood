@@ -1,0 +1,322 @@
+// Tests for scroll_math, rubber, scroll_rubber, snap, wheel, panzoom, scroll_bars,
+// scroll_events (incl. contentInset edge_now regression!), scroll_remap, scroll_reveal,
+// scroll_wire_check, snap_virtual_y, row_heights, and zero-alloc hot scroll step.
+namespace zrowui_core_ax
+
+const TEST_MS: i64 = 1_000_000i64
+
+fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+fn approx_eq_f32(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+fn make_snap_bytes(flags: u32, interval: f32, rate: f32, offsets: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let total = SNAP_HEADER_SIZE + offsets.len() * 4u64
+    for _ in 0u64..total { out.push(0u8) }
+    ax_wr_u32_le(mut out.slice_mut(0u64, total), 0u64, SNAP_VERSION)
+    ax_wr_u32_le(mut out.slice_mut(0u64, total), 4u64, flags)
+    ax_wr_f32_le(mut out.slice_mut(0u64, total), 8u64, interval)
+    ax_wr_f32_le(mut out.slice_mut(0u64, total), 12u64, rate)
+    ax_wr_u32_le(mut out.slice_mut(0u64, total), 16u64, offsets.len().to_u32())
+    for i in 0u64..offsets.len() {
+        ax_wr_f32_le(mut out.slice_mut(0u64, total), SNAP_HEADER_SIZE + i * 4u64, offsets[i])
+    }
+    out
+}
+
+fn mk_scroller(content_h: f64) -> ScrollState {
+    let ss = ScrollState.new()
+    ss.axes = SCROLL_AXIS_Y
+    ss.laid = true
+    ss.view_w = 200.0f32
+    ss.view_h = 300.0f32
+    ss.content_w = 200.0f64
+    ss.content_h = content_h
+    ss.occupied_w = 200.0f64
+    ss.occupied_h = content_h
+    ss
+}
+
+@budget(max_heap_allocs: 0)
+fn hot_scroll_step_check(mut ss: ScrollState, clock: ScrollClock) -> bool {
+    let r = scroll_container_step(mut ss, 200.0f32, 300.0f32, false, false, clock)
+    r.moved || r.animating || r.gliding
+}
+
+test "scroll_math range, clamp, insets, momentum, latch, and zero-alloc step" {
+    let v = ScrollView {
+        w: 200.0f32, h: 300.0f32, content_w: 200.0f64, content_h: 1000.0f64,
+        axes: SCROLL_AXIS_Y, rtl: false,
+        inset: ScrollInset { lead_x: 0.0f64, trail_x: 0.0f64, lead_y: 40.0f64, trail_y: 20.0f64 },
+    }
+    let r = scroll_range(v)
+    assert r.y.min == -40.0f64
+    assert r.y.max == 720.0f64
+    assert clamp_range(std.f64.NAN, r.y.min, r.y.max) == 0.0f64
+    assert clamp_range(-100.0f64, r.y.min, r.y.max) == -40.0f64
+    assert clamp_range(9999.0f64, r.y.min, r.y.max) == 720.0f64
+    assert approx_eq(ease_out_fma(0.5f32).to_f64(), 0.875f64, 1e-6f64)
+
+    // Momentum glides ~499.5 pt at 1000 pt/s and ends under stop_speed (~2.3 s)
+    let m = Momentum.new()
+    assert !m.start(0i64, 30.0f64, -20.0f64)
+    assert m.start(0i64, 0.0f64, 1000.0f64)
+    let .Some(s1) = m.step(16i64 * TEST_MS) else { assert false; return }
+    assert s1.phase == .Began && s1.dy > 15.5f32 && s1.dy < 16.0f32
+    let total = s1.dy.to_f64()
+    let now = 16i64 * TEST_MS
+    let last_phase = s1.phase
+    while m.live {
+        now += 16i64 * TEST_MS
+        if m.step(now) is .Some(st) {
+            total += st.dy.to_f64()
+            last_phase = st.phase
+        }
+    }
+    assert last_phase == .Ended
+    assert total > 485.0f64 && total < 500.0f64
+
+    // Latch holds first movable container across momentum
+    let latch = ScrollLatch.new()
+    let c1: [LatchCandidate; 2] = [
+        LatchCandidate { id: 1u32, can_move: true, can_stretch: false },
+        LatchCandidate { id: 2u32, can_move: true, can_stretch: false },
+    ]
+    assert latch.route(.Began, .None, 0.0f32, 10.0f32, c1) == .Some(1u32)
+    let c2: [LatchCandidate; 2] = [
+        LatchCandidate { id: 1u32, can_move: false, can_stretch: false },
+        LatchCandidate { id: 2u32, can_move: true, can_stretch: false },
+    ]
+    assert latch.route(.Changed, .None, 0.0f32, 10.0f32, c2) == .Some(1u32)
+    assert latch.route(.None, .Ended, 0.0f32, 0.0f32, c2) == .Some(1u32)
+    assert latch.held_id().is_none()
+
+    // Zero-alloc hot scroll step wrapper
+    let ss = mk_scroller(1000.0f64)
+    ss.motion.move_to(ScrollOffset.new(0.0f64, 120.0f64))
+    assert hot_scroll_step_check(mut ss, ScrollClock { now: 16i64 * TEST_MS, snap: false, reduce: false, scale: 2.0f32 })
+}
+
+test "rubber and scroll_rubber stretch, refresh hold, and RTL" {
+    assert approx_eq(rubber_stretch_for(300.0f64, 0.0f64), 15.0f64, 1e-9f64)
+    assert approx_eq(rubber_force_for(15.0f64, 0.0f64), 300.0f64, 1e-9f64)
+    let full = rubber_force_for(RUBBER_REFRESH_THRESHOLD, RUBBER_REFRESH_THRESHOLD)
+    assert approx_eq(full, 5.6f64 * RUBBER_REFRESH_THRESHOLD, 1e-6f64)
+    assert approx_eq(rubber_stretch_for(full, RUBBER_REFRESH_THRESHOLD), RUBBER_REFRESH_THRESHOLD, 1e-6f64)
+    let peak = rubber_bounce_at(0.0f64, 12.8f64, 80.0f64)
+    assert approx_eq(peak, 0.31f64 * 12.8f64 * 80.0f64 / std.f64.exp(1.0f64), 1e-6f64)
+
+    let ss = mk_scroller(1000.0f64)
+    ss.refresh_on = true
+    ss.gesture = true
+    assert rubber_gesture_event(mut ss, 0.0f32, -300.0f32, .Changed, .None, ScrollClock { now: 0i64, snap: false, reduce: false, scale: 1.0f32 })
+    assert ss.band[1].s > -RUBBER_REFRESH_THRESHOLD && ss.band[1].s < -15.0f64
+    assert rubber_gesture_event(mut ss, 0.0f32, -200.0f32, .Changed, .None, ScrollClock { now: 8i64 * TEST_MS, snap: false, reduce: false, scale: 1.0f32 })
+    assert ss.band[1].s <= -RUBBER_REFRESH_THRESHOLD
+    ss.gesture = false
+    let st = rubber_frame(mut ss, ScrollClock { now: 16i64 * TEST_MS, snap: false, reduce: false, scale: 1.0f32 })
+    assert st.animating && ss.refresh_owed && ss.refresh_asked == 1u16 && rubber_holding(ss)
+    assert refresh_indicator(ss, 200.0f32).is_some()
+}
+
+test "snap parse, nearest, step, reach, release, paging, and Flick" {
+    let empty_off: [f32; 0] = []
+    let bytes = make_snap_bytes(SNAP_FLAG_INTERVAL | SNAP_FLAG_START | SNAP_FLAG_END, 100.0f32, 0.998f32, empty_off)
+    let tbl = snap_parse(bytes.view_of())?
+    let g = SnapGeometry.new(250.0f32, 750.0f64)
+    assert snap_nearest(tbl, g, 60.0f64) == 100.0f64
+    assert snap_nearest(tbl, g, 730.0f64) == 750.0f64
+    assert snap_step(tbl, g, 100.0f64, true) == 200.0f64
+    assert snap_reach(tbl, g, 201.0f64, true) == 300.0f64
+    assert snap_release(tbl, g, 150.0f64, 1000.0f64) == 700.0f64
+    assert snap_release(tbl, g, 110.0f64, 49.0f64) == 100.0f64
+
+    // Reject duplicate/unsorted offsets and bad mode combinations
+    let bad_off: [f32; 2] = [30.0f32, 10.0f32]
+    let bad_bytes = make_snap_bytes(SNAP_FLAG_OFFSETS, 0.0f32, 0.998f32, bad_off)
+    let parsed_bad = (try snap_validate(bad_bytes.view_of())).is_ok()
+    assert !parsed_bad
+
+    // Flick velocity ignores old deltas before reversal
+    let f = Flick.new()
+    for k in 0i64..=40i64 { f.add(k * 10i64 * TEST_MS, 10.0f64) }
+    assert approx_eq(f.velocity(400i64 * TEST_MS), 1100.0f64, 1e-6f64)
+    f.add(450i64 * TEST_MS, -60.0f64)
+    assert approx_eq(f.velocity(450i64 * TEST_MS), 0.0f64, 1e-6f64)
+}
+
+test "wheel gesture routes, latches, snaps, and stops" {
+    let scrollers: Vec<ScrollState> = [mk_scroller(1000.0f64), mk_scroller(1000.0f64)]
+    let chain: [WheelLink; 2] = [
+        WheelLink { handle: zrowui_core_wire.Handle.new(1u32, 1u32), dx: 0.0f32, dy: 50.0f32, live: true, is_window: false, is_scroll: true, in_tree: true, policy: WHEEL_POLICY_DEFAULT, scroller_idx: 0u32 },
+        WheelLink { handle: zrowui_core_wire.Handle.new(2u32, 1u32), dx: 0.0f32, dy: 50.0f32, live: true, is_window: false, is_scroll: true, in_tree: true, policy: WHEEL_POLICY_STOP, scroller_idx: 1u32 },
+    ]
+    let g = WheelGesture.new()
+    let clk = ScrollClock { now: 10i64 * TEST_MS, snap: false, reduce: false, scale: 1.0f32 }
+    let r = g.route(mut scrollers, chain, true, .Began, .None, clk)
+    assert r.outcome == .Moved
+    assert scrollers[0].motion.y == 50.0f64
+    assert scrollers[1].motion.y == 0.0f64
+    assert wheel_phase_of(WHEEL_PHASE_ENDED | WHEEL_PHASE_CHANGED) == .Ended
+    assert !wheel_ends_gesture_on(true, .Ended, .None)
+    assert wheel_ends_gesture_on(false, .Ended, .None)
+}
+
+test "panzoom anchor zoom, bounds, wheel factor, validation, and Echo wrap-around" {
+    let target = zrowui_core_wire.Handle.new(2u32, 1u32)
+    let c = PanZoomCfg.default_for(1u32, target)
+    c.min = 0.5f32
+    c.max = 4.0f32
+    let g = PanZoomGeo { ox: 12.0f32, oy: 8.0f32, wx: 150.0f32, wy: 100.0f32, vw: 400.0f32, vh: 300.0f32, cw: 0.0f32, ch: 0.0f32 }
+    let v = PanZoomView { scale: 1.5f32, x: -30.0f32, y: 20.0f32 }
+    let px = 120.0f32
+    let py = 90.0f32
+    let qx = (px - g.ox - g.wx - v.x) / v.scale + g.wx
+    let qy = (py - g.oy - g.wy - v.y) / v.scale + g.wy
+    let z = panzoom_zoom_at(c, g, v, px, py, 2.0f32)
+    assert z.scale == 3.0f32
+    assert approx_eq_f32(g.ox + g.wx + z.x + z.scale * (qx - g.wx), px, 1e-3f32)
+    assert approx_eq_f32(g.oy + g.wy + z.y + z.scale * (qy - g.wy), py, 1e-3f32)
+
+    assert panzoom_wheel_factor(10.0f32, false) < 1.0f32
+    assert panzoom_wheel_factor(10.0f32, true) > 1.0f32
+    assert panzoom_magnify_factor(-5.0f32) == PANZOOM_MAGNIFY_FLOOR
+    assert panzoom_valid_prop(zrowui_abi.INPUT_PROP_PAN_ZOOM, 5u64 | (1u64 << 32u64))
+    assert !panzoom_valid_prop(zrowui_abi.INPUT_PROP_PAN_ZOOM, 5u64)
+
+    assert !stamp_at_or_after(0u32, 5u64)
+    assert stamp_at_or_after(2u32, 0xffff_fffeu64)
+    let e = Echo.new()
+    e.begin(target, [10u32, 11u32])
+    assert e.drops(target, 10u32) && !e.drops(target, 12u32)
+    e.ended()
+    e.told(10u64)
+    e.begin_txn(9u32)
+    assert e.drops(target, 10u32)
+    e.begin_txn(10u32)
+    assert !e.drops(target, 10u32)
+}
+
+test "scroll_events edge_now respects contentInset negative min (regression)" {
+    // Regression test for scroll_events.zig:119-123 bug:
+    // With contentInset.top = 40 (min = -40), at y = -40 at_start_y=true & start_y=0;
+    // at y = 0 (40pt scrolled down from start!), at_start_y MUST be false & start_y == 40!
+    let ss = mk_scroller(1000.0f64)
+    ss.content_inset = [40.0f32, 0.0f32, 0.0f32, 0.0f32] // top=40 -> lead_y=40 -> min=-40
+    ss.motion.move_to(ScrollOffset.new(0.0f64, -40.0f64))
+    let e0 = scroll_edge_now(ss)
+    assert (e0.flags & zrowui_abi.SCROLL_SCROLL_EDGE_AT_START_Y) != 0u32
+    assert e0.start_y == 0.0f32
+
+    ss.motion.move_to(ScrollOffset.new(0.0f64, 0.0f64))
+    let e1 = scroll_edge_now(ss)
+    assert (e1.flags & zrowui_abi.SCROLL_SCROLL_EDGE_AT_START_Y) == 0u32
+    assert approx_eq_f32(e1.start_y, 40.0f32, 1e-4f32)
+}
+
+test "scroll_wire_check rejects retired SCROLL_ROWS_SHIFT and snap_virtual_y parity" {
+    let shift_rec: [u32; 8] = [zrowui_abi.SCROLL_OP_SCROLL, zrowui_core_wire.SCROLL_ROWS_SHIFT, 0u32, 1u32, 0u32, 0u32, 0u32, 0u32]
+    let empty: Vec<u8> = []
+    let ok = (try scroll_wire_check(shift_rec, empty.view_of())).is_ok()
+    assert !ok
+
+    let set_rec: [u32; 8] = [zrowui_abi.SCROLL_OP_SCROLL, zrowui_core_wire.SCROLL_SET, 0u32, 1u32, 0u32, 0u32, 0u32, 0u32]
+    scroll_wire_check(set_rec, empty.view_of())?
+
+    let base = 549755813888.125f64
+    let ty = 1.5416259765625f64
+    assert snap_virtual_y(base, ty, 1.5f64) == 1.8125f64
+    assert snap_virtual_y(-base, -ty, 1.5f64) == -1.8125f64
+    assert snap_virtual_y(4.0f64, -1.0f64, 1.5f64) == -1.0f64
+    assert snap_virtual_y(1.0f64, -1.25f64, 2.0f64) == -3.0f64
+}
+
+test "row_heights sparse blocks, top, row_at, remap, and scroll_remap" {
+    let hs = RowHeights.new(20.0f64)
+    hs.resize(200u32)?
+    hs.set(10i64, 50.0f32)
+    hs.set(130i64, 30.0f32)
+    assert hs.measured() == 2u32
+    assert approx_eq(hs.estimate(), 40.0f64, 1e-12f64)
+    assert hs.known(10u32) && !hs.known(11u32)
+    let t11 = hs.top(11i64, 2.0f64)
+    let t10 = hs.top(10i64, 2.0f64)
+    assert approx_eq(t11 - t10, 52.0f64, 1e-12f64)
+    assert hs.row_at(t10 + 1.0f64, 2.0f64) == 10u32
+
+    let runs: [u32; 3] = [10u32, 5u32, 20u32]
+    assert remap_map(runs, 12u32) == .Some(22u32)
+    assert remap_map(runs, 9u32).is_none()
+    hs.remap(runs, 0u32, 200u32, 200u32)?
+    assert hs.known(20u32) && !hs.known(10u32)
+    assert approx_eq(hs.height(20i64), 50.0f64, 1e-6f64)
+}
+
+test "scroll_bars fade and color mixing reuse zrowui_core_anim" {
+    let fx = BarFx.new()
+    let look = BarLook.default_fluid()
+    assert bar_step(mut fx, look, BarInputs { now: 0i64, snap: true, reduce: false, hovered: true, dragging: false, always: false, x: 0.0f64, y: 0.0f64 }) == false
+    assert fx.show && fx.fade_value == 1.0f32
+    let base = zrowui_core_anim.Color { r: 0u8, g: 0u8, b: 0u8, a: 100u8 }
+    let hover = zrowui_core_anim.Color { r: 255u8, g: 0u8, b: 0u8, a: 255u8 }
+    let mixed = bar_color(base, hover, 1.0f32, 0.5f32)
+    assert mixed.r > 100u8 && mixed.a > 150u8
+}
+
+test "virtual scroll reveal, evaluate_scroll_interests, and remap_take" {
+    let ss = mk_scroller(2000.0f64)
+    ss.virt_set = true
+    ss.virt_count = 100u32
+    ss.virt_estimate = 20.0f32
+    let v = VirtualState.new(20.0f64)
+    v.hs.resize(100u32)?
+    v.hs.set(10i64, 20.0f32)
+    v.laid = true
+    v.laid_n = 100u32
+    v.laid_hh = 300.0f64
+    v.laid_extent = 2000.0f64
+    for i in 0u32..16u32 {
+        v.rows.push(VirtualRow { index: i, node: i + 1u32, sticky: false, cy: 0.0f64, has_was: false, was: 0.0f32 })
+    }
+    ss.virt = .Some(v)
+
+    // evaluate_scroll_interests exercises the std.mem.replace virtual path and queues a range request
+    let reg = InterestRegistry.new()
+    let link = reg.attach(1u32, 1u32, INTEREST_NONE, .Range)
+    let metrics = RangeEvalMetrics.default()
+    evaluate_scroll_interests(mut reg, link, mut ss, 1_000_000_000u64, true, mut metrics)
+    assert metrics.range_requests == 1u64
+    assert reg.any_queued()
+
+    // reveal_row_evaluate: cancelled, removed, done (already in view), aim (below viewport)
+    let taken = std.mem.replace(mut ss.virt, .None)
+    let .Some(vr) = taken else { assert false; return }
+    let p = RowReveal {
+        row: 10u32, alignment: zrowui_abi.SCROLL_SCROLL_ALIGN_NEAREST.to_u8(), edge: .Undecided,
+        delta: 0.0f64, has_hint: false, hint: 0u32, insets: [0.0f32; 4],
+        animated: false, intent: 3u32, passes: 0u8, has_target: false, target: 0.0f64, started: false,
+    }
+    assert reveal_row_evaluate(mut vr, 300.0f64, 0.0f64, 1730.0f64, 100u32, 4u32, mut p) is .Cancelled
+    let p_oos = p
+    p_oos.row = 120u32
+    assert reveal_row_evaluate(mut vr, 300.0f64, 0.0f64, 1730.0f64, 100u32, 3u32, mut p_oos) is .Removed
+    assert reveal_row_evaluate(mut vr, 300.0f64, 0.0f64, 1730.0f64, 100u32, 3u32, mut p) is .Done
+    let p_far = p
+    p_far.row = 50u32
+    assert reveal_row_evaluate(mut vr, 300.0f64, 0.0f64, 1730.0f64, 100u32, 3u32, mut p_far) is .Aim(_)
+    ss.virt = .Some(vr)
+
+    // remap_take moves anchor/reveal across the std.mem.replace path
+    ss.row_reveal = .Some(p)
+    let remap_words: [u32; 6] = [0u32, 100u32, 105u32, 10u32, 5u32, 20u32]
+    remap_take(mut ss, remap_words, 0u8, 7u16)?
+    assert ss.applied_seq == 7u16
+    let .Some(rp) = ss.row_reveal else { assert false; return }
+    assert rp.row == 20u32
+    let .Some(va) = ss.virt else { assert false; return }
+    assert va.hs.known(20u32) && !va.hs.known(10u32) && va.flip_due && !va.req_valid
+}

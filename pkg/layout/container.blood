@@ -1,0 +1,574 @@
+namespace zrowui_layout
+
+// Size container queries, overlay decoding, display override settling, and stats
+// (`layout/container.zig`). Reuses `zrowui_core_tree.ContainerTable` and `ContainerNodeState`.
+
+pub const MAX_CQ_ROUNDS: u32 = 8u32
+
+/// Finds the nearest live ancestor of `idx` matching container `name` (`0` = any container).
+fn cq_find_anchor(tree: zrowui_core_tree.Tree, idx: u32, name: u32) -> u32 {
+    let c = tree.nodes[idx.to_u64()].parent
+    let steps: u32 = 0u32
+    while c != NONE_IDX && steps <= MAX_DEPTH {
+        let cn = tree.nodes[c.to_u64()]
+        if cn.paint_slot != NONE_IDX {
+            let psi = cn.paint_slot.to_u64()
+            let is_fld = tree.paints[psi].field_slot != NONE_IDX || tree.paints[psi].groups.has(zrowui_core_tree.PROP_TEXT_FIELD)
+            if !zrowui_core_tree.container_refused_for_node(tree.paints[psi].groups, is_fld) {
+                let ct = zrowui_core_tree.container_type_of_store(tree.paints[psi].groups)
+                if ct != zrowui_core_tree.CONTAINER_TYPE_NORMAL {
+                    let cname = zrowui_core_tree.container_name_of_store(tree.paints[psi].groups)
+                    if name == 0u32 || name == cname {
+                        return c
+                    }
+                }
+            }
+        }
+        c = cn.parent
+        steps += 1u32
+    }
+    NONE_IDX
+}
+
+// Group 5 bitmask for container properties:
+// PROP_CONTAINER_TYPE = 373 (slot 53), PROP_CONTAINER_STYLE = 375 (slot 55).
+const CQ_G5_MASK: u64 = (1u64 << 53u64) | (1u64 << 55u64)
+const CQ_TYPE_G5_BIT: u64 = 1u64 << 53u64
+const CQ_STYLE_G5_BIT: u64 = 1u64 << 55u64
+
+/// Syncs `eng.cq_states` (table slot + resolved anchors) from `ctx.tree.container_nodes` and `ctx.resources`.
+/// Runs in `O(|container_nodes|)` (zero work when no `@container` nodes exist) and resets `any = false`
+/// once all container/query nodes are removed.
+@overflow(wrap)
+pub fn cq_sync_nodes(mut eng: LayoutEngine, ctx: zrowui_core_tree.Context) -> bool {
+    let n_nodes = ctx.tree.nodes.len()
+    let prev_active = std.mem.replace(mut eng.cq_active_nodes, [])
+    for k in 0u64..prev_active.len() {
+        let idx = prev_active[k].to_u64()
+        if idx < eng.cq_states.len() {
+            // Preserve mask/display only if still in `ctx.tree.container_nodes`; clear stale slots below.
+            let still = false
+            for j in 0u64..ctx.tree.container_nodes.len() {
+                if ctx.tree.container_nodes[j].to_u64() == idx {
+                    still = true
+                    break
+                }
+            }
+            if !still {
+                eng.cq_states[idx] = zrowui_core_tree.ContainerNodeState.new()
+            }
+        }
+    }
+    prev_active.clear()
+    eng.cq_active_nodes = move prev_active
+
+    if ctx.tree.container_nodes.is_empty() {
+        return false
+    }
+    if eng.cq_states.len() < n_nodes {
+        eng.cq_states.reserve(n_nodes - eng.cq_states.len())
+        while eng.cq_states.len() < n_nodes {
+            eng.cq_states.push(zrowui_core_tree.ContainerNodeState.new())
+        }
+    }
+    let any = false
+    for ci in 0u64..ctx.tree.container_nodes.len() {
+        let node = ctx.tree.container_nodes[ci]
+        let i = node.to_u64()
+        if i >= n_nodes || !(ctx.tree.nodes[i].state is .Live) || ctx.tree.nodes[i].paint_slot == NONE_IDX {
+            if i < eng.cq_states.len() {
+                eng.cq_states[i] = zrowui_core_tree.ContainerNodeState.new()
+            }
+            continue
+        }
+        let psi = ctx.tree.nodes[i].paint_slot.to_u64()
+        let g5 = ctx.tree.paints[psi].groups.group_mask(5u32)
+        if (g5 & CQ_G5_MASK) == 0u64 {
+            eng.cq_states[i] = zrowui_core_tree.ContainerNodeState.new()
+            continue
+        }
+        let ct = if (g5 & CQ_TYPE_G5_BIT) != 0u64 {
+            zrowui_core_tree.container_type_of_store(ctx.tree.paints[psi].groups)
+        } else {
+            zrowui_core_tree.CONTAINER_TYPE_NORMAL
+        }
+        let raw_tbl: u64 = if (g5 & CQ_STYLE_G5_BIT) != 0u64 {
+            ctx.tree.paints[psi].groups.get(zrowui_core_tree.PROP_CONTAINER_STYLE) ?? 0u64
+        } else {
+            0u64
+        }
+        if ct == zrowui_core_tree.CONTAINER_TYPE_NORMAL && raw_tbl == 0u64 {
+            eng.cq_states[i] = zrowui_core_tree.ContainerNodeState.new()
+            continue
+        }
+        any = true
+        eng.cq_active_nodes.push(node)
+        if raw_tbl == 0u64 {
+            eng.cq_states[i].table_value = 0u64
+            eng.cq_states[i].table_slot = NONE_IDX
+            eng.cq_states[i].nnames = 0u8
+            eng.cq_states[i].mask = 0u32
+            eng.cq_states[i].display = zrowui_core_tree.CQ_DISPLAY_INHERIT
+            continue
+        }
+        let rid = zrowui_core_wire.ResourceId.from_u64(raw_tbl)
+        let tslot = ctx.resources.aux_slot_of(rid, zrowui_core_tree.RES_KIND_CONTAINER_STYLE)
+        if tslot == NONE_IDX || tslot.to_u64() >= ctx.resources.container_styles.len() {
+            eng.cq_states[i].table_value = raw_tbl
+            eng.cq_states[i].table_slot = NONE_IDX
+            eng.cq_states[i].nnames = 0u8
+            eng.cq_states[i].mask = 0u32
+            eng.cq_states[i].display = zrowui_core_tree.CQ_DISPLAY_INHERIT
+            continue
+        }
+        let prev_mask = eng.cq_states[i].mask
+        let prev_disp = eng.cq_states[i].display
+        let st = eng.cq_states[i]
+        st.table_value = raw_tbl
+        st.table_slot = tslot
+        st.nnames = 0u8
+        st.mask = prev_mask
+        st.display = prev_disp
+        let tbl = ctx.resources.container_styles[tslot.to_u64()]
+        for bi in 0u64..tbl.blocks.len() {
+            let nm = tbl.blocks[bi].name
+            let seen = false
+            for j in 0u8..st.nnames {
+                if st.names[j.to_u64()] == nm {
+                    seen = true
+                    break
+                }
+            }
+            if !seen && st.nnames < 4u8 {
+                let slot_j = st.nnames.to_u64()
+                st.names[slot_j] = nm
+                st.anchors[slot_j] = cq_find_anchor(ctx.tree, node, nm)
+                st.nnames += 1u8
+            }
+        }
+        eng.cq_states[i] = st
+    }
+    any
+}
+
+fn cq_container_of(eng: LayoutEngine, tree: zrowui_core_tree.Tree, a: u32) -> zrowui_core_tree.ContainerInfo {
+    let ai = a.to_u64()
+    let ps = tree.nodes[ai].paint_slot
+    let is_size = false
+    let name: u32 = 0u32
+    if ps != NONE_IDX {
+        let psi = ps.to_u64()
+        is_size = zrowui_core_tree.container_type_of_store(tree.paints[psi].groups) == zrowui_core_tree.CONTAINER_TYPE_SIZE
+        name = zrowui_core_tree.container_name_of_store(tree.paints[psi].groups)
+    }
+    zrowui_core_tree.ContainerInfo {
+        width: std.f32.max(eng.lays[ai].w - eng.lays[ai].s.pad_x, 0.0f32),
+        height: std.f32.max(eng.lays[ai].h - eng.lays[ai].s.pad_y, 0.0f32),
+        is_size: is_size,
+        name: name,
+    }
+}
+
+fn cq_anchor_for(q: zrowui_core_tree.ContainerNodeState, name: u32) -> u32 {
+    for j in 0u8..q.nnames {
+        if q.names[j.to_u64()] == name && q.anchors[j.to_u64()] != NONE_IDX {
+            return q.anchors[j.to_u64()]
+        }
+    }
+    NONE_IDX
+}
+
+/// Evaluates active container-query block mask for `q` against table `t`.
+pub fn cq_mask_of(eng: LayoutEngine, tree: zrowui_core_tree.Tree, q: zrowui_core_tree.ContainerNodeState, t: zrowui_core_tree.ContainerTable) -> u32 {
+    let mask: u32 = 0u32
+    for k in 0u64..t.blocks.len() {
+        let b = t.blocks[k]
+        let a = cq_anchor_for(q, b.name)
+        if a == NONE_IDX { continue }
+        if zrowui_core_tree.container_block_matches(b, cq_container_of(eng, tree, a)) {
+            mask = mask | (1u32 << k.to_u32())
+        }
+    }
+    mask
+}
+
+/// Returns the active container-query `font_size` and `line_height` overrides (later matching block wins).
+pub fn cq_text_overrides(t: zrowui_core_tree.ContainerTable, mask: u32) -> (Option<f32>, Option<f32>) {
+    let fs: Option<f32> = .None
+    let lh: Option<f32> = .None
+    for k in 0u64..t.blocks.len() {
+        if ((mask >> k.to_u32()) & 1u32) == 0u32 { continue }
+        let b = t.blocks[k]
+        let end = b.first + b.count
+        for e in b.first..end {
+            let en = t.entries[e.to_u64()]
+            if en.id == zrowui_core_tree.PROP_FONT_SIZE {
+                fs = .Some(f32_from_u64(en.value))
+            } else if en.id == zrowui_core_tree.PROP_LINE_HEIGHT {
+                lh = .Some(f32_from_u64(en.value))
+            }
+        }
+    }
+    (fs, lh)
+}
+
+/// Applies container-query `font_size` / `line_height` overrides onto `ctx.tree.paints[psi].style`
+/// (restoring from raw `groups` when inactive) without mutating raw property storage.
+fn cq_apply_text_style(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    node: u32,
+    psi: u64,
+    fs_ov: Option<f32>,
+    lh_ov: Option<f32>,
+) -> bool {
+    let want_has_fs = fs_ov.is_some()
+    let want_fs = fs_ov ?? zrowui_core_tree.DEFAULT_FONT_SIZE
+    if !want_has_fs {
+        if ctx.tree.paints[psi].groups.get(zrowui_core_tree.PROP_FONT_SIZE) is .Some(v) {
+            want_fs = f32_from_u64(v)
+            want_has_fs = true
+        }
+    }
+    let want_has_lh = lh_ov.is_some()
+    let want_lh = lh_ov ?? 0.0f32
+    if !want_has_lh {
+        if ctx.tree.paints[psi].groups.get(zrowui_core_tree.PROP_LINE_HEIGHT) is .Some(v) {
+            let h = f32_from_u64(v)
+            want_lh = if h == 0.0f32 { 0.0f32 } else { h }
+            want_has_lh = true
+        }
+    }
+    let st = ctx.tree.paints[psi].style
+    let cur_has_fs = (st.text_set & zrowui_core_tree.FONT_BIT) != 0u32
+    let cur_has_lh = (st.text_set & zrowui_core_tree.LINE_HEIGHT_BIT) != 0u32
+    let fs_diff = cur_has_fs != want_has_fs || (want_has_fs && !same_bits(st.font_size, want_fs))
+    let lh_diff = cur_has_lh != want_has_lh || (want_has_lh && !same_bits(st.line_height, want_lh))
+    if !fs_diff && !lh_diff { return false }
+    ctx.tree.paints[psi].style.font_size = want_fs
+    if want_has_fs {
+        ctx.tree.paints[psi].style.text_set = ctx.tree.paints[psi].style.text_set | zrowui_core_tree.FONT_BIT
+    } else {
+        ctx.tree.paints[psi].style.text_set = ctx.tree.paints[psi].style.text_set & (0xFFFF_FFFFu32 ^ zrowui_core_tree.FONT_BIT)
+    }
+    ctx.tree.paints[psi].style.line_height = want_lh
+    if want_has_lh {
+        ctx.tree.paints[psi].style.text_set = ctx.tree.paints[psi].style.text_set | zrowui_core_tree.LINE_HEIGHT_BIT
+    } else {
+        ctx.tree.paints[psi].style.text_set = ctx.tree.paints[psi].style.text_set & (0xFFFF_FFFFu32 ^ zrowui_core_tree.LINE_HEIGHT_BIT)
+    }
+    ctx.tree.paints[psi].dirty = true
+    ctx.tree.text_mark(node, true)
+    ctx.tree.propagate_dirty(node, zrowui_core_wire.Dirty.all(), mut ctx.windows)
+    ctx.tree.shape_serial = ctx.tree.shape_serial + 1u64
+    eng.cq_text_changed = true
+    true
+}
+
+/// Returns the display override (`CQ_DISPLAY_*`) decided by the highest active block containing `PROP_HIDDEN`.
+pub fn cq_display_of(t: zrowui_core_tree.ContainerTable, mask: u32) -> u8 {
+    let d = zrowui_core_tree.CQ_DISPLAY_INHERIT
+    for k in 0u64..t.blocks.len() {
+        if ((mask >> k.to_u32()) & 1u32) == 0u32 { continue }
+        let b = t.blocks[k]
+        let end = b.first + b.count
+        for e in b.first..end {
+            let en = t.entries[e.to_u64()]
+            if en.id == zrowui_core_tree.PROP_HIDDEN {
+                d = if en.value != 0u64 { zrowui_core_tree.CQ_DISPLAY_NONE } else { zrowui_core_tree.CQ_DISPLAY_SHOW }
+            }
+        }
+    }
+    d
+}
+
+fn cq_logical_of(id: u32, rtl: bool) -> u16 {
+    let ms: u16 = 1u16 << 0u16
+    let me: u16 = 1u16 << 1u16
+    let ps: u16 = 1u16 << 4u16
+    let pe: u16 = 1u16 << 5u16
+    let ins: u16 = 1u16 << 8u16
+    let ine: u16 = 1u16 << 9u16
+    match id {
+        5u32 => ms | me, // PROP_MARGIN
+        13u32 => if rtl { me } else { ms }, // PROP_MARGIN_LEFT
+        11u32 => if rtl { ms } else { me }, // PROP_MARGIN_RIGHT
+        9u32 => if rtl { pe } else { ps }, // PROP_PADDING_LEFT
+        7u32 => if rtl { ps } else { pe }, // PROP_PADDING_RIGHT
+        28u32 => if rtl { ine } else { ins }, // PROP_LEFT
+        26u32 => if rtl { ins } else { ine }, // PROP_RIGHT
+        _ => 0u16,
+    }
+}
+
+fn cq_apply_entry(mut ov: CqScratch, table_slot: u32, e: zrowui_core_tree.QueryEntry, rtl: bool) {
+    let id = e.id
+    let clr = cq_logical_of(id, rtl)
+    ov.style.logical.set_mask = ov.style.logical.set_mask & (0xFFFFu16 ^ clr)
+    if id < zrowui_core_tree.LAYOUT_PROP_COUNT {
+        ov.mask = ov.mask | (1u32 << id)
+        if id < 16u32 {
+            ov.props[id.to_u64()] = e.value
+        } else {
+            ov.hi[(id - 16u32).to_u64()] = e.value
+        }
+        return
+    }
+    if id == zrowui_core_tree.PROP_BORDER_WIDTH {
+        let f = f32_from_u64(e.value)
+        if (e.value >> 32u64) == 0u64 && std.f32.is_finite(f) && f >= 0.0f32 {
+            ov.style.border = [f; 4]
+        }
+        return
+    }
+    if id == zrowui_core_tree.PROP_BORDER_TOP {
+        let f = f32_from_u64(e.value)
+        if (e.value >> 32u64) == 0u64 && std.f32.is_finite(f) && f >= 0.0f32 { ov.style.border[0] = f }
+        return
+    }
+    if id == zrowui_core_tree.PROP_BORDER_RIGHT {
+        let f = f32_from_u64(e.value)
+        if (e.value >> 32u64) == 0u64 && std.f32.is_finite(f) && f >= 0.0f32 { ov.style.border[1] = f }
+        return
+    }
+    if id == zrowui_core_tree.PROP_BORDER_BOTTOM {
+        let f = f32_from_u64(e.value)
+        if (e.value >> 32u64) == 0u64 && std.f32.is_finite(f) && f >= 0.0f32 { ov.style.border[2] = f }
+        return
+    }
+    if id == zrowui_core_tree.PROP_BORDER_LEFT {
+        let f = f32_from_u64(e.value)
+        if (e.value >> 32u64) == 0u64 && std.f32.is_finite(f) && f >= 0.0f32 { ov.style.border[3] = f }
+        return
+    }
+    if id == zrowui_core_tree.PROP_BORDER_START_WIDTH {
+        let f = f32_from_u64(e.value)
+        if (e.value >> 32u64) == 0u64 && std.f32.is_finite(f) && f >= 0.0f32 {
+            ov.style.border[if rtl { 1u64 } else { 3u64 }] = f
+        }
+        return
+    }
+    if id == zrowui_core_tree.PROP_BORDER_END_WIDTH {
+        let f = f32_from_u64(e.value)
+        if (e.value >> 32u64) == 0u64 && std.f32.is_finite(f) && f >= 0.0f32 {
+            ov.style.border[if rtl { 3u64 } else { 1u64 }] = f
+        }
+        return
+    }
+    if id == zrowui_core_tree.PROP_TEXT_FLAGS {
+        let flags = (e.value & 0xFFFF_FFFFu64).to_u32()
+        ov.style.clip = (flags & zrowui_core_tree.TEXT_FLAGS_CLIP) != 0u32
+        return
+    }
+    match id {
+        322u32 => { ov.style.flex_wrap = (e.value & 0xFFu64).to_u8() },
+        323u32 => { ov.style.align_content = (e.value & 0xFFu64).to_u8() },
+        338u32 => {
+            let f = f32_from_u64(e.value)
+            if (e.value >> 32u64) == 0u64 && std.f32.is_finite(f) && f >= 0.0f32 {
+                ov.style.aspect_ratio = f
+            }
+        },
+        367u32 => { ov.style.justify_items = (e.value & 0xFFu64).to_u8() },
+        368u32 => { ov.style.justify_self = (e.value & 0xFFu64).to_u8() },
+        366u32 => { ov.style.grid_flow = (e.value & 0xFFu64).to_u8() },
+        369u32 => { ov.style.grid_lines[0] = e.value },
+        370u32 => { ov.style.grid_lines[1] = e.value },
+        371u32 => { ov.style.grid_lines[2] = e.value },
+        372u32 => { ov.style.grid_lines[3] = e.value },
+        362u32 => { ov.grid_cq_table = table_slot; ov.grid_cq_cols = e.value },
+        363u32 => { ov.grid_cq_table = table_slot; ov.grid_cq_rows = e.value },
+        364u32 => { ov.grid_cq_table = table_slot; ov.grid_cq_auto_cols = e.value },
+        365u32 => { ov.grid_cq_table = table_slot; ov.grid_cq_auto_rows = e.value },
+        335u32 => {
+            ov.style.child_stack = e.value == zrowui_core_tree.CHILD_LAYOUT_STACK
+            ov.style.child_grid = e.value == zrowui_core_tree.CHILD_LAYOUT_GRID
+        },
+        349u32 => { // PROP_MARGIN_START
+            let is_auto = (e.value >> 32u64) == 1u64
+            let f = f32_from_u64(e.value)
+            if is_auto {
+                ov.style.logical.margin_start = 0.0f32
+                ov.style.logical.set_mask = ov.style.logical.set_mask | (1u16 << 0u16) | (1u16 << 2u16)
+            } else if (e.value >> 32u64) == 0u64 && std.f32.is_finite(f) {
+                ov.style.logical.margin_start = f
+                ov.style.logical.set_mask = (ov.style.logical.set_mask | (1u16 << 0u16)) & (0xFFFFu16 ^ (1u16 << 2u16))
+            }
+        },
+        350u32 => { // PROP_MARGIN_END
+            let is_auto = (e.value >> 32u64) == 1u64
+            let f = f32_from_u64(e.value)
+            if is_auto {
+                ov.style.logical.margin_end = 0.0f32
+                ov.style.logical.set_mask = ov.style.logical.set_mask | (1u16 << 1u16) | (1u16 << 3u16)
+            } else if (e.value >> 32u64) == 0u64 && std.f32.is_finite(f) {
+                ov.style.logical.margin_end = f
+                ov.style.logical.set_mask = (ov.style.logical.set_mask | (1u16 << 1u16)) & (0xFFFFu16 ^ (1u16 << 3u16))
+            }
+        },
+        351u32 => { // PROP_PADDING_START
+            let f = f32_from_u64(e.value)
+            if (e.value >> 32u64) == 0u64 && std.f32.is_finite(f) && f >= 0.0f32 {
+                ov.style.logical.pad_start = f
+                ov.style.logical.set_mask = ov.style.logical.set_mask | (1u16 << 4u16)
+            }
+        },
+        352u32 => { // PROP_PADDING_END
+            let f = f32_from_u64(e.value)
+            if (e.value >> 32u64) == 0u64 && std.f32.is_finite(f) && f >= 0.0f32 {
+                ov.style.logical.pad_end = f
+                ov.style.logical.set_mask = ov.style.logical.set_mask | (1u16 << 5u16)
+            }
+        },
+        355u32 => { // PROP_INSET_START
+            ov.style.logical.inset_start = e.value
+            if !(len_of_word(e.value).kind is .Auto) {
+                ov.style.logical.set_mask = ov.style.logical.set_mask | (1u16 << 8u16)
+            } else {
+                ov.style.logical.set_mask = ov.style.logical.set_mask & (0xFFFFu16 ^ (1u16 << 8u16))
+            }
+        },
+        356u32 => { // PROP_INSET_END
+            ov.style.logical.inset_end = e.value
+            if !(len_of_word(e.value).kind is .Auto) {
+                ov.style.logical.set_mask = ov.style.logical.set_mask | (1u16 << 9u16)
+            } else {
+                ov.style.logical.set_mask = ov.style.logical.set_mask & (0xFFFFu16 ^ (1u16 << 9u16))
+            }
+        },
+        // `PROP_HIDDEN` (320) is handled by `cq_display_of` during `cq_settle`; unknown IDs are safe no-ops.
+        _ => {},
+    }
+}
+
+/// Populates `eng.cq_overlay` for node `idx` when it has active query blocks.
+@cold
+pub fn cq_overlay_node(mut eng: LayoutEngine, ctx: zrowui_core_tree.Context, idx: u32) -> bool {
+    let i = idx.to_u64()
+    if i >= eng.cq_states.len() { return false }
+    let q = eng.cq_states[i]
+    if q.mask == 0u32 || q.table_slot == NONE_IDX || q.table_slot.to_u64() >= ctx.resources.container_styles.len() {
+        return false
+    }
+    let ps = ctx.tree.nodes[i].paint_slot
+    if ps == NONE_IDX { return false }
+    let ov = CqScratch.empty()
+    ov.mask = ctx.tree.nodes[i].mask
+    ov.props = ctx.tree.nodes[i].props
+    let hs = ctx.tree.nodes[i].hi_slot
+    if (ov.mask >> 16u32) != 0u32 && hs != NONE_IDX {
+        ov.hi = ctx.tree.his[hs.to_u64()].slots
+    }
+    ov.style = ctx.tree.paints[ps.to_u64()].style
+    let rtl = ctx.tree.nodes[i].vis.has(.Rtl)
+    let tbl = ctx.resources.container_styles[q.table_slot.to_u64()]
+    for k in 0u64..tbl.blocks.len() {
+        if ((q.mask >> k.to_u32()) & 1u32) == 0u32 { continue }
+        let b = tbl.blocks[k]
+        let end = b.first + b.count
+        for e in b.first..end {
+            cq_apply_entry(mut ov, q.table_slot, tbl.entries[e.to_u64()], rtl)
+        }
+    }
+    eng.cq_overlay = ov
+    true
+}
+
+fn cq_set_hidden(mut eng: LayoutEngine, mut ctx: zrowui_core_tree.Context, i: u32, want: bool) {
+    let ii = i.to_u64()
+    if want {
+        ctx.tree.nodes[ii].gfx.set(.Laid, false)
+        ctx.tree.nodes[ii].gfx.set(.Hidden, true)
+    } else {
+        ctx.tree.nodes[ii].gfx.set(.Hidden, false)
+    }
+    ctx.tree.shape_serial = ctx.tree.shape_serial + 1u64
+    eng.hidden_changed = true
+}
+
+@overflow(wrap)
+fn wrap_inc_u32_cq(v: u32) -> u32 { v + 1u32 }
+
+/// Re-evaluates all query masks and `display` overrides after a layout pass (`O(|container_nodes|)`).
+pub fn cq_settle(mut eng: LayoutEngine, mut ctx: zrowui_core_tree.Context) -> bool {
+    let changed = false
+    let containers: u32 = 0u32
+    let query_nodes: u32 = 0u32
+    let n_nodes = std.num.min(ctx.tree.nodes.len(), eng.cq_states.len())
+    for ci in 0u64..ctx.tree.container_nodes.len() {
+        let node = ctx.tree.container_nodes[ci]
+        let i = node.to_u64()
+        if i >= n_nodes || !(ctx.tree.nodes[i].state is .Live) || ctx.tree.nodes[i].paint_slot == NONE_IDX { continue }
+        let psi = ctx.tree.nodes[i].paint_slot.to_u64()
+        let g5 = ctx.tree.paints[psi].groups.group_mask(5u32)
+        if (g5 & CQ_TYPE_G5_BIT) != 0u64 && zrowui_core_tree.container_type_of_store(ctx.tree.paints[psi].groups) != zrowui_core_tree.CONTAINER_TYPE_NORMAL {
+            containers += 1u32
+        }
+        let q = eng.cq_states[i]
+        if q.table_slot == NONE_IDX || q.table_slot.to_u64() >= ctx.resources.container_styles.len() {
+            let _ = cq_apply_text_style(mut eng, mut ctx, node, psi, .None, .None)
+            if q.mask != 0u32 {
+                eng.cq_states[i].mask = 0u32
+                eng.cq_states[i].display = zrowui_core_tree.CQ_DISPLAY_INHERIT
+                changed = true
+            }
+            continue
+        }
+        query_nodes += 1u32
+        let tbl = ctx.resources.container_styles[q.table_slot.to_u64()]
+        let m = cq_mask_of(eng, ctx.tree, q, tbl)
+        if m != q.mask {
+            eng.cq_states[i].mask = m
+            changed = true
+            eng.cq_stats.flips = wrap_inc_u32_cq(eng.cq_stats.flips)
+        }
+        let (fs_ov, lh_ov) = cq_text_overrides(tbl, m)
+        let _ = cq_apply_text_style(mut eng, mut ctx, node, psi, fs_ov, lh_ov)
+        let disp = cq_display_of(tbl, m)
+        eng.cq_states[i].display = disp
+        let want = zrowui_core_tree.container_want_hidden(ctx.tree.nodes[i].vis.has(.Leaving), ctx.tree.paints[psi].style.hidden, disp)
+        if want != ctx.tree.nodes[i].gfx.has(.Hidden) {
+            cq_set_hidden(mut eng, mut ctx, node, want)
+            changed = true
+        }
+    }
+    eng.cq_stats.containers = containers
+    eng.cq_stats.query_nodes = query_nodes
+    changed
+}
+
+/// Settle decision after one layout pass (`true` means run another round).
+pub fn cq_again(mut eng: LayoutEngine, mut ctx: zrowui_core_tree.Context, round: u32) -> bool {
+    if cq_settle(mut eng, mut ctx) {
+        if round < MAX_CQ_ROUNDS { return true }
+        eng.cq_unsettled = wrap_inc_u32_cq(eng.cq_unsettled)
+        if eng.cq_stats.episode_open == 0u32 {
+            eng.cq_stats.episode_open = 1u32
+            eng.cq_stats.episodes = wrap_inc_u32_cq(eng.cq_stats.episodes)
+        }
+    } else {
+        eng.cq_stats.episode_open = 0u32
+    }
+    eng.cq_stats.settle_rounds = round + 1u32
+    false
+}
+
+/// Flushes pending container-query visibility flags once the layout settles.
+@cold
+pub fn cq_flush(mut eng: LayoutEngine) {
+    if !eng.hidden_changed { return }
+    eng.hidden_changed = false
+    eng.query_hid_focus = true
+}
+
+pub fn cq_stats_record(eng: LayoutEngine) -> zrowui_core_wire.ContainerStats {
+    zrowui_core_wire.ContainerStats {
+        containers: eng.cq_stats.containers,
+        query_nodes: eng.cq_stats.query_nodes,
+        settle_rounds: eng.cq_stats.settle_rounds,
+        unsettled: eng.cq_unsettled,
+        flips: eng.cq_stats.flips,
+        episodes: eng.cq_stats.episodes,
+        episode_open: eng.cq_stats.episode_open,
+    }
+}

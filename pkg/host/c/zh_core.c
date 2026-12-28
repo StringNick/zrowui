@@ -1,0 +1,734 @@
+#ifndef __wasm__
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE // pthread_setname_np
+#endif
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+// A static library of Blood keeps its C names to itself, and on iOS the host is linked from outside. So there the builder compiles this file, with
+// ZH_BUILDER, and the one inside of the library is empty.
+#if !(defined(__APPLE__) && TARGET_OS_IPHONE) || defined(ZH_BUILDER)
+#include "zh.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+typedef CONDITION_VARIABLE zh_cond_t;
+typedef SRWLOCK zh_lock_t;
+#define ZH_LOCK_INIT SRWLOCK_INIT
+#define ZH_COND_INIT CONDITION_VARIABLE_INIT
+typedef uint64_t zh_deadline_t;
+static SRWLOCK g_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_more = CONDITION_VARIABLE_INIT;     // the app has something to look at
+static CONDITION_VARIABLE g_settled = CONDITION_VARIABLE_INIT;  // the app let go of a surface or presented a frame
+
+static inline void zh_lock_on(zh_lock_t *l) { AcquireSRWLockExclusive(l); }
+static inline void zh_lock_off(zh_lock_t *l) { ReleaseSRWLockExclusive(l); }
+static inline void zh_cond_signal(zh_cond_t *c) { WakeConditionVariable(c); }
+static inline void zh_cond_broadcast(zh_cond_t *c) { WakeAllConditionVariable(c); }
+static inline zh_deadline_t after_ms(uint32_t ms) { return GetTickCount64() + (uint64_t)ms; }
+static inline int zh_cond_wait_on(zh_cond_t *c, zh_lock_t *l, zh_deadline_t deadline) {
+    uint64_t now = GetTickCount64();
+    if (now >= deadline) return 1;
+    uint64_t rem = deadline - now;
+    DWORD wait_ms = rem > (uint64_t)(INFINITE - 1u) ? (DWORD)(INFINITE - 1u) : (DWORD)rem;
+    return SleepConditionVariableSRW(c, l, wait_ms, 0) ? 0 : 1;
+}
+#else
+#include <pthread.h>
+#include <errno.h>
+#if defined(__APPLE__)
+#include <os/log.h>
+#endif
+
+typedef pthread_cond_t zh_cond_t;
+typedef pthread_mutex_t zh_lock_t;
+#define ZH_LOCK_INIT PTHREAD_MUTEX_INITIALIZER
+#define ZH_COND_INIT PTHREAD_COND_INITIALIZER
+typedef struct timespec zh_deadline_t;
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_more = PTHREAD_COND_INITIALIZER;     // the app has something to look at
+static pthread_cond_t g_settled = PTHREAD_COND_INITIALIZER;  // the app let go of a surface or presented a frame
+static pthread_cond_t g_frame_more = PTHREAD_COND_INITIALIZER;
+#if !defined(__APPLE__)
+static pthread_once_t g_cond_once = PTHREAD_ONCE_INIT;
+static void init_monotonic_conds(void) {
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) == 0) {
+        if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0) {
+            pthread_cond_init(&g_more, &attr);
+            pthread_cond_init(&g_settled, &attr);
+            pthread_cond_init(&g_frame_more, &attr);
+        }
+        pthread_condattr_destroy(&attr);
+    }
+}
+static inline void ensure_conds(void) { pthread_once(&g_cond_once, init_monotonic_conds); }
+#else
+static inline void ensure_conds(void) {}
+#endif
+
+static inline void zh_lock_on(zh_lock_t *l) { pthread_mutex_lock(l); }
+static inline void zh_lock_off(zh_lock_t *l) { pthread_mutex_unlock(l); }
+static inline void zh_cond_signal(zh_cond_t *c) { ensure_conds(); pthread_cond_signal(c); }
+static inline void zh_cond_broadcast(zh_cond_t *c) { ensure_conds(); pthread_cond_broadcast(c); }
+static inline zh_deadline_t after_ms(uint32_t ms) {
+    ensure_conds();
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    t.tv_sec += ms / 1000u;
+    t.tv_nsec += (long)(ms % 1000u) * 1000000L;
+    if (t.tv_nsec >= 1000000000L) { t.tv_sec += 1; t.tv_nsec -= 1000000000L; }
+    return t;
+}
+static inline int zh_cond_wait_on(zh_cond_t *c, zh_lock_t *l, zh_deadline_t deadline) {
+    ensure_conds();
+#if defined(__APPLE__)
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    struct timespec rel;
+    if (deadline.tv_sec < now.tv_sec || (deadline.tv_sec == now.tv_sec && deadline.tv_nsec <= now.tv_nsec)) {
+        return ETIMEDOUT;
+    }
+    rel.tv_sec = deadline.tv_sec - now.tv_sec;
+    rel.tv_nsec = deadline.tv_nsec - now.tv_nsec;
+    if (rel.tv_nsec < 0) { rel.tv_sec -= 1; rel.tv_nsec += 1000000000L; }
+    return pthread_cond_timedwait_relative_np(c, l, &rel);
+#else
+    return pthread_cond_timedwait(c, l, &deadline);
+#endif
+}
+#endif
+
+static inline void zh_lock_acquire(void) { zh_lock_on(&g_lock); }
+static inline void zh_lock_release(void) { zh_lock_off(&g_lock); }
+static inline int zh_cond_wait_until(zh_cond_t *c, zh_deadline_t deadline) { return zh_cond_wait_on(c, &g_lock, deadline); }
+
+typedef struct zh_event {
+    int32_t kind;
+    uint32_t u[8];
+    float f[4];
+    uint64_t ts_ns;
+    char *text;
+    uint32_t text_len;
+} zh_event;
+
+static const zh_system *g_system;
+
+// Grows, so that nothing the system said is ever dropped. Moves, frames and screens are folded, so it stays short.
+static zh_event *g_ring;
+static uint32_t g_cap, g_head, g_len;
+static int g_woken, g_stopped;
+static char *g_last_text;
+static uint32_t g_last_len;
+static int g_last_is_system;
+
+static zh_screen_info g_screen = { .scale = 1.0f, .text_scale = 1.0f };
+static void *g_surface;
+static uint32_t g_surface_kind, g_surface_gen, g_surface_done;
+static uint32_t g_shown_w, g_shown_h;
+
+uint64_t zh_now_ns(void) {
+#ifdef _WIN32
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    uint64_t q = (uint64_t)c.QuadPart, d = (uint64_t)f.QuadPart;
+    return (q / d) * 1000000000ull + ((q % d) * 1000000000ull) / d;
+#else
+    struct timespec t;
+#ifdef __APPLE__
+    // The clock of `UIEvent.timestamp`, `CADisplayLink` and the engine: it stands still while the device sleeps.
+    clock_gettime(CLOCK_UPTIME_RAW, &t);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &t);
+#endif
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+#endif
+}
+
+void zh_register(const zh_system *system) { g_system = system; }
+
+static zh_event *newest(void) { return g_len ? &g_ring[(g_head + g_len - 1u) % g_cap] : NULL; }
+
+static zh_event *slot(void) {
+    if (g_len == g_cap) {
+        uint32_t cap = g_cap ? g_cap * 2u : 64u;
+        zh_event *ring = malloc(cap * sizeof *ring);
+        if (!ring) return NULL;
+        for (uint32_t i = 0; i < g_len; i++) ring[i] = g_ring[(g_head + i) % g_cap];
+        free(g_ring);
+        g_ring = ring;
+        g_cap = cap;
+        g_head = 0;
+    }
+    zh_event *e = &g_ring[(g_head + g_len++) % g_cap];
+    memset(e, 0, sizeof *e);
+    return e;
+}
+
+static void nudge(void) {
+    zh_cond_signal(&g_more);
+    if (g_system && g_system->wake) g_system->wake();
+}
+
+static void push_locked(int32_t kind, const uint32_t *u, uint32_t un, const float *f, uint32_t fn, uint64_t ts_ns, const char *text, size_t text_len) {
+    zh_event *e = slot();
+    if (!e) return;
+    e->kind = kind;
+    if (u) memcpy(e->u, u, (un > 8u ? 8u : un) * sizeof *u);
+    if (f) memcpy(e->f, f, (fn > 4u ? 4u : fn) * sizeof *f);
+    e->ts_ns = ts_ns ? ts_ns : zh_now_ns();
+    if (text && text_len && (e->text = malloc(text_len))) {
+        memcpy(e->text, text, text_len);
+        e->text_len = (uint32_t)text_len;
+    }
+}
+
+void zh_push(int32_t kind, const uint32_t *u, uint32_t un, const float *f, uint32_t fn, uint64_t ts_ns, const char *text, size_t text_len) {
+    zh_lock_acquire();
+    push_locked(kind, u, un, f, fn, ts_ns, text, text_len);
+    nudge();
+    zh_lock_release();
+}
+
+void zh_push_touch(uint32_t action, uint32_t finger, float x, float y, float force, uint64_t ts_ns) {
+    zh_lock_acquire();
+    zh_event *last = newest();
+    if (action == ZH_TOUCH_MOVE && last && last->kind == ZH_EV_TOUCH && last->u[0] == ZH_TOUCH_MOVE && last->u[1] == finger) {
+        last->f[0] = x; last->f[1] = y; last->f[2] = force; last->ts_ns = ts_ns;
+    } else {
+        push_locked(ZH_EV_TOUCH, (uint32_t[]){ action, finger }, 2, (float[]){ x, y, force }, 3, ts_ns, NULL, 0);
+    }
+    nudge();
+    zh_lock_release();
+}
+
+static int waits_for(int32_t kind) {
+    for (uint32_t i = 0; i < g_len; i++) if (g_ring[(g_head + i) % g_cap].kind == kind) return 1;
+    return 0;
+}
+
+static void push_once(int32_t kind, const float *f, uint32_t fn) {
+    zh_lock_acquire();
+    if (!waits_for(kind)) push_locked(kind, NULL, 0, f, fn, 0, NULL, 0);
+    nudge();
+    zh_lock_release();
+}
+
+void zh_push_frame(float period_ms) { push_once(ZH_EV_FRAME, &period_ms, 1); }
+
+void zh_push_answer(uint64_t id, uint32_t status, const char *json, size_t len) {
+    zh_push(ZH_EV_ANSWER, (uint32_t[]){ (uint32_t)id, (uint32_t)(id >> 32), status }, 3, NULL, 0, 0, json, len);
+}
+
+void zh_push_system(const char *json, size_t len) { zh_push(ZH_EV_SYSTEM, NULL, 0, NULL, 0, 0, json, len); }
+
+void zh_push_newest(uint32_t what, const char *json, size_t len) {
+    zh_lock_acquire();
+    zh_event *old = NULL;
+    for (uint32_t i = 0; i < g_len && !old; i++) {
+        zh_event *e = &g_ring[(g_head + i) % g_cap];
+        if (e->kind == ZH_EV_SYSTEM && e->u[0] == what) old = e;
+    }
+    char *text = old ? malloc(len) : NULL;
+    if (text) {
+        memcpy(text, json, len);
+        free(old->text);
+        old->text = text;
+        old->text_len = (uint32_t)len;
+        old->ts_ns = zh_now_ns();
+    } else if (!old) {
+        push_locked(ZH_EV_SYSTEM, &what, 1, NULL, 0, 0, json, len);
+        nudge();
+    }
+    zh_lock_release();
+}
+
+void zh_put_screen(const zh_screen_info *s) {
+    zh_lock_acquire();
+    int same = memcmp(&g_screen, s, sizeof *s) == 0;
+    g_screen = *s;
+    if (!same && !waits_for(ZH_EV_SCREEN)) push_locked(ZH_EV_SCREEN, NULL, 0, NULL, 0, 0, NULL, 0);
+    if (!same) nudge();
+    zh_lock_release();
+}
+
+static void surface_locked(void *native, uint32_t kind) {
+    g_surface = native;
+    g_surface_kind = native ? kind : ZH_SURFACE_NONE;
+    g_surface_gen++;
+    g_shown_w = g_shown_h = 0;
+    push_locked(ZH_EV_SURFACE, NULL, 0, NULL, 0, 0, NULL, 0);
+    nudge();
+}
+
+void zh_put_surface(void *native, uint32_t kind) {
+    zh_lock_acquire();
+    surface_locked(native, kind);
+    zh_lock_release();
+}
+
+int zh_take_surface(uint32_t timeout_ms) {
+    zh_lock_acquire();
+    surface_locked(NULL, ZH_SURFACE_NONE);
+    uint32_t gen = g_surface_gen;
+    zh_deadline_t until = after_ms(timeout_ms);
+    int rc = 0;
+    while (!g_stopped && (int32_t)(g_surface_done - gen) < 0 && rc == 0) rc = zh_cond_wait_until(&g_settled, until);
+    int late = !g_stopped && (int32_t)(g_surface_done - gen) < 0;
+    zh_lock_release();
+    return late;
+}
+
+int zh_wait_presented(uint32_t w_px, uint32_t h_px, uint32_t timeout_ms) {
+    zh_lock_acquire();
+    zh_deadline_t until = after_ms(timeout_ms);
+    int rc = 0;
+    while (!g_stopped && (g_shown_w != w_px || g_shown_h != h_px) && rc == 0) rc = zh_cond_wait_until(&g_settled, until);
+    int late = g_shown_w != w_px || g_shown_h != h_px;
+    zh_lock_release();
+    return late;
+}
+
+void zh_stop(void) {
+    zh_lock_acquire();
+    g_stopped = 1;
+    zh_cond_broadcast(&g_settled);
+    nudge();
+    zh_lock_release();
+}
+
+// ---- The side of the app ----
+
+int32_t zh_open(const uint8_t *title, size_t title_len, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, uint64_t gpu_device) {
+    if (!g_system || !g_system->open) return ZH_UNAVAILABLE;
+    char *name = calloc(1, title_len + 1u);
+    if (!name) return ZH_UNAVAILABLE;
+    if (title_len) memcpy(name, title, title_len);
+    int32_t rc = g_system->open(name, w, h, bg_rgb, flags, (void *)(uintptr_t)gpu_device);
+    free(name);
+    return rc;
+}
+
+void zh_show(void) { if (g_system && g_system->show) g_system->show(); }
+void zh_close(void) { if (g_system && g_system->close) g_system->close(); }
+
+int32_t zh_wait(uint32_t timeout_ms) {
+    zh_lock_acquire();
+    int ready = g_len || g_woken || g_stopped;
+    int stopped = g_stopped;
+    if (!ready && !(g_system && g_system->wait)) {
+        zh_deadline_t until = after_ms(timeout_ms);
+        int rc = 0;
+        while (!g_len && !g_woken && !g_stopped && rc == 0) rc = zh_cond_wait_until(&g_more, until);
+        stopped = g_stopped;
+        ready = 1;
+    }
+    g_woken = 0;
+    zh_lock_release();
+    if (stopped) return ZH_STOPPED;
+    if (g_system && g_system->wait) return g_system->wait(ready ? 0u : timeout_ms);
+    return ZH_OK;
+}
+
+int32_t zh_poll(uint32_t *u, size_t un, float *f, size_t fn, uint64_t *ts_ns, uint8_t *chars, size_t cn, uint32_t *chars_len) {
+    if (un < 8u || fn < 4u || cn < 16u) return ZH_EV_NONE;
+    *chars_len = 0;
+    zh_lock_acquire();
+    if (g_len) {
+        zh_event e = g_ring[g_head];
+        g_head = (g_head + 1u) % g_cap;
+        g_len--;
+        free(g_last_text);
+        g_last_text = e.text;
+        g_last_len = e.text_len;
+        g_last_is_system = 0;
+        zh_lock_release();
+        memcpy(u, e.u, sizeof e.u);
+        memcpy(f, e.f, sizeof e.f);
+        *ts_ns = e.ts_ns;
+        *chars_len = e.text_len > 16u ? 16u : e.text_len;
+        if (*chars_len) memcpy(chars, e.text, *chars_len);
+        return e.kind;
+    }
+    g_last_is_system = 1;
+    zh_lock_release();
+    return g_system && g_system->poll ? g_system->poll(u, f, ts_ns, chars, chars_len) : ZH_EV_NONE;
+}
+
+int32_t zh_text(uint8_t *out, size_t cap, uint32_t *len) {
+    zh_lock_acquire();
+    int is_sys = g_last_is_system;
+    if (is_sys) {
+        zh_lock_release();
+        return g_system && g_system->text ? g_system->text(out, cap, len) : (*len = 0, 0);
+    }
+    uint32_t n = g_last_len;
+    if (len) *len = n;
+    if (out && cap && n && g_last_text) memcpy(out, g_last_text, cap < n ? cap : n);
+    zh_lock_release();
+    return 0;
+}
+
+uint64_t zh_surface(uint32_t *kind, uint32_t *generation) {
+    zh_lock_acquire();
+    uint64_t s = (uint64_t)(uintptr_t)g_surface;
+    *kind = g_surface_kind;
+    *generation = g_surface_gen;
+    zh_lock_release();
+    return s;
+}
+
+uint64_t zh_surface_display(void) { return g_system && g_system->display ? (uint64_t)(uintptr_t)g_system->display() : 0u; }
+
+void zh_surface_done(uint32_t generation) {
+    zh_lock_acquire();
+    g_surface_done = generation;
+    zh_cond_broadcast(&g_settled);
+    zh_lock_release();
+}
+
+void zh_presented(uint32_t w_px, uint32_t h_px) {
+    zh_lock_acquire();
+    g_shown_w = w_px;
+    g_shown_h = h_px;
+    zh_cond_broadcast(&g_settled);
+    zh_lock_release();
+}
+
+void zh_screen(float *f, size_t fn, uint32_t *u, size_t un) {
+    if (fn < 8u || un < 3u) return;
+    zh_lock_acquire();
+    zh_screen_info s = g_screen;
+    zh_lock_release();
+    f[0] = s.scale;
+    memcpy(f + 1, s.safe, sizeof s.safe);
+    f[5] = s.keyboard; f[6] = s.text_scale; f[7] = s.corner;
+    u[0] = s.w_px; u[1] = s.h_px; u[2] = s.flags;
+}
+
+void zh_set_frames(int32_t on) { if (g_system && g_system->frames) g_system->frames(on); }
+void zh_set_back(int32_t on) { if (g_system && g_system->back) g_system->back(on); }
+void zh_set_ground(uint32_t rgb) {
+    static uint32_t last = UINT32_MAX;
+    if (rgb != last && g_system && g_system->ground) { last = rgb; g_system->ground(rgb); }
+}
+void zh_set_cursor(int32_t kind) { if (g_system && g_system->cursor) g_system->cursor(kind); }
+
+void zh_set_editor(const uint32_t *u, size_t un, const float *f, size_t fn, const uint8_t *text, size_t text_len) {
+    if (un < 8u || fn < 4u || !g_system || !g_system->editor) return;
+    zh_editor e = {
+        .active = u[0], .version = u[1], .seen = u[2], .kind = u[3], .enter = u[4], .traits = u[5], .sel_from = u[6], .sel_to = u[7],
+        .caret = { f[0], f[1], f[2], f[3] }, .text = (const char *)text, .text_len = (uint32_t)text_len,
+    };
+    g_system->editor(&e);
+}
+
+void zh_set_ax(const uint8_t *packed, size_t packed_len, const uint32_t *dropped, size_t dropped_count, int32_t layout_changed, uint32_t focus_index, uint32_t focus_generation) {
+    if (g_system && g_system->ax) g_system->ax(packed, packed_len, dropped, dropped_count, layout_changed, focus_index, focus_generation);
+}
+
+uint64_t zh_caps(void) { return g_system ? g_system->caps : 0u; }
+uint64_t zh_uses(void) { return g_system ? g_system->uses : UINT64_MAX; }
+
+int64_t zh_unix_ms(void) {
+    struct timespec t;
+#ifdef _WIN32
+    timespec_get(&t, TIME_UTC);
+#else
+    clock_gettime(CLOCK_REALTIME, &t);
+#endif
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+void zh_log(const uint8_t *text, size_t len) {
+    // On Android the errors of a program go to the log, see host_android.c.
+    fprintf(stderr, "zrowui: %.*s\n", (int)len, (const char *)text);
+#if defined(__APPLE__)
+    os_log_error(OS_LOG_DEFAULT, "zrowui: %{public}.*s", (int)len, (const char *)text);
+#endif
+}
+
+int32_t zh_ask(uint64_t id, const uint8_t *json, size_t len) {
+    return g_system && g_system->ask ? g_system->ask(id, (const char *)json, len) : ZH_UNAVAILABLE;
+}
+
+int32_t zh_info(uint32_t what, uint8_t *out, size_t cap, uint32_t *len) {
+    char buf[4096];
+    int32_t n = g_system && g_system->info ? g_system->info(what, buf, sizeof buf) : 0;
+    if (n < 0) n = 0;
+    *len = (uint32_t)n;
+    if (out && cap && n) memcpy(out, buf, cap < (size_t)n ? cap : (size_t)n);
+    return 0;
+}
+
+void zh_wake(void) {
+    zh_lock_acquire();
+    g_woken = 1;
+    nudge();
+    zh_lock_release();
+}
+
+// ---- The camera ----
+
+enum { PICTURES_KEPT = 3 };
+static zh_picture g_next, g_shown[PICTURES_KEPT];
+static uint32_t g_shown_at;
+
+static void drop(zh_picture p) { if (p.drop) p.drop(&p); }
+
+void zh_put_picture(const zh_picture *p) {
+    zh_lock_acquire();
+    zh_picture old = g_next;
+    g_next = *p;
+    if (!waits_for(ZH_EV_PICTURE)) push_locked(ZH_EV_PICTURE, NULL, 0, NULL, 0, 0, NULL, 0);
+    nudge();
+    zh_lock_release();
+    drop(old);
+}
+
+uint64_t zh_take_picture(uint32_t *size, size_t n) {
+    if (n < 2u) return 0;
+    zh_lock_acquire();
+    zh_picture next = g_next;
+    g_next = (zh_picture){ 0 };
+    if (!next.live[0]) {
+        zh_lock_release();
+        return 0;
+    }
+    g_shown_at = (g_shown_at + 1u) % PICTURES_KEPT;
+    zh_picture *at = &g_shown[g_shown_at], old = *at;
+    *at = next;
+#if defined(__APPLE__)
+    uint64_t handle = (uint64_t)(uintptr_t)at->live;
+#else
+    uint64_t handle = (uint64_t)(uintptr_t)at->live[0];
+#endif
+    zh_lock_release();
+    drop(old);
+    size[0] = next.w;
+    size[1] = next.h;
+    return handle;
+}
+
+void zh_drop_pictures(void) {
+    zh_picture saved[PICTURES_KEPT + 1];
+    zh_lock_acquire();
+    saved[0] = g_next;
+    g_next = (zh_picture){ 0 };
+    for (uint32_t i = 0; i < PICTURES_KEPT; i++) {
+        saved[i + 1] = g_shown[i];
+        g_shown[i] = (zh_picture){ 0 };
+    }
+    zh_lock_release();
+    for (uint32_t i = 0; i < PICTURES_KEPT + 1; i++) drop(saved[i]);
+}
+
+static zh_lock_t g_frame_lock = ZH_LOCK_INIT;
+#ifdef _WIN32
+static zh_cond_t g_frame_more = ZH_COND_INIT;
+#endif
+static uint8_t *g_frame;
+static uint32_t g_frame_w, g_frame_h, g_frame_waits;
+static uint64_t g_frame_number;
+
+int zh_wants_frame(void) {
+    zh_lock_on(&g_frame_lock);
+    int some = g_frame_waits > 0;
+    zh_lock_off(&g_frame_lock);
+    return some;
+}
+
+void zh_put_frame(const uint8_t *rgba, uint32_t w, uint32_t h) {
+    size_t n = (size_t)w * h * 4u;
+    zh_lock_on(&g_frame_lock);
+    uint8_t *to = realloc(g_frame, n);
+    if (to) {
+        memcpy(to, rgba, n);
+        g_frame = to;
+        g_frame_w = w;
+        g_frame_h = h;
+        g_frame_number++;
+        zh_cond_broadcast(&g_frame_more);
+    }
+    zh_lock_off(&g_frame_lock);
+}
+
+uint64_t zh_frame_wait(uint64_t after, uint32_t timeout_ms, uint32_t *size, size_t n) {
+    if (n < 2u) return 0;
+    zh_deadline_t until = after_ms(timeout_ms);
+    int rc = 0;
+    zh_lock_on(&g_frame_lock);
+    g_frame_waits++;
+    while (g_frame_number <= after && rc == 0) rc = zh_cond_wait_on(&g_frame_more, &g_frame_lock, until);
+    g_frame_waits--;
+    uint64_t number = g_frame_number > after ? g_frame_number : 0;
+    size[0] = g_frame_w;
+    size[1] = g_frame_h;
+    zh_lock_off(&g_frame_lock);
+    return number;
+}
+
+int32_t zh_frame_read(uint64_t number, uint8_t *out, size_t cap) {
+    zh_lock_on(&g_frame_lock);
+    size_t n = (size_t)g_frame_w * g_frame_h * 4u;
+    int same = number == g_frame_number && g_frame && cap >= n;
+    if (same) memcpy(out, g_frame, n);
+    zh_lock_off(&g_frame_lock);
+    return same ? ZH_OK : ZH_UNAVAILABLE;
+}
+
+// ---- A finger that is played ----
+
+typedef struct zh_way { uint32_t n; float at[][4]; } zh_way;
+static int g_playing;
+
+#ifdef _WIN32
+static DWORD WINAPI play_way(LPVOID arg) {
+#else
+static void *play_way(void *arg) {
+#endif
+    zh_way *w = arg;
+    uint64_t begun = zh_now_ns();
+    for (uint32_t i = 0; i < w->n; i++) {
+        uint64_t due = begun + (uint64_t)((double)w->at[i][0] * 1e6), now = zh_now_ns();
+        if (due > now) {
+#ifdef _WIN32
+            DWORD ms = (DWORD)((due - now) / 1000000ull);
+            if (ms > 0u) Sleep(ms);
+#else
+            nanosleep(&(struct timespec){ .tv_sec = (time_t)((due - now) / 1000000000ull), .tv_nsec = (long)((due - now) % 1000000000ull) }, NULL);
+#endif
+        }
+        zh_push_touch((uint32_t)w->at[i][1], 1u, w->at[i][2], w->at[i][3], 0.0f, zh_now_ns());
+    }
+    free(w);
+    zh_lock_acquire();
+    g_playing = 0;
+    zh_lock_release();
+    zh_wake();
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+int32_t zh_play(const float *rows, size_t n) {
+    uint32_t count = (uint32_t)(n / 4u);
+    zh_way *w = count ? malloc(sizeof *w + count * sizeof w->at[0]) : NULL;
+    if (!w) return ZH_UNAVAILABLE;
+    w->n = count;
+    memcpy(w->at, rows, count * sizeof w->at[0]);
+    zh_lock_acquire();
+    int busy = g_playing;
+    g_playing = 1;
+    zh_lock_release();
+#ifdef _WIN32
+    if (busy) {
+        free(w);
+        return ZH_UNAVAILABLE;
+    }
+    HANDLE h = CreateThread(NULL, 0, play_way, w, 0, NULL);
+    if (!h) {
+        free(w);
+        zh_lock_acquire();
+        g_playing = 0;
+        zh_lock_release();
+        return ZH_UNAVAILABLE;
+    }
+    CloseHandle(h);
+#else
+    pthread_t t;
+    if (busy || pthread_create(&t, NULL, play_way, w) != 0) {
+        free(w);
+        if (!busy) {
+            zh_lock_acquire();
+            g_playing = 0;
+            zh_lock_release();
+        }
+        return ZH_UNAVAILABLE;
+    }
+    pthread_detach(t);
+#endif
+    return ZH_OK;
+}
+
+int32_t zh_playing(void) {
+    zh_lock_acquire();
+    int on = g_playing;
+    zh_lock_release();
+    return on;
+}
+
+typedef struct zh_start { int32_t (*main)(void); int32_t (*enter)(void); void (*leave)(void); void (*ended)(int32_t); } zh_start;
+
+#ifdef _WIN32
+static DWORD WINAPI app_thread(LPVOID arg) {
+#else
+static void *app_thread(void *arg) {
+#endif
+    zh_start s = *(zh_start *)arg;
+    free(arg);
+#ifdef __APPLE__
+    pthread_setname_np("zrowui.app");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif defined(_WIN32)
+    typedef HRESULT (WINAPI *set_desc_fn)(HANDLE, PCWSTR);
+    set_desc_fn set_desc = (set_desc_fn)(uintptr_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetThreadDescription");
+    if (set_desc) (void)set_desc(GetCurrentThread(), L"zrowui.app");
+#else
+    pthread_setname_np(pthread_self(), "zrowui.app");
+#endif
+    if (s.enter) s.enter();
+    int32_t code = s.main();
+    if (s.leave) s.leave();
+    zh_stop();
+    if (s.ended) s.ended(code);
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+int zh_start_app(int32_t (*app_main)(void), int32_t (*enter)(void), void (*leave)(void), void (*ended)(int32_t code)) {
+    static int started;
+    zh_lock_acquire();
+    if (started) { zh_lock_release(); return 0; }
+    started = 1;
+    zh_lock_release();
+    zh_start *s = malloc(sizeof *s);
+    if (!s) return -1;
+    *s = (zh_start){ app_main, enter, leave, ended };
+#ifdef _WIN32
+    HANDLE h = CreateThread(NULL, 16u << 20, app_thread, s, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!h) {
+        free(s);
+        return -1;
+    }
+    CloseHandle(h);
+    return 0;
+#else
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, 16u << 20);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_t t;
+    int rc = pthread_create(&t, &a, app_thread, s);
+    pthread_attr_destroy(&a);
+    if (rc) free(s);
+    return rc;
+#endif
+}
+
+#endif
+#endif

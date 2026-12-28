@@ -1,0 +1,1297 @@
+namespace zrowui_text
+
+// Plain-text editing model of a native field: B+tree buffer + selection, movement, deletion,
+// filtering, undo/redo, IME composition, inline atoms, journal, and zero-copy secure display.
+
+pub const WHOLE_TEXT: u32 = std.u32.MAX
+
+/// Errors returned by editor operations (superset of TextError and AtomError).
+@derive(Copy, Eq, Show)
+pub enum EditorError {
+    TextRange
+    BadUtf8
+    TextTooLarge
+    StaleVersion
+    VersionExhausted
+    InvalidPrepared
+    TemporaryLimit
+    Corrupt
+    AtomLimit
+    AtomMismatch
+    ReadOnly
+    Busy
+    NoComposition
+    NotAllowed
+}
+
+priv fn from_text_err(e: TextError) -> EditorError {
+    match e {
+        .TextRange => .TextRange
+        .BadUtf8 => .BadUtf8
+        .TextTooLarge => .TextTooLarge
+        .StaleVersion => .StaleVersion
+        .VersionExhausted => .VersionExhausted
+        .InvalidPrepared => .InvalidPrepared
+        .TemporaryLimit => .TemporaryLimit
+        .Corrupt => .Corrupt
+    }
+}
+
+priv fn from_atom_err(e: AtomError) -> EditorError {
+    match e {
+        .AtomLimit => .AtomLimit
+        .AtomMismatch => .AtomMismatch
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct EditorOptions {
+    pub multiline: bool
+    pub readonly: bool
+    pub secure: bool
+    pub filter: Filter
+    pub max_bytes: u32
+    pub history: HistoryLimits
+    pub max_marked_bytes: u32
+}
+
+pub fn EditorOptions.default() -> EditorOptions {
+    EditorOptions {
+        multiline: false
+        readonly: false
+        secure: false
+        filter: Filter.none()
+        max_bytes: 1 << 24
+        history: HistoryLimits.default()
+        max_marked_bytes: 64 << 10
+    }
+}
+
+@repr(u8) @derive(Copy, Eq, Show)
+pub enum EditCause {
+    Type
+    Paste
+    Ime
+    Delete
+    Cut
+    Undo
+    Redo
+    App
+}
+
+/// One committed edit record for `text_change` events.
+@derive(Copy, Eq, Default, Show)
+pub struct AppliedEdit {
+    pub delta: Delta
+    pub cause: u8
+    pub text_off: u32
+    pub text_len: u32
+    pub anchor16: u32
+    pub focus16: u32
+    pub request_id: u32
+    pub cancelled_composition: bool
+    pub atoms_off: u32
+    pub atoms_len: u32
+}
+
+priv fn cause_to_u8(c: EditCause) -> u8 {
+    match c {
+        .Type => 0
+        .Paste => 1
+        .Ime => 2
+        .Delete => 3
+        .Cut => 4
+        .Undo => 5
+        .Redo => 6
+        .App => 7
+    }
+}
+
+@repr(u8) @derive(Copy, Eq, Show)
+pub enum CaretMove {
+    Left
+    Right
+    WordLeft
+    WordRight
+    LineStart
+    LineEnd
+    DocStart
+    DocEnd
+    Up
+    Down
+}
+
+@repr(u8) @derive(Copy, Eq, Show)
+pub enum DeleteUnit {
+    Backward
+    Forward
+    WordBackward
+    WordForward
+    LineBackward
+}
+
+/// Result of a vertical navigation step.
+@derive(Copy, Eq, Show)
+pub struct VStep {
+    pub pos: CaretPosition
+    pub x: f32
+}
+
+/// Vertical navigation over a `CaretStops` table anchored at `base16`.
+@derive(Copy)
+pub struct StopsNav {
+    pub stops: CaretStops
+    pub base16: u32
+}
+
+pub fn StopsNav.step(s: StopsNav, from: CaretPosition, dir: i32, goal_x: Option<f32>) -> Option<VStep> {
+    if (s.stops.lines.len() == 0 || from.index < s.base16) { return .None }
+    let rel = CaretPosition { index: from.index - s.base16, affinity: from.affinity }
+    let li = caret_line_of(s.stops, rel).to_i64()
+    let target = li + dir.to_i64()
+    if (target < 0 || target >= s.stops.lines.len().to_i64()) { return .None }
+    let x = match goal_x {
+        .Some(gx) => gx
+        .None => match caret_x(s.stops, rel) {
+            .Some(cx) => cx
+            .None => return .None
+        }
+    }
+    let p = caret_position_at(s.stops, target.to_u64(), x)
+    .Some(VStep { pos: CaretPosition { index: p.index + s.base16, affinity: p.affinity }, x: x })
+}
+
+/// Logical line span replaced by one or more edits since last `take_span`.
+@derive(Copy, Eq, Default, Show)
+pub struct EditSpan {
+    pub first: u32
+    pub old_count: u32
+    pub new_count: u32
+}
+
+pub fn EditSpan.then(a: EditSpan, b: EditSpan) -> EditSpan {
+    let lo = if (a.first < b.first) { a.first } else { b.first }
+    let a_end = a.first + a.new_count
+    let b_end = b.first + b.old_count
+    let hi = if (a_end > b_end) { a_end } else { b_end }
+    EditSpan {
+        first: lo
+        old_count: hi - lo - a.new_count + a.old_count
+        new_count: hi - lo - b.old_count + b.new_count
+    }
+}
+
+@derive(Copy, Eq, Default, Show)
+pub struct RegionLines {
+    pub first: u32
+    pub display: u32
+    pub buffer: u32
+}
+
+pub struct Composition {
+    pub start8: u32
+    pub replace_end8: u32
+    pub marked: Vec<u8>
+    pub sel_start16: u32
+    pub sel_len16: u32
+}
+
+@derive(Copy, Eq, Default, Show)
+pub struct CompositionInfo {
+    pub anchor16: u32
+    pub marked16: u32
+    pub sel_start16: u32
+    pub sel_len16: u32
+    pub replaced16: u32
+}
+
+@derive(Copy, Eq, Default, Show)
+pub struct AppEditFlags {
+    pub merge_undo: bool
+    pub cancel_composition: bool
+    pub clamp_selection: bool
+    pub preserve_selection: bool
+    pub paste: bool
+}
+
+@derive(Copy, Eq, Default, Show)
+pub struct SelIn {
+    pub anchor: u32
+    pub focus: u32
+}
+
+@derive(Copy, Eq, Default, Show)
+pub struct AppResult {
+    pub delta: Option<Delta>
+    pub composition_cancelled: bool
+}
+
+@derive(Copy, Eq, Default, Show)
+pub struct DisplayPos {
+    pub off16: u32
+    pub in_marked: bool
+}
+
+/// Complete plain-text field editor.
+pub struct Editor {
+    pub opts: EditorOptions
+    pub buf: TextBuffer
+    pub anchor: u32
+    pub focus: u32
+    pub affinity: Affinity
+    pub anchor_affinity: Affinity
+    pub goal_x: Option<f32>
+    pub hist: History
+    pub comp: Option<Composition>
+    pub journal: Vec<AppliedEdit>
+    pub journal_text: Vec<u8>
+    pub atoms: AtomTable
+    pub journal_atoms: Vec<u32>
+    pub span: Option<EditSpan>
+    line_copy: Vec<u8>
+    tmp_a: Vec<u8>
+    tmp_b: Vec<u8>
+    removed: Vec<u8>
+}
+
+pub fn Editor.new(opts: EditorOptions) -> Editor {
+    Editor {
+        opts: opts
+        buf: TextBuffer.new(opts.max_bytes)
+        anchor: 0
+        focus: 0
+        affinity: .Downstream
+        anchor_affinity: .Downstream
+        goal_x: .None
+        hist: History.new(opts.history)
+        comp: .None
+        journal: []
+        journal_text: []
+        atoms: AtomTable.new()
+        journal_atoms: []
+        span: .None
+        line_copy: []
+        tmp_a: []
+        tmp_b: []
+        removed: []
+    }
+}
+
+pub fn Editor.version(ed: Editor) -> u64 { ed.buf.version }
+pub fn Editor.is_composing(ed: Editor) -> bool { ed.comp.is_some() }
+
+priv fn ed_lo(ed: Editor) -> u32 {
+    if (ed.anchor < ed.focus) { ed.anchor } else { ed.focus }
+}
+
+priv fn ed_hi(ed: Editor) -> u32 {
+    if (ed.anchor > ed.focus) { ed.anchor } else { ed.focus }
+}
+
+priv fn ed_pos16(ed: Editor, off8: u32) -> u32 {
+    ((try ed.buf.pos_of_byte(off8)).ok() ?? Pos { byte: 0, utf16: 0 }).utf16
+}
+
+pub fn Editor.selection16(ed: Editor) -> (u32, u32) {
+    (ed_pos16(ed, ed.anchor), ed_pos16(ed, ed.focus))
+}
+
+pub fn Editor.has_selection(ed: Editor) -> bool { ed.anchor != ed.focus }
+pub fn Editor.can_copy(ed: Editor) -> bool { !ed.opts.secure && ed.has_selection() }
+pub fn Editor.can_cut(ed: Editor) -> bool { ed.can_copy() && !ed.opts.readonly }
+pub fn Editor.can_paste(ed: Editor) -> bool { !ed.opts.readonly }
+pub fn Editor.can_undo(ed: Editor) -> bool { ed.hist.can_undo() }
+pub fn Editor.can_redo(ed: Editor) -> bool { ed.hist.can_redo() }
+
+pub fn Editor.copy_selection(ed: Editor, mut out: Vec<u8>) fails { EditorError } {
+    if (!ed.can_copy()) { fail .NotAllowed }
+    ed.append_labelled(mut out, ed_lo(ed), ed_hi(ed))
+}
+
+pub fn Editor.append_labelled(ed: Editor, mut out: Vec<u8>, from: u32, to: u32) {
+    let at = from
+    let placed = ed.atoms.live_in(from, to)
+    for p in placed {
+        ed.buf.append_range(mut out, at, p.at8)
+        let atom = ed.atoms.atom(p.serial)
+        out.push_bytes(atom.label)
+        at = p.at8 + OBJECT_LEN
+    }
+    ed.buf.append_range(mut out, at, to)
+}
+
+pub fn Editor.journal_text_of(ed: Editor, a: AppliedEdit) -> [u8] from { ed } {
+    let off = a.text_off.to_u64()
+    ed.journal_text.view_of()[off..(off + a.text_len.to_u64())]
+}
+
+pub fn Editor.journal_atoms_of(ed: Editor, a: AppliedEdit) -> [u32] from { ed } {
+    let off = a.atoms_off.to_u64()
+    ed.journal_atoms.view_of()[off..(off + a.atoms_len.to_u64())]
+}
+
+pub fn Editor.take_span(mut ed: Editor) -> Option<EditSpan> {
+    let s = ed.span
+    ed.span = .None
+    s
+}
+
+pub fn Editor.clear_journal(mut ed: Editor) {
+    ed.journal.clear()
+    ed.journal_text.clear()
+    ed.journal_atoms.clear()
+}
+
+pub fn Editor.composition_lines(ed: Editor) -> Option<RegionLines> {
+    let .Some(c) = ed.comp else { return .None }
+    let first = ed.buf.line_of_byte(c.start8)
+    .Some(RegionLines {
+        first: first
+        display: count_newlines(c.marked.view_of()) + 1
+        buffer: ed.buf.line_of_byte(c.replace_end8) - first + 1
+    })
+}
+
+pub fn Editor.selection_lines(ed: Editor) -> RegionLines {
+    let first = ed.buf.line_of_byte(ed_lo(ed))
+    let n = ed.buf.line_of_byte(ed_hi(ed)) - first + 1
+    RegionLines { first: first, display: n, buffer: n }
+}
+
+priv fn ed_set_sel(mut ed: Editor, anchor: u32, focus: u32) {
+    ed.anchor = anchor
+    ed.focus = focus
+    ed.hist.break_coalescing()
+}
+
+priv fn ed_prev_grapheme(mut ed: Editor, pos: u32) -> u32 {
+    nav_prev_grapheme(ed.buf, pos, mut ed.line_copy)
+}
+
+priv fn ed_next_grapheme(mut ed: Editor, pos: u32) -> u32 {
+    nav_next_grapheme(ed.buf, pos, mut ed.line_copy)
+}
+
+priv fn ed_word_right(mut ed: Editor, from: u32) -> u32 {
+    if (ed.atoms.live_at(from).is_some()) {
+        return ed_next_grapheme(mut ed, from)
+    }
+    let to = nav_word_right(ed.buf, from, mut ed.line_copy)
+    let hit: Option<u32> = if (ed.atoms.live_in(from, to).len() != 0) {
+        .Some(ed.atoms.live_in(from, to)[0].at8 + OBJECT_LEN)
+    } else {
+        .None
+    }
+    match hit {
+        .Some(at) => ed_prev_grapheme(mut ed, at)
+        .None => to
+    }
+}
+
+priv fn ed_word_left(mut ed: Editor, from: u32) -> u32 {
+    let before = ed_prev_grapheme(mut ed, from)
+    if (before < from && ed.atoms.live_at(before).is_some()) {
+        return before
+    }
+    let to = nav_word_left(ed.buf, from, mut ed.line_copy)
+    let hit: Option<u32> = if (ed.atoms.live_in(to, from).len() != 0) {
+        let sl = ed.atoms.live_in(to, from)
+        .Some(sl[sl.len() - 1].at8)
+    } else {
+        .None
+    }
+    match hit {
+        .Some(at) => ed_next_grapheme(mut ed, at)
+        .None => to
+    }
+}
+
+pub fn Editor.select_all(mut ed: Editor) fails { EditorError } {
+    if (ed.comp.is_some()) { fail .Busy }
+    let end = ed.buf.len8()
+    ed_set_sel(mut ed, 0, end)
+    ed.affinity = .Downstream
+    ed.anchor_affinity = .Downstream
+    ed.goal_x = .None
+}
+
+pub fn Editor.set_selection_utf16(mut ed: Editor, anchor16: u32, focus16: u32) fails { EditorError } {
+    if (ed.comp.is_some()) { fail .Busy }
+    let fwd = anchor16 <= focus16
+    let a = ed.buf.pos_of_utf16(anchor16, if (fwd) { Snap.Down } else { Snap.Up }) catch { e => fail from_text_err(e) }
+    let f = ed.buf.pos_of_utf16(focus16, if (fwd) { Snap.Up } else { Snap.Down }) catch { e => fail from_text_err(e) }
+    ed_set_sel(mut ed, a.byte, f.byte)
+    ed.affinity = .Downstream
+    ed.anchor_affinity = .Downstream
+    ed.goal_x = .None
+}
+
+pub fn Editor.select_word_at(mut ed: Editor, at16: u32) fails { EditorError } {
+    if (ed.comp.is_some()) { fail .Busy }
+    let p = ed.buf.pos_of_utf16(at16, .Down) catch { e => fail from_text_err(e) }
+    let r = nav_word_at(ed.buf, p.byte, mut ed.line_copy)
+    ed_set_sel(mut ed, r.start, r.end)
+    ed.affinity = .Downstream
+    ed.anchor_affinity = .Downstream
+    ed.goal_x = .None
+}
+
+pub fn Editor.select_line_at(mut ed: Editor, at16: u32) fails { EditorError } {
+    if (ed.comp.is_some()) { fail .Busy }
+    let p = ed.buf.pos_of_utf16(at16, .Down) catch { e => fail from_text_err(e) }
+    if (!ed.opts.multiline) {
+        ed.select_all()?
+        return
+    }
+    let l = line_of_buf(ed.buf, p.byte)
+    ed_set_sel(mut ed, l.start, l.end)
+    ed.affinity = .Downstream
+    ed.anchor_affinity = .Downstream
+    ed.goal_x = .None
+}
+
+pub fn Editor.move_caret(mut ed: Editor, m: CaretMove, extend: bool, nav: Option<StopsNav>) fails { EditorError } {
+    if (ed.comp.is_some()) { fail .Busy }
+    let target = ed.focus
+    let keep_goal = false
+    let affinity = Affinity.Downstream
+    match m {
+        .Left => {
+            target = if (!extend && ed.has_selection()) { ed_lo(ed) } else { ed_prev_grapheme(mut ed, ed.focus) }
+        }
+        .Right => {
+            target = if (!extend && ed.has_selection()) { ed_hi(ed) } else { ed_next_grapheme(mut ed, ed.focus) }
+        }
+        .WordLeft => { target = ed_word_left(mut ed, ed.focus) }
+        .WordRight => { target = ed_word_right(mut ed, ed.focus) }
+        .LineStart => { target = line_of_buf(ed.buf, ed.focus).start }
+        .LineEnd => { target = line_of_buf(ed.buf, ed.focus).end }
+        .DocStart => { target = 0 }
+        .DocEnd => { target = ed.buf.len8() }
+        .Up => {
+            target = 0
+            if (ed.opts.multiline) {
+                if nav is .Some(n) {
+                    let from = CaretPosition { index: ed_pos16(ed, ed.focus), affinity: ed.affinity }
+                    if n.step(from, -1, ed.goal_x) is .Some(r) {
+                        let clamped = if (r.pos.index < ed.buf.len16()) { r.pos.index } else { ed.buf.len16() }
+                        target = (ed.buf.pos_of_utf16(clamped, .Down) catch { e => fail from_text_err(e) }).byte
+                        ed.goal_x = .Some(r.x)
+                        affinity = r.pos.affinity
+                        keep_goal = true
+                    }
+                }
+            }
+        }
+        .Down => {
+            target = ed.buf.len8()
+            if (ed.opts.multiline) {
+                if nav is .Some(n) {
+                    let from = CaretPosition { index: ed_pos16(ed, ed.focus), affinity: ed.affinity }
+                    if n.step(from, 1, ed.goal_x) is .Some(r) {
+                        let clamped = if (r.pos.index < ed.buf.len16()) { r.pos.index } else { ed.buf.len16() }
+                        target = (ed.buf.pos_of_utf16(clamped, .Down) catch { e => fail from_text_err(e) }).byte
+                        ed.goal_x = .Some(r.x)
+                        affinity = r.pos.affinity
+                        keep_goal = true
+                    }
+                }
+            }
+        }
+    }
+    let anchor = if (extend) { ed.anchor } else { target }
+    ed_set_sel(mut ed, anchor, target)
+    ed.affinity = affinity
+    if (!extend) { ed.anchor_affinity = affinity }
+    if (!keep_goal) { ed.goal_x = .None }
+}
+
+pub fn Editor.move_to(mut ed: Editor, pos: CaretPosition, extend: bool) fails { EditorError } {
+    if (ed.comp.is_some()) { fail .Busy }
+    let clamped = if (pos.index < ed.buf.len16()) { pos.index } else { ed.buf.len16() }
+    let target = (ed.buf.pos_of_utf16(clamped, .Down) catch { e => fail from_text_err(e) }).byte
+    let anchor = if (extend) { ed.anchor } else { target }
+    ed_set_sel(mut ed, anchor, target)
+    ed.affinity = pos.affinity
+    if (!extend) { ed.anchor_affinity = pos.affinity }
+    ed.goal_x = .None
+}
+
+pub fn Editor.spans_lines(ed: Editor) -> bool {
+    ed.opts.multiline && line_of_buf(ed.buf, ed.anchor).start != line_of_buf(ed.buf, ed.focus).start
+}
+
+priv fn require_editable(ed: Editor) fails { EditorError } {
+    if (ed.comp.is_some()) { fail .Busy }
+    if (ed.opts.readonly) { fail .ReadOnly }
+}
+
+priv fn normalize_insertion(multiline: bool, in_span: ValidSpan, mut out: Vec<u8>) -> Counts {
+    let text = in_span.bytes
+    let utf16 = in_span.counts.utf16
+    let lines = in_span.counts.lines
+    out.clear()
+    let i: u64 = 0
+    while (i < text.len()) {
+        let c = text[i]
+        if (c == 0x0Du8 && i + 1 < text.len() && text[i + 1] == 0x0Au8) {
+            i += 1
+            c = 0x0Au8
+            utf16 -= 1
+        }
+        if (c == 0xEFu8 && i + 3 <= text.len() && text[i + 1] == 0xBFu8 && text[i + 2] == 0xBCu8) {
+            i += 3
+            utf16 -= 1
+            continue
+        }
+        if (!multiline && (c == 0x0Au8 || c == 0x0Du8)) {
+            if (c == 0x0Au8) { lines -= 1 }
+            c = 0x20u8
+        }
+        out.push(c)
+        i += 1
+    }
+    Counts { utf16: utf16, lines: lines }
+}
+
+priv fn fit_insertion(mut ed: Editor, text: ValidSpan, s: u32, e: u32) -> (Vec<u8>, Counts) fails { EditorError } {
+    let norm_buf: Vec<u8> = []
+    let counts = normalize_insertion(ed.opts.multiline, text, mut norm_buf)
+    let cur_buf = norm_buf
+    let f = ed.opts.filter
+    if (!f.is_identity()) {
+        if (f.class != .Any || f.upper || f.lower) {
+            let ctx = DecimalContext.default()
+            if (f.class == .Decimal) {
+                let total = ed.buf.len8()
+                ctx = DecimalContext {
+                    at_start: s == 0
+                    has_dot: ed.buf.has_byte(0, s, 0x2Eu8) || ed.buf.has_byte(e, total, 0x2Eu8)
+                    has_minus: (s > 0 && ed.buf.byte_at(0) == 0x2Du8) || (s == 0 && e < total && ed.buf.byte_at(e) == 0x2Du8)
+                }
+            }
+            let filtered: Vec<u8> = []
+            let span = assume_valid(cur_buf.view_of(), counts)
+            counts = filter_apply(f, span, ctx, mut filtered)
+            cur_buf = filtered
+        }
+        if (f.max_len16 != 0) {
+            let sp = ed.buf.pos_of_byte(s) catch { err => fail from_text_err(err) }
+            let ep = ed.buf.pos_of_byte(e) catch { err => fail from_text_err(err) }
+            let room = f.room16(ed.buf.len16(), ep.utf16 - sp.utf16)
+            let fit = fit_graphemes(assume_valid(cur_buf.view_of(), counts), room)
+            let keep_len = fit.bytes.len()
+            counts = fit.counts
+            cur_buf.truncate(keep_len)
+        }
+    }
+    (cur_buf, counts)
+}
+
+pub fn Editor.insert_text(mut ed: Editor, text: [u8], is_paste: bool, now: u64) fails { EditorError } {
+    require_editable(ed)?
+    let cause = if (is_paste) { EditCause.Paste } else { EditCause.Type }
+    ed_insert_range(mut ed, ed_lo(ed), ed_hi(ed), text, cause, now)?
+}
+
+priv fn ed_insert_range(mut ed: Editor, s: u32, e: u32, text: [u8], cause: EditCause, now: u64) fails { EditorError } {
+    let .Some(valid) = validate_span(text) else { fail .BadUtf8 }
+    let fitted = fit_insertion(mut ed, valid, s, e)?
+    let bytes = fitted.0
+    let counts = fitted.1
+    if (bytes.len() == 0) { return }
+    let single = cause == .Type && s == e && rune_count(bytes.view_of()) == 1
+    let kind: Option<HistKind> = if (single) { .Some(.Typing) } else { .Some(.Edit) }
+    let _ = apply_edit(mut ed, kind, cause, now, s, e, bytes.view_of(), counts, .None, [], false)?
+}
+
+pub fn Editor.delete_by(mut ed: Editor, unit: DeleteUnit, now: u64) fails { EditorError } {
+    require_editable(ed)?
+    if (ed.has_selection()) {
+        let _ = apply_edit(mut ed, .Some(.Edit), .Delete, now, ed_lo(ed), ed_hi(ed), [], Counts { utf16: 0, lines: 0 }, .None, [], false)?
+        return
+    }
+    let f = ed.focus
+    let s = f
+    let e = f
+    match unit {
+        .Backward => { s = ed_prev_grapheme(mut ed, f) }
+        .Forward => { e = ed_next_grapheme(mut ed, f) }
+        .WordBackward => { s = ed_word_left(mut ed, f) }
+        .WordForward => { e = ed_word_right(mut ed, f) }
+        .LineBackward => { s = line_of_buf(ed.buf, f).start }
+    }
+    if (s == e) { return }
+    let kind: Option<HistKind> = if (unit == .Backward) { .Some(.Typing) } else { .Some(.Edit) }
+    let _ = apply_edit(mut ed, kind, .Delete, now, s, e, [], Counts { utf16: 0, lines: 0 }, .None, [], false)?
+}
+
+pub fn Editor.delete_range16(mut ed: Editor, s16: u32, e16: u32, now: u64) fails { EditorError } {
+    require_editable(ed)?
+    let lo16 = if (s16 < e16) { s16 } else { e16 }
+    let hi16 = if (s16 > e16) { s16 } else { e16 }
+    let a = ed.buf.pos_of_utf16(lo16, .Down) catch { err => fail from_text_err(err) }
+    let b = ed.buf.pos_of_utf16(hi16, .Up) catch { err => fail from_text_err(err) }
+    if (a.byte == b.byte) { return }
+    let _ = apply_edit(mut ed, .Some(.Edit), .Delete, now, a.byte, b.byte, [], Counts { utf16: 0, lines: 0 }, .None, [], false)?
+}
+
+pub fn Editor.replace_range16(mut ed: Editor, s16: u32, e16: u32, text: [u8], now: u64) fails { EditorError } {
+    if (text.len() == 0) {
+        ed.delete_range16(s16, e16, now)?
+        return
+    }
+    require_editable(ed)?
+    let lo16 = if (s16 < e16) { s16 } else { e16 }
+    let hi16 = if (s16 > e16) { s16 } else { e16 }
+    let a = ed.buf.pos_of_utf16(lo16, .Down) catch { err => fail from_text_err(err) }
+    let b = ed.buf.pos_of_utf16(hi16, .Up) catch { err => fail from_text_err(err) }
+    ed_insert_range(mut ed, a.byte, b.byte, text, .Ime, now)?
+}
+
+pub fn Editor.delete_to_line_end(mut ed: Editor, now: u64) fails { EditorError } {
+    require_editable(ed)?
+    let f = ed.focus
+    let e = line_of_buf(ed.buf, f).end
+    if (e == f && e < ed.buf.len8()) {
+        e = ed_next_grapheme(mut ed, f)
+    }
+    if (e == f) { return }
+    let _ = apply_edit(mut ed, .Some(.Edit), .Delete, now, f, e, [], Counts { utf16: 0, lines: 0 }, .None, [], false)?
+}
+
+pub fn Editor.cut(mut ed: Editor, now: u64) fails { EditorError } {
+    require_editable(ed)?
+    if (!ed.can_cut()) { return }
+    let _ = apply_edit(mut ed, .Some(.Edit), .Cut, now, ed_lo(ed), ed_hi(ed), [], Counts { utf16: 0, lines: 0 }, .None, [], false)?
+}
+
+priv fn apply_edit(
+    mut ed: Editor
+    kind: Option<HistKind>
+    cause: EditCause
+    now: u64
+    s: u32
+    e: u32
+    text: [u8]
+    counts: Counts
+    sel_after: Option<Sel>
+    atom_serials: [u32]
+    is_restore: bool
+) -> Option<Delta> fails { EditorError } {
+    let before = Sel { anchor: ed.anchor, focus: ed.focus }
+    let after = match sel_after {
+        .Some(sa) => sa
+        .None => Sel { anchor: s + text.len().to_u32(), focus: s + text.len().to_u32() }
+    }
+    let ins_at: Vec<u32> = []
+    let at: u64 = 0
+    while next_object(text, at) is .Some(i) {
+        if (ins_at.len() >= MAX_EDIT_ATOMS.to_u64()) { fail .AtomLimit }
+        ins_at.push(i.to_u32())
+        at = i + OBJECT_LEN.to_u64()
+    }
+    if (!is_restore && ins_at.len() != atom_serials.len()) { fail .AtomMismatch }
+    if (is_restore) {
+        if (atom_serials.len() > MAX_LIVE_ATOMS.to_u64()) { fail .AtomLimit }
+    } else {
+        ed.atoms.check_edit(s, e, ins_at.len().to_u32()) catch { err => fail from_atom_err(err) }
+    }
+    let snaps = AtomSnaps.empty()
+    if (kind.is_some()) {
+        for p in ed.atoms.live {
+            snaps.before.push(p.serial)
+        }
+        if (is_restore) {
+            for ser in atom_serials {
+                snaps.after.push(ser)
+            }
+        } else {
+            let first = ed.atoms.lower_bound(s)
+            let rest = ed.atoms.lower_bound(e)
+            for i in 0u64..first {
+                snaps.after.push(ed.atoms.live[i].serial)
+            }
+            for ser in atom_serials {
+                snaps.after.push(ser)
+            }
+            let ri = rest
+            while (ri < ed.atoms.live.len()) {
+                snaps.after.push(ed.atoms.live[ri].serial)
+                ri += 1
+            }
+        }
+    }
+    let line0 = ed.buf.line_of_byte(s)
+    let old_lines = ed.buf.line_of_byte(e) - line0
+    let pending: Option<HistPending> = match kind {
+        .Some(k) => {
+            if (ed.hist.oversized((e - s).to_u64(), text.len())) {
+                .Some(ed.hist.prepare_oversized(k, now, move snaps))
+            } else {
+                ed.removed.clear()
+                ed.buf.append_range(mut ed.removed, s, e)
+                ed.hist.prepare(k, now, before, s, ed.removed.view_of(), text, move snaps)
+            }
+        }
+        .None => .None
+    }
+    let valid = assume_valid(text, counts)
+    let maybe_delta = ed.buf.replace_bytes_valid(s, e, valid) catch { err => fail from_text_err(err) }
+    let .Some(d) = maybe_delta else { return .None }
+    let changed = EditSpan { first: line0, old_count: old_lines + 1, new_count: counts.lines + 1 }
+    ed.span = match ed.span {
+        .Some(prev) => .Some(EditSpan.then(prev, changed))
+        .None => .Some(changed)
+    }
+    if (is_restore) {
+        ed.restore_atoms(atom_serials)
+    } else {
+        ed.atoms.apply_edit(s, e, text.len().to_u32(), atom_serials, ins_at.view_of())
+    }
+    ed.anchor = after.anchor
+    ed.focus = after.focus
+    ed.affinity = .Downstream
+    ed.anchor_affinity = .Downstream
+    ed.goal_x = .None
+    match pending {
+        .Some(p) => ed.hist.commit(move p, text, after)
+        .None => {
+            if (kind.is_some()) { ed.hist.clear_redo() }
+        }
+    }
+    let off = ed.journal_text.len().to_u32()
+    ed.journal_text.push_bytes(text)
+    let atoms_off = ed.journal_atoms.len().to_u32()
+    for p in ed.atoms.live_in(s, s + text.len().to_u32()) {
+        ed.journal_atoms.push(p.serial)
+    }
+    let atoms_len = ed.journal_atoms.len().to_u32() - atoms_off
+    ed.journal.push(AppliedEdit {
+        delta: d
+        cause: cause_to_u8(cause)
+        text_off: off
+        text_len: text.len().to_u32()
+        anchor16: ed_pos16(ed, ed.anchor)
+        focus16: ed_pos16(ed, ed.focus)
+        request_id: 0
+        cancelled_composition: false
+        atoms_off: atoms_off
+        atoms_len: atoms_len
+    })
+    .Some(d)
+}
+
+pub fn Editor.restore_atoms(mut ed: Editor, serials: [u32]) {
+    let at8: Vec<u32> = []
+    let off: u32 = 0
+    let total = ed.buf.len8()
+    while (off < total && at8.len() < serials.len() && at8.len() < MAX_LIVE_ATOMS.to_u64()) {
+        let ch = ed.buf.chunk_at(off)
+        let at: u64 = 0
+        while next_object(ch, at) is .Some(i) {
+            if (at8.len() == serials.len() || at8.len() == MAX_LIVE_ATOMS.to_u64()) { break }
+            at8.push(off + i.to_u32())
+            at = i + OBJECT_LEN.to_u64()
+        }
+        off += ch.len().to_u32()
+    }
+    ed.atoms.restore(serials, at8.view_of())
+}
+
+pub fn Editor.compact_atoms(mut ed: Editor) {
+    let n = ed.atoms.entry_count()
+    let used: Vec<bool> = Vec.with_capacity(n)
+    let remap: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        used.push(false)
+        remap.push(std.u32.MAX)
+    }
+    for p in ed.atoms.live { used[p.serial.to_u64()] = true }
+    for x in ed.journal_atoms { used[x.to_u64()] = true }
+    for st in ed.hist.undo {
+        for x in st.atoms_before { used[x.to_u64()] = true }
+        for x in st.atoms_after { used[x.to_u64()] = true }
+    }
+    for st in ed.hist.redo {
+        for x in st.atoms_before { used[x.to_u64()] = true }
+        for x in st.atoms_after { used[x.to_u64()] = true }
+    }
+    ed.atoms.compact(used.view_of(), mut remap.slice_mut(0, n))
+    for x in mut ed.journal_atoms { x = remap[x.to_u64()] }
+    for st in mut ed.hist.undo {
+        for x in mut st.atoms_before { x = remap[x.to_u64()] }
+        for x in mut st.atoms_after { x = remap[x.to_u64()] }
+    }
+    for st in mut ed.hist.redo {
+        for x in mut st.atoms_before { x = remap[x.to_u64()] }
+        for x in mut st.atoms_after { x = remap[x.to_u64()] }
+    }
+}
+
+priv fn ed_add_atoms(mut ed: Editor, items: [Atom]) -> Vec<u32> fails { EditorError } {
+    if (items.len() == 0) { return [] }
+    if (items.len() > MAX_EDIT_ATOMS.to_u64()) { fail .AtomLimit }
+    for a in items {
+        validate_atom(a) catch { err => fail from_atom_err(err) }
+    }
+    if (!ed.atoms.fits(items)) {
+        ed.compact_atoms()
+        if (!ed.atoms.fits(items)) { fail .AtomLimit }
+    }
+    let out: Vec<u32> = Vec.with_capacity(items.len())
+    for a in items {
+        let ser = ed.atoms.add(a) catch { err => fail from_atom_err(err) }
+        out.push(ser)
+    }
+    out
+}
+
+pub fn Editor.insert_atom(mut ed: Editor, a: Atom, now: u64) fails { EditorError } {
+    require_editable(ed)?
+    if (ed.opts.secure || !ed.opts.filter.is_identity()) { fail .AtomMismatch }
+    let items: [Atom; 1] = [a]
+    let serials = ed_add_atoms(mut ed, items)?
+    let obj = OBJECT_UTF8
+    let _ = apply_edit(mut ed, .Some(.Edit), .Type, now, ed_lo(ed), ed_hi(ed), obj, Counts { utf16: 1, lines: 0 }, .None, serials.view_of(), false)?
+}
+
+priv fn clamp_pos(ed: Editor, p: u32) -> u32 {
+    let x = if (p < ed.buf.len8()) { p } else { ed.buf.len8() }
+    while (x > 0) {
+        if ((try ed.buf.pos_of_byte(x)).is_ok()) { break }
+        x -= 1
+    }
+    x
+}
+
+priv struct UndoRegion {
+    started: bool
+    lo: u32
+    hi: u32
+    shift: i64
+    text: Vec<u8>
+}
+
+priv fn read_region(ed: Editor, r: UndoRegion, mut out: Vec<u8>, from: u32, to: u32) {
+    let at = from
+    if (at < to && at < r.lo) {
+        let e = if (to < r.lo) { to } else { r.lo }
+        ed.buf.append_range(mut out, at, e)
+        at = e
+    }
+    if (at < to && at < r.hi) {
+        let e = if (to < r.hi) { to } else { r.hi }
+        out.push_bytes(r.text.view_of()[(at - r.lo).to_u64()..(e - r.lo).to_u64()])
+        at = e
+    }
+    if (at < to) {
+        let base = (at.to_i64() + r.shift).to_u32()
+        ed.buf.append_range(mut out, base, base + (to - at))
+    }
+}
+
+priv fn region_apply(ed: Editor, mut r: UndoRegion, at: u32, old_len: u32, new_bytes: [u8]) {
+    if (!r.started) {
+        r.started = true
+        r.lo = at
+        r.hi = at
+    }
+    let new_lo = if (r.lo < at) { r.lo } else { at }
+    let old_hi = if (r.hi > at + old_len) { r.hi } else { at + old_len }
+    let scratch: Vec<u8> = []
+    read_region(ed, r, mut scratch, new_lo, at)
+    scratch.push_bytes(new_bytes)
+    read_region(ed, r, mut scratch, at + old_len, old_hi)
+    let len = scratch.len().to_u32()
+    r.shift = r.shift - len.to_i64() + (old_hi - new_lo).to_i64()
+    r.lo = new_lo
+    r.hi = new_lo + len
+    r.text = scratch
+}
+
+priv fn apply_step(mut ed: Editor, step: HistoryStep, forward: bool) fails { EditorError } {
+    let r = UndoRegion { started: false, lo: 0, hi: 0, shift: 0, text: [] }
+    let n = step.changes.len()
+    for k in 0u64..n {
+        let idx = if (forward) { k } else { n - 1 - k }
+        let c = step.changes[idx]
+        if (forward) {
+            region_apply(ed, mut r, c.at8, c.removed.len().to_u32(), c.inserted.view_of())
+        } else {
+            region_apply(ed, mut r, c.at8, c.inserted.len().to_u32(), c.removed.view_of())
+        }
+    }
+    if (!r.started) { return }
+    let end = (r.hi.to_i64() + r.shift).to_u32()
+    let .Some(valid) = validate_span(r.text.view_of()) else { fail .BadUtf8 }
+    let restore = if (forward) { step.atoms_after.view_of() } else { step.atoms_before.view_of() }
+    let cause = if (forward) { EditCause.Redo } else { EditCause.Undo }
+    let _ = apply_edit(mut ed, .None, cause, 0, r.lo, end, valid.bytes, valid.counts, .None, restore, true)?
+}
+
+pub fn Editor.undo(mut ed: Editor) fails { EditorError } {
+    if (ed.comp.is_some()) { fail .Busy }
+    let .Some(step) = ed.hist.take_undo() else { return }
+    match (try apply_step(mut ed, step, false)) {
+        .Ok(_) => {
+            let a = clamp_pos(ed, step.before.anchor)
+            let f = clamp_pos(ed, step.before.focus)
+            ed_set_sel(mut ed, a, f)
+            History.finish_undo(mut ed.hist, move step)
+        }
+        .Err(e) => {
+            History.restore_undo(mut ed.hist, move step)
+            fail e
+        }
+    }
+}
+
+pub fn Editor.redo(mut ed: Editor) fails { EditorError } {
+    if (ed.comp.is_some()) { fail .Busy }
+    let .Some(step) = ed.hist.take_redo() else { return }
+    match (try apply_step(mut ed, step, true)) {
+        .Ok(_) => {
+            let a = clamp_pos(ed, step.after.anchor)
+            let f = clamp_pos(ed, step.after.focus)
+            ed_set_sel(mut ed, a, f)
+            History.finish_redo(mut ed.hist, move step)
+        }
+        .Err(e) => {
+            History.restore_redo(mut ed.hist, move step)
+            fail e
+        }
+    }
+}
+
+priv fn carry_pos(p: u32, s: u32, e: u32, new_len: u32) -> u32 {
+    if (p <= s) { return p }
+    if (p >= e) { return p - (e - s) + new_len }
+    s + new_len
+}
+
+priv fn bytes_of_units_prefix(s: [u8], units: u32) -> u32 {
+    let n: u32 = 0
+    let i: u64 = 0
+    while (i < s.len()) {
+        let d = decode_utf8(s, i)
+        let cu: u32 = if (d.cp >= 0x10000) { 2 } else { 1 }
+        if (n + cu > units) { break }
+        n += cu
+        i += d.len.to_u64()
+    }
+    i.to_u32()
+}
+
+priv fn ed_after_byte(ed: Editor, x16: u32, s: Pos, e: Pos, text: [u8], new16: u32) -> u32 fails { EditorError } {
+    if (x16 <= s.utf16) {
+        return (ed.buf.pos_of_utf16(x16, .Strict) catch { err => fail from_text_err(err) }).byte
+    }
+    if (x16 >= s.utf16 + new16) {
+        let old_x = x16 - new16 + (e.utf16 - s.utf16)
+        let old_p = ed.buf.pos_of_utf16(old_x, .Strict) catch { err => fail from_text_err(err) }
+        return old_p.byte - (e.byte - s.byte) + text.len().to_u32()
+    }
+    let inside = bytes_of_units_prefix(text, x16 - s.utf16)
+    if (utf16_units(text[0..inside.to_u64()]) != x16 - s.utf16) {
+        fail .TextRange
+    }
+    s.byte + inside
+}
+
+priv fn ed_clamped_after_byte(ed: Editor, x16: u32, total16: u32, s: Pos, e: Pos, text: [u8], new16: u32) -> u32 fails { EditorError } {
+    let x = if (x16 < total16) { x16 } else { total16 }
+    while (true) {
+        let res = (try ed_after_byte(ed, x, s, e, text, new16))
+        match res {
+            .Ok(b) => return b
+            .Err(err) => {
+                if (err == .TextRange && x > 0) {
+                    x -= 1
+                    continue
+                }
+                fail err
+            }
+        }
+    }
+    0
+}
+
+pub fn Editor.app_replace(mut ed: Editor, base_version: u64, start16: u32, end16: u32, text: [u8], flags: AppEditFlags, sel: Option<SelIn>, now: u64) -> AppResult fails { EditorError } {
+    ed.app_replace_atoms(base_version, start16, end16, text, [], flags, sel, now)?
+}
+
+pub fn Editor.app_replace_atoms(mut ed: Editor, base_version: u64, start16: u32, end16: u32, text_in: [u8], in_atoms: [Atom], flags: AppEditFlags, sel: Option<SelIn>, now: u64) -> AppResult fails { EditorError } {
+    if (ed.comp.is_some() && !flags.cancel_composition) { fail .Busy }
+    if ((ed.opts.secure || !ed.opts.filter.is_identity()) && (in_atoms.len() != 0 || count_objects(text_in) != 0)) {
+        fail .AtomMismatch
+    }
+    if (base_version != ed.buf.version) { fail .StaleVersion }
+    let s = Pos { byte: 0, utf16: 0 }
+    let e = Pos { byte: ed.buf.len8(), utf16: ed.buf.len16() }
+    if (!(start16 == WHOLE_TEXT && end16 == WHOLE_TEXT)) {
+        if (start16 > end16) { fail .TextRange }
+        s = ed.buf.pos_of_utf16(start16, .Strict) catch { err => fail from_text_err(err) }
+        e = ed.buf.pos_of_utf16(end16, .Strict) catch { err => fail from_text_err(err) }
+    }
+    let .Some(valid0) = validate_span(text_in) else { fail .BadUtf8 }
+    let owned: Vec<u8> = []
+    let counts = valid0.counts
+    if (flags.paste) {
+        let fitted = fit_insertion(mut ed, valid0, s.byte, e.byte)?
+        owned = fitted.0
+        counts = fitted.1
+        if (owned.len() == 0) {
+            let cancelled = ed.comp.is_some()
+            if (cancelled) { ed.cancel_marked() }
+            return AppResult { delta: .None, composition_cancelled: cancelled }
+        }
+    } else {
+        owned.push_bytes(valid0.bytes)
+    }
+    let text = owned.view_of()
+    let new_len = text.len().to_u32()
+    let new16 = counts.utf16
+    let old16 = e.utf16 - s.utf16
+    let total16 = ed.buf.len16() - old16 + new16
+    let after = Sel { anchor: carry_pos(ed.anchor, s.byte, e.byte, new_len), focus: carry_pos(ed.focus, s.byte, e.byte, new_len) }
+    if sel is .Some(x) {
+        if (x.anchor > total16 || x.focus > total16) { fail .TextRange }
+        after = Sel {
+            anchor: ed_after_byte(ed, x.anchor, s, e, text, new16)?
+            focus: ed_after_byte(ed, x.focus, s, e, text, new16)?
+        }
+    } else if (flags.preserve_selection) {
+        let cur = ed.selection16()
+        let sel_lo = if (cur.0 < cur.1) { cur.0 } else { cur.1 }
+        let sel_hi = if (cur.0 > cur.1) { cur.0 } else { cur.1 }
+        let nlo = if (sel_lo > e.utf16) { sel_lo + new16 - old16 } else if (sel_lo > s.utf16) { s.utf16 } else { sel_lo }
+        let nhi = if (sel_hi > e.utf16) { sel_hi + new16 - old16 } else if (sel_hi > s.utf16) { s.utf16 + new16 } else { sel_hi }
+        let fwd = cur.0 <= cur.1
+        after = Sel {
+            anchor: ed_after_byte(ed, if (fwd) { nlo } else { nhi }, s, e, text, new16)?
+            focus: ed_after_byte(ed, if (fwd) { nhi } else { nlo }, s, e, text, new16)?
+        }
+    } else if (flags.clamp_selection) {
+        let cur = ed.selection16()
+        after = Sel {
+            anchor: ed_clamped_after_byte(ed, cur.0, total16, s, e, text, new16)?
+            focus: ed_clamped_after_byte(ed, cur.1, total16, s, e, text, new16)?
+        }
+    }
+    let ins_serials = ed_add_atoms(mut ed, in_atoms)?
+    let kind: Option<HistKind> = if (ed.buf.version == 0 && !flags.paste) {
+        .None
+    } else if (flags.merge_undo) {
+        .Some(.Merge)
+    } else {
+        .Some(.Edit)
+    }
+    let cause = if (flags.paste) { EditCause.Paste } else { EditCause.App }
+    let sel_arg: Option<Sel> = if (flags.paste) { .None } else { .Some(after) }
+    let d = apply_edit(mut ed, kind, cause, now, s.byte, e.byte, text, counts, sel_arg, ins_serials.view_of(), false)?
+    let cancelled = ed.comp.is_some()
+    ed.cancel_marked()
+    if (cancelled && d.is_some() && !ed.journal.is_empty()) {
+        let last = ed.journal.len() - 1
+        ed.journal[last].cancelled_composition = true
+    }
+    AppResult { delta: d, composition_cancelled: cancelled }
+}
+
+priv fn snap_units(s: [u8], units: u32, dir: Snap) -> u32 {
+    let u16s: u32 = 0
+    let i: u64 = 0
+    while (i < s.len()) {
+        let d = decode_utf8(s, i)
+        let cu: u32 = if (d.cp >= 0x10000) { 2 } else { 1 }
+        if (u16s + cu > units) {
+            return if (u16s == units || dir == .Down) { u16s } else { u16s + cu }
+        }
+        u16s += cu
+        i += d.len.to_u64()
+    }
+    u16s
+}
+
+pub fn Editor.set_marked(mut ed: Editor, text: [u8], sel_start16: u32, sel_len16: u32) fails { EditorError } {
+    if (ed.opts.readonly) { fail .ReadOnly }
+    let .Some(valid) = validate_span(text) else { fail .BadUtf8 }
+    if (text.len() > ed.opts.max_marked_bytes.to_u64()) { fail .TextTooLarge }
+    if (text.len() == 0) {
+        ed.cancel_marked()
+        return
+    }
+    let marked: Vec<u8> = []
+    let counts = normalize_insertion(ed.opts.multiline, valid, mut marked)
+    if (marked.len() == 0) {
+        ed.cancel_marked()
+        return
+    }
+    let total16 = counts.utf16
+    let a = if (sel_start16 < total16) { sel_start16 } else { total16 }
+    let end_sat = std.u32.saturating_add(a, sel_len16)
+    let b = if (end_sat < total16) { end_sat } else { total16 }
+    let start = snap_units(marked.view_of(), a, .Down)
+    let end_s = snap_units(marked.view_of(), b, .Up)
+    let start8 = match ed.comp {
+        .Some(c) => c.start8
+        .None => ed_lo(ed)
+    }
+    let replace_end8 = match ed.comp {
+        .Some(c) => c.replace_end8
+        .None => ed_hi(ed)
+    }
+    ed.comp = .Some(Composition {
+        start8: start8
+        replace_end8: replace_end8
+        marked: marked
+        sel_start16: start
+        sel_len16: end_s - start
+    })
+}
+
+pub fn Editor.commit_marked(mut ed: Editor, text: Option<[u8]>, now: u64) fails { EditorError } {
+    let saved = std.mem.replace(mut ed.comp, .None)
+    let .Some(c) = saved else { fail .NoComposition }
+    let src: Vec<u8> = []
+    match text {
+        .Some(t) => src.push_bytes(t)
+        .None => src.push_bytes(c.marked.view_of())
+    }
+    match (try ed_insert_range(mut ed, c.start8, c.replace_end8, src.view_of(), .Ime, now)) {
+        .Ok(_) => ()
+        .Err(err) => {
+            ed.comp = .Some(c)
+            fail err
+        }
+    }
+}
+
+pub fn Editor.cancel_marked(mut ed: Editor) {
+    ed.comp = .None
+}
+
+pub fn Editor.composition_marked(ed: Editor) -> [u8] from { ed } {
+    match ed.comp {
+        .Some(c) => c.marked.view_of()
+        .None => ed.journal_text.view_of()[0..0]
+    }
+}
+
+pub fn Editor.composition_info(ed: Editor) -> Option<CompositionInfo> {
+    let .Some(c) = ed.comp else { return .None }
+    let a = ed_pos16(ed, c.start8)
+    .Some(CompositionInfo {
+        anchor16: a
+        marked16: utf16_units(c.marked.view_of())
+        sel_start16: c.sel_start16
+        sel_len16: c.sel_len16
+        replaced16: ed_pos16(ed, c.replace_end8) - a
+    })
+}
+
+priv fn ed_runes(ed: Editor, from: u32, to: u32) -> u32 {
+    let n: u32 = 0
+    let at = from
+    while (at < to) {
+        let ch = ed.buf.chunk_at(at)
+        let rem = (to - at).to_u64()
+        let take = if (ch.len() < rem) { ch.len() } else { rem }
+        n += rune_count(ch[0..take])
+        at += take.to_u32()
+    }
+    n
+}
+
+/// Appends the field's visible text (with composition spliced in; secure fields count runes in place with zero temp buffer copy).
+pub fn Editor.append_display(ed: Editor, mut out: Vec<u8>) {
+    if (ed.opts.secure) {
+        let total_runes: u32 = match ed.comp {
+            .Some(c) => ed_runes(ed, 0, c.start8) + rune_count(c.marked.view_of()) + ed_runes(ed, c.replace_end8, ed.buf.len8())
+            .None => ed_runes(ed, 0, ed.buf.len8())
+        }
+        append_bullets(mut out, total_runes)
+        return
+    }
+    match ed.comp {
+        .Some(c) => {
+            ed.buf.append_range(mut out, 0, c.start8)
+            out.push_bytes(c.marked.view_of())
+            ed.buf.append_range(mut out, c.replace_end8, ed.buf.len8())
+        }
+        .None => ed.buf.append_range(mut out, 0, ed.buf.len8())
+    }
+}
+
+priv fn ed_display_units(ed: Editor, from: u32, to: u32, secure: bool) -> u32 {
+    if (secure) { ed_runes(ed, from, to) } else { ed_pos16(ed, to) - ed_pos16(ed, from) }
+}
+
+pub fn Editor.display_len16(ed: Editor) -> u32 {
+    let secure = ed.opts.secure
+    let total = if (secure) { ed_runes(ed, 0, ed.buf.len8()) } else { ed.buf.len16() }
+    match ed.comp {
+        .Some(c) => {
+            let marked = if (secure) { rune_count(c.marked.view_of()) } else { utf16_units(c.marked.view_of()) }
+            let removed = ed_display_units(ed, c.start8, c.replace_end8, secure)
+            total - removed + marked
+        }
+        .None => total
+    }
+}
+
+pub fn Editor.buffer_to_display16(ed: Editor, off16: u32) -> u32 {
+    let clamped = if (off16 < ed.buf.len16()) { off16 } else { ed.buf.len16() }
+    let p = ((try ed.buf.pos_of_utf16(clamped, .Down)).ok() ?? Pos { byte: 0, utf16: 0 }).byte
+    let secure = ed.opts.secure
+    let .Some(c) = ed.comp else { return ed_display_units(ed, 0, p, secure) }
+    let marked = if (secure) { rune_count(c.marked.view_of()) } else { utf16_units(c.marked.view_of()) }
+    if (p <= c.start8) { return ed_display_units(ed, 0, p, secure) }
+    let before = ed_display_units(ed, 0, c.start8, secure)
+    if (p <= c.replace_end8) { return before + marked }
+    before + marked + ed_display_units(ed, c.replace_end8, p, secure)
+}
+
+pub fn Editor.display_to_buffer16(ed: Editor, d16: u32) -> DisplayPos {
+    let secure = ed.opts.secure
+    let d = d16
+    let split = match ed.comp {
+        .Some(c) => c.start8
+        .None => ed.buf.len8()
+    }
+    let before = if (secure) { ed_runes(ed, 0, split) } else { ed_pos16(ed, split) }
+    if (d <= before || ed.comp.is_none()) {
+        return DisplayPos { off16: from_display(ed, 0, d, secure), in_marked: false }
+    }
+    let .Some(c) = ed.comp else { return DisplayPos { off16: 0, in_marked: false } }
+    d -= before
+    let marked = if (secure) { rune_count(c.marked.view_of()) } else { utf16_units(c.marked.view_of()) }
+    if (d < marked) {
+        return DisplayPos { off16: ed_pos16(ed, c.start8), in_marked: true }
+    }
+    d -= marked
+    DisplayPos { off16: from_display(ed, c.replace_end8, d, secure), in_marked: false }
+}
+
+priv fn from_display(ed: Editor, from: u32, n: u32, secure: bool) -> u32 {
+    if (!secure) {
+        let sum = std.u32.saturating_add(ed_pos16(ed, from), n)
+        return if (sum < ed.buf.len16()) { sum } else { ed.buf.len16() }
+    }
+    let left = n
+    let at = from
+    let total = ed.buf.len8()
+    while (left > 0 && at < total) {
+        let ch = ed.buf.chunk_at(at)
+        let rn = rune_count(ch)
+        if (rn <= left) {
+            left -= rn
+            at += ch.len().to_u32()
+        } else {
+            at += bytes_for_runes(ch, left).to_u32()
+            left = 0
+        }
+    }
+    ed_pos16(ed, at)
+}

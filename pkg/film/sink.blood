@@ -1,0 +1,361 @@
+namespace zrowui_film
+
+const SINK_POOL_CAP: u64 = 3u64
+
+@derive(Copy, Eq, Show)
+pub enum Quality {
+    /// Quick to write, for looking at a cut.
+    Draft
+    /// For keeping: the size of the canvas, almost without loss.
+    Final
+    /// For posting: at most 1920 pixels wide, taken from the larger canvas, and an mp4 every network plays (H.264 High, yuv420p, AAC).
+    Social
+}
+
+@derive(Copy, Eq, Show)
+enum FileKind {
+    Mp4
+    Webm
+    Webp
+    Gif
+    /// Only the sound.
+    Wav
+}
+
+fn file_kind(path: str) -> Option<FileKind> {
+    if path.ends_with(".mp4") || path.ends_with(".mov") { return .Some(.Mp4) }
+    if path.ends_with(".webm") { return .Some(.Webm) }
+    if path.ends_with(".webp") { return .Some(.Webp) }
+    if path.ends_with(".gif") { return .Some(.Gif) }
+    if path.ends_with(".wav") { return .Some(.Wav) }
+    .None
+}
+
+priv fn put(mut a: Vec<str>, words: [str]) { for i in 0u64..words.len() { a.push(words[i].clone()) } }
+
+fn use_videotoolbox(kind: FileKind, quality: Quality) -> bool {
+    kind == .Mp4 && quality == .Draft && std.os.target() == .MacOs
+}
+
+fn encoder_args(outs: [str], w: u32, h: u32, fps: u32, quality: Quality, sound: str) -> Vec<str> {
+    let a: Vec<str> = ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "${w}x$h", "-r", "$fps", "-i", "-"]
+    if !sound.is_empty() { put(mut a, ["-i", sound.clone()]) }
+    for i in 0u64..outs.len() {
+        let kind = file_kind(outs[i]) ?? .Mp4
+        put(mut a, ["-map", "0:v"])
+        match kind {
+            .Gif => put(mut a, ["-vf", "fps=${std.num.min(fps, 30u32)},scale='min(960,iw)':-1:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a", "-loop", "0"])
+            .Webp => put(mut a, ["-vf", "fps=${std.num.min(fps, 30u32)},scale='min(1280,iw)':-1:flags=lanczos", "-c:v", "libwebp_anim", "-q:v", "80", "-compression_level", "4", "-loop", "0"])
+            _ => {
+                // Pixels are sRGB. Without the matrix and its tags players show other colours.
+                let fit = if quality == .Social { "scale='min(1920,iw)':-2:flags=lanczos:" } else { "scale=" }
+                let vt = use_videotoolbox(kind, quality)
+                let vf = if vt {
+                    "${fit}out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+                } else {
+                    "${fit}out_color_matrix=bt709:out_range=tv,format=yuv420p"
+                }
+                put(mut a, ["-vf", vf, "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"])
+                if kind == .Webm {
+                    let (crf, speed) = match quality {
+                        .Draft => ("38", "6")
+                        .Final => ("24", "3")
+                        .Social => ("31", "3")
+                    }
+                    put(mut a, ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", crf, "-row-mt", "1", "-tile-columns", "2", "-deadline", "good", "-cpu-used", speed])
+                } else if vt {
+                    put(mut a, ["-c:v", "h264_videotoolbox", "-profile:v", "high", "-q:v", "65", "-allow_sw", "1", "-movflags", "+faststart"])
+                } else {
+                    let (crf, preset) = match quality {
+                        .Draft => ("23", "veryfast")
+                        .Final => ("16", "medium")
+                        .Social => ("19", "slow")
+                    }
+                    put(mut a, ["-c:v", "libx264", "-profile:v", "high", "-preset", preset, "-crf", crf, "-movflags", "+faststart"])
+                }
+                if !sound.is_empty() { put(mut a, ["-map", "1:a", "-c:a", if kind == .Webm { "libopus" } else { "aac" }, "-b:a", "192k", "-shortest"]) }
+            }
+        }
+        a.push(outs[i].clone())
+    }
+    a
+}
+
+priv struct AbortFlag {
+    flag: std.sync.Atomic<bool>
+}
+
+priv fn flag_get(f: std.sync.Shared<AbortFlag>) -> bool {
+    f.with(|a: AbortFlag| a.flag.load(.Acquire))
+}
+
+priv fn flag_set(f: std.sync.Shared<AbortFlag>) {
+    f.with(|a: AbortFlag| a.flag.store(true, .Release))
+}
+
+linear struct SinkWorker {
+    program: str
+    args: Vec<str>
+    path: str
+    work: std.sync.Receiver<Vec<u8>>
+    pool: std.sync.Sink<Vec<u8>>
+    ready: std.sync.Sink<Result<(), FilmError>>
+    done: std.sync.Sink<Result<(), FilmError>>
+    abort: std.sync.Shared<AbortFlag>
+}
+
+fn SinkWorker.drop_it(move w: SinkWorker) {
+    let SinkWorker { program: _, args: _, path: _, work, pool, ready, done, abort } = move w
+    std.sync.Receiver.release(move work)
+    std.sync.Sink.release(move pool)
+    std.sync.Sink.release(move ready)
+    std.sync.Sink.release(move done)
+    std.sync.Shared.release(move abort)
+}
+
+linear struct SinkPending {
+    work: std.sync.Channel<Vec<u8>>
+    pool: std.sync.Channel<Vec<u8>>
+    ready: std.sync.Channel<Result<(), FilmError>>
+    done: std.sync.Channel<Result<(), FilmError>>
+    abort: std.sync.Shared<AbortFlag>
+    path: str
+}
+
+/// Where the frames go: one ffmpeg owned by a dedicated writer thread with a bounded 3-frame recycled buffer pool.
+linear struct Sink {
+    work: std.sync.Channel<Vec<u8>>
+    pool: std.sync.Channel<Vec<u8>>
+    ready: std.sync.Channel<Result<(), FilmError>>
+    done: std.sync.Channel<Result<(), FilmError>>
+    abort: std.sync.Shared<AbortFlag>
+    path: str
+    task: std.tasks.Task<(), std.tasks.NoError>
+    err: Option<FilmError>
+}
+
+fn Sink.prepare(outs: [str], w: u32, h: u32, fps: u32, quality: Quality, sound: str) -> (SinkPending, std.sync.Channel<SinkWorker>) {
+    let args = encoder_args(outs, w, h, fps, quality, sound)
+    let frame_bytes = w.to_u64() * h.to_u64() * 4u64
+    Sink.prepare_program("ffmpeg", move args, outs[0u64].clone(), frame_bytes)
+}
+
+fn Sink.prepare_program(program: str, move args: Vec<str>, path: str, frame_bytes: u64) -> (SinkPending, std.sync.Channel<SinkWorker>) {
+    let work: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(SINK_POOL_CAP)
+    let pool: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(SINK_POOL_CAP)
+    let ready: std.sync.Channel<Result<(), FilmError>> = std.sync.Channel.new(1u64)
+    let done: std.sync.Channel<Result<(), FilmError>> = std.sync.Channel.new(1u64)
+    let abort = std.sync.Shared.new(AbortFlag { flag: std.sync.Atomic.new(false) })
+    for _i in 0u64..SINK_POOL_CAP {
+        let buf: Vec<u8> = if frame_bytes > 0u64 { std.Vec.zeroed_u8(frame_bytes) } else { [] }
+        let _ = pool.send(move buf)
+    }
+    let worker = SinkWorker {
+        program: program.clone(),
+        args: move args,
+        path: path.clone(),
+        work: work.with_receiver(|r| r.share()),
+        pool: pool.sink(),
+        ready: ready.sink(),
+        done: done.sink(),
+        abort: abort.share(),
+    }
+    let port: std.sync.Channel<SinkWorker> = std.sync.Channel.new(1u64)
+    match port.send(move worker) {
+        .Ok(()) => ()
+        .Err(.Full { item }) | .Err(.Closed { item }) => item.drop_it()
+    }
+    let pending = SinkPending {
+        work: move work, pool: move pool, ready: move ready, done: move done,
+        abort: move abort, path: path.clone(),
+    }
+    (move pending, move port)
+}
+
+fn run_sink_worker(port: std.sync.Channel<SinkWorker>) needs { std.sys.Process } {
+    let .Ok(w) = port.try_recv() else { return }
+    let SinkWorker { program, args, path, work, pool, ready, done, abort } = move w
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    let spawned: Result<std.sys.IoChild, FilmError> = try {
+        .Ok(std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: false,
+        }) catch { _ => fail FilmError.Program("ffmpeg did not start: install it, or write stills with --still") })
+    } catch { e => .Err(e) }
+    match move spawned {
+        .Err(e) => {
+            let _ = ready.send(.Err(move e))
+            std.sync.Receiver.release(move work)
+            std.sync.Sink.release(move pool)
+            std.sync.Sink.release(move ready)
+            std.sync.Sink.release(move done)
+            std.sync.Shared.release(move abort)
+            return
+        }
+        .Ok(child) => {
+            let _ = ready.send(.Ok(()))
+            std.sync.Sink.release(move ready)
+            sink_worker_loop(move child, path, move work, move pool, move done, move abort)
+        }
+    }
+}
+
+fn sink_worker_loop(
+    move child: std.sys.IoChild,
+    path: str,
+    move work: std.sync.Receiver<Vec<u8>>,
+    move pool: std.sync.Sink<Vec<u8>>,
+    move done: std.sync.Sink<Result<(), FilmError>>,
+    move abort: std.sync.Shared<AbortFlag>,
+) needs { std.sys.Process } {
+    let c = move child
+    let failed = false
+    let aborted = false
+    loop {
+        if flag_get(abort) {
+            aborted = true
+            break
+        }
+        let buf = work.recv() catch { std.sync.ChannelClosed => break }
+        if flag_get(abort) {
+            aborted = true
+            break
+        }
+        let wrote = try {
+            c.write_all(buf.view_of())?
+            true
+        } catch { _ => false }
+        if !wrote {
+            failed = true
+            break
+        }
+        let _ = pool.send(move buf)
+    }
+    if failed {
+        std.sys.IoChild.abort(move c)
+        let _ = done.send(.Err(.Write("ffmpeg stopped reading $path")))
+        pool.close()
+    } else if aborted || flag_get(abort) {
+        std.sys.IoChild.abort(move c)
+        let _ = done.send(.Ok(()))
+        pool.close()
+    } else {
+        c.close_stdin()
+        let res: Result<(), FilmError> = try {
+            let exit = std.sys.IoChild.wait(move c) catch { _ => fail FilmError.Write(path.clone()) }
+            if !(exit is .Code { code: 0u8 }) { fail FilmError.Write("ffmpeg refused $path") }
+            .Ok(())
+        } catch { e => .Err(e) }
+        let _ = done.send(move res)
+        pool.close()
+    }
+    std.sync.Receiver.release(move work)
+    std.sync.Sink.release(move pool)
+    std.sync.Sink.release(move done)
+    std.sync.Shared.release(move abort)
+}
+
+fn SinkPending.connect(move p: SinkPending, move task: std.tasks.Task<(), std.tasks.NoError>) -> Sink needs { std.tasks.Tasks } fails { FilmError } {
+    let SinkPending { work, pool, ready, done, abort, path } = move p
+    let started: Result<(), FilmError> = ready.recv() catch {
+        std.sync.ChannelClosed => .Err(.Program("ffmpeg did not start: install it, or write stills with --still"))
+    }
+    match started {
+        .Ok(()) => Sink {
+            work: move work, pool: move pool, ready: move ready, done: move done,
+            abort: move abort, path: move path, task: move task, err: .None,
+        }
+        .Err(e) => {
+            work.close()
+            pool.close()
+            task.join_ok()
+            std.sync.Channel.release(move work)
+            std.sync.Channel.release(move pool)
+            std.sync.Channel.release(move ready)
+            std.sync.Channel.release(move done)
+            std.sync.Shared.release(move abort)
+            fail e
+        }
+    }
+}
+
+fn Sink.poll_error(mut s: Sink) -> Option<FilmError> {
+    if s.err is .Some(e) { return .Some(e.clone()) }
+    match s.done.try_recv() {
+        .Ok(.Err(e)) => {
+            s.err = .Some(e.clone())
+            .Some(e)
+        }
+        .Ok(.Ok(())) => .None
+        .Err(_) => .None
+    }
+}
+
+fn Sink.wait_error(mut s: Sink) -> FilmError {
+    if s.err is .Some(e) { return e.clone() }
+    let got: FilmError = match (s.done.recv() catch { std.sync.ChannelClosed => .Err(.Write("ffmpeg stopped reading ${s.path}")) }) {
+        .Err(e) => e
+        .Ok(()) => .Write("ffmpeg stopped reading ${s.path}")
+    }
+    s.err = .Some(got.clone())
+    got
+}
+
+fn Sink.push(mut s: Sink, rgba: [u8]) fails { FilmError } {
+    if s.poll_error() is .Some(e) { fail e }
+    let buf = s.pool.recv() catch { std.sync.ChannelClosed => fail s.wait_error() }
+    buf.clear()
+    buf.push_bytes(rgba)
+    match s.work.send(move buf) {
+        .Ok(()) => ()
+        .Err(_) => fail s.wait_error()
+    }
+}
+
+fn Sink.push_swap(mut s: Sink, mut frame: Vec<u8>) fails { FilmError } {
+    if s.poll_error() is .Some(e) { fail e }
+    let buf = s.pool.recv() catch { std.sync.ChannelClosed => fail s.wait_error() }
+    if buf.len() == frame.len() {
+        std.mem.swap(mut frame, mut buf)
+    } else {
+        buf.clear()
+        buf.push_bytes(frame.view_of())
+    }
+    match s.work.send(move buf) {
+        .Ok(()) => ()
+        .Err(_) => fail s.wait_error()
+    }
+}
+
+fn Sink.finish(move s: Sink) needs { std.tasks.Tasks } fails { FilmError } {
+    let Sink { work, pool, ready, done, abort, path, task, err } = move s
+    work.close()
+    let final_res: Result<(), FilmError> = if err is .Some(e) {
+        .Err(e)
+    } else {
+        done.recv() catch { std.sync.ChannelClosed => .Err(.Write("ffmpeg stopped reading $path")) }
+    }
+    task.join_ok()
+    std.sync.Channel.release(move work)
+    std.sync.Channel.release(move pool)
+    std.sync.Channel.release(move ready)
+    std.sync.Channel.release(move done)
+    std.sync.Shared.release(move abort)
+    match final_res {
+        .Ok(()) => ()
+        .Err(e) => fail e
+    }
+}
+
+fn Sink.drop_it(move s: Sink) needs { std.tasks.Tasks } {
+    let Sink { work, pool, ready, done, abort, path: _, task, err: _ } = move s
+    flag_set(abort)
+    work.close()
+    pool.close()
+    task.join_ok()
+    std.sync.Channel.release(move work)
+    std.sync.Channel.release(move pool)
+    std.sync.Channel.release(move ready)
+    std.sync.Channel.release(move done)
+    std.sync.Shared.release(move abort)
+}

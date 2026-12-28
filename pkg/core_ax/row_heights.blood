@@ -1,0 +1,1050 @@
+// Sparse 64-row block height index backed by a flat fanout-32 B+-tree for virtualized lists.
+// Guarantees O(log B) worst-case `set`, `height`, `known`, `top`, and `row_at` (including reverse
+// block insertions), O(1) `measured`/`estimate`, O(B) `shift`, and O(B log B) `remap`.
+// Shared by `core_ax` virtual scrolling and `pkg/layout`.
+namespace zrowui_core_ax
+
+pub const HEIGHT_BLOCK_ROWS: u32 = 64u32
+pub const HEIGHT_MAX_ROWS: u32 = 1u32 << 24u32 // 16,777,216
+const BTREE_CAP: u64 = 32u64
+const BTREE_HALF: u64 = 16u64
+const BTREE_MAX_DEPTH: u64 = 8u64
+
+@derive(Copy, Eq, Show)
+pub enum HeightsError {
+    TooManyRows
+}
+
+@derive(Copy, Show)
+pub struct HeightBlock {
+    pub h: [f32; 64]
+    pub known: u64
+    pub sum: f64
+}
+
+pub fn HeightBlock.empty() -> HeightBlock {
+    HeightBlock { h: [0.0f32; 64], known: 0u64, sum: 0.0f64 }
+}
+
+@derive(Copy)
+struct HeightLeaf {
+    len: u32
+    max_id: u32
+    sum: f64
+    count: u32
+    ids: [u32; 32]
+    blk: [u32; 32]
+}
+
+fn leaf_empty() -> HeightLeaf {
+    HeightLeaf {
+        len: 0u32
+        max_id: 0u32
+        sum: 0.0f64
+        count: 0u32
+        ids: [0u32; 32]
+        blk: [0u32; 32]
+    }
+}
+
+@derive(Copy)
+struct HeightNode {
+    len: u32
+    height: u32
+    max_id: [u32; 32]
+    child: [u32; 32]
+    sum: [f64; 32]
+    count: [u32; 32]
+}
+
+fn node_empty(height: u32) -> HeightNode {
+    HeightNode {
+        len: 0u32
+        height: height
+        max_id: [0u32; 32]
+        child: [0u32; 32]
+        sum: [0.0f64; 32]
+        count: [0u32; 32]
+    }
+}
+
+@derive(Copy)
+struct BlockFrag {
+    id: u32
+    blk: u32
+}
+
+@overflow(wrap)
+fn popcnt_u64(x_in: u64) -> u32 {
+    let x = x_in
+    x = x - ((x >> 1u64) & 0x5555_5555_5555_5555u64)
+    x = (x & 0x3333_3333_3333_3333u64) + ((x >> 2u64) & 0x3333_3333_3333_3333u64)
+    x = (x + (x >> 4u64)) & 0x0f0f_0f0f_0f0f_0f0fu64
+    ((x * 0x0101_0101_0101_0101u64) >> 56u64).to_u32()
+}
+
+@overflow(wrap)
+fn ctz_u64(x_in: u64) -> u32 {
+    let x = x_in
+    if x == 0u64 {
+        return 64u32
+    }
+    let n: u32 = 0u32
+    if (x & 0xffff_ffffu64) == 0u64 { n += 32u32; x >>= 32u64 }
+    if (x & 0xffffu64) == 0u64 { n += 16u32; x >>= 16u64 }
+    if (x & 0xffu64) == 0u64 { n += 8u32; x >>= 8u64 }
+    if (x & 0xfu64) == 0u64 { n += 4u32; x >>= 4u64 }
+    if (x & 0x3u64) == 0u64 { n += 2u32; x >>= 2u64 }
+    if (x & 0x1u64) == 0u64 { n += 1u32 }
+    n
+}
+
+@overflow(wrap)
+fn block_recompute_sum(mut blk: HeightBlock) -> HeightBlock {
+    let s = 0.0f64
+    let bits = blk.known
+    while bits != 0u64 {
+        let at = ctz_u64(bits)
+        bits &= bits - 1u64
+        s += blk.h[at.to_u64()].to_f64()
+    }
+    blk.sum = s
+    blk
+}
+
+fn sanitize_def(def: f64) -> f64 {
+    if std.f64.is_finite(def) && def >= 0.0f64 { def } else { 0.0f64 }
+}
+
+fn sanitize_gap(gap: f64) -> f64 {
+    if std.f64.is_finite(gap) && gap >= 0.0f64 { gap } else { 0.0f64 }
+}
+
+fn start_of_block(b: u32, left_count: u32, left_sum: f64, est: f64, gap: f64) -> f64 {
+    let start = b * HEIGHT_BLOCK_ROWS
+    let unmeasured = (start - left_count).to_f64()
+    std.f64.fma(start.to_f64(), gap, std.f64.fma(unmeasured, est, left_sum))
+}
+
+pub struct RowHeights {
+    pub n: u32
+    pub def: f64
+    pub blocks: Vec<HeightBlock>
+    leaves: Vec<HeightLeaf>
+    nodes: Vec<HeightNode>
+    root_is_leaf: bool
+    root: u32
+    total_sum: f64
+    total_count: u32
+}
+
+pub fn RowHeights.new(def: f64) -> RowHeights {
+    RowHeights {
+        n: 0u32
+        def: sanitize_def(def)
+        blocks: []
+        leaves: [leaf_empty()]
+        nodes: []
+        root_is_leaf: true
+        root: 0u32
+        total_sum: 0.0f64
+        total_count: 0u32
+    }
+}
+
+pub fn RowHeights.set_default(mut hs: RowHeights, def: f64) {
+    hs.def = sanitize_def(def)
+}
+
+pub fn RowHeights.block_count(hs: RowHeights) -> u64 {
+    hs.blocks.len()
+}
+
+pub fn RowHeights.measured(hs: RowHeights) -> u32 {
+    hs.total_count
+}
+
+pub fn RowHeights.estimate(hs: RowHeights) -> f64 {
+    if hs.total_count > 0u32 {
+        hs.total_sum / hs.total_count.to_f64()
+    } else {
+        hs.def
+    }
+}
+
+fn leaf_recompute(mut hs: RowHeights, li: u64) {
+    let n = hs.leaves[li].len.to_u64()
+    let s = 0.0f64
+    let cnt: u32 = 0u32
+    for j in 0u64..n {
+        let bi = hs.leaves[li].blk[j].to_u64()
+        s += hs.blocks[bi].sum
+        cnt += popcnt_u64(hs.blocks[bi].known)
+    }
+    hs.leaves[li].sum = s
+    hs.leaves[li].count = cnt
+    hs.leaves[li].max_id = if n > 0u64 { hs.leaves[li].ids[n - 1u64] } else { 0u32 }
+}
+
+fn node_summary(hs: RowHeights, ni: u64) -> (u32, f64, u32) {
+    let n = hs.nodes[ni].len.to_u64()
+    let s = 0.0f64
+    let cnt: u32 = 0u32
+    for j in 0u64..n {
+        s += hs.nodes[ni].sum[j]
+        cnt += hs.nodes[ni].count[j]
+    }
+    let mid = if n > 0u64 { hs.nodes[ni].max_id[n - 1u64] } else { 0u32 }
+    (mid, s, cnt)
+}
+
+fn refresh_total(mut hs: RowHeights) {
+    if hs.root_is_leaf {
+        hs.total_sum = hs.leaves[hs.root.to_u64()].sum
+        hs.total_count = hs.leaves[hs.root.to_u64()].count
+    } else {
+        let (_, s, cnt) = node_summary(hs, hs.root.to_u64())
+        hs.total_sum = s
+        hs.total_count = cnt
+    }
+}
+
+fn leaf_find(hs: RowHeights, li: u64, b: u32) -> (u64, bool) {
+    let lo: u64 = 0u64
+    let hi = hs.leaves[li].len.to_u64()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if hs.leaves[li].ids[mid] < b {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let ok = lo < hs.leaves[li].len.to_u64() && hs.leaves[li].ids[lo] == b
+    (lo, ok)
+}
+
+fn descend_to_leaf(hs: RowHeights, b: u32) -> u64 {
+    if hs.root_is_leaf {
+        return hs.root.to_u64()
+    }
+    let cur = hs.root.to_u64()
+    while true {
+        let n = hs.nodes[cur].len.to_u64()
+        let pos: u64 = 0u64
+        while pos + 1u64 < n && hs.nodes[cur].max_id[pos] < b {
+            pos += 1u64
+        }
+        let ch = hs.nodes[cur].child[pos].to_u64()
+        if hs.nodes[cur].height == 1u32 {
+            return ch
+        }
+        cur = ch
+    }
+    0u64
+}
+
+fn find_block_idx(hs: RowHeights, b: u32) -> Option<u64> {
+    let li = descend_to_leaf(hs, b)
+    let (pos, ok) = leaf_find(hs, li, b)
+    if ok {
+        .Some(hs.leaves[li].blk[pos].to_u64())
+    } else {
+        .None
+    }
+}
+
+pub fn RowHeights.height(hs: RowHeights, i: i64) -> f64 {
+    if i >= 0i64 && i < hs.n.to_i64() {
+        let row = i.to_u32()
+        if find_block_idx(hs, row / HEIGHT_BLOCK_ROWS) is .Some(bi) {
+            let at = (row % HEIGHT_BLOCK_ROWS).to_u64()
+            if ((hs.blocks[bi].known >> at) & 1u64) != 0u64 {
+                return hs.blocks[bi].h[at].to_f64()
+            }
+        }
+    }
+    hs.estimate()
+}
+
+pub fn RowHeights.known(hs: RowHeights, i: u32) -> bool {
+    if i >= hs.n {
+        return false
+    }
+    if find_block_idx(hs, i / HEIGHT_BLOCK_ROWS) is .Some(bi) {
+        ((hs.blocks[bi].known >> (i % HEIGHT_BLOCK_ROWS).to_u64()) & 1u64) != 0u64
+    } else {
+        false
+    }
+}
+
+fn prefix_before_block(hs: RowHeights, b: u32) -> (f64, u32, Option<u64>) {
+    let left_sum = 0.0f64
+    let left_cnt: u32 = 0u32
+    let li: u64 = 0u64
+    if hs.root_is_leaf {
+        li = hs.root.to_u64()
+    } else {
+        let cur = hs.root.to_u64()
+        while true {
+            let n = hs.nodes[cur].len.to_u64()
+            let pos: u64 = 0u64
+            while pos + 1u64 < n && hs.nodes[cur].max_id[pos] < b {
+                left_sum += hs.nodes[cur].sum[pos]
+                left_cnt += hs.nodes[cur].count[pos]
+                pos += 1u64
+            }
+            let ch = hs.nodes[cur].child[pos].to_u64()
+            if hs.nodes[cur].height == 1u32 {
+                li = ch
+                break
+            }
+            cur = ch
+        }
+    }
+    let ln = hs.leaves[li].len.to_u64()
+    let found: Option<u64> = .None
+    for j in 0u64..ln {
+        let id = hs.leaves[li].ids[j]
+        if id < b {
+            let bi = hs.leaves[li].blk[j].to_u64()
+            left_sum += hs.blocks[bi].sum
+            left_cnt += popcnt_u64(hs.blocks[bi].known)
+        } else {
+            if id == b {
+                found = .Some(hs.leaves[li].blk[j].to_u64())
+            }
+            break
+        }
+    }
+    (left_sum, left_cnt, found)
+}
+
+/// Top offset of row `i_in` below row 0 (`top(n)` = total content height).
+pub fn RowHeights.top(hs: RowHeights, i_in: i64, gap_in: f64) -> f64 {
+    let gap = sanitize_gap(gap_in)
+    let i_clamped = std.num.clamp(i_in, 0i64, hs.n.to_i64())
+    let i = i_clamped.to_u32()
+    let est = hs.estimate()
+    let b = i / HEIGHT_BLOCK_ROWS
+    let j = i % HEIGHT_BLOCK_ROWS
+    let (left_sum, left_cnt, found) = prefix_before_block(hs, b)
+    let y = std.f64.fma((b * HEIGHT_BLOCK_ROWS - left_cnt).to_f64(), est, left_sum)
+    if found is .Some(bi) {
+        let known = hs.blocks[bi].known
+        for at in 0u32..j {
+            if ((known >> at.to_u64()) & 1u64) != 0u64 {
+                y += hs.blocks[bi].h[at.to_u64()].to_f64()
+            } else {
+                y += est
+            }
+        }
+    } else {
+        y = std.f64.fma(j.to_f64(), est, y)
+    }
+    std.f64.fma(i.to_f64(), gap, y)
+}
+
+fn scan_unmeasured_range(lo_in: u32, hi_in: u32, left_cnt: u32, left_sum: f64, est: f64, gap: f64, y_in: f64, n_rows: u32) -> u32 {
+    let lo = lo_in
+    let hi = hi_in
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u32) / 2u32
+        if start_of_block(mid, left_cnt, left_sum, est, gap) <= y_in {
+            lo = mid
+        } else {
+            hi = mid - 1u32
+        }
+    }
+    let start = lo * HEIGHT_BLOCK_ROWS
+    let end = std.num.min(n_rows, start + HEIGHT_BLOCK_ROWS)
+    let at = start_of_block(lo, left_cnt, left_sum, est, gap)
+    let i = start
+    while i < end - 1u32 {
+        at += est + gap
+        if at > y_in {
+            break
+        }
+        i += 1u32
+    }
+    i
+}
+
+/// Finds the row intersecting offset `y_in` below row 0 (0 if empty/NaN/negative, last row past end).
+pub fn RowHeights.row_at(hs: RowHeights, y_in: f64, gap_in: f64) -> u32 {
+    if hs.n == 0u32 || std.f64.is_nan(y_in) {
+        return 0u32
+    }
+    let gap = sanitize_gap(gap_in)
+    let est = hs.estimate()
+    let last = (hs.n - 1u32) / HEIGHT_BLOCK_ROWS
+    let left_sum = 0.0f64
+    let left_cnt: u32 = 0u32
+    let prev_id: u32 = 0u32
+    let li: u64 = 0u64
+    if hs.root_is_leaf {
+        li = hs.root.to_u64()
+    } else {
+        let cur = hs.root.to_u64()
+        while true {
+            let n = hs.nodes[cur].len.to_u64()
+            let picked = n - 1u64
+            let found_child = false
+            for pos in 0u64..n {
+                let m_id = hs.nodes[cur].max_id[pos]
+                let cum_sum = left_sum + hs.nodes[cur].sum[pos]
+                let cum_cnt = left_cnt + hs.nodes[cur].count[pos]
+                if m_id >= last || y_in < start_of_block(m_id + 1u32, cum_cnt, cum_sum, est, gap) {
+                    picked = pos
+                    found_child = true
+                    break
+                }
+                left_sum = cum_sum
+                left_cnt = cum_cnt
+                prev_id = m_id + 1u32
+            }
+            if !found_child {
+                return scan_unmeasured_range(std.num.min(prev_id, last), last, left_cnt, left_sum, est, gap, y_in, hs.n)
+            }
+            let ch = hs.nodes[cur].child[picked].to_u64()
+            if hs.nodes[cur].height == 1u32 {
+                li = ch
+                break
+            }
+            cur = ch
+        }
+    }
+    let ln = hs.leaves[li].len.to_u64()
+    for j in 0u64..ln {
+        let id = hs.leaves[li].ids[j]
+        if id > last {
+            break
+        }
+        if id > prev_id && y_in < start_of_block(id, left_cnt, left_sum, est, gap) {
+            return scan_unmeasured_range(prev_id, id - 1u32, left_cnt, left_sum, est, gap, y_in, hs.n)
+        }
+        let bi = hs.leaves[li].blk[j].to_u64()
+        let b_cnt = popcnt_u64(hs.blocks[bi].known)
+        let b_sum = hs.blocks[bi].sum
+        if id == last || y_in < start_of_block(id + 1u32, left_cnt + b_cnt, left_sum + b_sum, est, gap) {
+            let start = id * HEIGHT_BLOCK_ROWS
+            let end = std.num.min(hs.n, start + HEIGHT_BLOCK_ROWS)
+            let known = hs.blocks[bi].known
+            let at = start_of_block(id, left_cnt, left_sum, est, gap)
+            let i = start
+            while i < end - 1u32 {
+                let local = (i - start).to_u64()
+                let row_h = if ((known >> local) & 1u64) != 0u64 { hs.blocks[bi].h[local].to_f64() } else { est }
+                at += row_h + gap
+                if at > y_in {
+                    break
+                }
+                i += 1u32
+            }
+            return i
+        }
+        left_cnt += b_cnt
+        left_sum += b_sum
+        prev_id = id + 1u32
+    }
+    scan_unmeasured_range(std.num.min(prev_id, last), last, left_cnt, left_sum, est, gap, y_in, hs.n)
+}
+
+fn leaf_insert_entry(mut hs: RowHeights, li: u64, pos: u64, id: u32, bi: u32) {
+    let n = hs.leaves[li].len.to_u64()
+    let k = n
+    while k > pos {
+        hs.leaves[li].ids[k] = hs.leaves[li].ids[k - 1u64]
+        hs.leaves[li].blk[k] = hs.leaves[li].blk[k - 1u64]
+        k -= 1u64
+    }
+    hs.leaves[li].ids[pos] = id
+    hs.leaves[li].blk[pos] = bi
+    hs.leaves[li].len = (n + 1u64).to_u32()
+    leaf_recompute(mut hs, li)
+}
+
+fn split_leaf(mut hs: RowHeights, li: u64) -> u32 {
+    let right = leaf_empty()
+    let total = hs.leaves[li].len.to_u64()
+    let r_len = total - BTREE_HALF
+    for j in 0u64..r_len {
+        right.ids[j] = hs.leaves[li].ids[BTREE_HALF + j]
+        right.blk[j] = hs.leaves[li].blk[BTREE_HALF + j]
+    }
+    right.len = r_len.to_u32()
+    hs.leaves[li].len = BTREE_HALF.to_u32()
+    let r_idx = hs.leaves.len().to_u32()
+    hs.leaves.push(right)
+    leaf_recompute(mut hs, li)
+    leaf_recompute(mut hs, r_idx.to_u64())
+    r_idx
+}
+
+fn node_insert_child(mut hs: RowHeights, ni: u64, pos: u64, ch: u32, mid: u32, s: f64, cnt: u32) {
+    let n = hs.nodes[ni].len.to_u64()
+    let k = n
+    while k > pos {
+        hs.nodes[ni].child[k] = hs.nodes[ni].child[k - 1u64]
+        hs.nodes[ni].max_id[k] = hs.nodes[ni].max_id[k - 1u64]
+        hs.nodes[ni].sum[k] = hs.nodes[ni].sum[k - 1u64]
+        hs.nodes[ni].count[k] = hs.nodes[ni].count[k - 1u64]
+        k -= 1u64
+    }
+    hs.nodes[ni].child[pos] = ch
+    hs.nodes[ni].max_id[pos] = mid
+    hs.nodes[ni].sum[pos] = s
+    hs.nodes[ni].count[pos] = cnt
+    hs.nodes[ni].len = (n + 1u64).to_u32()
+}
+
+fn split_node(mut hs: RowHeights, ni: u64) -> u32 {
+    let right = node_empty(hs.nodes[ni].height)
+    let total = hs.nodes[ni].len.to_u64()
+    let r_len = total - BTREE_HALF
+    for j in 0u64..r_len {
+        right.child[j] = hs.nodes[ni].child[BTREE_HALF + j]
+        right.max_id[j] = hs.nodes[ni].max_id[BTREE_HALF + j]
+        right.sum[j] = hs.nodes[ni].sum[BTREE_HALF + j]
+        right.count[j] = hs.nodes[ni].count[BTREE_HALF + j]
+    }
+    right.len = r_len.to_u32()
+    hs.nodes[ni].len = BTREE_HALF.to_u32()
+    let r_idx = hs.nodes.len().to_u32()
+    hs.nodes.push(right)
+    r_idx
+}
+
+fn update_node_slot(mut hs: RowHeights, ni: u64, pos: u64) {
+    let ch = hs.nodes[ni].child[pos].to_u64()
+    if hs.nodes[ni].height == 1u32 {
+        hs.nodes[ni].max_id[pos] = hs.leaves[ch].max_id
+        hs.nodes[ni].sum[pos] = hs.leaves[ch].sum
+        hs.nodes[ni].count[pos] = hs.leaves[ch].count
+    } else {
+        let (mid, s, cnt) = node_summary(hs, ch)
+        hs.nodes[ni].max_id[pos] = mid
+        hs.nodes[ni].sum[pos] = s
+        hs.nodes[ni].count[pos] = cnt
+    }
+}
+
+/// Records measured height `h_in` for row `i_in` (NaN/negative -> 0, +inf -> f32::MAX).
+pub fn RowHeights.set(mut hs: RowHeights, i_in: i64, h_in: f32) {
+    if i_in < 0i64 || i_in >= hs.n.to_i64() {
+        return
+    }
+    let h = if std.f32.is_nan(h_in) || h_in < 0.0f32 {
+        0.0f32
+    } else {
+        std.f32.min(h_in, std.f32.MAX)
+    }
+    let row = i_in.to_u32()
+    let b = row / HEIGHT_BLOCK_ROWS
+    let at = (row % HEIGHT_BLOCK_ROWS).to_u64()
+    let bit = 1u64 << at
+
+    let path_nodes: [u32; 8] = [0u32; 8]
+    let path_pos: [u64; 8] = [0u64; 8]
+    let depth: u64 = 0u64
+    let li: u64 = 0u64
+    if hs.root_is_leaf {
+        li = hs.root.to_u64()
+    } else {
+        let cur = hs.root.to_u64()
+        while true {
+            let n = hs.nodes[cur].len.to_u64()
+            let pos: u64 = 0u64
+            while pos + 1u64 < n && hs.nodes[cur].max_id[pos] < b {
+                pos += 1u64
+            }
+            path_nodes[depth] = cur.to_u32()
+            path_pos[depth] = pos
+            depth += 1u64
+            let ch = hs.nodes[cur].child[pos].to_u64()
+            if hs.nodes[cur].height == 1u32 {
+                li = ch
+                break
+            }
+            cur = ch
+        }
+    }
+
+    let (lpos, ok) = leaf_find(hs, li, b)
+    if ok {
+        let bi = hs.leaves[li].blk[lpos].to_u64()
+        if (hs.blocks[bi].known & bit) != 0u64 && hs.blocks[bi].h[at] == h {
+            return
+        }
+        hs.blocks[bi].known |= bit
+        hs.blocks[bi].h[at] = h
+        hs.blocks[bi] = block_recompute_sum(mut hs.blocks[bi])
+        leaf_recompute(mut hs, li)
+        let d = depth
+        while d > 0u64 {
+            d -= 1u64
+            update_node_slot(mut hs, path_nodes[d].to_u64(), path_pos[d])
+        }
+        refresh_total(mut hs)
+        return
+    }
+
+    // Insert new block in O(log B) worst case.
+    let nb = HeightBlock.empty()
+    nb.known = bit
+    nb.h[at] = h
+    nb.sum = h.to_f64()
+    let bi = hs.blocks.len().to_u32()
+    hs.blocks.push(nb)
+
+    let split_child: Option<u32> = .None
+    if hs.leaves[li].len.to_u64() < BTREE_CAP {
+        leaf_insert_entry(mut hs, li, lpos, b, bi)
+    } else {
+        let r_li = split_leaf(mut hs, li)
+        if lpos <= BTREE_HALF {
+            leaf_insert_entry(mut hs, li, lpos, b, bi)
+        } else {
+            leaf_insert_entry(mut hs, r_li.to_u64(), lpos - BTREE_HALF, b, bi)
+        }
+        split_child = .Some(r_li)
+    }
+
+    let d = depth
+    while d > 0u64 {
+        d -= 1u64
+        let ni = path_nodes[d].to_u64()
+        let pos = path_pos[d]
+        update_node_slot(mut hs, ni, pos)
+        if split_child is .Some(rc) {
+            let is_leaf_parent = hs.nodes[ni].height == 1u32
+            let (rmid, rsum, rcnt) = if is_leaf_parent {
+                (hs.leaves[rc.to_u64()].max_id, hs.leaves[rc.to_u64()].sum, hs.leaves[rc.to_u64()].count)
+            } else {
+                node_summary(hs, rc.to_u64())
+            }
+            if hs.nodes[ni].len.to_u64() < BTREE_CAP {
+                node_insert_child(mut hs, ni, pos + 1u64, rc, rmid, rsum, rcnt)
+                split_child = .None
+            } else {
+                let r_ni = split_node(mut hs, ni)
+                if pos + 1u64 <= BTREE_HALF {
+                    node_insert_child(mut hs, ni, pos + 1u64, rc, rmid, rsum, rcnt)
+                } else {
+                    node_insert_child(mut hs, r_ni.to_u64(), pos + 1u64 - BTREE_HALF, rc, rmid, rsum, rcnt)
+                }
+                split_child = .Some(r_ni)
+            }
+        }
+    }
+
+    if split_child is .Some(rc) {
+        let new_h = if hs.root_is_leaf { 1u32 } else { hs.nodes[hs.root.to_u64()].height + 1u32 }
+        let nr = node_empty(new_h)
+        let left_ch = hs.root
+        let (lmid, lsum, lcnt) = if hs.root_is_leaf {
+            (hs.leaves[left_ch.to_u64()].max_id, hs.leaves[left_ch.to_u64()].sum, hs.leaves[left_ch.to_u64()].count)
+        } else {
+            node_summary(hs, left_ch.to_u64())
+        }
+        let (rmid, rsum, rcnt) = if hs.root_is_leaf {
+            (hs.leaves[rc.to_u64()].max_id, hs.leaves[rc.to_u64()].sum, hs.leaves[rc.to_u64()].count)
+        } else {
+            node_summary(hs, rc.to_u64())
+        }
+        nr.len = 2u32
+        nr.child[0] = left_ch
+        nr.max_id[0] = lmid
+        nr.sum[0] = lsum
+        nr.count[0] = lcnt
+        nr.child[1] = rc
+        nr.max_id[1] = rmid
+        nr.sum[1] = rsum
+        nr.count[1] = rcnt
+        let nr_idx = hs.nodes.len().to_u32()
+        hs.nodes.push(nr)
+        hs.root = nr_idx
+        hs.root_is_leaf = false
+    }
+    refresh_total(mut hs)
+}
+
+fn collect_sorted_entries(hs: RowHeights, mut out: Vec<BlockFrag>) {
+    out.clear()
+    if hs.root_is_leaf {
+        let li = hs.root.to_u64()
+        for j in 0u64..hs.leaves[li].len.to_u64() {
+            out.push(BlockFrag { id: hs.leaves[li].ids[j], blk: hs.leaves[li].blk[j] })
+        }
+        return
+    }
+    let stack_n: [u32; 8] = [0u32; 8]
+    let stack_i: [u64; 8] = [0u64; 8]
+    let top: u64 = 1u64
+    stack_n[0] = hs.root
+    stack_i[0] = 0u64
+    while top > 0u64 {
+        let ni = stack_n[top - 1u64].to_u64()
+        let pos = stack_i[top - 1u64]
+        if pos >= hs.nodes[ni].len.to_u64() {
+            top -= 1u64
+            continue
+        }
+        stack_i[top - 1u64] = pos + 1u64
+        let ch = hs.nodes[ni].child[pos].to_u64()
+        if hs.nodes[ni].height == 1u32 {
+            for j in 0u64..hs.leaves[ch].len.to_u64() {
+                out.push(BlockFrag { id: hs.leaves[ch].ids[j], blk: hs.leaves[ch].blk[j] })
+            }
+        } else {
+            stack_n[top] = ch.to_u32()
+            stack_i[top] = 0u64
+            top += 1u64
+        }
+    }
+}
+
+fn build_from_sorted_blocks(def: f64, n: u32, move blocks: Vec<HeightBlock>, sorted: [BlockFrag]) -> RowHeights {
+    let out = RowHeights.new(def)
+    out.n = n
+    out.blocks = move blocks
+    if sorted.len() == 0u64 {
+        return out
+    }
+    out.leaves.clear()
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        let leaf = leaf_empty()
+        let take = std.num.min(BTREE_CAP, sorted.len() - i)
+        let s = 0.0f64
+        let cnt: u32 = 0u32
+        for j in 0u64..take {
+            let f = sorted[i + j]
+            leaf.ids[j] = f.id
+            leaf.blk[j] = f.blk
+            s += out.blocks[f.blk.to_u64()].sum
+            cnt += popcnt_u64(out.blocks[f.blk.to_u64()].known)
+        }
+        leaf.len = take.to_u32()
+        leaf.max_id = leaf.ids[take - 1u64]
+        leaf.sum = s
+        leaf.count = cnt
+        out.leaves.push(leaf)
+        i += take
+    }
+    if out.leaves.len() == 1u64 {
+        out.root_is_leaf = true
+        out.root = 0u32
+        refresh_total(mut out)
+        return out
+    }
+    let level_start: u64 = 0u64
+    let level_len = out.leaves.len()
+    let is_leaf_level = true
+    let height: u32 = 1u32
+    while level_len > 1u64 {
+        let next_start = out.nodes.len()
+        let p: u64 = 0u64
+        while p < level_len {
+            let node = node_empty(height)
+            let take = std.num.min(BTREE_CAP, level_len - p)
+            for j in 0u64..take {
+                let ci = level_start + p + j
+                node.child[j] = ci.to_u32()
+                if is_leaf_level {
+                    node.max_id[j] = out.leaves[ci].max_id
+                    node.sum[j] = out.leaves[ci].sum
+                    node.count[j] = out.leaves[ci].count
+                } else {
+                    let (mid, s, cnt) = node_summary(out, ci)
+                    node.max_id[j] = mid
+                    node.sum[j] = s
+                    node.count[j] = cnt
+                }
+            }
+            node.len = take.to_u32()
+            out.nodes.push(node)
+            p += take
+        }
+        level_start = next_start
+        level_len = out.nodes.len() - next_start
+        is_leaf_level = false
+        height += 1u32
+    }
+    out.root_is_leaf = false
+    out.root = level_start.to_u32()
+    refresh_total(mut out)
+    out
+}
+
+fn sift_down_frags(mut v: Vec<BlockFrag>, start: u64, end: u64) {
+    let root = start
+    while true {
+        let left = root * 2u64 + 1u64
+        if left >= end {
+            break
+        }
+        let best = root
+        if v[left].id > v[best].id {
+            best = left
+        }
+        let right = left + 1u64
+        if right < end && v[right].id > v[best].id {
+            best = right
+        }
+        if best == root {
+            break
+        }
+        let tmp = v[root]
+        v[root] = v[best]
+        v[best] = tmp
+        root = best
+    }
+}
+
+fn heapsort_frags(mut v: Vec<BlockFrag>) {
+    let n = v.len()
+    if n <= 1u64 {
+        return
+    }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_frags(mut v, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = v[0]
+        v[0] = v[end]
+        v[end] = tmp
+        sift_down_frags(mut v, 0u64, end)
+    }
+}
+
+fn merge_sorted_frags(mut src_blocks: Vec<HeightBlock>, mut frags: Vec<BlockFrag>) -> (Vec<HeightBlock>, Vec<BlockFrag>) {
+    heapsort_frags(mut frags)
+    let out_blocks: Vec<HeightBlock> = []
+    let out_frags: Vec<BlockFrag> = []
+    let i: u64 = 0u64
+    while i < frags.len() {
+        let id = frags[i].id
+        let merged = src_blocks[frags[i].blk.to_u64()]
+        i += 1u64
+        while i < frags.len() && frags[i].id == id {
+            let add = src_blocks[frags[i].blk.to_u64()]
+            let bits = add.known
+            while bits != 0u64 {
+                let at = ctz_u64(bits)
+                bits &= bits - 1u64
+                merged.known |= 1u64 << at.to_u64()
+                merged.h[at.to_u64()] = add.h[at.to_u64()]
+            }
+            i += 1u64
+        }
+        if merged.known != 0u64 {
+            merged = block_recompute_sum(mut merged)
+            let bi = out_blocks.len().to_u32()
+            out_blocks.push(merged)
+            out_frags.push(BlockFrag { id: id, blk: bi })
+        }
+    }
+    (move out_blocks, move out_frags)
+}
+
+pub fn RowHeights.resize(mut hs: RowHeights, n: u32) fails { HeightsError } {
+    if n > HEIGHT_MAX_ROWS {
+        fail .TooManyRows
+    }
+    if n >= hs.n {
+        hs.n = n
+        return
+    }
+    let nb = (n + HEIGHT_BLOCK_ROWS - 1u32) / HEIGHT_BLOCK_ROWS
+    let rem = n % HEIGHT_BLOCK_ROWS
+    let entries: Vec<BlockFrag> = []
+    collect_sorted_entries(hs, mut entries)
+    let kept_blocks: Vec<HeightBlock> = []
+    let kept_frags: Vec<BlockFrag> = []
+    for i in 0u64..entries.len() {
+        let f = entries[i]
+        if f.id >= nb {
+            break
+        }
+        let blk = hs.blocks[f.blk.to_u64()]
+        if rem > 0u32 && f.id + 1u32 == nb {
+            let mask = (1u64 << rem.to_u64()) - 1u64
+            blk.known &= mask
+            if blk.known == 0u64 {
+                continue
+            }
+            blk = block_recompute_sum(mut blk)
+        }
+        let bi = kept_blocks.len().to_u32()
+        kept_blocks.push(blk)
+        kept_frags.push(BlockFrag { id: f.id, blk: bi })
+    }
+    hs = build_from_sorted_blocks(hs.def, n, move kept_blocks, kept_frags.view_of())
+}
+
+pub fn RowHeights.clear(mut hs: RowHeights) {
+    hs.blocks.clear()
+    hs.leaves.clear()
+    hs.leaves.push(leaf_empty())
+    hs.nodes.clear()
+    hs.root_is_leaf = true
+    hs.root = 0u32
+    hs.total_sum = 0.0f64
+    hs.total_count = 0u32
+}
+
+/// Shifts known heights by `d` rows (drops rows moved outside `0..n`) in O(B).
+pub fn RowHeights.shift(mut hs: RowHeights, d: i64) {
+    if d == 0i64 || hs.blocks.len() == 0u64 {
+        return
+    }
+    let entries: Vec<BlockFrag> = []
+    collect_sorted_entries(hs, mut entries)
+    let raw_blocks: Vec<HeightBlock> = []
+    let raw_frags: Vec<BlockFrag> = []
+    let n_i64 = hs.n.to_i64()
+    if (d % HEIGHT_BLOCK_ROWS.to_i64()) == 0i64 {
+        let db = d / HEIGHT_BLOCK_ROWS.to_i64()
+        let max_b = (hs.n + HEIGHT_BLOCK_ROWS - 1u32) / HEIGHT_BLOCK_ROWS
+        let rem = hs.n % HEIGHT_BLOCK_ROWS
+        for i in 0u64..entries.len() {
+            let dst_b = entries[i].id.to_i64() + db
+            if dst_b < 0i64 || dst_b >= max_b.to_i64() {
+                continue
+            }
+            let blk = hs.blocks[entries[i].blk.to_u64()]
+            if rem > 0u32 && dst_b + 1i64 == max_b.to_i64() {
+                blk.known &= (1u64 << rem.to_u64()) - 1u64
+                if blk.known == 0u64 {
+                    continue
+                }
+                blk = block_recompute_sum(mut blk)
+            }
+            let bi = raw_blocks.len().to_u32()
+            raw_blocks.push(blk)
+            raw_frags.push(BlockFrag { id: dst_b.to_u32(), blk: bi })
+        }
+        hs = build_from_sorted_blocks(hs.def, hs.n, move raw_blocks, raw_frags.view_of())
+        return
+    }
+    for i in 0u64..entries.len() {
+        let id = entries[i].id.to_i64()
+        let src_b = entries[i].blk.to_u64()
+        let bits = hs.blocks[src_b].known
+        let cur_id: i64 = -1i64
+        let cur_blk = HeightBlock.empty()
+        while bits != 0u64 {
+            let at = ctz_u64(bits)
+            bits &= bits - 1u64
+            let dst = id * HEIGHT_BLOCK_ROWS.to_i64() + at.to_i64() + d
+            if dst < 0i64 || dst >= n_i64 {
+                continue
+            }
+            let dst_b = dst / HEIGHT_BLOCK_ROWS.to_i64()
+            let dst_at = (dst % HEIGHT_BLOCK_ROWS.to_i64()).to_u64()
+            if dst_b != cur_id {
+                if cur_id >= 0i64 && cur_blk.known != 0u64 {
+                    let bi = raw_blocks.len().to_u32()
+                    raw_blocks.push(cur_blk)
+                    raw_frags.push(BlockFrag { id: cur_id.to_u32(), blk: bi })
+                }
+                cur_id = dst_b
+                cur_blk = HeightBlock.empty()
+            }
+            cur_blk.known |= 1u64 << dst_at
+            cur_blk.h[dst_at] = hs.blocks[src_b].h[at.to_u64()]
+        }
+        if cur_id >= 0i64 && cur_blk.known != 0u64 {
+            let bi = raw_blocks.len().to_u32()
+            raw_blocks.push(cur_blk)
+            raw_frags.push(BlockFrag { id: cur_id.to_u32(), blk: bi })
+        }
+    }
+    let (merged_blocks, merged_frags) = merge_sorted_frags(mut raw_blocks, mut raw_frags)
+    hs = build_from_sorted_blocks(hs.def, hs.n, move merged_blocks, merged_frags.view_of())
+}
+
+fn entries_lower_bound(entries: [BlockFrag], b: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if entries[mid].id < b {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Remaps measured heights according to triples `(old_first, len, new_first)` inside `[keep_lo, keep_hi)`.
+/// Sorts output block fragments before bulk B-tree construction (O(B log B), immune to unsorted `new_first`).
+pub fn RowHeights.remap(mut hs: RowHeights, runs: [u32], keep_lo: u32, keep_hi: u32, n: u32) fails { HeightsError } {
+    if n > HEIGHT_MAX_ROWS {
+        fail .TooManyRows
+    }
+    let entries: Vec<BlockFrag> = []
+    collect_sorted_entries(hs, mut entries)
+    let raw_blocks: Vec<HeightBlock> = []
+    let raw_frags: Vec<BlockFrag> = []
+    let lo_keep = keep_lo.to_i64()
+    let hi_keep = std.num.min(keep_hi, n).to_i64()
+    let n_old = hs.n.to_i64()
+    let k: u64 = 0u64
+    while k + 3u64 <= runs.len() {
+        let old_first = runs[k].to_i64()
+        let len = runs[k + 1u64].to_i64()
+        let new_first = runs[k + 2u64].to_i64()
+        let from = std.num.max(old_first, old_first + (lo_keep - new_first))
+        let to = std.num.min(std.num.min(old_first + len, old_first + (hi_keep - new_first)), n_old)
+        if from < to {
+            let d = new_first - old_first
+            let start_blk = (from / HEIGHT_BLOCK_ROWS.to_i64()).to_u32()
+            let at = entries_lower_bound(entries.view_of(), start_blk)
+            while at < entries.len() && entries[at].id.to_i64() * HEIGHT_BLOCK_ROWS.to_i64() < to {
+                let id = entries[at].id.to_i64()
+                let src_b = entries[at].blk.to_u64()
+                let bits = hs.blocks[src_b].known
+                let cur_id: i64 = -1i64
+                let cur_blk = HeightBlock.empty()
+                while bits != 0u64 {
+                    let b = ctz_u64(bits)
+                    bits &= bits - 1u64
+                    let src = id * HEIGHT_BLOCK_ROWS.to_i64() + b.to_i64()
+                    if src < from || src >= to {
+                        continue
+                    }
+                    let dst = src + d
+                    let dst_b = dst / HEIGHT_BLOCK_ROWS.to_i64()
+                    let dst_at = (dst % HEIGHT_BLOCK_ROWS.to_i64()).to_u64()
+                    if dst_b != cur_id {
+                        if cur_id >= 0i64 && cur_blk.known != 0u64 {
+                            let bi = raw_blocks.len().to_u32()
+                            raw_blocks.push(cur_blk)
+                            raw_frags.push(BlockFrag { id: cur_id.to_u32(), blk: bi })
+                        }
+                        cur_id = dst_b
+                        cur_blk = HeightBlock.empty()
+                    }
+                    cur_blk.known |= 1u64 << dst_at
+                    cur_blk.h[dst_at] = hs.blocks[src_b].h[b.to_u64()]
+                }
+                if cur_id >= 0i64 && cur_blk.known != 0u64 {
+                    let bi = raw_blocks.len().to_u32()
+                    raw_blocks.push(cur_blk)
+                    raw_frags.push(BlockFrag { id: cur_id.to_u32(), blk: bi })
+                }
+                at += 1u64
+            }
+        }
+        k += 3u64
+    }
+    let (merged_blocks, merged_frags) = merge_sorted_frags(mut raw_blocks, mut raw_frags)
+    hs = build_from_sorted_blocks(hs.def, n, move merged_blocks, merged_frags.view_of())
+}

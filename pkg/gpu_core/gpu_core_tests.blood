@@ -1,0 +1,759 @@
+// Unit tests for zrowui_gpu_core (ports tests from gpu/{caps,refusals,contract,types,picture_cache,fx6a_scratch,effect_program_table}.zig).
+namespace zrowui_gpu_core
+
+// --- Fake backends for policy tests ---
+
+struct FakePicBackend {
+    next: u64
+    live: Map<u64, u64>
+    fail_base: bool
+    fail_level: bool
+    extras_freed: u32
+}
+
+fn FakePicBackend.new() -> FakePicBackend {
+    FakePicBackend {
+        next: 1u64,
+        live: Map.new(),
+        fail_base: false,
+        fail_level: false,
+        extras_freed: 0u32,
+    }
+}
+
+fn FakePicBackend.add(mut f: FakePicBackend, bytes: u64) -> Option<u64> {
+    let t = f.next
+    f.next += 1u64
+    let rounded = ((bytes + 255u64) / 256u64) * 256u64
+    f.live.insert(t, rounded)
+    .Some(t)
+}
+
+impl PictureOps for FakePicBackend {
+    fn make_base(mut b: FakePicBackend, im: ImageRef, bpp: u32) -> Option<u64> {
+        if b.fail_base {
+            return .None
+        }
+        b.add(im.w.to_u64() * im.h.to_u64() * bpp.to_u64())
+    }
+    fn make_level(mut b: FakePicBackend, format_raw: u32, w: u32, h: u32) -> Option<u64> {
+        if b.fail_level {
+            return .None
+        }
+        let bpp = picture_format_bpp(format_raw).to_u64()
+        b.add(w.to_u64() * h.to_u64() * bpp)
+    }
+    fn tex_bytes(b: FakePicBackend, tex: u64) -> u64 {
+        b.live.lookup(tex) ?? 0u64
+    }
+    fn free_tex(mut b: FakePicBackend, tex: u64) {
+        let removed = b.live.remove(tex)
+        assert removed.is_some()
+    }
+    fn free_extra(mut b: FakePicBackend, _extra: u64) {
+        b.extras_freed += 1u32
+    }
+}
+
+@derive(Copy)
+struct FakeTexInfo {
+    w: u32
+    h: u32
+    kind: ScratchKind
+}
+
+struct FakeScratchBackend {
+    next: u64
+    info: Map<u64, FakeTexInfo>
+    freed: Vec<u64>
+    extra: u64
+    fail_make: bool
+    fail_once: bool
+}
+
+fn FakeScratchBackend.new(extra: u64) -> FakeScratchBackend {
+    FakeScratchBackend {
+        next: 1u64,
+        info: Map.new(),
+        freed: [],
+        extra: extra,
+        fail_make: false,
+        fail_once: false,
+    }
+}
+
+impl ScratchOps for FakeScratchBackend {
+    fn make(mut b: FakeScratchBackend, kind: ScratchKind, w: u32, h: u32) -> Option<u64> {
+        if b.fail_make {
+            return .None
+        }
+        let id = b.next
+        b.next += 1u64
+        b.info.insert(id, FakeTexInfo { w: w, h: h, kind: kind })
+        .Some(id)
+    }
+    fn tex_bytes(b: FakeScratchBackend, tex: u64) -> u64 {
+        let inf = b.info.lookup(tex)
+        match inf {
+            .Some(v) => v.w.to_u64() * v.h.to_u64() * 4u64 + b.extra,
+            .None => 0u64,
+        }
+    }
+    fn tex_size(b: FakeScratchBackend, tex: u64) -> [u32; 2] {
+        let inf = b.info.lookup(tex)
+        match inf {
+            .Some(v) => [v.w, v.h],
+            .None => [0u32, 0u32],
+        }
+    }
+    fn tex_kind(b: FakeScratchBackend, tex: u64) -> ScratchKind {
+        let inf = b.info.lookup(tex)
+        match inf {
+            .Some(v) => v.kind,
+            .None => .Target,
+        }
+    }
+    fn free_tex(mut b: FakeScratchBackend, tex: u64) {
+        b.freed.push(tex)
+    }
+    fn fault(mut b: FakeScratchBackend) -> bool {
+        let f = b.fail_once
+        b.fail_once = false
+        f
+    }
+}
+
+struct FakeProgBackend {
+    pending: Vec<u64>
+    next: u64
+    refuse: bool
+    fail_next: bool
+    released: u32
+    deinits: u32
+}
+
+fn FakeProgBackend.new() -> FakeProgBackend {
+    FakeProgBackend {
+        pending: [],
+        next: 1u64,
+        refuse: false,
+        fail_next: false,
+        released: 0u32,
+        deinits: 0u32,
+    }
+}
+
+impl EffectProgramOps for FakeProgBackend {
+    fn start_compile(mut b: FakeProgBackend, slot: u64, info: ProgramInfo) -> EffectStartKind fails { EffectTableError } {
+        if b.refuse {
+            fail .Unavailable
+        }
+        // Prebuilt shortcut when msl starts with 'P' (0x50).
+        if info.msl.len() == 8u64 && info.msl[0u64] == 0x50u8 {
+            return .Prebuilt
+        }
+        b.pending.push(slot)
+        .Compile
+    }
+    fn release_pipeline(mut b: FakeProgBackend, _pipeline: u64) {
+        b.released += 1u32
+    }
+    fn release_extra(mut _b: FakeProgBackend, _extra: u64) {}
+    fn drain(mut b: FakeProgBackend, mut t: EffectProgramTable) {
+        let n = b.pending.len()
+        for i in 0u64..n {
+            let slot = b.pending[i]
+            if b.fail_next {
+                t.mark_failed(slot, .Compile, "refused by the fake")
+            } else {
+                t.mark_ready(slot, b.next, 0u64, 1u64)
+                b.next += 1u64
+            }
+        }
+        b.pending.clear()
+    }
+    fn backend_deinit(mut b: FakeProgBackend) {
+        b.deinits += 1u32
+    }
+}
+
+fn make_prog_info(tag: str) -> ProgramInfo {
+    let msl = std.bytes.of_str(tag)
+    let spirv = std.bytes.of_str("spirv")
+    ProgramInfo { inputs: 1u32, block_bytes: 16u32, spirv: spirv, msl: msl }
+}
+
+fn make_batch(image: u32, levels: u32) -> Batch {
+    Batch {
+        first: 0u32,
+        count: 1u32,
+        x: 0u32,
+        y: 0u32,
+        w: 1u32,
+        h: 1u32,
+        pclass: zrowui_vulkan_gen.CLASS_IMAGE,
+        image: image,
+        levels: levels,
+    }
+}
+
+fn make_img(key: u64, w: u32, h: u32) -> ImageRef {
+    ImageRef { key: key, w: w, h: h, pixels: 0x1000u64, format: 0u32, reserved: 0u32 }
+}
+
+fn make_shade(image0: u32, image1: u32) -> Shade {
+    Shade {
+        slot: 0u32,
+        generation: 1u32,
+        first: 0u32,
+        words: 0u32,
+        reach: 0.0f32,
+        scale: 1.0f32,
+        time: 0.0f32,
+        local: [0.0f32, 0.0f32],
+        box_size: [1.0f32, 1.0f32],
+        inputs: 0u32,
+        images: [image0, image1],
+    }
+}
+
+fn make_blur(w: u32, h: u32, sigma: f32) -> Effect {
+    let k = fx_kernel(sigma)
+    let .Some(kk) = k else {
+        return Effect { first: 0u32, end: 1u32, image: 1u32, kind: EFFECT_KIND_LAYER, x: 0i32, y: 0i32, w: w, h: h, downsample: 1u32, radius: 0u32, sigma: sigma, tint: 0u32, shade: 0u32 }
+    }
+    Effect { first: 0u32, end: 1u32, image: 1u32, kind: EFFECT_KIND_LAYER, x: 0i32, y: 0i32, w: w, h: h, downsample: kk.downsample, radius: kk.radius, sigma: sigma, tint: 0u32, shade: 0u32 }
+}
+
+// --- Tests ---
+
+test "caps and windows need present" {
+    assert windows_need_present(true, METAL_CAPS)
+    assert windows_need_present(true, METAL_IOS_CAPS)
+    assert windows_need_present(true, VULKAN_CAPS)
+    assert windows_need_present(true, D3D12_CAPS)
+    assert windows_need_present(true, WEBGL2_CAPS)
+    let no_present = VULKAN_CAPS
+    no_present.present = false
+    assert !windows_need_present(true, no_present)
+    assert windows_need_present(false, no_present)
+    assert caps_for_platform(.Macos) == METAL_CAPS
+    assert caps_for_platform(.Ios) == METAL_IOS_CAPS
+    assert caps_for_platform(.Linux) == VULKAN_CAPS
+    assert caps_for_platform(.Android) == VULKAN_CAPS
+    assert caps_for_platform(.Windows) == D3D12_CAPS
+    assert D3D12_CAPS.behind_window_material
+    assert D3D12_CAPS.wide_gamut
+    assert D3D12_CAPS.present_transaction
+    assert D3D12_CAPS.gpu_timing
+    assert D3D12_CAPS.present
+    assert D3D12_CAPS.present_timing
+    assert D3D12_CAPS.custom_effects
+    assert caps_for_platform(.Wasm) == WEBGL2_CAPS
+}
+
+test "repr C struct sizes match Metal and shader layout" {
+    assert std.mem.size_of<zrowui_vulkan_gen.Instance>() == 64u64
+    assert std.mem.size_of<zrowui_vulkan_gen.RenderPush>() == 16u64
+    assert std.mem.size_of<zrowui_vulkan_gen.Fx6aArgs>() == 40u64
+    assert std.mem.size_of<zrowui_vulkan_gen.EffectBuiltins>() == 48u64
+    assert std.mem.size_of<zrowui_vulkan_gen.EffectPush>() == 32u64
+    assert std.mem.size_of<ImageRef>() == 32u64
+    assert std.mem.size_of<Batch>() == 36u64
+    assert std.mem.size_of<Effect>() == 52u64
+    assert std.mem.size_of<ShadeC>() == 56u64
+    assert std.mem.size_of<EffectStep>() == 80u64
+    assert std.mem.size_of<ImageStats>() == 120u64
+    assert std.mem.size_of<Fx6aStats>() == 104u64
+    assert std.mem.size_of<SurfaceFx6aStats>() == 48u64
+    assert std.mem.size_of<TargetBytes>() == 24u64
+    assert std.mem.size_of<LayerStats>() == 40u64
+}
+
+test "refusals and fallbacks" {
+    let none = GpuCaps {
+        behind_window_material: false,
+        wide_gamut: false,
+        present_transaction: false,
+        gpu_timing: false,
+        present: false,
+        present_timing: false,
+        custom_effects: false,
+    }
+    let vib = zrowui_abi.STYLE_WINDOW_STYLE_VIBRANCY.to_u64()
+    let r_ok = (try refuse_window_style(METAL_CAPS, vib)).is_ok()
+    assert r_ok
+    let r_bad = try { refuse_window_style(none, vib)?; false } catch { UnavailableError.Unavailable => true }
+    assert r_bad
+    let r_vk = try { refuse_window_style(VULKAN_CAPS, vib)?; false } catch { UnavailableError.Unavailable => true }
+    assert r_vk
+    let r_zero = (try refuse_window_style(none, 0u64)).is_ok()
+    assert r_zero
+
+    assert wide_capable(METAL_CAPS, true)
+    assert !wide_capable(METAL_CAPS, false)
+    assert !wide_capable(VULKAN_CAPS, true)
+    assert !wide_capable(none, true)
+
+    assert present_mode(METAL_CAPS, .Transaction) == .Transaction
+    assert present_mode(VULKAN_CAPS, .Transaction) == .Async
+    assert present_mode(none, .Transaction) == .Async
+    assert present_mode(none, .Capture) == .Capture
+
+    assert present_timing(METAL_CAPS) == .Exact
+    assert present_timing(VULKAN_CAPS) == .Estimated
+    assert present_timing(WEBGL2_CAPS) == .Estimated
+
+    let fx_ok = (try refuse_custom_effect(VULKAN_CAPS)).is_ok()
+    assert fx_ok
+    let fx_bad = try { refuse_custom_effect(WEBGL2_CAPS)?; false } catch { UnavailableError.Unavailable => true }
+    assert fx_bad
+
+    assert gpu_timing(METAL_CAPS, 42000u64) == 42000u64
+    assert gpu_timing(WEBGL2_CAPS, 42000u64) == 0u64
+}
+
+test "contract unwired false" {
+    assert unwired_false(METAL_CAPS, REFUSAL_WIRED).is_none()
+    assert unwired_false(VULKAN_CAPS, REFUSAL_WIRED).is_none()
+    assert unwired_false(WEBGL2_CAPS, REFUSAL_WIRED).is_none()
+    let partial = REFUSAL_WIRED
+    partial.gpu_timing = false
+    let no_timing = METAL_CAPS
+    no_timing.gpu_timing = false
+    let u = unwired_false(no_timing, partial)
+    assert u.is_some()
+}
+
+test "straight alpha and opaque conversions" {
+    let px: [u8; 16] = [
+        10u8, 20u8, 30u8, 255u8,
+        0u8, 0u8, 0u8, 0u8,
+        64u8, 32u8, 16u8, 128u8,
+        255u8, 255u8, 255u8, 255u8,
+    ]
+    bgra_premul_to_rgba_straight(mut px)
+    assert px[0u64] == 30u8 && px[1u64] == 20u8 && px[2u64] == 10u8 && px[3u64] == 255u8
+    assert px[4u64] == 0u8 && px[5u64] == 0u8 && px[6u64] == 0u8 && px[7u64] == 0u8
+    assert px[8u64] == 32u8 && px[9u64] == 64u8 && px[10u64] == 128u8 && px[11u64] == 128u8
+    assert px[12u64] == 255u8 && px[13u64] == 255u8 && px[14u64] == 255u8 && px[15u64] == 255u8
+
+    let px2: [u8; 12] = [
+        30u8, 20u8, 10u8, 255u8,
+        9u8, 9u8, 9u8, 0u8,
+        16u8, 32u8, 64u8, 128u8,
+    ]
+    rgba_premul_to_straight(mut px2)
+    assert px2[0u64] == 30u8 && px2[1u64] == 20u8 && px2[2u64] == 10u8 && px2[3u64] == 255u8
+    assert px2[4u64] == 0u8 && px2[5u64] == 0u8 && px2[6u64] == 0u8 && px2[7u64] == 0u8
+    assert px2[8u64] == 32u8 && px2[9u64] == 64u8 && px2[10u64] == 128u8 && px2[11u64] == 128u8
+
+    let opq: [u8; 4] = [10u8, 20u8, 30u8, 255u8]
+    let ok = (try bgra_opaque_to_rgba_inplace(mut opq)).is_ok()
+    assert ok
+    assert opq[0u64] == 30u8 && opq[1u64] == 20u8 && opq[2u64] == 10u8 && opq[3u64] == 255u8
+
+    let trn: [u8; 4] = [10u8, 20u8, 30u8, 200u8]
+    let not_opq = match (try bgra_opaque_to_rgba_inplace(mut trn)) { .Err(e) => match e { .NotOpaque => true, _ => false }, .Ok(_) => false }
+    assert not_opq
+
+    // Adversarial SIMD test: 17x3 = 51 pixels (12 full 4-px SIMD lanes + 3-px scalar tail).
+    let buf51: Vec<u8> = Vec.with_capacity(51u64 * 4u64)
+    for i in 0u32..51u32 {
+        buf51.push(((i * 3u32) & 0xFFu32).to_u8()) // B
+        buf51.push(((i * 5u32) & 0xFFu32).to_u8()) // G
+        buf51.push(((i * 7u32) & 0xFFu32).to_u8()) // R
+        buf51.push(255u8)                          // A
+    }
+    assert (try bgra_opaque_to_rgba_inplace(mut buf51.items.slice_mut(0u64, buf51.len()))).is_ok()
+    for i in 0u64..51u64 {
+        let base = i * 4u64
+        let iu = i.to_u32()
+        assert buf51[base] == ((iu * 7u32) & 0xFFu32).to_u8()
+        assert buf51[base + 1u64] == ((iu * 5u32) & 0xFFu32).to_u8()
+        assert buf51[base + 2u64] == ((iu * 3u32) & 0xFFu32).to_u8()
+        assert buf51[base + 3u64] == 255u8
+    }
+    // Single alpha=254 at index 15 (end of NEON 16-pixel chunk).
+    let bad15 = buf51.clone()
+    bad15[15u64 * 4u64 + 3u64] = 254u8
+    assert match (try bgra_opaque_to_rgba_inplace(mut bad15.items.slice_mut(0u64, bad15.len()))) { .Err(e) => match e { .NotOpaque => true, _ => false }, .Ok(_) => false }
+    // Single alpha=254 at last pixel (index 50, inside scalar tail).
+    let bad50 = buf51.clone()
+    bad50[50u64 * 4u64 + 3u64] = 254u8
+    assert match (try bgra_opaque_to_rgba_inplace(mut bad50.items.slice_mut(0u64, bad50.len()))) { .Err(e) => match e { .NotOpaque => true, _ => false }, .Ok(_) => false }
+}
+
+test "check bindings subset rule" {
+    let magnifier: [ProgramBinding; 4] = [
+        ProgramBinding { kind: .Buffer, index: 0u32, size: 32u32 },
+        ProgramBinding { kind: .Buffer, index: 1u32, size: 16u32 },
+        ProgramBinding { kind: .Texture, index: 0u32, size: 0u32 },
+        ProgramBinding { kind: .Sampler, index: 0u32, size: 0u32 },
+    ]
+    let ok1 = (try check_bindings(1u32, 16u32, magnifier)).is_ok()
+    assert ok1
+    let ok2 = (try check_bindings(3u32, 16u32, magnifier[0u64..1u64])).is_ok()
+    assert ok2
+    let big: [ProgramBinding; 1] = [ProgramBinding { kind: .Buffer, index: 1u32, size: 32u32 }]
+    let err_blk = match (try check_bindings(1u32, 16u32, big)) { .Err(e) => match e { .Block => true, _ => false }, .Ok(_) => false }
+    assert err_blk
+    let err_bi = try { check_bindings(1u32, 16u32, [ProgramBinding { kind: .Buffer, index: 0u32, size: 49u32 }])?; false } catch { BindingError.Builtins => true, _ => false }
+    assert err_bi
+    let err_in = match (try check_bindings(2u32, 16u32, magnifier[2u64..3u64])) { .Err(e) => match e { .UndeclaredInput => true, _ => false }, .Ok(_) => false }
+    assert err_in
+    let err_un = try { check_bindings(1u32, 16u32, [ProgramBinding { kind: .Buffer, index: 2u32, size: 4u32 }])?; false } catch { BindingError.Unexpected => true, _ => false }
+    assert err_un
+}
+
+test "effect budget math" {
+    let k0 = fx_kernel(0.0f32)
+    let .Some(kk0) = k0 else { assert false; return }
+    assert kk0.downsample == 1u32 && kk0.radius == 0u32
+    let k9 = fx_kernel(9.0f32)
+    let .Some(kk9) = k9 else { assert false; return }
+    assert kk9.downsample == 2u32 && kk9.radius == 14u32
+    assert fx_kernel(65.0f32).is_none()
+    assert fx_kernel(-1.0f32).is_none()
+    assert fx_tiled(false, 2100u32, 2000u32)
+    assert !fx_tiled(false, 2100u32, 1996u32)
+    assert !fx_tiled(true, 4096u32, 4096u32)
+    let lc = fx_layer_cost(false, 64u32, 64u32, 1u32, 3u32)
+    assert lc.is_some()
+    let sc = fx_shade_cost(64u32, 64u32, 1u32, 0u32, true)
+    let .Some(scv) = sc else { assert false; return }
+    assert scv.bytes == 64u64 * 64u64 * 8u64
+}
+
+test "picture cache levels and formats" {
+    let s1 = picture_level_size(21u32, 13u32, 1u32)
+    assert s1[0u64] == 11u32 && s1[1u64] == 7u32
+    let s5 = picture_level_size(21u32, 13u32, 5u32)
+    assert s5[0u64] == 1u32 && s5[1u64] == 1u32
+    assert picture_level_count(1u32, 1u32) == 1u32
+    assert picture_level_count(64u32, 64u32) == 7u32
+    assert picture_level_count(8192u32, 1u32) == 14u32
+    assert picture_level_count(8192u32, 8192u32) == 14u32
+    assert picture_levels_wanted(7u32, 3u32) == 3u32
+    assert picture_levels_wanted(7u32, 200u32) == 7u32
+    assert picture_format_bpp(0u32) == 4u32
+    assert picture_format_bpp(1u32) == 1u32
+    assert picture_format_bpp(7u32) == 0u32
+}
+
+test "fx6a scratch full lifecycle" {
+    assert FX6A_INDICES == 257u32
+    assert fx6a_kind_of(0u32) == .Target
+    assert fx6a_kind_of(1u32) == .Target
+    assert fx6a_kind_of(5u32) == .Target
+    assert fx6a_kind_of(2u32) == .Storage
+    assert fx6a_kind_of(4u32) == .Storage
+
+    let b_t = make_blur(2100u32, 2000u32, 9.0f32)
+    let ss = fx6a_source_size(b_t)
+    assert ss[0u64] == 2048u32 && ss[1u64] == 2000u32
+    let ls = fx6a_low_size(b_t)
+    assert ls[0u64] == 1050u32 && ls[1u64] == 1000u32
+
+    let fake = FakeScratchBackend.new(0u64)
+    let ctx = Fx6aContext.new()
+    ctx.cap = 3u64 * (16u64 << 20u64)
+    let wa = ctx.join()
+    let wb = ctx.join()
+    let wc = ctx.join()
+    let mib: u32 = 1024u32
+
+    // Fill slot 0 of A, reuse in slot 0, take into slot 1.
+    ctx.begin(wa, 0u32)
+    let _ = ctx.texture(mut fake, wa, 0u32, 0u32, mib, mib, false)?
+    for k in 1u32..5u32 {
+        let _ = ctx.texture(mut fake, wa, 0u32, k, mib, mib, true)?
+    }
+    ctx.finish(mut fake, wa, 0u32)
+    ctx.end(wa)
+    assert ctx.allocations == 5u64
+    assert ctx.bytes == 16u64 << 20u64
+
+    ctx.begin(wa, 1u32)
+    let _ = ctx.texture(mut fake, wa, 1u32, 0u32, mib, mib, false)?
+    for k in 1u32..5u32 {
+        let _ = ctx.texture(mut fake, wa, 1u32, k, mib, mib, true)?
+    }
+    ctx.finish(mut fake, wa, 1u32)
+    ctx.end(wa)
+    assert ctx.allocations == 5u64
+    assert ctx.taken == 5u64
+
+    // Mark A slot 1 busy, fill A slot 0, B slot 0 -> cap full; C forces reclaim of A slot 0 (completed).
+    ctx.sent(wa, 1u32)
+    ctx.begin(wa, 0u32)
+    for k in 1u32..5u32 {
+        let _ = ctx.texture(mut fake, wa, 0u32, k, mib, mib, true)?
+    }
+    ctx.finish(mut fake, wa, 0u32)
+    ctx.end(wa)
+    ctx.begin(wb, 0u32)
+    for k in 1u32..5u32 {
+        let _ = ctx.texture(mut fake, wb, 0u32, k, mib, mib, true)?
+    }
+    ctx.finish(mut fake, wb, 0u32)
+    ctx.end(wb)
+    assert ctx.bytes == ctx.cap
+
+    ctx.begin(wc, 0u32)
+    for k in 1u32..5u32 {
+        let _ = ctx.texture(mut fake, wc, 0u32, k, mib, mib, true)?
+    }
+    ctx.finish(mut fake, wc, 0u32)
+    ctx.end(wc)
+    assert ctx.evictions == 1u64
+    assert ctx.windows[wa].frame_bytes[0u64] == 0u64
+
+    // Mark B and C busy -> B slot 1 hits Busy (limit 3), oversized hits Limit (limit 2).
+    ctx.sent(wb, 0u32)
+    ctx.sent(wc, 0u32)
+    ctx.begin(wb, 1u32)
+    let busy_hit = match (try ctx.texture(mut fake, wb, 1u32, 1u32, mib, mib, true)) { .Err(e) => match e { .Busy => true, _ => false }, .Ok(_) => false }
+    assert busy_hit
+    assert ctx.windows[wb].limit == 3u32
+    ctx.count_busy(wb)
+    assert ctx.busy_frames == 1u64
+
+    let limit_hit = match (try ctx.texture(mut fake, wb, 1u32, 2u32, 4u32 * mib, 4u32 * mib, true)) { .Err(e) => match e { .Limit => true, _ => false }, .Ok(_) => false }
+    assert limit_hit
+    assert ctx.windows[wb].limit == 2u32
+    ctx.end(wb)
+
+    // Plain frame ring + idle release + disarm.
+    let _ = ctx.completed(wa, 1u32)
+    ctx.effect_frame(wa)
+    ctx.plain_frame(mut fake, wa)
+    ctx.plain_frame(mut fake, wa)
+    assert ctx.released == 0u64
+    ctx.plain_frame(mut fake, wa)
+    assert ctx.released == 1u64
+
+    // Idle release deferred while busy, fires tag on completion.
+    let _ = ctx.completed(wb, 0u32)
+    ctx.effect_frame(wb)
+    ctx.plain_frame(mut fake, wb)
+    ctx.sent(wb, 0u32)
+    assert ctx.idle_release(mut fake, wb, 99u64)
+    let fired = ctx.completed(wb, 0u32)
+    assert fired == .Some(99u64)
+    assert !ctx.idle_release(mut fake, wb, 99u64)
+    assert ctx.released_idle == 1u64
+
+    // Leave releases everything.
+    let _ = ctx.completed(wc, 0u32)
+    ctx.leave(mut fake, wa)
+    ctx.leave(mut fake, wb)
+    ctx.leave(mut fake, wc)
+    assert ctx.bytes == 0u64
+}
+
+test "fx6a scratch kind mismatch" {
+    let fake = FakeScratchBackend.new(0u64)
+    let ctx = Fx6aContext.new()
+    let w = ctx.join()
+    ctx.begin(w, 0u32)
+    let shade = ctx.texture_of(mut fake, w, 0u32, 4u32, 64u32, 64u32, true, .Target)?
+    let same = ctx.texture_of(mut fake, w, 0u32, 4u32, 64u32, 64u32, true, .Target)?
+    assert shade == same
+    ctx.finish(mut fake, w, 0u32)
+    ctx.end(w)
+
+    ctx.begin(w, 0u32)
+    let blur = ctx.texture(mut fake, w, 0u32, 4u32, 64u32, 64u32, true)?
+    assert blur != shade
+    assert fake.freed.len() == 1u64
+    ctx.finish(mut fake, w, 0u32)
+    ctx.end(w)
+    ctx.leave(mut fake, w)
+    assert ctx.bytes == 0u64
+}
+
+test "effect program table policy" {
+    let fake = FakeProgBackend.new()
+    let t = EffectProgramTable.new()
+
+    let a = t.acquire(mut fake, make_prog_info("one"))?
+    assert t.state(a) == .Some(.Pending)
+    assert t.pipeline(a).is_none()
+    t.drain(mut fake)
+    assert t.state(a) == .Some(.Ready)
+    assert t.pipeline(a).is_some()
+    assert t.changed == 1u32
+
+    let b = t.acquire(mut fake, make_prog_info("one"))?
+    assert a == b
+    assert t.compiles == 1u32
+    t.release(mut fake, a)
+    t.release(mut fake, b)
+    assert t.state(a) == .Some(.Ready)
+
+    // Failure is not cached; stale handle reads None.
+    fake.fail_next = true
+    let bad = t.acquire(mut fake, make_prog_info("bad"))?
+    t.drain(mut fake)
+    let fopt = t.failure(bad)
+    let .Some(fval) = fopt else { assert false; return }
+    assert fval.cause == .Compile
+    assert fval.message == "refused by the fake"
+    t.release(mut fake, bad)
+    assert t.state(bad).is_none()
+    fake.fail_next = false
+
+    // Refused start returns Unavailable.
+    fake.refuse = true
+    let ref_ok = match (try t.acquire(mut fake, make_prog_info("two"))) { .Err(e) => match e { .Unavailable => true, _ => false }, .Ok(_) => false }
+    assert ref_ok
+    fake.refuse = false
+
+    // Prebuilt does not increment compiles (one=1, bad=2, Prebuilt stays 2).
+    let pre = t.acquire(mut fake, make_prog_info("Prebuilt"))?
+    assert pre.generation > 0u32
+    assert t.compiles == 2u32
+    t.release(mut fake, pre)
+
+    t.deinit(mut fake)
+    assert fake.deinits == 1u32
+}
+
+test "effect program table lru eviction" {
+    let fake = FakeProgBackend.new()
+    let t = EffectProgramTable.new()
+    let held: Vec<ProgramHandle> = []
+    for i in 0u64..EFFECT_TABLE_MAX_ENTRIES {
+        let name = "prog_${i}"
+        let h = t.acquire(mut fake, make_prog_info(name))?
+        held.push(h)
+    }
+    let full1 = match (try t.acquire(mut fake, make_prog_info("extra"))) { .Err(e) => match e { .Full => true, _ => false }, .Ok(_) => false }
+    assert full1
+    t.drain(mut fake)
+    let full2 = match (try t.acquire(mut fake, make_prog_info("extra"))) { .Err(e) => match e { .Full => true, _ => false }, .Ok(_) => false }
+    assert full2
+    t.release(mut fake, held[3u64])
+    t.release(mut fake, held[5u64])
+    let touched = t.acquire(mut fake, make_prog_info("prog_5"))?
+    t.release(mut fake, touched)
+    let extra = t.acquire(mut fake, make_prog_info("extra"))?
+    assert extra.slot == held[3u64].slot
+    assert t.state(held[3u64]).is_none()
+    assert fake.released == 1u32
+    t.deinit(mut fake)
+}
+
+test "picture cache resolve jobs and rollback" {
+    let f = FakePicBackend.new()
+    let c = PictureCache.new(1u64 << 30u64)
+    let imgs: [ImageRef; 1] = [make_img(7u64, 64u32, 64u32)]
+    c.resolve(mut f, [make_batch(1u32, 1u32)], imgs)
+    assert c.counters.uploads == 1u64
+    assert c.counters.upload_bytes == 64u64 * 64u64 * 4u64
+    assert c.jobs.len() == 0u64
+    assert c.fresh.len() == 0u64
+    let r0 = c.out[0u64]
+    let slot = match r0 { .Picture { slot: s } => s, _ => { assert false; 0u64 } }
+    assert c.entries[slot].have == 1u32 && c.entries[slot].total == 7u32
+
+    c.resolve(mut f, [make_batch(1u32, 3u32)], imgs)
+    assert c.counters.hits == 1u64
+    assert c.jobs.len() == 2u64
+    assert c.jobs[0u64].src_tex == c.entries[slot].levels[0u64]
+    assert c.jobs[1u64].src_tex == c.entries[slot].levels[1u64]
+    assert c.jobs[1u64].w == 16u32 && c.jobs[1u64].h == 16u32
+    assert c.counters.levels == 2u64
+    assert c.bytes == 64u64 * 64u64 * 4u64 + 32u64 * 32u64 * 4u64 + 16u64 * 16u64 * 4u64
+
+    // Rollback strips newly added GPU-filled levels, keeps level 0.
+    let gen_before = c.entries[slot].gen
+    c.rollback(mut f, true)
+    assert c.out[0u64] == .Failed
+    assert c.entries[slot].have == 1u32
+    assert c.entries[slot].gen != gen_before
+    assert c.counters.rolled_back == 1u64
+    assert c.bytes == 64u64 * 64u64 * 4u64
+    assert f.live.len() == 1u64
+
+    // Re-request regenerates levels.
+    c.resolve(mut f, [make_batch(1u32, 3u32)], imgs)
+    assert c.entries[slot].have == 3u32
+    assert c.counters.uploads == 1u64
+    assert c.counters.levels == 4u64
+    assert c.entries[slot].level(200u32) == c.entries[slot].levels[2u64]
+    c.deinit(mut f)
+    assert f.live.len() == 0u64
+}
+
+test "picture cache budget lru idle and shade" {
+    let f = FakePicBackend.new()
+    let c = PictureCache.new(4096u64)
+    let bad_side = make_img(9u64, 8193u32, 1u32)
+    let null_px = ImageRef { key: 10u64, w: 4u32, h: 4u32, pixels: 0u64, format: 0u32, reserved: 0u32 }
+    let bad_fmt = ImageRef { key: 11u64, w: 4u32, h: 4u32, pixels: 0x1000u64, format: 7u32, reserved: 0u32 }
+    let imgs: [ImageRef; 6] = [bad_side, null_px, bad_fmt, make_img(1u64, 32u32, 32u32), make_img(2u64, 32u32, 32u32), make_img(3u64, 32u32, 32u32)]
+    c.resolve(mut f, [make_batch(1u32, 1u32), make_batch(2u32, 1u32), make_batch(3u32, 1u32), make_batch(4u32, 1u32), make_batch(5u32, 1u32), make_batch(6u32, 1u32)], imgs)
+    assert c.out[0u64] == .Failed && c.out[1u64] == .Failed && c.out[2u64] == .Failed
+    let is_pic = match c.out[3u64] { .Picture { .. } => true, _ => false }
+    assert is_pic
+    assert c.out[4u64] == .Deferred && c.out[5u64] == .Deferred
+
+    // Forget / retain_only / queue_drop.
+    let f2 = FakePicBackend.new()
+    let c2 = PictureCache.new(1u64 << 30u64)
+    let i3: [ImageRef; 3] = [make_img(1u64, 4u32, 4u32), make_img(2u64, 4u32, 4u32), make_img(3u64, 4u32, 4u32)]
+    c2.resolve(mut f2, [make_batch(1u32, 1u32), make_batch(2u32, 1u32), make_batch(3u32, 1u32)], i3)
+    c2.queue_drop([2u64, 99u64])
+    assert c2.count() == 3u64
+    let empty_b: [Batch; 0] = []
+    c2.resolve(mut f2, empty_b, i3)
+    assert c2.count() == 2u64 && c2.counters.dropped == 1u64
+    c2.forget(mut f2, [1u64, 42u64])
+    assert c2.count() == 1u64 && c2.counters.forgotten == 1u64
+    c2.resolve(mut f2, [make_batch(1u32, 1u32), make_batch(2u32, 1u32)], i3)
+    c2.retain_only(mut f2, [3u64])
+    assert c2.count() == 1u64 && c2.lookup_slot(3u64).is_some()
+    c2.deinit(mut f2)
+
+    // Shade pictures resolve after batches at level 0.
+    let f3 = FakePicBackend.new()
+    let c3 = PictureCache.new(32u64 * 32u64 * 4u64)
+    let i4: [ImageRef; 3] = [make_img(1u64, 32u32, 32u32), make_img(2u64, 32u32, 32u32), make_img(3u64, 16u32, 16u32)]
+    c3.resolve_frame(mut f3, [make_batch(1u32, 1u32)], i4, [make_shade(2u32, 3u32)])
+    assert c3.out[1u64] == .Deferred && c3.out[2u64] == .Deferred
+    c3.resolve_frame(mut f3, [make_batch(1u32, 1u32)], i4, [make_shade(2u32, 3u32)])
+    let s1_ok = match c3.out[1u64] { .Picture { .. } => true, _ => false }
+    assert s1_ok && c3.out[2u64] == .Deferred
+    assert c3.counters.deferred >= 3u64 && c3.counters.last_deferred == 1u64
+    c3.deinit(mut f3)
+}
+
+test "picture cache preserves ready picture when later batch exhausts mip budget and tracks counters" {
+    let f = FakePicBackend.new()
+    // Budget allows uploading one 32x32 RGBA image (4096 bytes) per frame.
+    let c = PictureCache.new(4096u64)
+    let imgs: [ImageRef; 1] = [make_img(77u64, 32u32, 32u32)]
+    // Batch 1 uploads base level (exhausting 4096B budget); Batch 2 requests 4 mip levels in same frame.
+    c.resolve(mut f, [make_batch(1u32, 1u32), make_batch(1u32, 4u32)], imgs)
+    let is_pic = match c.out[0u64] { .Picture { .. } => true, _ => false }
+    assert is_pic
+    assert c.counters.deferred == 1u64
+    assert c.counters.last_deferred == 1u64
+
+    // Mismatched dimensions on same key must fail and increment counters.failed.
+    let bad_dim: [ImageRef; 1] = [make_img(77u64, 16u32, 16u32)]
+    c.resolve(mut f, [make_batch(1u32, 1u32)], bad_dim)
+    assert c.out[0u64] == .Failed
+    assert c.counters.failed == 1u64
+    assert c.counters.last_deferred == 0u64
+
+    // Mip allocation OOM keeps base picture valid and increments counters.failed.
+    f.fail_level = true
+    c.resolve(mut f, [make_batch(1u32, 4u32)], imgs)
+    let still_pic = match c.out[0u64] { .Picture { .. } => true, _ => false }
+    assert still_pic
+    assert c.counters.failed == 2u64
+    c.deinit(mut f)
+}

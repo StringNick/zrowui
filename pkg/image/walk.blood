@@ -1,0 +1,404 @@
+// Container completeness walkers and metadata locators (EXIF & WebP ICCP).
+// Zero allocation, strictly bounded. Replaces zrowui's walk.zig and trims webp_container.zig
+// down to the tiny read-only RIFF/VP8X walk needed because Blood's pkg/image is already memory-safe.
+namespace zrowui_image
+
+priv const WEBP_FLAG_ANIMATION: u8 = 0x02u8
+priv const WEBP_FLAG_ICC: u8 = 0x20u8
+priv const WEBP_VP8X_SIZE: u64 = 10u64
+priv const WEBP_ANMF_HEADER: u64 = 16u64
+
+/// Returns true when `b` reaches the structural end announced by its container format.
+/// Prevents truncated inputs from being decoded as partial pictures.
+pub fn walk_complete(f: Format, b: [u8]) -> bool {
+    match f {
+        .Png => walk_png_complete(b),
+        .Jpeg => walk_jpeg_complete(b),
+        .Gif => walk_gif_complete(b),
+        .Bmp => walk_bmp_complete(b),
+        .Webp => webp_complete(b),
+        .Heic | .Avif => walk_iso_complete(b),
+        .Tiff | .Pdf | .Ico | .Jpeg2000 => false,
+    }
+}
+
+priv fn walk_png_complete(b: [u8]) -> bool {
+    let blen = b.len()
+    let i: u64 = 8u64
+    while i <= blen && blen - i >= 12u64 {
+        let len = std.bytes.load_u32_be(b, i).to_u64()
+        if len > blen - i - 12u64 { return false }
+        if std.bytes.eq(b[i + 4u64..i + 8u64], b"IEND") { return true }
+        i += 12u64 + len
+    }
+    false
+}
+
+priv fn walk_jpeg_complete(b: [u8]) -> bool {
+    let blen = b.len()
+    let i: u64 = 2u64
+    while i <= blen && blen - i >= 2u64 {
+        if b[i] != 0xffu8 { return false }
+        let m = b[i + 1u64]
+        if m == 0xffu8 {
+            i += 1u64
+            continue
+        }
+        if m == 0xd9u8 { return true }
+        if m == 0x01u8 || (m >= 0xd0u8 && m <= 0xd8u8) {
+            i += 2u64
+            continue
+        }
+        if blen - i < 4u64 { return false }
+        let seg = std.bytes.load_u16_be(b, i + 2u64).to_u64()
+        if seg < 2u64 || seg > blen - i - 2u64 { return false }
+        i += 2u64 + seg
+        if m != 0xdau8 { continue }
+        // Entropy-coded scan: skip stuffed 0xff 0x00 and restart markers 0xff 0xd0..0xd7.
+        let found = false
+        while i + 1u64 < blen {
+            if b[i] != 0xffu8 {
+                i += 1u64
+                continue
+            }
+            let next = b[i + 1u64]
+            if next == 0x00u8 || (next >= 0xd0u8 && next <= 0xd7u8) {
+                i += 2u64
+                continue
+            }
+            found = true
+            break
+        }
+        if !found { return false }
+    }
+    false
+}
+
+priv fn walk_gif_subblocks(b: [u8], mut i: u64) -> bool {
+    let blen = b.len()
+    while i < blen {
+        let len = b[i].to_u64()
+        i += 1u64
+        if len == 0u64 { return true }
+        if len > blen - i { return false }
+        i += len
+    }
+    false
+}
+
+priv fn walk_gif_complete(b: [u8]) -> bool {
+    let blen = b.len()
+    if blen < 13u64 { return false }
+    let i: u64 = 13u64
+    if (b[10] & 0x80u8) != 0u8 {
+        let gct = 3u64 << ((b[10] & 7u8).to_u64() + 1u64)
+        if gct > blen - i { return false }
+        i += gct
+    }
+    let has_frame = false
+    while i < blen {
+        let block = b[i]
+        i += 1u64
+        if block == 0x3bu8 { return has_frame }
+        if block == 0x21u8 {
+            if i >= blen { return false }
+            i += 1u64
+            if !walk_gif_subblocks(b, mut i) { return false }
+        } else if block == 0x2cu8 {
+            if blen - i < 9u64 { return false }
+            let flags = b[i + 8u64]
+            i += 9u64
+            if (flags & 0x80u8) != 0u8 {
+                let lct = 3u64 << ((flags & 7u8).to_u64() + 1u64)
+                if lct > blen - i { return false }
+                i += lct
+            }
+            if i >= blen { return false }
+            i += 1u64 // LZW minimum code size
+            if !walk_gif_subblocks(b, mut i) { return false }
+            has_frame = true
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+priv fn walk_bmp_complete(b: [u8]) -> bool {
+    let blen = b.len()
+    if blen < 30u64 { return false }
+    let off = std.bytes.load_u32_le(b, 10u64).to_u64()
+    let dib = std.bytes.load_u32_le(b, 14u64)
+    if dib < 40u32 { return blen >= off }
+    if blen < 34u64 { return false }
+    let w_raw = std.bytes.load_u32_le(b, 18u64)
+    let h_raw = std.bytes.load_u32_le(b, 22u64)
+    let bpp = std.bytes.load_u16_le(b, 28u64).to_u64()
+    let comp = std.bytes.load_u32_le(b, 30u64)
+    if comp != 0u32 && comp != 3u32 { return blen >= off }
+    if w_raw == 0u32 || w_raw > 0x7fffffffu32 || h_raw == 0u32 || h_raw == 0x80000000u32 || bpp == 0u64 {
+        return false
+    }
+    let h_abs = if h_raw > 0x7fffffffu32 {
+        (0u32.wrapping_sub(h_raw)).to_u64()
+    } else {
+        h_raw.to_u64()
+    }
+    let stride = ((w_raw.to_u64() * bpp + 31u64) / 32u64) * 4u64
+    let rows = checked_mul(stride, h_abs) catch {
+        ImageError.TooLarge => return false,
+        ImageError.Malformed | ImageError.Unsupported | ImageError.Limit | ImageError.Canceled | ImageError.OutOfMemory | ImageError.Stale | ImageError.Encrypted => return false,
+    }
+    let end = checked_add(off, rows) catch {
+        ImageError.TooLarge => return false,
+        ImageError.Malformed | ImageError.Unsupported | ImageError.Limit | ImageError.Canceled | ImageError.OutOfMemory | ImageError.Stale | ImageError.Encrypted => return false,
+    }
+    blen >= end
+}
+
+priv fn walk_iso_complete(b: [u8]) -> bool {
+    let blen = b.len()
+    let i: u64 = 0u64
+    let has_meta = false
+    while i <= blen && blen - i >= 8u64 {
+        let size = std.bytes.load_u32_be(b, i).to_u64()
+        let hdr: u64 = 8u64
+        if size == 1u64 {
+            if blen - i < 16u64 { break }
+            size = std.bytes.load_u64_be(b, i + 8u64)
+            hdr = 16u64
+        } else if size == 0u64 {
+            size = blen - i
+        }
+        if size < hdr { break }
+        let fits = size <= blen - i
+        let typ = b[i + 4u64..i + 8u64]
+        let is_meta = std.bytes.eq(typ, b"meta")
+        let is_mdat = std.bytes.eq(typ, b"mdat")
+        if (is_meta || is_mdat) && !fits { return false }
+        if is_meta { has_meta = true }
+        if !fits { break }
+        i += size
+    }
+    has_meta
+}
+
+// ---- Minimal read-only WebP RIFF/VP8X walker (no libwebp memory model) ----
+
+@derive(Copy)
+priv struct WebpChunk {
+    tag_at: u64
+    body_at: u64
+    body_len: u64
+    next: u64
+}
+
+priv fn webp_riff_end(b: [u8]) -> Option<u64> {
+    let blen = b.len()
+    if blen < 20u64 || !std.bytes.eq(b[0u64..4u64], b"RIFF") || !std.bytes.eq(b[8u64..12u64], b"WEBP") {
+        return .None
+    }
+    let size = std.bytes.load_u32_le(b, 4u64).to_u64()
+    if size < 12u64 || size > blen - 8u64 { return .None }
+    .Some(size + 8u64)
+}
+
+priv fn webp_chunk_at(b: [u8], i: u64, end: u64) -> Option<WebpChunk> {
+    if i > end || end - i < 8u64 { return .None }
+    let size = std.bytes.load_u32_le(b, i + 4u64).to_u64()
+    if size > end - i - 8u64 { return .None }
+    let body_at = i + 8u64
+    let body_end = body_at + size
+    let padded = size & 1u64
+    let next = if body_end + padded <= end { body_end + padded } else { end }
+    .Some(WebpChunk { tag_at: i, body_at, body_len: size, next })
+}
+
+priv fn webp_tag_eq(b: [u8], c: WebpChunk, tag: [u8]) -> bool {
+    std.bytes.eq(b[c.tag_at..c.tag_at + 4u64], tag)
+}
+
+priv fn webp_is_image(b: [u8], c: WebpChunk) -> bool {
+    webp_tag_eq(b, c, b"VP8 ") || webp_tag_eq(b, c, b"VP8L")
+}
+
+priv fn webp_bitstream_size(b: [u8], c: WebpChunk) -> (u32, u32) fails { ImageError } {
+    let at = c.body_at
+    let dlen = c.body_len
+    if webp_tag_eq(b, c, b"VP8 ") {
+        if dlen < 10u64 { fail .Malformed }
+        let bits = std.bytes.load_u24_le(b, at)
+        if (bits & 1u32) != 0u32 || ((bits >> 1u32) & 7u32) > 3u32
+            || ((bits >> 4u32) & 1u32) == 0u32 || (bits >> 5u32).to_u64() >= dlen
+        {
+            fail .Malformed
+        }
+        if b[at + 3u64] != 0x9du8 || b[at + 4u64] != 0x01u8 || b[at + 5u64] != 0x2au8 {
+            fail .Malformed
+        }
+        let w = std.bytes.load_u16_le(b, at + 6u64).to_u32() & 0x3fffu32
+        let h = std.bytes.load_u16_le(b, at + 8u64).to_u32() & 0x3fffu32
+        if w == 0u32 || h == 0u32 { fail .Malformed }
+        return (w, h)
+    }
+    if dlen < 5u64 || b[at] != 0x2fu8 { fail .Malformed }
+    let v = std.bytes.load_u32_le(b, at + 1u64)
+    if (v >> 29u32) != 0u32 { fail .Malformed }
+    ((v & 0x3fffu32) + 1u32, ((v >> 14u32) & 0x3fffu32) + 1u32)
+}
+
+/// Validates a WebP container and returns its canvas dimensions (work = 0; pkg/image decodes directly).
+pub fn webp_probe_header(b: [u8]) -> Header fails { ImageError } {
+    let .Some(end) = webp_riff_end(b) else { fail .Malformed }
+    let .Some(first) = webp_chunk_at(b, 12u64, end) else { fail .Malformed }
+    if webp_is_image(b, first) {
+        let (w, h) = webp_bitstream_size(b, first)?
+        return Header { width: w, height: h, work: 0u64 }
+    }
+    if !webp_tag_eq(b, first, b"VP8X") || first.body_len != WEBP_VP8X_SIZE { fail .Malformed }
+    let cw = std.bytes.load_u24_le(b, first.body_at + 4u64) + 1u32
+    let ch = std.bytes.load_u24_le(b, first.body_at + 7u64) + 1u32
+    if cw > MAX_SIDE || ch > MAX_SIDE { fail .TooLarge }
+    let animated = (b[first.body_at] & WEBP_FLAG_ANIMATION) != 0u8
+    let saw_anim = false
+    let i = first.next
+    while webp_chunk_at(b, i, end) is .Some(c) {
+        i = c.next
+        if animated {
+            if webp_tag_eq(b, c, b"ANIM") {
+                if c.body_len < 6u64 { fail .Malformed }
+                saw_anim = true
+            } else if webp_tag_eq(b, c, b"ANMF") {
+                if !saw_anim || c.body_len < WEBP_ANMF_HEADER + 8u64 { fail .Malformed }
+                let x = std.bytes.load_u24_le(b, c.body_at) * 2u32
+                let y = std.bytes.load_u24_le(b, c.body_at + 3u64) * 2u32
+                let fw = std.bytes.load_u24_le(b, c.body_at + 6u64) + 1u32
+                let fh = std.bytes.load_u24_le(b, c.body_at + 9u64) + 1u32
+                if x.to_u64() + fw.to_u64() > cw.to_u64() || y.to_u64() + fh.to_u64() > ch.to_u64() {
+                    fail .Malformed
+                }
+                let fend = c.body_at + c.body_len
+                let .Some(fc) = webp_chunk_at(b, c.body_at + WEBP_ANMF_HEADER, fend) else { fail .Malformed }
+                if webp_tag_eq(b, fc, b"ALPH") {
+                    if fc.body_len < 1u64 || (b[fc.body_at] & 3u8) > 1u8 { fail .Malformed }
+                    let .Some(next_fc) = webp_chunk_at(b, fc.next, fend) else { fail .Malformed }
+                    if !webp_tag_eq(b, next_fc, b"VP8 ") { fail .Malformed }
+                    let (bw, bh) = webp_bitstream_size(b, next_fc)?
+                    if bw != fw || bh != fh { fail .Malformed }
+                } else if webp_is_image(b, fc) {
+                    let (bw, bh) = webp_bitstream_size(b, fc)?
+                    if bw != fw || bh != fh { fail .Malformed }
+                } else {
+                    fail .Malformed
+                }
+                return Header { width: cw, height: ch, work: 0u64 }
+            } else if webp_is_image(b, c) || webp_tag_eq(b, c, b"ALPH") {
+                fail .Malformed
+            }
+        } else {
+            if webp_tag_eq(b, c, b"ALPH") {
+                if c.body_len < 1u64 || (b[c.body_at] & 3u8) > 1u8 { fail .Malformed }
+            } else if webp_is_image(b, c) {
+                let (bw, bh) = webp_bitstream_size(b, c)?
+                if bw != cw || bh != ch { fail .Malformed }
+                return Header { width: cw, height: ch, work: 0u64 }
+            } else if webp_tag_eq(b, c, b"ANMF") {
+                fail .Malformed
+            }
+        }
+    }
+    fail .Malformed
+}
+
+pub fn webp_complete(b: [u8]) -> bool {
+    let _ = webp_probe_header(b) catch {
+        ImageError.Malformed | ImageError.TooLarge | ImageError.Unsupported | ImageError.Limit | ImageError.Canceled | ImageError.OutOfMemory | ImageError.Stale | ImageError.Encrypted => return false,
+    }
+    true
+}
+
+/// Returns the byte span of an extended WebP's first `EXIF` chunk (stripping optional `Exif\0\0`).
+pub fn webp_exif_span(b: [u8]) -> Option<ByteSpan> {
+    let .Some(end) = webp_riff_end(b) else { return .None }
+    let .Some(first) = webp_chunk_at(b, 12u64, end) else { return .None }
+    if !webp_tag_eq(b, first, b"VP8X") { return .None }
+    let i = first.next
+    while webp_chunk_at(b, i, end) is .Some(c) {
+        i = c.next
+        if webp_tag_eq(b, c, b"EXIF") {
+            if c.body_len >= 6u64 && std.bytes.eq(b[c.body_at..c.body_at + 6u64], b"Exif\x00\x00") {
+                return .Some(ByteSpan { start: c.body_at + 6u64, len: c.body_len - 6u64 })
+            }
+            return .Some(ByteSpan { start: c.body_at, len: c.body_len })
+        }
+    }
+    .None
+}
+
+/// Returns the byte span of an extended WebP's first `ICCP` chunk before the image/first frame,
+/// gated on the VP8X ICC flag (matching ImageIO's rule).
+pub fn webp_iccp_span(b: [u8]) -> Option<ByteSpan> {
+    let .Some(end) = webp_riff_end(b) else { return .None }
+    let .Some(first) = webp_chunk_at(b, 12u64, end) else { return .None }
+    if !webp_tag_eq(b, first, b"VP8X") || first.body_len != WEBP_VP8X_SIZE { return .None }
+    if (b[first.body_at] & WEBP_FLAG_ICC) == 0u8 { return .None }
+    let i = first.next
+    while webp_chunk_at(b, i, end) is .Some(c) {
+        i = c.next
+        if webp_tag_eq(b, c, b"ICCP") {
+            return .Some(ByteSpan { start: c.body_at, len: c.body_len })
+        }
+        if webp_is_image(b, c) || webp_tag_eq(b, c, b"ANMF") {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Locates the TIFF EXIF block (without JPEG's `Exif\0\0` prefix) inside `b`.
+pub fn walk_exif_span(f: Format, b: [u8]) -> Option<ByteSpan> {
+    let blen = b.len()
+    match f {
+        .Png => {
+            let i: u64 = 8u64
+            while i <= blen && blen - i >= 12u64 {
+                let len = std.bytes.load_u32_be(b, i).to_u64()
+                if len > blen - i - 12u64 { return .None }
+                let typ = b[i + 4u64..i + 8u64]
+                if std.bytes.eq(typ, b"eXIf") {
+                    return .Some(ByteSpan { start: i + 8u64, len })
+                }
+                if std.bytes.eq(typ, b"IEND") { return .None }
+                i += 12u64 + len
+            }
+            .None
+        },
+        .Jpeg => {
+            let i: u64 = 2u64
+            while i <= blen && blen - i >= 4u64 {
+                if b[i] != 0xffu8 { return .None }
+                let m = b[i + 1u64]
+                if m == 0xffu8 {
+                    i += 1u64
+                    continue
+                }
+                if m == 0xdau8 || m == 0xd9u8 { return .None }
+                if m == 0x01u8 || (m >= 0xd0u8 && m <= 0xd8u8) {
+                    i += 2u64
+                    continue
+                }
+                let seg = std.bytes.load_u16_be(b, i + 2u64).to_u64()
+                if seg < 2u64 || seg > blen - i - 2u64 { return .None }
+                let body_start = i + 4u64
+                let body_len = seg - 2u64
+                if m == 0xe1u8 && body_len >= 6u64 && std.bytes.eq(b[body_start..body_start + 6u64], b"Exif\x00\x00") {
+                    return .Some(ByteSpan { start: body_start + 6u64, len: body_len - 6u64 })
+                }
+                i += 2u64 + seg
+            }
+            .None
+        },
+        .Webp => webp_exif_span(b),
+        _ => .None,
+    }
+}

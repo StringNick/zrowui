@@ -1,0 +1,217 @@
+// Regression tests for Chunk 11 audit fixes across pkg/terminal.
+namespace zrowui_terminal
+
+test "regression: OSC 52 selector and Kitty OSC 5522 kitty_id command injection blocked under Deny and Allow" {
+    assert(!is_valid_osc52_selector("c\x03\x15id\r"))
+    assert(!is_valid_osc52_selector("ccccccccc")) // > 8 bytes
+    assert(is_valid_osc52_selector("cp012345"))
+    assert(is_valid_osc52_selector(""))
+    assert(!is_valid_kitty_id("a\x03\rid"))
+    assert(!is_valid_kitty_id("a\x1b[31m"))
+    assert(is_valid_kitty_id("ok_id-1.2+3"))
+    assert(make_osc52_refusal("c\x03\r", "\x07").len() == 0u64)
+    assert(make_kitty_refusal("bad\r\n", "\x1b\\").len() == 0u64)
+    assert(make_osc52_refusal("c", "bad").len() == 0u64)
+
+    let entry = TerminalEntry.new(TerminalSpec { cols: 40u32, rows: 10u32, cell_width_px: 8u32, cell_height_px: 16u32, scrollback_bytes: 65536u32 })
+    entry.pty = .Some(IoSession.new(0u32, 0u32, -1i32))
+    // Default policy is .Deny: neither malicious nor valid OSC 52/5522 may queue replies into PTY stdin.
+    assert(entry.policy.clipboard_read == .Deny)
+    entry.feed_str("\x1b]52;\x03\x15id > /tmp/pwn\r;?\x07")
+    entry.feed_str("\x1b]52;c;?\x07")
+    entry.feed_str("\x1b]5522;type=read:id=bad\x03\r;text/plain\x1b\\")
+    if entry.pty is .Some(s) {
+        assert(s.outbound.count == 0u64)
+    }
+    assert(entry.clip.pending_count() == 0u64)
+
+    // Under .Allow, malicious selector / kitty_id are still dropped silently.
+    entry.policy.clipboard_read = .Allow
+    entry.feed_str("\x1b]52;\x03\x15id > /tmp/pwn\r;?\x07")
+    entry.feed_str("\x1b]52;evil;?\x07")
+    entry.feed_str("\x1b]5522;type=read:id=bad!@#;text/plain\x1b\\")
+    if entry.pty is .Some(s) {
+        assert(s.outbound.count == 0u64)
+    }
+    assert(entry.clip.pending_count() == 0u64)
+    // Direct enqueue rejects control chars in kitty_id and selector.
+    assert(entry.clip.enqueue_osc52(mut entry.events, "c\x03", false, "\x07").is_none())
+    assert(entry.clip.enqueue_kitty(mut entry.events, false, false, "bad\x03\r", ["text/plain"], "\x1b\\").is_none())
+    // Even if pkg/vt strips C0 controls inside OSC 5522 metadata, no unsafe byte may enter a slot or refusal.
+    entry.feed_str("\x1b]5522;type=read:id=bad\x03\r;text/plain\x1b\\")
+    if entry.pty is .Some(s) {
+        assert(s.outbound.count == 0u64)
+    }
+    for i in 0u64..entry.clip.slots.len() {
+        if entry.clip.slots[i].state == .Pending {
+            assert(is_valid_kitty_id(entry.clip.slots[i].kitty_id))
+        }
+    }
+
+    // OscScanner ignores OSC 52 embedded inside DCS (ESC P) and APC (ESC _) strings.
+    let sc = OscScanner.new()
+    let side: Vec<SideEvent> = []
+    sc.scan(std.bytes.of_str("\x1bP\x1b]52;c;aGk=\x07\x1b\\\x1b_\x1b]52;c;aGk=\x07\x1b\\").view_of(), mut side)
+    assert(side.len() == 0u64)
+}
+
+test "regression: pty_write_nonblock returns Again on EAGAIN and preserves IoSession queue" {
+    provide { pty.PtySys, std.os.Libc } {
+        let args: [str; 2] = ["-c", "stty -echo raw; printf R; exec sleep 10"]
+        let spec = prepare_launch("/bin/sh", args, "", [], "/bin/sh")?
+        let p = spawn_pty(spec, PtySize { cols: 80u32, rows: 24u32, width_px: 640u32, height_px: 384u32 })?
+        // Wait until the child is definitely in raw mode and sleeping.
+        let rbuf = std.bytes.Bytes.with_capacity(64u64)
+        let _ = pty_read_within(mut p, mut rbuf, 2000i64)
+        let pool = PtyPool.new()
+        let (pty_id, pid, raw_fd) = pool.insert(move p)
+        let s = IoSession.new(pty_id, pid, raw_fd)
+        // Push 256 KiB of non-NUL bytes to overflow the macOS/POSIX PTY kernel buffer.
+        let big: Vec<u8> = Vec.with_capacity(262144u64)
+        for _ in 0u64..262144u64 {
+            big.push(0x41u8)
+        }
+        let pushed_ok = (try s.outbound.push(big.view_of())).is_ok()
+        assert(pushed_ok)
+        let status = s.flush_pending(mut pool)
+        // Backpressure MUST return .Blocked (not .Failed) and preserve queued bytes.
+        assert(status == .Blocked)
+        assert(s.outbound.used > 0u64 && s.outbound.count > 0u64)
+        s.kill_and_close_now(mut pool)
+        PtyPool.destroy(move pool)
+    }
+}
+
+test "regression: multi-view dirty preservation and selection-only rebuild" {
+    let host = zrowui_ext.FakeHost.new(77u64, 1u64)
+    let entry = TerminalEntry.new(TerminalSpec { cols: 20u32, rows: 4u32, cell_width_px: 8u32, cell_height_px: 16u32, scrollback_bytes: 4096u32 })
+    let v1 = View.new(1u64, TermHandle { id: 0u32, generation: 1u32 }, Theme.default_dark(), TermGrid { cols: 20u32, rows: 4u32 })
+    let v2 = View.new(2u64, TermHandle { id: 0u32, generation: 1u32 }, Theme.default_dark(), TermGrid { cols: 20u32, rows: 4u32 })
+    v1.has_geometry = true
+    v2.has_geometry = true
+    let tok1 = host.attach_with_options(1u64, host.handle(), zrowui_ext.AttachmentNode { index: 1u32, generation: 1u32 }, 1u64, false)?
+    let tok2 = host.attach_with_options(1u64, host.handle(), zrowui_ext.AttachmentNode { index: 2u32, generation: 1u32 }, 2u64, false)?
+    let vp = zrowui_ext.Viewport {
+        window_id: 0u64,
+        size: zrowui_ext.Point { x: 160.0f32, y: 64.0f32 },
+        visible: zrowui_ext.Rect { x: 0.0f32, y: 0.0f32, w: 160.0f32, h: 64.0f32 },
+        scale: 1.0f32,
+        geometry_generation: 0u64,
+    }
+
+    entry.feed_str("alpha")
+    let sc1 = host.open_scope(1u64, tok1, .Paint)?
+    let _ = v1.paint(mut entry, vp, mut host.sink, host.surface_state, 1u64, sc1, mut host.quota, 0u64)?
+    host.close_scope(1u64)
+    let sc2 = host.open_scope(1u64, tok2, .Paint)?
+    let _ = v2.paint(mut entry, vp, mut host.sink, host.surface_state, 1u64, sc2, mut host.quota, 0u64)?
+    host.close_scope(1u64)
+    let r2_before = v2.rows_rebuilt
+
+    // Feed new text: v1 paints & clears vt.Terminal dirty, then v2 must STILL rebuild.
+    entry.feed_str("\r\nbeta")
+    let sc3 = host.open_scope(1u64, tok1, .Paint)?
+    let _ = v1.paint(mut entry, vp, mut host.sink, host.surface_state, 1u64, sc3, mut host.quota, 0u64)?
+    host.close_scope(1u64)
+    let sc4 = host.open_scope(1u64, tok2, .Paint)?
+    let _ = v2.paint(mut entry, vp, mut host.sink, host.surface_state, 1u64, sc4, mut host.quota, 0u64)?
+    host.close_scope(1u64)
+    assert(v2.rows_rebuilt > r2_before)
+
+    // Selection-only change without dirtying VT cells must rebuild the selected row.
+    let r1_before = v1.rows_rebuilt
+    entry.vt.term.set_selection(vt.Selection {
+        anchor: vt.AbsPoint.new(0u64, 0u64),
+        focus: vt.AbsPoint.new(0u64, 3u64),
+        kind: .Char,
+    })
+    let sc5 = host.open_scope(1u64, tok1, .Paint)?
+    let _ = v1.paint(mut entry, vp, mut host.sink, host.surface_state, 1u64, sc5, mut host.quota, 0u64)?
+    host.close_scope(1u64)
+    assert(v1.rows_rebuilt > r1_before)
+    assert(v1.rows[0].has_selection)
+}
+
+test "regression: IME preedit intercepts Enter/Backspace, Kitty commit uses mapped char, Windows VK map, wheel NaN clamp, requests slot safety" {
+    provide { pty.PtySys, std.os.Libc } {
+        let pool = PtyPool.new()
+        let entry = TerminalEntry.new(TerminalSpec { cols: 40u32, rows: 10u32, cell_width_px: 8u32, cell_height_px: 16u32, scrollback_bytes: 4096u32 })
+        let v = View.new(1u64, TermHandle { id: 0u32, generation: 1u32 }, Theme.default_dark(), TermGrid { cols: 40u32, rows: 10u32 })
+        v.has_geometry = true
+        let rect = zrowui_ext.Rect { x: 0.0f32, y: 0.0f32, w: 8.0f32, h: 16.0f32 }
+        let _ = ime_handle(mut v.preedit, .Mark(std.bytes.of_str("ni"), zrowui_ext.TextRange { loc: 2u32, len: 0u32 }, .None), .Some(rect))
+        assert(v.preedit.is_active())
+        let enter_code = if std.os.target() is .MacOs { 0x24u32 } else { 28u32 }
+        let kr = handle_key_event(mut v, mut entry, mut pool, zrowui_ext.KeyEvent {
+            code: enter_code, modifiers: 0u32, text: [], plain: [], key: [],
+            timestamp_ns: 100u64, repeat: false, up: false, after_ime: false, equivalent: false,
+        }, 100u64)
+        assert(kr == .Ime)
+
+        // Kitty commit_pending_ime sends layout-translated codepoint 'a' (97), not physical 'q' (113).
+        entry.feed_str("\x1b[>1u")
+        let pend = PendingKey {
+            code: 0u32,
+            mapping: KeyMapping { key: .Char(113u32), unshifted: 113u32 },
+            mods: MOD_CTRL,
+            repeat: false,
+        }
+        assert(commit_pending_ime(mut v, mut entry, mut pool, std.bytes.of_str("a").view_of(), .Some(pend), 200u64))
+        let kevs = read_all_events(mut entry.events)
+        assert(kevs.len() == 1u64)
+        let (_, _, kp) = kevs[0]
+        assert(std.text.from_utf8_lossy(kp.view_of()) == "\x1b[97;5u")
+
+        // Windows VK mapping sanity.
+        assert(key_mapping_windows(0x41u32) is .Some(KeyMapping { key: .Char(97u32), unshifted: 97u32 }))
+        assert(key_mapping_windows(0x0du32) is .Some(KeyMapping { key: .Enter, unshifted: 0x0du32 }))
+        assert(key_mapping_windows(0x26u32) is .Some(KeyMapping { key: .Up, unshifted: 0u32 }))
+
+        // Wheel NaN does not poison accumulator, huge delta is clamped.
+        let nan_ev = zrowui_ext.ScrollEvent {
+            local: zrowui_ext.Point { x: -10.0f32, y: -5.0f32 },
+            window_point: zrowui_ext.Point { x: -10.0f32, y: -5.0f32 },
+            delta: zrowui_ext.Point { x: 0.0f32, y: std.f32.NAN },
+            modifiers: 0u32,
+            timestamp_ns: 300u64,
+            precise: true,
+        }
+        let _ = handle_wheel(mut v, mut entry, mut pool, nan_ev, 300u64)
+        assert(v.ptr.scrolled.is_finite())
+
+        // Short reply buffer in req_chunk / req_read_events refuses cleanly without leaking registry slot.
+        let host = zrowui_ext.FakeHost.new(88u64, 1u64)
+        let ch = host.handle()
+        let ext = TerminalExt.new()
+        let reply = zrowui_ext.RequestReply.new()
+        let cr = make_u32_buf(SZ_CREATE)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), 0u64, PROTOCOL_VERSION)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), 4u64, CMD_CREATE)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), 8u64, 20u32)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), 12u64, 4u32)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), 16u64, 8u32)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), 20u64, 16u32)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), 24u64, 4096u32)
+        ext.request(mut host, 1u64, ch, cr.view_of(), mut reply)
+        assert(reply.kind == .Succeeded)
+        let id = zrowui_ext.read_u32_le(reply.bytes.view_of(), OFF_CREATE_REPLY_ID)
+        let gen = zrowui_ext.read_u32_le(reply.bytes.view_of(), OFF_CREATE_REPLY_GEN)
+        let tx = make_u32_buf(SZ_CHUNK)
+        zrowui_ext.write_u32_le(mut tx.slice_mut(0u64, tx.len()), 0u64, PROTOCOL_VERSION)
+        zrowui_ext.write_u32_le(mut tx.slice_mut(0u64, tx.len()), 4u64, CMD_TEXT)
+        zrowui_ext.write_u32_le(mut tx.slice_mut(0u64, tx.len()), OFF_HANDLE_ID, id)
+        zrowui_ext.write_u32_le(mut tx.slice_mut(0u64, tx.len()), OFF_HANDLE_GEN, gen)
+        zrowui_ext.write_u32_le(mut tx.slice_mut(0u64, tx.len()), OFF_CHUNK_OFFSET, 0u32)
+        zrowui_ext.write_u32_le(mut tx.slice_mut(0u64, tx.len()), OFF_CHUNK_MAX_BYTES, MAX_CHUNK_BYTES)
+        reply.bytes.clear()
+        for _ in 0u64..SZ_REPLY_HEADER {
+            reply.bytes.push(0u8)
+        }
+        ext.request(mut host, 1u64, ch, tx.view_of(), mut reply)
+        assert(reply.kind == .Refused)
+        assert(ext.registry.slots[id.to_u64()].entry.is_some())
+
+        TerminalExt.deinit(move ext)
+        PtyPool.destroy(move pool)
+    }
+}

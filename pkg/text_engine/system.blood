@@ -1,0 +1,507 @@
+// System font provider (fontconfig by dlopen in C bridge + optional AppFonts overlay).
+namespace zrowui_text_engine
+
+pub const SYS_APP_BIT: u32 = 1u32 << 31
+priv const SYS_MAX_CACHED: u64 = 512
+
+@derive(Copy, Eq, Show)
+pub enum SystemStatus {
+    Ready
+    MissingLib
+    MissingSymbol
+    ConfigFailed
+}
+
+@derive(Eq)
+pub struct DesktopFontSettings {
+    pub epoch: u32
+    pub ui: str
+    pub monospace: str
+    pub ui_size: f32
+}
+
+pub fn DesktopFontSettings.default() -> DesktopFontSettings {
+    DesktopFontSettings { epoch: 0, ui: "", monospace: "", ui_size: 0.0 }
+}
+
+pub fn desktop_family_name(s: str) -> str {
+    if s.len() > MAX_FAMILY_BYTES.to_u64() {
+        return ""
+    }
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0 {
+            return ""
+        }
+    }
+    s.clone()
+}
+
+pub fn outline_format(fmt: str) -> bool {
+    fmt == "TrueType" || fmt == "CFF"
+}
+
+/// Normalizes POSIX locales and BCP 47 tags (`ja_JP.UTF-8` -> `ja-jp`, `sr_RS@latin` -> `sr-rs`).
+pub fn normalize_language(l: str) -> str {
+    let end = l.len()
+    for i in 0u64..l.len() {
+        let c = l.byte(i)
+        if c == 0x2E || c == 0x40 { // '.' or '@'
+            end = i
+            break
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0u64..end {
+        let c = l.byte(i)
+        out.push_byte(if c == 0x5F { 0x2D } else { ascii_lower(c) })
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+@derive(Copy, Eq)
+priv struct HeldBytes {
+    pub ptr_raw: u64
+    pub len: u32
+    pub mapped: bool
+}
+
+priv struct SysFace {
+    pub path: str
+    pub index: u32
+    pub weight: u16
+    pub italic: bool
+    pub variable: bool
+    pub charset_h: u64
+    pub held: Option<HeldBytes>
+    pub unreadable: bool
+}
+
+pub struct SystemFonts {
+    priv fc_h: u64
+    priv fc_ok: bool
+    pub status: SystemStatus
+    priv cfg_h: u64
+    priv config_file: Option<str>
+    priv language: Option<str>
+    pub app: Option<AppFonts>
+    priv app_generation: u64
+    priv app_consumer: Option<u8>
+    priv faces: Vec<SysFace>
+    priv face_keys: Map<str, u32>
+    priv sorts: Map<u64, Vec<u32>>
+    priv families: Map<str, Option<u32>>
+    priv retired: Vec<HeldBytes>
+    pub gen: u64
+    pub loads: u32
+    pub fail_loads: u32
+    pub checks: u32
+    pub stale_checks: u32
+    pub desktop: DesktopFontSettings
+}
+
+pub fn SystemFonts.new(soname: str, config_file: Option<str>, language: Option<str>) -> SystemFonts needs { HbC } {
+    let fc_h: u64 = 0
+    let rc = HbC.fc_open(std.bytes.of_str(soname), mut fc_h)
+    let fc_ok = rc == 0
+    let status: SystemStatus = match rc {
+        0 => .Ready
+        2 => .MissingSymbol
+        _ => .MissingLib
+    }
+    let norm_lang: Option<str> = if language is .Some(l) { .Some(normalize_language(l)) } else { .None }
+    let sys = SystemFonts {
+        fc_h,
+        fc_ok,
+        status,
+        cfg_h: 0,
+        config_file: config_file.clone(),
+        language: norm_lang,
+        app: .None,
+        app_generation: 0,
+        app_consumer: .None,
+        faces: [],
+        face_keys: Map.new(),
+        sorts: Map.new(),
+        families: Map.new(),
+        retired: [],
+        gen: 1,
+        loads: 0,
+        fail_loads: 0,
+        checks: 0,
+        stale_checks: 0,
+        desktop: DesktopFontSettings.default(),
+    }
+    if fc_ok {
+        sys.cfg_h = sys_load_config(mut sys)
+        if sys.cfg_h == 0 {
+            sys.status = .ConfigFailed
+        }
+    }
+    sys
+}
+
+priv fn sys_load_config(mut s: SystemFonts) -> u64 needs { HbC } {
+    s.loads += 1
+    if s.fail_loads > 0 {
+        s.fail_loads -= 1
+        return 0
+    }
+    if s.config_file is .Some(path) {
+        return HbC.fc_load_config_file(s.fc_h, std.bytes.of_str(path))
+    }
+    HbC.fc_load_default_config(s.fc_h)
+}
+
+priv fn sys_release_held(h: HeldBytes) needs { HbC } {
+    if h.ptr_raw == 0 { return }
+    if h.mapped {
+        HbC.file_unmap(h.ptr_raw, h.len)
+    } else {
+        HbC.bytes_free(h.ptr_raw)
+    }
+}
+
+priv fn sys_drop_caches(mut s: SystemFonts) needs { HbC } {
+    for i in 0u64..s.faces.len() {
+        if s.faces[i].charset_h != 0 {
+            HbC.fc_charset_destroy(s.fc_h, s.faces[i].charset_h)
+        }
+        if s.faces[i].held is .Some(h) {
+            s.retired.push(h)
+        }
+    }
+    s.faces.clear()
+    s.face_keys.clear()
+    s.sorts.clear()
+    s.families.clear()
+}
+
+priv fn sys_ensure_app_attached(mut s: SystemFonts) {
+    if s.app_consumer.is_some() { return }
+    if std.mem.replace(mut s.app, .None) is .Some(a) {
+        let attached: Option<u8> = try {
+            .Some(a.attach()?)
+        } catch {
+            AppFontsError.TooManyConsumers => .None
+            _ => .None
+        }
+        s.app = .Some(move a)
+        s.app_consumer = attached
+    }
+}
+
+/// Replaces the `AppFonts` overlay, detaching and freeing any previous instance and pinning
+/// the new one so `AppFonts.remove` defers freeing bytes until `collect()` runs after `drop_faces()`.
+pub fn SystemFonts.set_app(mut s: SystemFonts, move app: Option<AppFonts>) needs { HbC } {
+    if std.mem.replace(mut s.app, .None) is .Some(old) {
+        if s.app_consumer is .Some(cid) {
+            old.detach(cid)
+            s.app_consumer = .None
+        }
+        old.deinit()
+    }
+    s.app_consumer = .None
+    s.app_generation = 0
+    s.app = move app
+    sys_ensure_app_attached(mut s)
+    s.families.clear()
+    s.gen += 1
+}
+
+pub fn SystemFonts.collect(mut s: SystemFonts) needs { HbC } {
+    for i in 0u64..s.retired.len() {
+        sys_release_held(s.retired[i])
+    }
+    s.retired.clear()
+    if s.app_consumer is .Some(cid) {
+        if std.mem.replace(mut s.app, .None) is .Some(a) {
+            let synced = std.num.min(s.app_generation, a.generation)
+            a.release(cid, synced)
+            s.app = .Some(move a)
+        }
+    }
+}
+
+pub fn SystemFonts.deinit(mut s: SystemFonts) needs { HbC } {
+    sys_drop_caches(mut s)
+    s.collect()
+    if std.mem.replace(mut s.app, .None) is .Some(a) {
+        if s.app_consumer is .Some(cid) {
+            a.detach(cid)
+            s.app_consumer = .None
+        }
+        a.deinit()
+    }
+    if s.cfg_h != 0 {
+        HbC.fc_config_destroy(s.fc_h, s.cfg_h)
+        s.cfg_h = 0
+    }
+    if s.fc_h != 0 {
+        HbC.fc_close(s.fc_h)
+        s.fc_h = 0
+    }
+}
+
+pub fn SystemFonts.ready(s: SystemFonts) -> bool {
+    s.fc_ok && s.cfg_h != 0
+}
+
+pub fn SystemFonts.generation(mut s: SystemFonts) -> u64 {
+    sys_ensure_app_attached(mut s)
+    if s.app is .Some(a) {
+        if a.generation != s.app_generation {
+            s.app_generation = a.generation
+            s.families.clear()
+            s.gen += 1
+        }
+    }
+    s.gen
+}
+
+pub fn SystemFonts.reload(mut s: SystemFonts) needs { HbC } {
+    if !s.fc_ok { return }
+    sys_drop_caches(mut s)
+    if s.cfg_h != 0 {
+        HbC.fc_config_destroy(s.fc_h, s.cfg_h)
+    }
+    s.cfg_h = sys_load_config(mut s)
+    s.status = if s.cfg_h == 0 { .ConfigFailed } else { .Ready }
+    s.gen += 1
+}
+
+pub fn SystemFonts.refresh(mut s: SystemFonts) -> bool needs { HbC } {
+    if !s.fc_ok { return false }
+    if s.cfg_h != 0 {
+        s.checks += 1
+        let stale = if s.stale_checks > 0 {
+            s.stale_checks -= 1
+            true
+        } else {
+            HbC.fc_config_upto_date(s.fc_h, s.cfg_h) == 0
+        }
+        if !stale { return false }
+        s.reload()
+        return true
+    }
+    s.cfg_h = sys_load_config(mut s)
+    if s.cfg_h == 0 { return false }
+    s.status = .Ready
+    s.gen += 1
+    true
+}
+
+pub fn SystemFonts.has_char(s: SystemFonts, id: u32, cp: u32) -> Option<bool> needs { HbC } {
+    if (id & SYS_APP_BIT) != 0 || id.to_u64() >= s.faces.len() {
+        return .None
+    }
+    let cs = s.faces[id.to_u64()].charset_h
+    if cs == 0 { return .None }
+    .Some(HbC.fc_charset_has_char(s.fc_h, cs, cp) != 0)
+}
+
+pub fn SystemFonts.face(mut s: SystemFonts, id: u32) -> Option<FaceData> needs { HbC } {
+    if (id & SYS_APP_BIT) != 0 {
+        sys_ensure_app_attached(mut s)
+        // Refuse to expose raw readonly font bytes if consumer pinning could not attach.
+        if s.app_consumer.is_none() { return .None }
+        if s.app is .Some(a) {
+            return a.face(id & (SYS_APP_BIT - 1))
+        }
+        return .None
+    }
+    let idx = id.to_u64()
+    if idx >= s.faces.len() { return .None }
+    if s.faces[idx].held.is_none() && !s.faces[idx].unreadable {
+        let ptr_raw: u64 = 0
+        let flen: u32 = 0
+        let rc = HbC.file_map(std.bytes.of_str(s.faces[idx].path), mut ptr_raw, mut flen)
+        if rc == 0 && ptr_raw != 0 && flen > 0 {
+            s.faces[idx].held = .Some(HeldBytes { ptr_raw, len: flen, mapped: true })
+        } else {
+            s.faces[idx].unreadable = true
+        }
+    }
+    let .Some(h) = s.faces[idx].held else { return .None }
+    let sf = s.faces[idx]
+    .Some(FaceData {
+        ptr_raw: h.ptr_raw,
+        len: h.len,
+        index: sf.index,
+        weight: sf.weight,
+        italic: sf.italic,
+        weight_range: if sf.variable { .Some([1u16, 1000u16]) } else { .None },
+        preset: .None,
+    })
+}
+
+priv fn sys_face_of(mut s: SystemFonts, pat_h: u64) -> Option<u32> needs { HbC } {
+    let .Some(path) = fc_pat_get_string(s.fc_h, pat_h, FC_FILE, 0) else { return .None }
+    let idx_raw: i32 = 0
+    let _ = HbC.fc_pat_get_int(s.fc_h, pat_h, FC_INDEX, 0, mut idx_raw)
+    let face_index: u32 = idx_raw.to_u32() & 0xFFFF
+    if fc_pat_get_string(s.fc_h, pat_h, FC_FONTFORMAT, 0) is .Some(fmt) {
+        if !outline_format(fmt) {
+            return .None
+        }
+    }
+    let key = "$path#$face_index"
+    let var_flag: i32 = 0
+    let _ = HbC.fc_pat_get_bool(s.fc_h, pat_h, FC_VARIABLE, 0, mut var_flag)
+    let is_var = var_flag != 0 || (idx_raw.to_u32() >> 16) != 0
+    if s.face_keys.lookup(key) is .Some(existing) {
+        if is_var {
+            s.faces[existing.to_u64()].variable = true
+        }
+        return .Some(existing)
+    }
+    if s.faces.len() >= SYS_APP_BIT.to_u64() { return .None }
+    let wd: f64 = 80.0
+    let has_w = HbC.fc_pat_get_double(s.fc_h, pat_h, FC_WEIGHT, 0, mut wd) != 0
+    let sl: i32 = FC_SLANT_ROMAN
+    let _ = HbC.fc_pat_get_int(s.fc_h, pat_h, FC_SLANT, 0, mut sl)
+    let cs = HbC.fc_pat_copy_charset(s.fc_h, pat_h)
+    let ot_w = if has_w {
+        HbC.fc_weight_to_ot(s.fc_h, wd.round().clamp(0.0, 1000.0).to_i32())
+    } else {
+        400
+    }
+    let id = s.faces.len().to_u32()
+    s.faces.push(SysFace {
+        path,
+        index: face_index,
+        weight: std.num.clamp(ot_w, 1i32, 1000i32).to_u16(),
+        italic: sl != FC_SLANT_ROMAN,
+        variable: is_var || !has_w,
+        charset_h: cs,
+        held: .None,
+        unreadable: false,
+    })
+    s.face_keys.insert(key, id)
+    .Some(id)
+}
+
+priv fn sys_family_key(name: str, weight: u16, italic: bool) -> str {
+    let it: u8 = if italic { 1 } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(name.len() + 8)
+    for i in 0u64..name.len() {
+        out.push_byte(ascii_lower(name.byte(i)))
+    }
+    out.push_str(":$weight:$it")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn sys_family_face(mut s: SystemFonts, name: str, weight: u16, italic: bool) -> Option<u32> needs { HbC } {
+    if name.len() > MAX_FAMILY_BYTES.to_u64() { return .None }
+    let key = sys_family_key(name, weight, italic)
+    if s.families.lookup(key) is .Some(hit) { return hit }
+    let lang = s.language ?? ""
+    let slant = if italic { FC_SLANT_ITALIC } else { FC_SLANT_ROMAN }
+    let p = HbC.fc_pattern_make(s.fc_h, s.cfg_h, std.bytes.of_str(""), std.bytes.of_str(name), weight.to_i32(), slant, std.bytes.of_str(lang))
+    let found: Option<u32> = .None
+    if p != 0 {
+        let m = HbC.fc_font_match(s.fc_h, s.cfg_h, p)
+        HbC.fc_pattern_destroy(s.fc_h, p)
+        if m != 0 {
+            let idx: i32 = 0
+            let named = false
+            while fc_pat_get_string(s.fc_h, m, FC_FAMILY, idx) is .Some(fam) {
+                if fc_same_family(fam, name) {
+                    named = true
+                    break
+                }
+                idx += 1
+            }
+            if named {
+                found = sys_face_of(mut s, m)
+            }
+            HbC.fc_pattern_destroy(s.fc_h, m)
+        }
+    }
+    if s.families.len() >= SYS_MAX_CACHED { s.families.clear() }
+    s.families.insert(key, found)
+    found
+}
+
+priv fn sys_sorted(mut s: SystemFonts, generic: GenericFamily, weight: u16, italic: bool) -> Vec<u32> needs { HbC } {
+    let it: u64 = if italic { 1 } else { 0 }
+    let skey: u64 = (generic.to_u8().to_u64() << 32) | (weight.to_u64() << 1) | it
+    if s.sorts.get_cloned(skey) is .Some(ids) { return ids }
+    let fam_name: str = match generic {
+        .Monospace => "monospace"
+        .Serif => "serif"
+        .System => "sans-serif"
+    }
+    let preferred: str = match generic {
+        .Monospace => s.desktop.monospace
+        .Serif => ""
+        .System => s.desktop.ui
+    }
+    let lang = s.language ?? ""
+    let slant = if italic { FC_SLANT_ITALIC } else { FC_SLANT_ROMAN }
+    let ids: Vec<u32> = []
+    let p = HbC.fc_pattern_make(s.fc_h, s.cfg_h, std.bytes.of_str(preferred), std.bytes.of_str(fam_name), weight.to_i32(), slant, std.bytes.of_str(lang))
+    if p != 0 {
+        let set_h = HbC.fc_font_sort(s.fc_h, s.cfg_h, p)
+        HbC.fc_pattern_destroy(s.fc_h, p)
+        if set_h != 0 {
+            let count = HbC.fc_font_set_count(s.fc_h, set_h).to_u64()
+            for i in 0u64..count {
+                if ids.len() >= MAX_RESOLVED_FACES { break }
+                let m = HbC.fc_font_set_get(s.fc_h, set_h, i.to_u32())
+                if m == 0 { continue }
+                if sys_face_of(mut s, m) is .Some(id) {
+                    if !ids.contains(id) { ids.push(id) }
+                }
+            }
+            HbC.fc_font_set_destroy(s.fc_h, set_h)
+        }
+    }
+    if s.sorts.len() >= SYS_MAX_CACHED { s.sorts.clear() }
+    s.sorts.insert(skey, ids.clone())
+    ids
+}
+
+pub fn SystemFonts.resolve(mut s: SystemFonts, font: Font, mut out: [u32]) -> ResolvedFaces needs { HbC } fails { ProviderError } {
+    let _ = s.generation()
+    if font.families.len() > MAX_FAMILIES.to_u64() { fail .BadFont }
+    let n: u64 = 0
+    let fallback: u32 = 0
+    for i in 0u64..font.families.len() {
+        let name = font.families[i]
+        let matched = false
+        if s.app is .Some(a) {
+            if a.choose(name, font.weight, font.italic) is .Some(h) {
+                push_face_id(mut out, mut n, SYS_APP_BIT | h)
+                matched = true
+            }
+        }
+        if !matched && s.ready() {
+            if sys_family_face(mut s, name, font.weight, font.italic) is .Some(id) {
+                push_face_id(mut out, mut n, id)
+                matched = true
+            }
+        }
+        if !matched {
+            fallback = fallback | (1u32 << i.to_u32())
+        }
+    }
+    if s.ready() {
+        let order = sys_sorted(mut s, font.family, font.weight, font.italic)
+        for i in 0u64..order.len() {
+            push_face_id(mut out, mut n, order[i])
+        }
+    }
+    if n == 0 {
+        if s.ready() { fail .BadFont } else { fail .FontsUnavailable }
+    }
+    let primary = s.face(out[0])
+    let italic = false
+    let top: u16 = 400
+    if primary is .Some(p) {
+        italic = p.italic
+        top = if p.weight_range is .Some(r) { r[1] } else { p.weight }
+    }
+    if font.italic && !italic { fallback = fallback | FALLBACK_ITALIC }
+    if font.weight >= 600 && top < 600 { fallback = fallback | FALLBACK_BOLD }
+    ResolvedFaces { count: n, fallback }
+}

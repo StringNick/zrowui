@@ -1,0 +1,801 @@
+// Pure Blood zrowui_terminal extension module root (testable directly against zrowui_ext.FakeHost
+// and embeddable directly in Wave 4 pure-Blood UI mode with zero Ghostty C dependencies).
+namespace zrowui_terminal
+
+pub const MAX_RENDER_HOLD_NS: u64 = 1000000000u64
+
+pub struct TerminalExt {
+    pub registry: Registry
+    pub pty_pool: PtyPool
+    pub orphans: OrphanTable
+    pub views: ViewTable
+    pub next_view_id: u64
+    pub io_table: zrowui_ext.IoTable
+    pub io_backend: zrowui_ext.IoBackendState
+    pub now_ns: u64
+    pub refused_invalidations: u64
+}
+
+pub fn TerminalExt.new() -> TerminalExt {
+    let io_table = zrowui_ext.IoTable.windowed(0u32, MAX_WATCHES)
+    io_table.bind()
+    TerminalExt {
+        registry: Registry.new(),
+        pty_pool: PtyPool.new(),
+        orphans: OrphanTable.new(),
+        views: ViewTable.new(),
+        next_view_id: 1u64,
+        io_table: move io_table,
+        io_backend: zrowui_ext.IoBackendState.new(),
+        now_ns: 0u64,
+        refused_invalidations: 0u64,
+    }
+}
+
+pub fn TerminalExt.occupied(ext: TerminalExt) -> u64 {
+    ext.registry.live_count() + ext.orphans.count()
+}
+
+pub fn TerminalExt.repaint_views_of(mut ext: TerminalExt, target: TermHandle) {
+    for i in 0u64..ext.views.slots.len() {
+        if ext.views.take_slot(i) is .Some(v) {
+            if v.terminal == target {
+                v.repaint = true
+                v.ptr.hover_due = true
+                v.ptr.has_hover_cell = false
+            }
+            ext.views.put_slot(i, move v)
+        }
+    }
+}
+
+pub fn TerminalExt.refuse_reads(mut ext: TerminalExt, mut entry: TerminalEntry) needs { pty.PtySys, std.os.Libc } {
+    if entry.pty is .Some(_) {
+        let .Some(s) = std.mem.replace(mut entry.pty, .None) else {
+            entry.clip.release_all()
+            return
+        }
+        if s.phase == .Running && s.outbound.count == 0u64 {
+            let refusals = entry.clip.drain_refusals()
+            for i in 0u64..refusals.len() {
+                s.outbound.push_reply(refusals[i].view_of())
+            }
+            let _ = s.flush_pending(mut ext.pty_pool)
+        } else {
+            entry.clip.release_all()
+        }
+        entry.pty = .Some(move s)
+    } else {
+        entry.clip.release_all()
+    }
+}
+
+fn record_exit_if_ready(mut entry: TerminalEntry) {
+    if entry.pty is .Some(_) {
+        let .Some(s) = std.mem.replace(mut entry.pty, .None) else {
+            return
+        }
+        if !s.recorded {
+            if s.exit_record is .Some(rec) {
+                entry.clip.release_all()
+                let buf = [0u8; 8]
+                zrowui_ext.write_u32_le(mut buf, 0u64, rec.code)
+                zrowui_ext.write_u32_le(mut buf, 4u64, rec.signal)
+                let flags = if rec.unknown { EVENT_FLAG_UNKNOWN_STATUS } else { 0u32 }
+                entry.accept_event(.Exit, flags, buf)
+                s.recorded = true
+            }
+        }
+        entry.pty = .Some(move s)
+    }
+}
+
+pub fn TerminalExt.drain_pty_into_vt(mut ext: TerminalExt, mut entry: TerminalEntry) -> bool needs { pty.PtySys, std.os.Libc } {
+    if entry.pty.is_none() {
+        return true
+    }
+    let .Some(s) = std.mem.replace(mut entry.pty, .None) else {
+        return true
+    }
+    if s.input_ended || s.pty_id == 0u32 {
+        entry.pty = .Some(move s)
+        return true
+    }
+    let budget = IO_READ_BUDGET_BYTES
+    let ended = false
+    while budget > 0u64 {
+        s.read_buf.clear()
+        let outcome = ext.pty_pool.read_nonblock(s.pty_id, mut s.read_buf)
+        match outcome {
+            .Data(n) => {
+                budget = if budget > n { budget - n } else { 0u64 }
+                entry.reasons = entry.reasons | REASON_OUTPUT
+                entry.feed(s.read_buf.view_of()[0u64..n])
+            }
+            .Again => {
+                break
+            }
+            .Eof => {
+                s.input_ended = true
+                ended = true
+                break
+            }
+            .Failed => {
+                s.input_ended = true
+                ended = true
+                break
+            }
+        }
+    }
+    entry.pty = .Some(move s)
+    ended
+}
+
+fn advance_closing_entry(mut ext: TerminalExt, mut entry: TerminalEntry) needs { pty.PtySys, std.os.Libc } {
+    if entry.pty is .Some(_) {
+        let .Some(s) = std.mem.replace(mut entry.pty, .None) else {
+            return
+        }
+        if s.phase == .Closing {
+            s.advance_leader(mut ext.pty_pool, ext.now_ns)
+            let io_done = s.cancel_io_watches(mut ext.io_table, mut ext.io_backend)
+            if s.exit_record.is_some() {
+                s.cancel_exit_watch(mut ext.io_table, mut ext.io_backend)
+            }
+            entry.pty = .Some(move s)
+            record_exit_if_ready(mut entry)
+            let .Some(s2) = std.mem.replace(mut entry.pty, .None) else {
+                return
+            }
+            if io_done && s2.exit_record.is_some() && s2.exit_watch.is_none() {
+                s2.kill_and_close_now(mut ext.pty_pool)
+            } else {
+                s2.ensure_armed(mut ext.io_table, mut ext.io_backend)
+            }
+            entry.pty = .Some(move s2)
+        } else {
+            entry.pty = .Some(move s)
+        }
+    }
+}
+
+pub fn TerminalExt.close_pty_entry(mut ext: TerminalExt, mut entry: TerminalEntry, timeout_ms: u32) needs { pty.PtySys, std.os.Libc } fails { TermError } {
+    if entry.pty is .Some(_) {
+        let .Some(s) = std.mem.replace(mut entry.pty, .None) else {
+            return
+        }
+        if s.phase == .Running {
+            if !s.cancel_io_watches(mut ext.io_table, mut ext.io_backend) {
+                entry.pty = .Some(move s)
+                fail .Busy
+            }
+            entry.pty = .Some(move s)
+            ext.refuse_reads(mut entry)
+            let .Some(s2) = std.mem.replace(mut entry.pty, .None) else {
+                return
+            }
+            s2.phase = .Closing
+            s2.drop_queue()
+            s2.request_end(mut ext.pty_pool, ext.now_ns, timeout_ms)
+            entry.pty = .Some(move s2)
+        } else {
+            s.request_end(mut ext.pty_pool, ext.now_ns, timeout_ms)
+            entry.pty = .Some(move s)
+        }
+        advance_closing_entry(mut ext, mut entry)
+    }
+}
+
+fn note_input_drained(mut entry: TerminalEntry) {
+    if entry.pty is .Some(_) {
+        let .Some(s) = std.mem.replace(mut entry.pty, .None) else {
+            return
+        }
+        if s.refused_len > 0u64 && s.outbound.accepts(s.refused_len) {
+            s.refused_len = 0u64
+            entry.reasons = entry.reasons | REASON_INPUT_DRAINED
+        }
+        entry.pty = .Some(move s)
+    }
+}
+
+fn flush_marks(
+    mut host: zrowui_ext.FakeHost,
+    caller_tid: u64,
+    handle: zrowui_ext.ContextHandle,
+    mut entry: TerminalEntry,
+) {
+    note_input_drained(mut entry)
+    if entry.reasons == 0u32 {
+        return
+    }
+    let ok = try {
+        host.mark_resource_changed(caller_tid, handle, entry.key, entry.reasons)?
+        true
+    } catch {
+        _ => false,
+    }
+    if ok {
+        entry.reasons = 0u32
+    }
+}
+
+fn expire_clipboard_reads(mut entry: TerminalEntry, mut pool: PtyPool, now_ns: u64) needs { pty.PtySys, std.os.Libc } {
+    let timeout_ns = entry.policy.clipboard_read_timeout_ms.to_u64() * 1000000u64
+    while entry.clip.next_due(now_ns, timeout_ns) is .Some(idx) {
+        if entry.pty is .Some(_) {
+            let refusal = entry.clip.slots[idx].refusal.clone()
+            let paste_open = entry.paste.phase == .Sending
+            let .Some(s) = std.mem.replace(mut entry.pty, .None) else {
+                break
+            }
+            if s.phase == .Running && !s.input_ended && !paste_open {
+                s.outbound.push_reply(refusal.view_of())
+                let _ = s.flush_pending(mut pool)
+                entry.pty = .Some(move s)
+                entry.clip.release_index(idx)
+            } else {
+                entry.pty = .Some(move s)
+                break
+            }
+        } else {
+            entry.clip.release_index(idx)
+        }
+    }
+}
+
+pub fn TerminalExt.flush_repaints(
+    mut ext: TerminalExt,
+    mut host: zrowui_ext.FakeHost,
+    caller_tid: u64,
+    handle: zrowui_ext.ContextHandle,
+) {
+    let now = ext.now_ns
+    for i in 0u64..ext.views.slots.len() {
+        let .Some(v) = ext.views.take_slot(i) else {
+            continue
+        }
+        let target = v.terminal
+        let idx_res: std.Result<u64, TermError> = try {
+            let ri = ext.registry.validate(target)?
+            std.Result.Ok(ri)
+        } catch {
+            err => std.Result.Err(err),
+        }
+        if idx_res is .Err(_) {
+            ext.views.put_slot(i, move v)
+            continue
+        }
+        if v.hidden {
+            ext.views.put_slot(i, move v)
+            continue
+        }
+        let entry = ext.registry.take_entry(target) catch {
+            _ => {
+                ext.views.put_slot(i, move v)
+                continue
+            }
+        }
+        let held = entry.render_held
+        if held {
+            if entry.render_hold_since_ns == 0u64 {
+                entry.render_hold_since_ns = now
+            }
+            if now >= entry.render_hold_since_ns && now - entry.render_hold_since_ns < MAX_RENDER_HOLD_NS {
+                ext.registry.put_entry(target, move entry)
+                ext.views.put_slot(i, move v)
+                continue
+            }
+        }
+        let rev = entry.revision
+        ext.registry.put_entry(target, move entry)
+        if v.repaint_due(rev, now) {
+            let ok = try {
+                host.invalidate_attachment(caller_tid, handle, v.token)?
+                true
+            } catch {
+                _ => false,
+            }
+            if ok {
+                v.repaint_done(rev, now)
+            } else {
+                ext.refused_invalidations += 1u64
+            }
+        }
+        ext.views.put_slot(i, move v)
+    }
+}
+
+pub fn TerminalExt.request(
+    mut ext: TerminalExt,
+    mut host: zrowui_ext.FakeHost,
+    caller_tid: u64,
+    handle: zrowui_ext.ContextHandle,
+    payload: [u8],
+    mut reply: zrowui_ext.RequestReply,
+) needs { pty.PtySys, std.os.Libc } {
+    let cmd = command_of(payload)
+    begin_reply(mut reply, cmd)
+    let res: std.Result<(), TermError> = try {
+        dispatch_request(mut ext, mut host, caller_tid, handle, payload, mut reply)?
+        std.Result.Ok(())
+    } catch {
+        err => std.Result.Err(err),
+    }
+    if res is .Err(err) {
+        settle_reply(mut reply, WireStatus.from_error(err))
+    }
+    ext.flush_repaints(mut host, caller_tid, handle)
+}
+
+pub fn TerminalExt.tick(
+    mut ext: TerminalExt,
+    mut host: zrowui_ext.FakeHost,
+    caller_tid: u64,
+    handle: zrowui_ext.ContextHandle,
+) needs { pty.PtySys, std.os.Libc } {
+    let now = ext.now_ns
+    for i in 0u64..ext.registry.slots.len() {
+        if !ext.registry.slots[i].occupied {
+            continue
+        }
+        let h = TermHandle { id: i.to_u32(), generation: ext.registry.slots[i].generation }
+        let entry = ext.registry.take_entry(h) catch { _ => { continue } }
+        if entry.pty is .Some(_) {
+            let .Some(s) = std.mem.replace(mut entry.pty, .None) else {
+                ext.registry.put_entry(h, move entry)
+                continue
+            }
+            if s.phase == .Running {
+                let _ = s.flush_pending(mut ext.pty_pool)
+                let reaped = if s.exit_record.is_none() && (s.input_ended || s.exit_seen) {
+                    s.try_reap(mut ext.pty_pool).is_some()
+                } else {
+                    s.exit_record.is_some()
+                }
+                entry.pty = .Some(move s)
+                if reaped {
+                    let ended = ext.drain_pty_into_vt(mut entry)
+                    if ended {
+                        let .Some(s2) = std.mem.replace(mut entry.pty, .None) else {
+                            ext.registry.put_entry(h, move entry)
+                            continue
+                        }
+                        s2.phase = .Closing
+                        s2.drop_queue()
+                        entry.pty = .Some(move s2)
+                        advance_closing_entry(mut ext, mut entry)
+                    }
+                } else {
+                    let .Some(s3) = std.mem.replace(mut entry.pty, .None) else {
+                        ext.registry.put_entry(h, move entry)
+                        continue
+                    }
+                    s3.ensure_armed(mut ext.io_table, mut ext.io_backend)
+                    entry.pty = .Some(move s3)
+                }
+            } else if s.phase == .Closing {
+                entry.pty = .Some(move s)
+                advance_closing_entry(mut ext, mut entry)
+            } else {
+                entry.pty = .Some(move s)
+            }
+        }
+        pump_paste(mut entry, mut ext.pty_pool)
+        expire_clipboard_reads(mut entry, mut ext.pty_pool, now)
+        flush_marks(mut host, caller_tid, handle, mut entry)
+        ext.registry.put_entry(h, move entry)
+    }
+    ext.orphans.tick(mut ext.pty_pool, mut ext.io_table, mut ext.io_backend, now)
+    for i in 0u64..ext.views.slots.len() {
+        let .Some(v) = ext.views.take_slot(i) else {
+            continue
+        }
+        if !v.hidden {
+            let target = v.terminal
+            let e_opt: Option<TerminalEntry> = try {
+                .Some(ext.registry.take_entry(target)?)
+            } catch {
+                _ => .None,
+            }
+            if e_opt is .Some(entry) {
+                if v.apply_due(mut entry, mut ext.pty_pool, now) {
+                    entry.notify_size()
+                }
+                tick_autoscroll(mut v, mut entry)
+                ext.registry.put_entry(target, move entry)
+            }
+        }
+        ext.views.put_slot(i, move v)
+    }
+    ext.flush_repaints(mut host, caller_tid, handle)
+}
+
+pub fn TerminalExt.io_ready(
+    mut ext: TerminalExt,
+    mut host: zrowui_ext.FakeHost,
+    caller_tid: u64,
+    handle: zrowui_ext.ContextHandle,
+    ready: zrowui_ext.IoReady,
+) needs { pty.PtySys, std.os.Libc } {
+    for i in 0u64..ext.registry.slots.len() {
+        if !ext.registry.slots[i].occupied {
+            continue
+        }
+        let h = TermHandle { id: i.to_u32(), generation: ext.registry.slots[i].generation }
+        let entry = ext.registry.take_entry(h) catch { _ => { continue } }
+        let owns = if entry.pty is .Some(s) { s.owns_token(ready.token) } else { false }
+        if !owns {
+            ext.registry.put_entry(h, move entry)
+            continue
+        }
+        match ready.kind {
+            .Read => {
+                let .Some(s) = std.mem.replace(mut entry.pty, .None) else {
+                    ext.registry.put_entry(h, move entry)
+                    return
+                }
+                s.read_armed = false
+                entry.pty = .Some(move s)
+                let ended = ext.drain_pty_into_vt(mut entry)
+                let .Some(s2) = std.mem.replace(mut entry.pty, .None) else {
+                    ext.registry.put_entry(h, move entry)
+                    return
+                }
+                let _ = s2.flush_pending(mut ext.pty_pool)
+                if s2.exit_record.is_some() && ended {
+                    s2.phase = .Closing
+                    s2.drop_queue()
+                    entry.pty = .Some(move s2)
+                    advance_closing_entry(mut ext, mut entry)
+                } else {
+                    s2.ensure_armed(mut ext.io_table, mut ext.io_backend)
+                    entry.pty = .Some(move s2)
+                }
+            }
+            .Write => {
+                let .Some(s) = std.mem.replace(mut entry.pty, .None) else {
+                    ext.registry.put_entry(h, move entry)
+                    return
+                }
+                s.write_armed = false
+                if s.phase == .Running {
+                    let _ = s.flush_pending(mut ext.pty_pool)
+                    s.ensure_armed(mut ext.io_table, mut ext.io_backend)
+                }
+                entry.pty = .Some(move s)
+            }
+            .Exit => {
+                let .Some(s) = std.mem.replace(mut entry.pty, .None) else {
+                    ext.registry.put_entry(h, move entry)
+                    return
+                }
+                s.exit_armed = false
+                s.exit_seen = true
+                if s.phase == .Running {
+                    if s.try_reap(mut ext.pty_pool).is_some() {
+                        entry.pty = .Some(move s)
+                        let ended = ext.drain_pty_into_vt(mut entry)
+                        if ended {
+                            let .Some(s2) = std.mem.replace(mut entry.pty, .None) else {
+                                ext.registry.put_entry(h, move entry)
+                                return
+                            }
+                            s2.phase = .Closing
+                            s2.drop_queue()
+                            entry.pty = .Some(move s2)
+                            advance_closing_entry(mut ext, mut entry)
+                        }
+                    } else {
+                        entry.pty = .Some(move s)
+                    }
+                } else {
+                    entry.pty = .Some(move s)
+                    advance_closing_entry(mut ext, mut entry)
+                }
+            }
+        }
+        flush_marks(mut host, caller_tid, handle, mut entry)
+        ext.registry.put_entry(h, move entry)
+        ext.flush_repaints(mut host, caller_tid, handle)
+        return
+    }
+    // Check retired orphan sessions so Exit/IO events are not dropped until tick().
+    let oi: u64 = 0u64
+    while oi < ext.orphans.items.len() {
+        let owns = ext.orphans.items[oi].session.owns_token(ready.token)
+        if !owns {
+            oi += 1u64
+            continue
+        }
+        let r = std.mem.replace(mut ext.orphans.items[oi], OrphanRetiree {
+            session: IoSession {
+                pty_id: 0u32,
+                pid: 0u32,
+                raw_fd: -1i32,
+                phase: .Closed,
+                outbound: OutboundQueue.empty(),
+                input_ended: true,
+                refused_len: 0u64,
+                recorded: true,
+                exit_seen: true,
+                exit_record: .None,
+                killed: true,
+                has_deadline: false,
+                deadline_ns: 0u64,
+                read_watch: .None,
+                read_armed: false,
+                write_watch: .None,
+                write_armed: false,
+                exit_watch: .None,
+                exit_armed: false,
+                held_replies: [],
+                read_buf: std.bytes.Bytes.new(),
+            }
+        })
+        match ready.kind {
+            .Read => { r.session.read_armed = false }
+            .Write => { r.session.write_armed = false }
+            .Exit => {
+                r.session.exit_armed = false
+                r.session.exit_seen = true
+            }
+        }
+        let _ = r.session.cancel_io_watches(mut ext.io_table, mut ext.io_backend)
+        r.session.advance_leader(mut ext.pty_pool, ext.now_ns)
+        if r.session.exit_record.is_some() {
+            r.session.cancel_exit_watch(mut ext.io_table, mut ext.io_backend)
+        }
+        let finished = r.session.read_watch.is_none()
+            && r.session.write_watch.is_none()
+            && (r.session.exit_record.is_some() || r.session.pty_id == 0u32)
+        if finished {
+            r.session.kill_and_close_now(mut ext.pty_pool)
+            let last = ext.orphans.items.len() - 1u64
+            if oi != last {
+                let tail = ext.orphans.items.pop() catch { NotFound => { break } }
+                ext.orphans.items[oi] = move tail
+            } else {
+                let _ = ext.orphans.items.pop() catch { NotFound => { break } }
+            }
+        } else {
+            ext.orphans.items[oi] = move r
+        }
+        return
+    }
+}
+
+pub fn TerminalExt.attachment_prepare(
+    mut ext: TerminalExt,
+    mut host: zrowui_ext.FakeHost,
+    caller_tid: u64,
+) needs { pty.PtySys, std.os.Libc } fails { zrowui_ext.ExtError } {
+    if !host.has_scope {
+        fail .StaleHandle
+    }
+    let tok = host.active_scope.token
+    let info = host.attachments.validate(tok)?
+    let .Some(vidx) = ext.views.find_by_token(info.view_id, tok) else {
+        fail .StaleHandle
+    }
+    let .Some(v) = ext.views.take_slot(vidx) else {
+        fail .StaleHandle
+    }
+    let target = v.terminal
+    let need = v.prepare_with_metrics(host.viewport, host.cell_metrics, ext.now_ns) catch {
+        err => {
+            ext.views.put_slot(vidx, move v)
+            fail WireStatus.to_ext_error(err)
+        }
+    }
+    let e_opt: Option<TerminalEntry> = try {
+        .Some(ext.registry.take_entry(target)?)
+    } catch {
+        _ => .None,
+    }
+    if e_opt is .Some(entry) {
+        if v.apply_due(mut entry, mut ext.pty_pool, ext.now_ns) {
+            entry.notify_size()
+        }
+        ext.registry.put_entry(target, move entry)
+    }
+    ext.views.put_slot(vidx, move v)
+    host.declare_paint_need(caller_tid, need)?
+}
+
+pub fn TerminalExt.attachment_paint(
+    mut ext: TerminalExt,
+    mut host: zrowui_ext.FakeHost,
+    caller_tid: u64,
+) fails { zrowui_ext.ExtError } {
+    if !host.has_scope {
+        fail .StaleHandle
+    }
+    let tok = host.active_scope.token
+    let info = host.attachments.validate(tok)?
+    let .Some(vidx) = ext.views.find_by_token(info.view_id, tok) else {
+        fail .StaleHandle
+    }
+    let .Some(v) = ext.views.take_slot(vidx) else {
+        fail .StaleHandle
+    }
+    let target = v.terminal
+    let entry = ext.registry.take_entry(target) catch {
+        _ => {
+            ext.views.put_slot(vidx, move v)
+            fail .StaleHandle
+        }
+    }
+    let res: std.Result<(), TermError> = try {
+        let _ = v.paint(mut entry, host.viewport, mut host.sink, host.surface_state, caller_tid, host.active_scope, mut host.quota, ext.now_ns)?
+        std.Result.Ok(())
+    } catch {
+        err => std.Result.Err(err),
+    }
+    ext.registry.put_entry(target, move entry)
+    ext.views.put_slot(vidx, move v)
+    if res is .Err(err) {
+        fail WireStatus.to_ext_error(err)
+    }
+}
+
+pub fn TerminalExt.attachment_text(
+    mut ext: TerminalExt,
+    token: zrowui_ext.AttachmentToken,
+    view_id: u64,
+    mut collector: zrowui_ext.TextCollector,
+) needs { pty.PtySys, std.os.Libc } fails { zrowui_ext.ExtError } {
+    let .Some(vidx) = ext.views.find_by_token(view_id, token) else {
+        fail .StaleHandle
+    }
+    let .Some(v) = ext.views.take_slot(vidx) else {
+        fail .StaleHandle
+    }
+    let target = v.terminal
+    let entry = ext.registry.take_entry(target) catch {
+        _ => {
+            ext.views.put_slot(vidx, move v)
+            fail .StaleHandle
+        }
+    }
+    v.write_text(mut entry, mut ext.pty_pool, mut collector)
+    ext.registry.put_entry(target, move entry)
+    ext.views.put_slot(vidx, move v)
+}
+
+pub fn TerminalExt.attachment_input(
+    mut ext: TerminalExt,
+    mut host: zrowui_ext.FakeHost,
+    caller_tid: u64,
+    event: zrowui_ext.InputEvent,
+) -> zrowui_ext.InputReply needs { pty.PtySys, std.os.Libc } {
+    if !host.has_scope {
+        return zrowui_ext.InputReply.default()
+    }
+    let tok = host.active_scope.token
+    let info = host.attachments.validate(tok) catch {
+        _ => { return zrowui_ext.InputReply.default() }
+    }
+    let .Some(vidx) = ext.views.find_by_token(info.view_id, tok) else {
+        return zrowui_ext.InputReply.default()
+    }
+    let .Some(v) = ext.views.take_slot(vidx) else {
+        return zrowui_ext.InputReply.default()
+    }
+    let target = v.terminal
+    let entry = ext.registry.take_entry(target) catch {
+        _ => {
+            ext.views.put_slot(vidx, move v)
+            return zrowui_ext.InputReply.default()
+        }
+    }
+    let reply = zrowui_ext.InputReply.default()
+    match event {
+        .Focus(fev) => {
+            if v.set_focus(fev.focused, ext.now_ns) {
+                let _ = v.preedit.clear()
+                v.has_pending_key = false
+                v.has_taken_key = false
+                if !fev.focused {
+                    v.ptr.clear_transient()
+                }
+                focus_changed(mut entry, mut ext.pty_pool, fev.focused)
+                reply.redraw = true
+            }
+            reply.route = .Handled
+        }
+        .Key(kev) => {
+            modifiers_changed(mut v, entry, kev.modifiers)
+            let kr = handle_key_event(mut v, mut entry, mut ext.pty_pool, kev, ext.now_ns)
+            let tr = match kr {
+                .Done => zrowui_ext.TextRoute.Done,
+                .Ime => zrowui_ext.TextRoute.Ime,
+                .Forward => zrowui_ext.TextRoute.Forward,
+            }
+            let rt: zrowui_ext.Route = if kr == .Forward { .Forward } else { .Handled }
+            let base_tr = zrowui_ext.TextReply.default()
+            reply = zrowui_ext.InputReply {
+                route: rt,
+                text: zrowui_ext.TextReply { route: tr, ..base_tr },
+                redraw: v.repaint,
+            }
+        }
+        .Text(treq) => {
+            let is_mark = treq is .Mark(_, _, _)
+            let res = ime_handle(mut v.preedit, treq, v.cursor_rect())
+            if is_mark {
+                v.has_pending_key = false
+            }
+            if res.commit.len() > 0u64 {
+                let pend: Option<PendingKey> = if v.has_pending_key { .Some(v.pending_key) } else { .None }
+                v.has_pending_key = false
+                if !commit_pending_ime(mut v, mut entry, mut ext.pty_pool, res.commit.view_of(), pend, ext.now_ns) {
+                    res.reply.accepted = false
+                }
+            }
+            reply = zrowui_ext.InputReply {
+                route: .Handled,
+                text: res.reply,
+                redraw: res.changed || v.repaint,
+            }
+        }
+        .Pointer(pev) => {
+            let handled = handle_pointer_event(mut v, mut entry, mut ext.pty_pool, pev, ext.now_ns)
+            let _r = try host.set_pointer_cursor(caller_tid, zrowui_ext.Cursor.to_u8(v.ptr.cursor).to_u32())
+            reply = zrowui_ext.InputReply {
+                route: if handled { .Handled } else { .Forward },
+                text: zrowui_ext.TextReply.default(),
+                redraw: v.repaint,
+            }
+        }
+        .Scroll(sev) => {
+            modifiers_changed(mut v, entry, sev.modifiers)
+            let handled = handle_wheel(mut v, mut entry, mut ext.pty_pool, sev, ext.now_ns)
+            reply = zrowui_ext.InputReply {
+                route: if handled { .Handled } else { .Forward },
+                text: zrowui_ext.TextReply.default(),
+                redraw: v.repaint,
+            }
+        }
+        .Modifiers(mev) => {
+            modifiers_changed(mut v, entry, mev.modifiers)
+            reply = zrowui_ext.InputReply {
+                route: .Handled,
+                text: zrowui_ext.TextReply.default(),
+                redraw: v.repaint,
+            }
+        }
+        .Visibility(vev) => {
+            v.hidden = vev.hidden
+            if vev.hidden {
+                v.ptr.clear_transient()
+            } else {
+                v.repaint = true
+            }
+            reply = zrowui_ext.InputReply {
+                route: .Handled,
+                text: zrowui_ext.TextReply.default(),
+                redraw: v.repaint,
+            }
+        }
+    }
+    ext.registry.put_entry(target, move entry)
+    ext.views.put_slot(vidx, move v)
+    reply
+}
+
+pub fn TerminalExt.detached(mut ext: TerminalExt, token: zrowui_ext.AttachmentToken, view_id: u64) {
+    if ext.views.find_by_token(view_id, token) is .Some(idx) {
+        let _ = ext.views.remove_slot(idx)
+    }
+}
+
+pub fn TerminalExt.deinit(move ext: TerminalExt) needs { pty.PtySys, std.os.Libc } {
+    let TerminalExt { registry, pty_pool, orphans, views, .. } = move ext
+    orphans.shutdown_all(mut pty_pool)
+    registry.destroy_all(mut pty_pool)
+    PtyPool.destroy(move pty_pool)
+    for i in 0u64..views.slots.len() {
+        let _ = views.remove_slot(i)
+    }
+}

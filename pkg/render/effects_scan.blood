@@ -1,0 +1,294 @@
+// FX6a planning scan & effect motion stepping (`render/effects.zig`, `render/effect_motion.zig`).
+namespace zrowui_render
+
+pub const EFFECT_PENDING_FRAME_CAP: u32 = zrowui_render_raster.EFFECT_PENDING_FRAME_CAP
+
+@derive(Copy, Eq, Show)
+pub enum EffectCause {
+    None
+    Combination
+    Nested
+    Geometry
+    Count
+    Sigma
+    Source
+    Scratch
+    Samples
+    Backend
+    Redaction
+    Vibrancy
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct EffectScanState {
+    pub count: u32 = 0u32
+    pub secret: bool = false
+    pub vibrancy: bool = false
+    pub nodes: u32 = 0u32
+}
+
+pub fn translation_only(v: zrowui_core_anim.TransformValues) -> bool {
+    zrowui_render_raster.transform_translation_only(v)
+}
+
+pub fn translation_only_ctx(ctx: zrowui_core_tree.Context, v: zrowui_core_anim.TransformValues) -> bool {
+    if v.skew[0] != 0.0f32
+        || v.skew[1] != 0.0f32
+        || v.scale[0] != 1.0f32
+        || v.scale[1] != 1.0f32
+        || v.rotate != 0.0f32
+        || v.rotate3d[0] != 0.0f32
+        || v.rotate3d[1] != 0.0f32
+        || v.perspective != 0.0f32
+    {
+        return false
+    }
+    if v.list == 0u64 {
+        return true
+    }
+    let rid = zrowui_core_wire.ResourceId.from_u64(v.list)
+    if !ctx.resources.alive(rid, zrowui_core_tree.RES_KIND_TRANSFORM_LIST) {
+        return false
+    }
+    zrowui_render_raster.translation_only_list_bytes(ctx.resources.entries[rid.handle.index.to_u64()].data.view_of())
+}
+
+pub fn vibrancy_of(ctx: zrowui_core_tree.Context, idx: u32) -> bool {
+    let n = ctx.tree.nodes[idx.to_u64()]
+    if n.kind != zrowui_core_wire.NODE_KIND_WINDOW || n.paint_slot == zrowui_core_wire.NONE_INDEX {
+        return false
+    }
+    let raw = ctx.tree.paints[n.paint_slot.to_u64()].groups.get(zrowui_core_tree.PROP_WINDOW_STYLE) ?? zrowui_core_tree.WINDOW_STYLE_DEFAULT.to_u64()
+    (raw & zrowui_core_tree.WINDOW_STYLE_VIBRANCY.to_u64()) != 0u64
+}
+
+pub fn effect_owner_node(pb: zrowui_core_tree.PaintBlock) -> bool {
+    pb.style.blur > 0.0f32
+        || pb.style.material
+        || pb.style.isolate
+        || pb.style.effect
+        || pb.groups.get(zrowui_core_tree.PROP_EFFECT).is_some()
+        || pb.groups.get(zrowui_abi.EFFECTS_EFFECT_FILTER).is_some()
+        || pb.groups.get(zrowui_abi.EFFECTS_EFFECT_BACKDROP_FILTER).is_some()
+}
+
+pub struct NodeEffect {
+    pub has_frosted: bool
+    pub frosted: zrowui_core_anim.FxFrosted
+    pub has_program: bool
+    pub program: zrowui_core_anim.FxProgram
+    pub program_rid: zrowui_core_wire.ResourceId
+    pub has_content: bool
+    pub content: zrowui_core_anim.FxProgram
+    pub content_rid: zrowui_core_wire.ResourceId
+    pub effect_prop: bool
+}
+
+pub fn node_effect_empty() -> NodeEffect {
+    NodeEffect {
+        has_frosted: false,
+        frosted: zrowui_core_anim.FxFrosted { blur: 0.0f32, tint: zrowui_core_anim.COLOR_CLEAR },
+        has_program: false,
+        program: zrowui_core_anim.FxProgram {
+            index: 0u32,
+            generation: 0u32,
+            reach: 0.0f32,
+            block_start: 0u64,
+            block_len: 0u64,
+            clock: .None,
+            reduced: 0.0f32,
+            motion_start: 0u64,
+            motion_len: 0u64,
+            inputs: 0u32,
+            blur: 0.0f32,
+            image0: 0u64,
+            image1: 0u64,
+        },
+        program_rid: zrowui_core_wire.ResourceId.new(0u32, 0u32),
+        has_content: false,
+        content: zrowui_core_anim.FxProgram {
+            index: 0u32,
+            generation: 0u32,
+            reach: 0.0f32,
+            block_start: 0u64,
+            block_len: 0u64,
+            clock: .None,
+            reduced: 0.0f32,
+            motion_start: 0u64,
+            motion_len: 0u64,
+            inputs: 0u32,
+            blur: 0.0f32,
+            image0: 0u64,
+            image1: 0u64,
+        },
+        content_rid: zrowui_core_wire.ResourceId.new(0u32, 0u32),
+        effect_prop: false,
+    }
+}
+
+pub fn effect_of_node(ctx: zrowui_core_tree.Context, idx: u32) -> NodeEffect {
+    let out = node_effect_empty()
+    let n = ctx.tree.nodes[idx.to_u64()]
+    if n.paint_slot == zrowui_core_wire.NONE_INDEX {
+        return out
+    }
+    let psi = n.paint_slot.to_u64()
+    if ctx.tree.paints[psi].groups.get(zrowui_core_tree.PROP_EFFECT) is .Some(raw) {
+        out.effect_prop = true
+        let rid = zrowui_core_wire.ResourceId.from_u64(raw)
+        if ctx.resources.alive(rid, zrowui_core_tree.RES_KIND_EFFECT) {
+            let data = ctx.resources.entries[rid.handle.index.to_u64()].data.view_of()
+            let parsed_fr: Option<zrowui_core_anim.FxFrosted> = (try zrowui_core_anim.fx_parse_effect(data)).ok()
+            if parsed_fr is .Some(fr) {
+                out.has_frosted = true
+                out.frosted = fr
+            } else {
+                let parsed_pr: Option<zrowui_core_anim.FxProgram> = (try zrowui_core_anim.fx_parse_program(data)).ok()
+                if parsed_pr is .Some(pr) {
+                    if (pr.inputs & zrowui_render_raster.EFFECT_INPUT_CONTENT) != 0u32 {
+                        out.has_content = true
+                        out.content = pr
+                        out.content_rid = rid
+                    } else {
+                        out.has_program = true
+                        out.program = pr
+                        out.program_rid = rid
+                    }
+                }
+            }
+        }
+    }
+    if ctx.tree.paints[psi].groups.get(zrowui_abi.EFFECTS_EFFECT_FILTER) is .Some(raw) {
+        let rid = zrowui_core_wire.ResourceId.from_u64(raw)
+        if ctx.resources.alive(rid, zrowui_core_tree.RES_KIND_EFFECT) {
+            let data = ctx.resources.entries[rid.handle.index.to_u64()].data.view_of()
+            if !out.has_content {
+                let parsed_pr: Option<zrowui_core_anim.FxProgram> = (try zrowui_core_anim.fx_parse_program(data)).ok()
+                if parsed_pr is .Some(pr) {
+                    out.has_content = true
+                    out.content = pr
+                    out.content_rid = rid
+                }
+            }
+        }
+    }
+    if ctx.tree.paints[psi].groups.get(zrowui_abi.EFFECTS_EFFECT_BACKDROP_FILTER) is .Some(raw) {
+        let rid = zrowui_core_wire.ResourceId.from_u64(raw)
+        if ctx.resources.alive(rid, zrowui_core_tree.RES_KIND_EFFECT) {
+            let data = ctx.resources.entries[rid.handle.index.to_u64()].data.view_of()
+            if !out.has_frosted {
+                let parsed_fr: Option<zrowui_core_anim.FxFrosted> = (try zrowui_core_anim.fx_parse_effect(data)).ok()
+                if parsed_fr is .Some(fr) {
+                    out.has_frosted = true
+                    out.frosted = fr
+                }
+            }
+            if !out.has_program {
+                let parsed_pr: Option<zrowui_core_anim.FxProgram> = (try zrowui_core_anim.fx_parse_program(data)).ok()
+                if parsed_pr is .Some(pr) {
+                    out.has_program = true
+                    out.program = pr
+                    out.program_rid = rid
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn effects_scan(
+    ctx: zrowui_core_tree.Context,
+    anim_store: RenderAnimStore,
+    root: u32,
+    animated: bool,
+) -> (EffectScanState, EffectCause) fails { zrowui_core_wire.WireError } {
+    let state = EffectScanState.default()
+    if ctx.tree.effect_owners == 0u32 {
+        state.vibrancy = vibrancy_of(ctx, root)
+        return (state, .None)
+    }
+    let none = zrowui_core_wire.NONE_INDEX
+    let chain_ok = true
+    let p = ctx.tree.nodes[root.to_u64()].parent
+    while p != none {
+        chain_ok = chain_ok && translation_only_ctx(ctx, displayed_transform(ctx, anim_store, p, animated))
+        p = ctx.tree.nodes[p.to_u64()].parent
+    }
+    // Iterative explicit DFS stack to avoid deep recursion.
+    let stack_nodes: Vec<u32> = [root]
+    let stack_ok: Vec<bool> = [chain_ok]
+    let stack_depth: Vec<u32> = [1u32]
+    while !stack_nodes.is_empty() {
+        let idx = stack_nodes.pop() catch { NotFound => break }
+        let anc_ok = stack_ok.pop() catch { NotFound => true }
+        let depth = stack_depth.pop() catch { NotFound => 1u32 }
+        if depth > zrowui_core_tree.MAX_LAYOUT_DEPTH {
+            return (state, .Geometry)
+        }
+        let n = ctx.tree.nodes[idx.to_u64()]
+        state.nodes += 1u32
+        let trn = displayed_transform(ctx, anim_store, idx, animated)
+        if node_collapsed(ctx, anim_store, idx, animated, trn) {
+            continue
+        }
+        let st_blur: f32 = if n.paint_slot != none {
+            let psi = n.paint_slot.to_u64()
+            let aslot = ctx.tree.paints[psi].anim_slot
+            if animated {
+                if anim_store.anim_ready(aslot) {
+                    anim_store.anims[aslot.to_u64()].shown.blur
+                } else {
+                    ctx.tree.paints[psi].style.blur
+                }
+            } else {
+                ctx.tree.paints[psi].style.blur
+            }
+        } else {
+            0.0f32
+        }
+        let mat_set = n.paint_slot != none && ctx.tree.paints[n.paint_slot.to_u64()].style.material
+        let iso_set = n.paint_slot != none && ctx.tree.paints[n.paint_slot.to_u64()].style.isolate
+        let eff = effect_of_node(ctx, idx)
+        let owner = st_blur > 0.0f32 || mat_set || iso_set || eff.has_frosted || eff.has_program || eff.has_content
+        let valid = anc_ok && translation_only_ctx(ctx, trn)
+        let stage_set = eff.has_frosted || eff.has_program
+        if (eff.effect_prop && (mat_set || st_blur > 0.0f32)) || (stage_set && mat_set) {
+            return (state, .Combination)
+        }
+        if !(st_blur <= 64.0f32) {
+            return (state, .Sigma)
+        }
+        if owner && valid {
+            state.count += 1u32
+        }
+        if n.kind == zrowui_core_wire.NODE_KIND_WINDOW {
+            state.vibrancy = state.vibrancy || vibrancy_of(ctx, idx)
+        }
+        let c = n.first
+        while c != none {
+            if !ctx.tree.nodes[c.to_u64()].out_of_tree() {
+                stack_nodes.push(c)
+                stack_ok.push(valid)
+                stack_depth.push(depth + 1u32)
+            }
+            c = ctx.tree.nodes[c.to_u64()].next
+        }
+    }
+    (state, .None)
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct PendingBudget {
+    pub count: u32 = 0u32
+    pub key: u64 = 0u64
+    pub frames: u32 = 0u32
+}
+
+pub fn pending_request(mut b: PendingBudget, count: u32, key: u64) -> bool {
+    let rb = zrowui_render_raster.PendingBudget { count: b.count, key: b.key, frames: b.frames }
+    let ok = zrowui_render_raster.effect_pending_request(mut rb, count, key)
+    b.count = rb.count
+    b.key = rb.key
+    b.frames = rb.frames
+    ok
+}

@@ -1,0 +1,183 @@
+namespace zrowui_window
+
+// Window coordinator: input, focus, IME, clipboard, cursor, and key-block orchestration
+// (`packages/native/src/window.zig` + `window/pointer.zig` + `window/keys.zig`).
+
+pub fn WindowRecord.clear_effects(mut w: WindowRecord) {
+    w.effects.clear()
+}
+
+pub fn WindowRecord.set_cursor(mut w: WindowRecord, cursor: u8) {
+    if cursor == w.cursor {
+        return
+    }
+    w.cursor = cursor
+    w.effects.push(.SetCursor(w.id, cursor))
+}
+
+pub fn WindowRecord.sync_pointer_cursor(mut w: WindowRecord) {
+    let want = w.pointer.wanted_cursor()
+    w.set_cursor(want)
+}
+
+pub fn WindowRecord.sync_key_block(mut w: WindowRecord, composing: bool) {
+    if composing == w.ime_blocked {
+        return
+    }
+    w.ime_blocked = composing
+    guard_set_ime_block(w.id, composing, mut w.effects)
+}
+
+pub fn WindowRecord.release_text_state(mut w: WindowRecord) {
+    if w.paste_hold.active {
+        let dummy: Vec<HeldKey> = []
+        let _n = w.paste_hold.end(.Some(.Closed), mut dummy)
+    }
+    if w.ime_blocked {
+        w.ime_blocked = false
+        guard_set_ime_block(w.id, false, mut w.effects)
+    }
+    if w.secure_on {
+        w.secure_on = false
+        let _rc = guard_text_secure(w.id, false, mut w.effects)
+    }
+}
+
+pub fn WindowRecord.sync_text_secure(mut w: WindowRecord, field_focused: bool, field_secure: bool, is_key: bool) {
+    let want = field_focused && field_secure && !w.hidden && is_key
+    if !want {
+        w.secure_refused = false
+    }
+    if want != w.secure_on && !w.secure_refused {
+        if !want {
+            w.secure_on = false
+            let _rc = guard_text_secure(w.id, false, mut w.effects)
+        } else {
+            let rc = guard_text_secure(w.id, true, mut w.effects)
+            if rc == 0i32 {
+                w.secure_on = true
+            } else {
+                w.secure_refused = true
+            }
+        }
+    }
+}
+
+pub fn WindowRecord.focus_moved(mut w: WindowRecord, before_index: u32, before_gen: u32, has_text_fields: bool) {
+    if has_text_fields && (before_index != w.pointer.focus_index || before_gen != w.pointer.focus_gen) {
+        w.mark_dirty(0u64)
+    }
+    if w.pointer.take_bars_changed() {
+        w.mark_scroll(0u64)
+    }
+}
+
+/// Applies pointer-move coalescing and emits `flush` delivery order.
+pub fn WindowRecord.on_input_move_or_flush(
+    mut w: WindowRecord,
+    input: ZwInput,
+    now_ns: u64,
+    mut out_ready: Vec<ZwInput>,
+) {
+    let can_tick = !w.hidden && (w.visible || w.draws_occluded())
+    if input.kind == IN_MOVE {
+        if !w.pointer.accepts_pointer_motion(pointer_device(input)) {
+            return
+        }
+        let (held, flushed) = w.coalescer.hold(input, now_ns, can_tick)
+        if flushed is .Some(f) {
+            out_ready.push(f)
+        }
+        if !held {
+            out_ready.push(input)
+        } else {
+            w.set_running(true)
+        }
+        return
+    }
+    if w.coalescer.flush(now_ns) is .Some(f) {
+        out_ready.push(f)
+    }
+    out_ready.push(input)
+}
+
+pub fn WindowRecord.flush_move(mut w: WindowRecord, now_ns: u64) -> Option<ZwInput> {
+    w.coalescer.flush(now_ns)
+}
+
+pub fn WindowRecord.on_state_change(mut w: WindowRecord, is_key: bool, is_macos: bool) -> KeyStatusTransition {
+    let tr = transition_key_status(w.was_key, is_key)
+    w.was_key = is_key
+    if !is_macos && tr.lost_key && !w.test_input {
+        w.consumed.clear()
+        w.has_decline_keycode = false
+        w.pointer.touch_pan = TouchPan.empty()
+        w.glide.clear()
+        w.pointer.wheel_owner = WheelOwner.none()
+        w.pointer.wheel_consumer_gen = 0u32
+        w.pointer.wheel_hearer_gen = 0u32
+        w.pointer.magnify_target_gen = 0u32
+    }
+    w.sync_pointer_cursor()
+    tr
+}
+
+pub fn WindowRecord.begin_paste(mut w: WindowRecord, ticket: u64, field_index: u32, field_gen: u32, version: u64, now_ns: u64, virtual_clock: bool) {
+    w.paste_hold.begin(ticket, field_index, field_gen, version, now_ns)
+    if w.id != 0u64 && slot_of(w.id).to_u64() < MAX_WINDOWS && !virtual_clock {
+        w.effects.push(.MainAfter(w.id, PASTE_TIMEOUT_NS))
+    }
+}
+
+pub fn WindowRecord.check_paste(
+    mut w: WindowRecord,
+    has_field: bool,
+    field_index: u32,
+    field_gen: u32,
+    field_version: u64,
+    now_ns: u64,
+    mut replayed: Vec<HeldKey>,
+) -> Option<PasteCause> {
+    if !w.paste_hold.active {
+        return .None
+    }
+    let cause: Option<PasteCause> = if !has_field || field_index != w.paste_hold.field_index || field_gen != w.paste_hold.field_gen {
+        .Some(.Focus)
+    } else if field_version != w.paste_hold.version {
+        .Some(.AppEdit)
+    } else if w.paste_hold.expired(now_ns) {
+        .Some(.Timeout)
+    } else {
+        .None
+    }
+    if cause is .Some(c) {
+        let _n = w.paste_hold.end(.Some(c), mut replayed)
+        w.pointer.events_ignored += 1u32
+        return .Some(c)
+    }
+    .None
+}
+
+pub fn WindowRecord.discard_attached_composition(mut w: WindowRecord) {
+    if !w.attached_responder || w.id == 0u64 {
+        return
+    }
+    guard_text_discard_marked(w.id, mut w.effects)
+}
+
+pub fn WindowRecord.cancel_owned_wheel_for_close(mut w: WindowRecord, now_ns: u64) {
+    if !w.pointer.wheel_owner.is_none() {
+        let owner = w.pointer.wheel_owner
+        w.pointer.wheel_owner = WheelOwner.none()
+        w.pointer.deferred_wheel_end = WheelTerminal { active: true, owner: owner, ts: now_ns }
+        w.set_running(true)
+    }
+    w.pointer.wheel_consumer_index = 0u32
+    w.pointer.wheel_consumer_gen = 0u32
+    w.pointer.wheel_hearer_index = 0u32
+    w.pointer.wheel_hearer_gen = 0u32
+}
+
+pub fn WindowRecord.wheel_blocked(w: WindowRecord, frame_active: bool) -> bool {
+    frame_active || w.retiring || w.closed_sent || w.user_closed
+}

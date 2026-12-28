@@ -1,0 +1,427 @@
+// Owner-loop readiness watch table (64 slots per context, windowed; parity with ext/io.zig).
+namespace zrowui_ext
+
+pub const MAX_WATCHES: u32 = 64u32
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum IoKind {
+    Read,
+    Write,
+    Exit,
+}
+
+pub fn IoKind.to_abi(k: IoKind) -> u32 {
+    match k {
+        .Read => zrowui_abi.EXT_IO_KIND_READ,
+        .Write => zrowui_abi.EXT_IO_KIND_WRITE,
+        .Exit => zrowui_abi.EXT_IO_KIND_EXIT,
+    }
+}
+
+pub fn IoKind.from_abi(v: u32) -> Option<IoKind> {
+    match v {
+        0u32 => .Some(.Read),
+        1u32 => .Some(.Write),
+        2u32 => .Some(.Exit),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct IoReady {
+    pub token: IoToken
+    pub kind: IoKind
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum IoPhase {
+    Free,
+    Watching,
+    Cancelling,
+}
+
+@derive(Copy, Eq, Show)
+pub struct IoSlot {
+    pub phase: IoPhase
+    pub kind: IoKind
+    pub generation: u32
+}
+
+pub fn IoSlot.empty() -> IoSlot {
+    IoSlot { phase: .Free, kind: .Read, generation: 0u32 }
+}
+
+/// Deterministic in-process / pluggable readiness backend (zero stored closures).
+/// Wave 3 binds the macOS kqueue / Linux epoll loop adapter through this same shape.
+pub struct IoBackendState {
+    pub watched: Vec<bool>
+    pub kinds: Vec<IoKind>
+    pub targets: Vec<i32>
+    pub armed: Vec<bool>
+    pub ready_bits: u64
+    pub stuck_bits: u64
+    pub refuse_begin: bool
+    pub refuse_watch: bool
+    pub watches: u32
+    pub begins: u32
+    pub waits: u32
+    pub taken_bits_log: u64
+}
+
+pub fn IoBackendState.new() -> IoBackendState {
+    let cap = MAX_WATCHES.to_u64()
+    let watched: Vec<bool> = Vec.with_capacity(cap)
+    let kinds: Vec<IoKind> = Vec.with_capacity(cap)
+    let targets: Vec<i32> = Vec.with_capacity(cap)
+    let armed: Vec<bool> = Vec.with_capacity(cap)
+    for _i in 0u64..cap {
+        watched.push(false)
+        kinds.push(.Read)
+        targets.push(0i32)
+        armed.push(false)
+    }
+    IoBackendState {
+        watched: move watched,
+        kinds: move kinds,
+        targets: move targets,
+        armed: move armed,
+        ready_bits: 0u64,
+        stuck_bits: 0u64,
+        refuse_begin: false,
+        refuse_watch: false,
+        watches: 0u32,
+        begins: 0u32,
+        waits: 0u32,
+        taken_bits_log: 0u64,
+    }
+}
+
+pub fn IoBackendState.fire(mut b: IoBackendState, native_slot: u32) {
+    if native_slot < MAX_WATCHES {
+        b.ready_bits = b.ready_bits | (1u64 << native_slot.to_u64())
+    }
+}
+
+fn IoBackendState.op_watch(mut b: IoBackendState, native_slot: u32, kind: IoKind, target: i32) fails { ExtError } {
+    if native_slot >= MAX_WATCHES {
+        fail .Limit
+    }
+    if b.refuse_watch || b.watched[native_slot.to_u64()] {
+        fail .Busy
+    }
+    let idx = native_slot.to_u64()
+    b.watched[idx] = true
+    b.kinds[idx] = kind
+    b.targets[idx] = target
+    b.armed[idx] = false
+    b.watches += 1u32
+}
+
+fn IoBackendState.op_arm(mut b: IoBackendState, native_slot: u32) fails { ExtError } {
+    if native_slot >= MAX_WATCHES {
+        fail .StaleHandle
+    }
+    b.armed[native_slot.to_u64()] = true
+}
+
+fn IoBackendState.op_cancel_begin(mut b: IoBackendState, _native_slot: u32) fails { ExtError } {
+    if b.refuse_begin {
+        fail .Busy
+    }
+    b.begins += 1u32
+}
+
+fn IoBackendState.op_cancel_wait(mut b: IoBackendState, slots_mask: u64) -> u64 {
+    b.waits += 1u32
+    let unconfirmed: u64 = 0u64
+    for i in 0u64..MAX_WATCHES.to_u64() {
+        let mask = 1u64 << i
+        if (slots_mask & mask) == 0u64 {
+            continue
+        }
+        if (b.stuck_bits & mask) != 0u64 {
+            unconfirmed = unconfirmed | mask
+            continue
+        }
+        b.watched[i] = false
+        b.armed[i] = false
+        b.ready_bits = b.ready_bits & (mask ^ std.u64.MAX)
+    }
+    unconfirmed
+}
+
+fn IoBackendState.op_take(mut b: IoBackendState, native_slot: u32) -> bool {
+    if native_slot >= MAX_WATCHES {
+        return false
+    }
+    let mask = 1u64 << native_slot.to_u64()
+    b.taken_bits_log = b.taken_bits_log | mask
+    let was = (b.ready_bits & mask) != 0u64
+    b.ready_bits = b.ready_bits & (mask ^ std.u64.MAX)
+    was
+}
+
+fn window_mask(limit: u32) -> u64 {
+    if limit >= MAX_WATCHES {
+        std.u64.MAX
+    } else if limit == 0u32 {
+        0u64
+    } else {
+        (1u64 << limit.to_u64()) - 1u64
+    }
+}
+
+fn ctz_u64(v: u64) -> u32 {
+    let x = v
+    let n: u32 = 0u32
+    while (x & 1u64) == 0u64 && n < 64u32 {
+        x = x >> 1u64
+        n += 1u32
+    }
+    n
+}
+
+pub struct IoTable {
+    pub bound: bool
+    pub slots: Vec<IoSlot>
+    pub base: u32
+    pub limit: u32
+}
+
+pub fn IoTable.new() -> IoTable {
+    IoTable.windowed(0u32, MAX_WATCHES)
+}
+
+pub fn IoTable.windowed(base: u32, limit: u32) -> IoTable {
+    let cap = MAX_WATCHES.to_u64()
+    let slots: Vec<IoSlot> = Vec.with_capacity(cap)
+    for _i in 0u64..cap {
+        slots.push(IoSlot.empty())
+    }
+    IoTable {
+        bound: false,
+        slots: move slots,
+        base: base,
+        limit: limit,
+    }
+}
+
+pub fn IoTable.bind(mut t: IoTable) {
+    t.bound = true
+}
+
+pub fn IoTable.unbind(mut t: IoTable, confirmed: bool) {
+    t.bound = false
+    if confirmed {
+        for i in 0u64..MAX_WATCHES.to_u64() {
+            let s = t.slots[i]
+            t.slots[i] = IoSlot { phase: .Free, ..s }
+        }
+    }
+}
+
+pub fn IoTable.is_empty(t: IoTable) -> bool {
+    for i in 0u64..t.limit.to_u64() {
+        if t.slots[i].phase != .Free {
+            return false
+        }
+    }
+    true
+}
+
+pub fn IoTable.live_count(t: IoTable) -> u32 {
+    let n: u32 = 0u32
+    for i in 0u64..t.limit.to_u64() {
+        if t.slots[i].phase != .Free {
+            n += 1u32
+        }
+    }
+    n
+}
+
+fn IoTable.local_bits(t: IoTable, native: u64) -> u64 {
+    (native >> t.base.to_u64()) & window_mask(t.limit)
+}
+
+fn IoTable.native_bits(t: IoTable, local: u64) -> u64 {
+    local << t.base.to_u64()
+}
+
+fn IoTable.free_slot(t: IoTable) -> Option<u32> {
+    for i in 0u64..t.limit.to_u64() {
+        let s = t.slots[i]
+        if s.phase == .Free && s.generation != std.u32.MAX {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+fn IoTable.validate_live(t: IoTable, token: IoToken) -> IoSlot fails { ExtError } {
+    if token.index >= t.limit {
+        fail .StaleHandle
+    }
+    let s = t.slots[token.index.to_u64()]
+    if s.phase == .Free || s.generation != token.generation {
+        fail .StaleHandle
+    }
+    s
+}
+
+pub fn IoTable.watch(
+    mut t: IoTable,
+    mut backend: IoBackendState,
+    kind: IoKind,
+    target: i32,
+) -> IoToken fails { ExtError } {
+    if !t.bound {
+        fail .Shutdown
+    }
+    let valid = if kind == .Exit { target > 0i32 } else { target >= 0i32 }
+    if !valid {
+        fail .Malformed
+    }
+    let .Some(index) = t.free_slot() else {
+        fail .Limit
+    }
+    let idx = index.to_u64()
+    let gen = t.slots[idx].generation + 1u32
+    backend.op_watch(t.base + index, kind, target)?
+    t.slots[idx] = IoSlot { phase: .Watching, kind: kind, generation: gen }
+    IoToken { index: index, generation: gen }
+}
+
+pub fn IoTable.arm(mut t: IoTable, mut backend: IoBackendState, token: IoToken) fails { ExtError } {
+    let slot = t.validate_live(token)?
+    if slot.phase == .Cancelling {
+        fail .Busy
+    }
+    if !t.bound {
+        fail .Shutdown
+    }
+    backend.op_arm(t.base + token.index)?
+}
+
+pub fn IoTable.begin_cancel_all(mut t: IoTable, mut backend: IoBackendState) {
+    if !t.bound {
+        return
+    }
+    for i in 0u64..t.limit.to_u64() {
+        let s = t.slots[i]
+        if s.phase != .Watching {
+            continue
+        }
+        let ok = try {
+            backend.op_cancel_begin(t.base + i.to_u32())?
+            true
+        } catch {
+            _ => false
+        }
+        if ok {
+            t.slots[i] = IoSlot { phase: .Cancelling, ..s }
+        }
+    }
+}
+
+pub fn IoTable.cancel(mut t: IoTable, mut backend: IoBackendState, token: IoToken) fails { ExtError } {
+    let slot = t.validate_live(token)?
+    if !t.bound {
+        fail .Shutdown
+    }
+    backend.op_cancel_begin(t.base + token.index)?
+    let idx = token.index.to_u64()
+    t.slots[idx] = IoSlot { phase: .Cancelling, ..slot }
+    let mask = t.native_bits(1u64 << idx)
+    let stuck = backend.op_cancel_wait(mask)
+    if t.local_bits(stuck) != 0u64 {
+        fail .Busy
+    }
+    t.slots[idx] = IoSlot { phase: .Free, ..slot }
+}
+
+pub fn IoTable.cancel_all(mut t: IoTable, mut backend: IoBackendState) -> bool {
+    t.begin_cancel_all(mut backend)
+    if t.bound {
+        let pending: u64 = 0u64
+        for i in 0u64..t.limit.to_u64() {
+            if t.slots[i].phase == .Cancelling {
+                pending = pending | t.native_bits(1u64 << i)
+            }
+        }
+        if pending != 0u64 {
+            let stuck = backend.op_cancel_wait(pending)
+            for i in 0u64..t.limit.to_u64() {
+                let s = t.slots[i]
+                if s.phase == .Cancelling && (t.native_bits(1u64 << i) & stuck) == 0u64 {
+                    t.slots[i] = IoSlot { phase: .Free, ..s }
+                }
+            }
+        }
+    }
+    t.is_empty()
+}
+
+/// Cancels all live watches across multiple windowed tables with ONE shared `cancel_wait`.
+pub fn cancel_all_shared(mut tables: [IoTable], mut backend: IoBackendState) -> bool {
+    let pending: u64 = 0u64
+    let any_bound = false
+    for ti in 0u64..tables.len() {
+        tables[ti].begin_cancel_all(mut backend)
+        if !tables[ti].bound {
+            continue
+        }
+        any_bound = true
+        for i in 0u64..tables[ti].limit.to_u64() {
+            if tables[ti].slots[i].phase == .Cancelling {
+                pending = pending | tables[ti].native_bits(1u64 << i)
+            }
+        }
+    }
+    if any_bound && pending != 0u64 {
+        let stuck = backend.op_cancel_wait(pending)
+        for ti in 0u64..tables.len() {
+            if !tables[ti].bound {
+                continue
+            }
+            for i in 0u64..tables[ti].limit.to_u64() {
+                let s = tables[ti].slots[i]
+                if s.phase == .Cancelling && (tables[ti].native_bits(1u64 << i) & stuck) == 0u64 {
+                    tables[ti].slots[i] = IoSlot { phase: .Free, ..s }
+                }
+            }
+        }
+    }
+    for ti in 0u64..tables.len() {
+        if !tables[ti].is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+pub fn IoTable.next_ready(t: IoTable, mut backend: IoBackendState, mut cursor: u32) -> Option<IoReady> {
+    if !t.bound {
+        return .None
+    }
+    while cursor < MAX_WATCHES {
+        let shift_mask = std.u64.MAX << cursor.to_u64()
+        let pending = t.local_bits(backend.ready_bits) & shift_mask
+        if pending == 0u64 {
+            break
+        }
+        let index = ctz_u64(pending)
+        cursor = index + 1u32
+        if !backend.op_take(t.base + index) {
+            continue
+        }
+        let slot = t.slots[index.to_u64()]
+        if slot.phase != .Watching {
+            continue
+        }
+        return .Some(IoReady {
+            token: IoToken { index: index, generation: slot.generation },
+            kind: slot.kind,
+        })
+    }
+    .None
+}

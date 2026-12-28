@@ -1,0 +1,243 @@
+namespace zrowui_engine
+
+// Regression tests for Chunk 02 audit fixes and Wave 1 cross-package hook integrations in `pkg/engine`.
+
+test "engine audit: ensure_node_state guards stale handles, PaintInterner dedups, and frame_now_ns respects virtual clock" {
+    provide {
+        zrowui_ffi_shims.EventRingC,
+        zrowui_ffi_shims.ThreadShimC,
+        zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC,
+        zrowui_gpu_d3d12.D3D12C,
+        zrowui_gpu_vulkan.VkDlBridgeC,
+    } {
+        let e = EngineContext.new()
+        defer e.close()
+
+        // Dead / stale handle must return NONE_INDEX without trapping or mutating another slot.
+        let bogus = zrowui_core_wire.Handle.new(9999u32, 1u32)
+        assert e.ensure_node_state(bogus) == zrowui_core_wire.NONE_INDEX
+
+        let v = e.create_view()
+        let slot = e.ensure_node_state(v)
+        assert slot != zrowui_core_wire.NONE_INDEX
+        assert e.remove_node(v)
+        assert e.ensure_node_state(v) == zrowui_core_wire.NONE_INDEX
+
+        // PaintInterner bucket chain deduplicates identical payloads and distinguishes different ones.
+        let s1 = e.shadows_resource([zrowui_core_anim.Shadow { dy: 2.0f32, blur: 4.0f32, ..zrowui_core_anim.Shadow.default() }])
+        let s2 = e.shadows_resource([zrowui_core_anim.Shadow { dy: 2.0f32, blur: 4.0f32, ..zrowui_core_anim.Shadow.default() }])
+        let s3 = e.shadows_resource([zrowui_core_anim.Shadow { dy: 6.0f32, blur: 8.0f32, ..zrowui_core_anim.Shadow.default() }])
+        assert s1 != 0u64 && s1 == s2 && s3 != 0u64 && s3 != s1
+
+        // Unified virtual clock resolver: fixed_ns > virtual ctx.clock > fallback.
+        assert e.frame_now_ns(false) == 0u64
+        e.clock_freeze_at(123_456_789u64)
+        assert e.frame_now_ns(false) == 123_456_789u64
+        assert e.frame_now_ns_pure() == 123_456_789u64
+        e.set_frame_time(999_000_000u64)
+        assert e.frame_now_ns(false) == 999_000_000u64
+        e.clear_frame_time()
+        assert e.frame_now_ns(false) == 123_456_789u64
+    }
+}
+
+test "engine audit: HitGrid updates post-scroll and post-pan-zoom, and StallState + interest_front_live work" {
+    provide {
+        zrowui_ffi_shims.EventRingC,
+        zrowui_ffi_shims.ThreadShimC,
+        zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC,
+        zrowui_gpu_d3d12.D3D12C,
+        zrowui_gpu_vulkan.VkDlBridgeC,
+    } {
+        let e = EngineContext.new()
+        defer e.close()
+
+        let win = e.create_window(400.0f32, 300.0f32) catch { _ => { assert false; return } }
+        let scroller = e.create_view()
+        assert e.append_child(win, scroller)
+        assert e.set_size_px(scroller, 200.0f32, 100.0f32)
+        assert e.set_style_prop(scroller, zrowui_core_tree.PROP_SCROLL, 2u64) // vertical scroll
+        assert e.set_flex_direction(scroller, 0u64) // column
+
+        // Create enough rows to trigger HitGrid (> HIT_GRID_MIN_NODES) and test post-scroll hit-testing.
+        let rows: Vec<zrowui_core_wire.Handle> = []
+        for _i in 0u64..40u64 {
+            let r = e.create_view()
+            assert e.set_size_px(r, 200.0f32, 50.0f32)
+            assert e.append_child(scroller, r)
+            rows.push(r)
+        }
+        e.compute_layout(win, 400.0f32, 300.0f32) catch { _ => assert false }
+
+        // At scroll y=0, point (50, 25) hits row 0.
+        assert e.hit_test_point(win, 50.0f32, 25.0f32) == .Some(rows[0u64].index)
+
+        // Scroll down by 200pt (4 rows): point (50, 25) must now hit row 4 (HitGrid rebuilt after scroll!).
+        assert e.scroll_set_offset(scroller, 0.0f64, 200.0f64)
+        assert e.hit_test_point(win, 50.0f32, 25.0f32) == .Some(rows[4u64].index)
+
+        // Pan-zoom write_view bumps shape_serial so HitGrid & published snapshots never go stale.
+        let shape_before = e.ctx.tree.shape_serial
+        let changed = write_view(mut e.ctx.tree, rows[0u64].index, 2.0f32, 15.0f32, 25.0f32)
+        assert changed
+        assert e.ctx.tree.shape_serial == shape_before + 1u64
+
+        // StallState window slot + note_stale_episode wiring.
+        let .Some(sslot) = e.ensure_stall_slot(win) else { assert false; return }
+        let _ = sslot
+        let ep_before = e.ctx.stall.stale_episodes.load(.Relaxed)
+        e.note_stale_episode(win)
+        assert e.ctx.stall.stale_episodes.load(.Relaxed) == ep_before + 1u32
+
+        // interest_front_live drops stale node generations cleanly.
+        let dead_btn = e.create_view()
+        let link = e.interest.attach(dead_btn.index, dead_btn.generation, zrowui_core_ax.INTEREST_NONE, .Layout)
+        assert link != zrowui_core_ax.INTEREST_NONE
+        assert e.interest.mark(link, .Layout)
+        assert e.interest_front_live(.First) == link
+        assert e.remove_node(dead_btn)
+        assert e.interest_front_live(.First) == zrowui_core_ax.INTEREST_NONE
+
+        // read_rects_into_buf matches read_rects_vec bit-for-bit.
+        let n_rects = e.read_rects_into_buf(win) catch { _ => { assert false; 0u32 } }
+        let vec_rects = e.read_rects_vec(win) catch { _ => [] }
+        assert n_rects.to_u64() * 4u64 == vec_rects.len()
+        for k in 0u64..vec_rects.len() {
+            assert e.abi_rects_buf[k] == vec_rects[k]
+        }
+    }
+}
+
+test "engine audit: async queue reports exact failed_item and drop_inert_focus clears focus on remove" {
+    provide {
+        zrowui_ffi_shims.EventRingC,
+        zrowui_ffi_shims.ThreadShimC,
+        zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC,
+        zrowui_gpu_d3d12.D3D12C,
+        zrowui_gpu_vulkan.VkDlBridgeC,
+    } {
+        let e = EngineContext.new()
+        defer e.close()
+
+        let win = e.create_window(300.0f32, 200.0f32) catch { _ => { assert false; return } }
+        let btn = e.create_view()
+        assert e.set_size_px(btn, 100.0f32, 40.0f32)
+        assert e.set_clickable(btn, true)
+        assert e.append_child(win, btn)
+        e.compute_layout(win, 300.0f32, 200.0f32) catch { _ => assert false }
+
+        e.request_focus(win, .Some(btn))
+        assert e.live_focus(win) == .Some(btn)
+
+        // Removing the focused node must trigger drop_inert_focus_all and clear focus.
+        assert e.remove_node(btn)
+        assert e.live_focus(win).is_none()
+
+        // Async tx with failure on item index 1 (retired prop 72) must report failed_item == 1 in ack!
+        let bad_words: Vec<u32> = [
+            zrowui_abi.ABI_HASH, 2u32, 0u32, 0u32,
+            1u32, 10u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32,
+            5u32, 10u32, 1u32, 72u32, 0u32, 1u32, 0u32, 0u32,
+        ]
+        let _seq = e.submit_async(bad_words.view_of(), []) catch { _ => { assert false; 0u64 } }
+        let _ = e.drain_queue(8u32)
+        let acks: Vec<zrowui_core_wire.Ack> = []
+        let n = e.poll_acks(mut acks, 8u64)
+        assert n == 1u32
+        assert acks[0u64].status != zrowui_abi.ZROWUI_OK
+        assert acks[0u64].failed_item == 1u32
+    }
+}
+
+test "lazy HitGrid defers build during scroll, builds on steady reuse, and cursor_kind falls back on PROP_CURSOR" {
+    provide {
+        zrowui_ffi_shims.EventRingC,
+        zrowui_ffi_shims.ThreadShimC,
+        zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC,
+        zrowui_gpu_d3d12.D3D12C,
+        zrowui_gpu_vulkan.VkDlBridgeC,
+    } {
+        let e = EngineContext.new()
+        defer e.close()
+
+        let win = e.create_window(400.0f32, 300.0f32) catch { _ => { assert false; return } }
+        let sc = e.create_view()
+        assert e.append_child(win, sc)
+        assert e.set_size_px(sc, 200.0f32, 100.0f32)
+        assert e.set_style_prop(sc, zrowui_core_tree.PROP_SCROLL, 2u64)
+        assert e.set_flex_direction(sc, 0u64)
+        let rows: Vec<zrowui_core_wire.Handle> = []
+        for _i in 0u64..40u64 {
+            let r = e.create_view()
+            assert e.set_size_px(r, 200.0f32, 50.0f32)
+            assert e.append_child(sc, r)
+            rows.push(r)
+        }
+        e.compute_layout(win, 400.0f32, 300.0f32) catch { _ => assert false }
+
+        // Independent check 1: publish_window defers HitGrid build; single query per scroll step stays lazy via walk_hit_ident.
+        let pslot = e.ensure_published(win)
+        assert !e.ctx.published[pslot].hit_grid.valid
+        assert e.hit_test_point(win, 50.0f32, 25.0f32) == .Some(rows[0u64].index)
+        assert !e.ctx.published[pslot].hit_grid.valid
+        assert e.scroll_set_offset(sc, 0.0f64, 50.0f64)
+        assert e.hit_test_point(win, 50.0f32, 25.0f32) == .Some(rows[1u64].index)
+        assert !e.ctx.published[pslot].hit_grid.valid
+
+        // Independent check 2: second query at the same scroll/layout epoch builds HitGrid lazily and matches walk_hit.
+        assert e.hit_test_point(win, 50.0f32, 75.0f32) == .Some(rows[2u64].index)
+        assert e.ctx.published[pslot].hit_grid.valid
+        assert e.hit_test_point(win, 50.0f32, 25.0f32) == .Some(rows[1u64].index)
+
+        // Independent check 3 & broken-assumption fallback: cursor_kind returns default in O(1) while !has_cursor_prop,
+        // then resolves PROP_CURSOR accurately as soon as any node sets one.
+        assert !e.ctx.tree.has_cursor_prop
+        let in_slot = e.ensure_input_slot(win)
+        e.inputs[in_slot].state.have_pos = true
+        e.inputs[in_slot].state.last_x = 50.0f32
+        e.inputs[in_slot].state.last_y = 25.0f32
+        assert e.cursor_kind(win) == zrowui_core_tree.CURSOR_KIND_DEFAULT
+
+        assert e.set_style_prop(rows[1u64], zrowui_core_tree.PROP_CURSOR, zrowui_core_tree.CURSOR_KIND_POINTER.to_u64())
+        assert e.ctx.tree.has_cursor_prop
+        assert e.cursor_kind(win) == zrowui_core_tree.CURSOR_KIND_POINTER
+
+        // Independent check 4 & broken-assumption fallback: scroll retest skips publish/walk when no pointer targets
+        // or deepest observers exist, then immediately retests hover once PROP_POINTER is set on a row.
+        let e2 = EngineContext.new()
+        defer e2.close()
+        let w2 = e2.create_window(400.0f32, 300.0f32) catch { _ => { assert false; return } }
+        let sc2 = e2.create_view()
+        assert e2.append_child(w2, sc2)
+        assert e2.set_size_px(sc2, 200.0f32, 100.0f32)
+        assert e2.set_style_prop(sc2, zrowui_core_tree.PROP_SCROLL, 2u64)
+        assert e2.set_flex_direction(sc2, 0u64)
+        let r0 = e2.create_view()
+        let r1 = e2.create_view()
+        let r2 = e2.create_view()
+        assert e2.set_size_px(r0, 200.0f32, 60.0f32) && e2.set_size_px(r1, 200.0f32, 60.0f32) && e2.set_size_px(r2, 200.0f32, 120.0f32)
+        assert e2.append_child(sc2, r0) && e2.append_child(sc2, r1) && e2.append_child(sc2, r2)
+        e2.compute_layout(w2, 400.0f32, 300.0f32) catch { _ => assert false }
+        let is2 = e2.ensure_input_slot(w2)
+        e2.inputs[is2].state.have_pos = true
+        e2.inputs[is2].state.last_x = 50.0f32
+        e2.inputs[is2].state.last_y = 25.0f32
+        e2.pump.has_deepest_observers = false
+        let pubs_before = e2.ctx.published_stats.rebuilds
+        assert e2.scroll_set_offset(sc2, 0.0f64, 60.0f64)
+        let _ = step_scrolls(mut e2, w2, 1.0f32)
+        assert e2.ctx.published_stats.rebuilds == pubs_before
+        assert !e2.ctx.tree.has_pointer_targets
+
+        // Broken assumption: adding PROP_POINTER marks has_pointer_targets and triggers hover retest on scroll!
+        assert e2.set_style_prop(r1, zrowui_core_tree.PROP_POINTER, zrowui_core_tree.POINTER_HOVER)
+        assert e2.ctx.tree.has_pointer_targets
+        assert e2.scroll_set_offset(sc2, 0.0f64, 55.0f64)
+        let _ = step_scrolls(mut e2, w2, 1.0f32)
+        assert e2.inputs[is2].state.hover == r1
+    }
+}

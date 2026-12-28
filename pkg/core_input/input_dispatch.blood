@@ -1,0 +1,547 @@
+namespace zrowui_core_input
+
+// Event dispatch, retry queue overflow/flush/recover, responder termination,
+// native admission, modifier notifications, and top-level `handle_raw` (`core/input.zig`).
+
+pub fn emit_critical_accepted(mut st: InputState, event_type: u16, bytes: [u8]) -> bool {
+    emit_with_echo(mut st, event_type, bytes, .None, false)
+}
+
+pub fn emit_with_echo(
+    mut st: InputState,
+    event_type: u16,
+    bytes: [u8],
+    receipt: Option<zrowui_core_tree.EchoReceipt>,
+    closing: bool,
+) -> bool {
+    if closing && !st.pending.is_empty() {
+        return false
+    }
+    if !st.pending.is_empty() {
+        // Queue already backing up: enqueue behind waiting events to preserve strict FIFO order.
+        if !closing {
+            return enqueue_accepted(mut st, event_type, bytes, receipt)
+        }
+        return false
+    }
+    if st.events.emit_critical(event_type, bytes).is_some() {
+        st.stats.events_emitted += 1u32
+        return true
+    }
+    if !closing {
+        return enqueue_accepted(mut st, event_type, bytes, receipt)
+    }
+    st.stats.dropped += 1u32
+    false
+}
+
+pub fn emit_gesture_start(mut st: InputState, event_type: u16, bytes: [u8]) -> Option<u64> {
+    if st.stopped || !st.pending.is_empty() || st.gesture_ends_reserved.to_u64() >= PENDING_CAP {
+        return .None
+    }
+    st.gesture_ends_reserved += 1u32
+    let .Some(seq) = st.events.begin_gesture(event_type, bytes) else {
+        st.gesture_ends_reserved -= 1u32
+        return .None
+    }
+    st.stats.events_emitted += 1u32
+    .Some(seq)
+}
+
+pub fn emit_gesture_end(
+    mut st: InputState,
+    start_seq: u64,
+    event_type: u16,
+    bytes: [u8],
+    closing: bool,
+) {
+    if st.gesture_ends_reserved > 0u32 {
+        st.gesture_ends_reserved -= 1u32
+    }
+    if !closing && !st.pending.is_empty() {
+        let entry = PendingQueueEntry.empty()
+        entry.event_type = event_type
+        entry.is_gesture_end = true
+        entry.start_seq = start_seq
+        let n = if bytes.len() < 256u64 { bytes.len() } else { 256u64 }
+        for i in 0u64..n {
+            entry.bytes[i] = bytes[i]
+        }
+        entry.len = n.to_u8()
+        st.pending.push(entry)
+        return
+    }
+    commit_gesture_end(mut st, start_seq, event_type, bytes)
+}
+
+fn commit_gesture_end(mut st: InputState, start_seq: u64, event_type: u16, bytes: [u8]) {
+    if st.events.commit_gesture_end(start_seq, event_type, bytes).is_some() {
+        st.stats.events_emitted += 1u32
+    } else {
+        st.stats.dropped += 1u32
+    }
+}
+
+fn enqueue_accepted(
+    mut st: InputState,
+    event_type: u16,
+    bytes: [u8],
+    receipt: Option<zrowui_core_tree.EchoReceipt>,
+) -> bool {
+    if st.pending.len() + st.gesture_ends_reserved.to_u64() >= PENDING_CAP {
+        overflow(mut st)
+        return false
+    }
+    let entry = PendingQueueEntry.empty()
+    entry.event_type = event_type
+    entry.has_receipt = receipt.is_some()
+    if receipt is .Some(r) {
+        entry.receipt = r
+    }
+    let n = if bytes.len() < 256u64 { bytes.len() } else { 256u64 }
+    for i in 0u64..n {
+        entry.bytes[i] = bytes[i]
+    }
+    entry.len = n.to_u8()
+    st.pending.push(entry)
+    true
+}
+
+pub fn overflow(mut st: InputState) {
+    st.stopped = true
+    st.stats.dropped += 1u32
+}
+
+pub fn emit_move(mut st: InputState, bytes: [u8]) {
+    if !st.pending.is_empty() {
+        let n = if bytes.len() < 76u64 { bytes.len() } else { 76u64 }
+        for i in 0u64..n {
+            st.held_move[i] = bytes[i]
+        }
+        st.has_held_move = true
+        return
+    }
+    emit_move_now(mut st, bytes)
+}
+
+fn emit_move_now(mut st: InputState, bytes: [u8]) {
+    if st.events.emit_pointer_move(bytes).is_some() {
+        st.stats.events_emitted += 1u32
+    } else {
+        st.stats.dropped += 1u32
+    }
+}
+
+pub fn flush(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+) {
+    let idx: u64 = 0u64
+    let n = st.pending.len()
+    while idx < n {
+        let e = st.pending[idx]
+        if e.discarded {
+            idx += 1u64
+            continue
+        }
+        let slice = e.bytes[0u64..e.len.to_u64()]
+        if e.is_gesture_end {
+            commit_gesture_end(mut st, e.start_seq, e.event_type, slice)
+            idx += 1u64
+            continue
+        }
+        if st.events.emit_critical(e.event_type, slice).is_some() {
+            st.stats.events_emitted += 1u32
+            idx += 1u64
+        } else {
+            break
+        }
+    }
+    if idx > 0u64 {
+        let rest: Vec<PendingQueueEntry> = []
+        for k in idx..n {
+            rest.push(st.pending[k])
+        }
+        st.pending = move rest
+    }
+    if !st.pending.is_empty() {
+        return
+    }
+    if st.stopped {
+        recover(mut st, tree, win)
+        return
+    }
+    if st.has_held_move {
+        st.has_held_move = false
+        let m = st.held_move
+        emit_move_now(mut st, m[0u64..76u64])
+    }
+}
+
+fn recover(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+) {
+    st.tooltip_reports = TooltipReports.new()
+    st.has_held_move = false
+    let ts = st.now_ns
+    let rst = encode_reset_buf(ts)
+    if st.events.emit_critical(EVT_INPUT_RESET, rst[0u64..8u64]).is_none() {
+        // Stream still full; retried by the next flush.
+        return
+    }
+    st.stats.events_emitted += 1u32
+    st.stats.resets += 1u32
+    st.stopped = false
+    let root_live = tree.is_live(st.root)
+    release_lost_input(mut st, tree, win, ts, false)
+    st.drop_target = zrowui_core_wire.Handle.null()
+    st.drop_kinds = 0u32
+    if !st.native_owns(st.hover) || !root_live || st.live_index(tree, win, st.hover).is_none() {
+        st.hover = zrowui_core_wire.Handle.null()
+    }
+    let kept: u32 = 0u32
+    for i in 0u64..st.hover_len.to_u64() {
+        let m = st.hover_chain[i]
+        if !st.native_owns(m) || !root_live || st.live_index(tree, win, m).is_none() {
+            continue
+        }
+        st.hover_chain[kept.to_u64()] = m
+        kept += 1u32
+    }
+    st.hover_len = kept
+    if !st.native_owns(st.capture) || !root_live || st.live_index(tree, win, st.capture).is_none() {
+        st.capture = zrowui_core_wire.Handle.null()
+        st.held = 0u32
+        st.capture_buttons = 0u32
+        st.capture_press_pending = false
+        st.fwd_buttons = 0u32
+        st.touch.synth_touch_id = 0u32
+    }
+    st.fwd_target = zrowui_core_wire.Handle.null()
+    reset_held_keys(mut st)
+    st.swallow_len = 0u32
+    st.key_press = zrowui_core_wire.Handle.null()
+    st.has_traversal_tab = false
+    st.tab_skip.clear()
+    st.tab_skip_handles.clear()
+    st.displaced_trackpad = [false, false]
+    if root_live {
+        if st.live_index(tree, win, st.focus) is .Some(f) {
+            if st.native_node(tree, f) {
+                focus_event_js(mut st, EVT_FOCUS, handle_of(tree, f), zrowui_core_wire.FOCUS_REASON_RESET, ts)
+            } else {
+                focus_event(mut st, tree, EVT_FOCUS, f, zrowui_core_wire.FOCUS_REASON_RESET, ts)
+                if st.stop != INPUT_STOP_NONE && inner_stops_of(tree, f) != 0u32 {
+                    stop_event(mut st, tree, f, zrowui_core_wire.FOCUS_REASON_RESET, ts)
+                }
+            }
+        }
+    }
+}
+
+pub fn release_lost_input(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    ts: u64,
+    closing: bool,
+) {
+    st.double_press.active = false
+    st.bar_drag = zrowui_core_wire.Handle.null()
+    pan_retire(mut st, tree, win, ts, closing)
+    retire_pinch_and_rotate(mut st, tree, win, ts)
+    swipe_abort(mut st)
+    drag_out_abort(mut st)
+    st.displaced_trackpad = [false, false]
+    st.tab_skip.clear()
+    st.tab_skip_handles.clear()
+    st.has_traversal_tab = false
+    st.touch.reset()
+}
+
+pub fn retire_window_gestures(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    ts: u64,
+    closing: bool,
+) {
+    st.double_press.active = false
+    st.bar_drag = zrowui_core_wire.Handle.null()
+    if st.owns_split() {
+        split_finish(mut st, zrowui_abi.INPUT_SPLIT_REASON_CANCEL, ts, false)
+    }
+    if st.owns_pan_zoom() && (closing || (st.pan_zoom.gesture.kind is .Drag)) {
+        pan_zoom_end(mut st, tree, zrowui_abi.INPUT_PAN_ZOOM_REASON_CANCEL, ts, closing)
+    }
+    pan_retire(mut st, tree, win, ts, closing)
+    retire_pinch_and_rotate(mut st, tree, win, ts)
+    swipe_abort(mut st)
+    drag_out_abort(mut st)
+    if closing {
+        finalize_gesture_ends(mut st)
+        st.pending.clear()
+    }
+}
+
+pub fn finalize_gesture_ends(mut st: InputState) {
+    let n = st.pending.len()
+    for i in 0u64..n {
+        let e = st.pending[i]
+        if e.is_gesture_end && !e.discarded {
+            let slice = e.bytes[0u64..e.len.to_u64()]
+            commit_gesture_end(mut st, e.start_seq, e.event_type, slice)
+            st.pending[i].discarded = true
+        }
+    }
+    st.gesture_ends_reserved = 0u32
+}
+
+pub fn emit_responder_terminate(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    node: u32,
+    ts_in: u64,
+) {
+    let h = handle_of(tree, node)
+    let ts = st.ts_of(ts_in)
+    let p = zrowui_core_wire.InputResponderTerminate {
+        target_index: h.index,
+        target_generation: h.generation,
+        timestamp_lo: (ts & 0xFFFF_FFFFu64).to_u32(),
+        timestamp_hi: (ts >> 32u64).to_u32(),
+    }
+    let bytes = encode_responder_terminate_buf(p)
+    let _ = emit_critical_accepted(mut st, EVT_RESPONDER_TERMINATE, bytes[0u64..16u64])
+}
+
+pub fn note_wheel(mut st: InputState, timestamp_ns: u64) {
+    let cap = std.u64.MAX - WHEEL_HOVER_HOLD_NS
+    let target = if timestamp_ns > cap { std.u64.MAX } else { timestamp_ns + WHEEL_HOVER_HOLD_NS }
+    if target > st.wheel_hold_until {
+        st.wheel_hold_until = target
+    }
+}
+
+/// A wheel moved something a moment ago: the notches of one turn do not come in every frame.
+pub fn wheel_held(st: InputState, now_ns: u64) -> bool { now_ns < st.wheel_hold_until }
+
+pub fn forget_native_target(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    h: zrowui_core_wire.Handle,
+) {
+    if h.generation == 0u32 {
+        return
+    }
+    if handles_eq(st.capture, h) {
+        let captured = st.held & st.capture_buttons
+        if tree.is_live(st.root) {
+            let cancel_raw = RawInput.pointer(.Cancel, st.last_x, st.last_y, 0u32, 0u32, st.now_ns)
+            end_forward(mut st, tree, win, st.root, cancel_raw)
+        } else {
+            st.fwd_buttons = 0u32
+            st.fwd_target = zrowui_core_wire.Handle.null()
+        }
+        release_buttons(mut st, captured)
+        st.capture = zrowui_core_wire.Handle.null()
+        st.capture_buttons = 0u32
+        st.capture_button = 0u32
+        st.capture_press_pending = false
+    }
+    if handles_eq(st.hover, h) {
+        st.hover = zrowui_core_wire.Handle.null()
+    }
+    drop_from_chain(mut st, h)
+    if handles_eq(st.focus, h) {
+        pan_retire_key(mut st, tree, win, st.now_ns, .Report)
+        st.focus = zrowui_core_wire.Handle.null()
+        focus_event_js(mut st, EVT_BLUR, h, zrowui_core_wire.FOCUS_REASON_HIDDEN, 0u64)
+    }
+    if handles_eq(st.focus_request, h) {
+        st.focus_request = zrowui_core_wire.Handle.null()
+        if st.focus_request_js {
+            focus_dropped(mut st, h, zrowui_abi.INPUT_FOCUS_DROP_GONE)
+        }
+    }
+}
+
+fn modifiers_changed(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    raw: RawInput,
+) {
+    if raw.modifiers == st.modifiers {
+        return
+    }
+    st.modifiers = raw.modifiers
+    if !st.has_native_adapter || !tree.is_live(st.root) {
+        return
+    }
+    let owner = if st.capture.generation != 0u32 { st.capture } else { st.hover }
+    if st.live_index(tree, win, owner).is_none() || !st.native_owns(owner) {
+        return
+    }
+    st.native_calls.push(NativeCall {
+        kind: .Modifiers,
+        target: owner,
+        pointer_kind: .Move,
+        button: 0u32,
+        buttons_held: st.held,
+        modifiers: raw.modifiers,
+        focused: false,
+        reason: 0u32,
+        x: st.last_x,
+        y: st.last_y,
+        timestamp_ns: raw.timestamp_ns,
+    })
+}
+
+fn admit_native(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    raw: RawInput,
+) -> bool {
+    if !st.has_native_adapter || !tree.is_live(st.root) {
+        return false
+    }
+    let root = st.root
+    match raw.kind {
+        .KeyDown | .KeyUp => {
+            return st.native_owns(st.focus) && key_bytes_eq(raw.key, raw.key_len, "Tab") && !declined_tab(st, raw)
+        },
+        .Cancel => return st.native_owns(st.capture),
+        .Exit => return chain_has_native(st) || st.native_owns(st.capture),
+        _ => {},
+    }
+    if !std.f32.is_finite(raw.x) || !std.f32.is_finite(raw.y) {
+        return false
+    }
+    if st.live_index(tree, win, st.capture).is_some() && st.native_owns(st.capture) {
+        return true
+    }
+    if raw.kind is .ButtonUp {
+        return false
+    }
+    let top = top_modal(tree, win, root)
+    let .Some(deepest) = hit_scoped(tree, win, root, top, raw.x, raw.y, st.default_continuous, st.scroll_pins.view_of()).deepest else {
+        return false
+    }
+    let .Some(target) = pointer_target(st, tree, root, deepest) else { return false }
+    if !st.native_node(tree, target) {
+        return false
+    }
+    st.capture = zrowui_core_wire.Handle.null()
+    st.held = 0u32
+    st.touch.synth_touch_id = 0u32
+    st.fwd_buttons = 0u32
+    st.fwd_target = zrowui_core_wire.Handle.null()
+    true
+}
+
+pub fn handle_raw(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    raw: RawInput,
+) {
+    let _ = handle_accepted(mut st, mut tree, win, raw)
+}
+
+pub fn handle_accepted(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    raw: RawInput,
+) -> bool {
+    let was_stopped = st.stopped
+    flush(mut st, tree, win)
+    if !accepts_pointer(st, raw) {
+        let _ = sync_states(mut st, mut tree, win, false)
+        return false
+    }
+    match raw.kind {
+        .KeyDown | .KeyUp => {
+            if is_modifier_name(raw.key, raw.key_len) || key_bytes_eq(raw.key, raw.key_len, "CapsLock") {
+                modifiers_changed(mut st, tree, win, raw)
+            }
+        },
+        .ButtonDown | .ButtonUp | .Move => {
+            st.modifiers = raw.modifiers
+        },
+        _ => {},
+    }
+    if (raw.kind is .KeyUp) && finish_owned_text_key(mut st, raw, was_stopped, true) {
+        let _ = sync_states(mut st, mut tree, win, false)
+        return true
+    }
+    if pan_continue_key(mut st, tree, win, raw) {
+        let _ = sync_states(mut st, mut tree, win, false)
+        return true
+    }
+    if (raw.kind is .KeyUp) && !raw.no_keycode && owns_gesture_key(st, raw.keycode) {
+        if accept_gesture_key_up(mut st, raw.keycode, raw.timestamp_ns, raw.modifiers) is .Some(g) {
+            settle_gesture_end(mut st, tree, win, g, !st.stopped)
+        }
+        let _ = sync_states(mut st, mut tree, win, false)
+        return true
+    }
+    if (raw.kind is .KeyDown) && raw.repeat && !raw.no_keycode && owns_gesture_key(st, raw.keycode) {
+        if !st.stopped && tree.is_live(st.root) {
+            if !pinch_key(mut st, tree, win, st.root, raw) {
+                let _ = rotate_key(mut st, tree, win, st.root, raw)
+            }
+        }
+        let _ = sync_states(mut st, mut tree, win, false)
+        return true
+    }
+    if (raw.kind is .KeyDown) && !raw.repeat {
+        if !raw.no_keycode {
+            if accept_gesture_key_up(mut st, raw.keycode, raw.timestamp_ns, raw.modifiers) is .Some(g) {
+                settle_gesture_end(mut st, tree, win, g, false)
+            }
+        }
+        fresh_pan_key(mut st, raw.keycode)
+    }
+    if (raw.kind is .KeyDown) && raw.repeat && text_owns_key(st, raw.keycode) {
+        let _ = sync_states(mut st, mut tree, win, false)
+        return true
+    }
+    if (raw.kind is .KeyDown) && !raw.repeat {
+        retire_text_key(mut st, raw.keycode)
+    }
+    if st.stopped && !((raw.kind is .Cancel) && (raw.cancel_scope is .Window)) && !admit_native(mut st, tree, win, raw) {
+        st.stats.ignored += 1u32
+        let _ = sync_states(mut st, mut tree, win, false)
+        return false
+    }
+    if raw.key_len.to_u64() > MAX_KEY_BYTES || !tree.is_live(st.root) {
+        let _ = sync_states(mut st, mut tree, win, false)
+        return false
+    }
+    let root = st.root
+    match raw.kind {
+        .KeyDown | .KeyUp => handle_key(mut st, mut tree, win, root, raw),
+        .Cancel => {
+            handle_pointer(mut st, mut tree, win, root, raw)
+            if (raw.cancel_scope is .Window) && !st.stopped {
+                release_all_keys(mut st, tree, win, root, raw.timestamp_ns)
+            }
+        },
+        _ => {
+            if !std.f32.is_finite(raw.x) || !std.f32.is_finite(raw.y) {
+                let _ = sync_states(mut st, mut tree, win, false)
+                return false
+            }
+            handle_pointer(mut st, mut tree, win, root, raw)
+        },
+    }
+    let _ = sync_states(mut st, mut tree, win, false)
+    true
+}

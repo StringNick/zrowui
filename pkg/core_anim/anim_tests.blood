@@ -1,0 +1,269 @@
+// Unit tests for `curve.blood`, `anim.blood`, and `interpolate_*.blood`.
+// Covers transition encoding/validation, springs, transition & zrow cubic-beziers, color mixing,
+// loop timing/morph helpers, reduced motion, tint cold block, discrete pairs (fx_shadows_eq),
+// interpolation table parsing/evaluation/overlay/restarts, and zero-alloc budgets.
+namespace zrowui_core_anim
+
+fn approx_f64_a(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    (if d < 0.0f64 { -d } else { d }) <= eps
+}
+
+fn approx_f32_a(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    (if d < 0.0f32 { -d } else { d }) <= eps
+}
+
+@budget(max_heap_allocs: 0)
+fn budget_solve_spring(x: f64, v: f64, m: f64, k: f64, c: f64, dt: f64) -> (f64, f64) {
+    solve_spring(x, v, m, k, c, dt)
+}
+
+@budget(max_heap_allocs: 0)
+fn budget_mix_color(a: Color, b: Color, k: f32) -> Color {
+    mix_color(a, b, k)
+}
+
+@budget(max_heap_allocs: 0)
+fn budget_interp_eval_track(t: InterpTable, tr: InterpTrack, r: InterpReading) -> u32 {
+    interp_eval_track(t, tr, r)
+}
+
+@budget(max_heap_allocs: 0)
+fn budget_interp_apply_driven_view(d: Driven, mut st: PaintDrivenView) {
+    interp_apply_driven_view(d, mut st)
+}
+
+fn make_interp_scroll_table(target: u8, compose: u8, easing: u8, s0_in: f32, s0_out: u32, s1_in: f32, s1_out: u32) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    // Header (16B): version=2, nsources=1, ntracks=1, reserved=0.
+    push_u32_le(mut b, INTERP_VERSION)
+    push_u32_le(mut b, 1u32)
+    push_u32_le(mut b, 1u32)
+    push_u32_le(mut b, 0u32)
+    // Source (16B): kind=scroll_y(1), dir=0, origin=0, slot=0, group=0, b=0, c=0.
+    b.push(1u8)
+    b.push(0u8)
+    b.push(0u8)
+    b.push(0u8)
+    push_u32_le(mut b, 0u32)
+    push_u32_le(mut b, 0u32)
+    push_u32_le(mut b, 0u32)
+    // Track (32B): target, slot=0, count=2, flags=0, compose, easing, pad=0,0, prop=0, params=[0;4], reserved=0.
+    b.push(target)
+    b.push(0u8)
+    b.push(2u8)
+    b.push(0u8)
+    b.push(compose)
+    b.push(easing)
+    b.push(0u8)
+    b.push(0u8)
+    push_u32_le(mut b, 0u32)
+    for _ in 0u32..4u32 { push_u32_le(mut b, 0u32) }
+    push_u32_le(mut b, 0u32)
+    // Stops (2 * 12B): unit=px(0), input, output.
+    push_u32_le(mut b, 0u32)
+    push_f32_le(mut b, s0_in)
+    push_u32_le(mut b, s0_out)
+    push_u32_le(mut b, 0u32)
+    push_f32_le(mut b, s1_in)
+    push_u32_le(mut b, s1_out)
+    b
+}
+
+test "anim: encode/decode/validate all easings, delay bits, reserved bits, discrete masks" {
+    for raw_e in 0u8..=10u8 {
+        let .Some(ez) = easing_from_u8(raw_e) else { assert false; return }
+        let spec = AnimSpec { duration_ms: 250u16, easing: ez, props: 0x0003u16, delay_ms: 120u16 }
+        let word = anim_encode(spec)
+        assert anim_validate(word)
+        let dec = anim_decode(word)
+        assert dec.duration_ms == 250u16
+        assert dec.delay_ms == 120u16
+        assert dec.props == 0x0003u16
+        assert easing_to_u8(dec.easing) == raw_e
+    }
+    // Reserved bits 40..47 must be rejected.
+    let ok = anim_encode(AnimSpec { duration_ms: 100u16, easing: .Linear, props: 1u16, delay_ms: 0u16 })
+    assert anim_validate(ok)
+    assert !anim_validate(ok | (1u64 << 40u64))
+    // Unknown easing 11 rejected.
+    assert !anim_validate((ok & (std.u64.MAX ^ (0xffu64 << 16u64))) | (11u64 << 16u64))
+    // Delay bits 48..63 preserved.
+    let delayed = anim_encode(AnimSpec { duration_ms: 100u16, easing: .EaseOut, props: 4u16, delay_ms: 60000u16 })
+    assert anim_validate(delayed)
+    assert anim_decode(delayed).delay_ms == 60000u16
+}
+
+test "curve: springs, presets, transition & zrow cubic-bezier, mix_color, and loop helpers" {
+    let sp = spring_from_duration(500_000_000i64, 0.0f64)?
+    let sm = smooth_spring()
+    assert approx_f64_a(sp.m, sm.m, 1e-12f64)
+    assert approx_f64_a(sp.k, sm.k, 1e-12f64)
+    assert approx_f64_a(sp.c, sm.c, 1e-12f64)
+    // Invalid spring rejected.
+    let bad_sp: bool = match (try spring_from_duration(-1i64, 0.0f64)) { .Err(e) => match e { .BadSpring => true, _ => false }, .Ok(_) => false }
+    assert bad_sp
+
+    // Critically damped, underdamped, and overdamped springs converge toward 0.
+    let (xc, vc) = budget_solve_spring(1.0f64, 0.0f64, 1.0f64, 100.0f64, 20.0f64, 2.0f64)
+    assert approx_f64_a(xc, 0.0f64, 1e-3f64) && approx_f64_a(vc, 0.0f64, 1e-2f64)
+    let (xu, _) = budget_solve_spring(1.0f64, 0.0f64, 1.0f64, 100.0f64, 5.0f64, 4.0f64)
+    assert approx_f64_a(xu, 0.0f64, 1e-3f64)
+    let (xo, _) = budget_solve_spring(1.0f64, 0.0f64, 1.0f64, 100.0f64, 40.0f64, 4.0f64)
+    assert approx_f64_a(xo, 0.0f64, 1e-3f64)
+
+    // transition cubic-bezier endpoints & monotonicity.
+    let bz = Bezier4 { x1: 0.42f32, y1: 0.0f32, x2: 0.58f32, y2: 1.0f32 }
+    assert transition_cubic_bezier(bz, 0.0f32) == 0.0f32
+    assert transition_cubic_bezier(bz, 1.0f32) == 1.0f32
+    let mid_b = transition_cubic_bezier(bz, 0.5f32)
+    assert approx_f32_a(mid_b, 0.5f32, 1e-3f32)
+    assert transition_cubic_bezier(bz, 0.25f32) < mid_b && mid_b < transition_cubic_bezier(bz, 0.75f32)
+
+    // zrow cubic-bezier endpoints & linear diagonal.
+    assert zrow_cubic_bezier(0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64) == 0.0f64
+    assert approx_f64_a(zrow_cubic_bezier(0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.37f64), 0.37f64, 1e-5f64)
+    assert approx_f64_a(zrow_cubic_bezier(0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64), 1.0f64, 1e-11f64)
+
+    // mix_color endpoints & midpoint.
+    let black = Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+    let white = Color { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
+    assert budget_mix_color(black, white, 0.0f32) == black
+    assert budget_mix_color(black, white, 1.0f32) == white
+    let grey = budget_mix_color(black, white, 0.5f32)
+    assert grey.r >= 127u8 && grey.r <= 128u8 && grey.a == 255u8
+
+    // Loop word validation & phase evaluation (delegates to zrowui_abi).
+    let tw = loop_timing_word(1000u32, .Linear, .Repeat, 0u32, .Clock)
+    let rw = loop_range_word(0.0f32, 100.0f32)
+    assert loop_timing_ok(tw)
+    assert loop_range_ok(rw)
+    let .Some(ls) = loop_decode(tw, rw) else { assert false; return }
+    let clk = LoopClock { now_ns: 250_000_000u64, still: false, untimed: false, mount_ns: 0u64 }
+    assert approx_f64_a(loop_phase_of(ls, clk), 0.25f64, 1e-9f64)
+    assert approx_f32_a(loop_value(ls, clk), 25.0f32, 1e-4f32)
+}
+
+test "anim: reduced motion, tint cold block, snapshot, translate, clear_blur, discrete shadows" {
+    let st = anim_state_new()
+    let cur = anim_vals_default()
+    cur.opacity = 0.0f32
+    cur.transform.translate = [100.0f32, 50.0f32]
+    let tm = anim_timing_default(AnimSpec { duration_ms: 200u16, easing: .Linear, props: 0xffffu16, delay_ms: 0u16 })
+    let fore = AnimFore { tint: .Some(Color { r: 255u8, g: 0u8, b: 0u8, a: 255u8 }), deco: .None, shadow: .None }
+    anim_enable_tint(mut st)
+    // First advance seeds initial state.
+    let _ = anim_advance_fore(mut st, cur, fore, tm, AnimClock { now_ns: 0u64, snap: true, still: false, untimed: false })
+    // Change under reduced motion: geometry snaps, opacity fades smoothly.
+    let cur2 = cur
+    cur2.opacity = 1.0f32
+    cur2.transform.translate = [200.0f32, 80.0f32]
+    let fore2 = AnimFore { tint: .Some(Color { r: 0u8, g: 0u8, b: 255u8, a: 255u8 }), deco: .None, shadow: .None }
+    anim_mark_tint(mut st)
+    let _ = anim_advance_fore(mut st, cur2, fore2, tm, AnimClock { now_ns: 100_000_000u64, snap: true, still: false, untimed: false })
+    assert st.shown.transform.translate[0] == 200.0f32
+    assert st.shown.transform.translate[1] == 80.0f32
+
+    // Translate shifts shown/from/target layout origin (x, y) together.
+    let base_x = st.shown.x
+    let base_y = st.shown.y
+    anim_translate(mut st, 10.0f32, -5.0f32)
+    assert st.shown.x == base_x + 10.0f32
+    assert st.shown.y == base_y - 5.0f32
+
+    // Snapshot & clear_blur.
+    let snap = anim_snapshot_at(mut st, cur2, 150_000_000u64)
+    assert snap.x == base_x + 10.0f32
+    anim_clear_blur(mut st)
+    assert st.shown.blur == 0.0f32
+
+    // Discrete shadow pair ignores stale slots past count (via fx_shadows_eq).
+    let black = Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+    let white = Color { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
+    let empty_sh = Shadow { color: COLOR_CLEAR, dx: 0.0f32, dy: 0.0f32, blur: 0.0f32, spread: 0.0f32, inset: false }
+    let shs_a = FxShadows { count: 1u32, items: [empty_sh; 8] }
+    shs_a.items[0] = Shadow { color: black, dx: 2.0f32, dy: 3.0f32, blur: 4.0f32, spread: 0.0f32, inset: false }
+    shs_a.items[1] = Shadow { color: white, dx: 99.0f32, dy: 99.0f32, blur: 99.0f32, spread: 0.0f32, inset: true }
+    let shs_b = shs_a
+    shs_b.items[1] = Shadow { color: COLOR_CLEAR, dx: 1.0f32, dy: 2.0f32, blur: 3.0f32, spread: 4.0f32, inset: false }
+    assert fx_shadows_eq(shs_a, shs_b)
+    let fx_a = FxValues { shadows: .Some(shs_a), gradient: .None, effect: .None, program: .None, filter: .None, backdrop_frosted: .None, backdrop_program: .None }
+    let fx_b = FxValues { shadows: .Some(shs_b), gradient: .None, effect: .None, program: .None, filter: .None, backdrop_frosted: .None, backdrop_program: .None }
+    let sh_spec = AnimSpec { duration_ms: 100u16, easing: .Linear, props: 0u16, delay_ms: 0u16 }
+    anim_advance_discrete_pair(mut st, fx_a, sh_spec, sh_spec, AnimClock { now_ns: 0u64, snap: false, still: false, untimed: false })
+    anim_advance_discrete_pair(mut st, fx_b, sh_spec, sh_spec, AnimClock { now_ns: 50_000_000u64, snap: false, still: false, untimed: false })
+}
+
+test "interpolate: v2 validation, track eval, clamp/identity, view apply, and restart keys" {
+    // Scroll Y 0..100 -> opacity 0.0..1.0 (target 0, compose set=0, easing linear=0).
+    let bytes = make_interp_scroll_table(0u8, 0u8, 0u8, 0.0f32, std.f32.to_bits(0.0f32), 100.0f32, std.f32.to_bits(1.0f32))
+    let tbl = interp_parse(bytes.view_of())?
+    assert tbl.nsources == 1u8 && tbl.ntracks == 1u8
+
+    // Bad version refused.
+    let bad = bytes.clone()
+    bad[0] = 99u8
+    let refused: bool = match (try interp_validate(bad.view_of())) { .Err(e) => match e { .Malformed => true, _ => false }, .Ok(_) => false }
+    assert refused
+
+    let r0 = InterpReading { ok: true, input: 0.0f64, range: 200.0f64, viewport: 100.0f64, subject: 50.0f64 }
+    let r50 = r0
+    r50.input = 50.0f64
+    let r150 = r0
+    r150.input = 150.0f64
+
+    let w0 = budget_interp_eval_track(tbl, tbl.tracks[0], r0)
+    let w50 = budget_interp_eval_track(tbl, tbl.tracks[0], r50)
+    let w150 = budget_interp_eval_track(tbl, tbl.tracks[0], r150)
+    assert approx_f32_a(std.f32.from_bits(w0), 0.0f32, 1e-6f32)
+    assert approx_f32_a(std.f32.from_bits(w50), 0.5f32, 1e-6f32)
+    // Clamped above max stop.
+    assert approx_f32_a(std.f32.from_bits(w150), 1.0f32, 1e-6f32)
+
+    // Apply driven view to PaintDrivenView (zero heap allocs).
+    let d = driven_new()
+    driven_set_value(mut d, 0u8, w50)
+    let black = Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+    let white = Color { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
+    let view = PaintDrivenView {
+        opacity: 1.0f32, radius: 0.0f32
+        transform: TransformValues { translate: [0.0f32, 0.0f32], scale: [1.0f32, 1.0f32], rotate: 0.0f32, origin: [0.5f32, 0.5f32], rotate3d: [0.0f32, 0.0f32], perspective: 0.0f32, origin_units: 0u32, skew: [0.0f32, 0.0f32], origin_z: 0.0f32, list: 0u64 }
+        background: COLOR_CLEAR, has_wide_background: false, border_color: COLOR_CLEAR
+        shadow: .None, text_color: black, text_color_set: false
+        tint: .None, deco_color: COLOR_CLEAR, deco_color_set: false
+        corner_phys: [0.0f32; 4], corner_set: 0u8
+        side_color_phys: [COLOR_CLEAR; 4], side_color_set: 0u8
+        outline_color: COLOR_CLEAR
+    }
+    budget_interp_apply_driven_view(d, mut view)
+    assert approx_f32_a(view.opacity, 0.5f32, 1e-6f32)
+
+    // Shadow & border radius helpers.
+    assert approx_f32_a(interp_border_radius_word(0.0f32, 20.0f32, 0.5f32), 10.0f32, 1e-5f32)
+    let sh0 = Shadow { color: black, dx: 0.0f32, dy: 0.0f32, blur: 0.0f32, spread: 0.0f32, inset: false }
+    let sh1 = Shadow { color: white, dx: 10.0f32, dy: 20.0f32, blur: 8.0f32, spread: 2.0f32, inset: false }
+    let shm = interp_shadow_mix(sh0, sh1, 0.5f32)
+    assert approx_f32_a(shm.dx, 5.0f32, 1e-5f32) && approx_f32_a(shm.dy, 10.0f32, 1e-5f32)
+
+    // Restart key stability.
+    let k1 = interp_key_of_track(tbl, tbl.tracks[0])
+    assert !interp_track_restarts(k1, k1)
+}
+
+test "REGRESSION curve & safety: inflection bezier, loop_segment_of(0), trim_window(NaN), and delay_ms" {
+    let b = Bezier4 { x1: 1.0f32, y1: 0.0f32, x2: 0.0f32, y2: 1.0f32 }
+    let y_mid = transition_cubic_bezier(b, 0.5f32)
+    assert approx_f32_a(y_mid, 0.5f32, 1e-3f32)
+    let y_lo = transition_cubic_bezier(b, 0.499f32)
+    let y_hi = transition_cubic_bezier(b, 0.501f32)
+    assert y_lo <= y_mid && y_mid <= y_hi
+    // Out-of-range control points are clamped safely without NaN.
+    let bad_b = Bezier4 { x1: -2.0f32, y1: 0.0f32, x2: 3.0f32, y2: 1.0f32 }
+    assert std.f32.is_finite(transition_cubic_bezier(bad_b, 0.3f32))
+
+    let seg0 = loop_segment_of(0.5f64, 0u32, .Linear)
+    assert seg0.index == 0u32
+    let tw = trim_window(std.f32.NAN, 0.5f32)
+    assert tw.start == 0u16 && tw.length == 0u32
+}

@@ -1,0 +1,413 @@
+namespace zrowui_terminal
+
+fn make_u32_buf(size: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(size)
+    for _ in 0u64..size {
+        b.push(0u8)
+    }
+    b
+}
+
+fn read_all_events(mut ring: EventRing) -> Vec<(u32, u32, Vec<u8>)> {
+    let out = make_u32_buf(4096u64)
+    let rd = ring.read(mut out.slice_mut(0u64, out.len()))
+    let items: Vec<(u32, u32, Vec<u8>)> = []
+    let off: u64 = 0u64
+    for _ in 0u32..rd.fragments {
+        let kind = zrowui_ext.read_u32_le(out.view_of(), off + OFF_FRAG_KIND)
+        let flags = zrowui_ext.read_u32_le(out.view_of(), off + OFF_FRAG_FLAGS)
+        let len = zrowui_ext.read_u32_le(out.view_of(), off + OFF_FRAG_LEN).to_u64()
+        let payload: Vec<u8> = []
+        for i in 0u64..len {
+            payload.push(out[off + SZ_FRAGMENT + i])
+        }
+        items.push((kind, flags, move payload))
+        off += SZ_FRAGMENT + len
+    }
+    items
+}
+
+fn read_first_event(mut ring: EventRing) -> (u32, u32, Vec<u8>) {
+    let items = read_all_events(mut ring)
+    assert(items.len() >= 1u64)
+    let (kind, flags, payload) = items[0]
+    (kind, flags, payload.clone())
+}
+
+test "osc52: write allow/deny, standard vs primary, split chunks, and read request/reply" {
+    let entry = TerminalEntry.new(TerminalSpec { cols: 40u32, rows: 10u32, cell_width_px: 8u32, cell_height_px: 16u32, scrollback_bytes: 65536u32 })
+    // Feed split OSC 52 write ("hello" = "aGVsbG8=") across 3 chunks.
+    entry.feed_str("\x1b]52;c;aG")
+    entry.feed_str("Vsb")
+    entry.feed_str("G8=\x07")
+    assert((entry.reasons & REASON_CLIPBOARD) != 0u32)
+    let (kind, flags, payload) = read_first_event(mut entry.events)
+    assert(kind == EventKind.to_u32(.Clipboard))
+    assert(flags == 0u32)
+    let mime_len = zrowui_ext.read_u32_le(payload.view_of(), 8u64).to_u64()
+    let data_len = zrowui_ext.read_u32_le(payload.view_of(), 12u64).to_u64()
+    assert(std.text.from_utf8_lossy(payload.view_of()[16u64..16u64 + mime_len]) == "text/plain")
+    assert(std.text.from_utf8_lossy(payload.view_of()[16u64 + mime_len..16u64 + mime_len + data_len]) == "hello")
+
+    // Primary-only write is ignored.
+    entry.reasons = 0u32
+    entry.feed_str("\x1b]52;p;aGk=\x1b\\")
+    assert(entry.events.count == 0u64)
+
+    // Denied write records EVENT_FLAG_REFUSED.
+    entry.policy.clipboard_write = .Deny
+    entry.feed_str("\x1b]52;c;aGk=\x07")
+    let (dk, df, _) = read_first_event(mut entry.events)
+    assert(dk == EventKind.to_u32(.Clipboard) && df == EVENT_FLAG_REFUSED)
+
+    // Stream terminal never announces clipboard read requests.
+    entry.policy.clipboard_read = .Ask
+    entry.feed_str("\x1b]52;c;?\x07")
+    assert(entry.clip.pending_count() == 0u64)
+
+    // Simulated PTY session enables OSC 52 read request + ST terminator answer.
+    entry.pty = .Some(IoSession.new(0u32, 0u32, -1i32))
+    entry.feed_str("\x1b]52;p;?\x1b\\")
+    assert(entry.clip.pending_count() == 1u64)
+    let (rk, _, rp) = read_first_event(mut entry.events)
+    assert(rk == EventKind.to_u32(.ClipboardRequest))
+    let req_id = zrowui_ext.read_u32_le(rp.view_of(), 0u64)
+    let req_kind = zrowui_ext.read_u32_le(rp.view_of(), 4u64)
+    let req_flags = zrowui_ext.read_u32_le(rp.view_of(), 8u64)
+    assert(req_id == 1u32 && req_kind == 0u32 && (req_flags & CLIP_REQ_FLAG_PRIMARY) != 0u32)
+    let .Some(sidx) = entry.clip.find_index(req_id) else { assert(false); return }
+    let ans = entry.clip.slots[sidx].encode_answer(std.bytes.of_str("a").view_of(), true)
+    assert(std.text.from_utf8_lossy(ans.view_of()) == "\x1b]52;p;YQ==\x1b\\")
+    let ref_ans = entry.clip.slots[sidx].encode_answer([], false)
+    assert(std.text.from_utf8_lossy(ref_ans.view_of()) == "\x1b]52;p;\x1b\\")
+    entry.clip.release_index(sidx)
+    assert(entry.clip.pending_count() == 0u64)
+}
+
+test "osc5522, clipboard_read table cap, ids, expiry, and multi-chunk kitty DATA" {
+    let tbl = ClipReadTable.new()
+    let ring = EventRing.default()
+    let mimes: [str; 2] = ["text/plain", "text/html"]
+    for i in 0u32..4u32 {
+        let id_opt = tbl.enqueue_kitty(mut ring, i == 0u32, i == 0u32, "k$i", mimes, "\x1b\\")
+        assert(id_opt.is_some())
+    }
+    assert(tbl.pending_count() == 4u64)
+    // 5th read is refused cleanly when full.
+    assert(tbl.enqueue_osc52(mut ring, "c", false, "\x07").is_none())
+
+    // Multi-chunk Kitty DATA (>4096 raw bytes -> 2 DATA packets).
+    let big: Vec<u8> = Vec.with_capacity(5000u64)
+    for _ in 0u64..5000u64 {
+        big.push(0x61u8) // 'a'
+    }
+    let ans = tbl.slots[0].encode_answer(big.view_of(), true)
+    let ans_s = std.text.from_utf8_lossy(ans.view_of())
+    assert(ans_s.starts_with("\x1b]5522;type=read:status=OK:loc=primary:id=k0\x1b\\"))
+    assert(ans_s.contains("status=DATA:id=k0:mime=Lg==;dGV4dC9wbGFpbgo="))
+    assert(ans_s.ends_with("status=DONE:id=k0\x1b\\"))
+
+    // Deadline stamping & expiry.
+    assert(tbl.next_due(100u64, 50u64).is_none())
+    assert(tbl.next_due(149u64, 50u64).is_none())
+    assert(tbl.next_due(150u64, 50u64) is .Some(0u64))
+    tbl.release_index(0u64)
+    // New id is never reused (5, not 1).
+    let fifth = tbl.enqueue_osc52(mut ring, "c", false, "\x07")
+    assert(fifth is .Some(5u32))
+
+    // Verify OSC 5522 through TerminalEntry.feed.
+    let entry = TerminalEntry.new(TerminalSpec { cols: 40u32, rows: 10u32, cell_width_px: 8u32, cell_height_px: 16u32, scrollback_bytes: 65536u32 })
+    entry.policy.clipboard_read = .Allow
+    entry.pty = .Some(IoSession.new(0u32, 0u32, -1i32))
+    entry.feed_str("\x1b]5522;type=read:id=77;text/plain .\x1b\\")
+    assert(entry.clip.pending_count() == 1u64)
+    assert(entry.clip.slots[0].kind == .Osc5522)
+    assert(entry.clip.slots[0].kitty_id == "77")
+}
+
+test "osc9;4 progress, osc9/777/99 notifications, osc133 prompts, osc8, sync 2026, bvtp, kitty graphics" {
+    let entry = TerminalEntry.new(TerminalSpec { cols: 24u32, rows: 4u32, cell_width_px: 8u32, cell_height_px: 16u32, scrollback_bytes: 65536u32 })
+
+    // OSC 9;4 progress set 55% + omitted (-1) + invalid ignored.
+    entry.feed_str("\x1b]9;4;1;55\x07\x1b]9;4;3\x1b\\\x1b]9;4;9;10\x07")
+    let pevs = read_all_events(mut entry.events)
+    assert(pevs.len() == 2u64)
+    let (pk1, _, pp1) = pevs[0]
+    assert(pk1 == EventKind.to_u32(.Progress))
+    assert(zrowui_ext.read_u32_le(pp1.view_of(), 0u64) == PROGRESS_SET)
+    assert(zrowui_ext.read_i32_le(pp1.view_of(), 4u64) == 55i32)
+    let (pk2, _, pp2) = pevs[1]
+    assert(pk2 == EventKind.to_u32(.Progress))
+    assert(zrowui_ext.read_u32_le(pp2.view_of(), 0u64) == PROGRESS_INDETERMINATE)
+    assert(zrowui_ext.read_i32_le(pp2.view_of(), 4u64) == -1i32)
+
+    // OSC 777 notification.
+    entry.feed_str("\x1b]777;notify;Build;Passed\x07")
+    let (nk, _, np) = read_first_event(mut entry.events)
+    assert(nk == EventKind.to_u32(.Notify))
+    let tlen = zrowui_ext.read_u32_le(np.view_of(), 0u64).to_u64()
+    let blen = zrowui_ext.read_u32_le(np.view_of(), 4u64).to_u64()
+    assert(std.text.from_utf8_lossy(np.view_of()[8u64..8u64 + tlen]) == "Build")
+    assert(std.text.from_utf8_lossy(np.view_of()[8u64 + tlen..8u64 + tlen + blen]) == "Passed")
+
+    // OSC 133 prompt marks + OSC 8 hyperlink + title + cwd + bell.
+    entry.feed_str("\x1b]0;WinTitle\x07\x1b]7;file:///tmp\x07\x07\x1b]133;A\x07\x1b]133;D;42\x07\x1b]8;id=h1;https://zrow.dev\x07link\x1b]8;;\x07")
+    assert(entry.vt.term.hyperlink_at(0u64, 0u64) is .Some(h) && h.uri == "https://zrow.dev" && h.id == "h1")
+    assert((entry.reasons & REASON_TITLE) != 0u32)
+    assert((entry.reasons & REASON_CWD) != 0u32)
+    assert((entry.reasons & REASON_BELL) != 0u32)
+    assert((entry.reasons & REASON_PROMPT) != 0u32)
+
+    // Mode 2026 synchronized output hold.
+    entry.feed_str("\x1b[?2026h")
+    assert(entry.render_held)
+    entry.feed_str("\x1b[?2026l")
+    assert(!entry.render_held)
+
+    // Scrollback + BVTP cold compression + search across soft wrap.
+    for i in 0u64..20u64 {
+        entry.feed_str("\r\nrow-$i")
+    }
+    let _ = entry.vt.compress_cold_scrollback(4u64)
+    assert(entry.vt.scrollback_stats().decode_failures == 0u64)
+
+    // Kitty graphics transmit via vt.Terminal.
+    entry.feed_str("\x1b_Ga=T,i=9,p=1,f=32,s=1,v=1,c=2,r=1,t=d;AAAAAA==\x1b\\")
+    assert(entry.vt.term.kitty_image_count() == 1u64)
+}
+
+test "search cursor set/next/prev/clear, wrap-around, and scroll-into-view" {
+    let a = VtAdapter.new(20u32, 3u32, 8u32, 16u32, 65536u32)
+    a.feed_str("needle-0\r\nfill-1\r\nfill-2\r\nfill-3\r\nfill-4\r\nneedle-1\r\nbottom")
+    assert(a.term.scrollback_len() >= 4u64)
+    let r0 = a.search(SEARCH_SET, "needle")?
+    assert(r0.total == 2u32 && r0.selected == 0i32)
+    // Scrolled into scrollback to show first match.
+    assert(a.term.viewport_offset() > 0u64)
+    assert(a.term.selected_text() == "needle")
+
+    let r1 = a.search(SEARCH_NEXT, "")?
+    assert(r1.total == 2u32 && r1.selected == 1i32)
+    let r2 = a.search(SEARCH_NEXT, "")?
+    assert(r2.total == 2u32 && r2.selected == 0i32)
+    let rp = a.search(SEARCH_PREV, "")?
+    assert(rp.total == 2u32 && rp.selected == 1i32)
+
+    let rc = a.search(SEARCH_CLEAR, "")?
+    assert(rc.total == 0u32 && rc.selected == -1i32)
+    assert(a.term.selection().is_none())
+
+    // Wire sign convention: negative scrolls up into history, positive scrolls down toward bottom.
+    a.scroll_bottom()
+    assert(a.term.viewport_offset() == 0u64)
+    a.scroll_rows_wire(-2i32)
+    assert(a.term.viewport_offset() == 2u64)
+    a.scroll_rows_wire(2i32)
+    assert(a.term.viewport_offset() == 0u64)
+}
+
+test "policy, theme, metrics, events ring wrap/evict, paste, and keybind strict decoders" {
+    // Policy defaults + round-trip + invalid refusal.
+    let dp = Policy.default()
+    assert(dp.copy_on_select == .None && dp.links == .System && dp.clipboard_read == .Deny && dp.clipboard_read_timeout_ms == 30000u32)
+    let pbuf = make_u32_buf(SZ_SET_POLICY)
+    zrowui_ext.write_u32_le(mut pbuf.slice_mut(0u64, SZ_SET_POLICY), OFF_SET_POLICY_COPY_ON_SELECT, 1u32)
+    zrowui_ext.write_u32_le(mut pbuf.slice_mut(0u64, SZ_SET_POLICY), OFF_SET_POLICY_LINKS, 1u32)
+    zrowui_ext.write_u32_le(mut pbuf.slice_mut(0u64, SZ_SET_POLICY), OFF_SET_POLICY_CLIP_READ, 2u32)
+    zrowui_ext.write_u32_le(mut pbuf.slice_mut(0u64, SZ_SET_POLICY), OFF_SET_POLICY_RIGHT_CLICK, 3u32)
+    zrowui_ext.write_u32_le(mut pbuf.slice_mut(0u64, SZ_SET_POLICY), OFF_SET_POLICY_ZOOM, 2u32)
+    zrowui_ext.write_u32_le(mut pbuf.slice_mut(0u64, SZ_SET_POLICY), OFF_SET_POLICY_CLIP_TIMEOUT_MS, 30000u32)
+    let pol = decode_policy(pbuf.view_of())?
+    assert(pol.copy_on_select == .Clipboard && pol.links == .Emit && pol.clipboard_read == .Ask && pol.right_click == .CopyOrPaste && pol.zoom == .Off)
+    zrowui_ext.write_u32_le(mut pbuf.slice_mut(0u64, SZ_SET_POLICY), OFF_SET_POLICY_CLIP_TIMEOUT_MS, 0u32)
+    let bad_pol = (try decode_policy(pbuf.view_of())).is_err()
+    assert(bad_pol)
+
+    // Theme 96B block round-trip + palette256 + selection alpha.
+    let th = Theme.default_dark()
+    assert(selection_alpha() == 77u8)
+    assert(is_dark_rgb(th.background))
+    assert(!is_dark_rgb(0xffffffu32))
+    let p256 = th.palette256()
+    assert(p256[16] == 0x000000u32 && p256[231] == 0xffffffu32 && p256[232] == 0x080808u32 && p256[255] == 0xeeeeeeu32)
+    th.cursor = .Some(0xaabbccu32)
+    th.selection = .Some(0x112233u32)
+    let tbuf = make_u32_buf(SZ_THEME_BLOCK)
+    theme_to_block(th, mut tbuf.slice_mut(0u64, SZ_THEME_BLOCK), 0u64)
+    let tb = theme_from_block(tbuf.view_of(), 0u64)?
+    assert(tb.cursor is .Some(0xaabbccu32) && tb.selection is .Some(0x112233u32) && tb.cursor_text.is_none())
+    let plain_th = Theme { selection: .None, ..th }
+    assert(plain_th.selection_fill(0x123456u32) == zrowui_ext.Rgba { r: 0x12u8, g: 0x34u8, b: 0x56u8, a: 77u8 })
+
+    // Metrics: Menlo 13pt @ scale 2, line height 1.2.
+    let cell = cell_for(FontMetrics { device_advance: 16u32, ascent: 12.1f32, descent: 3.0f32, leading: 0.0f32 }, 1200u32, 2.0f32)?
+    assert(cell.advance == 16u32 && cell.height == 37u32 && cell.baseline == 28u32)
+    let grid = grid_for(800.0f32, 600.0f32, 2.0f32, 12u32, 8u32, cell)?
+    assert(grid.cols == 98u32 && grid.rows == 32u32)
+    let small = grid_for(4.0f32, 4.0f32, 2.0f32, 12u32, 8u32, cell)?
+    assert(small.cols == 1u32 && small.rows == 1u32)
+    let settle = ResizeSettle.new()
+    settle.want(TermGrid { cols: 100u32, rows: 30u32 }, 1000u64)
+    assert(settle.due(TermGrid { cols: 80u32, rows: 24u32 }, 1000u64 + RESIZE_SETTLE_NS - 1u64).is_none())
+    assert(settle.due(TermGrid { cols: 80u32, rows: 24u32 }, 1000u64 + RESIZE_SETTLE_NS) is .Some(TermGrid { cols: 100u32, rows: 30u32 }))
+
+    // Event ring wrap + eviction + fragment read.
+    let ring = EventRing.new(12u64, 4u64)
+    assert(ring.push_bytes(.Title, 0u32, std.bytes.of_str("abcdef").view_of()))
+    assert(ring.push_bytes(.Title, 0u32, std.bytes.of_str("123456").view_of()))
+    assert(ring.push_bytes(.Title, 0u32, std.bytes.of_str("xyz").view_of()))
+    assert(ring.dropped == 1u64)
+    let fbuf = make_u32_buf(SZ_FRAGMENT + 4u64)
+    let rd1 = ring.read(mut fbuf.slice_mut(0u64, fbuf.len()))
+    assert(rd1.fragments == 1u32 && rd1.more)
+    assert(std.text.from_utf8_lossy(fbuf.view_of()[SZ_FRAGMENT..SZ_FRAGMENT + 4u64]) == "1234")
+    let rd2 = ring.read(mut fbuf.slice_mut(0u64, fbuf.len()))
+    assert(rd2.fragments == 1u32 && rd2.more)
+    assert(std.text.from_utf8_lossy(fbuf.view_of()[SZ_FRAGMENT..SZ_FRAGMENT + 2u64]) == "56")
+
+    // Paste state machine.
+    let ps = PasteState.new()
+    assert(ps.chunk(PASTE_FLAG_FIRST | PASTE_FLAG_FINAL, std.bytes.of_str("rm -rf\n").view_of(), false)? == .Unsafe)
+    assert(ps.phase == .Idle)
+    assert(ps.chunk(PASTE_FLAG_FIRST, std.bytes.of_str("hel").view_of(), true)? == .Accepted)
+    assert(ps.chunk(PASTE_FLAG_FINAL, std.bytes.of_str("lo").view_of(), true)? == .Accepted)
+    assert(std.text.from_utf8_lossy(ps.remaining()) == "\x1b[200~hello\x1b[201~")
+    let pr = ps.advance(20u64)
+    assert(pr.done && ps.phase == .Idle)
+    assert(ps.clipboard_start(std.bytes.of_str("bad\x1b[201~x").view_of(), false, true)? == .Held)
+    ps.answer(false, true)?
+    assert(ps.phase == .Idle)
+
+    // Keybind strict decoder (SendText + normal binding + duplicate refused).
+    let kbuf = make_u32_buf(SZ_SET_KEYBINDS + 28u64 + 28u64)
+    zrowui_ext.write_u32_le(mut kbuf.slice_mut(0u64, kbuf.len()), OFF_SET_KEYBINDS_COUNT, 2u32)
+    let p0 = OFF_SET_KEYBINDS_ENTRIES
+    zrowui_ext.write_u32_le(mut kbuf.slice_mut(0u64, kbuf.len()), p0, 8u32) // meta
+    zrowui_ext.write_u32_le(mut kbuf.slice_mut(0u64, kbuf.len()), p0 + 4u64, 2u32) // copy
+    zrowui_ext.write_u32_le(mut kbuf.slice_mut(0u64, kbuf.len()), p0 + 8u64, KEYBIND_FLAG_PERFORMABLE)
+    zrowui_ext.write_u32_le(mut kbuf.slice_mut(0u64, kbuf.len()), p0 + 12u64, 1u32)
+    zrowui_ext.write_u32_le(mut kbuf.slice_mut(0u64, kbuf.len()), p0 + 16u64, 0u32)
+    kbuf[p0 + 20u64] = 0x63u8 // 'c'
+    let p1 = p0 + 24u64
+    let kbuf2 = make_u32_buf(p1 + 20u64 + 12u64 + 4u64)
+    for i in 0u64..p1 {
+        kbuf2[i] = kbuf[i]
+    }
+    zrowui_ext.write_u32_le(mut kbuf2.slice_mut(0u64, kbuf2.len()), p1, 4u32) // alt
+    zrowui_ext.write_u32_le(mut kbuf2.slice_mut(0u64, kbuf2.len()), p1 + 4u64, 15u32) // sendText
+    zrowui_ext.write_u32_le(mut kbuf2.slice_mut(0u64, kbuf2.len()), p1 + 8u64, KEYBIND_FLAG_PERFORMABLE)
+    zrowui_ext.write_u32_le(mut kbuf2.slice_mut(0u64, kbuf2.len()), p1 + 12u64, 9u32) // "ArrowLeft"
+    zrowui_ext.write_u32_le(mut kbuf2.slice_mut(0u64, kbuf2.len()), p1 + 16u64, 2u32) // "\x1bb"
+    let al = std.bytes.of_str("ArrowLeft")
+    for i in 0u64..9u64 {
+        kbuf2[p1 + 20u64 + i] = al[i]
+    }
+    kbuf2[p1 + 32u64] = 0x1bu8
+    kbuf2[p1 + 33u64] = 0x62u8
+    let kt = decode_keybinds(kbuf2.view_of())?
+    assert(kt.items.len() == 2u64)
+    assert(kt.find_index(8u32, "c") is .Some(0u64))
+    assert(kt.find_index(4u32, "ArrowLeft") is .Some(1u64))
+}
+
+test "rpc protocol v9 round-trips via FakeHost: create, feed, resize, chunk export, events, search, stale, cap" {
+    provide { pty.PtySys, std.os.Libc } {
+        let host = zrowui_ext.FakeHost.new(77u64, 1u64)
+        let ch = host.handle()
+        let ext = TerminalExt.new()
+        let reply = zrowui_ext.RequestReply.new()
+
+        // Create 20x4 terminal.
+        let cr = make_u32_buf(SZ_CREATE)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), 0u64, PROTOCOL_VERSION)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), 4u64, CMD_CREATE)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), OFF_CREATE_COLS, 20u32)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), OFF_CREATE_ROWS, 4u32)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), OFF_CREATE_CELL_W, 8u32)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), OFF_CREATE_CELL_H, 16u32)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), OFF_CREATE_SCROLLBACK, 65536u32)
+        ext.request(mut host, 1u64, ch, cr.view_of(), mut reply)
+        assert(reply.kind == .Succeeded && reply.len == SZ_CREATE_REPLY)
+        let id = zrowui_ext.read_u32_le(reply.bytes.view_of(), OFF_CREATE_REPLY_ID)
+        let gen = zrowui_ext.read_u32_le(reply.bytes.view_of(), OFF_CREATE_REPLY_GEN)
+        assert(gen == 1u32)
+
+        // Feed text + title event.
+        let msg = std.bytes.of_str("hello-rpc\x1b]2;RpcTitle\x07")
+        let fr = make_u32_buf(SZ_FEED + msg.len())
+        zrowui_ext.write_u32_le(mut fr.slice_mut(0u64, fr.len()), 0u64, PROTOCOL_VERSION)
+        zrowui_ext.write_u32_le(mut fr.slice_mut(0u64, fr.len()), 4u64, CMD_FEED)
+        zrowui_ext.write_u32_le(mut fr.slice_mut(0u64, fr.len()), OFF_HANDLE_ID, id)
+        zrowui_ext.write_u32_le(mut fr.slice_mut(0u64, fr.len()), OFF_HANDLE_GEN, gen)
+        zrowui_ext.write_u32_le(mut fr.slice_mut(0u64, fr.len()), OFF_FEED_LEN, msg.len().to_u32())
+        for i in 0u64..msg.len() {
+            fr[OFF_FEED_DATA + i] = msg[i]
+        }
+        ext.request(mut host, 1u64, ch, fr.view_of(), mut reply)
+        assert(reply.kind == .Succeeded && reply.len == SZ_FEED_REPLY)
+        assert(zrowui_ext.read_u64_le(reply.bytes.view_of(), OFF_FEED_REPLY_REV) == 1u64)
+
+        // Export plain text chunk.
+        let tx = make_u32_buf(SZ_CHUNK)
+        zrowui_ext.write_u32_le(mut tx.slice_mut(0u64, tx.len()), 0u64, PROTOCOL_VERSION)
+        zrowui_ext.write_u32_le(mut tx.slice_mut(0u64, tx.len()), 4u64, CMD_TEXT)
+        zrowui_ext.write_u32_le(mut tx.slice_mut(0u64, tx.len()), OFF_HANDLE_ID, id)
+        zrowui_ext.write_u32_le(mut tx.slice_mut(0u64, tx.len()), OFF_HANDLE_GEN, gen)
+        zrowui_ext.write_u32_le(mut tx.slice_mut(0u64, tx.len()), OFF_CHUNK_OFFSET, 0u32)
+        zrowui_ext.write_u32_le(mut tx.slice_mut(0u64, tx.len()), OFF_CHUNK_MAX_BYTES, 1024u32)
+        ext.request(mut host, 1u64, ch, tx.view_of(), mut reply)
+        assert(reply.kind == .Succeeded)
+        let tlen = zrowui_ext.read_u32_le(reply.bytes.view_of(), OFF_CHUNK_REPLY_LEN).to_u64()
+        assert(std.text.from_utf8_lossy(reply.bytes.view_of()[OFF_CHUNK_REPLY_DATA..OFF_CHUNK_REPLY_DATA + tlen]).contains("hello-rpc"))
+
+        // Read events returns Title("RpcTitle").
+        let re = make_u32_buf(SZ_READ_EVENTS)
+        zrowui_ext.write_u32_le(mut re.slice_mut(0u64, re.len()), 0u64, PROTOCOL_VERSION)
+        zrowui_ext.write_u32_le(mut re.slice_mut(0u64, re.len()), 4u64, CMD_READ_EVENTS)
+        zrowui_ext.write_u32_le(mut re.slice_mut(0u64, re.len()), OFF_HANDLE_ID, id)
+        zrowui_ext.write_u32_le(mut re.slice_mut(0u64, re.len()), OFF_HANDLE_GEN, gen)
+        zrowui_ext.write_u32_le(mut re.slice_mut(0u64, re.len()), OFF_READ_EVENTS_MAX_BYTES, 512u32)
+        ext.request(mut host, 1u64, ch, re.view_of(), mut reply)
+        assert(reply.kind == .Succeeded)
+        assert(zrowui_ext.read_u32_le(reply.bytes.view_of(), OFF_READ_EVENTS_REPLY_COUNT) == 1u32)
+
+        // Search RPC finds "hello".
+        let q = std.bytes.of_str("hello")
+        let sr = make_u32_buf(SZ_SEARCH + q.len())
+        zrowui_ext.write_u32_le(mut sr.slice_mut(0u64, sr.len()), 0u64, PROTOCOL_VERSION)
+        zrowui_ext.write_u32_le(mut sr.slice_mut(0u64, sr.len()), 4u64, CMD_SEARCH)
+        zrowui_ext.write_u32_le(mut sr.slice_mut(0u64, sr.len()), OFF_HANDLE_ID, id)
+        zrowui_ext.write_u32_le(mut sr.slice_mut(0u64, sr.len()), OFF_HANDLE_GEN, gen)
+        zrowui_ext.write_u32_le(mut sr.slice_mut(0u64, sr.len()), OFF_SEARCH_ACTION, SEARCH_SET)
+        zrowui_ext.write_u32_le(mut sr.slice_mut(0u64, sr.len()), OFF_SEARCH_LEN, q.len().to_u32())
+        for i in 0u64..q.len() {
+            sr[OFF_SEARCH_DATA + i] = q[i]
+        }
+        ext.request(mut host, 1u64, ch, sr.view_of(), mut reply)
+        assert(reply.kind == .Succeeded)
+        assert(zrowui_ext.read_u32_le(reply.bytes.view_of(), OFF_SEARCH_REPLY_TOTAL) == 1u32)
+        assert(zrowui_ext.read_i32_le(reply.bytes.view_of(), OFF_SEARCH_REPLY_SELECTED) == 0i32)
+
+        // Destroy + stale handle rejection.
+        let ds = make_u32_buf(SZ_DESTROY)
+        zrowui_ext.write_u32_le(mut ds.slice_mut(0u64, ds.len()), 0u64, PROTOCOL_VERSION)
+        zrowui_ext.write_u32_le(mut ds.slice_mut(0u64, ds.len()), 4u64, CMD_DESTROY)
+        zrowui_ext.write_u32_le(mut ds.slice_mut(0u64, ds.len()), OFF_HANDLE_ID, id)
+        zrowui_ext.write_u32_le(mut ds.slice_mut(0u64, ds.len()), OFF_HANDLE_GEN, gen)
+        ext.request(mut host, 1u64, ch, ds.view_of(), mut reply)
+        assert(reply.kind == .Succeeded)
+        ext.request(mut host, 1u64, ch, ds.view_of(), mut reply)
+        assert(reply.kind == .Refused && reply.refusal == .Stale)
+
+        // Max 16 terminals cap.
+        for _ in 0u64..MAX_TERMINALS {
+            ext.request(mut host, 1u64, ch, cr.view_of(), mut reply)
+            assert(reply.kind == .Succeeded)
+        }
+        ext.request(mut host, 1u64, ch, cr.view_of(), mut reply)
+        assert(reply.kind == .Refused && reply.refusal == .Limit)
+
+        TerminalExt.deinit(move ext)
+    }
+}

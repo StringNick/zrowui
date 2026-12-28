@@ -1,0 +1,1007 @@
+namespace zrowui_core_text_doc
+
+// Windowed paragraph display view, flat-arena counted B+tree height index (zero raw pointers),
+// and sorted paragraph block cache. Ported from core/field_layout.zig (lines 1-825).
+
+pub const CHIP_PAD_EM: f32 = 0.35f32
+pub const HEIGHT_LEAF_CAP: u64 = 64u64
+pub const HEIGHT_FAN: u64 = 16u64
+pub const HEIGHT_REBUILD_OVER: u64 = 256u64
+pub const HEIGHT_KEEP_SPARE: u64 = 32u64
+pub const HEIGHT_UNMEASURED: f32 = -1.0f32
+pub const HEIGHT_NODE_NONE: u32 = 0xFFFF_FFFFu32
+pub const LAYOUT_MIN_CACHE: u64 = 512u64
+
+/// What a layout invalidation names: a paragraph span or everything.
+@derive(Copy, Eq, Show)
+pub enum ParaSpan {
+    All
+    Span { first: u32, old_count: u32, new_count: u32 }
+}
+
+pub fn ParaSpan.none() -> ParaSpan {
+    .Span { first: 0u32, old_count: 0u32, new_count: 0u32 }
+}
+
+// ---- Display view over zrowui_text.Editor ----
+
+@derive(Copy)
+struct CompView {
+    line: u32
+    end_line: u32
+    start8: u32
+    end8: u32
+    marked_nl: u32
+    a16: u32
+    marked16: u32
+    replaced16: u32
+}
+
+fn count_newlines(s: [u8]) -> u32 {
+    let n: u32 = 0u32
+    for i in 0u64..s.len() {
+        if s[i] == 0x0Au8 { n += 1u32 }
+    }
+    n
+}
+
+fn piece_start(s: [u8], k: u32) -> u64 {
+    let at: u64 = 0u64
+    let n = k
+    while n > 0u32 {
+        while at < s.len() && s[at] != 0x0Au8 {
+            at += 1u64
+        }
+        if at < s.len() { at += 1u64 }
+        n -= 1u32
+    }
+    at
+}
+
+fn piece_end(s: [u8], k: u32) -> u64 {
+    let at = piece_start(s, k)
+    while at < s.len() && s[at] != 0x0Au8 {
+        at += 1u64
+    }
+    at
+}
+
+fn bytes_of_units(s: [u8], units: u32) -> u64 {
+    let n: u32 = 0u32
+    let i: u64 = 0u64
+    while i < s.len() {
+        let raw = utf8_seq_len(s[i]).to_u64()
+        let len = if raw == 0u64 { 1u64 } else { raw }
+        let step = min_u64(len, s.len() - i)
+        let cu: u32 = if step == 4u64 { 2u32 } else { 1u32 }
+        if n + cu > units { break }
+        n += cu
+        i += step
+    }
+    i
+}
+
+fn comp_view_of(ed: zrowui_text.Editor) -> Option<CompView> {
+    let .Some(c) = ed.comp else { return .None }
+    let .Some(p0) = (try ed.buf.pos_of_byte(c.start8)).ok() else { return .None }
+    let .Some(p1) = (try ed.buf.pos_of_byte(c.replace_end8)).ok() else { return .None }
+    let marked = c.marked.view_of()
+    .Some(CompView {
+        line: ed.buf.line_of_byte(c.start8)
+        end_line: ed.buf.line_of_byte(c.replace_end8)
+        start8: c.start8
+        end8: c.replace_end8
+        marked_nl: count_newlines(marked)
+        a16: p0.utf16
+        marked16: zrowui_text.utf16_units(marked)
+        replaced16: p1.utf16 - p0.utf16
+    })
+}
+
+fn buffer_line_after(c: CompView, p: u32) -> u32 {
+    p - c.marked_nl + (c.end_line - c.line)
+}
+
+pub fn display_para_count(ed: zrowui_text.Editor) -> u32 {
+    if ed.opts.secure { return 1u32 }
+    let n = ed.buf.line_count()
+    let .Some(c) = comp_view_of(ed) else { return n }
+    n - (c.end_line - c.line) + c.marked_nl
+}
+
+pub fn display_len16(ed: zrowui_text.Editor) -> u32 {
+    ed.display_len16()
+}
+
+pub fn display_para_start16(ed: zrowui_text.Editor, p: u32) -> u32 {
+    if ed.opts.secure { return 0u32 }
+    let .Some(c) = comp_view_of(ed) else {
+        let .Some(ls) = ed.buf.line_start(p) else { return 0u32 }
+        return ls.utf16
+    }
+    if p <= c.line {
+        let .Some(ls) = ed.buf.line_start(p) else { return 0u32 }
+        return ls.utf16
+    }
+    if p <= c.line + c.marked_nl {
+        let marked = ed.composition_marked()
+        let ps = piece_start(marked, p - c.line)
+        return c.a16 + zrowui_text.utf16_units(marked[0u64..ps])
+    }
+    let .Some(ls) = ed.buf.line_start(buffer_line_after(c, p)) else { return 0u32 }
+    ls.utf16 - c.replaced16 + c.marked16
+}
+
+pub fn display_para_of16(ed: zrowui_text.Editor, off16: u32) -> u32 {
+    if ed.opts.secure { return 0u32 }
+    let .Some(c) = comp_view_of(ed) else {
+        let pos = ed.buf.pos_of_utf16(min_u32(off16, ed.buf.len16()), .Down) catch { _ => return 0u32 }
+        return ed.buf.line_of_byte(pos.byte)
+    }
+    if off16 <= c.a16 {
+        let pos = ed.buf.pos_of_utf16(off16, .Down) catch { _ => return 0u32 }
+        return ed.buf.line_of_byte(pos.byte)
+    }
+    if off16 <= c.a16 + c.marked16 {
+        let marked = ed.composition_marked()
+        let k = bytes_of_units(marked, off16 - c.a16)
+        return c.line + count_newlines(marked[0u64..k])
+    }
+    let b16 = min_u32(off16 - c.marked16 + c.replaced16, ed.buf.len16())
+    let pos = ed.buf.pos_of_utf16(b16, .Down) catch { _ => return 0u32 }
+    let q = ed.buf.line_of_byte(pos.byte)
+    q - (c.end_line - c.line) + c.marked_nl
+}
+
+pub fn display_append_para(ed: zrowui_text.Editor, p: u32, mut out: Vec<u8>) {
+    if ed.opts.secure {
+        ed.append_display(mut out)
+        return
+    }
+    let .Some(c) = comp_view_of(ed) else {
+        if ed.buf.line_start(p) is .Some(ls) {
+            ed.buf.append_range(mut out, ls.byte, ed.buf.line_end8(p))
+        }
+        return
+    }
+    if p < c.line {
+        if ed.buf.line_start(p) is .Some(ls) {
+            ed.buf.append_range(mut out, ls.byte, ed.buf.line_end8(p))
+        }
+        return
+    }
+    if p > c.line + c.marked_nl {
+        let q = buffer_line_after(c, p)
+        if ed.buf.line_start(q) is .Some(ls) {
+            ed.buf.append_range(mut out, ls.byte, ed.buf.line_end8(q))
+        }
+        return
+    }
+    let k = p - c.line
+    if k == 0u32 {
+        if ed.buf.line_start(c.line) is .Some(ls) {
+            ed.buf.append_range(mut out, ls.byte, c.start8)
+        }
+    }
+    let marked = ed.composition_marked()
+    let ps = piece_start(marked, k)
+    let pe = piece_end(marked, k)
+    for i in ps..pe {
+        out.push(marked[i])
+    }
+    if k == c.marked_nl {
+        ed.buf.append_range(mut out, c.end8, ed.buf.line_end8(c.end_line))
+    }
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct AtomRanges {
+    pub n: u8
+    pub s0: u32
+    pub e0: u32
+    pub s1: u32
+    pub e1: u32
+}
+
+pub fn display_atom_ranges(ed: zrowui_text.Editor, p: u32) -> AtomRanges {
+    let out = AtomRanges.default()
+    if ed.opts.secure { return out }
+    let .Some(c) = comp_view_of(ed) else {
+        if ed.buf.line_start(p) is .Some(ls) {
+            out.s0 = ls.byte
+            out.e0 = ed.buf.line_end8(p)
+            out.n = 1u8
+        }
+        return out
+    }
+    if p < c.line || p > c.line + c.marked_nl {
+        let q = if p < c.line { p } else { buffer_line_after(c, p) }
+        if ed.buf.line_start(q) is .Some(ls) {
+            out.s0 = ls.byte
+            out.e0 = ed.buf.line_end8(q)
+            out.n = 1u8
+        }
+        return out
+    }
+    let k = p - c.line
+    if k == 0u32 {
+        if ed.buf.line_start(c.line) is .Some(ls) {
+            out.s0 = ls.byte
+            out.e0 = c.start8
+            out.n = 1u8
+        }
+    }
+    if k == c.marked_nl {
+        if out.n == 0u8 {
+            out.s0 = c.end8
+            out.e0 = ed.buf.line_end8(c.end_line)
+            out.n = 1u8
+        } else {
+            out.s1 = c.end8
+            out.e1 = ed.buf.line_end8(c.end_line)
+            out.n = 2u8
+        }
+    }
+    out
+}
+
+// ---- Flat-arena counted B+tree height index ----
+
+@derive(Copy, Default)
+pub struct HeightSum {
+    pub count: u32
+    pub mcount: u32
+    pub mh: f64
+}
+
+@derive(Copy)
+pub struct HeightNode {
+    pub leaf: bool
+    pub len: u8
+    pub sum: HeightSum
+    pub h: [f32; 64]
+    pub kids: [u32; 16]
+}
+
+fn empty_height_node(leaf: bool) -> HeightNode {
+    HeightNode {
+        leaf: leaf
+        len: 0u8
+        sum: HeightSum.default()
+        h: [HEIGHT_UNMEASURED; 64]
+        kids: [HEIGHT_NODE_NONE; 16]
+    }
+}
+
+pub struct HeightIndex {
+    pub nodes: Vec<HeightNode>
+    pub spare: Vec<u32>
+    pub root: u32
+    pub empty_h: f32
+}
+
+pub fn HeightIndex.new() -> HeightIndex {
+    HeightIndex {
+        nodes: []
+        spare: []
+        root: HEIGHT_NODE_NONE
+        empty_h: 0.0f32
+    }
+}
+
+fn HeightIndex.alloc_node(mut ix: HeightIndex, leaf: bool) -> u32 {
+    if ix.spare.len() > 0u64 {
+        let id = ix.spare.pop() catch { NotFound => 0u32 }
+        ix.nodes[id.to_u64()] = empty_height_node(leaf)
+        id
+    } else {
+        let id = ix.nodes.len().to_u32()
+        ix.nodes.push(empty_height_node(leaf))
+        id
+    }
+}
+
+fn HeightIndex.release_node(mut ix: HeightIndex, id: u32) {
+    ix.spare.push(id)
+}
+
+fn HeightIndex.release_tree(mut ix: HeightIndex, id: u32) {
+    if id == HEIGHT_NODE_NONE { return }
+    let idx = id.to_u64()
+    if !ix.nodes[idx].leaf {
+        let nlen = ix.nodes[idx].len.to_u64()
+        for i in 0u64..nlen {
+            let kid = ix.nodes[idx].kids[i]
+            ix.release_tree(kid)
+        }
+    }
+    ix.release_node(id)
+}
+
+fn HeightIndex.fix_node(mut ix: HeightIndex, id: u32) {
+    let idx = id.to_u64()
+    let nlen = ix.nodes[idx].len.to_u64()
+    let s = HeightSum.default()
+    if ix.nodes[idx].leaf {
+        s.count = nlen.to_u32()
+        for i in 0u64..nlen {
+            let hv = ix.nodes[idx].h[i]
+            if hv >= 0.0f32 {
+                s.mcount += 1u32
+                s.mh += hv.to_f64()
+            }
+        }
+    } else {
+        for i in 0u64..nlen {
+            let ks = ix.nodes[ix.nodes[idx].kids[i].to_u64()].sum
+            s.count += ks.count
+            s.mcount += ks.mcount
+            s.mh += ks.mh
+        }
+    }
+    ix.nodes[idx].sum = s
+}
+
+fn sum_height(s: HeightSum, est: f64) -> f64 {
+    s.mh + (s.count - s.mcount).to_f64() * est
+}
+
+fn entry_height(h: f32, est: f64) -> f64 {
+    if h >= 0.0f32 { h.to_f64() } else { est }
+}
+
+pub fn HeightIndex.count(ix: HeightIndex) -> u32 {
+    if ix.root == HEIGHT_NODE_NONE { 0u32 } else { ix.nodes[ix.root.to_u64()].sum.count }
+}
+
+pub fn HeightIndex.measured_count(ix: HeightIndex) -> u32 {
+    if ix.root == HEIGHT_NODE_NONE { 0u32 } else { ix.nodes[ix.root.to_u64()].sum.mcount }
+}
+
+pub fn HeightIndex.estimate(ix: HeightIndex) -> f64 {
+    if ix.root == HEIGHT_NODE_NONE { return ix.empty_h.to_f64() }
+    let s = ix.nodes[ix.root.to_u64()].sum
+    if s.mcount == 0u32 { ix.empty_h.to_f64() } else { s.mh / s.mcount.to_f64() }
+}
+
+pub fn HeightIndex.total(ix: HeightIndex) -> f64 {
+    if ix.root == HEIGHT_NODE_NONE { return 0.0f64 }
+    sum_height(ix.nodes[ix.root.to_u64()].sum, ix.estimate())
+}
+
+pub fn HeightIndex.top(ix: HeightIndex, p: u32) -> f64 {
+    if ix.root == HEIGHT_NODE_NONE { return 0.0f64 }
+    let est = ix.estimate()
+    let id = ix.root
+    let acc: f64 = 0.0f64
+    let i = p
+    while true {
+        let idx = id.to_u64()
+        let nlen = ix.nodes[idx].len.to_u64()
+        if ix.nodes[idx].leaf {
+            let lim = min_u32(i, nlen.to_u32()).to_u64()
+            for j in 0u64..lim {
+                acc += entry_height(ix.nodes[idx].h[j], est)
+            }
+            return acc
+        }
+        let next = HEIGHT_NODE_NONE
+        for j in 0u64..nlen {
+            let kid = ix.nodes[idx].kids[j]
+            let ks = ix.nodes[kid.to_u64()].sum
+            if i < ks.count {
+                next = kid
+                break
+            }
+            acc += sum_height(ks, est)
+            i -= ks.count
+        }
+        if next == HEIGHT_NODE_NONE { return acc }
+        id = next
+    }
+    acc
+}
+
+fn HeightIndex.leaf_of(ix: HeightIndex, p: u32) -> Option<(u32, u64)> {
+    if ix.root == HEIGHT_NODE_NONE { return .None }
+    let id = ix.root
+    let i = p
+    while true {
+        let idx = id.to_u64()
+        let nlen = ix.nodes[idx].len.to_u64()
+        if ix.nodes[idx].leaf {
+            return if i < nlen.to_u32() { .Some((id, i.to_u64())) } else { .None }
+        }
+        let next = HEIGHT_NODE_NONE
+        for j in 0u64..nlen {
+            let kid = ix.nodes[idx].kids[j]
+            let kc = ix.nodes[kid.to_u64()].sum.count
+            if i < kc {
+                next = kid
+                break
+            }
+            i -= kc
+        }
+        if next == HEIGHT_NODE_NONE { return .None }
+        id = next
+    }
+    .None
+}
+
+pub fn HeightIndex.height(ix: HeightIndex, p: u32) -> f64 {
+    let est = ix.estimate()
+    let .Some((id, j)) = ix.leaf_of(p) else { return est }
+    entry_height(ix.nodes[id.to_u64()].h[j], est)
+}
+
+pub fn HeightIndex.measured(ix: HeightIndex, p: u32) -> bool {
+    let .Some((id, j)) = ix.leaf_of(p) else { return false }
+    ix.nodes[id.to_u64()].h[j] >= 0.0f32
+}
+
+@derive(Copy, Show)
+pub struct HeightAt {
+    pub p: u32
+    pub dy: f64
+}
+
+pub fn HeightIndex.at(ix: HeightIndex, y: f64) -> HeightAt {
+    if ix.root == HEIGHT_NODE_NONE { return HeightAt { p: 0u32, dy: y } }
+    let root_cnt = ix.nodes[ix.root.to_u64()].sum.count
+    if root_cnt == 0u32 || !(y > 0.0f64) {
+        return HeightAt { p: 0u32, dy: if std.f64.is_nan(y) { 0.0f64 } else { y } }
+    }
+    let est = ix.estimate()
+    let acc: f64 = 0.0f64
+    let base: u32 = 0u32
+    let id = ix.root
+    while true {
+        let idx = id.to_u64()
+        let nlen = ix.nodes[idx].len.to_u64()
+        if ix.nodes[idx].leaf {
+            for j in 0u64..nlen {
+                let e = entry_height(ix.nodes[idx].h[j], est)
+                if y < acc + e || j + 1u64 == nlen {
+                    return HeightAt { p: base + j.to_u32(), dy: y - acc }
+                }
+                acc += e
+            }
+            return HeightAt { p: base, dy: y - acc }
+        }
+        let next = ix.nodes[idx].kids[nlen - 1u64]
+        for j in 0u64..nlen {
+            let kid = ix.nodes[idx].kids[j]
+            let ks = ix.nodes[kid.to_u64()].sum
+            let kh = sum_height(ks, est)
+            if y < acc + kh || j + 1u64 == nlen {
+                next = kid
+                break
+            }
+            acc += kh
+            base += ks.count
+        }
+        id = next
+    }
+    HeightAt { p: 0u32, dy: 0.0f64 }
+}
+
+pub fn HeightIndex.set(mut ix: HeightIndex, p: u32, h: f32) {
+    if ix.root == HEIGHT_NODE_NONE { return }
+    if p >= ix.nodes[ix.root.to_u64()].sum.count { return }
+    let hv = if h >= 0.0f32 { h } else { 0.0f32 }
+    ix.set_rec(ix.root, p, hv)
+}
+
+fn HeightIndex.set_rec(mut ix: HeightIndex, id: u32, i_in: u32, h: f32) {
+    let idx = id.to_u64()
+    if ix.nodes[idx].leaf {
+        ix.nodes[idx].h[i_in.to_u64()] = h
+        ix.fix_node(id)
+        return
+    }
+    let nlen = ix.nodes[idx].len.to_u64()
+    let i = i_in
+    for j in 0u64..nlen {
+        let kid = ix.nodes[idx].kids[j]
+        let kc = ix.nodes[kid.to_u64()].sum.count
+        if i < kc {
+            ix.set_rec(kid, i, h)
+            break
+        }
+        i -= kc
+    }
+    ix.fix_node(id)
+}
+
+fn HeightIndex.build_flat(mut ix: HeightIndex, n: u32, from: [f32]) -> u32 {
+    let has_from = from.len() > 0u64
+    let leaves = max_u64(1u64, (n.to_u64() + HEIGHT_LEAF_CAP - 1u64) / HEIGHT_LEAF_CAP)
+    let level: Vec<u32> = Vec.with_capacity(leaves)
+    let done: u32 = 0u32
+    for _ in 0u64..leaves {
+        let lid = ix.alloc_node(true)
+        let take_n = min_u32(HEIGHT_LEAF_CAP.to_u32(), n - done)
+        for j in 0u64..take_n.to_u64() {
+            let v = if has_from { from[done.to_u64() + j] } else { HEIGHT_UNMEASURED }
+            ix.nodes[lid.to_u64()].h[j] = v
+        }
+        ix.nodes[lid.to_u64()].len = take_n.to_u8()
+        ix.fix_node(lid)
+        done += take_n
+        level.push(lid)
+    }
+    while level.len() > 1u64 {
+        let next_cap = (level.len() + HEIGHT_FAN - 1u64) / HEIGHT_FAN
+        let next: Vec<u32> = Vec.with_capacity(next_cap)
+        let i: u64 = 0u64
+        while i < level.len() {
+            let iid = ix.alloc_node(false)
+            let m = min_u64(HEIGHT_FAN, level.len() - i)
+            for j in 0u64..m {
+                ix.nodes[iid.to_u64()].kids[j] = level[i + j]
+            }
+            ix.nodes[iid.to_u64()].len = m.to_u8()
+            ix.fix_node(iid)
+            next.push(iid)
+            i += m
+        }
+        level = move next
+    }
+    level[0]
+}
+
+pub fn HeightIndex.reset_all(mut ix: HeightIndex, n: u32) {
+    ix.nodes.clear()
+    ix.spare.clear()
+    let empty_f: [f32; 0] = []
+    ix.root = ix.build_flat(n, empty_f)
+}
+
+fn HeightIndex.flatten_node(ix: HeightIndex, id: u32, mut out: Vec<f32>) {
+    let idx = id.to_u64()
+    let nlen = ix.nodes[idx].len.to_u64()
+    if ix.nodes[idx].leaf {
+        for j in 0u64..nlen {
+            out.push(ix.nodes[idx].h[j])
+        }
+        return
+    }
+    for j in 0u64..nlen {
+        ix.flatten_node(ix.nodes[idx].kids[j], mut out)
+    }
+}
+
+fn HeightIndex.rebuild_spliced(mut ix: HeightIndex, first: u32, old_count: u32, new_count: u32) {
+    let flat: Vec<f32> = Vec.with_capacity(ix.count().to_u64())
+    if ix.root != HEIGHT_NODE_NONE {
+        ix.flatten_node(ix.root, mut flat)
+    }
+    let next_n = flat.len() - old_count.to_u64() + new_count.to_u64()
+    let out: Vec<f32> = Vec.with_capacity(next_n)
+    for i in 0u64..first.to_u64() {
+        out.push(flat[i])
+    }
+    for _ in 0u64..new_count.to_u64() {
+        out.push(HEIGHT_UNMEASURED)
+    }
+    let after = first.to_u64() + old_count.to_u64()
+    for i in after..flat.len() {
+        out.push(flat[i])
+    }
+    ix.nodes.clear()
+    ix.spare.clear()
+    ix.root = ix.build_flat(next_n.to_u32(), out.view_of())
+}
+
+pub fn HeightIndex.splice(mut ix: HeightIndex, first: u32, old_count: u32, new_count: u32) fails { TextWireError } {
+    let n = ix.count()
+    if first.to_u64() + old_count.to_u64() > n.to_u64() { fail .TextRange }
+    if old_count == 0u32 && new_count == 0u32 { return }
+    if ix.root == HEIGHT_NODE_NONE || new_count.to_u64() > HEIGHT_REBUILD_OVER {
+        ix.rebuild_spliced(first, old_count, new_count)
+        return
+    }
+    if old_count != 0u32 {
+        ix.delete_range(first, old_count)
+    }
+    for i in 0u32..new_count {
+        ix.insert_one(first + i)
+    }
+}
+
+fn HeightIndex.delete_range(mut ix: HeightIndex, first: u32, n: u32) {
+    ix.delete_rec(ix.root, first, n)
+    while !ix.nodes[ix.root.to_u64()].leaf && ix.nodes[ix.root.to_u64()].len == 1u8 {
+        let old = ix.root
+        ix.root = ix.nodes[old.to_u64()].kids[0]
+        ix.release_node(old)
+    }
+    if !ix.nodes[ix.root.to_u64()].leaf && ix.nodes[ix.root.to_u64()].len == 0u8 {
+        let old = ix.root
+        ix.release_node(old)
+        ix.root = ix.alloc_node(true)
+    }
+}
+
+fn HeightIndex.delete_rec(mut ix: HeightIndex, id: u32, lo: u32, cnt: u32) {
+    let node_i = id.to_u64()
+    if ix.nodes[node_i].leaf {
+        let len_u = ix.nodes[node_i].len.to_u64()
+        let lo_u = lo.to_u64()
+        let cnt_u = cnt.to_u64()
+        let tail = len_u - (lo_u + cnt_u)
+        for j in 0u64..tail {
+            ix.nodes[node_i].h[lo_u + j] = ix.nodes[node_i].h[lo_u + cnt_u + j]
+        }
+        ix.nodes[node_i].len = (len_u - cnt_u).to_u8()
+        ix.fix_node(id)
+        return
+    }
+    let idx: u64 = 0u64
+    let i = lo
+    let left = cnt
+    while idx < ix.nodes[id.to_u64()].len.to_u64() && left > 0u32 {
+        let kid = ix.nodes[id.to_u64()].kids[idx]
+        let kc = ix.nodes[kid.to_u64()].sum.count
+        if i >= kc {
+            i -= kc
+            idx += 1u64
+            continue
+        }
+        let take_n = min_u32(left, kc - i)
+        left -= take_n
+        if i == 0u32 && take_n == kc {
+            ix.release_tree(kid)
+            let cur_len = ix.nodes[id.to_u64()].len.to_u64()
+            for j in idx..(cur_len - 1u64) {
+                ix.nodes[id.to_u64()].kids[j] = ix.nodes[id.to_u64()].kids[j + 1u64]
+            }
+            ix.nodes[id.to_u64()].len = (cur_len - 1u64).to_u8()
+            continue
+        }
+        ix.delete_rec(kid, i, take_n)
+        i = 0u32
+        idx += 1u64
+    }
+    let j: u64 = 0u64
+    while j + 1u64 < ix.nodes[id.to_u64()].len.to_u64() {
+        let a = ix.nodes[id.to_u64()].kids[j]
+        let b = ix.nodes[id.to_u64()].kids[j + 1u64]
+        let alen = ix.nodes[a.to_u64()].len.to_u64()
+        let blen = ix.nodes[b.to_u64()].len.to_u64()
+        let is_leaf = ix.nodes[a.to_u64()].leaf
+        let cap = if is_leaf { HEIGHT_LEAF_CAP } else { HEIGHT_FAN }
+        if alen + blen <= cap {
+            if is_leaf {
+                for m in 0u64..blen {
+                    ix.nodes[a.to_u64()].h[alen + m] = ix.nodes[b.to_u64()].h[m]
+                }
+            } else {
+                for m in 0u64..blen {
+                    ix.nodes[a.to_u64()].kids[alen + m] = ix.nodes[b.to_u64()].kids[m]
+                }
+            }
+            ix.nodes[a.to_u64()].len = (alen + blen).to_u8()
+            ix.fix_node(a)
+            ix.release_node(b)
+            let cur_len = ix.nodes[id.to_u64()].len.to_u64()
+            for m in (j + 1u64)..(cur_len - 1u64) {
+                ix.nodes[id.to_u64()].kids[m] = ix.nodes[id.to_u64()].kids[m + 1u64]
+            }
+            ix.nodes[id.to_u64()].len = (cur_len - 1u64).to_u8()
+        } else {
+            j += 1u64
+        }
+    }
+    ix.fix_node(id)
+}
+
+fn HeightIndex.insert_leaf(mut ix: HeightIndex, id: u32, i: u32) {
+    let cur_len = ix.nodes[id.to_u64()].len.to_u64()
+    let pos = i.to_u64()
+    let j = cur_len
+    while j > pos {
+        ix.nodes[id.to_u64()].h[j] = ix.nodes[id.to_u64()].h[j - 1u64]
+        j -= 1u64
+    }
+    ix.nodes[id.to_u64()].h[pos] = HEIGHT_UNMEASURED
+    ix.nodes[id.to_u64()].len = (cur_len + 1u64).to_u8()
+    ix.fix_node(id)
+}
+
+fn HeightIndex.insert_one(mut ix: HeightIndex, at_pos: u32) {
+    let split = ix.insert_rec(ix.root, at_pos)
+    if split != HEIGHT_NODE_NONE {
+        let nr = ix.alloc_node(false)
+        ix.nodes[nr.to_u64()].kids[0] = ix.root
+        ix.nodes[nr.to_u64()].kids[1] = split
+        ix.nodes[nr.to_u64()].len = 2u8
+        ix.fix_node(nr)
+        ix.root = nr
+    }
+}
+
+fn HeightIndex.insert_rec(mut ix: HeightIndex, id: u32, i: u32) -> u32 {
+    if ix.nodes[id.to_u64()].leaf {
+        if ix.nodes[id.to_u64()].len.to_u64() < HEIGHT_LEAF_CAP {
+            ix.insert_leaf(id, i)
+            return HEIGHT_NODE_NONE
+        }
+        let r = ix.alloc_node(true)
+        let half = HEIGHT_LEAF_CAP / 2u64
+        for j in 0u64..(HEIGHT_LEAF_CAP - half) {
+            ix.nodes[r.to_u64()].h[j] = ix.nodes[id.to_u64()].h[half + j]
+        }
+        ix.nodes[r.to_u64()].len = (HEIGHT_LEAF_CAP - half).to_u8()
+        ix.nodes[id.to_u64()].len = half.to_u8()
+        if i.to_u64() <= half {
+            ix.insert_leaf(id, i)
+        } else {
+            ix.insert_leaf(r, i - half.to_u32())
+        }
+        ix.fix_node(id)
+        ix.fix_node(r)
+        return r
+    }
+    let idx: u64 = 0u64
+    let local = i
+    let nlen = ix.nodes[id.to_u64()].len.to_u64()
+    while idx + 1u64 < nlen {
+        let kc = ix.nodes[ix.nodes[id.to_u64()].kids[idx].to_u64()].sum.count
+        if local < kc { break }
+        local -= kc
+        idx += 1u64
+    }
+    let split = ix.insert_rec(ix.nodes[id.to_u64()].kids[idx], local)
+    if split == HEIGHT_NODE_NONE {
+        ix.fix_node(id)
+        return HEIGHT_NODE_NONE
+    }
+    let cur_len = ix.nodes[id.to_u64()].len.to_u64()
+    if cur_len < HEIGHT_FAN {
+        let j = cur_len
+        while j > idx + 1u64 {
+            ix.nodes[id.to_u64()].kids[j] = ix.nodes[id.to_u64()].kids[j - 1u64]
+            j -= 1u64
+        }
+        ix.nodes[id.to_u64()].kids[idx + 1u64] = split
+        ix.nodes[id.to_u64()].len = (cur_len + 1u64).to_u8()
+        ix.fix_node(id)
+        return HEIGHT_NODE_NONE
+    }
+    let all: [u32; 17] = [HEIGHT_NODE_NONE; 17]
+    for j in 0u64..(idx + 1u64) {
+        all[j] = ix.nodes[id.to_u64()].kids[j]
+    }
+    all[idx + 1u64] = split
+    for j in (idx + 1u64)..HEIGHT_FAN {
+        all[j + 1u64] = ix.nodes[id.to_u64()].kids[j]
+    }
+    let r = ix.alloc_node(false)
+    let half = (HEIGHT_FAN + 1u64) / 2u64
+    for j in 0u64..half {
+        ix.nodes[id.to_u64()].kids[j] = all[j]
+    }
+    ix.nodes[id.to_u64()].len = half.to_u8()
+    for j in 0u64..(HEIGHT_FAN + 1u64 - half) {
+        ix.nodes[r.to_u64()].kids[j] = all[half + j]
+    }
+    ix.nodes[r.to_u64()].len = (HEIGHT_FAN + 1u64 - half).to_u8()
+    ix.fix_node(id)
+    ix.fix_node(r)
+    r
+}
+
+/// Checks B+tree invariants (uniform depth, sums, no empty non-root node).
+pub fn HeightIndex.check(ix: HeightIndex) -> bool {
+    if ix.root == HEIGHT_NODE_NONE { return true }
+    let (ok, _) = ix.check_rec(ix.root, ix.root)
+    ok
+}
+
+fn HeightIndex.check_rec(ix: HeightIndex, root: u32, id: u32) -> (bool, u64) {
+    let idx = id.to_u64()
+    let nlen = ix.nodes[idx].len.to_u64()
+    if id != root && nlen == 0u64 { return (false, 0u64) }
+    let s = HeightSum.default()
+    if ix.nodes[idx].leaf {
+        for j in 0u64..nlen {
+            s.count += 1u32
+            let hv = ix.nodes[idx].h[j]
+            if hv >= 0.0f32 {
+                s.mcount += 1u32
+                s.mh += hv.to_f64()
+            }
+        }
+        let ok = s.count == ix.nodes[idx].sum.count && s.mcount == ix.nodes[idx].sum.mcount && s.mh == ix.nodes[idx].sum.mh
+        return (ok, 0u64)
+    }
+    let d: Option<u64> = .None
+    for j in 0u64..nlen {
+        let kid = ix.nodes[idx].kids[j]
+        let (ok, kd) = ix.check_rec(root, kid)
+        if !ok { return (false, 0u64) }
+        if d is .Some(prev) {
+            if prev != kd { return (false, 0u64) }
+        }
+        d = .Some(kd)
+        let ks = ix.nodes[kid.to_u64()].sum
+        s.count += ks.count
+        s.mcount += ks.mcount
+        s.mh += ks.mh
+    }
+    let ok = s.count == ix.nodes[idx].sum.count && s.mcount == ix.nodes[idx].sum.mcount
+    (ok, (d ?? 0u64) + 1u64)
+}
+
+// ---- Shaped paragraph blocks & cache ----
+
+@derive(Copy, Eq, Show, Default)
+pub struct AtomBox {
+    pub off16: u32
+    pub len16: u32
+    pub serial: u32
+    pub width: f32
+}
+
+pub struct LayoutBlock {
+    pub text: Vec<u8>
+    pub len16: u32
+    pub lines: Vec<zrowui_text.CaretLine>
+    pub stops: Vec<zrowui_text.CaretStop>
+    pub line_top: Vec<f32>
+    pub line_height: Vec<f32>
+    pub line_width: Vec<f32>
+    pub atoms: Vec<AtomBox>
+    pub runs: Vec<RichRun>
+    pub width: f32
+    pub height: f32
+}
+
+pub fn LayoutBlock.empty() -> LayoutBlock {
+    LayoutBlock {
+        text: []
+        len16: 0u32
+        lines: []
+        stops: []
+        line_top: []
+        line_height: []
+        line_width: []
+        atoms: []
+        runs: []
+        width: 0.0f32
+        height: 0.0f32
+    }
+}
+
+pub fn LayoutBlock.view(b: LayoutBlock) -> zrowui_text.CaretStops from { b } {
+    zrowui_text.CaretStops {
+        lines: b.lines.view_of()
+        stops: b.stops.view_of()
+    }
+}
+
+pub fn LayoutBlock.atom_rect(b: LayoutBlock, off16: u32) -> Option<Rect> {
+    let len16: u32 = 1u32
+    for i in 0u64..b.atoms.len() {
+        if b.atoms[i].off16 == off16 {
+            len16 = b.atoms[i].len16
+            break
+        }
+    }
+    let v = b.view()
+    for li in 0u64..b.lines.len() {
+        let st = v.line_stops(li)
+        if st.len() < 2u64 { continue }
+        for j in 0u64..(st.len() - 1u64) {
+            if st[j].utf16 == off16 && st[j + 1u64].utf16 == off16 + len16 {
+                let x0 = min_f32(st[j].lead, st[j + 1u64].trail)
+                let x1 = max_f32(st[j].lead, st[j + 1u64].trail)
+                return .Some(Rect { x: x0, y: b.line_top[li], w: x1 - x0, h: b.line_height[li] })
+            }
+        }
+    }
+    .None
+}
+
+pub struct BlockEntry {
+    pub p: u32
+    pub blk: LayoutBlock
+}
+
+pub struct BlockCache {
+    pub entries: Vec<BlockEntry>
+}
+
+pub fn BlockCache.new() -> BlockCache {
+    BlockCache { entries: [] }
+}
+
+pub fn BlockCache.len(c: BlockCache) -> u64 {
+    c.entries.len()
+}
+
+pub fn BlockCache.lower(c: BlockCache, p: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = c.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if c.entries[mid].p < p {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+pub fn BlockCache.find_index(c: BlockCache, p: u32) -> Option<u64> {
+    let i = c.lower(p)
+    if i < c.entries.len() && c.entries[i].p == p {
+        .Some(i)
+    } else {
+        .None
+    }
+}
+
+pub fn BlockCache.put(mut c: BlockCache, p: u32, move blk: LayoutBlock) {
+    let i = c.lower(p)
+    let next: Vec<BlockEntry> = Vec.with_capacity(c.entries.len() + 1u64)
+    for k in 0u64..i {
+        next.push(c.entries[k].clone())
+    }
+    next.push(BlockEntry { p: p, blk: move blk })
+    for k in i..c.entries.len() {
+        next.push(c.entries[k].clone())
+    }
+    c.entries = move next
+}
+
+pub fn BlockCache.drop_range(mut c: BlockCache, lo: u32, hi: u32) {
+    let a = c.lower(lo)
+    let b = c.lower(hi)
+    if a >= b { return }
+    let next: Vec<BlockEntry> = Vec.with_capacity(c.entries.len() - (b - a))
+    for k in 0u64..a {
+        next.push(c.entries[k].clone())
+    }
+    for k in b..c.entries.len() {
+        next.push(c.entries[k].clone())
+    }
+    c.entries = move next
+}
+
+pub fn BlockCache.drop_all(mut c: BlockCache) {
+    c.entries.clear()
+}
+
+pub fn BlockCache.shift(mut c: BlockCache, from: u32, delta: i64) {
+    if delta == 0i64 { return }
+    let start = c.lower(from)
+    for k in start..c.entries.len() {
+        c.entries[k].p = (c.entries[k].p.to_i64() + delta).to_u32()
+    }
+}
+
+pub fn BlockCache.trim(mut c: BlockCache, cap: u64, lo: u32, hi: u32) {
+    let left: u64 = 0u64
+    let right = c.entries.len()
+    while right - left > cap {
+        let first_p = c.entries[left].p
+        let last_p = c.entries[right - 1u64].p
+        let d_first: u64 = if first_p < lo { (lo - first_p).to_u64() } else { 0u64 }
+        let d_last: u64 = if last_p >= hi { (last_p - hi + 1u32).to_u64() } else { 0u64 }
+        if d_first == 0u64 && d_last == 0u64 { break }
+        if d_first >= d_last {
+            left += 1u64
+        } else {
+            right -= 1u64
+        }
+    }
+    if left == 0u64 && right == c.entries.len() { return }
+    let next: Vec<BlockEntry> = Vec.with_capacity(right - left)
+    for k in left..right {
+        next.push(c.entries[k].clone())
+    }
+    c.entries = move next
+}

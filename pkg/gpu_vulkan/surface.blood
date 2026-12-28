@@ -1,0 +1,1356 @@
+// Vulkan Surface ring, offscreen rendering, readback, swapchain present, reports, and device recovery
+// (ports zrowui packages/native/src/gpu/vulkan/surface.zig).
+namespace zrowui_gpu_vulkan
+
+pub const FRAMES_IN_FLIGHT: u32 = 3u32
+pub const TARGET_FORMAT: i32 = zrowui_vulkan_gen.VK_FORMAT_R8G8B8A8_UNORM.raw
+pub const FIRST_INSTANCES: u32 = 1024u32
+
+/// Premultiplied clear color matching Metal's clear conversion.
+pub fn clear_color(clear: zrowui_gpu_core.Color) -> [f32; 4] {
+    let inv: f32 = 1.0f32 / 255.0f32
+    let a = clear.a.to_f32() * inv
+    [
+        clear.r.to_f32() * inv * a,
+        clear.g.to_f32() * inv * a,
+        clear.b.to_f32() * inv * a,
+        a,
+    ]
+}
+
+/// Doubles instance buffer capacity from `have` (or `FIRST_INSTANCES`) up to `cap`.
+pub fn grown_capacity(have: u32, count: u32, cap: u32) -> u32 {
+    let n: u64 = if have > FIRST_INSTANCES { have.to_u64() } else { FIRST_INSTANCES.to_u64() }
+    let need = count.to_u64()
+    while n < need {
+        n = n * 2u64
+    }
+    let lim = cap.to_u64()
+    if n < lim { n.to_u32() } else { cap }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScissorRect {
+    pub x: i32
+    pub y: i32
+    pub w: u32
+    pub h: u32
+}
+
+/// Clips batch scissor to target bounds; returns `.None` when empty.
+pub fn scissor_of(b: zrowui_gpu_core.Batch, tw: u32, th: u32) -> Option<ScissorRect> {
+    let x0 = if b.x < tw { b.x } else { tw }
+    let y0 = if b.y < th { b.y } else { th }
+    let x1_64 = b.x.to_u64() + b.w.to_u64()
+    let y1_64 = b.y.to_u64() + b.h.to_u64()
+    let x1 = if x1_64 < tw.to_u64() { x1_64.to_u32() } else { tw }
+    let y1 = if y1_64 < th.to_u64() { y1_64.to_u32() } else { th }
+    if x1 <= x0 || y1 <= y0 {
+        return .None
+    }
+    .Some(ScissorRect { x: x0.to_i32(), y: y0.to_i32(), w: x1 - x0, h: y1 - y0 })
+}
+
+/// SwiftShader Android RGBA8 first-draw warm-up guard.
+pub fn warm_general(native_kind: u32, format: TargetFormat, driver_id: i32) -> bool {
+    native_kind == NATIVE_ANDROID
+        && format == .Rgba8
+        && driver_id == zrowui_vulkan_gen.VK_DRIVER_ID_GOOGLE_SWIFTSHADER.raw
+}
+
+@derive(Copy, Eq, Show)
+pub enum WarmupState {
+    Cold,
+    Pending { serial: u64, slot: u32, deadline_ns: u64 },
+    Ready,
+}
+
+pub fn WarmupState.poll(
+    mut w: WarmupState,
+    reported: u64,
+    slot_serial: u64,
+    slot_failed: bool,
+    now_ns: u64,
+) fails { zrowui_gpu_core.GpuError } {
+    match w {
+        .Pending { serial, slot: _, deadline_ns } => {
+            if reported < serial {
+                if now_ns < deadline_ns {
+                    fail .Busy
+                }
+                fail .FrameFailed
+            }
+            if slot_serial == serial && slot_failed {
+                w = .Cold
+                fail .FrameFailed
+            }
+            w = .Ready
+        },
+        _ => {},
+    }
+}
+
+/// In-place RGBA <-> BGRA swap for capture readbacks.
+pub fn swap_red_blue(mut px: [u8]) {
+    let i: u64 = 0u64
+    while i + 4u64 <= px.len() {
+        let tmp = px[i]
+        px[i] = px[i + 2u64]
+        px[i + 2u64] = tmp
+        i += 4u64
+    }
+}
+
+pub struct FrameSlot {
+    pub pool: u64
+    pub cb: u64
+    pub fence: u64
+    pub queries: u64
+    pub set0: u64
+    pub instances: HostBuffer
+    pub capacity: u32
+    pub stale: bool
+    pub mask_id: u64
+    pub color_id: u64
+    pub serial: u64
+    pub result: CompletionResult
+    pub held: bool
+    pub has_use: bool
+    pub use: AtlasUse
+    pub held_pic_slots: Vec<u64>
+    pub sets: Vec<u64>
+    pub filled: Vec<u64>
+    pub compute: ComputeSets
+    pub fx_sets: FxFrameSets
+    pub fx_frame: bool
+    pub layer: bool
+    pub cseq: u32
+    pub index: u32
+    pub fault_completion: bool
+    pub fault_cmd: bool
+}
+
+pub fn FrameSlot.empty(index: u32) -> FrameSlot {
+    FrameSlot {
+        pool: 0u64,
+        cb: 0u64,
+        fence: 0u64,
+        queries: 0u64,
+        set0: 0u64,
+        instances: HostBuffer.empty(),
+        capacity: 0u32,
+        stale: true,
+        mask_id: 0u64,
+        color_id: 0u64,
+        serial: 0u64,
+        result: CompletionResult { gpu_ns: 0u64, failed: false },
+        held: false,
+        has_use: false,
+        use: AtlasUse { mask_id: 0u64, mask_view: 0u64, color_id: 0u64, color_view: 0u64 },
+        held_pic_slots: Vec.new(),
+        sets: Vec.new(),
+        filled: Vec.new(),
+        compute: ComputeSets.new(),
+        fx_sets: FxFrameSets.new(),
+        fx_frame: false,
+        layer: false,
+        cseq: 0u32,
+        index: index,
+        fault_completion: false,
+        fault_cmd: false,
+    }
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct RingEntry {
+    pub ts: u64
+    pub seq: u32
+    pub index: u32
+    pub timing: u32
+}
+
+pub struct Reports {
+    pub completed: u32
+    pub gpu_errors: u32
+    pub last_gpu_ns: u64
+    pub epoch_ns: u64
+    pub committed: u32
+    pub presented: u32
+    pub first_present_ns: u64
+    pub last_present_ns: u64
+    pub timing_last: u32
+    pub metric: Vec<RingEntry>
+    pub gpu_ended: u32
+    pub gpu_metric: Vec<RingEntry>
+}
+
+pub fn Reports.new() -> Reports {
+    let cap = zrowui_gpu_core.METRIC_RING.to_u64()
+    let metric: Vec<RingEntry> = Vec.with_capacity(cap)
+    let gpu_metric: Vec<RingEntry> = Vec.with_capacity(cap)
+    for _i in 0u64..cap {
+        metric.push(RingEntry { ts: 0u64, seq: 0u32, index: 0u32, timing: 0u32 })
+        gpu_metric.push(RingEntry { ts: 0u64, seq: 0u32, index: 0u32, timing: 0u32 })
+    }
+    Reports {
+        completed: 0u32,
+        gpu_errors: 0u32,
+        last_gpu_ns: 0u64,
+        epoch_ns: 0u64,
+        committed: 0u32,
+        presented: 0u32,
+        first_present_ns: 0u64,
+        last_present_ns: 0u64,
+        timing_last: 0u32,
+        metric: metric,
+        gpu_ended: 0u32,
+        gpu_metric: gpu_metric,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LayerDest {
+    pub image: u64
+    pub wait_sem: u64
+    pub signal_sem: u64
+    pub copy: bool
+    pub cseq: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct FrameDest {
+    pub framebuffer: u64
+    pub w: u32
+    pub h: u32
+    pub pipes: FormatPipes
+    pub has_layer: bool
+    pub layer: LayerDest
+}
+
+pub struct Surface {
+    pub id: u64
+    pub w: u32
+    pub h: u32
+    pub slots: Vec<FrameSlot>
+    pub aux: FrameSlot
+    pub next: u32
+    pub last_slot: u32
+    pub last_serial: u64
+    pub sent_serial: u64
+    pub holding: bool
+    pub held_count: u32
+    pub desc_pool: u64
+    pub target_image: VkImage
+    pub target_fb: u64
+    pub readback: HostBuffer
+    pub reports: Reports
+    pub fx: zrowui_gpu_core.Fx6aWindow
+    pub fx_win_id: u64
+    pub has_fx_win: bool
+    pub fx_stats_snap: zrowui_gpu_core.SurfaceFx6aStats
+    pub drawn: bool
+    pub failed: bool
+    pub released: bool
+    pub last_readback_ns: u64
+    pub last_drawable_ns: u64
+    pub has_swap: bool
+    pub swap: Swapchain
+    pub warmup: WarmupState
+    pub generation: u32
+    pub last_error: str
+}
+
+fn make_slot_vk(dev: u64, queue_family: u32, mut slot: FrameSlot, with_queries: bool) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let pool: u64 = 0u64
+    check_vk(VkDlBridgeC.make_cmd_pool(dev, queue_family, mut pool), .Resource)?
+    slot.pool = pool
+    let cb: u64 = 0u64
+    check_vk(VkDlBridgeC.alloc_cmd_buf(dev, pool, mut cb), .Resource)?
+    slot.cb = cb
+    let fence: u64 = 0u64
+    check_vk(VkDlBridgeC.make_fence(dev, mut fence), .Resource)?
+    slot.fence = fence
+    if with_queries {
+        let qp: u64 = 0u64
+        check_vk(VkDlBridgeC.make_query_pool(dev, 2u32, mut qp), .Resource)?
+        slot.queries = qp
+    }
+}
+
+fn free_slot_vk(mut c: Core, mut slot: FrameSlot) needs { VkDlBridgeC } {
+    slot.sets.clear()
+    slot.filled.clear()
+    slot.held_pic_slots.clear()
+    slot.compute.deinit(c.dev)
+    slot.fx_sets.deinit_core(mut c)
+    c.free_host_buffer(slot.instances)
+    slot.instances = HostBuffer.empty()
+    if slot.queries != 0u64 {
+        VkDlBridgeC.destroy_query_pool(c.dev, slot.queries)
+        slot.queries = 0u64
+    }
+    if slot.fence != 0u64 {
+        VkDlBridgeC.destroy_fence(c.dev, slot.fence)
+        slot.fence = 0u64
+    }
+    if slot.pool != 0u64 {
+        VkDlBridgeC.destroy_cmd_pool(c.dev, slot.pool)
+        slot.pool = 0u64
+        slot.cb = 0u64
+    }
+}
+
+fn make_target(mut c: Core, w: u32, h: u32) -> (VkImage, u64) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let usage = zrowui_vulkan_gen.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | zrowui_vulkan_gen.VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+    let img = c.make_image(w, h, TARGET_FORMAT, usage)?
+    let fb: u64 = 0u64
+    let r = VkDlBridgeC.make_framebuffer(c.dev, c.passes.clear, img.view, w, h, mut fb)
+    if r != 0i32 {
+        c.free_image(img)
+        check_vk(r, .Resource)?
+    }
+    (img, fb)
+}
+
+fn size_ok(c: Core, w: u32, h: u32) -> bool {
+    w != 0u32 && h != 0u32 && w <= c.max_side && h <= c.max_side
+}
+
+pub fn Surface.create(mut c: Core, w: u32, h: u32) -> Surface needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if !size_ok(c, w, h) {
+        fail .Invalid
+    }
+    if c.dead {
+        fail .FrameFailed
+    }
+    let slots: Vec<FrameSlot> = Vec.with_capacity(FRAMES_IN_FLIGHT.to_u64())
+    for i in 0u32..FRAMES_IN_FLIGHT {
+        let sl = FrameSlot.empty(i)
+        make_slot_vk(c.dev, c.queue_family, mut sl, true)?
+        slots.push(sl)
+    }
+    let aux = FrameSlot.empty(0u32)
+    make_slot_vk(c.dev, c.queue_family, mut aux, false)?
+    let types: [u32; 2] = [
+        zrowui_vulkan_gen.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER.raw.to_u32(),
+        zrowui_vulkan_gen.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE.raw.to_u32(),
+    ]
+    let counts: [u32; 2] = [FRAMES_IN_FLIGHT, 2u32 * FRAMES_IN_FLIGHT]
+    let pool: u64 = 0u64
+    check_vk(VkDlBridgeC.make_desc_pool(c.dev, FRAMES_IN_FLIGHT, types[0u64..2u64], counts[0u64..2u64], 2u32, mut pool), .Resource)?
+    let layouts: [u64; 3] = [c.layouts.set0, c.layouts.set0, c.layouts.set0]
+    let sets: [u64; 3] = [0u64; 3]
+    check_vk(VkDlBridgeC.alloc_desc_sets(c.dev, pool, layouts[0u64..3u64], FRAMES_IN_FLIGHT, mut sets[0u64..3u64]), .Resource)?
+    for i in 0u64..FRAMES_IN_FLIGHT.to_u64() {
+        slots[i].set0 = sets[i]
+    }
+    let (img, fb) = make_target(mut c, w, h)?
+    let fx_win_id = c.fx_ctx.join()
+    let id = c.next_surface_id
+    c.next_surface_id += 1u64
+    c.live_surfaces += 1u32
+    Surface {
+        id: id,
+        w: w,
+        h: h,
+        slots: slots,
+        aux: aux,
+        next: 0u32,
+        last_slot: 0u32,
+        last_serial: 0u64,
+        sent_serial: 0u64,
+        holding: false,
+        held_count: 0u32,
+        desc_pool: pool,
+        target_image: img,
+        target_fb: fb,
+        readback: HostBuffer.empty(),
+        reports: Reports.new(),
+        fx: zrowui_gpu_core.Fx6aWindow.new(),
+        fx_win_id: fx_win_id,
+        has_fx_win: true,
+        fx_stats_snap: zrowui_gpu_core.SurfaceFx6aStats {
+            bytes: 0u64, canvas: 0u64, textures: 0u64, allocations: 0u64, released: 0u64, released_idle: 0u64,
+        },
+        drawn: false,
+        failed: false,
+        released: false,
+        last_readback_ns: 0u64,
+        last_drawable_ns: 0u64,
+        has_swap: false,
+        swap: Swapchain {
+            surface: 0u64,
+            handle: 0u64,
+            kind: NATIVE_HEADLESS,
+            format: FormatChoice { format: TARGET_FORMAT, color_space: 0i32, target: .Rgba8 },
+            mode: zrowui_vulkan_gen.VK_PRESENT_MODE_FIFO_KHR.raw,
+            extent_w: 0u32,
+            extent_h: 0u32,
+            alpha: zrowui_vulkan_gen.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+            transfer_src: false,
+            transparent: false,
+            stale: true,
+            lost: false,
+            images: Vec.new(),
+            acquire: [AcquireSem { sem: 0u64, serial: 0u64 }; 4],
+            next_acquire: 0u32,
+            acquired: .None,
+            retired: Vec.new(),
+            generations: 0u32,
+            test_acquire_result: 0i32,
+            test_present_result: 0i32,
+        },
+        warmup: .Cold,
+        generation: c.generation,
+        last_error: "",
+    }
+}
+
+pub fn Surface.deinit(mut s: Surface, mut c: Core) needs { VkDlBridgeC } {
+    if s.released {
+        return
+    }
+    let _ok = s.unbind_native(mut c)
+    if s.holding || s.held_count != 0u32 {
+        s.holding = false
+        let _r = c.flush_queued() catch {
+            _ => Vec.new(),
+        }
+    }
+    s.released = true
+    if c.dead {
+        if s.has_fx_win {
+            c.fx_leave(s.fx_win_id)
+            s.has_fx_win = false
+        }
+        return
+    }
+    // Wait for any in-flight slot work before releasing GPU resources, even if `s.failed` is set.
+    let need_idle = s.failed
+    for i in 0u64..s.slots.len() {
+        let ser = s.slots[i].serial
+        if ser != 0u64 {
+            wait_serial_vk(mut s, mut c, ser, false) catch {
+                _ => { need_idle = true },
+            }
+            s.slots[i].serial = 0u64
+        }
+    }
+    if s.aux.serial != 0u64 {
+        wait_serial_vk(mut s, mut c, s.aux.serial, false) catch {
+            _ => { need_idle = true },
+        }
+        s.aux.serial = 0u64
+    }
+    if need_idle && !c.lost {
+        let _ = VkDlBridgeC.dev_wait_idle(c.dev)
+    }
+    for i in 0u64..s.slots.len() {
+        finish_slot_vk(mut s, mut c, i)
+    }
+    if s.has_fx_win {
+        c.fx_leave(s.fx_win_id)
+        s.has_fx_win = false
+    }
+    c.free_host_buffer(s.readback)
+    s.readback = HostBuffer.empty()
+    if s.target_fb != 0u64 {
+        VkDlBridgeC.destroy_framebuffer(c.dev, s.target_fb)
+        s.target_fb = 0u64
+    }
+    c.free_image(s.target_image)
+    s.target_image = VkImage.empty()
+    for i in 0u64..s.slots.len() {
+        free_slot_vk(mut c, mut s.slots[i])
+    }
+    s.slots.clear()
+    free_slot_vk(mut c, mut s.aux)
+    if s.desc_pool != 0u64 {
+        VkDlBridgeC.destroy_desc_pool(c.dev, s.desc_pool)
+        s.desc_pool = 0u64
+    }
+    if c.live_surfaces > 0u32 {
+        c.live_surfaces -= 1u32
+    }
+}
+
+pub fn Surface.usable(s: Surface, c: Core) -> bool {
+    !s.failed && !s.released && !c.lost
+}
+
+pub fn Surface.resize_target(mut s: Surface, mut c: Core, w: u32, h: u32) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if !size_ok(c, w, h) {
+        fail .Invalid
+    }
+    if s.failed || s.released {
+        fail .FrameFailed
+    }
+    if w == s.w && h == s.h {
+        return
+    }
+    if s.held_count != 0u32 {
+        fail .Busy
+    }
+    let (img, fb) = make_target(mut c, w, h)?
+    if s.readback.buffer != 0u64 {
+        c.retire_now(DeadItem.buffer(s.readback))
+        s.readback = HostBuffer.empty()
+    }
+    c.retire_now(DeadItem.simple(.Framebuffer, s.target_fb))
+    c.retire_now(DeadItem.image(s.target_image))
+    s.target_image = img
+    s.target_fb = fb
+    s.w = w
+    s.h = h
+    s.drawn = false
+}
+
+pub fn Surface.hold_frames(mut s: Surface, mut c: Core, hold: bool) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if hold {
+        if s.holding || s.released {
+            fail .Invalid
+        }
+        s.holding = true
+        return
+    }
+    if s.released {
+        return
+    }
+    s.holding = false
+    let sent = c.flush_queued()?
+    for entry in sent {
+        let (_owner, slot_idx, ser_opt) = entry
+        if slot_idx.to_u64() < s.slots.len() {
+            s.slots[slot_idx.to_u64()].held = false
+            if s.held_count > 0u32 {
+                s.held_count -= 1u32
+            }
+            match ser_opt {
+                .Some(n) => {
+                    s.slots[slot_idx.to_u64()].serial = n
+                    s.sent_serial = n
+                    if n > s.last_serial {
+                        s.last_serial = n
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+}
+
+pub fn Surface.is_idle(s: Surface, c: Core) -> bool {
+    s.held_count == 0u32 && c.completion.reported >= s.last_serial
+}
+
+pub fn Surface.slot_state(s: Surface) -> [u32; 2] {
+    [s.next, s.last_slot]
+}
+
+pub fn Surface.wait_idle(mut s: Surface, mut c: Core, timeout_ms: u32) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if s.held_count != 0u32 {
+        fail .Busy
+    }
+    let timeout_ns = timeout_ms.to_u64() * 1_000_000u64
+    while c.completion.reported < s.last_serial {
+        match c.completion.poll_one(timeout_ns) {
+            .Some((sub, res)) => {
+                if sub.has_report {
+                    s.reports.completed += 1u32
+                    if res.failed {
+                        s.reports.gpu_errors += 1u32
+                    } else if res.gpu_ns > 0u64 {
+                        s.reports.last_gpu_ns = res.gpu_ns
+                    }
+                }
+                c.completion.mark_reported(sub.serial)
+            },
+            .None => fail .Busy,
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn Surface.note_presented(mut s: Surface, cseq: u32, ns: u64, kind: zrowui_gpu_core.PresentKind, timing: zrowui_core_wire.PresentTiming) {
+    if kind == .Discarded || ns == 0u64 {
+        return
+    }
+    if s.reports.first_present_ns == 0u64 {
+        s.reports.first_present_ns = if ns > s.reports.epoch_ns { ns - s.reports.epoch_ns } else { 1u64 }
+    }
+    s.reports.last_present_ns = ns
+    let idx = s.reports.presented
+    let ring_i = (idx % zrowui_gpu_core.METRIC_RING).to_u64()
+    let next_idx = idx + 1u32
+    let t_u32 = match timing {
+        .Exact => 1u32,
+        .Estimated => 0u32,
+    }
+    s.reports.metric[ring_i] = RingEntry {
+        ts: ns,
+        seq: cseq,
+        index: next_idx,
+        timing: t_u32,
+    }
+    s.reports.timing_last = t_u32 + 1u32
+    s.reports.presented = next_idx
+}
+
+pub fn Surface.present_timing(s: Surface) -> zrowui_core_wire.PresentTiming {
+    if s.reports.timing_last == 0u32 {
+        return .Estimated
+    }
+    if s.reports.timing_last - 1u32 == 1u32 { .Exact } else { .Estimated }
+}
+
+@overflow(wrap)
+pub fn Surface.presented_entry(s: Surface, pidx: u32) -> Option<zrowui_gpu_core.PresentedEntry> {
+    let ring_i = (pidx % zrowui_gpu_core.METRIC_RING).to_u64()
+    let want = pidx + 1u32
+    let e = s.reports.metric[ring_i]
+    if e.index != want {
+        return .None
+    }
+    .Some(zrowui_gpu_core.PresentedEntry {
+        seq: e.seq,
+        ts: e.ts,
+        timing: if e.timing == 1u32 { .Exact } else { .Estimated },
+        gpu_ns: 0u64,
+    })
+}
+
+pub fn Surface.presented_at(s: Surface, pidx: u32) -> u64 {
+    match s.presented_entry(pidx) {
+        .Some(e) => e.ts,
+        .None => 0u64,
+    }
+}
+
+pub fn Surface.gpu_count(s: Surface) -> u32 {
+    s.reports.gpu_ended
+}
+
+pub fn Surface.gpu_errors(s: Surface) -> u32 {
+    s.reports.gpu_errors
+}
+
+pub fn Surface.layer_stats(s: Surface) -> zrowui_gpu_core.LayerStats {
+    zrowui_gpu_core.LayerStats {
+        committed: s.reports.committed,
+        completed: s.reports.completed,
+        presented: s.reports.presented,
+        gpu_errors: s.reports.gpu_errors,
+        first_present_ns: s.reports.first_present_ns,
+        last_gpu_ns: s.reports.last_gpu_ns,
+        last_present_ns: s.reports.last_present_ns,
+    }
+}
+
+pub fn Surface.target_bytes(s: Surface) -> zrowui_gpu_core.TargetBytes {
+    let drawables: u64 = if s.has_swap {
+        s.swap.images.len() * s.swap.extent_w.to_u64() * s.swap.extent_h.to_u64() * 4u64
+    } else {
+        0u64
+    }
+    let targets: u64 = s.readback.size
+    if s.target_image.has_alloc {
+        targets += s.target_image.alloc.size
+    }
+    let instances: u64 = s.aux.instances.size
+    for sl in s.slots {
+        instances += sl.instances.size
+    }
+    zrowui_gpu_core.TargetBytes { drawables: drawables, targets: targets, instances: instances }
+}
+
+pub fn Surface.reset_stats(mut s: Surface, epoch_ns: u64) {
+    s.reports.completed = 0u32
+    s.reports.last_gpu_ns = 0u64
+    s.reports.epoch_ns = epoch_ns
+    s.reports.committed = 0u32
+    s.reports.presented = 0u32
+    s.reports.first_present_ns = 0u64
+    s.reports.last_present_ns = 0u64
+    s.reports.timing_last = 0u32
+    s.reports.gpu_ended = 0u32
+    for i in 0u64..s.reports.metric.len() {
+        s.reports.metric[i].index = 0u32
+        s.reports.gpu_metric[i].index = 0u32
+    }
+}
+
+pub fn Surface.bind_native(mut s: Surface, c: Core, native: NativeSurface, transparent: bool) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if s.released {
+        fail .FrameFailed
+    }
+    if s.has_swap {
+        s.last_error = "a native surface is bound already (unbind_native first)"
+        fail .Invalid
+    }
+    let sc = Swapchain.create(
+        c.inst,
+        c.phys,
+        c.queue_family,
+        c.info.swapchain,
+        native,
+        transparent,
+    )?
+    s.swap = sc
+    s.has_swap = true
+}
+
+pub fn Surface.unbind_native(mut s: Surface, mut c: Core) -> bool needs { VkDlBridgeC } {
+    if !s.has_swap {
+        return true
+    }
+    let ok = true
+    if s.holding || s.held_count != 0u32 {
+        s.holding = false
+        let _r = c.flush_queued() catch {
+            _ => Vec.new(),
+        }
+    }
+    let r = VkDlBridgeC.dev_wait_idle(c.dev)
+    if r == 0i32 || r == zrowui_vulkan_gen.VK_ERROR_DEVICE_LOST.raw {
+        c.collect_idle()
+    } else {
+        ok = false
+    }
+    s.swap.destroy_now(c.inst.handle, c.dev)
+    s.has_swap = false
+    s.warmup = .Cold
+    ok
+}
+
+pub fn Surface.rebind_native(mut s: Surface, mut c: Core, native: NativeSurface, transparent: bool) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if s.released {
+        fail .FrameFailed
+    }
+    let _ok = s.unbind_native(mut c)
+    s.bind_native(c, native, transparent)?
+}
+
+pub fn Surface.set_transparent(mut s: Surface, on: bool) {
+    if !s.has_swap {
+        return
+    }
+    if s.swap.transparent == on {
+        return
+    }
+    s.swap.transparent = on
+    s.swap.stale = true
+}
+
+pub fn Surface.set_wide(_s: Surface, _on: bool) -> bool {
+    false
+}
+
+pub fn Surface.last_drawable_ns(s: Surface) -> u64 {
+    s.last_drawable_ns
+}
+
+pub fn Surface.last_readback_ns(s: Surface) -> u64 {
+    s.last_readback_ns
+}
+
+pub fn Surface.fx6a_stats(s: Surface) -> zrowui_gpu_core.SurfaceFx6aStats {
+    s.fx_stats_snap
+}
+
+/// Serializes `zrowui_vulkan_gen.Instance` rows (64B std430 each) for SSBO upload.
+pub fn encode_instances(instances: [zrowui_vulkan_gen.Instance]) -> Vec<u8> {
+    let n = instances.len()
+    let b = std.bytes.Bytes.with_capacity(n * 64u64)
+    for i in 0u64..n {
+        let inst = instances[i]
+        for k in 0u64..4u64 { b.push_u32_le(std.f32.to_bits(inst.rect[k])) }
+        for k in 0u64..4u64 { b.push_u32_le(std.f32.to_bits(inst.radii[k])) }
+        for k in 0u64..4u64 { b.push_u32_le(std.f32.to_bits(inst.color[k])) }
+        b.push_u32_le(std.f32.to_bits(inst.kind))
+        b.push_u32_le(std.f32.to_bits(inst.extra))
+        b.push_u32_le(inst.border)
+        b.push_u32_le(inst.clip)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn wait_serial_vk(
+    mut s: Surface,
+    mut c: Core,
+    serial: u64,
+    slot_failed: bool,
+) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if serial == 0u64 {
+        return
+    }
+    while c.completion.reported < serial {
+        match c.completion.poll_one(WAIT_NS) {
+            .Some((sub, res)) => {
+                if sub.has_report {
+                    s.reports.completed += 1u32
+                    if res.failed {
+                        s.reports.gpu_errors += 1u32
+                    } else if res.gpu_ns > 0u64 {
+                        s.reports.last_gpu_ns = res.gpu_ns
+                    }
+                }
+                c.completion.mark_reported(sub.serial)
+                if res.failed {
+                    s.failed = true
+                    fail .FrameFailed
+                }
+            },
+            .None => {
+                s.failed = true
+                fail .FrameFailed
+            },
+        }
+    }
+    if slot_failed {
+        s.failed = true
+        fail .FrameFailed
+    }
+}
+
+fn finish_slot_vk(mut s: Surface, mut c: Core, slot_idx: u64) needs { VkDlBridgeC } {
+    if slot_idx >= s.slots.len() {
+        return
+    }
+    if s.slots[slot_idx].fx_frame {
+        let _ = c.fx_ctx.completed(s.fx_win_id, s.slots[slot_idx].index)
+        if c.fx_inflight > 0u32 {
+            c.fx_inflight -= 1u32
+        }
+        s.slots[slot_idx].fx_frame = false
+    }
+    if s.has_fx_win {
+        s.fx_stats_snap = c.fx_window_stats_snap(s.fx_win_id)
+    }
+    let held = std.mem.replace(mut s.slots[slot_idx].held_pic_slots, Vec.new())
+    for hs in held {
+        c.pics_release_vk(hs)
+    }
+    if s.slots[slot_idx].has_use {
+        let u = s.slots[slot_idx].use
+        s.slots[slot_idx].has_use = false
+        c.release_atlases(u)
+    }
+}
+
+fn begin_slot_vk(
+    mut s: Surface,
+    mut c: Core,
+    is_aux: bool,
+    slot_idx: u64,
+) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let serial = if is_aux { s.aux.serial } else { s.slots[slot_idx].serial }
+    let failed = if is_aux { s.aux.result.failed } else { s.slots[slot_idx].result.failed }
+    wait_serial_vk(mut s, mut c, serial, failed)?
+    if !is_aux {
+        finish_slot_vk(mut s, mut c, slot_idx)
+    }
+    c.collect()
+    let fence = if is_aux { s.aux.fence } else { s.slots[slot_idx].fence }
+    if serial != 0u64 {
+        if VkDlBridgeC.reset_fence(c.dev, fence) != 0i32 {
+            s.failed = true
+            fail .FrameFailed
+        }
+        if is_aux {
+            s.aux.serial = 0u64
+        } else {
+            s.slots[slot_idx].serial = 0u64
+        }
+    }
+    let pool = if is_aux { s.aux.pool } else { s.slots[slot_idx].pool }
+    check_vk(VkDlBridgeC.reset_cmd_pool(c.dev, pool), .FrameFailed)?
+    if is_aux {
+        s.aux.compute.reset(c.dev)?
+        s.aux.fx_sets.reset(c.dev)?
+        s.aux.fx_frame = false
+    } else {
+        s.slots[slot_idx].compute.reset(c.dev)?
+        s.slots[slot_idx].fx_sets.reset(c.dev)?
+        s.slots[slot_idx].fx_frame = false
+    }
+    let cb = if is_aux { s.aux.cb } else { s.slots[slot_idx].cb }
+    check_vk(VkDlBridgeC.begin_cmd_buf(c.dev, cb), .FrameFailed)?
+}
+
+fn put_u32_le_chunk(mut buf: [u8; 4096], off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+fn prepare_instances_vk(
+    mut s: Surface,
+    mut c: Core,
+    slot_idx: u64,
+    instances: [zrowui_vulkan_gen.Instance],
+) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let count = instances.len().to_u32()
+    if count > s.slots[slot_idx].capacity {
+        let n = grown_capacity(s.slots[slot_idx].capacity, count, c.instance_cap)
+        let buf = c.make_host_buffer(
+            n.to_u64() * 64u64,
+            zrowui_vulkan_gen.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            zrowui_vulkan_gen.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        )?
+        let old = s.slots[slot_idx].instances
+        if old.buffer != 0u64 {
+            c.retire_now(DeadItem.buffer(old))
+        }
+        s.slots[slot_idx].instances = buf
+        s.slots[slot_idx].capacity = n
+        s.slots[slot_idx].stale = true
+    }
+    let inst_buf = s.slots[slot_idx].instances
+    let chunk: [u8; 4096] = [0u8; 4096]
+    let n = instances.len()
+    let i: u64 = 0u64
+    while i < n {
+        let batch = n - i
+        if batch > 64u64 { batch = 64u64 }
+        for j in 0u64..batch {
+            let inst = instances[i + j]
+            let off = j * 64u64
+            for k in 0u64..4u64 { put_u32_le_chunk(mut chunk, off + k * 4u64, std.f32.to_bits(inst.rect[k])) }
+            for k in 0u64..4u64 { put_u32_le_chunk(mut chunk, off + 16u64 + k * 4u64, std.f32.to_bits(inst.radii[k])) }
+            for k in 0u64..4u64 { put_u32_le_chunk(mut chunk, off + 32u64 + k * 4u64, std.f32.to_bits(inst.color[k])) }
+            put_u32_le_chunk(mut chunk, off + 48u64, std.f32.to_bits(inst.kind))
+            put_u32_le_chunk(mut chunk, off + 52u64, std.f32.to_bits(inst.extra))
+            put_u32_le_chunk(mut chunk, off + 56u64, inst.border)
+            put_u32_le_chunk(mut chunk, off + 60u64, inst.clip)
+        }
+        let nbytes = batch * 64u64
+        if VkDlBridgeC.mapped_write(inst_buf.mapped, i * 64u64, chunk[0u64..nbytes]) != 0i32 {
+            fail .Resource
+        }
+        i += batch
+    }
+    c.flush_buffer(inst_buf)?
+}
+
+fn write_set0_vk(mut s: Surface, c: Core, slot_idx: u64, use: AtlasUse) needs { VkDlBridgeC } {
+    let stale = s.slots[slot_idx].stale
+    let mask_id = s.slots[slot_idx].mask_id
+    let color_id = s.slots[slot_idx].color_id
+    if !stale && mask_id == use.mask_id && color_id == use.color_id {
+        return
+    }
+    VkDlBridgeC.update_desc_set0(
+        c.dev,
+        s.slots[slot_idx].set0,
+        s.slots[slot_idx].instances.buffer,
+        use.mask_view,
+        use.color_view,
+    )
+    s.slots[slot_idx].stale = false
+    s.slots[slot_idx].mask_id = use.mask_id
+    s.slots[slot_idx].color_id = use.color_id
+}
+
+/// Renders `frame` onto the surface's offscreen RGBA8 target (including image batches, mip-level
+/// halving pre-passes, and FX6a effect/blur/shade/blend plans) and waits for GPU completion.
+pub fn Surface.render_frame(
+    mut s: Surface,
+    mut c: Core,
+    frame: zrowui_gpu_core.FrameData,
+    clear: zrowui_gpu_core.Color,
+) -> zrowui_gpu_core.FrameTimes needs { VkDlBridgeC, zrowui_ffi_shims.ThreadShimC } fails { zrowui_gpu_core.GpuError } {
+    if frame.wide {
+        fail .Invalid
+    }
+    if !s.usable(c) {
+        fail .FrameFailed
+    }
+    if frame.instances.len() > c.instance_cap.to_u64() {
+        fail .Invalid
+    }
+    let has_fx = frame.effects.len() > 0u64 || frame.steps.len() > 0u64 || frame.refusal != zrowui_gpu_core.PLAN_REFUSAL_NONE
+    if has_fx {
+        if fx6a_plan_refusal(frame.refusal, frame.steps.len()) is .Some((err, _msg)) {
+            fail err
+        }
+    }
+    let draws = false
+    let needs_pics = false
+    for b in frame.batches {
+        if b.count == 0u32 { continue }
+        if b.first.to_u64() + b.count.to_u64() > frame.instances.len() {
+            fail .Invalid
+        }
+        draws = true
+        if b.image != 0u32 && !is_synthetic_image(frame.effects.view_of(), b.image) {
+            needs_pics = true
+        }
+    }
+    for sh in frame.shades {
+        if sh.images[0u64] != 0u32 || sh.images[1u64] != 0u32 {
+            needs_pics = true
+        }
+    }
+    if s.holding || s.held_count != 0u32 || c.queued.len() != 0u64 {
+        fail .Busy
+    }
+    let slot_i = s.next
+    let slot_idx = slot_i.to_u64()
+    if s.slots[slot_idx].held {
+        fail .Busy
+    }
+    let t0 = zrowui_ffi_shims.ThreadShimC.monotonic_ns()
+    begin_slot_vk(mut s, mut c, false, slot_idx)?
+    let cb = s.slots[slot_idx].cb
+    if draws {
+        prepare_instances_vk(mut s, mut c, slot_idx, frame.instances.view_of()) catch {
+            e => {
+                let _ = VkDlBridgeC.end_cmd_buf(c.dev, cb)
+                fail e
+            },
+        }
+    }
+    let use_opt: Option<AtlasUse> = if draws { c.use_atlases() } else { .None }
+    if draws && use_opt.is_none() {
+        let _ = VkDlBridgeC.end_cmd_buf(c.dev, cb)
+        fail .Invalid
+    }
+    if use_opt is .Some(u) {
+        write_set0_vk(mut s, c, slot_idx, u)
+    }
+
+    // Resolve cached picture textures, stage level-0 uploads, and allocate descriptor set 1 per image.
+    let pic_sets: Vec<u64> = Vec.with_capacity(frame.images.len())
+    for _i in 0u64..frame.images.len() {
+        pic_sets.push(0u64)
+    }
+    let held_pic_slots: Vec<u64> = []
+    let deferred_pics = false
+    if needs_pics {
+        c.pics_resolve_frame_vk(frame.batches.view_of(), frame.images.view_of(), frame.shades.view_of())
+        let def_opt = sample_pictures(
+            frame.effects.view_of(),
+            frame.batches.view_of(),
+            frame.shades.view_of(),
+            c.pics.cache.out.view_of(),
+        )
+        let .Some(def_count) = def_opt else {
+            c.pics_rollback_vk(true)
+            let _ = VkDlBridgeC.end_cmd_buf(c.dev, cb)
+            if use_opt is .Some(u) { c.release_atlases(u) }
+            fail .FrameFailed
+        }
+        deferred_pics = def_count > 0u64
+        for i in 0u64..c.pics.cache.out.len() {
+            if c.pics.cache.out[i] is .Picture { slot: pslot } {
+                let set_r: Result<u64, zrowui_gpu_core.GpuError> = try {
+                    .Ok(c.pics_set_of_vk(pslot)?)
+                } catch { e => .Err(e) }
+                match set_r {
+                    .Ok(pset) => {
+                        if i < pic_sets.len() { pic_sets[i] = pset }
+                        c.pics_take_vk(pslot)
+                        held_pic_slots.push(pslot)
+                    },
+                    .Err(e) => {
+                        for hs in held_pic_slots { c.pics_release_vk(hs) }
+                        c.pics_rollback_vk(true)
+                        let _ = VkDlBridgeC.end_cmd_buf(c.dev, cb)
+                        if use_opt is .Some(u) { c.release_atlases(u) }
+                        fail e
+                    },
+                }
+            }
+        }
+        if c.pics.cache.jobs.len() > 0u64 {
+            let jobs_copy = c.pics.cache.jobs.slice(0u64, c.pics.cache.jobs.len())
+            let halve_r: Result<(), zrowui_gpu_core.GpuError> = try {
+                record_halve_jobs(
+                    c.dev, c.layouts, c.set.halve, mut s.slots[slot_idx].compute, cb,
+                    jobs_copy.view_of(), c.pics.images.view_of(),
+                )?
+                .Ok(())
+            } catch { e => .Err(e) }
+            match halve_r {
+                .Ok(()) => {},
+                .Err(e) => {
+                    for hs in held_pic_slots { c.pics_release_vk(hs) }
+                    c.pics_rollback_vk(true)
+                    let _ = VkDlBridgeC.end_cmd_buf(c.dev, cb)
+                    if use_opt is .Some(u) { c.release_atlases(u) }
+                    fail e
+                },
+            }
+        }
+    }
+
+    let queries = s.slots[slot_idx].queries
+    let set0 = s.slots[slot_idx].set0
+    let cc = clear_color(clear)
+    let tw = s.w
+    let th = s.h
+    let is_fx_sub = has_fx && !deferred_pics
+
+    if deferred_pics {
+        // Submit only uploads + halve jobs so retry advances within the frame upload budget.
+        let end_def = VkDlBridgeC.end_cmd_buf(c.dev, cb)
+        if end_def != 0i32 {
+            for hs in held_pic_slots { c.pics_release_vk(hs) }
+            if use_opt is .Some(u) { c.release_atlases(u) }
+            fail .FrameFailed
+        }
+        let dsub = Submission {
+            cb: cb,
+            fence: s.slots[slot_idx].fence,
+            queries: 0u64,
+            slot_index: slot_i,
+            has_report: false,
+            surface_id: s.id,
+            wait_sem: 0u64,
+            signal_sem: 0u64,
+            is_fx_frame: false,
+        }
+        let dser_opt = c.submit_frame(dsub, s.id, slot_i, false) catch {
+            e => {
+                for hs in held_pic_slots { c.pics_release_vk(hs) }
+                if use_opt is .Some(u) { c.release_atlases(u) }
+                fail e
+            },
+        }
+        if dser_opt is .Some(dser) {
+            s.slots[slot_idx].serial = dser
+            s.sent_serial = dser
+            if dser > s.last_serial { s.last_serial = dser }
+            wait_serial_vk(mut s, mut c, dser, false) catch { _ => {} }
+        }
+        for hs in held_pic_slots { c.pics_release_vk(hs) }
+        if use_opt is .Some(u) { c.release_atlases(u) }
+        fail .Busy
+    }
+
+    VkDlBridgeC.cmd_reset_queries(c.dev, cb, queries, 0u32, 2u32)
+    VkDlBridgeC.cmd_write_timestamp(c.dev, cb, zrowui_vulkan_gen.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries, 0u32)
+    if has_fx {
+        let fx_target = FxTarget { framebuffer: s.target_fb, pass: c.passes.clear, copy_pipe: c.set.fx6a_copy }
+        let fx_r: Result<(), zrowui_gpu_core.GpuError> = try {
+            c.record_fx6a_vk(
+                s.fx_win_id, slot_i, cb, set0, mut s.slots[slot_idx].fx_sets, mut s.slots[slot_idx].compute,
+                mut pic_sets.items.slice_mut(0u64, pic_sets.len()),
+                frame, cc, tw, th, fx_target,
+            )?
+            .Ok(())
+        } catch { e => .Err(e) }
+        match fx_r {
+            .Ok(()) => {
+                s.slots[slot_idx].fx_frame = true
+                c.fx_ctx.sent(s.fx_win_id, slot_i)
+            },
+            .Err(e) => {
+                for hs in held_pic_slots { c.pics_release_vk(hs) }
+                c.pics_rollback_vk(true)
+                let _ = VkDlBridgeC.end_cmd_buf(c.dev, cb)
+                if use_opt is .Some(u) { c.release_atlases(u) }
+                fail e
+            },
+        }
+    } else {
+        VkDlBridgeC.cmd_begin_render_pass(c.dev, cb, c.passes.clear, s.target_fb, tw, th, cc[0], cc[1], cc[2], cc[3])
+        if draws {
+            let sets: [u64; 2] = [set0, c.empty_set]
+            VkDlBridgeC.cmd_bind_desc_sets(c.dev, cb, zrowui_vulkan_gen.VK_PIPELINE_BIND_POINT_GRAPHICS.raw, c.layouts.layout, 0u32, sets[0u64..2u64], 2u32)
+            let push = encode_render_push(tw.to_f32(), th.to_f32(), 0.0f32, 0.0f32)
+            let push_stages = zrowui_vulkan_gen.VK_SHADER_STAGE_VERTEX_BIT | zrowui_vulkan_gen.VK_SHADER_STAGE_FRAGMENT_BIT
+            VkDlBridgeC.cmd_push_constants(c.dev, cb, c.layouts.layout, push_stages, 0u32, push[0u64..16u64])
+            VkDlBridgeC.cmd_set_viewport(c.dev, cb, tw.to_f32(), th.to_f32())
+            let bound: u64 = 0u64
+            let bound_image: u32 = 0u32
+            let draw_failed = false
+            for b in frame.batches {
+                if b.count == 0u32 { continue }
+                let .Some(sc) = scissor_of(b, tw, th) else { continue }
+                if b.image != bound_image {
+                    let target_set = if b.image == 0u32 {
+                        c.empty_set
+                    } else if b.image.to_u64() <= pic_sets.len() && pic_sets[b.image.to_u64() - 1u64] != 0u64 {
+                        pic_sets[b.image.to_u64() - 1u64]
+                    } else {
+                        draw_failed = true
+                        break
+                    }
+                    let one_set: [u64; 1] = [target_set]
+                    VkDlBridgeC.cmd_bind_desc_sets(c.dev, cb, zrowui_vulkan_gen.VK_PIPELINE_BIND_POINT_GRAPHICS.raw, c.layouts.layout, 1u32, one_set[0u64..1u64], 1u32)
+                    bound_image = b.image
+                }
+                let (want_opt, _q) = c.variants.lookup_or_queue(b.pclass, c.set.general, c.set.replace)
+                let .Some(want) = want_opt else {
+                    draw_failed = true
+                    break
+                }
+                if want != bound {
+                    VkDlBridgeC.cmd_bind_pipeline(c.dev, cb, zrowui_vulkan_gen.VK_PIPELINE_BIND_POINT_GRAPHICS.raw, want)
+                    bound = want
+                }
+                VkDlBridgeC.cmd_set_scissor(c.dev, cb, sc.x, sc.y, sc.w, sc.h)
+                VkDlBridgeC.cmd_draw(c.dev, cb, 4u32, b.count, 0u32, b.first)
+            }
+            if draw_failed {
+                VkDlBridgeC.cmd_end_render_pass(c.dev, cb)
+                for hs in held_pic_slots { c.pics_release_vk(hs) }
+                c.pics_rollback_vk(true)
+                let _ = VkDlBridgeC.end_cmd_buf(c.dev, cb)
+                if use_opt is .Some(u) { c.release_atlases(u) }
+                fail .FrameFailed
+            }
+        }
+        VkDlBridgeC.cmd_end_render_pass(c.dev, cb)
+        if s.has_fx_win {
+            c.fx_plain_frame(s.fx_win_id)
+        }
+    }
+    VkDlBridgeC.cmd_write_timestamp(c.dev, cb, zrowui_vulkan_gen.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 1u32)
+    let end_rc = VkDlBridgeC.end_cmd_buf(c.dev, cb)
+    if end_rc != 0i32 {
+        if is_fx_sub { let _ = c.fx_ctx.completed(s.fx_win_id, slot_i) }
+        for hs in held_pic_slots { c.pics_release_vk(hs) }
+        c.pics_rollback_vk(true)
+        if use_opt is .Some(u) { c.release_atlases(u) }
+        fail .FrameFailed
+    }
+    s.last_slot = slot_i
+    s.next = (slot_i + 1u32) % FRAMES_IN_FLIGHT
+    s.drawn = true
+    let sub = Submission {
+        cb: cb,
+        fence: s.slots[slot_idx].fence,
+        queries: queries,
+        slot_index: slot_i,
+        has_report: true,
+        surface_id: s.id,
+        wait_sem: 0u64,
+        signal_sem: 0u64,
+        is_fx_frame: is_fx_sub,
+    }
+    let serial_opt = c.submit_frame(sub, s.id, slot_i, false) catch {
+        e => {
+            if is_fx_sub { let _ = c.fx_ctx.completed(s.fx_win_id, slot_i) }
+            for hs in held_pic_slots { c.pics_release_vk(hs) }
+            if use_opt is .Some(u) { c.release_atlases(u) }
+            fail e
+        },
+    }
+    let .Some(serial) = serial_opt else {
+        if is_fx_sub { let _ = c.fx_ctx.completed(s.fx_win_id, slot_i) }
+        for hs in held_pic_slots { c.pics_release_vk(hs) }
+        if use_opt is .Some(u) { c.release_atlases(u) }
+        fail .Busy
+    }
+    s.slots[slot_idx].serial = serial
+    s.slots[slot_idx].fx_frame = is_fx_sub
+    s.slots[slot_idx].held_pic_slots = held_pic_slots
+    if use_opt is .Some(u) {
+        s.slots[slot_idx].has_use = true
+        s.slots[slot_idx].use = u
+    } else {
+        s.slots[slot_idx].has_use = false
+    }
+    s.sent_serial = serial
+    if serial > s.last_serial { s.last_serial = serial }
+    // Resources attached to `slot_idx` are released in `finish_slot_vk` when this slot's fence completes.
+    let encode_ns = sub_sat_u64(zrowui_ffi_shims.ThreadShimC.monotonic_ns(), t0)
+    zrowui_gpu_core.FrameTimes { encode_ns: encode_ns, gpu_ns: s.reports.last_gpu_ns }
+}
+
+fn ensure_readback_vk(mut s: Surface, mut c: Core, w: u32, h: u32) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let size = w.to_u64() * h.to_u64() * 4u64
+    if s.readback.size == size {
+        return
+    }
+    let b = c.make_host_buffer(
+        size,
+        zrowui_vulkan_gen.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        zrowui_vulkan_gen.VK_MEMORY_PROPERTY_HOST_CACHED_BIT | zrowui_vulkan_gen.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    )?
+    if s.readback.buffer != 0u64 {
+        c.retire_now(DeadItem.buffer(s.readback))
+    }
+    s.readback = b
+}
+
+fn copy_out_vk(
+    mut s: Surface,
+    mut c: Core,
+    mut out: [u8],
+) needs { VkDlBridgeC } fails { zrowui_gpu_core.ReadError } {
+    let want = s.w.to_u64() * s.h.to_u64() * 4u64
+    if out.len() != want || !s.drawn || !s.usable(c) || s.held_count != 0u32 {
+        fail .Invalid
+    }
+    let last_idx = s.last_slot.to_u64()
+    if last_idx < s.slots.len() && s.slots[last_idx].serial != 0u64 {
+        wait_serial_vk(mut s, mut c, s.slots[last_idx].serial, s.slots[last_idx].result.failed) catch { _ => fail .Invalid }
+        finish_slot_vk(mut s, mut c, last_idx)
+    }
+    ensure_readback_vk(mut s, mut c, s.w, s.h) catch { _ => fail .Invalid }
+    begin_slot_vk(mut s, mut c, true, 0u64) catch { _ => fail .Invalid }
+    let cb = s.aux.cb
+    let rb_buf = s.readback.buffer
+    let img = s.target_image.image
+    VkDlBridgeC.cmd_buffer_barrier(
+        c.dev, cb,
+        zrowui_vulkan_gen.VK_PIPELINE_STAGE_TRANSFER_BIT,
+        zrowui_vulkan_gen.VK_PIPELINE_STAGE_TRANSFER_BIT,
+        zrowui_vulkan_gen.VK_ACCESS_TRANSFER_WRITE_BIT,
+        zrowui_vulkan_gen.VK_ACCESS_TRANSFER_WRITE_BIT,
+        rb_buf,
+    )
+    VkDlBridgeC.cmd_copy_image_to_buf(c.dev, cb, img, rb_buf, s.w, s.h)
+    VkDlBridgeC.cmd_buffer_barrier(
+        c.dev, cb,
+        zrowui_vulkan_gen.VK_PIPELINE_STAGE_TRANSFER_BIT,
+        zrowui_vulkan_gen.VK_PIPELINE_STAGE_HOST_BIT,
+        zrowui_vulkan_gen.VK_ACCESS_TRANSFER_WRITE_BIT,
+        zrowui_vulkan_gen.VK_ACCESS_HOST_READ_BIT,
+        rb_buf,
+    )
+    if VkDlBridgeC.end_cmd_buf(c.dev, cb) != 0i32 {
+        fail .Invalid
+    }
+    let sub = Submission {
+        cb: cb,
+        fence: s.aux.fence,
+        queries: 0u64,
+        slot_index: 0u32,
+        has_report: false,
+        surface_id: s.id,
+        wait_sem: 0u64,
+        signal_sem: 0u64,
+        is_fx_frame: false,
+    }
+    let serial = c.submit(sub) catch { _ => fail .Invalid }
+    s.aux.serial = serial
+    s.last_serial = serial
+    wait_serial_vk(mut s, mut c, serial, false) catch { _ => fail .Invalid }
+    c.invalidate_buffer(s.readback) catch { _ => fail .Invalid }
+    if VkDlBridgeC.mapped_read(s.readback.mapped, 0u64, mut out) != 0i32 {
+        fail .Invalid
+    }
+}
+
+/// Reads the offscreen RGBA8 target (fails `NotOpaque` if any pixel has alpha != 255).
+pub fn Surface.read_rgba(mut s: Surface, mut c: Core, mut out: [u8]) needs { VkDlBridgeC } fails { zrowui_gpu_core.ReadError } {
+    copy_out_vk(mut s, mut c, mut out)?
+    let i: u64 = 3u64
+    while i < out.len() {
+        if out[i] != 255u8 {
+            fail .NotOpaque
+        }
+        i += 4u64
+    }
+}
+
+/// Reads the offscreen RGBA8 target and converts premultiplied pixels to straight alpha.
+pub fn Surface.read_rgba_straight(mut s: Surface, mut c: Core, mut out: [u8]) needs { VkDlBridgeC } fails { zrowui_gpu_core.ReadError } {
+    copy_out_vk(mut s, mut c, mut out)?
+    zrowui_gpu_core.rgba_premul_to_straight(mut out)
+}

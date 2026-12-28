@@ -1,0 +1,402 @@
+// Owned-layout glyph run cache (`render/owned_run_cache.zig`).
+// Reuses previously emitted glyph ops when the same layout is redrawn shifted by an exact
+// whole number of device pixels vertically (e.g. a scrolled editor row), while neither atlas
+// has reset, grown, or reclaimed (`epoch` + `reclaims` match).
+namespace zrowui_render
+
+pub const RUN_CACHE_MAX_ENTRIES: u64 = 2048u64
+pub const RUN_CACHE_MAX_GLYPHS: u64 = 1u64 << 19u64
+const RUN_CACHE_MAX_Y: f32 = 4194304.0f32
+
+@derive(Copy, Eq, Show, Default)
+pub struct RunCacheEnv {
+    pub stamp: zrowui_ext.LayoutStamp
+    pub scale_bits: u32
+    pub opacity_bits: u32
+    pub culled: bool
+    pub cx_bits: u32
+    pub cw_bits: u32
+    pub slack_bits: u32
+    pub mask_epoch: u32
+    pub mask_reclaims: u32
+    pub color_epoch: u32
+    pub color_reclaims: u32
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct OwnedCost {
+    pub glyphs: u32 = 0u32
+    pub ops: u32 = 0u32
+    pub bytes: u32 = 0u32
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct RunLineState {
+    pub skip: bool = false
+    pub base: i32 = 0i32
+}
+
+pub struct RunCacheEntry {
+    pub serial: u64
+    pub x_bits: u32
+    pub color: zrowui_ext.Rgba
+    pub env: RunCacheEnv
+    pub y: f32
+    pub cost: OwnedCost
+    pub used: u64
+    pub runs: Vec<zrowui_ext.ColorRun>
+    pub lines: Vec<RunLineState>
+    pub ops: Vec<zrowui_render_raster.RenderOp>
+    pub glyphs: Vec<zrowui_render_raster.PlacedGlyph>
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct RunCacheStats {
+    pub hits: u64 = 0u64
+    pub cost_hits: u64 = 0u64
+    pub stores: u64 = 0u64
+    pub misses: u64 = 0u64
+    pub glyphs_copied: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct RunCacheMatch {
+    pub entry_idx: u64
+    pub dy: i32
+    pub cost: OwnedCost
+}
+
+@derive(Copy, Eq, Show)
+pub struct RunCacheBefore {
+    pub ops: u64
+    pub glyphs: u64
+    pub dropped: u64
+    pub transforms: u64
+    pub images: u64
+}
+
+pub struct OwnedRunCache {
+    pub entries: Vec<RunCacheEntry>
+    pub index: Map<u64, u64>
+    pub paint_tick: u64
+    pub glyphs_held: u64
+    pub stats: RunCacheStats
+}
+
+pub fn OwnedRunCache.new() -> OwnedRunCache {
+    OwnedRunCache {
+        entries: [],
+        index: Map.new(),
+        paint_tick: 1u64,
+        glyphs_held: 0u64,
+        stats: RunCacheStats.default(),
+    }
+}
+
+pub fn OwnedRunCache.clear(mut c: OwnedRunCache) {
+    c.entries.clear()
+    c.index = Map.new()
+    c.glyphs_held = 0u64
+}
+
+@overflow(wrap)
+fn run_cache_key(serial: u64, x_bits: u32) -> u64 {
+    serial * 0x9e3779b97f4a7c15u64 ^ x_bits.to_u64()
+}
+
+fn same_color_runs(a: [zrowui_ext.ColorRun], b: [zrowui_ext.ColorRun]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn RunCacheEntry.empty() -> RunCacheEntry {
+    RunCacheEntry {
+        serial: 0u64,
+        x_bits: 0u32,
+        color: zrowui_ext.Rgba { r: 0u8, g: 0u8, b: 0u8, a: 0u8 },
+        env: RunCacheEnv.default(),
+        y: 0.0f32,
+        cost: OwnedCost.default(),
+        used: 0u64,
+        runs: [],
+        lines: [],
+        ops: [],
+        glyphs: [],
+    }
+}
+
+pub fn OwnedRunCache.begin_paint(mut c: OwnedRunCache) {
+    let last = c.paint_tick
+    c.paint_tick += 1u64
+    let any_drop = false
+    for i in 0u64..c.entries.len() {
+        if c.entries[i].used != last {
+            any_drop = true
+            break
+        }
+    }
+    if !any_drop {
+        return
+    }
+    let kept: Vec<RunCacheEntry> = []
+    let old = std.mem.take(mut c.entries)
+    for i in 0u64..old.len() {
+        if old[i].used != last {
+            if c.glyphs_held >= old[i].glyphs.len() {
+                c.glyphs_held -= old[i].glyphs.len()
+            } else {
+                c.glyphs_held = 0u64
+            }
+            continue
+        }
+        let e = std.mem.replace(mut old[i], RunCacheEntry.empty())
+        kept.push(move e)
+    }
+    c.entries = move kept
+    c.index = Map.new()
+    for i in 0u64..c.entries.len() {
+        c.index.insert(run_cache_key(c.entries[i].serial, c.entries[i].x_bits), i)
+    }
+}
+
+pub fn run_cache_env(
+    stamp: zrowui_ext.LayoutStamp,
+    scale: f32,
+    opacity: f32,
+    culled: bool,
+    cx: f32,
+    cw: f32,
+    slack: f32,
+    mask_atlas: zrowui_render_raster.Atlas,
+    color_atlas: zrowui_render_raster.Atlas,
+) -> RunCacheEnv {
+    RunCacheEnv {
+        stamp: stamp,
+        scale_bits: std.f32.to_bits(scale),
+        opacity_bits: std.f32.to_bits(opacity),
+        culled: culled,
+        cx_bits: if culled { std.f32.to_bits(cx) } else { 0u32 },
+        cw_bits: if culled { std.f32.to_bits(cw) } else { 0u32 },
+        slack_bits: if culled { std.f32.to_bits(slack) } else { 0u32 },
+        mask_epoch: mask_atlas.epoch,
+        mask_reclaims: mask_atlas.reclaims,
+        color_epoch: color_atlas.epoch,
+        color_reclaims: color_atlas.reclaims,
+    }
+}
+
+fn checked_add_i32(a: i32, b: i32) -> Option<i32> {
+    let s = a.to_i64() + b.to_i64()
+    if s < std.i32.MIN.to_i64() || s > std.i32.MAX.to_i64() {
+        .None
+    } else {
+        .Some(s.to_i32())
+    }
+}
+
+pub fn baseline_pixel(v: f32) -> Option<i32> {
+    if !v.is_finite() {
+        return .None
+    }
+    let r = std.f32.round(v)
+    if r < -1073741824.0f32 || r > 1073741824.0f32 {
+        return .None
+    }
+    .Some(r.to_i32())
+}
+
+pub fn OwnedRunCache.match_draw(
+    c: OwnedRunCache,
+    usable: bool,
+    source: OwnedLayout,
+    x: f32,
+    y: f32,
+    env: RunCacheEnv,
+    runs: [zrowui_ext.ColorRun],
+    default_color: zrowui_ext.Rgba,
+    scale: f32,
+    cur_skips: [bool],
+) -> Option<RunCacheMatch> {
+    if !usable || source.serial == 0u64 || c.entries.len() == 0u64 {
+        return .None
+    }
+    if !(std.f32.abs(y) < RUN_CACHE_MAX_Y) {
+        return .None
+    }
+    let xb = std.f32.to_bits(x)
+    let .Some(idx) = c.index.lookup(run_cache_key(source.serial, xb)) else {
+        return .None
+    }
+    if c.entries[idx].serial != source.serial || c.entries[idx].x_bits != xb || c.entries[idx].color != default_color || c.entries[idx].env != env {
+        return .None
+    }
+    if !same_color_runs(c.entries[idx].runs.view_of(), runs) || c.entries[idx].lines.len() != source.lines.len() || cur_skips.len() != source.lines.len() {
+        return .None
+    }
+    let ey = c.entries[idx].y
+    let d = y - ey
+    let kf = std.f32.round(d)
+    if d != kf || ey + kf != y {
+        return .None
+    }
+    let k = kf.to_i32()
+    for li in 0u64..source.lines.len() {
+        let was = c.entries[idx].lines[li]
+        if cur_skips[li] != was.skip {
+            return .None
+        }
+        if was.skip {
+            continue
+        }
+        let line = source.lines[li]
+        let .Some(base) = baseline_pixel(y + (line.top + line.baseline) * scale) else {
+            return .None
+        }
+        let .Some(want) = checked_add_i32(was.base, k) else {
+            return .None
+        }
+        if base != want {
+            return .None
+        }
+    }
+    .Some(RunCacheMatch { entry_idx: idx, dy: k, cost: c.entries[idx].cost })
+}
+
+pub fn OwnedRunCache.replay(
+    mut c: OwnedRunCache,
+    m: RunCacheMatch,
+    mut mask_atlas: zrowui_render_raster.Atlas,
+    mut color_atlas: zrowui_render_raster.Atlas,
+    mut out: zrowui_render_raster.OpList,
+) -> bool {
+    let ei = m.entry_idx
+    for i in 0u64..c.entries[ei].glyphs.len() {
+        if checked_add_i32(c.entries[ei].glyphs[i].y, m.dy).is_none() {
+            return false
+        }
+    }
+    let g0 = out.glyphs.len().to_u32()
+    let kf = m.dy.to_f32()
+    for i in 0u64..c.entries[ei].ops.len() {
+        let o = c.entries[ei].ops[i]
+        o.first += g0
+        o.rect[1] += kf
+        out.ops.push(o)
+    }
+    let copied = c.entries[ei].glyphs.len()
+    for i in 0u64..copied {
+        let g = c.entries[ei].glyphs[i]
+        g.y += m.dy
+        if g.w != 0u16 && g.h != 0u16 {
+            if g.color {
+                let _ = color_atlas.touch_row(g.ay)
+            } else {
+                let _ = mask_atlas.touch_row(g.ay)
+            }
+        }
+        out.glyphs.push(g)
+    }
+    c.entries[ei].used = c.paint_tick
+    c.stats.hits += 1u64
+    c.stats.glyphs_copied += copied
+    true
+}
+
+pub fn OwnedRunCache.store(
+    mut c: OwnedRunCache,
+    usable: bool,
+    source: OwnedLayout,
+    x: f32,
+    y: f32,
+    env: RunCacheEnv,
+    default_color: zrowui_ext.Rgba,
+    runs: [zrowui_ext.ColorRun],
+    cost: OwnedCost,
+    line_states: [RunLineState],
+    out: zrowui_render_raster.OpList,
+    was: RunCacheBefore,
+    atlas_dropped: u64,
+) {
+    if !usable || source.serial == 0u64 || !(std.f32.abs(y) < RUN_CACHE_MAX_Y) {
+        return
+    }
+    if atlas_dropped != was.dropped
+        || out.transforms.len() != was.transforms
+        || out.images.len() != was.images
+    {
+        return
+    }
+    for i in 0u64..source.glyphs.len() {
+        if source.glyphs[i].y != 0.0f32 {
+            return
+        }
+    }
+    let ops_copy: Vec<zrowui_render_raster.RenderOp> = []
+    for i in was.ops..out.ops.len() {
+        let op = out.ops[i]
+        if op.kind != .Glyphs || op.transform != 0u32 || op.fx != 0u32 {
+            return
+        }
+        if op.first.to_u64() < was.glyphs || op.first.to_u64() + op.count.to_u64() > out.glyphs.len() {
+            return
+        }
+        op.first -= was.glyphs.to_u32()
+        ops_copy.push(op)
+    }
+    let glyphs_copy: Vec<zrowui_render_raster.PlacedGlyph> = []
+    for i in was.glyphs..out.glyphs.len() {
+        let g = out.glyphs[i]
+        if g.big != 0u32 {
+            return
+        }
+        glyphs_copy.push(g)
+    }
+    let xb = std.f32.to_bits(x)
+    let key = run_cache_key(source.serial, xb)
+    let held = c.index.lookup(key)
+    let old_glyphs: u64 = if held is .Some(hi) { c.entries[hi].glyphs.len() } else { 0u64 }
+    if held.is_none() && c.entries.len() >= RUN_CACHE_MAX_ENTRIES {
+        return
+    }
+    if c.glyphs_held - old_glyphs + glyphs_copy.len() > RUN_CACHE_MAX_GLYPHS {
+        return
+    }
+    let runs_copy: Vec<zrowui_ext.ColorRun> = Vec.with_capacity(runs.len())
+    for i in 0u64..runs.len() {
+        runs_copy.push(runs[i])
+    }
+    let lines_copy: Vec<RunLineState> = Vec.with_capacity(line_states.len())
+    for i in 0u64..line_states.len() {
+        lines_copy.push(line_states[i])
+    }
+    let entry = RunCacheEntry {
+        serial: source.serial,
+        x_bits: xb,
+        color: default_color,
+        env: env,
+        y: y,
+        cost: cost,
+        used: c.paint_tick,
+        runs: runs_copy,
+        lines: lines_copy,
+        ops: ops_copy,
+        glyphs: glyphs_copy,
+    }
+    let new_g = entry.glyphs.len()
+    if held is .Some(hi) {
+        c.entries[hi] = move entry
+    } else {
+        let idx = c.entries.len()
+        c.entries.push(move entry)
+        c.index.insert(key, idx)
+    }
+    c.glyphs_held = c.glyphs_held - old_glyphs + new_g
+    c.stats.stores += 1u64
+}

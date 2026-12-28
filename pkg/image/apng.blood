@@ -1,0 +1,495 @@
+// Multi-frame APNG decoder over Blood's official `pkg/image` PNG codec.
+// Validates acTL/fcTL/fdAT sequence numbers, bounds, CRCs, dispose/blend ops, and
+// composites straight-alpha frames onto a full RGBA8 canvas before premultiplying.
+namespace zrowui_image
+
+priv const APNG_DISPOSE_NONE: u8 = 0u8
+priv const APNG_DISPOSE_BACKGROUND: u8 = 1u8
+priv const APNG_DISPOSE_PREVIOUS: u8 = 2u8
+priv const APNG_BLEND_SOURCE: u8 = 0u8
+priv const APNG_BLEND_OVER: u8 = 1u8
+
+/// Returns true if `data` is a PNG carrying an `acTL` chunk before its first `IDAT`.
+pub fn is_apng(data: [u8]) -> bool {
+    let blen = data.len()
+    if blen < 33u64 || !std.bytes.eq(data[0u64..8u64], b"\x89PNG\r\n\x1a\n") {
+        return false
+    }
+    let i: u64 = 8u64
+    while i <= blen && blen - i >= 12u64 {
+        let len = std.bytes.load_u32_be(data, i).to_u64()
+        if len > blen - i - 12u64 { return false }
+        let tag = data[i + 4u64..i + 8u64]
+        if std.bytes.eq(tag, b"acTL") {
+            return len == 8u64
+        }
+        if std.bytes.eq(tag, b"IDAT") || std.bytes.eq(tag, b"IEND") {
+            return false
+        }
+        i += 12u64 + len
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+priv struct ApngFrameCtrl {
+    w: u32
+    h: u32
+    x: u32
+    y: u32
+    delay_ms: u32
+    dispose_op: u8
+    blend_op: u8
+}
+
+priv fn apng_delay_ms(num: u16, den: u16) -> u32 {
+    let d = if den == 0u16 { 100.0 } else { den.to_f64() }
+    clamp_delay(num.to_f64() * 1000.0 / d)
+}
+
+priv fn check_png_chunk_crc(data: [u8], chunk_at: u64, body_len: u64) fails { ImageError } {
+    let type_start = chunk_at + 4u64
+    let body_end = chunk_at + 8u64 + body_len
+    let want = std.bytes.load_u32_be(data, body_end)
+    let got = std.hash.crc32(data[type_start..body_end])
+    if got != want { fail .Malformed }
+}
+
+priv fn parse_fctl(
+    data: [u8],
+    chunk_at: u64,
+    body_len: u64,
+    expected_seq: u32,
+    cw: u32,
+    ch: u32,
+) -> ApngFrameCtrl fails { ImageError } {
+    if body_len != 26u64 { fail .Malformed }
+    check_png_chunk_crc(data, chunk_at, body_len)?
+    let b = chunk_at + 8u64
+    let seq = std.bytes.load_u32_be(data, b)
+    if seq != expected_seq { fail .Malformed }
+    let w = std.bytes.load_u32_be(data, b + 4u64)
+    let h = std.bytes.load_u32_be(data, b + 8u64)
+    let x = std.bytes.load_u32_be(data, b + 12u64)
+    let y = std.bytes.load_u32_be(data, b + 16u64)
+    let delay_num = std.bytes.load_u16_be(data, b + 20u64)
+    let delay_den = std.bytes.load_u16_be(data, b + 22u64)
+    let dispose_op = data[b + 24u64]
+    let blend_op = data[b + 25u64]
+    if w == 0u32 || h == 0u32 || w > MAX_SIDE || h > MAX_SIDE { fail .Malformed }
+    if x.to_u64() + w.to_u64() > cw.to_u64() || y.to_u64() + h.to_u64() > ch.to_u64() {
+        fail .Malformed
+    }
+    if dispose_op > APNG_DISPOSE_PREVIOUS || blend_op > APNG_BLEND_OVER {
+        fail .Malformed
+    }
+    ApngFrameCtrl {
+        w, h, x, y,
+        delay_ms: apng_delay_ms(delay_num, delay_den),
+        dispose_op,
+        blend_op,
+    }
+}
+
+priv fn append_png_chunk(mut out: Vec<u8>, tag: [u8], body: [u8]) fails { ImageError } {
+    if body.len() > 0x7FFF_FFFFu64 { fail .TooLarge }
+    let len = body.len().to_u32()
+    out.push(((len >> 24u32) & 0xffu32).to_u8())
+    out.push(((len >> 16u32) & 0xffu32).to_u8())
+    out.push(((len >> 8u32) & 0xffu32).to_u8())
+    out.push((len & 0xffu32).to_u8())
+    let crc_start = out.len()
+    out.push_bytes(tag)
+    out.push_bytes(body)
+    let crc = std.hash.crc32(out.view_of()[crc_start..out.len()])
+    out.push(((crc >> 24u32) & 0xffu32).to_u8())
+    out.push(((crc >> 16u32) & 0xffu32).to_u8())
+    out.push(((crc >> 8u32) & 0xffu32).to_u8())
+    out.push((crc & 0xffu32).to_u8())
+}
+
+priv fn apng_build_sub_png(
+    ihdr_meta: [u8],
+    fw: u32,
+    fh: u32,
+    shared_chunks: [ByteSpan],
+    src_data: [u8],
+    idat_payload: [u8],
+) -> Vec<u8> fails { ImageError } {
+    let out: Vec<u8> = Vec.with_capacity(idat_payload.len() + 128u64)
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let ihdr: Vec<u8> = Vec.with_capacity(13u64)
+    ihdr.push(((fw >> 24u32) & 0xffu32).to_u8())
+    ihdr.push(((fw >> 16u32) & 0xffu32).to_u8())
+    ihdr.push(((fw >> 8u32) & 0xffu32).to_u8())
+    ihdr.push((fw & 0xffu32).to_u8())
+    ihdr.push(((fh >> 24u32) & 0xffu32).to_u8())
+    ihdr.push(((fh >> 16u32) & 0xffu32).to_u8())
+    ihdr.push(((fh >> 8u32) & 0xffu32).to_u8())
+    ihdr.push((fh & 0xffu32).to_u8())
+    ihdr.push_bytes(ihdr_meta)
+    append_png_chunk(mut out, b"IHDR", ihdr.view_of())?
+    for sp in shared_chunks {
+        out.push_bytes(sp.slice(src_data))
+    }
+    append_png_chunk(mut out, b"IDAT", idat_payload)?
+    let empty: [u8; 0] = []
+    append_png_chunk(mut out, b"IEND", empty[0u64..0u64])?
+    move out
+}
+
+/// Composites straight-alpha `src` (`fw x fh`) onto straight-alpha `canvas` (`cw x ch`) at `(fx, fy)`.
+/// `blend_over == false` overwrites directly (SOURCE); `true` applies Porter-Duff source-over.
+pub fn composite_rgba8_rect(
+    mut canvas: [u8],
+    cw: u32,
+    ch: u32,
+    src: [u8],
+    fx: u32,
+    fy: u32,
+    fw: u32,
+    fh: u32,
+    blend_over: bool,
+) {
+    let cwu = cw.to_u64()
+    let fwu = fw.to_u64()
+    if fy + fh > ch || fx + fw > cw { return }
+    for y in 0u64..fh.to_u64() {
+        let drow = ((fy.to_u64() + y) * cwu + fx.to_u64()) * 4u64
+        let srow = y * fwu * 4u64
+        for x in 0u64..fwu {
+            let si = srow + x * 4u64
+            let di = drow + x * 4u64
+            if !blend_over {
+                canvas[di] = src[si]
+                canvas[di + 1u64] = src[si + 1u64]
+                canvas[di + 2u64] = src[si + 2u64]
+                canvas[di + 3u64] = src[si + 3u64]
+            } else {
+                let sa = src[si + 3u64].to_u32()
+                if sa == 0u32 {
+                    continue
+                }
+                let da = canvas[di + 3u64].to_u32()
+                if sa == 255u32 || da == 0u32 {
+                    canvas[di] = src[si]
+                    canvas[di + 1u64] = src[si + 1u64]
+                    canvas[di + 2u64] = src[si + 2u64]
+                    canvas[di + 3u64] = sa.to_u8()
+                } else {
+                    let inv_sa = 255u32 - sa
+                    let out_a_num = sa * 255u32 + da * inv_sa
+                    let out_a = (out_a_num + 127u32) / 255u32
+                    let half = out_a_num / 2u32
+                    let sr = src[si].to_u32() * sa * 255u32
+                    let sg = src[si + 1u64].to_u32() * sa * 255u32
+                    let sb = src[si + 2u64].to_u32() * sa * 255u32
+                    let dr = canvas[di].to_u32() * da * inv_sa
+                    let dg = canvas[di + 1u64].to_u32() * da * inv_sa
+                    let db = canvas[di + 2u64].to_u32() * da * inv_sa
+                    canvas[di] = ((sr + dr + half) / out_a_num).to_u8()
+                    canvas[di + 1u64] = ((sg + dg + half) / out_a_num).to_u8()
+                    canvas[di + 2u64] = ((sb + db + half) / out_a_num).to_u8()
+                    canvas[di + 3u64] = out_a.to_u8()
+                }
+            }
+        }
+    }
+}
+
+/// Fills rectangle `(fx, fy, fw, fh)` in `canvas` (`cw x ch`) with RGBA color `[r, g, b, a]`.
+pub fn fill_rgba8_rect(
+    mut canvas: [u8],
+    cw: u32,
+    ch: u32,
+    fx: u32,
+    fy: u32,
+    fw: u32,
+    fh: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    if fy + fh > ch || fx + fw > cw { return }
+    let cwu = cw.to_u64()
+    for y in 0u64..fh.to_u64() {
+        let drow = ((fy.to_u64() + y) * cwu + fx.to_u64()) * 4u64
+        for x in 0u64..fw.to_u64() {
+            let di = drow + x * 4u64
+            canvas[di] = r
+            canvas[di + 1u64] = g
+            canvas[di + 2u64] = b
+            canvas[di + 3u64] = a
+        }
+    }
+}
+
+priv fn save_rgba8_rect(canvas: [u8], cw: u32, fx: u32, fy: u32, fw: u32, fh: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(fw.to_u64() * fh.to_u64() * 4u64)
+    let cwu = cw.to_u64()
+    let row_bytes = fw.to_u64() * 4u64
+    for y in 0u64..fh.to_u64() {
+        let s = ((fy.to_u64() + y) * cwu + fx.to_u64()) * 4u64
+        out.push_bytes(canvas[s..s + row_bytes])
+    }
+    move out
+}
+
+priv fn restore_rgba8_rect(mut canvas: [u8], cw: u32, fx: u32, fy: u32, fw: u32, fh: u32, saved: [u8]) {
+    let cwu = cw.to_u64()
+    let row_bytes = fw.to_u64() * 4u64
+    for y in 0u64..fh.to_u64() {
+        let d = ((fy.to_u64() + y) * cwu + fx.to_u64()) * 4u64
+        let s = y * row_bytes
+        for k in 0u64..row_bytes {
+            canvas[d + k] = saved[s + k]
+        }
+    }
+}
+
+priv fn emit_canvas_frame(
+    mut all_pixels: Vec<u8>,
+    canvas: [u8],
+    sw: u32,
+    sh: u32,
+    p: DecodePlan,
+    transforms: Vec<Transform>,
+    cancel: std.sync.Atomic<u32>,
+) fails { ImageError } {
+    if p.scaled {
+        let s = scaled_size(sw, sh, MAX_IMAGE_SIDE)
+        let tmp: Vec<u8> = Vec.with_capacity_u8(canvas.len())
+        tmp.push_bytes(canvas)
+        let tv = tmp.view_of_mut()
+        if transforms.get_view(0u64) is .Some(t) {
+            colour_apply_canceled(t, mut tv, cancel)?
+        } else {
+            premultiply_rgba8_inplace(mut tv, cancel)?
+        }
+        let scaled_buf: Vec<u8> = Vec.filled(p.bytes, 0u8)
+        let sv = scaled_buf.view_of_mut()
+        scale_into(mut sv, tmp.view_of(), sw, sh, s.w, s.h, 1u32, cancel)?
+        all_pixels.push_bytes(scaled_buf.view_of())
+    } else {
+        let start = all_pixels.len()
+        all_pixels.push_bytes(canvas)
+        let av = all_pixels.view_of_mut()
+        if transforms.get_view(0u64) is .Some(t) {
+            colour_apply_canceled(t, mut av[start..start + p.bytes], cancel)?
+        } else {
+            premultiply_rgba8_range(mut av, start, start + p.bytes, cancel)?
+        }
+    }
+}
+
+priv fn apng_flush_frame(
+    ihdr_meta: [u8],
+    shared_chunks: [ByteSpan],
+    data: [u8],
+    ctrl: ApngFrameCtrl,
+    idat_payload: [u8],
+    frame_index: u32,
+    mut canvas: Vec<u8>,
+    sw: u32,
+    sh: u32,
+    p: DecodePlan,
+    transforms: Vec<Transform>,
+    mut all_pixels: Vec<u8>,
+    mut delays: Vec<u32>,
+    cancel: std.sync.Atomic<u32>,
+) fails { ImageError } {
+    if is_canceled(cancel) { fail .Canceled }
+    if idat_payload.len() == 0u64 { fail .Malformed }
+    let sub_pixels = checked_mul(ctrl.w.to_u64(), ctrl.h.to_u64())?
+    if sub_pixels > image.MAX_RASTER_PIXELS { fail .TooLarge }
+    let sub_png = apng_build_sub_png(ihdr_meta, ctrl.w, ctrl.h, shared_chunks, data, idat_payload)?
+    let caps = image.Caps { max_pixels: sub_pixels, max_chunks: image.DEFAULT_MAX_CHUNKS }
+    let img = image.decode(sub_png.view_of(), caps) catch {
+        image.Error.PixelLimit { .. } => fail .TooLarge,
+        image.Error.Unsupported => fail .Unsupported,
+        image.Error.Malformed => fail .Malformed,
+    }
+    if img.w != ctrl.w || img.h != ctrl.h || img.pixels.len() != sub_pixels * 4u64 {
+        fail .Malformed
+    }
+    let effective_dispose = if frame_index == 0u32 && ctrl.dispose_op == APNG_DISPOSE_PREVIOUS {
+        APNG_DISPOSE_BACKGROUND
+    } else {
+        ctrl.dispose_op
+    }
+    let saved: Vec<u8> = if effective_dispose == APNG_DISPOSE_PREVIOUS {
+        save_rgba8_rect(canvas.view_of(), sw, ctrl.x, ctrl.y, ctrl.w, ctrl.h)
+    } else {
+        []
+    }
+    let cv = canvas.view_of_mut()
+    composite_rgba8_rect(
+        mut cv, sw, sh, img.pixels.view_of(),
+        ctrl.x, ctrl.y, ctrl.w, ctrl.h,
+        ctrl.blend_op == APNG_BLEND_OVER,
+    )
+    emit_canvas_frame(mut all_pixels, canvas.view_of(), sw, sh, p, transforms, cancel)?
+    delays.push(ctrl.delay_ms)
+    if effective_dispose == APNG_DISPOSE_BACKGROUND {
+        let cv2 = canvas.view_of_mut()
+        fill_rgba8_rect(mut cv2, sw, sh, ctrl.x, ctrl.y, ctrl.w, ctrl.h, 0u8, 0u8, 0u8, 0u8)
+    } else if effective_dispose == APNG_DISPOSE_PREVIOUS {
+        let cv2 = canvas.view_of_mut()
+        restore_rgba8_rect(mut cv2, sw, ctrl.x, ctrl.y, ctrl.w, ctrl.h, saved.view_of())
+    }
+}
+
+/// Decodes a multi-frame APNG animation into tightly packed premultiplied sRGB RGBA8 frames.
+pub fn decode_apng(
+    p: DecodePlan,
+    data: [u8],
+    budget: u64,
+    cancel: std.sync.Atomic<u32>,
+) -> DecodedImage fails { ImageError } {
+    if !walk_complete(.Png, data) { fail .Malformed }
+    if is_canceled(cancel) { fail .Canceled }
+    if p.bytes > budget { fail .Limit }
+    let sw = p.header.width
+    let sh = p.header.height
+    let max_frames_budget = std.num.min<u64>(MAX_IMAGE_FRAMES.to_u64(), budget / p.bytes)
+    let frame_cap = kept_frames(max_frames_budget, p.bytes)
+    let canvas_bytes = checked_mul(checked_mul(sw.to_u64(), sh.to_u64())?, 4u64)?
+    if data.len() < 33u64 { fail .Malformed }
+    let ihdr_meta = data[24u64..29u64]
+
+    let transforms: Vec<Transform> = []
+    if colour_prepare(p.colour, data) is .Some(t) {
+        transforms.push(move t)
+    }
+    let shared_chunks: Vec<ByteSpan> = []
+    let saw_actl = false
+    let num_frames: u32 = 0u32
+    let num_plays: u32 = 0u32
+    let next_seq: u32 = 0u32
+    let saw_idat = false
+    let has_open_frame = false
+    let open_ctrl = ApngFrameCtrl {
+        w: 0u32, h: 0u32, x: 0u32, y: 0u32, delay_ms: DEFAULT_FRAME_DELAY_MS,
+        dispose_op: APNG_DISPOSE_NONE, blend_op: APNG_BLEND_SOURCE,
+    }
+    let open_is_idat = false
+    let open_data: Vec<u8> = []
+    let default_is_first = false
+    let decoded_count: u32 = 0u32
+    let canvas: Vec<u8> = Vec.filled(canvas_bytes, 0u8)
+    let all_pixels: Vec<u8> = Vec.with_capacity_u8(p.bytes)
+    let delays: Vec<u32> = []
+    let i: u64 = 8u64
+    let blen = data.len()
+    let saw_iend = false
+
+    while i <= blen && blen - i >= 12u64 {
+        let len = std.bytes.load_u32_be(data, i).to_u64()
+        if len > blen - i - 12u64 { fail .Malformed }
+        let tag = data[i + 4u64..i + 8u64]
+        let body_start = i + 8u64
+        let body_end = body_start + len
+        let next_i = body_end + 4u64
+
+        if std.bytes.eq(tag, b"IHDR") {
+            if i != 8u64 || len != 13u64 { fail .Malformed }
+        } else if std.bytes.eq(tag, b"acTL") {
+            if saw_actl || saw_idat || len != 8u64 { fail .Malformed }
+            check_png_chunk_crc(data, i, len)?
+            num_frames = std.bytes.load_u32_be(data, body_start)
+            num_plays = std.bytes.load_u32_be(data, body_start + 4u64)
+            if num_frames == 0u32 { fail .Malformed }
+            saw_actl = true
+        } else if std.bytes.eq(tag, b"PLTE") || std.bytes.eq(tag, b"tRNS") {
+            if !saw_idat {
+                shared_chunks.push(ByteSpan { start: i, len: 12u64 + len })
+            }
+        } else if std.bytes.eq(tag, b"fcTL") {
+            if !saw_actl { fail .Malformed }
+            if has_open_frame {
+                if decoded_count < frame_cap {
+                    apng_flush_frame(
+                        ihdr_meta, shared_chunks.view_of(), data, open_ctrl, open_data.view_of(),
+                        decoded_count, mut canvas, sw, sh, p, transforms, mut all_pixels, mut delays, cancel,
+                    )?
+                    decoded_count += 1u32
+                }
+                open_data.clear()
+                has_open_frame = false
+            }
+            let fc = parse_fctl(data, i, len, next_seq, sw, sh)?
+            next_seq += 1u32
+            if !saw_idat {
+                // APNG spec: fcTL before first IDAT must cover the entire canvas.
+                if fc.x != 0u32 || fc.y != 0u32 || fc.w != sw || fc.h != sh {
+                    fail .Malformed
+                }
+                default_is_first = true
+                open_is_idat = true
+            } else {
+                open_is_idat = false
+            }
+            open_ctrl = fc
+            has_open_frame = true
+        } else if std.bytes.eq(tag, b"IDAT") {
+            saw_idat = true
+            if default_is_first {
+                if !has_open_frame || !open_is_idat { fail .Malformed }
+                if decoded_count < frame_cap {
+                    if len > 0x7FFF_FFFFu64 - open_data.len() { fail .TooLarge }
+                    open_data.push_bytes(data[body_start..body_end])
+                }
+            }
+        } else if std.bytes.eq(tag, b"fdAT") {
+            if !saw_actl || !saw_idat || !has_open_frame || open_is_idat {
+                fail .Malformed
+            }
+            if len < 4u64 { fail .Malformed }
+            check_png_chunk_crc(data, i, len)?
+            let seq = std.bytes.load_u32_be(data, body_start)
+            if seq != next_seq { fail .Malformed }
+            next_seq += 1u32
+            if decoded_count < frame_cap {
+                let pay_len = len - 4u64
+                if pay_len > 0x7FFF_FFFFu64 - open_data.len() { fail .TooLarge }
+                open_data.push_bytes(data[body_start + 4u64..body_end])
+            }
+        } else if std.bytes.eq(tag, b"IEND") {
+            saw_iend = true
+            if has_open_frame {
+                if decoded_count < frame_cap {
+                    apng_flush_frame(
+                        ihdr_meta, shared_chunks.view_of(), data, open_ctrl, open_data.view_of(),
+                        decoded_count, mut canvas, sw, sh, p, transforms, mut all_pixels, mut delays, cancel,
+                    )?
+                    decoded_count += 1u32
+                }
+                open_data.clear()
+                has_open_frame = false
+            }
+            break
+        }
+        i = next_i
+    }
+
+    if !saw_actl || !saw_iend || decoded_count == 0u32 {
+        fail .Malformed
+    }
+    let flags: u32 = if p.scaled { INFO_FLAG_DOWNSCALED } else { 0u32 }
+    if decoded_count > 1u32 {
+        flags = flags | INFO_FLAG_ANIMATED
+    } else {
+        delays.clear()
+    }
+    DecodedImage {
+        width: p.width,
+        height: p.height,
+        orientation: 0u32,
+        flags,
+        pixels: move all_pixels,
+        frames: decoded_count,
+        delays: move delays,
+        loops: num_plays,
+    }
+}

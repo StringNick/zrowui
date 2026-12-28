@@ -1,0 +1,1515 @@
+// Tree-walking painter emitting `zrowui_render_raster.OpList` (`render/paint.zig`).
+// Supports root clear, box shadow/fill/border/outline, rounded clips, opacity composition,
+// transforms, scrollbars, HarfBuzz text shaping & atlas rasterization, editable fields,
+// optional media/holes, FX6a effect layers, NodeMark capture, and kept texts.
+namespace zrowui_render
+
+fn image_mip_level(img_w: u32, img_h: u32, uv: [f32; 4], dst_w: f32, dst_h: f32, pixelated: bool) -> u8 {
+    if pixelated || !(dst_w > 0.0f32 && dst_h > 0.0f32) {
+        return 0u8
+    }
+    let src_w = uv[2] * img_w.to_f32()
+    let src_h = uv[3] * img_h.to_f32()
+    let ratio = std.f32.max(src_w / dst_w, src_h / dst_h)
+    let lvl: u8 = 0u8
+    while ratio >= 2.0f32 && lvl < 13u8 {
+        ratio = ratio * 0.5f32
+        lvl += 1u8
+    }
+    lvl
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct PaintWork {
+    pub walked: u64 = 0u64
+    pub skipped: u64 = 0u64
+    /// Plain texts copied from the last frames, and those shaped and placed.
+    pub memo_hits: u64 = 0u64
+    pub memo_misses: u64 = 0u64
+    pub text_ops: u64 = 0u64
+    pub box_ops: u64 = 0u64
+    pub clip_ops: u64 = 0u64
+    pub effect_layers: u64 = 0u64
+    pub effect_drops: u64 = 0u64
+}
+
+pub struct PaintEnv {
+    pub now_ns: u64
+    pub focus: u32
+    pub key_window: bool
+    pub continuous: bool
+    pub animated: bool
+    pub cull: bool
+    pub snap: bool
+    pub viewport: [f32; 4]
+    pub target_w: u32
+    pub target_h: u32
+    pub media: Vec<MediaFrameSource>
+    pub holes: Vec<HoleSource>
+    pub fields: Vec<zrowui_core_text_doc.TextField>
+    /// The pointer over this window in points, while it is there. Effects with a pointer entry follow it.
+    pub pointer: Option<[f32; 2]>
+    /// Reduced motion: live effects stand at their reduced time.
+    pub still: bool
+    /// Nothing is on its way in this frame: no transition, glide or fade. Then an unchanged tree gives an unchanged picture.
+    pub settled: bool
+    /// No tree motion/transition is active in this frame (scroll glide/bar fades may still be active).
+    pub motion_settled: bool
+    /// Counts the layouts.
+    pub laid: u64
+    /// Enables offscreen FX6a effect/fade layers (false on single-pass WebGL2/Canvas2D hosts).
+    pub allow_effects: bool = true
+}
+
+pub fn PaintEnv.default_for(target_w: u32, target_h: u32, scale: f32) -> PaintEnv {
+    let vw = if scale > 0.0f32 { target_w.to_f32() / scale } else { target_w.to_f32() }
+    let vh = if scale > 0.0f32 { target_h.to_f32() / scale } else { target_h.to_f32() }
+    PaintEnv {
+        now_ns: 0u64,
+        focus: zrowui_core_wire.NONE_INDEX,
+        key_window: true,
+        continuous: false,
+        animated: false,
+        cull: true,
+        snap: true,
+        viewport: [0.0f32, 0.0f32, vw, vh],
+        target_w: target_w,
+        target_h: target_h,
+        media: [],
+        holes: [],
+        fields: [],
+        pointer: .None,
+        still: false,
+        settled: false,
+        motion_settled: false,
+        laid: 0u64,
+        allow_effects: true,
+    }
+}
+
+pub struct Painter {
+    pub scale: f32
+    pub work: PaintWork
+    pub seeds: Vec<u32>
+    pub appear_nodes: Vec<u32>
+    pub effect_drops: Vec<EffectDropRecord>
+    pub effect_bytes: u64
+    pub effect_samples: u64
+    pub effect_count: u64
+    pub effect_splits: u32
+    pub effect_tiled: bool
+    pub allow_effects: bool
+    pub glyph_scratch: Vec<u8>
+    pub z_kids_stack: Vec<u32>
+    pub append_units: Vec<u32>
+    /// What the live effects of the drawn nodes show (`effect_live.blood`); kept across frames.
+    pub live_fx: Vec<LiveFx>
+    /// The windows whose last frame drew shimmering text (`paint_shimmer.blood`).
+    pub shimmers: Vec<ShimmerMark>
+    pub atlases: GlyphAtlases
+    pub vec_state: zrowui_render_raster.VectorState
+    pub cells: CellGridCache
+    pub last_zoom: ZoomState
+    /// Inside a pan-zoom area that stays: letters are drawn at their very size.
+    pub zoom_exact: bool
+    pub last_text_extent: Option<TextExtent>
+    pub last_text_origin: [f32; 2]
+    pub reach: ReachCache
+    pub text_memo: TextMemo
+    /// Of the text being drawn: how far below its start each box lies, and the pixel row it was put on.
+    pub fill_rows: Vec<(f32, i32)>
+    /// Top-down inherited text properties of the current ancestor chain during `walk_node`.
+    pub inh_text: TextPaintStyle
+    /// Of the text just drawn, for `TextMemo.hold_meta`.
+    pub text_meta: TextMeta
+    /// Scroll-only fast-path tracking: overscan pad requested by Renderer and single-scroller op range observed.
+    pub scroll_pad_slot: u32
+    pub scroll_pad_x_neg: f32
+    pub scroll_pad_x_pos: f32
+    pub scroll_pad_y_neg: f32
+    pub scroll_pad_y_pos: f32
+    pub painted_scrollers: u32
+    pub painted_target_scrolls: u32
+    pub in_target_scroll: bool
+    pub painted_scroll_nested: bool
+    pub painted_scroll_slot: u32
+    pub painted_scroll_op_first: u64
+    pub painted_scroll_op_end: u64
+    pub painted_scroll_bar_op_first: u64
+    pub painted_scroll_bar_op_end: u64
+    pub painted_scroll_box_px: [f32; 4]
+    pub painted_scroll_bar_opacity: f32
+    pub painted_scroll_bar_dark: bool
+    pub painted_scroll_bar_v: bool
+    pub painted_scroll_bar_h: bool
+    pub painted_scroll_clean: bool
+    /// True while every descendant walked in the current subtree is clean for projected `PatchPlan` subtree patching.
+    pub sub_clean: bool
+}
+
+pub fn Painter.new(scale: f32) -> Painter {
+    Painter {
+        scale: scale,
+        work: PaintWork.default(),
+        seeds: [],
+        appear_nodes: [],
+        effect_drops: [],
+        effect_bytes: 0u64,
+        effect_samples: 0u64,
+        effect_count: 0u64,
+        effect_splits: 0u32,
+        effect_tiled: false,
+        allow_effects: true,
+        glyph_scratch: [],
+        z_kids_stack: [],
+        append_units: [],
+        live_fx: [],
+        shimmers: [],
+        atlases: GlyphAtlases.new_default(),
+        vec_state: zrowui_render_raster.vector_state_new(),
+        cells: CellGridCache.new(),
+        last_zoom: ZoomState { bucket: 0i8, k: 1.0f32, matrix: 0u32 },
+        zoom_exact: false,
+        last_text_extent: .None,
+        last_text_origin: [0.0f32, 0.0f32],
+        reach: ReachCache.new(),
+        text_memo: TextMemo.new(),
+        fill_rows: [],
+        inh_text: TextPaintStyle.default_for(zrowui_core_tree.DEFAULT_FONT_SIZE),
+        text_meta: TextMeta.new(),
+        scroll_pad_slot: zrowui_core_wire.NONE_INDEX,
+        scroll_pad_x_neg: 0.0f32,
+        scroll_pad_x_pos: 0.0f32,
+        scroll_pad_y_neg: 0.0f32,
+        scroll_pad_y_pos: 0.0f32,
+        painted_scrollers: 0u32,
+        painted_target_scrolls: 0u32,
+        in_target_scroll: false,
+        painted_scroll_nested: false,
+        painted_scroll_slot: zrowui_core_wire.NONE_INDEX,
+        painted_scroll_op_first: 0u64,
+        painted_scroll_op_end: 0u64,
+        painted_scroll_bar_op_first: 0u64,
+        painted_scroll_bar_op_end: 0u64,
+        painted_scroll_box_px: [0.0f32; 4],
+        painted_scroll_bar_opacity: 0.0f32,
+        painted_scroll_bar_dark: false,
+        painted_scroll_bar_v: false,
+        painted_scroll_bar_h: false,
+        painted_scroll_clean: false,
+        sub_clean: true,
+    }
+}
+
+pub fn Painter.reset_caches(mut p: Painter) {
+    p.atlases.reset()
+    p.vec_state.textures.clear()
+    p.vec_state.blank.clear()
+    p.glyph_scratch.clear()
+    p.z_kids_stack.clear()
+    p.cells.clear()
+    p.effect_drops.clear()
+    p.seeds.clear()
+    p.appear_nodes.clear()
+    p.reach.clear()
+    p.text_memo.clear()
+}
+
+pub fn Painter.begin_frame(mut p: Painter, scale: f32) {
+    p.scale = scale
+    p.work = PaintWork.default()
+    p.seeds.clear()
+    p.appear_nodes.clear()
+    p.z_kids_stack.clear()
+    p.effect_drops.clear()
+    p.effect_bytes = 0u64
+    p.effect_samples = 0u64
+    p.effect_count = 0u64
+    p.effect_splits = 0u32
+    p.effect_tiled = false
+    p.atlases.begin_frame()
+    p.vec_state.frame_bytes = 0u64
+    p.vec_state.atlas_full = 0u32
+    p.vec_state.budget_deferred = 0u32
+    p.vec_state.vector_deferred = 0u32
+    p.vec_state.canvas.begin_frame()
+    p.vec_state.textures.begin_frame()
+    p.last_zoom = ZoomState { bucket: 0i8, k: 1.0f32, matrix: 0u32 }
+    p.zoom_exact = false
+    p.painted_scrollers = 0u32
+    p.painted_target_scrolls = 0u32
+    p.in_target_scroll = false
+    p.painted_scroll_nested = false
+    p.painted_scroll_slot = zrowui_core_wire.NONE_INDEX
+    p.painted_scroll_op_first = 0u64
+    p.painted_scroll_op_end = 0u64
+    p.painted_scroll_bar_op_first = 0u64
+    p.painted_scroll_bar_op_end = 0u64
+    p.painted_scroll_box_px = [0.0f32; 4]
+    p.painted_scroll_bar_opacity = 0.0f32
+    p.painted_scroll_bar_dark = false
+    p.painted_scroll_bar_v = false
+    p.painted_scroll_bar_h = false
+    p.painted_scroll_clean = false
+    p.sub_clean = true
+}
+
+fn find_media_for_node(media: [MediaFrameSource], player_id: u32, gen: u32) -> Option<MediaFrameSource> {
+    if media.is_empty() {
+        return .None
+    }
+    for i in 0u64..media.len() {
+        let m = media[i]
+        if m.player_id == player_id && m.generation == gen {
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+fn rect_intersects_viewport(r: [f32; 4], vp: [f32; 4]) -> bool {
+    if !(r[2] > 0.0f32 && r[3] > 0.0f32) {
+        return false
+    }
+    let x1 = r[0] + r[2]
+    let y1 = r[1] + r[3]
+    x1 > vp[0] && r[0] < vp[2] && y1 > vp[1] && r[1] < vp[3]
+}
+
+@inline
+fn style_has_transform(tr: zrowui_core_anim.TransformValues) -> bool {
+    tr.translate[0] != 0.0f32
+        || tr.translate[1] != 0.0f32
+        || tr.scale[0] != 1.0f32
+        || tr.scale[1] != 1.0f32
+        || tr.rotate != 0.0f32
+        || tr.origin[0] != 0.5f32
+        || tr.origin[1] != 0.5f32
+        || tr.rotate3d[0] != 0.0f32
+        || tr.rotate3d[1] != 0.0f32
+        || tr.perspective != 0.0f32
+        || tr.origin_units != 0u32
+        || tr.skew[0] != 0.0f32
+        || tr.skew[1] != 0.0f32
+        || tr.origin_z != 0.0f32
+        || tr.list != 0u64
+}
+
+fn push_transform_matrix(
+    world: zrowui_core_anim.Mat,
+    mut out: zrowui_render_raster.OpList,
+) -> u32 {
+    if world.is_identity() {
+        return 0u32
+    }
+    out.transforms.push(world)
+    out.transforms.len().to_u32()
+}
+
+/// Drops the rounded corners of a whole-pixel `PushClip` at `clip_idx` to a plain scissor rect
+/// whenever no descendant op inside `[clip_idx + 1 .. ops.len())` can touch any of its four corners.
+fn try_flatten_rounded_clip(mut out: zrowui_render_raster.OpList, clip_idx: u64) {
+    let n = out.ops.len()
+    if clip_idx >= n { return }
+    let cop = out.ops[clip_idx]
+    if cop.kind != .PushClip
+        || cop.transform != 0u32
+        || !zrowui_render_raster.radii_rounded(cop.radii)
+        || !zrowui_render_raster.on_whole_pixels(cop.rect)
+    {
+        return
+    }
+    // Any effect overlapping this clip scope may sample or blur across the corners.
+    let ei = out.effects.len()
+    while ei > 0u64 {
+        ei -= 1u64
+        let e = out.effects[ei]
+        if e.end.to_u64() <= clip_idx { break }
+        if e.first.to_u64() < n { return }
+    }
+    let sh = zrowui_render_raster.ClipShape { rect: cop.rect, radii: cop.radii, continuous: cop.continuous }
+    let sc_stack: [[f32; 4]; 16] = [[0.0f32; 4]; 16]
+    let sc_depth: u64 = 0u64
+    let sc: [f32; 4] = [cop.rect[0], cop.rect[1], cop.rect[0] + cop.rect[2], cop.rect[1] + cop.rect[3]]
+    for oi in (clip_idx + 1u64)..n {
+        let op = out.ops[oi]
+        if op.transform != 0u32 { return }
+        match op.kind {
+            .PushClip => {
+                if sc_depth >= 16u64 { return }
+                sc_stack[sc_depth] = sc
+                sc_depth += 1u64
+                sc = [
+                    std.f32.max(sc[0], op.rect[0]),
+                    std.f32.max(sc[1], op.rect[1]),
+                    std.f32.min(sc[2], op.rect[0] + op.rect[2]),
+                    std.f32.min(sc[3], op.rect[1] + op.rect[3]),
+                ]
+            }
+            .PopClip => {
+                if sc_depth == 0u64 { return }
+                sc_depth -= 1u64
+                sc = sc_stack[sc_depth]
+            }
+            .Fill => {
+                if sc[2] <= sc[0] || sc[3] <= sc[1] { continue }
+                let x0 = std.f32.max(op.rect[0] - 1.0f32, sc[0])
+                let y0 = std.f32.max(op.rect[1] - 1.0f32, sc[1])
+                let x1 = std.f32.min(op.rect[0] + op.rect[2] + 1.0f32, sc[2])
+                let y1 = std.f32.min(op.rect[1] + op.rect[3] + 1.0f32, sc[3])
+                if x1 > x0 && y1 > y0 && sh.cuts_box(x0, y0, x1, y1) { return }
+            }
+            .Shadow => {
+                if sc[2] <= sc[0] || sc[3] <= sc[1] { continue }
+                let r = if op.fx != 0u32 && op.fx.to_u64() <= out.fx.len() && out.fx[op.fx.to_u64() - 1u64].inset {
+                    out.fx[op.fx.to_u64() - 1u64].cast
+                } else {
+                    op.rect
+                }
+                let g = 3.0f32 * std.f32.max(op.blur, 0.0f32) + 1.0f32
+                let x0 = std.f32.max(r[0] - g, sc[0])
+                let y0 = std.f32.max(r[1] - g, sc[1])
+                let x1 = std.f32.min(r[0] + r[2] + g, sc[2])
+                let y1 = std.f32.min(r[1] + r[3] + g, sc[3])
+                if x1 > x0 && y1 > y0 && sh.cuts_box(x0, y0, x1, y1) { return }
+            }
+            .Image => {
+                if sc[2] <= sc[0] || sc[3] <= sc[1] { continue }
+                let x0 = std.f32.max(op.rect[0], sc[0])
+                let y0 = std.f32.max(op.rect[1], sc[1])
+                let x1 = std.f32.min(op.rect[0] + op.rect[2], sc[2])
+                let y1 = std.f32.min(op.rect[1] + op.rect[3], sc[3])
+                if x1 > x0 && y1 > y0 && sh.cuts_box(x0, y0, x1, y1) { return }
+            }
+            .Glyphs => {
+                if op.count == 0u32 || sc[2] <= sc[0] || sc[3] <= sc[1] { continue }
+                // If the active nested scissor is already corner-free, no glyph inside it can touch a corner.
+                if !sh.cuts_box(sc[0], sc[1], sc[2], sc[3]) { continue }
+                let end = op.first.to_u64() + op.count.to_u64()
+                if end > out.glyphs.len() { return }
+                for gi in op.first.to_u64()..end {
+                    let g = out.glyphs[gi]
+                    if g.w == 0u16 || g.h == 0u16 { continue }
+                    let gx0 = std.f32.max(g.x.to_f32(), sc[0])
+                    let gy0 = std.f32.max(g.y.to_f32(), sc[1])
+                    let gx1 = std.f32.min((g.x.to_i64() + g.draw_w().to_i64()).to_f32(), sc[2])
+                    let gy1 = std.f32.min((g.y.to_i64() + g.draw_h().to_i64()).to_f32(), sc[3])
+                    if gx1 > gx0 && gy1 > gy0 && sh.cuts_box(gx0, gy0, gx1, gy1) { return }
+                }
+            }
+        }
+    }
+    out.ops[clip_idx].radii = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+fn find_field_for_node(fields: [zrowui_core_text_doc.TextField], node_idx: u32, gen: u32) -> Option<u64> {
+    if fields.is_empty() {
+        return .None
+    }
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        if f.node == node_idx && f.generation == gen {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Draws the children of `parent` that play their exit and whose `zIndex` is over `above` and at most `up_to`.
+fn walk_departing(
+    mut p: Painter,
+    ctx: zrowui_core_tree.Context,
+    anim_store: RenderAnimStore,
+    mut text: TextContext,
+    env: PaintEnv,
+    parent: u32,
+    parent_generation: u32,
+    above: i32,
+    up_to: i32,
+    origin: [f32; 2],
+    parent_opacity: f32,
+    parent_world: zrowui_core_anim.Mat,
+    parent_mat_idx: u32,
+    cull_in: [f32; 4],
+    clip_in: [f32; 4],
+    mut out: zrowui_render_raster.OpList,
+) needs { zrowui_text_engine.HbC } {
+    for di in 0u64..ctx.tree.departures.len() {
+        let d = ctx.tree.departures[di]
+        if d.ended || d.parent != parent || d.parent_generation != parent_generation { continue }
+        let z = zrowui_core_tree.z_value_of(ctx.tree.nodes.view_of(), ctx.tree.paints.view_of(), d.node)
+        if (z <= above && above != std.i32.MIN) || z > up_to { continue }
+        walk_node(mut p, ctx, anim_store, mut text, env, d.node, origin, parent_opacity, parent_world, parent_mat_idx, cull_in, clip_in, mut out)
+    }
+}
+
+const PAD_BITS_MASK: u32 = (1u32 << 6u32) | (1u32 << 7u32) | (1u32 << 8u32) | (1u32 << 9u32)
+
+/// Fast path for a plain text leaf (`paint_slot == NONE_INDEX`, `NODE_KIND_TEXT_NODE`, no children, no holes/media/fields).
+/// Uses `p.inh_text` directly without constructing or copying a 600-byte `PaintStyle`.
+fn draw_plain_text_leaf(
+    mut p: Painter,
+    ctx: zrowui_core_tree.Context,
+    anim_store: RenderAnimStore,
+    mut text: TextContext,
+    env: PaintEnv,
+    idx: u32,
+    origin: [f32; 2],
+    parent_opacity: f32,
+    parent_world: zrowui_core_anim.Mat,
+    parent_mat_idx: u32,
+    cull_in: [f32; 4],
+    mut out: zrowui_render_raster.OpList,
+) needs { zrowui_text_engine.HbC } {
+    if parent_opacity <= OPACITY_CUTOFF {
+        p.work.skipped += 1u64
+        return
+    }
+    let n = ctx.tree.nodes[idx.to_u64()]
+    let k = p.scale
+    let iu = idx.to_u64()
+    let raw_box: [f32; 4] = if anim_store.displayed_lay_active && iu < anim_store.displayed_lay_boxes.len() {
+        anim_store.displayed_lay_boxes[iu]
+    } else if iu < ctx.tree.layout.boxes.len() {
+        let lay = ctx.tree.layout.boxes[iu]
+        [lay.x, lay.y, lay.w, lay.h]
+    } else {
+        [0.0f32; 4]
+    }
+    let box_pt = clamp_box_size(raw_box)
+    let draw_box_pt: [f32; 4] = [origin[0] + box_pt[0], origin[1] + box_pt[1], box_pt[2], box_pt[3]]
+    let has_text = n.text_slot != zrowui_core_wire.NONE_INDEX && n.text_len > 0u32
+    if env.cull {
+        let m = CULL_PAD / k
+        let base_rect: [f32; 4] = [
+            draw_box_pt[0] - m,
+            draw_box_pt[1] - m,
+            draw_box_pt[2] + 2.0f32 * m,
+            draw_box_pt[3] + 2.0f32 * m,
+        ]
+        if !rect_intersects_viewport(base_rect, cull_in) {
+            if !has_text {
+                p.sub_clean = false
+                p.work.skipped += 1u64
+                return
+            }
+            let pad = p.inh_text.font_size + text_shadow_reach_ts(p.inh_text)
+            let dr = decoration_reach_ts(p.inh_text)
+            let ink_rect: [f32; 4] = [
+                base_rect[0] - pad,
+                base_rect[1] - pad,
+                base_rect[2] + 2.0f32 * pad,
+                base_rect[3] + 2.0f32 * pad + dr,
+            ]
+            if !rect_intersects_viewport(ink_rect, cull_in) {
+                p.sub_clean = false
+                p.work.skipped += 1u64
+                return
+            }
+        }
+    }
+    let op_first = out.ops.len().to_u32()
+    p.work.walked += 1u64
+    let enc_op = if parent_opacity >= 1.0f32 { 0.0f32 } else { parent_opacity }
+    if has_text {
+        let content_px: [f32; 4] = if (n.mask & PAD_BITS_MASK) == 0u32 {
+            let cw = draw_box_pt[2] * k
+            let ch = draw_box_pt[3] * k
+            [draw_box_pt[0] * k, draw_box_pt[1] * k, if cw > 0.0f32 { cw } else { 0.0f32 }, if ch > 0.0f32 { ch } else { 0.0f32 }]
+        } else {
+            content_box(node_padding(ctx, idx), [0.0f32; 4], draw_box_pt, k)
+        }
+        let text_zoom = if parent_mat_idx == 0u32 {
+            ZoomState { bucket: 0i8, k: 1.0f32, matrix: 0u32 }
+        } else {
+            let (zs, nlast) = zoom_for_world(parent_world, parent_mat_idx, p.last_zoom, p.zoom_exact, mut out)
+            p.last_zoom = nlast
+            zoom_for_font(parent_world, zs, p.inh_text.font_size * k, mut out)
+        }
+        if text_zoom.matrix != parent_mat_idx {
+            p.sub_clean = false
+        }
+        let rtl = (n.vis.flags.bits() & zrowui_core_wire.VIS_RTL_BIT) != 0u8
+        let saved_align = p.inh_text.text_align
+        let saved_weight = p.inh_text.font_weight
+        let phys_align = physical_text_align(saved_align, rtl)
+        let eff_weight = if saved_weight == zrowui_abi.TEXT_FONT_WEIGHT_LIGHTER.to_u16() || saved_weight == zrowui_abi.TEXT_FONT_WEIGHT_BOLDER.to_u16() {
+            step_relative_weight(400u16, saved_weight)
+        } else {
+            saved_weight
+        }
+        p.inh_text.text_align = phys_align
+        p.inh_text.font_weight = eff_weight
+        let ops_before_t = out.ops.len()
+        let bytes = ctx.tree.texts[n.text_slot.to_u64()].bytes.view_of()
+        let reach = paint_kept_text_ts_bytes(
+            mut p, mut text, ctx, idx, bytes, p.inh_text, content_px[0], content_px[1], content_px[2], enc_op, text_zoom, parent_mat_idx, mut out,
+        )
+        p.inh_text.text_align = saved_align
+        p.inh_text.font_weight = saved_weight
+        p.last_text_extent = reach
+        p.last_text_origin = [content_px[0], content_px[1]]
+        p.work.text_ops += out.ops.len() - ops_before_t
+    }
+    if out.record_nodes {
+        out.node_marks.push(zrowui_render_raster.NodeMark {
+            node: idx,
+            op_first: op_first,
+            op_end: out.ops.len().to_u32(),
+            origin: origin,
+            box: box_pt,
+            cull_in: cull_in,
+            ext: draw_box_pt,
+            has_ext_cull: false,
+            parent_opacity: parent_opacity,
+            encoded_opacity: enc_op,
+            matrix: parent_mat_idx,
+            parent_identity: parent_mat_idx == 0u32,
+            own_transform: false,
+            has_children: false,
+            clips: false,
+            visible: true,
+            clean_sub: !has_text,
+            check_values: false,
+            zoom_bucket: 0i8,
+        })
+    }
+}
+
+/// Fast path for a plain, un-animated box without borders, shadows, transforms, clips, effects, text, or media.
+/// Reads scalar fields directly from `ctx.tree.paints[psi].style` (or defaults when `has_paint == false`) with zero `PaintStyle` copies.
+fn draw_plain_box_fast(
+    mut p: Painter,
+    ctx: zrowui_core_tree.Context,
+    anim_store: RenderAnimStore,
+    mut text: TextContext,
+    env: PaintEnv,
+    idx: u32,
+    has_paint: bool,
+    psi: u64,
+    origin: [f32; 2],
+    parent_opacity: f32,
+    parent_world: zrowui_core_anim.Mat,
+    parent_mat_idx: u32,
+    cull_in: [f32; 4],
+    clip_in: [f32; 4],
+    mut out: zrowui_render_raster.OpList,
+) needs { zrowui_text_engine.HbC } {
+    let saved_sub_clean = p.sub_clean
+    let own_op = if has_paint { ctx.tree.paints[psi].style.opacity } else { 1.0f32 }
+    let composed_op = if own_op == 1.0f32 {
+        parent_opacity
+    } else {
+        parent_opacity * std.f32.clamp(own_op, 0.0f32, 1.0f32)
+    }
+    if composed_op <= OPACITY_CUTOFF {
+        p.sub_clean = saved_sub_clean && own_op == 1.0f32
+        p.work.skipped += 1u64
+        return
+    }
+    let iu = idx.to_u64()
+    let n = ctx.tree.nodes[iu]
+    let k = p.scale
+    let slide_y: f32 = if has_paint { ctx.tree.paints[psi].slide_y } else { 0.0f32 }
+    let stuck: [f32; 2] = if has_paint && n.sticky_kid { ctx.tree.paints[psi].stuck } else { [0.0f32, 0.0f32] }
+    let base: [f32; 4] = if anim_store.displayed_lay_active && iu < anim_store.displayed_lay_boxes.len() {
+        anim_store.displayed_lay_boxes[iu]
+    } else if iu < ctx.tree.layout.boxes.len() {
+        let lay = ctx.tree.layout.boxes[iu]
+        [lay.x, lay.y, lay.w, lay.h]
+    } else {
+        [0.0f32; 4]
+    }
+    let box_pt = clamp_box_size([base[0] + stuck[0], base[1] + slide_y + stuck[1], base[2], base[3]])
+    let draw_box_pt: [f32; 4] = [origin[0] + box_pt[0], origin[1] + box_pt[1], box_pt[2], box_pt[3]]
+    let has_children = n.first != zrowui_core_wire.NONE_INDEX
+    if env.cull && !has_children {
+        let m = CULL_PAD / k
+        let ink_rect: [f32; 4] = [
+            draw_box_pt[0] - m,
+            draw_box_pt[1] - m,
+            draw_box_pt[2] + 2.0f32 * m,
+            draw_box_pt[3] + 2.0f32 * m,
+        ]
+        if !rect_intersects_viewport(ink_rect, cull_in) {
+            p.sub_clean = false
+            p.work.skipped += 1u64
+            return
+        }
+    }
+    let op_first = out.ops.len().to_u32()
+    p.work.walked += 1u64
+    let enc_op = if composed_op >= 1.0f32 { 0.0f32 } else { composed_op }
+    if has_paint && ctx.tree.paints[psi].style.has_background && ctx.tree.paints[psi].style.background.a != 0u8 {
+        let draw_box_px: [f32; 4] = [draw_box_pt[0] * k, draw_box_pt[1] * k, draw_box_pt[2] * k, draw_box_pt[3] * k]
+        let snap = env.snap && ctx.tree.paints[psi].style.pixel_snap
+        let snapped = if snap {
+            let x0 = std.f32.round(draw_box_px[0])
+            let y0 = std.f32.round(draw_box_px[1])
+            [x0, y0, std.f32.round(draw_box_px[0] + draw_box_px[2]) - x0, std.f32.round(draw_box_px[1] + draw_box_px[3]) - y0]
+        } else {
+            draw_box_px
+        }
+        let rect: [f32; 4] = [snapped[0], snapped[1], if snapped[2] > 0.0f32 { snapped[2] } else { 0.0f32 }, if snapped[3] > 0.0f32 { snapped[3] } else { 0.0f32 }]
+        if box_finite(draw_box_px) && box_finite(rect) {
+            let is_zero_radius = ctx.tree.paints[psi].style.corner_set == 0u8 && ctx.tree.paints[psi].style.radius == 0.0f32
+            let radii: [f32; 4] = if is_zero_radius {
+                [0.0f32; 4]
+            } else if ctx.tree.paints[psi].style.corner_set == 0u8 {
+                zrowui_render_raster.fit_radii([ctx.tree.paints[psi].style.radius * k; 4], rect[2], rect[3])
+            } else {
+                fitted_corners(ctx.tree.paints[psi].style, (n.vis.flags.bits() & zrowui_core_wire.VIS_RTL_BIT) != 0u8, k, rect[2], rect[3])
+            }
+            let bc = ctx.tree.paints[psi].style.border_curve
+            let continuous = if is_zero_radius {
+                false
+            } else if bc == 0u8 {
+                env.continuous
+            } else if bc == zrowui_core_tree.BORDER_CURVE_CIRCULAR + 1u8 {
+                false
+            } else {
+                true
+            }
+            let bg = ctx.tree.paints[psi].style.background
+            out.ops.push(zrowui_render_raster.RenderOp {
+                kind: .Fill,
+                rect: rect,
+                radii: radii,
+                color: zrowui_core_anim.Color { r: bg.r, g: bg.g, b: bg.b, a: bg.a },
+                blur: 0.0f32,
+                border_w: 0.0f32,
+                border: zrowui_core_anim.COLOR_CLEAR,
+                opacity: enc_op,
+                first: 0u32,
+                count: 0u32,
+                continuous: continuous,
+                fx: 0u32,
+                transform: parent_mat_idx,
+            })
+            p.work.box_ops += 1u64
+        }
+    }
+    let kids_clean = true
+    if has_children {
+        p.sub_clean = true
+        let child_origin: [f32; 2] = [draw_box_pt[0], draw_box_pt[1]]
+        let kc = n.first
+        while kc != zrowui_core_wire.NONE_INDEX {
+            let kcu = kc.to_u64()
+            let kid = ctx.tree.nodes[kcu]
+            if (kid.gfx.flags.bits() & zrowui_core_wire.GFX_HIDDEN_BIT) == 0u8 && kid.kind != zrowui_core_wire.NODE_KIND_WINDOW {
+                walk_node(
+                    mut p, ctx, anim_store, mut text, env, kc, child_origin,
+                    composed_op, parent_world, parent_mat_idx, cull_in, clip_in, mut out,
+                )
+            }
+            kc = kid.next
+        }
+        kids_clean = p.sub_clean
+    }
+    p.sub_clean = saved_sub_clean && kids_clean && own_op == 1.0f32
+    if out.record_nodes {
+        out.node_marks.push(zrowui_render_raster.NodeMark {
+            node: idx,
+            op_first: op_first,
+            op_end: out.ops.len().to_u32(),
+            origin: origin,
+            box: box_pt,
+            cull_in: cull_in,
+            ext: draw_box_pt,
+            has_ext_cull: false,
+            parent_opacity: parent_opacity,
+            encoded_opacity: enc_op,
+            matrix: parent_mat_idx,
+            parent_identity: parent_mat_idx == 0u32,
+            own_transform: false,
+            has_children: has_children,
+            clips: false,
+            visible: true,
+            clean_sub: !has_children,
+            check_values: false,
+            zoom_bucket: 0i8,
+        })
+    }
+}
+
+fn walk_node(
+    mut p: Painter,
+    ctx: zrowui_core_tree.Context,
+    anim_store: RenderAnimStore,
+    mut text: TextContext,
+    env: PaintEnv,
+    idx: u32,
+    origin: [f32; 2],
+    parent_opacity: f32,
+    parent_world: zrowui_core_anim.Mat,
+    parent_mat_idx: u32,
+    cull_in: [f32; 4],
+    clip_in: [f32; 4],
+    mut out: zrowui_render_raster.OpList,
+) needs { zrowui_text_engine.HbC } {
+    if idx.to_u64() >= ctx.tree.nodes.len() {
+        return
+    }
+    let n = ctx.tree.nodes[idx.to_u64()]
+    let gb = n.gfx.flags.bits()
+    if !(n.state is .Live) || (gb & zrowui_core_wire.GFX_HIDDEN_BIT) != 0u8 {
+        return
+    }
+    if env.cull && p.reach.out_of_sight(ctx, anim_store, idx, origin, cull_in, p.scale) {
+        p.sub_clean = false
+        p.work.skipped += 1u64
+        return
+    }
+    let none = zrowui_core_wire.NONE_INDEX
+    let env_plain = env.holes.is_empty() && env.media.is_empty() && env.fields.is_empty()
+    if n.paint_slot == none {
+        if env_plain && n.kind == zrowui_core_wire.NODE_KIND_TEXT_NODE && n.first == none {
+            draw_plain_text_leaf(
+                mut p, ctx, anim_store, mut text, env, idx, origin, parent_opacity,
+                parent_world, parent_mat_idx, cull_in, mut out,
+            )
+            return
+        }
+        let vb = n.vis.flags.bits()
+        let has_txt = n.text_slot != none && n.text_len > 0u32
+        if env_plain
+            && (vb & zrowui_core_wire.VIS_ZCHAIN_BIT) == 0u8
+            && !(env.animated && (gb & zrowui_core_wire.GFX_DEPARTING_BIT) != 0u8)
+            && !has_txt
+        {
+            draw_plain_box_fast(
+                mut p, ctx, anim_store, mut text, env, idx, false, 0u64, origin, parent_opacity,
+                parent_world, parent_mat_idx, cull_in, clip_in, mut out,
+            )
+            return
+        }
+        let rtl = (vb & zrowui_core_wire.VIS_RTL_BIT) != 0u8
+        let st = zrowui_core_tree.PaintStyle.default_style()
+        if has_txt || n.kind == zrowui_core_wire.NODE_KIND_TEXT_NODE {
+            apply_inherited_to_paint_style(mut st, p.inh_text, rtl)
+        } else {
+            st.text_align = physical_text_align(st.text_align, rtl)
+            st.font_size = ctx.tree.default_font_size
+        }
+        draw_node(
+            mut p, ctx, anim_store, mut text, env, idx, origin, parent_opacity,
+            parent_world, parent_mat_idx, cull_in, clip_in, st, st.opacity, mut out,
+        )
+        return
+    }
+    let psi = n.paint_slot.to_u64()
+    let tset = ctx.tree.paints[psi].style.text_set & zrowui_core_tree.INHERITED_TEXT_MASK
+    if tset != 0u32 {
+        let fast_text_mask = zrowui_core_tree.TEXT_COLOR_BIT
+            | zrowui_core_tree.FONT_BIT
+            | zrowui_core_tree.FONT_WEIGHT_BIT
+            | zrowui_core_tree.TEXT_ALIGN_BIT
+        if (tset & (0xFFFF_FFFFu32 ^ fast_text_mask)) == 0u32
+            && !(env.animated && anim_store.anim_has(ctx.tree.paints[psi].anim_slot))
+        {
+            let old_col = p.inh_text.text_color
+            let old_fs = p.inh_text.font_size
+            let old_fw = p.inh_text.font_weight
+            let old_al = p.inh_text.text_align
+            if (tset & zrowui_core_tree.TEXT_COLOR_BIT) != 0u32 { p.inh_text.text_color = ctx.tree.paints[psi].style.text_color }
+            if (tset & zrowui_core_tree.FONT_BIT) != 0u32 { p.inh_text.font_size = ctx.tree.paints[psi].style.font_size }
+            if (tset & zrowui_core_tree.FONT_WEIGHT_BIT) != 0u32 { p.inh_text.font_weight = ctx.tree.paints[psi].style.font_weight }
+            if (tset & zrowui_core_tree.TEXT_ALIGN_BIT) != 0u32 { p.inh_text.text_align = ctx.tree.paints[psi].style.text_align }
+            walk_painted_node(
+                mut p, ctx, anim_store, mut text, env, idx, n, psi, env_plain, origin, parent_opacity,
+                parent_world, parent_mat_idx, cull_in, clip_in, mut out,
+            )
+            p.inh_text.text_color = old_col
+            p.inh_text.font_size = old_fs
+            p.inh_text.font_weight = old_fw
+            p.inh_text.text_align = old_al
+            return
+        }
+        let saved_inh = p.inh_text
+        p.inh_text.apply_inherited_from_paint(ctx, anim_store, psi, env.animated)
+        defer { p.inh_text = saved_inh }
+        walk_painted_node(
+            mut p, ctx, anim_store, mut text, env, idx, n, psi, env_plain, origin, parent_opacity,
+            parent_world, parent_mat_idx, cull_in, clip_in, mut out,
+        )
+        return
+    }
+    walk_painted_node(
+        mut p, ctx, anim_store, mut text, env, idx, n, psi, env_plain, origin, parent_opacity,
+        parent_world, parent_mat_idx, cull_in, clip_in, mut out,
+    )
+}
+
+fn walk_painted_node(
+    mut p: Painter,
+    ctx: zrowui_core_tree.Context,
+    anim_store: RenderAnimStore,
+    mut text: TextContext,
+    env: PaintEnv,
+    idx: u32,
+    n: zrowui_core_tree.Node,
+    psi: u64,
+    env_plain: bool,
+    origin: [f32; 2],
+    parent_opacity: f32,
+    parent_world: zrowui_core_anim.Mat,
+    parent_mat_idx: u32,
+    cull_in: [f32; 4],
+    clip_in: [f32; 4],
+    mut out: zrowui_render_raster.OpList,
+) needs { zrowui_text_engine.HbC } {
+    let none = zrowui_core_wire.NONE_INDEX
+    let has_anim = env.animated && anim_store.anim_has(ctx.tree.paints[psi].anim_slot)
+    let has_extras = false
+    let g_entries = ctx.tree.paints[psi].groups.entries.view_of()
+    for gi in 0u64..g_entries.len() {
+        let eg = g_entries[gi].group
+        if eg == 2u8 {
+            let m = ctx.tree.paints[psi].groups.data[g_entries[gi].off.to_u64()]
+            if (m & ((1u64 << 11u64) | (1u64 << 12u64))) != 0u64 { has_extras = true; break }
+        } else if eg == 10u8 {
+            let m = ctx.tree.paints[psi].groups.data[g_entries[gi].off.to_u64()]
+            if (m & ((1u64 << 0u64) | (1u64 << 3u64) | (1u64 << 5u64))) != 0u64 { has_extras = true; break }
+        } else if eg == 14u8 {
+            let m = ctx.tree.paints[psi].groups.data[g_entries[gi].off.to_u64()]
+            if (m & ((1u64 << 33u64) | (1u64 << 34u64))) != 0u64 { has_extras = true; break }
+        }
+    }
+    if !has_anim
+        && env_plain
+        && (n.vis.flags.bits() & zrowui_core_wire.VIS_ZCHAIN_BIT) == 0u8
+        && !(env.animated && (n.gfx.flags.bits() & zrowui_core_wire.GFX_DEPARTING_BIT) != 0u8)
+        && (n.text_slot == none || n.text_len == 0u32)
+        && ctx.tree.paints[psi].scroll_slot == none
+        && ctx.tree.paints[psi].field_slot == none
+        && !ctx.tree.paints[psi].style.material
+        && !ctx.tree.paints[psi].style.isolate
+        && !ctx.tree.paints[psi].style.effect
+        && !(ctx.tree.paints[psi].style.blur > 0.0f32)
+        && !ctx.tree.paints[psi].style.has_shadow
+        && !ctx.tree.paints[psi].style.has_wide_background
+        && !ctx.tree.paints[psi].style.clip
+        && ctx.tree.paints[psi].style.scroll == 0u16
+        && ctx.tree.paints[psi].style.border[0] == 0.0f32
+        && ctx.tree.paints[psi].style.border[1] == 0.0f32
+        && ctx.tree.paints[psi].style.border[2] == 0.0f32
+        && ctx.tree.paints[psi].style.border[3] == 0.0f32
+        && !(ctx.tree.paints[psi].style.outline_width > 0.0f32)
+        && !ctx.tree.paints[psi].style.image
+        && !ctx.tree.paints[psi].style.vector
+        && !style_has_transform(ctx.tree.paints[psi].style.transform)
+        && !has_extras
+        && !is_collapsing(ctx.tree, idx)
+    {
+        draw_plain_box_fast(
+            mut p, ctx, anim_store, mut text, env, idx, true, psi, origin, parent_opacity,
+            parent_world, parent_mat_idx, cull_in, clip_in, mut out,
+        )
+        return
+    }
+    let st = ctx.tree.paints[psi].style
+    let has_field = ctx.tree.paints[psi].field_slot != none
+    let is_text = node_has_text(ctx, idx) || has_field || n.kind == zrowui_core_wire.NODE_KIND_TEXT_NODE
+    if is_text {
+        apply_inherited_to_paint_style(mut st, p.inh_text, n.vis.has(.Rtl))
+    } else {
+        st.text_align = physical_text_align(st.text_align, n.vis.has(.Rtl))
+        if (st.text_set & zrowui_core_tree.FONT_BIT) == 0u32 {
+            st.font_size = ctx.tree.default_font_size
+        }
+        if st.font_weight == zrowui_abi.TEXT_FONT_WEIGHT_LIGHTER.to_u16() || st.font_weight == zrowui_abi.TEXT_FONT_WEIGHT_BOLDER.to_u16() {
+            st.font_weight = step_relative_weight(400u16, st.font_weight)
+        }
+    }
+    if has_anim {
+        apply_displayed(mut st, ctx, anim_store, true, idx)
+    }
+    if is_effect_owner(ctx, idx, st.blur) {
+        walk_owner(
+            mut p, ctx, anim_store, mut text, env, idx, origin, parent_opacity,
+            parent_world, parent_mat_idx, cull_in, clip_in, st, mut out,
+        )
+        return
+    }
+    draw_node(
+        mut p, ctx, anim_store, mut text, env, idx, origin, parent_opacity,
+        parent_world, parent_mat_idx, cull_in, clip_in, st, st.opacity, mut out,
+    )
+}
+
+/// Draws a node and its subtree at `own_opacity`, with no effect layer of its own.
+fn draw_node(
+    mut p: Painter,
+    ctx: zrowui_core_tree.Context,
+    anim_store: RenderAnimStore,
+    mut text: TextContext,
+    env: PaintEnv,
+    idx: u32,
+    origin: [f32; 2],
+    parent_opacity: f32,
+    parent_world: zrowui_core_anim.Mat,
+    parent_mat_idx: u32,
+    cull_in: [f32; 4],
+    clip_in: [f32; 4],
+    st: zrowui_core_tree.PaintStyle,
+    own_opacity: f32,
+    mut out: zrowui_render_raster.OpList,
+) needs { zrowui_text_engine.HbC } {
+    let saved_sub_clean = p.sub_clean
+    let n = ctx.tree.nodes[idx.to_u64()]
+    let k = p.scale
+    let box_pt = displayed_box_ctx(ctx, anim_store, env.animated, idx)
+    let rtl = n.vis.has(.Rtl)
+    let composed_op = parent_opacity * std.f32.clamp(own_opacity, 0.0f32, 1.0f32)
+    if composed_op <= OPACITY_CUTOFF {
+        p.sub_clean = saved_sub_clean && own_opacity == 1.0f32
+        p.work.skipped += 1u64
+        return
+    }
+    let enc_op = zrowui_render_raster.encode_opacity(composed_op)
+    let parent_identity = parent_mat_idx == 0u32
+    let own_tr = style_has_transform(st.transform)
+    let world = parent_world
+    let mat_idx = parent_mat_idx
+    if own_tr {
+        let nw = node_world_ctx(ctx, parent_world, [(origin[0] + box_pt[0]) * k, (origin[1] + box_pt[1]) * k], box_pt, st.transform, k) catch {
+            _ => NodeWorldResult { points: parent_world, composed: parent_world }
+        }
+        world = nw.composed
+        mat_idx = push_transform_matrix(world, mut out)
+    }
+
+    // Track pure-translation-only offset when no 2D/3D matrix is active.
+    let dx_tr = if !own_tr || mat_idx != 0u32 { 0.0f32 } else { st.transform.translate[0] }
+    let dy_tr = if !own_tr || mat_idx != 0u32 { 0.0f32 } else { st.transform.translate[1] }
+    let draw_box_pt: [f32; 4] = [origin[0] + box_pt[0] + dx_tr, origin[1] + box_pt[1] + dy_tr, box_pt[2], box_pt[3]]
+    let draw_box_px: [f32; 4] = [draw_box_pt[0] * k, draw_box_pt[1] * k, draw_box_pt[2] * k, draw_box_pt[3] * k]
+    let has_children = n.first != zrowui_core_wire.NONE_INDEX
+
+    let clip_box = st.clip || st.scroll != 0u16 || is_collapsing(ctx.tree, idx)
+    if env.cull && !own_tr && !has_children && !clip_box {
+        let ink = node_ink(ctx, idx, st, draw_box_pt[2], draw_box_pt[3])
+        let m = CULL_PAD / k
+        let ink_rect: [f32; 4] = [
+            draw_box_pt[0] + ink[0] - m, draw_box_pt[1] + ink[1] - m,
+            ink[2] - ink[0] + 2.0f32 * m, ink[3] - ink[1] + 2.0f32 * m,
+        ]
+        if !rect_intersects_viewport(ink_rect, cull_in) {
+            p.sub_clean = false
+            p.work.skipped += 1u64
+            return
+        }
+    }
+
+    let op_first = out.ops.len().to_u32()
+    p.work.walked += 1u64
+
+    let continuous = zrowui_core_tree.style_continuous_of(st, env.continuous)
+    let pad_pt = node_padding(ctx, idx)
+    let bd_pt: [f32; 4] = st.border
+    let nb = node_box_of(st, rtl, draw_box_px, k, continuous, env.snap && st.pixel_snap, enc_op, mat_idx)
+    let radii_px = nb.radii
+    // The clip and the border meet where both are smoothed: the border of a clipping node goes over what it clips.
+    let border_over = clip_box && has_children && nb.has_border
+
+    let ops_before_box = out.ops.len()
+    paint_node_box(ctx, idx, st, nb, border_over, mut out)
+    p.work.box_ops += out.ops.len() - ops_before_box
+
+    let content_px = content_box(pad_pt, bd_pt, draw_box_pt, k)
+    let pushed_clip = false
+    let child_cull = cull_in
+    // The content of a pan-zoom area is culled in its own points. Under any other transform nothing is: a frame patch may move it without a walk.
+    let was_exact = p.zoom_exact
+    defer { p.zoom_exact = was_exact }
+    if own_tr {
+        let pan = ctx.tree.pan_zoom_still(idx)
+        if pan is .Some(stays) { p.zoom_exact = stays }
+        child_cull = if pan.is_some() { cull_into(cull_in, parent_world, world, k) } else { ext_unbounded() }
+    }
+    let child_clip = if mat_idx != 0u32 && !world_translates(world) { ext_unbounded() } else { clip_in }
+    let clip_op_idx = out.ops.len()
+    let sc_slot_here = if n.paint_slot != zrowui_core_wire.NONE_INDEX {
+        let s = ctx.tree.paints[n.paint_slot.to_u64()].scroll_slot
+        if anim_store.scroll_has(s) { s } else { zrowui_core_wire.NONE_INDEX }
+    } else {
+        zrowui_core_wire.NONE_INDEX
+    }
+    let is_scroller = sc_slot_here != zrowui_core_wire.NONE_INDEX
+    if is_scroller { p.painted_scrollers += 1u32 }
+    if is_scroller && p.in_target_scroll {
+        p.painted_scroll_nested = true
+    }
+    let is_target_scroller = is_scroller
+        && sc_slot_here == p.scroll_pad_slot
+        && (p.scroll_pad_x_neg > 0.0f32 || p.scroll_pad_x_pos > 0.0f32 || p.scroll_pad_y_neg > 0.0f32 || p.scroll_pad_y_pos > 0.0f32)
+    if is_target_scroller { p.painted_target_scrolls += 1u32 }
+    let watch_this_scroller = is_target_scroller && p.painted_target_scrolls == 1u32 && !p.in_target_scroll
+    if clip_box {
+        out.ops.push(node_clip_op(nb, world))
+        pushed_clip = true
+        p.work.clip_ops += 1u64
+        if !own_tr {
+            let box_ext: [f32; 4] = [draw_box_pt[0], draw_box_pt[1], draw_box_pt[0] + draw_box_pt[2], draw_box_pt[1] + draw_box_pt[3]]
+            let vis = ext_intersect(child_cull, box_ext)
+            if watch_this_scroller && !ext_empty(vis) {
+                child_cull = [
+                    vis[0] - p.scroll_pad_x_neg / k,
+                    vis[1] - p.scroll_pad_y_neg / k,
+                    vis[2] + p.scroll_pad_x_pos / k,
+                    vis[3] + p.scroll_pad_y_pos / k,
+                ]
+            } else {
+                child_cull = vis
+            }
+        }
+        if world.is_identity() {
+            child_clip = ext_intersect(child_clip, [
+                draw_box_px[0] + bd_pt[3] * k,
+                draw_box_px[1] + bd_pt[0] * k,
+                draw_box_px[0] + draw_box_px[2] - bd_pt[1] * k,
+                draw_box_px[1] + draw_box_px[3] - bd_pt[2] * k,
+            ])
+        }
+    }
+
+    paint_pan_ground(ctx, idx, draw_box_px, k, enc_op, mat_idx, mut out)
+
+    // What the clip cuts fades out towards it.
+    let fade = ctx.tree.edge_fade(idx)
+    let fade_now = FadeNow.none()
+    let fade_box: [f32; 4] = [0.0f32; 4]
+    let fade_layers = FadeLayers.none(p.effect_tiled)
+    if clip_box && has_children && world_translates(world) && fade is .Some(f) {
+        fade_now = box_fade_now(ctx, anim_store, env.animated, idx, st, f, k)
+        fade_box = inner_box_device(draw_box_px, bd_pt, k, world)
+        fade_layers = open_fade(mut p, ctx, idx, env, fade_now, fade_box, child_clip, mut out)
+    }
+
+    // Hole source (platform native surface cut-out).
+    if !env.holes.is_empty() {
+        paint_hole_for_node(idx, n.generation, content_px, radii_px, continuous, enc_op, env.holes.view_of(), mut out)
+    }
+
+    // Optional media frame (matched by node slot + generation when PaintEnv.media is non-empty).
+    if !env.media.is_empty() {
+        if find_media_for_node(env.media.view_of(), idx, n.generation) is .Some(mf) {
+            paint_media_for_node(mf, content_px, radii_px, continuous, k, enc_op, mut out)
+        }
+    }
+
+    // Live GPU image resource (`PROP_IMAGE`, pixels resolved from `image_payloads` by resource key).
+    if st.image && n.paint_slot != zrowui_core_wire.NONE_INDEX {
+        if ctx.tree.paints[n.paint_slot.to_u64()].groups.get(zrowui_core_tree.PROP_IMAGE) is .Some(raw_img) {
+            let rid = zrowui_core_wire.ResourceId.from_u64(raw_img)
+            if ctx.resources.alive(rid, zrowui_core_tree.RES_KIND_IMAGE) {
+                let ri = rid.index().to_u64()
+                let img_w = ctx.resources.entries[ri].width
+                let img_h = ctx.resources.entries[ri].height
+                if img_w > 0u32 && img_h > 0u32 && content_px[2] > 0.0f32 && content_px[3] > 0.0f32 {
+                    let fit_word = ctx.tree.paints[n.paint_slot.to_u64()].groups.get(zrowui_core_tree.PROP_IMAGE_FIT) ?? 0u64
+                    let fit: zrowui_core_tree.ImageFit = match fit_word & zrowui_core_tree.IMAGE_FIT_MASK {
+                        1u64 => .Contain,
+                        2u64 => .Cover,
+                        3u64 => .None,
+                        4u64 => .ScaleDown,
+                        _ => .Fill,
+                    }
+                    let (dst, uv) = fit_in_box(content_px, img_w.to_f32() * k, img_h.to_f32() * k, fit)
+                    let rect = zrowui_render_raster.snap_rect(dst[0], dst[1], dst[2], dst[3])
+                    if rect[2] > 0.0f32 && rect[3] > 0.0f32 {
+                        let ref_idx = out.images.len().to_u32()
+                        out.images.push(zrowui_render_raster.ImageRef {
+                            key: raw_img,
+                            w: img_w,
+                            h: img_h,
+                            has_pixels: true,
+                            format: .Rgba8,
+                            reserved: 0u32,
+                        })
+                        let f = zrowui_render_raster.render_fx_default()
+                        f.uv = uv
+                        f.pixelated = (fit_word & zrowui_core_tree.IMAGE_FIT_PIXELATED) != 0u64
+                        f.center_edges = (fit_word & zrowui_core_tree.IMAGE_FIT_CENTER_EDGES) != 0u64
+                        f.level = image_mip_level(img_w, img_h, uv, rect[2], rect[3], f.pixelated)
+                        let fx_idx = out.add_fx(f)
+                        let op = zrowui_render_raster.render_op_default(.Image)
+                        op.rect = rect
+                        op.radii = zrowui_render_raster.fit_radii(radii_px, rect[2], rect[3])
+                        op.continuous = continuous
+                        op.color = zrowui_core_anim.Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+                        op.first = ref_idx
+                        op.fx = fx_idx
+                        op.opacity = enc_op
+                        op.transform = mat_idx
+                        out.ops.push(op)
+                    }
+                }
+            }
+        }
+    }
+
+    let (zoom_state, next_last_zoom) = zoom_for_world(world, mat_idx, p.last_zoom, p.zoom_exact, mut out)
+    p.last_zoom = next_last_zoom
+
+    // Native GPU vector resource painting (VZEC v1) via mask atlas.
+    if st.vector && n.paint_slot != zrowui_core_wire.NONE_INDEX {
+        if ctx.tree.paints[n.paint_slot.to_u64()].groups.get(zrowui_core_tree.PROP_VECTOR) is .Some(raw_vec) {
+            let rid = zrowui_core_wire.ResourceId.from_u64(raw_vec)
+            let ri = rid.index().to_u64()
+            if rid.generation() != 0u32 && ri < ctx.resources.entries.len() {
+                if ctx.resources.entries[ri].live
+                    && !ctx.resources.entries[ri].released
+                    && ctx.resources.entries[ri].generation == rid.generation()
+                    && ctx.resources.entries[ri].kind == zrowui_core_tree.RES_KIND_VECTOR
+                    && !ctx.resources.entries[ri].data.is_empty()
+                {
+                    let vbytes = ctx.resources.entries[ri].data.view_of()
+                    if !zrowui_core_anim.vector_is_svg(vbytes) {
+                        let bounds = zrowui_core_anim.vector_bounds(vbytes)
+                        let vv = zrowui_render_raster.vector_view_new(zrowui_core_anim.Handle {
+                            index: rid.index(),
+                            generation: rid.generation(),
+                        })
+                        vv.pixel_snap = true
+                        if st.has_tint {
+                            vv.tint = .Some(pack_tree_color(st.tint))
+                        }
+                        // Drawn as large as it is seen, like the letters.
+                        let vz = zoom_state.k
+                        let area = vector_area(child_cull, content_px, k, vz, zoom_state.matrix != 0u32)
+                        let vector_box: [f32; 4] = [content_px[0] * vz, content_px[1] * vz, content_px[2] * vz, content_px[3] * vz]
+                        let ops_before_v = out.ops.len()
+                        zrowui_render_raster.paint_vector_view(
+                            mut p.vec_state,
+                            mut p.atlases.mask,
+                            vbytes,
+                            bounds,
+                            false,
+                            vv,
+                            vector_box,
+                            k * vz,
+                            mut out,
+                            enc_op,
+                            area,
+                        ) catch { _ => {} }
+                        if mat_idx != 0u32 {
+                            for oi in ops_before_v..out.ops.len() {
+                                out.ops[oi].transform = zoom_state.matrix
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Plain text node painting via HarfBuzz + atlas glyph rasterization.
+    let text_zoom = zoom_for_font(world, zoom_state, st.font_size * k, mut out)
+    if node_has_text(ctx, idx) {
+        let s = node_text_str(ctx, idx)
+        if s.len() > 0u64 {
+            let ops_before_t = out.ops.len()
+            let appears = paint_appearing_text(
+                mut p, mut text, ctx, idx, s, st, content_px[0], content_px[1], content_px[2], enc_op, text_zoom, mat_idx, mut out,
+            )
+            if !appears {
+                let reach = paint_kept_text(
+                    mut p, mut text, ctx, idx, s, st, content_px[0], content_px[1], content_px[2], enc_op, text_zoom, mat_idx, mut out,
+                )
+                p.last_text_extent = reach
+                p.last_text_origin = [content_px[0], content_px[1]]
+                if fade is .Some(f) && reach is .Some(ext) {
+                    fade_text(mut p, ctx, idx, env, text_fade_now(f, rtl, ext, content_px[2], content_px[3], k), content_px, world, text_zoom, child_clip, ops_before_t, mut out)
+                }
+            }
+            p.work.text_ops += out.ops.len() - ops_before_t
+        }
+    }
+
+    // Editable text field overlay if attached.
+    if !env.fields.is_empty() {
+        if find_field_for_node(env.fields.view_of(), idx, n.generation) is .Some(fi) {
+            paint_field(mut text, mut p, ctx, env.fields[fi], st, content_px, child_clip, enc_op, text_zoom, mat_idx, mut out)
+        }
+    }
+
+    // `zrowui_ui.text` puts `edge_fade` on a wrapper box around a single text leaf without `overflow(.Hidden)`.
+    let text_wrap_fade = !clip_box && fade.is_some()
+        && n.first != zrowui_core_wire.NONE_INDEX
+        && ctx.tree.nodes[n.first.to_u64()].next == zrowui_core_wire.NONE_INDEX
+        && ctx.tree.nodes[n.first.to_u64()].kind == zrowui_core_wire.NODE_KIND_TEXT_NODE
+    let ops_before_wrap = out.ops.len()
+    if text_wrap_fade {
+        p.last_text_extent = .None
+        p.last_text_origin = [0.0f32, 0.0f32]
+    }
+    // Children walk with scroll offset.
+    let child_origin_x = draw_box_pt[0]
+    let child_origin_y = draw_box_pt[1]
+    if is_scroller {
+        let ss = anim_store.scrolls[sc_slot_here.to_u64()]
+        child_origin_x -= ss.tx.to_f32()
+        child_origin_y -= ss.ty.to_f32()
+    }
+    let sc_ops_first = out.ops.len()
+    let was_in_target_scroll = p.in_target_scroll
+    if watch_this_scroller && pushed_clip {
+        p.in_target_scroll = true
+    }
+    // A child on its way out is drawn under the staying ones of its own `zIndex`, and over those of a lower one.
+    p.sub_clean = true
+    let leaving = env.animated && n.gfx.has(.Departing)
+    let leaving_z = 0i32
+    if leaving {
+        walk_departing(
+            mut p, ctx, anim_store, mut text, env, idx, n.generation, std.i32.MIN, 0i32, [child_origin_x, child_origin_y], composed_op,
+            world, mat_idx, child_cull, child_clip, mut out,
+        )
+    }
+    if !n.vis.has(.ZChain) {
+        let kc = n.first
+        while kc != zrowui_core_wire.NONE_INDEX {
+            if !ctx.tree.nodes[kc.to_u64()].out_of_tree() {
+                walk_node(
+                    mut p,
+                    ctx,
+                    anim_store,
+                    mut text,
+                    env,
+                    kc,
+                    [child_origin_x, child_origin_y],
+                    composed_op,
+                    world,
+                    mat_idx,
+                    child_cull,
+                    child_clip,
+                    mut out,
+                )
+            }
+            kc = ctx.tree.nodes[kc.to_u64()].next
+        }
+    } else {
+        let base = p.z_kids_stack.len()
+        defer {
+            while p.z_kids_stack.len() > base {
+                let _ = p.z_kids_stack.pop() catch { NotFound => break }
+            }
+        }
+        let it = zrowui_core_tree.ZOrderForward.init(ctx.tree.nodes.view_of(), ctx.tree.paints.view_of(), idx)
+        loop {
+            let .Some(kc) = it.next(ctx.tree.nodes.view_of(), ctx.tree.paints.view_of()) else {
+                break
+            }
+            if !ctx.tree.nodes[kc.to_u64()].out_of_tree() {
+                p.z_kids_stack.push(kc)
+            }
+        }
+        let end = p.z_kids_stack.len()
+        for ki in base..end {
+            if leaving {
+                let z = zrowui_core_tree.z_value_of(ctx.tree.nodes.view_of(), ctx.tree.paints.view_of(), p.z_kids_stack[ki])
+                if z > leaving_z {
+                    walk_departing(
+                        mut p, ctx, anim_store, mut text, env, idx, n.generation, leaving_z, z, [child_origin_x, child_origin_y], composed_op,
+                        world, mat_idx, child_cull, child_clip, mut out,
+                    )
+                    leaving_z = z
+                }
+            }
+            walk_node(
+                mut p,
+                ctx,
+                anim_store,
+                mut text,
+                env,
+                p.z_kids_stack[ki],
+                [child_origin_x, child_origin_y],
+                composed_op,
+                world,
+                mat_idx,
+                child_cull,
+                child_clip,
+                mut out,
+            )
+        }
+    }
+    if leaving {
+        walk_departing(
+            mut p, ctx, anim_store, mut text, env, idx, n.generation, leaving_z, std.i32.MAX, [child_origin_x, child_origin_y], composed_op,
+            world, mat_idx, child_cull, child_clip, mut out,
+        )
+    }
+    let kids_clean = p.sub_clean
+    if watch_this_scroller && pushed_clip {
+        p.in_target_scroll = was_in_target_scroll
+        let ss = anim_store.scrolls[sc_slot_here.to_u64()]
+        p.painted_scroll_slot = sc_slot_here
+        p.painted_scroll_op_first = sc_ops_first
+        p.painted_scroll_op_end = out.ops.len()
+        p.painted_scroll_clean = !p.painted_scroll_nested
+            && mat_idx == 0u32
+            && !own_tr
+            && !zrowui_render_raster.radii_rounded(radii_px)
+            && fade.is_none()
+            && !leaving
+            && !ss.refresh_on
+            && !ss.refreshing
+            && ctx.tree.sticky_nodes.is_empty()
+            && zrowui_render_raster.eff_opacity(enc_op) == 1.0f32
+    }
+
+    if text_wrap_fade {
+        if fade is .Some(f) && p.last_text_extent is .Some(ext) {
+            let shifted = TextExtent {
+                left: ext.left + (p.last_text_origin[0] - content_px[0]),
+                right: ext.right + (p.last_text_origin[0] - content_px[0]),
+                bottom: ext.bottom + (p.last_text_origin[1] - content_px[1]),
+            }
+            fade_text(mut p, ctx, idx, env, text_fade_now(f, rtl, shifted, content_px[2], content_px[3], k), content_px, world, zoom_state, child_clip, ops_before_wrap, mut out)
+        }
+    }
+    if ctx.tree.text_shimmer(idx) is .Some(sh) {
+        // The band crosses what can be seen: a title that is cut does not send it where nothing is.
+        let seen = if world.is_identity() { [child_clip[0], child_clip[2]] } else { [-std.f32.INFINITY, std.f32.INFINITY] }
+        if clip_box || fade.is_some() {
+            let z = zoom_state.k
+            seen = [std.f32.max(seen[0], draw_box_px[0] * z), std.f32.min(seen[1], (draw_box_px[0] + draw_box_px[2]) * z)]
+        }
+        shimmer_text(mut p, env, root_of(ctx, idx), sh, ops_before_box, seen, mut out)
+    }
+    if fade_layers.count > 0u32 { close_fade(mut p, fade_layers, fade_now, fade_box, mut out) }
+    if n.paint_slot != zrowui_core_wire.NONE_INDEX && anim_store.scroll_has(ctx.tree.paints[n.paint_slot.to_u64()].scroll_slot) {
+        paint_refresh(anim_store.scrolls[ctx.tree.paints[n.paint_slot.to_u64()].scroll_slot.to_u64()], draw_box_px, k, enc_op, mat_idx, mut out)
+    }
+    if pushed_clip {
+        try_flatten_rounded_clip(mut out, clip_op_idx)
+        let pop = zrowui_render_raster.render_op_default(.PopClip)
+        pop.transform = mat_idx
+        out.ops.push(pop)
+    }
+
+    // Bars, then the border: neither is cut by the clip of the children.
+    if n.paint_slot != zrowui_core_wire.NONE_INDEX {
+        let sc_slot = ctx.tree.paints[n.paint_slot.to_u64()].scroll_slot
+        if anim_store.scroll_has(sc_slot) {
+            if watch_this_scroller && pushed_clip {
+                p.painted_scroll_box_px = draw_box_px
+                p.painted_scroll_bar_opacity = enc_op
+                p.painted_scroll_bar_op_first = out.ops.len()
+                let (bv, bh, bdark) = paint_scroll_bars_flags(ctx, idx, anim_store.scrolls[sc_slot.to_u64()], draw_box_px, k, enc_op, mat_idx, mut out)
+                p.painted_scroll_bar_v = bv
+                p.painted_scroll_bar_h = bh
+                p.painted_scroll_bar_dark = bdark
+                p.painted_scroll_bar_op_end = out.ops.len()
+            } else {
+                paint_scroll_bars(ctx, idx, anim_store.scrolls[sc_slot.to_u64()], draw_box_px, k, enc_op, mat_idx, mut out)
+            }
+        }
+    }
+
+    if border_over { paint_node_border(st, nb, mut out) }
+    paint_node_outline(st, nb, mut out)
+
+    let has_text_here = node_has_text(ctx, idx)
+    let self_text_ok = !has_text_here || text_zoom.matrix == mat_idx
+    let node_clean = !pushed_clip
+        && !is_scroller
+        && !leaving
+        && !st.image
+        && !st.vector
+        && self_text_ok
+        && fade.is_none()
+        && !text_wrap_fade
+        && ctx.tree.text_shimmer(idx).is_none()
+        && !st.has_wide_background
+        && env.holes.is_empty()
+        && env.media.is_empty()
+        && env.fields.is_empty()
+    p.sub_clean = saved_sub_clean && kids_clean && node_clean && !own_tr && own_opacity == 1.0f32 && ctx.tree.pan_zoom_still(idx).is_none()
+
+    if out.record_nodes {
+        let proj_sub_ok = own_tr && parent_identity && !p.zoom_exact && ctx.tree.pan_zoom_still(idx).is_none()
+        let clean_sub = if !has_children {
+            node_clean && (!has_text_here || proj_sub_ok)
+        } else {
+            node_clean && proj_sub_ok && kids_clean
+        }
+        out.node_marks.push(zrowui_render_raster.NodeMark {
+            node: idx,
+            op_first: op_first,
+            op_end: out.ops.len().to_u32(),
+            origin: origin,
+            box: box_pt,
+            cull_in: cull_in,
+            ext: draw_box_pt,
+            has_ext_cull: false,
+            parent_opacity: parent_opacity,
+            encoded_opacity: enc_op,
+            matrix: mat_idx,
+            parent_identity: parent_identity,
+            own_transform: own_tr,
+            has_children: has_children,
+            clips: pushed_clip,
+            visible: true,
+            clean_sub: clean_sub,
+            check_values: false,
+            zoom_bucket: zoom_state.bucket,
+        })
+    }
+}
+
+pub fn paint_frame_ops(
+    mut p: Painter,
+    ctx: zrowui_core_tree.Context,
+    anim_store: RenderAnimStore,
+    mut text: TextContext,
+    root: zrowui_core_wire.Handle,
+    env: PaintEnv,
+    scale: f32,
+    record_nodes: bool,
+    mut out: zrowui_render_raster.OpList,
+) needs { zrowui_text_engine.HbC } {
+    out.clear()
+    out.scale = scale.to_f64()
+    out.record_nodes = record_nodes
+    let live_n = ctx.tree.live.to_u64()
+    if live_n > out.ops_cap {
+        let cap = ((live_n + live_n / 8u64 + 63u64) / 64u64) * 64u64
+        out.ops = Vec.with_capacity(cap)
+        out.ops_cap = cap
+    }
+    if record_nodes && live_n > out.marks_cap {
+        let cap = ((live_n + live_n / 8u64 + 63u64) / 64u64) * 64u64
+        out.node_marks = Vec.with_capacity(cap)
+        out.marks_cap = cap
+    }
+    p.begin_frame(scale)
+    p.allow_effects = env.allow_effects
+    if !ctx.tree.is_live(root) {
+        return
+    }
+    live_fx_begin(mut p, ctx, root)
+    shimmer_begin(mut p, ctx, root)
+    if env.cull { p.reach.sync(ctx, anim_store) }
+    text.engine.begin_ascii_batch()
+    defer text.engine.end_ascii_batch()
+    p.inh_text = resolve_ancestors_text(ctx, anim_store, root.index, env.animated)
+    let ident = zrowui_core_anim.Mat.identity_mat()
+    walk_node(
+        mut p,
+        ctx,
+        anim_store,
+        mut text,
+        env,
+        root.index,
+        [0.0f32, 0.0f32],
+        1.0f32,
+        ident,
+        0u32,
+        env.viewport,
+        [0.0f32, 0.0f32, env.target_w.to_f32(), env.target_h.to_f32()],
+        mut out,
+    )
+}

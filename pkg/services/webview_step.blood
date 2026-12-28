@@ -1,0 +1,210 @@
+namespace zrowui_services
+
+// WebView v1 owner-thread frame step & hit-test coordinator (`services/webview_step.zig`).
+// Portable over `WebViewVisualNode` so `pkg/services` has zero circular dependency on `pkg/render`.
+
+pub struct WebViewVisualNode {
+    pub node_index: u32
+    pub node_generation: u32
+    pub webview_slot_index: u32
+    pub webview_slot_generation: u32
+    pub has_webview: bool
+    pub outer_rect: [f32; 4]
+    pub inset_ltrb: [f32; 4]
+    pub clip_rects: Vec<[f32; 4]>
+    pub matrix: [f64; 9]
+    pub has_matrix: bool
+    pub composed_opacity: f32
+    pub visible_in_tree: bool
+    pub hidden_within: bool
+    pub in_modal_scope: bool
+    pub hit_candidate: bool
+}
+
+pub struct WebViewVisualSnapshot {
+    pub valid: bool
+    pub win_index: u32
+    pub win_generation: u32
+    pub root_box: [f32; 4]
+    pub scale: f32
+    pub nodes: Vec<WebViewVisualNode>
+}
+
+pub fn wv_is_pure_translation(v: [f64; 9]) -> bool {
+    let eps = 0.0001f64
+    std.f64.abs(v[0] - 1.0f64) <= eps
+        && std.f64.abs(v[1]) <= eps
+        && std.f64.abs(v[3]) <= eps
+        && std.f64.abs(v[4] - 1.0f64) <= eps
+        && std.f64.abs(v[6]) <= eps
+        && std.f64.abs(v[7]) <= eps
+        && std.f64.abs(v[8] - 1.0f64) <= eps
+}
+
+pub fn wv_content_inset_rect(outer: [f32; 4], inset_ltrb: [f32; 4]) -> [f32; 4] {
+    let left = inset_ltrb[0]
+    let top = inset_ltrb[1]
+    let right = inset_ltrb[2]
+    let bottom = inset_ltrb[3]
+    let w = std.f32.max(outer[2] - (left + right), 0.0f32)
+    let h = std.f32.max(outer[3] - (top + bottom), 0.0f32)
+    [outer[0] + left, outer[1] + top, w, h]
+}
+
+pub fn wv_intersect_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let x0 = std.f32.max(a[0], b[0])
+    let y0 = std.f32.max(a[1], b[1])
+    let x1 = std.f32.min(a[0] + a[2], b[0] + b[2])
+    let y1 = std.f32.min(a[1] + a[3], b[1] + b[3])
+    [x0, y0, std.f32.max(x1 - x0, 0.0f32), std.f32.max(y1 - y0, 0.0f32)]
+}
+
+/// Runs inside `afterCommittedFrame`: updates `slot.geo` for all webviews bound to
+/// `(win_index, win_gen)` and returns the native sync batch (plus snapshot request slot pairs).
+pub fn webview_frame_step(
+    table: WebViewTable,
+    win_index: u32,
+    win_gen: u32,
+    visual: WebViewVisualSnapshot,
+) -> (Vec<NativeSyncItem>, Vec<(u32, u32)>) {
+    table.begin_frame_sync()
+    let sync_items: Vec<NativeSyncItem> = []
+    let snap_requests: Vec<(u32, u32)> = []
+    let scale = if visual.valid && visual.scale > 0.0f32 { visual.scale } else { 1.0f32 }
+
+    table.with_inner { mut st =>
+        for i in 0u64..WEBVIEW_MAX_SLOTS {
+            let s = st.slots[i]
+            if !s.live || s.window_index != win_index || s.window_generation != win_gen {
+                continue
+            }
+            let slot_idx = i.to_u32()
+            let slot_gen = s.generation
+            let native_h = s.backend_handle
+            let geo = SyncGeo.empty()
+            geo.scale = scale
+
+            if visual.valid && visual.win_index == win_index && visual.win_generation == win_gen {
+                for j in 0u64..visual.nodes.len() {
+                    let vn = visual.nodes[j]
+                    if !vn.has_webview
+                        || vn.webview_slot_index != slot_idx
+                        || vn.webview_slot_generation != slot_gen
+                    {
+                        continue
+                    }
+                    geo.node_index = vn.node_index
+                    geo.node_generation = vn.node_generation
+                    if vn.visible_in_tree && !vn.hidden_within {
+                        let outer = vn.outer_rect
+                        let frozen = false
+                        if vn.has_matrix {
+                            if wv_is_pure_translation(vn.matrix) {
+                                outer[0] += vn.matrix[2].to_f32()
+                                outer[1] += vn.matrix[5].to_f32()
+                            } else {
+                                frozen = true
+                            }
+                        }
+                        let cbox = wv_content_inset_rect(outer, vn.inset_ltrb)
+                        let clip = wv_intersect_rect(cbox, visual.root_box)
+                        for c in 0u64..vn.clip_rects.len() {
+                            clip = wv_intersect_rect(clip, vn.clip_rects[c])
+                        }
+                        let culled = clip[2] <= 0.0f32
+                            || clip[3] <= 0.0f32
+                            || cbox[2] <= 0.0f32
+                            || cbox[3] <= 0.0f32
+                            || vn.composed_opacity <= WEBVIEW_OPACITY_CUTOFF
+                        geo.box_rect = cbox
+                        geo.clip_rect = clip
+                        geo.opacity = vn.composed_opacity
+                        geo.frozen = frozen
+                        geo.culled = culled
+                        geo.hidden = culled || frozen
+                    }
+                    break ()
+                }
+            }
+
+            let req_snap = geo.frozen
+                && !st.slots[i].geo.frozen
+                && st.slots[i].snapshot.pixels.is_empty()
+                && !st.slots[i].snapshot_requested
+                && !st.fake
+            if req_snap {
+                st.slots[i].snapshot_requested = true
+                snap_requests.push((slot_idx, slot_gen))
+            }
+            st.slots[i].geo = geo
+            st.slots[i].painted_this_frame = false
+            if native_h != 0u64 {
+                sync_items.push(NativeSyncItem {
+                    handle: native_h,
+                    x: geo.box_rect[0],
+                    y: geo.box_rect[1],
+                    w: geo.box_rect[2],
+                    h: geo.box_rect[3],
+                    clip_x: geo.clip_rect[0],
+                    clip_y: geo.clip_rect[1],
+                    clip_w: geo.clip_rect[2],
+                    clip_h: geo.clip_rect[3],
+                    visible: if geo.hidden { 0u8 } else { 1u8 },
+                    frozen: if geo.frozen { 1u8 } else { 0u8 },
+                })
+            }
+        }
+    }
+    (sync_items, snap_requests)
+}
+
+/// Synchronous hit test: returns `true` iff `(x_pt, y_pt)` hits a live, visible, unfrozen,
+/// modal-scoped `<WebView>` node inside its clipped content box.
+pub fn webview_hit_at(
+    table: WebViewTable,
+    win_index: u32,
+    win_gen: u32,
+    visual: WebViewVisualSnapshot,
+    x_pt: f32,
+    y_pt: f32,
+) -> bool {
+    if !std.f32.is_finite(x_pt) || !std.f32.is_finite(y_pt) { return false }
+    if !visual.valid || visual.win_index != win_index || visual.win_generation != win_gen { return false }
+    // Reverse order: topmost painted candidate wins.
+    let i = visual.nodes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let vn = visual.nodes[i]
+        if !vn.hit_candidate || !vn.visible_in_tree || vn.hidden_within { continue }
+        let b = vn.outer_rect
+        let inside_outer = x_pt >= b[0] && x_pt < b[0] + b[2] && y_pt >= b[1] && y_pt < b[1] + b[3]
+        if !inside_outer { continue }
+        if !vn.in_modal_scope || !vn.has_webview { return false }
+        let si = vn.webview_slot_index
+        let sg = vn.webview_slot_generation
+        if si.to_u64() >= WEBVIEW_MAX_SLOTS || sg == 0u32 { return false }
+        return table.with_inner { st =>
+            if !wv_slot_live(st, si, sg) { return false }
+            let s = st.slots[si.to_u64()]
+            if s.window_index != win_index || s.window_generation != win_gen { return false }
+            if s.geo.hidden || s.geo.frozen || s.geo.culled { return false }
+            let c = s.geo.clip_rect
+            let br = s.geo.box_rect
+            let in_clip = x_pt >= c[0] && x_pt < c[0] + c[2] && y_pt >= c[1] && y_pt < c[1] + c[3]
+            let in_box = x_pt >= br[0] && x_pt < br[0] + br[2] && y_pt >= br[1] && y_pt < br[1] + br[3]
+            in_clip && in_box
+        }
+    }
+    false
+}
+
+/// Returns the native backend handle for a live, visible, unfrozen webview slot.
+pub fn webview_ax_child(table: WebViewTable, slot_index: u32, slot_gen: u32) -> Option<u64> {
+    if slot_index.to_u64() >= WEBVIEW_MAX_SLOTS || slot_gen == 0u32 { return .None }
+    table.with_inner { st =>
+        if !wv_slot_live(st, slot_index, slot_gen) { return .None }
+        let s = st.slots[slot_index.to_u64()]
+        if s.geo.hidden || s.geo.frozen || s.backend_handle == 0u64 { return .None }
+        .Some(s.backend_handle)
+    }
+}

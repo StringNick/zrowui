@@ -1,0 +1,518 @@
+// In-process FakeHost & SurfaceHost for standalone Blood extension testing (no libzrowui or OS window).
+// Fixes all 4 validation gaps present in Zig's packages/ext-sdk/zig/fake_host.zig:
+//   1) `op_finish` enforces `(kind == Refused) != (refusal != None)` and `ENVELOPE_MAX_BYTES`.
+//   2) `clipboard_write` enforces `CLIPBOARD_MAX_BYTES` (`ClipboardTooLarge`) and UTF-8.
+//   3) `attach_with_options` uses `AttachmentRegistry` (256 cap + slot reuse + generation bump).
+//   4) Every fallible entry validates inputs strictly, matching `dyn_host_api` / `dyn_scope_api`.
+namespace zrowui_ext
+
+pub struct FakeOperation {
+    pub operation: u64
+    pub kind: EnvelopeKind
+    pub refusal: EnvelopeRefusal
+    pub bytes: Vec<u8>
+    pub progress: Vec<u8>
+    pub finished: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct FakeAttachmentMark {
+    pub token: AttachmentToken
+    pub reasons: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct FakeResourceMark {
+    pub resource: u64
+    pub reasons: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct FakeWatch {
+    pub kind: IoKind
+    pub target: i32
+    pub armed: bool
+    pub cancelled: bool
+    pub generation: u32
+    pub fired: bool
+}
+
+pub struct FakeHost {
+    pub identity: u64
+    pub generation: u32
+    pub wake_generation: u32
+    pub owner_thread: u64
+    pub closed: bool
+    pub has_clock: bool
+    pub clock_ns: u64
+    pub refuse_watches_status: i32
+    pub refuse_invalidations: u32
+    pub commands: Vec<u32>
+    pub operations: Vec<FakeOperation>
+    pub resource_marks: Vec<FakeResourceMark>
+    pub attachment_marks: Vec<FakeAttachmentMark>
+    pub attachments: AttachmentRegistry
+    pub invalidation_counts: Vec<u32>
+    pub watches: Vec<FakeWatch>
+    pub wakes: std.sync.Atomic<u32>
+    pub sink: PaintSink
+    pub cursor: Cursor
+    pub tab_claimed: bool
+    pub store: ScopeStore
+    pub cell_metrics: CellMetrics
+    pub has_paint_need: bool
+    pub paint_need: Cost
+    pub has_paint_stable: bool
+    pub paint_stable: bool
+    pub paint_budget: PaintBudget
+    pub has_scope: bool
+    pub surface_state: SurfaceState
+    pub active_scope: SurfaceScope
+    pub quota: DisplayQuota
+    pub viewport: Viewport
+    pub last_detached: Option<AttachmentInfo>
+    pub detached_count: u32
+    pub text_snapshot: Option<TextCollector>
+    pub module_ptr: u64
+    pub ext_state_ptr: u64
+}
+
+pub fn FakeHost.new(identity: u64, owner_thread: u64) -> FakeHost {
+    let cap = ATTACHMENT_CAPACITY.to_u64()
+    let inv: Vec<u32> = Vec.with_capacity(cap)
+    for _i in 0u64..cap {
+        inv.push(0u32)
+    }
+    let vp = Viewport {
+        window_id: 1u64,
+        size: Point { x: 800.0f32, y: 600.0f32 },
+        visible: Rect { x: 0.0f32, y: 0.0f32, w: 800.0f32, h: 600.0f32 },
+        scale: 2.0f32,
+        geometry_generation: 1u64,
+    }
+    FakeHost {
+        identity: identity,
+        generation: 1u32,
+        wake_generation: 1u32,
+        owner_thread: owner_thread,
+        closed: false,
+        has_clock: true,
+        clock_ns: 0u64,
+        refuse_watches_status: zrowui_abi.EXT_E_OK,
+        refuse_invalidations: 0u32,
+        commands: [],
+        operations: [],
+        resource_marks: [],
+        attachment_marks: [],
+        attachments: AttachmentRegistry.new(identity, 1u32),
+        invalidation_counts: move inv,
+        watches: [],
+        wakes: std.sync.Atomic.new(0u32),
+        sink: PaintSink.new(),
+        cursor: .Default,
+        tab_claimed: false,
+        store: ScopeStore.new(),
+        cell_metrics: CellMetrics {
+            advance: 8.0f32,
+            ascent: 12.0f32,
+            descent: 4.0f32,
+            leading: 0.0f32,
+            underline_position: 2.0f32,
+            underline_thickness: 1.0f32,
+            strikeout_position: -4.0f32,
+            fallback: 0u32,
+            device_advance: 16u32,
+            device_height: 32u32,
+            device_baseline: 24u32,
+        },
+        has_paint_need: false,
+        paint_need: Cost.default(),
+        has_paint_stable: false,
+        paint_stable: false,
+        paint_budget: PaintBudget { commands_left: 1048576u32, bytes_left: 1073741824u32 },
+        has_scope: false,
+        surface_state: SurfaceState.new(owner_thread),
+        active_scope: SurfaceScope { serial: 0u64, token: AttachmentToken.default(), phase: .Revoke },
+        quota: DisplayQuota.new(AttachmentToken.default(), Cost { commands: 1048576u32, bytes: 1073741824u32 }),
+        viewport: vp,
+        last_detached: .None,
+        detached_count: 0u32,
+        text_snapshot: .None,
+        module_ptr: 0u64,
+        ext_state_ptr: 0u64,
+    }
+}
+
+pub fn FakeHost.handle(h: FakeHost) -> ContextHandle {
+    ContextHandle { context: h.identity, generation: h.generation }
+}
+
+pub fn FakeHost.wake_token(h: FakeHost) -> WakeToken {
+    WakeToken { slot: 0u32, generation: h.wake_generation }
+}
+
+pub fn FakeHost.close(mut h: FakeHost) {
+    h.closed = true
+    h.wake_generation += 2u32
+}
+
+fn FakeHost.admit(h: FakeHost, caller_tid: u64, handle: ContextHandle) fails { ExtError } {
+    if caller_tid != h.owner_thread {
+        fail .Busy
+    }
+    if handle.context != h.identity || handle.generation != h.generation {
+        fail .StaleHandle
+    }
+    if h.closed {
+        fail .Shutdown
+    }
+}
+
+pub fn FakeHost.submit_command(mut h: FakeHost, caller_tid: u64, handle: ContextHandle, cmd_id: u32) fails { ExtError } {
+    h.admit(caller_tid, handle)?
+    if cmd_id == 0u32 {
+        fail .Malformed
+    }
+    h.commands.push(cmd_id)
+}
+
+pub fn FakeHost.mark_resource_changed(mut h: FakeHost, caller_tid: u64, handle: ContextHandle, resource: u64, reasons: u32) fails { ExtError } {
+    h.admit(caller_tid, handle)?
+    if resource == 0u64 || reasons == 0u32 {
+        fail .Malformed
+    }
+    h.resource_marks.push(FakeResourceMark { resource: resource, reasons: reasons })
+}
+
+pub fn FakeHost.find_operation(h: FakeHost, op: u64) -> Option<u64> {
+    for i in 0u64..h.operations.len() {
+        if h.operations[i].operation == op {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn FakeHost.op_begin(mut h: FakeHost, caller_tid: u64, handle: ContextHandle, op: u64) fails { ExtError } {
+    h.admit(caller_tid, handle)?
+    if op == 0u64 {
+        fail .Malformed
+    }
+    if h.find_operation(op).is_some() {
+        fail .StaleHandle
+    }
+    h.operations.push(FakeOperation {
+        operation: op,
+        kind: .Pending,
+        refusal: .None,
+        bytes: [],
+        progress: [],
+        finished: false,
+    })
+}
+
+pub fn FakeHost.op_progress(mut h: FakeHost, caller_tid: u64, handle: ContextHandle, op: u64, bytes: [u8]) fails { ExtError } {
+    h.admit(caller_tid, handle)?
+    if bytes.len() > ENVELOPE_CHUNK_BYTES {
+        fail .Limit
+    }
+    let .Some(idx) = h.find_operation(op) else {
+        fail .StaleHandle
+    }
+    if h.operations[idx].finished {
+        fail .StaleHandle
+    }
+    let cur = std.mem.replace(mut h.operations[idx], FakeOperation {
+        operation: 0u64,
+        kind: .Pending,
+        refusal: .None,
+        bytes: [],
+        progress: [],
+        finished: true,
+    })
+    cur.progress.clear()
+    for i in 0u64..bytes.len() {
+        cur.progress.push(bytes[i])
+    }
+    h.operations[idx] = move cur
+}
+
+/// Strictly validates kind/refusal pair and max payload size (fixes Zig FakeHost gap).
+pub fn FakeHost.op_finish(
+    mut h: FakeHost,
+    caller_tid: u64,
+    handle: ContextHandle,
+    op: u64,
+    kind: EnvelopeKind,
+    refusal: EnvelopeRefusal,
+    bytes: [u8],
+) fails { ExtError } {
+    h.admit(caller_tid, handle)?
+    if kind == .Pending || (kind == .Refused) != (refusal != .None) {
+        fail .Malformed
+    }
+    if bytes.len() > ENVELOPE_MAX_BYTES {
+        fail .Limit
+    }
+    let .Some(idx) = h.find_operation(op) else {
+        fail .StaleHandle
+    }
+    if h.operations[idx].finished {
+        fail .StaleHandle
+    }
+    let cur = std.mem.replace(mut h.operations[idx], FakeOperation {
+        operation: 0u64,
+        kind: .Pending,
+        refusal: .None,
+        bytes: [],
+        progress: [],
+        finished: true,
+    })
+    cur.bytes.clear()
+    for i in 0u64..bytes.len() {
+        cur.bytes.push(bytes[i])
+    }
+    h.operations[idx] = FakeOperation {
+        operation: cur.operation,
+        kind: kind,
+        refusal: refusal,
+        bytes: move cur.bytes,
+        progress: move cur.progress,
+        finished: true,
+    }
+}
+
+pub fn FakeHost.wake(h: FakeHost, token: WakeToken) -> WakeResult {
+    if token.generation != h.wake_generation || h.closed {
+        return .Shutdown
+    }
+    let _ = h.wakes.fetch_add(1u32, .AcqRel)
+    .Ok
+}
+
+pub fn FakeHost.drain_wake(h: FakeHost) -> bool {
+    h.wakes.swap(0u32, .AcqRel) != 0u32
+}
+
+pub fn FakeHost.watch(mut h: FakeHost, caller_tid: u64, handle: ContextHandle, kind: IoKind, target: i32) -> IoToken fails { ExtError } {
+    h.admit(caller_tid, handle)?
+    if h.refuse_watches_status != zrowui_abi.EXT_E_OK {
+        let .Some(err) = abi_status_to_error(h.refuse_watches_status) else {
+            fail .Platform
+        }
+        fail err
+    }
+    if (kind == .Exit && target <= 0i32) || target < 0i32 {
+        fail .Malformed
+    }
+    let live: u32 = 0u32
+    let has_free = false
+    let free_idx: u64 = 0u64
+    for i in 0u64..h.watches.len() {
+        if h.watches[i].cancelled {
+            if !has_free {
+                has_free = true
+                free_idx = i
+            }
+        } else {
+            live += 1u32
+        }
+    }
+    if live >= MAX_WATCHES {
+        fail .Limit
+    }
+    if has_free {
+        let next_gen = h.watches[free_idx].generation + 1u32
+        h.watches[free_idx] = FakeWatch {
+            kind: kind,
+            target: target,
+            armed: false,
+            cancelled: false,
+            generation: next_gen,
+            fired: false,
+        }
+        return IoToken { index: free_idx.to_u32(), generation: next_gen }
+    }
+    let idx = h.watches.len().to_u32()
+    h.watches.push(FakeWatch {
+        kind: kind,
+        target: target,
+        armed: false,
+        cancelled: false,
+        generation: 1u32,
+        fired: false,
+    })
+    IoToken { index: idx, generation: 1u32 }
+}
+
+pub fn FakeHost.io_arm(mut h: FakeHost, caller_tid: u64, handle: ContextHandle, token: IoToken) fails { ExtError } {
+    h.admit(caller_tid, handle)?
+    let idx = token.index.to_u64()
+    if idx >= h.watches.len() {
+        fail .StaleHandle
+    }
+    let w = h.watches[idx]
+    if w.cancelled || w.generation != token.generation {
+        fail .StaleHandle
+    }
+    h.watches[idx] = FakeWatch { armed: true, ..w }
+}
+
+pub fn FakeHost.io_cancel(mut h: FakeHost, caller_tid: u64, handle: ContextHandle, token: IoToken) fails { ExtError } {
+    h.admit(caller_tid, handle)?
+    let idx = token.index.to_u64()
+    if idx >= h.watches.len() {
+        fail .StaleHandle
+    }
+    let w = h.watches[idx]
+    if w.cancelled || w.generation != token.generation {
+        fail .StaleHandle
+    }
+    h.watches[idx] = FakeWatch { cancelled: true, armed: false, ..w }
+}
+
+pub fn FakeHost.take_ready(mut h: FakeHost, index: u32) -> Option<IoReady> {
+    let idx = index.to_u64()
+    if idx >= h.watches.len() {
+        return .None
+    }
+    let w = h.watches[idx]
+    if w.cancelled || !w.armed {
+        return .None
+    }
+    h.watches[idx] = FakeWatch { armed: false, fired: true, ..w }
+    .Some(IoReady { token: IoToken { index: index, generation: w.generation }, kind: w.kind })
+}
+
+/// Uses full 256-slot `AttachmentRegistry` with generation bumps (fixes Zig FakeHost gap).
+pub fn FakeHost.attach_with_options(
+    mut h: FakeHost,
+    caller_tid: u64,
+    handle: ContextHandle,
+    node: AttachmentNode,
+    view_id: u64,
+    capture_tab: bool,
+) -> AttachmentToken fails { ExtError } {
+    h.admit(caller_tid, handle)?
+    let tok = h.attachments.attach_with_options(node, view_id, capture_tab)?
+    h.invalidation_counts[tok.slot.to_u64()] = 0u32
+    tok
+}
+
+pub fn FakeHost.detach(mut h: FakeHost, caller_tid: u64, handle: ContextHandle, token: AttachmentToken) -> AttachmentInfo fails { ExtError } {
+    h.admit(caller_tid, handle)?
+    let rec = h.attachments.detach(token)?
+    h.last_detached = .Some(rec)
+    h.detached_count += 1u32
+    rec
+}
+
+pub fn FakeHost.invalidate_attachment(mut h: FakeHost, caller_tid: u64, handle: ContextHandle, token: AttachmentToken) fails { ExtError } {
+    h.admit(caller_tid, handle)?
+    if h.has_scope {
+        fail .Busy
+    }
+    if h.refuse_invalidations > 0u32 {
+        h.refuse_invalidations -= 1u32
+        fail .Busy
+    }
+    let _ = h.attachments.validate(token)?
+    let idx = token.slot.to_u64()
+    h.invalidation_counts[idx] += 1u32
+}
+
+pub fn FakeHost.mark_attachment_changed(mut h: FakeHost, caller_tid: u64, handle: ContextHandle, token: AttachmentToken, reasons: u32) fails { ExtError } {
+    h.admit(caller_tid, handle)?
+    if reasons == 0u32 {
+        fail .Malformed
+    }
+    if h.has_scope {
+        fail .Busy
+    }
+    let _ = h.attachments.validate(token)?
+    h.attachment_marks.push(FakeAttachmentMark { token: token, reasons: reasons })
+}
+
+pub fn FakeHost.open_scope(mut h: FakeHost, caller_tid: u64, token: AttachmentToken, phase: Phase) -> SurfaceScope fails { ExtError } {
+    let info = h.attachments.validate(token)?
+    let sc = h.surface_state.begin(caller_tid, phase, info, h.viewport)?
+    h.has_scope = true
+    h.active_scope = sc
+    if phase == .Paint {
+        h.sink.clear()
+        h.quota = DisplayQuota.new(token, Cost { commands: h.paint_budget.commands_left, bytes: h.paint_budget.bytes_left })
+    }
+    sc
+}
+
+pub fn FakeHost.close_scope(mut h: FakeHost, caller_tid: u64) {
+    if h.has_scope {
+        h.surface_state.end(caller_tid, h.active_scope.serial)
+        h.has_scope = false
+        h.store.end_hook()
+    }
+}
+
+pub fn FakeHost.clipboard_write(mut h: FakeHost, caller_tid: u64, bytes: [u8]) fails { ExtError } {
+    if !h.has_scope {
+        fail .StaleHandle
+    }
+    h.surface_state.check_scope(caller_tid, h.active_scope)?
+    scope_clipboard_write(mut h.store, h.surface_state.phase, bytes)?
+}
+
+pub fn FakeHost.clipboard_read(mut h: FakeHost, caller_tid: u64, limit: u32) -> Vec<u8> fails { ExtError } {
+    if !h.has_scope {
+        fail .StaleHandle
+    }
+    h.surface_state.check_scope(caller_tid, h.active_scope)?
+    scope_clipboard_read(mut h.store, h.surface_state.phase, limit)?
+}
+
+pub fn FakeHost.set_pointer_cursor(mut h: FakeHost, caller_tid: u64, raw_cursor: u32) fails { ExtError } {
+    if !h.has_scope {
+        fail .StaleHandle
+    }
+    h.surface_state.check_scope(caller_tid, h.active_scope)?
+    if h.surface_state.phase != .Input {
+        fail .Busy
+    }
+    h.cursor = Cursor.from_u32(raw_cursor)
+}
+
+pub fn FakeHost.claim_tab(mut h: FakeHost, caller_tid: u64, claimed: bool) fails { ExtError } {
+    if !h.has_scope {
+        fail .StaleHandle
+    }
+    h.surface_state.check_scope(caller_tid, h.active_scope)?
+    if h.surface_state.phase != .Input {
+        fail .Busy
+    }
+    h.tab_claimed = claimed
+    h.attachments.set_tab_claim(h.active_scope.token, claimed)?
+}
+
+pub fn FakeHost.declare_paint_need(mut h: FakeHost, caller_tid: u64, need: Cost) fails { ExtError } {
+    if !h.has_scope {
+        fail .StaleHandle
+    }
+    h.surface_state.declare_paint_need(caller_tid, h.active_scope, need)?
+    h.has_paint_need = true
+    h.paint_need = need
+}
+
+pub fn FakeHost.declare_paint_stable(mut h: FakeHost, caller_tid: u64, stable: bool) fails { ExtError } {
+    if !h.has_scope {
+        fail .StaleHandle
+    }
+    h.surface_state.declare_paint_stable(caller_tid, h.active_scope, stable)?
+    h.has_paint_stable = true
+    h.paint_stable = stable
+}
+
+pub fn FakeHost.declare_raster_reserve(mut h: FakeHost, caller_tid: u64, bytes: u32) fails { ExtError } {
+    if !h.has_scope {
+        fail .StaleHandle
+    }
+    h.surface_state.declare_raster_reserve(caller_tid, h.active_scope, bytes)?
+}

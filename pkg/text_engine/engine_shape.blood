@@ -1,0 +1,818 @@
+// Decoding, BiDi directions, font resolution, fallback memo, itemization, and HarfBuzz shaping.
+namespace zrowui_text_engine
+
+pub fn te_is_space(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        return cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Cu32 || cp == 0x0Bu32 || cp == 0x1Fu32
+    }
+    let c = zrowui_ucd_tables.bidi_class(cp)
+    c == .Ws || c == .S
+}
+
+@inline
+pub fn te_is_terminator(cp: u32) -> bool {
+    if cp >= 0x20u32 && cp < 0x85u32 { return false }
+    cp == 0x0A || cp == 0x0D || cp == 0x0B || cp == 0x0C || cp == 0x85 || cp == 0x2028 || cp == 0x2029
+}
+
+pub fn PortableEngine.decode_text(mut e: PortableEngine, s: str) fails { EngineError } {
+    let valid_utf8 = try {
+        std.bytes.validate_utf8(std.bytes.of_str(s))?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    if !valid_utf8 {
+        fail .BadText
+    }
+    let bytes = std.bytes.of_str(s)
+    let n_cp: u64 = 0u64
+    for bi in 0u64..bytes.len() {
+        if (bytes[bi] & 0xC0u8) != 0x80u8 { n_cp += 1u64 }
+    }
+    e.cps = Vec.with_capacity(n_cp)
+    e.cp_u8 = Vec.with_capacity(n_cp + 1u64)
+    e.cp_u16 = Vec.with_capacity(n_cp + 1u64)
+    e.gstart = Vec.with_capacity(n_cp + 1u64)
+    let gs = GraphemeStream.new()
+    let units: u32 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        let cp: u32 = dec.c
+        e.cps.push(cp)
+        e.cp_u8.push(i.to_u32())
+        e.cp_u16.push(units)
+        e.gstart.push(gs.push(cp))
+        units += if cp >= 0x10000 { 2 } else { 1 }
+        i += dec.len
+    }
+    e.cp_u8.push(s.len().to_u32())
+    e.cp_u16.push(units)
+    e.gstart.push(true)
+}
+
+priv fn ResolvedFont.is_of(r: ResolvedFont, font: Font, italic: bool) -> bool {
+    if r.weight != font.weight || r.italic != italic || r.family != font.family || r.families.len() != font.families.len() { return false }
+    for i in 0u64..r.families.len() { if r.families[i] != font.families[i] { return false } }
+    true
+}
+
+/// The system has a memory of its own, and can lose fonts.
+priv fn te_resolve_faces(mut e: PortableEngine, font: Font, mut out: [u32]) -> ResolvedFaces needs { HbC } fails { EngineError } {
+    if e.provider.is_system { return te_search_faces(mut e, font, mut out)? }
+    let have = e.provider.bundled.faces.len()
+    if e.resolved_of != have || e.resolved.len() >= MAX_RESOLVED_FONTS {
+        e.resolved.clear()
+        e.resolved_of = have
+    }
+    let italic = font.italic || font.oblique
+    for r in e.resolved {
+        if !r.is_of(font, italic) { continue }
+        for i in 0u64..r.faces.len() { out[i] = r.faces[i] }
+        return ResolvedFaces { count: r.faces.len(), fallback: r.fallback }
+    }
+    let found = te_search_faces(mut e, font, mut out)?
+    let faces: Vec<u32> = Vec.with_capacity(found.count)
+    for i in 0u64..found.count { faces.push(out[i]) }
+    e.resolved.push(ResolvedFont { families: font.families.clone(), family: font.family, weight: font.weight, italic, faces: move faces, fallback: found.fallback })
+    found
+}
+
+priv fn te_search_faces(mut e: PortableEngine, font: Font, mut out: [u32]) -> ResolvedFaces needs { HbC } fails { EngineError } {
+    if font.oblique && !font.italic {
+        let rf = Font { italic: true, ..clone_font(font) }
+        return try {
+            e.provider.resolve(rf, mut out)?
+        } catch {
+            ProviderError.FontsUnavailable => fail .Platform
+            ProviderError.BadFont => fail .BadFont
+            ProviderError.OutOfMemory => fail .OutOfMemory
+        }
+    }
+    try {
+        e.provider.resolve(font, mut out)?
+    } catch {
+        ProviderError.FontsUnavailable => fail .Platform
+        ProviderError.BadFont => fail .BadFont
+        ProviderError.OutOfMemory => fail .OutOfMemory
+    }
+}
+
+priv fn clone_font(f: Font) -> Font {
+    let fams: Vec<str> = []
+    for i in 0u64..f.families.len() { fams.push(f.families[i].clone()) }
+    let feats: Vec<FontFeature> = []
+    for i in 0u64..f.features.len() { feats.push(f.features[i]) }
+    let vars: Vec<FontVariation> = []
+    for i in 0u64..f.variations.len() { vars.push(f.variations[i]) }
+    Font {
+        size: f.size,
+        scale: f.scale,
+        weight: f.weight,
+        family: f.family,
+        families: move fams,
+        family_key: f.family_key,
+        italic: f.italic,
+        oblique: f.oblique,
+        features: move feats,
+        variations: move vars,
+        variant: f.variant,
+        letter_spacing: f.letter_spacing,
+        thicken: f.thicken,
+        line_height: f.line_height,
+    }
+}
+
+pub fn PortableEngine.resolve_styles(mut e: PortableEngine, font: Font, opts: ShapeOpts) needs { HbC } fails { EngineError } {
+    if e.var_lists.len() + opts.runs.len() + 1 >= MAX_FONTS.to_u64() {
+        bump_font_gen(mut e)
+        e.var_lists.clear()
+        e.registry.clear()
+        e.forget_analyses()
+    }
+    e.styles.clear()
+    e.rich = opts.runs.len() != 0
+    let buf: Vec<u32> = Vec.with_capacity(MAX_RESOLVED_FACES)
+    for _i in 0u64..MAX_RESOLVED_FACES { buf.push(0) }
+    let res = te_resolve_faces(mut e, font, mut buf.items.slice_mut(0, MAX_RESOLVED_FACES))?
+    let base_faces: Vec<u32> = Vec.with_capacity(res.count)
+    for i in 0u64..res.count { base_faces.push(buf[i]) }
+    let base_list = e.intern_face_list(base_faces.view_of())
+    let base_vars = e.intern_vars(font.variations.view_of())?
+    let base_feats: Vec<FontFeature> = []
+    for i in 0u64..font.features.len() { base_feats.push(font.features[i]) }
+    // A family without an italic face is slanted, as in a browser.
+    let base_oblique = (font.italic || font.oblique) && ((res.fallback & FALLBACK_ITALIC) != 0)
+    e.fallback = if font.oblique { res.fallback & (0xFFFF_FFFF ^ FALLBACK_ITALIC) } else { res.fallback }
+    let primary_id = base_faces[0]
+    e.styles.push(RunStyle {
+        size: font.size,
+        weight: font.weight,
+        points: font.size / font.scale,
+        spacing: font.letter_spacing,
+        variant: font.variant,
+        vars: base_vars,
+        inline_width: -1.0,
+        icon_prefix: false,
+        features: move base_feats,
+        shift: 0.0,
+        faces: move base_faces,
+        oblique_synth: base_oblique,
+        list: base_list,
+    })
+    let primary_ok = try { e.ensure_face(primary_id)?; true } catch { EngineError.BadFont => false, _ => ? }
+    if !primary_ok {
+        let swapped = false
+        let nf = e.styles[0].faces.len()
+        for k in 1u64..nf {
+            let cand = e.styles[0].faces[k]
+            let ok = try { e.ensure_face(cand)?; true } catch { EngineError.BadFont => false, _ => ? }
+            if ok {
+                e.styles[0].faces[0] = cand
+                e.styles[0].faces[k] = primary_id
+                e.styles[0].list = e.intern_face_list(e.styles[0].faces.view_of())
+                swapped = true
+                break
+            }
+        }
+        if !swapped { fail .BadFont }
+    }
+    for ri in 0u64..opts.runs.len() {
+        let r = opts.runs[ri]
+        if (r.mask & RT_INLINE_OBJECT) != 0 {
+            let bf = e.styles[0].faces.clone()
+            let bft = e.styles[0].features.clone()
+            e.styles.push(RunStyle {
+                size: e.styles[0].size,
+                weight: e.styles[0].weight,
+                points: e.styles[0].points,
+                spacing: e.styles[0].spacing,
+                variant: e.styles[0].variant,
+                vars: e.styles[0].vars,
+                inline_width: r.spacing * opts.attribute_scale,
+                icon_prefix: r.icon_generation != 0,
+                features: move bft,
+                shift: 0.0,
+                faces: move bf,
+                oblique_synth: e.styles[0].oblique_synth,
+                list: e.styles[0].list,
+            })
+            continue
+        }
+        let f = clone_font(font)
+        if (r.mask & RT_SIZE) != 0 { f.size = r.size * opts.attribute_scale }
+        if (r.mask & RT_WEIGHT) != 0 { f.weight = std.num.min(r.weight, 1000u32).to_u16() }
+        if (r.mask & RT_ITALIC) != 0 {
+            f.italic = r.italic == 1
+            f.oblique = r.italic == 2
+        }
+        if (r.mask & RT_FONT_VARIANT) != 0 { f.variant = r.variant() }
+        if (r.mask & RT_FAMILY) != 0 {
+            let .Some(fv) = e.families.get_cloned(r.family_handle()) else { fail .BadText }
+            f.family = fv.generic
+            f.families = fv.names
+            f.family_key = r.family_handle()
+        }
+        if (r.mask & RT_FONT_FEATURES) != 0 {
+            if r.features_handle() == 0 {
+                f.features = []
+            } else {
+                let .Some(fl) = e.family_features.get_cloned(r.features_handle()) else { fail .BadText }
+                f.features = fl
+            }
+        }
+        let vars = base_vars
+        if (r.mask & RT_FONT_VARIATIONS) != 0 {
+            if r.variations_handle() == 0 {
+                f.variations = []
+            } else {
+                let .Some(vl) = e.family_variations.get_cloned(r.variations_handle()) else { fail .BadText }
+                f.variations = vl
+            }
+            if f.variations.len() > MAX_VARIATIONS.to_u64() { fail .TooBig }
+            vars = e.intern_vars(f.variations.view_of())?
+        }
+        if !(f.size > 0.0) || !f.size.is_finite() { fail .BadText }
+        let spacing = if (r.mask & RT_SPACING) != 0 {
+            if (r.mask & RT_LETTER_SPACING_EM) != 0 { r.spacing * f.size } else { r.spacing * opts.attribute_scale }
+        } else {
+            font.letter_spacing
+        }
+        let rr = te_resolve_faces(mut e, f, mut buf.items.slice_mut(0, MAX_RESOLVED_FACES))?
+        let r_faces: Vec<u32> = Vec.with_capacity(rr.count)
+        for i in 0u64..rr.count { r_faces.push(buf[i]) }
+        let r_list = e.intern_face_list(r_faces.view_of())
+        let r_oblique = (f.italic || f.oblique) && ((rr.fallback & FALLBACK_ITALIC) != 0)
+        e.styles.push(RunStyle {
+            size: f.size,
+            weight: f.weight,
+            points: f.size / f.scale,
+            spacing,
+            variant: f.variant,
+            vars,
+            inline_width: -1.0,
+            icon_prefix: false,
+            features: move f.features,
+            shift: r.shift_px(f.size, opts.attribute_scale),
+            faces: move r_faces,
+            oblique_synth: r_oblique,
+            list: r_list,
+        })
+    }
+    let n = e.cps.len()
+    if e.rich {
+        e.cp_style = Vec.with_capacity(n)
+        for _i in 0u64..n { e.cp_style.push(0) }
+    } else {
+        e.cp_style = []
+    }
+    e.cp_lead.clear()
+    e.cp_room.clear()
+    for ri in 0u64..opts.runs.len() {
+        if opts.runs[ri].pad_start == 0.0 && opts.runs[ri].pad_end == 0.0 { continue }
+        for _i in 0u64..n {
+            e.cp_lead.push(0.0)
+            e.cp_room.push(0.0)
+        }
+        break
+    }
+    let i: u64 = 0
+    for ri in 0u64..opts.runs.len() {
+        let r = opts.runs[ri]
+        while i < n && e.cp_u16[i] < r.start { i += 1 }
+        let j = i
+        while j < n && e.cp_u16[j] < r.end {
+            e.cp_style[j] = (ri + 1).to_u16()
+            j += 1
+        }
+        if j > i && !e.cp_room.is_empty() {
+            e.cp_lead[i] += r.pad_start * opts.attribute_scale
+            e.cp_room[j - 1] += r.pad_end * opts.attribute_scale
+        }
+        i = j
+    }
+}
+
+pub fn te_attach_icon_levels(cps: [u32], style_ids: [u16], styles: [RunStyle], mut levels: [u8]) {
+    for i in 0u64..cps.len() {
+        if cps[i] == 0xFFFC && i + 1 < cps.len() && styles[style_ids[i].to_u64()].icon_prefix && !te_is_terminator(cps[i + 1]) {
+            levels[i] = levels[i + 1]
+        }
+    }
+}
+
+pub fn PortableEngine.directions(mut e: PortableEngine, s: str, dir: TextDirection) {
+    let n = e.cps.len()
+    bidi_paragraphs_directed(s, forced_rtl(dir), mut e.paras)
+    e.levels = Vec.with_capacity(n)
+    for _i in 0u64..n { e.levels.push(0) }
+    e.para_rtl = Vec.with_capacity(n + 1u64)
+    let p: u64 = 0
+    for i in 0u64..(n + 1) {
+        let u16off = e.cp_u16[i]
+        while p + 1 < e.paras.len() && e.paras[p + 1].utf16 <= u16off {
+            p += 1
+        }
+        e.para_rtl.push(e.paras[p].rtl != 0)
+    }
+    let start: u64 = 0
+    let classes: Vec<zrowui_ucd_tables.BidiClass> = []
+    for i in 0u64..n {
+        let cp = e.cps[i]
+        let sep = zrowui_ucd_tables.bidi_class(cp) == .B && !(cp == 0x0D && i + 1 < n && e.cps[i + 1] == 0x0A)
+        if sep || i + 1 == n {
+            let end = i + 1
+            let base: BidiBase = if e.para_rtl[start] { .Rtl } else { .Ltr }
+            classes.clear()
+            for k in start..end { classes.push(zrowui_ucd_tables.bidi_class(e.cps[k])) }
+            let _ = e.bidi_scratch.resolve(
+                classes.view_of(),
+                .Some(e.cps.items.slice_mut(start, end)),
+                base,
+                mut e.levels.items.slice_mut(start, end),
+            )
+            start = end
+        }
+    }
+    if e.rich {
+        te_attach_icon_levels(e.cps.view_of(), e.cp_style.view_of(), e.styles.view_of(), mut e.levels.items.slice_mut(0, n))
+    }
+    let ltr = true
+    for i in 0u64..e.para_rtl.len() {
+        if e.para_rtl[i] { ltr = false; break }
+    }
+    if ltr {
+        for i in 0u64..n {
+            if e.levels[i] != 0u8 { ltr = false; break }
+        }
+    }
+    e.all_ltr = ltr
+}
+
+@derive(Copy, Eq)
+priv enum SlotWant { Color, Plain, Any }
+
+priv fn te_slot_covers(mut e: PortableEngine, style: u16, k: u64, cluster: [u32], want: SlotWant) -> bool needs { HbC } fails { EngineError } {
+    let id = e.styles[style.to_u64()].faces[k]
+    for i in 0u64..cluster.len() {
+        let cp = cluster[i]
+        if ignorable_cp(cp) { continue }
+        if e.provider.has_char(id, cp) is .Some(false) {
+            return false
+        }
+    }
+    let ens_res: Result<(), EngineError> = try {
+        e.ensure_face(id)?
+        .Ok(())
+    } catch {
+        EngineError.BadFont => return false
+        EngineError.OutOfMemory => .Err(.OutOfMemory)
+        EngineError.BadText => .Err(.BadText)
+        EngineError.BadLineHeight => .Err(.BadLineHeight)
+        EngineError.TooBig => .Err(.TooBig)
+        EngineError.Platform => .Err(.Platform)
+        EngineError.Unsupported => .Err(.Unsupported)
+    }
+    match ens_res {
+        .Ok(()) => {}
+        .Err(err) => fail err
+    }
+    let .Some(f) = e.faces.remove(id) else { return false }
+    let ok = true
+    if f.color_kind == .Svg {
+        ok = false
+    } else {
+        match want {
+            .Color => if !f.color { ok = false }
+            .Plain => if f.color { ok = false }
+            .Any => {}
+        }
+    }
+    if ok {
+        ok = f.covers(cluster)
+    }
+    e.faces.insert(id, move f)
+    ok
+}
+
+priv fn te_fallback_slot(mut e: PortableEngine, style: u16, cluster: [u32]) -> u8 needs { HbC } fails { EngineError } {
+    let want_emoji = emoji_presentation(cluster) == .Emoji
+    let list_id = e.styles[style.to_u64()].list
+    let nfaces = e.styles[style.to_u64()].faces.len()
+    let memo_key: Option<u64> = if cluster.len() == 1 {
+        let eb: u64 = if want_emoji { 1 } else { 0 }
+        .Some((list_id.to_u64() << 32) | (eb << 31) | cluster[0].to_u64())
+    } else {
+        .None
+    }
+    if memo_key is .Some(kk) {
+        if e.memo.lookup(kk) is .Some(slot) {
+            e.memo_hits += 1
+            return slot
+        }
+    }
+    e.memo_probes += 1
+    let slot: u8 = NO_SLOT
+    let pref: SlotWant = if want_emoji { .Color } else { .Plain }
+    for k in 0u64..nfaces {
+        if te_slot_covers(mut e, style, k, cluster, pref)? {
+            slot = k.to_u8()
+            break
+        }
+    }
+    if slot == NO_SLOT {
+        for k in 0u64..nfaces {
+            if te_slot_covers(mut e, style, k, cluster, .Any)? {
+                slot = k.to_u8()
+                break
+            }
+        }
+    }
+    if memo_key is .Some(kk) {
+        if e.memo.len() >= 65536 { e.memo.clear() }
+        e.memo.insert(kk, slot)
+    }
+    slot
+}
+
+pub fn PortableEngine.choose_faces(mut e: PortableEngine) needs { HbC } fails { EngineError } {
+    let n = e.cps.len()
+    e.cp_face.clear()
+    for _i in 0u64..n { e.cp_face.push(0) }
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        while !e.gstart[j] { j += 1 }
+        let style: u16 = if e.rich { e.cp_style[i] } else { 0u16 }
+        let slot: u8 = 0
+        // A line feed is in few fonts and never drawn. Another face for it would take the spaces after it along.
+        if e.styles[style.to_u64()].inline_width < 0.0 && zrowui_ucd_tables.bidi_class(e.cps[i]) != .B {
+            let clen = j - i
+            let found = if clen == 1u64 {
+                let one: [u32; 1] = [e.cps[i]]
+                te_fallback_slot(mut e, style, one[0u64..1u64])?
+            } else if clen <= 16u64 {
+                let small: [u32; 16] = [0u32; 16]
+                for k in 0u64..clen { small[k] = e.cps[i + k] }
+                te_fallback_slot(mut e, style, small[0u64..clen])?
+            } else {
+                let cluster: Vec<u32> = Vec.with_capacity(clen)
+                for k in i..j { cluster.push(e.cps[k]) }
+                te_fallback_slot(mut e, style, cluster.view_of())?
+            }
+            if found != NO_SLOT { slot = found }
+        }
+        for k in i..j { e.cp_face[k] = slot }
+        i = j
+    }
+    // Keep whitespace/punctuation clusters on the previous cluster's face when it covers them.
+    for c in 1u64..n {
+        if !e.gstart[c] { continue }
+        let cls = zrowui_ucd_tables.bidi_class(e.cps[c])
+        let st_prev: u16 = if e.rich { e.cp_style[c - 1] } else { 0u16 }
+        let st_cur: u16 = if e.rich { e.cp_style[c] } else { 0u16 }
+        if (cls == .Ws || cls == .Bn || cls == .Cs || cls == .On)
+            && e.cp_face[c - 1] != e.cp_face[c]
+            && st_prev == st_cur
+        {
+            let st = st_cur
+            let prev_slot = e.cp_face[c - 1]
+            let prev_id = e.styles[st.to_u64()].faces[prev_slot.to_u64()]
+            e.ensure_face(prev_id)?
+            let j = c + 1
+            while !e.gstart[j] { j += 1 }
+            let clen = j - c
+            let .Some(pf) = e.faces.remove(prev_id) else { continue }
+            let cov = if clen == 1u64 {
+                let one: [u32; 1] = [e.cps[c]]
+                pf.covers(one[0u64..1u64])
+            } else if clen <= 16u64 {
+                let small: [u32; 16] = [0u32; 16]
+                for k in 0u64..clen { small[k] = e.cps[c + k] }
+                pf.covers(small[0u64..clen])
+            } else {
+                let cluster: Vec<u32> = Vec.with_capacity(clen)
+                for k in c..j { cluster.push(e.cps[k]) }
+                pf.covers(cluster.view_of())
+            }
+            e.faces.insert(prev_id, move pf)
+            if cov {
+                for k in c..j { e.cp_face[k] = prev_slot }
+            }
+        }
+    }
+}
+
+pub fn PortableEngine.itemize(mut e: PortableEngine) needs { HbC } {
+    let n = e.cps.len()
+    e.runs.clear()
+    script_runs(e.cps.view_of(), mut e.script_runs)
+    let sr: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        while sr + 1 < e.script_runs.len() && e.script_runs[sr].end.to_u64() <= i {
+            sr += 1
+        }
+        let scr = e.script_runs[sr]
+        let st_i: u16 = if e.rich { e.cp_style[i] } else { 0u16 }
+        let j = i + 1
+        while j < n
+            && j < scr.end.to_u64()
+            && e.levels[j] == e.levels[i]
+            && e.cp_face[j] == e.cp_face[i]
+            && (!e.rich || e.cp_style[j] == st_i)
+            && zrowui_ucd_tables.bidi_class(e.cps[j - 1]) != .B
+        {
+            j += 1
+        }
+        let tag_bytes = zrowui_ucd_tables.script_tag(scr.script)
+        let hb_scr = HbC.script_from_iso15924_tag(hb_tag4(tag_bytes))
+        e.runs.push(ItemRun {
+            start: i.to_u32(),
+            end: j.to_u32(),
+            level: e.levels[i],
+            style: st_i,
+            face: e.cp_face[i],
+            script: hb_scr,
+            g0: 0,
+            g1: 0,
+        })
+        i = j
+    }
+}
+
+pub fn PortableEngine.shape_range(
+    mut e: PortableEngine,
+    r: ItemRun,
+    a: u32,
+    b: u32,
+    mut out: Vec<SGlyph>,
+) needs { HbC } fails { EngineError } {
+    if a >= b { return }
+    let st_idx = r.style.to_u64()
+    if e.styles[st_idx].inline_width >= 0.0 {
+        let f0_id = e.styles[st_idx].faces[0]
+        e.ensure_face(f0_id)?
+        let .Some(f0) = e.faces.remove(f0_id) else { fail .BadFont }
+        let box_g = f0.glyph(0xFFFC) ?? 0
+        e.faces.insert(f0_id, move f0)
+        let adv = if a == r.start { e.styles[st_idx].inline_width } else { 0.0 }
+        out.push(SGlyph { id: box_g, cluster: a, adv, xoff: 0.0, yoff: 0.0, unsafe_to_break: false })
+        return
+    }
+    let face_id = e.styles[st_idx].faces[r.face.to_u64()]
+    e.ensure_face(face_id)?
+    let upem: f32 = if e.faces.get_view(face_id) is .Some(fv) { fv.upem } else { 1000.0 }
+    let .Some(space_g) = e.faces.remove(face_id) else { fail .BadFont }
+    let space_gid = space_g.glyph(0x20)
+    let points = e.styles[st_idx].points
+    let emoji: Option<EmojiFit> = if points > 0.0 && face_is_apple_emoji(space_g) { .Some(emoji_fit(points)) } else { .None }
+    e.faces.insert(face_id, move space_g)
+    let hf = e.style_hb_font(r.style, r.face)?
+    if !font_variant_expand(e.styles[st_idx].variant, e.styles[st_idx].features.view_of(), mut e.expanded_feats_scratch) {
+        fail .TooBig
+    }
+    e.shape_feats_scratch.clear()
+    for i in 0u64..e.expanded_feats_scratch.len() {
+        let ft = e.expanded_feats_scratch[i]
+        e.shape_feats_scratch.push(HbFeature {
+            tag: hb_tag4(ft.tag),
+            value: ft.value.to_u32(),
+            start: HB_FEATURE_GLOBAL_START,
+            end: HB_FEATURE_GLOBAL_END,
+        })
+    }
+    let dir: u32 = if (r.level & 1) == 1 { HB_DIR_RTL } else { HB_DIR_LTR }
+    let glen: u32 = 0
+    let st = HbC.shape_codepoints(
+        hf,
+        e.hb_buf_h,
+        e.cps.view_of(),
+        a,
+        b - a,
+        dir,
+        r.script,
+        HB_CLUSTER_MONOTONE_GRAPHEMES,
+        0,
+        e.shape_feats_scratch.view_of(),
+        mut glen,
+    )
+    if st != HB_OK { fail .OutOfMemory }
+    let gn = glen.to_u64()
+    if gn == 0 { return }
+    e.shape_glyphs_scratch.clear()
+    for _i in 0u64..gn { e.shape_glyphs_scratch.push(HbShapedGlyph.default()) }
+    let copied = HbC.buffer_copy_glyphs(e.hb_buf_h, 0, mut e.shape_glyphs_scratch.items.slice_mut(0, gn)).to_u64()
+    let k = e.styles[st_idx].size / upem
+    let spacing = e.styles[st_idx].spacing
+    // The room is the run's own, so a run at the start of a line keeps it. An item ends where its run ends.
+    let before: f32 = if a == r.start && !e.cp_lead.is_empty() { e.cp_lead[a.to_u64()] } else { 0.0 }
+    let after: f32 = if b == r.end && !e.cp_room.is_empty() { e.cp_room[b.to_u64() - 1] } else { 0.0 }
+    let (left, right) = if dir == HB_DIR_RTL { (after, before) } else { (before, after) }
+    let prev_cluster = NO_CLUSTER
+    for i in 0u64..copied {
+        let g = e.shape_glyphs_scratch[i]
+        let adv = g.x_advance.to_f32() * k
+        if spacing != 0.0 && g.cluster != prev_cluster {
+            adv += spacing
+        }
+        let lead = if i == 0 { left } else { 0.0 }
+        let room = lead + (if i + 1 == copied { right } else { 0.0 })
+        adv += room
+        prev_cluster = g.cluster
+        let is_tab = g.cluster.to_u64() < e.cps.len() && e.cps[g.cluster.to_u64()] == 0x09
+        if is_tab { adv = 0.0 }
+        let gid = if is_tab { space_gid ?? g.id } else { g.id }
+        if emoji is .Some(fit) {
+            let to_px = e.styles[st_idx].size / points
+            let wide = g.x_advance != 0
+            out.push(SGlyph {
+                id: gid,
+                cluster: g.cluster,
+                adv: if wide { fit.advance * to_px + spacing + room } else { room },
+                xoff: fit.dx * to_px + lead,
+                yoff: fit.dy * to_px,
+                unsafe_to_break: (g.flags & HB_GLYPH_FLAG_UNSAFE_TO_BREAK) != 0,
+            })
+            continue
+        }
+        out.push(SGlyph {
+            id: gid,
+            cluster: g.cluster,
+            adv,
+            xoff: g.x_offset.to_f32() * k + lead,
+            yoff: g.y_offset.to_f32() * k,
+            unsafe_to_break: (g.flags & HB_GLYPH_FLAG_UNSAFE_TO_BREAK) != 0,
+        })
+    }
+}
+
+pub fn PortableEngine.shape_runs(mut e: PortableEngine) needs { HbC } fails { EngineError } {
+    let n = e.cps.len()
+    e.sg = Vec.with_capacity(n)
+    e.cp_adv.clear()
+    e.cp_unsafe = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        e.cp_adv.push(0.0)
+        e.cp_unsafe.push(1u8)
+    }
+    let tmp = std.mem.take(mut e.line_sg)
+    let mono = true
+    for ri in 0u64..e.runs.len() {
+        let r = e.runs[ri]
+        if r.start.to_u64() < n { e.cp_unsafe[r.start.to_u64()] = 0u8 }
+        let g0 = e.sg.len().to_u32()
+        tmp.clear()
+        let sr = try { e.shape_range(r, r.start, r.end, mut tmp)?; true } catch { err => { e.line_sg = move tmp; fail err } }
+        let _ = sr
+        let rtl_run = (r.level & 1u8) == 1u8
+        let prev_c: u32 = 0u32
+        let have_c = false
+        for k in 0u64..tmp.len() {
+            let g = tmp[k]
+            e.sg.push(g)
+            e.cp_adv[g.cluster.to_u64()] += g.adv
+            if have_c {
+                if rtl_run {
+                    if g.cluster > prev_c { mono = false }
+                } else {
+                    if g.cluster < prev_c { mono = false }
+                }
+            }
+            prev_c = g.cluster
+            have_c = true
+        }
+        // Reverse walk preserves first-glyph semantics matching a forward cluster scan.
+        let rk = tmp.len()
+        while rk > 0u64 {
+            rk -= 1u64
+            let g = tmp[rk]
+            if g.cluster != r.start && g.cluster.to_u64() < n {
+                e.cp_unsafe[g.cluster.to_u64()] = if g.unsafe_to_break { 1u8 } else { 0u8 }
+            }
+        }
+        let g1 = e.sg.len().to_u32()
+        e.runs[ri] = ItemRun { g0, g1, ..r }
+    }
+    e.line_sg = move tmp
+    e.runs_monotone = mono
+}
+
+pub fn PortableEngine.analyze(mut e: PortableEngine, s: str, font: Font, opts: ShapeOpts) needs { HbC } fails { EngineError } {
+    e.sync_provider()
+    let key = std.mem.take(mut e.key_scratch)
+    key.clear()
+    append_analysis_key(font, mut key)
+    append_runs_key(opts, mut key)
+    append_para_key(opts, mut key)
+    if e.an_valid && bytes_eq(e.an_key.view_of(), key.view_of()) && e.an_text == s {
+        e.key_scratch = move key
+        return
+    }
+    e.result_valid = false
+    if e.take_up(s, key.view_of()) {
+        e.key_scratch = move key
+        return
+    }
+    e.an_valid = false
+    std.mem.swap(mut e.an_key, mut key)
+    e.key_scratch = move key
+    e.an_text = s.clone()
+    e.analyses += 1
+    e.decode_text(s)?
+    e.resolve_styles(font, opts)?
+    e.directions(s, opts.paragraph.direction)
+    let n = e.cps.len()
+    e.lb = Vec.with_capacity(n + 1u64)
+    for _i in 0u64..(n + 1) { e.lb.push(.None) }
+    uax14_breaks(e.cps.view_of(), mut e.lb.items.slice_mut(0, n + 1))
+    if std.mem.replace(mut e.thai, .None) is .Some(th) {
+        e.thai_breaks.clear()
+        th.collect_breaks(e.cps.view_of(), mut e.thai_breaks)
+        e.thai = .Some(move th)
+        for i in 0u64..e.thai_breaks.len() {
+            let bi = e.thai_breaks[i]
+            if e.lb[bi] == .None { e.lb[bi] = .Allowed }
+        }
+    }
+    uax14_tailor(e.cps.view_of(), e.gstart.view_of(), mut e.lb.items.slice_mut(0, n + 1), opts.paragraph.word_break, opts.paragraph.break_spaces)
+    e.tabs.clear()
+    for i in 0u64..n {
+        if e.cps[i] == 0x09 { e.tabs.push(i.to_u32()) }
+    }
+    e.choose_faces()?
+    e.itemize()
+    e.shape_runs()?
+    e.cp_x = Vec.with_capacity(n + 1u64)
+    e.cp_x.push(0.0)
+    for i in 0u64..n {
+        let prev = e.cp_x[i]
+        e.cp_x.push(prev + e.cp_adv[i])
+    }
+    e.para = opts.paragraph
+    e.an_ends = LineEnds.of_greedy(e)
+    e.an_valid = true
+}
+
+pub fn PortableEngine.shape_token(mut e: PortableEngine, font: Font, rtl: bool) -> (u8, f32) needs { HbC } fails { EngineError } {
+    e.token.clear()
+    let slot: u8 = 0
+    let found = false
+    let nfaces = e.styles[0].faces.len()
+    for k in 0u64..nfaces {
+        let fid = e.styles[0].faces[k]
+        let ok = try { e.ensure_face(fid)?; true } catch { EngineError.BadFont => false, _ => ? }
+        if !ok { continue }
+        let .Some(f) = e.faces.remove(fid) else { fail .BadFont }
+        let has = f.glyph(ELLIPSIS_CP).is_some()
+        e.faces.insert(fid, move f)
+        if has {
+            slot = k.to_u8()
+            found = true
+            break
+        }
+    }
+    let cps: Vec<u32> = if found { [ELLIPSIS_CP] } else { [0x2E, 0x2E, 0x2E] }
+    let fid = e.styles[0].faces[slot.to_u64()]
+    e.ensure_face(fid)?
+    let upem: f32 = if e.faces.get_view(fid) is .Some(fv) { fv.upem } else { 1000.0 }
+    let hf = e.style_hb_font(0, slot)?
+    let dir: u32 = if rtl { HB_DIR_RTL } else { HB_DIR_LTR }
+    let empty_feats: [HbFeature; 0] = []
+    let glen: u32 = 0
+    let st = HbC.shape_codepoints(
+        hf,
+        e.hb_buf_h,
+        cps.view_of(),
+        0,
+        cps.len().to_u32(),
+        dir,
+        hb_tag4([0x5A, 0x79, 0x79, 0x79]), // "Zyyy"
+        HB_CLUSTER_MONOTONE_GRAPHEMES,
+        0,
+        empty_feats[0..0],
+        mut glen,
+    )
+    if st != HB_OK { fail .OutOfMemory }
+    let gn = glen.to_u64()
+    e.shape_glyphs_scratch.clear()
+    for _i in 0u64..gn { e.shape_glyphs_scratch.push(HbShapedGlyph.default()) }
+    let copied = if gn > 0 { HbC.buffer_copy_glyphs(e.hb_buf_h, 0, mut e.shape_glyphs_scratch.items.slice_mut(0, gn)).to_u64() } else { 0 }
+    let k = font.size / upem
+    let w: f32 = 0.0
+    for i in 0u64..copied {
+        let g = e.shape_glyphs_scratch[i]
+        let adv = g.x_advance.to_f32() * k
+        e.token.push(SGlyph {
+            id: g.id,
+            cluster: NO_CLUSTER,
+            adv,
+            xoff: g.x_offset.to_f32() * k,
+            yoff: g.y_offset.to_f32() * k,
+            unsafe_to_break: false,
+        })
+        w += adv
+    }
+    (slot, w)
+}

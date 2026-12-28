@@ -1,0 +1,436 @@
+// Pure Blood PTY wrapper and linear PtyPool over pkg/pty (replaces pty.zig; POSIX + Windows ConPTY).
+// Isolating structural linearity of `pty.Pty` inside `PtyPool` keeps `IoSession`, `TerminalEntry`,
+// `Registry`, `OrphanTable`, and `View` 100% non-linear.
+namespace zrowui_terminal
+
+@derive(Copy, Eq, Show)
+pub struct PtySize {
+    pub cols: u32
+    pub rows: u32
+    pub width_px: u32
+    pub height_px: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExitRecord {
+    pub code: u32
+    pub signal: u32
+    pub unknown: bool
+}
+
+pub fn ExitRecord.from_status(s: pty.ExitStatus) -> ExitRecord {
+    match s {
+        .Exited(c) => ExitRecord { code: c, signal: 0u32, unknown: false },
+        .Signaled(sig) => ExitRecord { code: 0u32, signal: sig, unknown: false },
+        .Unknown => ExitRecord { code: 0u32, signal: 0u32, unknown: true },
+    }
+}
+
+pub struct LaunchSpec {
+    pub program: str
+    pub args: Vec<str>
+    pub cwd: str
+    pub env_overlay: Vec<(str, str)>
+}
+
+fn contains_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+fn split_env_pair(entry: str) -> Option<(str, str)> {
+    let eq = entry.find("=") catch {
+        NotFound => { return .None }
+    }
+    if eq == 0u64 {
+        return .None
+    }
+    let key = entry[0u64..eq].clone()
+    let val = entry[eq + 1u64..entry.len()].clone()
+    .Some((key, val))
+}
+
+pub fn default_shell_for_os(is_windows: bool, comspec: Option<str>) -> str {
+    if is_windows {
+        if comspec is .Some(val) {
+            let trimmed = val.trim()
+            if trimmed.len() > 0u64 {
+                return trimmed
+            }
+        }
+        return "powershell.exe"
+    }
+    "/bin/sh"
+}
+
+pub fn default_shell_for_target() -> str {
+    if std.os.target() is .Windows {
+        "powershell.exe"
+    } else {
+        "/bin/sh"
+    }
+}
+
+pub fn resolve_default_shell() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        let cs = std.sys.Env.var_non_empty("COMSPEC")
+        default_shell_for_os(true, cs)
+    } else {
+        "/bin/sh"
+    }
+}
+
+pub fn prepare_launch(
+    command: str,
+    args: [str],
+    cwd: str,
+    env_entries: [str],
+    default_shell: str,
+) -> LaunchSpec fails { TermError } {
+    let prog = if command.len() == 0u64 {
+        if default_shell.len() == 0u64 { default_shell_for_target() } else { default_shell }
+    } else {
+        command
+    }
+    if contains_nul(prog) || contains_nul(cwd) {
+        fail .Invalid
+    }
+    let out_args: Vec<str> = Vec.with_capacity(args.len())
+    for i in 0u64..args.len() {
+        if contains_nul(args[i]) {
+            fail .Invalid
+        }
+        out_args.push(args[i].clone())
+    }
+    let overlay: Vec<(str, str)> = Vec.with_capacity(env_entries.len() + 2u64)
+    overlay.push(("TERM", "xterm-256color"))
+    overlay.push(("COLORTERM", "truecolor"))
+    for i in 0u64..env_entries.len() {
+        if contains_nul(env_entries[i]) {
+            fail .Invalid
+        }
+        let .Some((k, v)) = split_env_pair(env_entries[i]) else {
+            fail .Invalid
+        }
+        overlay.push((k, v))
+    }
+    LaunchSpec {
+        program: prog.clone(),
+        args: move out_args,
+        cwd: cwd.clone(),
+        env_overlay: move overlay,
+    }
+}
+
+pub fn posix_signal_to_pty(sig: u32) -> pty.Signal fails { TermError } {
+    if sig == 0u32 || sig > MAX_SIGNAL {
+        fail .Invalid
+    }
+    match sig {
+        1u32 => .Hangup,
+        2u32 => .Interrupt,
+        3u32 => .Quit,
+        9u32 => .Kill,
+        15u32 => .Terminate,
+        _ => .Terminate,
+    }
+}
+
+pub fn win_size_of(size: PtySize) -> pty.WinSize {
+    let cols = if size.cols > 65535u32 { 65535u16 } else { size.cols.to_u16() }
+    let rows = if size.rows > 65535u32 { 65535u16 } else { size.rows.to_u16() }
+    let xp = if size.width_px > 65535u32 { 65535u16 } else { size.width_px.to_u16() }
+    let yp = if size.height_px > 65535u32 { 65535u16 } else { size.height_px.to_u16() }
+    pty.WinSize { rows: rows, cols: cols, xpixel: xp, ypixel: yp }
+}
+
+pub fn spawn_pty(launch: LaunchSpec, size: PtySize) -> pty.Pty needs { pty.PtySys } fails { TermError } {
+    let opts = pty.SpawnOptions {
+        cwd: launch.cwd.clone(),
+        env: .Overlay { set: launch.env_overlay.clone() },
+        size: win_size_of(size),
+        raw_win_args: .None,
+    }
+    pty.Pty.spawn(launch.program, launch.args.view_of(), opts) catch {
+        std.sys.IoError { .. } => { fail .Internal }
+    }
+}
+
+@derive(Copy)
+pub enum PtyReadOutcome {
+    Data(u64),
+    Again,
+    Eof,
+    Failed,
+}
+
+pub fn pty_read_within(mut p: pty.Pty, mut into: std.bytes.Bytes, timeout_ms: i64) -> PtyReadOutcome needs { pty.PtySys, std.os.Libc } {
+    if p.is_eof() {
+        return .Eof
+    }
+    let res: std.Result<u64, std.sys.IoKind> = try {
+        let n = p.read_within(mut into, std.time.millis(timeout_ms))?
+        std.Result.Ok(n)
+    } catch {
+        std.sys.IoError { kind, .. } => std.Result.Err(kind),
+    }
+    match res {
+        .Ok(n) => if n == 0u64 { .Eof } else { .Data(n) },
+        .Err(.TimedOut) => .Again,
+        .Err(.WouldBlock) => .Again,
+        .Err(_) => .Failed,
+    }
+}
+
+pub fn pty_read_nonblock(mut p: pty.Pty, mut into: std.bytes.Bytes) -> PtyReadOutcome needs { pty.PtySys, std.os.Libc } {
+    pty_read_within(mut p, mut into, 0i64)
+}
+
+@derive(Copy)
+pub enum PtyWriteOutcome {
+    Wrote(u64),
+    Again,
+    Failed,
+}
+
+fn ensure_fd_nonblock(raw_fd: i32) needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm || raw_fd < 0i32 {
+        return
+    }
+    if (try std.os.Libc.fcntl(raw_fd, std.os.F_GETFL, 0i32)) is .Ok(fl) {
+        if (fl & std.os.O_NONBLOCK) == 0i32 {
+            let _ = try std.os.Libc.fcntl(raw_fd, std.os.F_SETFL, fl | std.os.O_NONBLOCK)
+        }
+    }
+}
+
+pub fn pty_write_nonblock(mut p: pty.Pty, bytes: [u8]) -> PtyWriteOutcome needs { pty.PtySys, std.os.Libc } {
+    if bytes.len() == 0u64 {
+        return .Wrote(0u64)
+    }
+    if p.wait_handle().as_raw_fd() is .Some(raw_fd) {
+        ensure_fd_nonblock(raw_fd)
+    }
+    let res: std.Result<u64, std.sys.IoKind> = try {
+        let n = p.write_some(bytes)?
+        std.Result.Ok(n)
+    } catch {
+        std.sys.IoError { kind, .. } => std.Result.Err(kind),
+    }
+    match res {
+        .Ok(n) => .Wrote(n),
+        .Err(.WouldBlock) => .Again,
+        .Err(.TimedOut) => .Again,
+        .Err(_) => .Failed,
+    }
+}
+
+/// Linear pool owning up to `MAX_TERMINALS` live `pty.Pty` handles keyed by nonzero `u32` IDs.
+pub struct PtyPool {
+    pub ids: Vec<u32>
+    pub next_id: u32
+    priv handles: Vec<pty.Pty>
+    priv tmp_ids: Vec<u32>
+    priv tmp_h: Vec<pty.Pty>
+}
+
+pub fn PtyPool.new() -> PtyPool {
+    PtyPool {
+        ids: [],
+        next_id: 1u32,
+        handles: Vec.new_linear<pty.Pty>(),
+        tmp_ids: [],
+        tmp_h: Vec.new_linear<pty.Pty>(),
+    }
+}
+
+pub fn PtyPool.insert(mut pool: PtyPool, move p: pty.Pty) -> (u32, u32, i32) {
+    let id = pool.next_id
+    pool.next_id = if id == std.u32.MAX { 1u32 } else { id + 1u32 }
+    let pid = pty.ProcessId.raw(p.process_id())
+    let raw_fd = p.wait_handle().as_raw_fd() ?? -1i32
+    pool.ids.push(id)
+    pool.handles.push_linear(move p)
+    (id, pid, raw_fd)
+}
+
+fn PtyPool.index_of(pool: PtyPool, pty_id: u32) -> Option<u64> {
+    if pty_id == 0u32 {
+        return .None
+    }
+    for i in 0u64..pool.ids.len() {
+        if pool.ids[i] == pty_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn PtyPool.take_at(mut pool: PtyPool, idx: u64) -> Option<pty.Pty> needs { pty.PtySys, std.os.Libc } {
+    let n = pool.handles.len_linear()
+    if idx >= n {
+        return .None
+    }
+    if idx == n - 1u64 {
+        let _target_id = pool.ids.pop() catch { NotFound => 0u32 }
+        return try {
+            .Some(pool.handles.pop_linear()?)
+        } catch {
+            NotFound => .None,
+        }
+    }
+    pool.tmp_ids.clear()
+    let tail_count = n - idx - 1u64
+    for _ in 0u64..tail_count {
+        let tid = pool.ids.pop() catch { NotFound => 0u32 }
+        let th = pool.handles.pop_linear() catch { NotFound => { break } }
+        pool.tmp_ids.push(tid)
+        pool.tmp_h.push_linear(move th)
+    }
+    let _target_id = pool.ids.pop() catch { NotFound => 0u32 }
+    let target_opt: Option<pty.Pty> = try {
+        .Some(pool.handles.pop_linear()?)
+    } catch {
+        NotFound => .None,
+    }
+    while !pool.tmp_h.is_empty_linear() {
+        let tid = pool.tmp_ids.pop() catch { NotFound => 0u32 }
+        let th = pool.tmp_h.pop_linear() catch { NotFound => { break } }
+        pool.ids.push(tid)
+        pool.handles.push_linear(move th)
+    }
+    pool.tmp_ids.clear()
+    target_opt
+}
+
+pub fn PtyPool.read_within(mut pool: PtyPool, pty_id: u32, mut into: std.bytes.Bytes, timeout_ms: i64) -> PtyReadOutcome needs { pty.PtySys, std.os.Libc } {
+    let .Some(idx) = pool.index_of(pty_id) else {
+        return .Eof
+    }
+    let .Some(p) = pool.take_at(idx) else {
+        return .Eof
+    }
+    let out = pty_read_within(mut p, mut into, timeout_ms)
+    pool.ids.push(pty_id)
+    pool.handles.push_linear(move p)
+    out
+}
+
+pub fn PtyPool.read_nonblock(mut pool: PtyPool, pty_id: u32, mut into: std.bytes.Bytes) -> PtyReadOutcome needs { pty.PtySys, std.os.Libc } {
+    pool.read_within(pty_id, mut into, 0i64)
+}
+
+pub fn PtyPool.write_nonblock(mut pool: PtyPool, pty_id: u32, bytes: [u8]) -> PtyWriteOutcome needs { pty.PtySys, std.os.Libc } {
+    let .Some(idx) = pool.index_of(pty_id) else {
+        return .Failed
+    }
+    let .Some(p) = pool.take_at(idx) else {
+        return .Failed
+    }
+    let out = pty_write_nonblock(mut p, bytes)
+    pool.ids.push(pty_id)
+    pool.handles.push_linear(move p)
+    out
+}
+
+pub fn PtyPool.resize(mut pool: PtyPool, pty_id: u32, size: PtySize) needs { pty.PtySys, std.os.Libc } fails { TermError } {
+    let .Some(idx) = pool.index_of(pty_id) else {
+        return
+    }
+    let .Some(p) = pool.take_at(idx) else {
+        return
+    }
+    let ok = try {
+        p.resize(win_size_of(size))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    pool.ids.push(pty_id)
+    pool.handles.push_linear(move p)
+    if !ok {
+        fail .Internal
+    }
+}
+
+pub fn PtyPool.signal(mut pool: PtyPool, pty_id: u32, sig: pty.Signal) needs { pty.PtySys, std.os.Libc } fails { TermError } {
+    let .Some(idx) = pool.index_of(pty_id) else {
+        fail .Stale
+    }
+    let .Some(p) = pool.take_at(idx) else {
+        fail .Stale
+    }
+    let ok = try {
+        p.signal(sig)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    pool.ids.push(pty_id)
+    pool.handles.push_linear(move p)
+    if !ok {
+        fail .Stale
+    }
+}
+
+pub fn PtyPool.try_reap(mut pool: PtyPool, pty_id: u32) -> Option<ExitRecord> needs { pty.PtySys, std.os.Libc } {
+    let .Some(idx) = pool.index_of(pty_id) else {
+        return .None
+    }
+    let .Some(p) = pool.take_at(idx) else {
+        return .None
+    }
+    let st_opt = p.try_wait()
+    pool.ids.push(pty_id)
+    pool.handles.push_linear(move p)
+    match st_opt {
+        .Some(st) => .Some(ExitRecord.from_status(st)),
+        .None => .None,
+    }
+}
+
+pub fn PtyPool.is_password_prompt(mut pool: PtyPool, pty_id: u32) -> bool needs { pty.PtySys, std.os.Libc } {
+    let .Some(idx) = pool.index_of(pty_id) else {
+        return false
+    }
+    let .Some(p) = pool.take_at(idx) else {
+        return false
+    }
+    let sec = p.line_mode().is_password_prompt()
+    pool.ids.push(pty_id)
+    pool.handles.push_linear(move p)
+    sec
+}
+
+pub fn PtyPool.kill_and_close(mut pool: PtyPool, pty_id: u32) -> Option<ExitRecord> needs { pty.PtySys, std.os.Libc } {
+    let .Some(idx) = pool.index_of(pty_id) else {
+        return .None
+    }
+    let .Some(p) = pool.take_at(idx) else {
+        return .None
+    }
+    let st = pty.Pty.kill_and_close(move p)
+    .Some(ExitRecord.from_status(st))
+}
+
+pub fn PtyPool.close_all(mut pool: PtyPool) needs { pty.PtySys, std.os.Libc } {
+    while !pool.handles.is_empty_linear() {
+        let _ = pool.ids.pop() catch { NotFound => 0u32 }
+        let p = pool.handles.pop_linear() catch { NotFound => { break } }
+        let _ = pty.Pty.kill_and_close(move p)
+    }
+}
+
+pub fn PtyPool.destroy(move pool: PtyPool) needs { pty.PtySys, std.os.Libc } {
+    let PtyPool { handles, tmp_h, .. } = move pool
+    for p in move tmp_h {
+        let _ = pty.Pty.kill_and_close(move p)
+    }
+    for p in move handles {
+        let _ = pty.Pty.kill_and_close(move p)
+    }
+}

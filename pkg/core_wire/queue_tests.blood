@@ -1,0 +1,222 @@
+namespace zrowui_core_wire
+
+struct TestTxApplier {
+    now: u64
+    step_ns: u64
+    applied: Vec<u64>
+    reject_seq: Option<u64>
+    cleanup_block_seq: Option<u64>
+    ack_wakes: u32
+}
+
+fn TestTxApplier.new(step_ns: u64) -> TestTxApplier {
+    TestTxApplier {
+        now: 1000u64,
+        step_ns: step_ns,
+        applied: [],
+        reject_seq: .None,
+        cleanup_block_seq: .None,
+        ack_wakes: 0u32,
+    }
+}
+
+impl TxApplier for TestTxApplier {
+    fn apply_tx(mut a: TestTxApplier, seq: u64, _words: [u32], _payload: [u8]) -> TxApplyOutcome {
+        a.now += a.step_ns
+        if a.cleanup_block_seq is .Some(bs) {
+            if seq == bs {
+                a.cleanup_block_seq = .None
+                return .CleanupBlocked
+            }
+        }
+        if a.reject_seq is .Some(rs) {
+            if seq == rs {
+                return .Rejected { status: STATUS_BAD_PROP, failed_item: 2u32 }
+            }
+        }
+        a.applied.push(seq)
+        .Ok
+    }
+
+    fn now_ns(a: TestTxApplier) -> u64 {
+        a.now
+    }
+
+    fn on_ack_wake(mut a: TestTxApplier) {
+        a.ack_wakes += 1u32
+    }
+}
+
+fn make_create_words(index: u32, generation: u32) -> Vec<u32> {
+    [
+        ABI_HASH, 1u32, 0u32, 0u32,
+        WireOp.Create.to_u32(), index, generation, 0u32, 0u32, 0u32, 0u32, 7u32,
+    ]
+}
+
+test "Queue: FIFO order, bad header untouched, ack ring wrap, poll_acks" {
+    let q = Queue.new()
+    defer q.close()
+    let bad = make_create_words(0u32, 1u32)
+    bad[0] = 0xdeadbeefu32
+    let empty: Vec<u8> = []
+    let rej = match (try q.submit_simple(bad.view_of(), empty.view_of())) { .Err(e) => match e { .Version => true, _ => false }, .Ok(_) => false }
+    assert rej
+    assert q.issued_seq() == 0u64 && q.applied_seq() == 0u64 && q.stats().queued == 0u32
+
+    // Wrap the 256-slot ack ring cleanly across 300 transactions.
+    let ap = TestTxApplier.new(10u64)
+    let acks: Vec<Ack> = []
+    for i in 0u32..300u32 {
+        let w = make_create_words(i, 1u32)
+        let seq = q.submit_simple(w.view_of(), empty.view_of())?
+        assert seq == (i + 1u32).to_u64()
+        assert q.take_wake()
+        assert q.drain(mut ap, 4u32) == 1u32
+        acks.clear()
+        assert q.poll_acks(mut acks, 4u64) == 1u32
+        assert acks[0].seq() == seq && acks[0].status == STATUS_OK.raw
+        assert q.applied_seq() == seq
+        assert q.apply_state().seq == seq
+    }
+    assert ap.applied.len() == 300u64
+    assert ap.ack_wakes == 300u32
+}
+
+test "Queue: cap 256 txns, byte cap, shutdown drains existing" {
+    let q = Queue.new()
+    defer q.close()
+    let empty: Vec<u8> = []
+    for i in 0u32..QUEUE_MAX_TXNS {
+        let w = make_create_words(i, 1u32)
+        let _ = q.submit_simple(w.view_of(), empty.view_of())?
+    }
+    let w_extra = make_create_words(999u32, 1u32)
+    let full = match (try q.submit_simple(w_extra.view_of(), empty.view_of())) { .Err(e) => match e { .QueueFull => true, _ => false }, .Ok(_) => false }
+    assert full
+    assert q.stats().queued == QUEUE_MAX_TXNS && q.stats().inflight == QUEUE_MAX_TXNS
+
+    // Shutdown blocks new submits while existing remain drainable.
+    q.shutdown()
+    let sd = match (try q.submit_simple(w_extra.view_of(), empty.view_of())) { .Err(e) => match e { .Shutdown => true, _ => false }, .Ok(_) => false }
+    assert sd
+    assert q.stats().closed == 1u32
+    let ap = TestTxApplier.new(10u64)
+    assert q.drain(mut ap, 300u32) == QUEUE_MAX_TXNS
+    // Unpolled acks still hold inflight slots.
+    assert q.stats().queued == 0u32 && q.stats().inflight == QUEUE_MAX_TXNS
+    let acks: Vec<Ack> = []
+    assert q.poll_acks(mut acks, 300u64) == QUEUE_MAX_TXNS
+    assert q.stats().inflight == 0u32
+
+    // Byte cap (16 MiB) refuses oversized aggregate queue.
+    let q2 = Queue.new()
+    defer q2.close()
+    let p_len = MAX_PAYLOAD.to_u64() // 4 MiB
+    let payload: Vec<u8> = Vec.with_capacity(p_len)
+    for _i in 0u64..p_len { payload.push(0x41u8) }
+    let w4: Vec<u32> = [ABI_HASH, 0u32, MAX_PAYLOAD, 0u32]
+    // Each tx is 16B header + 4 MiB payload -> 3 fit, 4th exceeds 16 MiB.
+    let _ = q2.submit_simple(w4.view_of(), payload.view_of())?
+    let _ = q2.submit_simple(w4.view_of(), payload.view_of())?
+    let _ = q2.submit_simple(w4.view_of(), payload.view_of())?
+    let over = match (try q2.submit_simple(w4.view_of(), payload.view_of())) { .Err(e) => match e { .QueueFull => true, _ => false }, .Ok(_) => false }
+    assert over
+}
+
+test "Queue: fail-stop skipped_after_reject and cleanup_blocked preserves head" {
+    let q = Queue.new()
+    defer q.close()
+    let empty: Vec<u8> = []
+    for i in 0u32..4u32 {
+        let w = make_create_words(i, 1u32)
+        let _ = q.submit_simple(w.view_of(), empty.view_of())?
+    }
+    let ap = TestTxApplier.new(5u64)
+    ap.cleanup_block_seq = .Some(1u64)
+    let r1 = q.drain_budgeted(mut ap, 10u32, 1000u64)
+    assert r1.processed == 0u32 && r1.remaining && q.cleanup_blocked() && !q.fail_stopped()
+    assert ap.ack_wakes == 0u32
+
+    // Reject seq 2 -> seq 3 and 4 become SKIPPED_AFTER_REJECT.
+    ap.reject_seq = .Some(2u64)
+    let r2 = q.drain_budgeted(mut ap, 10u32, 1000u64)
+    assert r2.processed == 4u32 && !r2.remaining && q.fail_stopped() && !q.cleanup_blocked()
+    assert ap.ack_wakes == 1u32
+    let acks: Vec<Ack> = []
+    assert q.poll_acks(mut acks, 8u64) == 4u32
+    assert acks[0].seq() == 1u64 && acks[0].status == STATUS_OK.raw
+    assert acks[1].seq() == 2u64 && acks[1].status == STATUS_BAD_PROP.raw && acks[1].failed_item == 2u32
+    assert acks[2].seq() == 3u64 && acks[2].status == STATUS_SKIPPED_AFTER_REJECT.raw
+    assert acks[3].seq() == 4u64 && acks[3].status == STATUS_SKIPPED_AFTER_REJECT.raw
+    assert q.applied_seq() == 4u64
+    // tree_applied_seq stops at rejected seq 2 (skips do not advance it).
+    assert q.apply_state().seq == 2u64
+}
+
+test "Queue: drain_budgeted min-1-txn guarantee, budget exhaustion, overruns, submit_bytes, metrics_of" {
+    let q = Queue.new()
+    defer q.close()
+    let empty: Vec<u8> = []
+    for i in 0u32..5u32 {
+        let w = make_create_words(i, 1u32)
+        let _ = q.submit_simple(w.view_of(), empty.view_of())?
+    }
+    let ap = TestTxApplier.new(50u64)
+    // Budget 0 still processes exactly 1 complete transaction.
+    let r0 = q.drain_budgeted(mut ap, 10u32, 0u64)
+    assert r0.processed == 1u32 && r0.remaining && r0.budget_exhausted && r0.overruns == 1u32
+    assert r0.max_transaction_ns == 50u64
+    // Budget 99 allows 2 txns of 50ns each (stops after 2nd hits elapsed >= 99).
+    let r1 = q.drain_budgeted(mut ap, 10u32, 99u64)
+    assert r1.processed == 2u32 && r1.remaining && r1.budget_exhausted && r1.overruns == 0u32
+    // Drain rest.
+    let r2 = q.drain_budgeted(mut ap, 10u32, 500u64)
+    assert r2.processed == 2u32 && !r2.remaining && !r2.budget_exhausted
+
+    // submit_bytes round-trip + metrics_of.
+    let buf = std.bytes.Bytes.new()
+    encode_tx_header(mut buf, 1u32, 0u32, 9u32)
+    encode_tx_record(mut buf, TxRecord { op_raw: WireOp.Create.to_u32(), a: Handle.new(7u32, 1u32), b_lo: 0u32, b_hi: 0u32, c_lo: 0u32, c_hi: 0u32, arg: 3u32 })
+    let seq_b = q.submit_bytes(buf.view_of(), 100u64, 0u32)?
+    assert seq_b == 6u64
+    assert q.drain(mut ap, 4u32) == 1u32
+    let snap = StallSnapshot { active: true, stalled_now: false, last_idle_age_ms: 1u32, longest_busy_ms: 2u32, stage: 1u8, stalls: 0u32, threshold_ms: 1000u32, stale_windows: 0u32, stale_episodes: 0u32 }
+    let scratch: Vec<u32> = Vec.with_capacity(16u64)
+    let cm = q.metrics_of(ap.now + 1000u64, 1_000_000u64, 1000u32, snap, mut scratch)
+    assert cm.txns_total == 6u32 && cm.main_loop_flags == MAIN_LOOP_ACTIVE && cm.main_loop_stage == 1u32
+}
+
+test "Queue: concurrent multi-threaded producers via Queue.from_handles" {
+    let (seq_h, inner_h) = Queue.into_handles(Queue.new())
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let t1 = fork {
+                let q1 = Queue.from_handles(seq_h.share(), inner_h.share())
+                defer q1.close()
+                let empty: Vec<u8> = []
+                for i in 0u32..32u32 {
+                    let w = make_create_words(i, 1u32)
+                    let _ = q1.submit_simple(w.view_of(), empty.view_of()) catch { _ => 0u64 }
+                }
+            }
+            let t2 = fork {
+                let q2 = Queue.from_handles(seq_h.share(), inner_h.share())
+                defer q2.close()
+                let empty: Vec<u8> = []
+                for i in 32u32..64u32 {
+                    let w = make_create_words(i, 1u32)
+                    let _ = q2.submit_simple(w.view_of(), empty.view_of()) catch { _ => 0u64 }
+                }
+            }
+            let _ = std.tasks.Task.join_ok(move t1)
+            let _ = std.tasks.Task.join_ok(move t2)
+        }
+    }
+    let q = Queue.from_handles(move seq_h, move inner_h)
+    defer q.close()
+    let ap = TestTxApplier.new(1u64)
+    assert q.stats().queued == 64u32
+    assert q.drain(mut ap, 100u32) == 64u32
+    assert q.applied_seq() == 64u64
+}

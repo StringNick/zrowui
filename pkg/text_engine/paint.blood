@@ -1,0 +1,1321 @@
+// COLRv0/v1 + CBDT/sbix color glyph evaluator over flat HarfBuzz command buffers (no re-entrant callbacks).
+namespace zrowui_text_engine
+
+pub const PAINT_FOREGROUND: u32 = (255u32 << 24) | (255u32 << 16) | (255u32 << 8) | 255u32
+pub const PAINT_MAX_GROUP_DEPTH: u32 = 16
+pub const PAINT_MAX_LIVE_BYTES: u64 = 128 * 1024 * 1024
+pub const PAINT_MAX_PIXEL_WORK: u64 = 1u64 << 29
+pub const PAINT_MAX_SEGMENTS: u32 = 1u32 << 20
+pub const PAINT_MAX_CMDS: u32 = 1u32 << 16
+pub const PAINT_MAX_STOPS_TOTAL: u32 = 1u32 << 16
+pub const PAINT_MAX_STOPS_PER_GRAD: u32 = 4096
+
+pub const STRIKE_MAX_SIDE: u32 = 1024
+pub const STRIKE_MAX_DECODED_BYTES: u64 = 16 * 1024 * 1024
+priv const STRIKE_CACHE_MAX_ENTRIES: u64 = 32
+priv const STRIKE_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024
+
+priv struct StrikeCacheEntry {
+    hash: u64
+    used: u64
+    raw: Vec<u8>
+    w: u32
+    h: u32
+    pixels: Vec<u8>
+}
+
+@overflow(wrap)
+priv fn hash_strike_bytes(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64 ^ bytes.len()
+    let n = bytes.len()
+    // Sample head, stride, and tail for O(1)-ish fast prefilter; exact bytes_eq confirms every hit.
+    let step = if n > 64u64 { n / 32u64 } else { 1u64 }
+    let i = 0u64
+    while i < n {
+        h = (h ^ bytes[i].to_u64()) * 0x100000001b3u64
+        i += step
+    }
+    if n > 0u64 {
+        h = (h ^ bytes[n - 1u64].to_u64()) * 0x100000001b3u64
+    }
+    h = (h ^ (h >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    h ^ (h >> 31u64)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PaintError {
+    OutOfMemory
+    Unsupported
+}
+
+/// x' = a x + c y + e, y' = b x + d y + f
+@derive(Copy, Eq)
+pub struct Affine {
+    pub a: f32
+    pub b: f32
+    pub c: f32
+    pub d: f32
+    pub e: f32
+    pub f: f32
+}
+
+pub fn Affine.apply(m: Affine, x: f32, y: f32) -> (f32, f32) {
+    (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f)
+}
+
+/// `m` after `t` (first t, then m).
+pub fn Affine.mul(m: Affine, t: Affine) -> Affine {
+    Affine {
+        a: m.a * t.a + m.c * t.b,
+        b: m.b * t.a + m.d * t.b,
+        c: m.a * t.c + m.c * t.d,
+        d: m.b * t.c + m.d * t.d,
+        e: m.a * t.e + m.c * t.f + m.e,
+        f: m.b * t.e + m.d * t.f + m.f,
+    }
+}
+
+pub fn Affine.invert(m: Affine) -> Option<Affine> {
+    let det = m.a * m.d - m.b * m.c
+    if !(det.abs() > 1e-12) || !det.is_finite() {
+        return .None
+    }
+    let id = 1.0 / det
+    .Some(Affine {
+        a: m.d * id,
+        b: -m.b * id,
+        c: -m.c * id,
+        d: m.a * id,
+        e: (m.c * m.f - m.d * m.e) * id,
+        f: (m.b * m.e - m.a * m.f) * id,
+    })
+}
+
+@derive(Copy, Eq, Default)
+pub struct PaintStats {
+    pub passes: u64
+    pub work: u64
+    pub segments: u64
+    pub depth: u32
+    pub live_bytes: u64
+}
+
+@derive(Copy)
+priv struct Rgba {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+}
+
+priv fn rgba_zero() -> Rgba {
+    Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+}
+
+priv fn rgba_premul(c: u32) -> Rgba {
+    let v = hb_color_rgba(c)
+    let a = v[3].to_f32() / 255.0
+    Rgba {
+        r: (v[0].to_f32() / 255.0) * a,
+        g: (v[1].to_f32() / 255.0) * a,
+        b: (v[2].to_f32() / 255.0) * a,
+        a,
+    }
+}
+
+pub fn paint_stop_color(is_fg: bool, c: u32) -> Rgba {
+    if !is_fg {
+        return rgba_premul(c)
+    }
+    let f = hb_color_rgba(PAINT_FOREGROUND)
+    let alpha = (f[3].to_u32() * (c & 0xFF)) / 255
+    rgba_premul(hb_color(f[0], f[1], f[2], alpha.to_u8()))
+}
+
+priv fn rgba_get(c: Rgba, ch: u64) -> f32 {
+    match ch { 0 => c.r, 1 => c.g, 2 => c.b, _ => c.a }
+}
+
+priv fn over_pixel(mut dst: [f32], i: u64, c: Rgba, cov: f32) {
+    let a = c.a * cov
+    if a <= 0.0 { return }
+    let ia = 1.0 - a
+    let o = i * 4
+    dst[o] = c.r * cov + dst[o] * ia
+    dst[o + 1] = c.g * cov + dst[o + 1] * ia
+    dst[o + 2] = c.b * cov + dst[o + 2] * ia
+    dst[o + 3] = c.a * cov + dst[o + 3] * ia
+}
+
+// ------------------------------------------------------------------ Composite modes (premultiplied)
+
+priv fn hard_light(cs: f32, cd: f32) -> f32 {
+    if cs <= 0.5 {
+        cd * 2.0 * cs
+    } else {
+        let s2 = 2.0 * cs - 1.0
+        cd + s2 - cd * s2
+    }
+}
+
+priv fn soft_light(cs: f32, cd: f32) -> f32 {
+    if cs <= 0.5 {
+        return cd - (1.0 - 2.0 * cs) * cd * (1.0 - cd)
+    }
+    let dd = if cd <= 0.25 { ((16.0 * cd - 12.0) * cd + 4.0) * cd } else { cd.sqrt() }
+    cd + (2.0 * cs - 1.0) * (dd - cd)
+}
+
+priv fn blend_sep(mode: u32, cs: f32, cd: f32) -> f32 {
+    match mode {
+        HB_COMP_MULTIPLY => cs * cd
+        HB_COMP_SCREEN => cs + cd - cs * cd
+        HB_COMP_OVERLAY => hard_light(cd, cs)
+        HB_COMP_DARKEN => std.num.min(cs, cd)
+        HB_COMP_LIGHTEN => std.num.max(cs, cd)
+        HB_COMP_COLOR_DODGE => if cd <= 0.0 { 0.0 } else if cs >= 1.0 { 1.0 } else { std.num.min(1.0, cd / (1.0 - cs)) }
+        HB_COMP_COLOR_BURN => if cd >= 1.0 { 1.0 } else if cs <= 0.0 { 0.0 } else { 1.0 - std.num.min(1.0, (1.0 - cd) / cs) }
+        HB_COMP_HARD_LIGHT => hard_light(cs, cd)
+        HB_COMP_SOFT_LIGHT => soft_light(cs, cd)
+        HB_COMP_DIFFERENCE => (cs - cd).abs()
+        HB_COMP_EXCLUSION => cs + cd - 2.0 * cs * cd
+        _ => cs
+    }
+}
+
+priv fn rgb_lum(r: f32, g: f32, b: f32) -> f32 {
+    0.3 * r + 0.59 * g + 0.11 * b
+}
+
+priv fn clip_color(r_in: f32, g_in: f32, b_in: f32) -> (f32, f32, f32) {
+    let l = rgb_lum(r_in, g_in, b_in)
+    let n = std.num.min(r_in, std.num.min(g_in, b_in))
+    let x = std.num.max(r_in, std.num.max(g_in, b_in))
+    let r = r_in
+    let g = g_in
+    let b = b_in
+    if n < 0.0 {
+        let f = l / (l - n)
+        r = l + (r - l) * f
+        g = l + (g - l) * f
+        b = l + (b - l) * f
+    }
+    if x > 1.0 {
+        let f = (1.0 - l) / (x - l)
+        r = l + (r - l) * f
+        g = l + (g - l) * f
+        b = l + (b - l) * f
+    }
+    (r, g, b)
+}
+
+priv fn set_lum(r: f32, g: f32, b: f32, l: f32) -> (f32, f32, f32) {
+    let d = l - rgb_lum(r, g, b)
+    clip_color(r + d, g + d, b + d)
+}
+
+priv fn rgb_sat(r: f32, g: f32, b: f32) -> f32 {
+    std.num.max(r, std.num.max(g, b)) - std.num.min(r, std.num.min(g, b))
+}
+
+priv fn set_sat(r: f32, g: f32, b: f32, s: f32) -> (f32, f32, f32) {
+    let vals = [r, g, b]
+    let idx = [0u64, 1u64, 2u64]
+    if vals[idx[0]] > vals[idx[1]] { let t = idx[0]; idx[0] = idx[1]; idx[1] = t }
+    if vals[idx[1]] > vals[idx[2]] { let t = idx[1]; idx[1] = idx[2]; idx[2] = t }
+    if vals[idx[0]] > vals[idx[1]] { let t = idx[0]; idx[0] = idx[1]; idx[1] = t }
+    let out = [0.0f32, 0.0f32, 0.0f32]
+    let mn = vals[idx[0]]
+    let md = vals[idx[1]]
+    let mx = vals[idx[2]]
+    if mx > mn {
+        out[idx[1]] = (md - mn) * s / (mx - mn)
+        out[idx[2]] = s
+    }
+    (out[0], out[1], out[2])
+}
+
+pub fn paint_composite(mode: u32, s: Rgba, d: Rgba) -> Rgba {
+    let sa = s.a
+    let da = d.a
+    match mode {
+        HB_COMP_CLEAR => rgba_zero()
+        HB_COMP_SRC => s
+        HB_COMP_DEST => d
+        HB_COMP_SRC_OVER => {
+            let ia = 1.0 - sa
+            Rgba { r: s.r + d.r * ia, g: s.g + d.g * ia, b: s.b + d.b * ia, a: sa + da * ia }
+        }
+        HB_COMP_DEST_OVER => {
+            let ia = 1.0 - da
+            Rgba { r: d.r + s.r * ia, g: d.g + s.g * ia, b: d.b + s.b * ia, a: da + sa * ia }
+        }
+        HB_COMP_SRC_IN => Rgba { r: s.r * da, g: s.g * da, b: s.b * da, a: sa * da }
+        HB_COMP_DEST_IN => Rgba { r: d.r * sa, g: d.g * sa, b: d.b * sa, a: da * sa }
+        HB_COMP_SRC_OUT => {
+            let ia = 1.0 - da
+            Rgba { r: s.r * ia, g: s.g * ia, b: s.b * ia, a: sa * ia }
+        }
+        HB_COMP_DEST_OUT => {
+            let ia = 1.0 - sa
+            Rgba { r: d.r * ia, g: d.g * ia, b: d.b * ia, a: da * ia }
+        }
+        HB_COMP_SRC_ATOP => {
+            let ia = 1.0 - sa
+            Rgba { r: s.r * da + d.r * ia, g: s.g * da + d.g * ia, b: s.b * da + d.b * ia, a: da }
+        }
+        HB_COMP_DEST_ATOP => {
+            let ia = 1.0 - da
+            Rgba { r: d.r * sa + s.r * ia, g: d.g * sa + s.g * ia, b: d.b * sa + s.b * ia, a: sa }
+        }
+        HB_COMP_XOR => {
+            let ida = 1.0 - da
+            let isa = 1.0 - sa
+            Rgba { r: s.r * ida + d.r * isa, g: s.g * ida + d.g * isa, b: s.b * ida + d.b * isa, a: sa * ida + da * isa }
+        }
+        HB_COMP_PLUS => Rgba {
+            r: std.num.min(1.0, s.r + d.r),
+            g: std.num.min(1.0, s.g + d.g),
+            b: std.num.min(1.0, s.b + d.b),
+            a: std.num.min(1.0, sa + da),
+        }
+        HB_COMP_HSL_HUE | HB_COMP_HSL_SATURATION | HB_COMP_HSL_COLOR | HB_COMP_HSL_LUMINOSITY => {
+            let csr = if sa > 0.0 { s.r / sa } else { 0.0 }
+            let csg = if sa > 0.0 { s.g / sa } else { 0.0 }
+            let csb = if sa > 0.0 { s.b / sa } else { 0.0 }
+            let cdr = if da > 0.0 { d.r / da } else { 0.0 }
+            let cdg = if da > 0.0 { d.g / da } else { 0.0 }
+            let cdb = if da > 0.0 { d.b / da } else { 0.0 }
+            let (br, bg, bb) = match mode {
+                HB_COMP_HSL_HUE => {
+                    let (sr, sg, sb) = set_sat(csr, csg, csb, rgb_sat(cdr, cdg, cdb))
+                    set_lum(sr, sg, sb, rgb_lum(cdr, cdg, cdb))
+                }
+                HB_COMP_HSL_SATURATION => {
+                    let (sr, sg, sb) = set_sat(cdr, cdg, cdb, rgb_sat(csr, csg, csb))
+                    set_lum(sr, sg, sb, rgb_lum(cdr, cdg, cdb))
+                }
+                HB_COMP_HSL_COLOR => set_lum(csr, csg, csb, rgb_lum(cdr, cdg, cdb))
+                _ => set_lum(cdr, cdg, cdb, rgb_lum(csr, csg, csb))
+            }
+            let ida = 1.0 - da
+            let isa = 1.0 - sa
+            let sada = sa * da
+            Rgba {
+                r: ida * s.r + isa * d.r + sada * br,
+                g: ida * s.g + isa * d.g + sada * bg,
+                b: ida * s.b + isa * d.b + sada * bb,
+                a: sa + da - sada,
+            }
+        }
+        _ => {
+            let csr = if sa > 0.0 { s.r / sa } else { 0.0 }
+            let csg = if sa > 0.0 { s.g / sa } else { 0.0 }
+            let csb = if sa > 0.0 { s.b / sa } else { 0.0 }
+            let cdr = if da > 0.0 { d.r / da } else { 0.0 }
+            let cdg = if da > 0.0 { d.g / da } else { 0.0 }
+            let cdb = if da > 0.0 { d.b / da } else { 0.0 }
+            let ida = 1.0 - da
+            let isa = 1.0 - sa
+            let sada = sa * da
+            Rgba {
+                r: ida * s.r + isa * d.r + sada * blend_sep(mode, csr, cdr),
+                g: ida * s.g + isa * d.g + sada * blend_sep(mode, csg, cdg),
+                b: ida * s.b + isa * d.b + sada * blend_sep(mode, csb, cdb),
+                a: sa + da - sada,
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Color lines & gradients
+
+priv fn color_line_at(offsets: [f32], colors: [Rgba], extend: u32, t_in: f32) -> Rgba {
+    let n = offsets.len()
+    if n == 0 { return rgba_zero() }
+    let first = offsets[0]
+    let last = offsets[n - 1]
+    if n == 1 || !(last > first) {
+        return if t_in < first { colors[0] } else { colors[n - 1] }
+    }
+    if !t_in.is_finite() { return rgba_zero() }
+    let u = (t_in - first) / (last - first)
+    if extend == HB_EXTEND_REPEAT {
+        u = u - u.floor()
+    } else if extend == HB_EXTEND_REFLECT {
+        let m = u - 2.0 * (u / 2.0).floor()
+        u = if m > 1.0 { 2.0 - m } else { m }
+    } else {
+        u = u.clamp(0.0, 1.0)
+    }
+    let t = first + u * (last - first)
+    if t <= first { return colors[0] }
+    for i in 1u64..n {
+        if t <= offsets[i] {
+            let o0 = offsets[i - 1]
+            let o1 = offsets[i]
+            if !(o1 > o0) { return colors[i] }
+            let k = (t - o0) / (o1 - o0)
+            let c0 = colors[i - 1]
+            let c1 = colors[i]
+            return Rgba {
+                r: c0.r + (c1.r - c0.r) * k,
+                g: c0.g + (c1.g - c0.g) * k,
+                b: c0.b + (c1.b - c0.b) * k,
+                a: c0.a + (c1.a - c0.a) * k,
+            }
+        }
+    }
+    colors[n - 1]
+}
+
+priv fn eval_linear_t(x: f32, y: f32, x0: f32, y0: f32, dx: f32, dy: f32, inv_len2: f32) -> f32 {
+    ((x - x0) * dx + (y - y0) * dy) * inv_len2
+}
+
+priv fn eval_radial_t(x: f32, y: f32, cx0: f32, cy0: f32, r0: f32, cdx: f32, cdy: f32, dr: f32, a: f32) -> Option<f32> {
+    let pdx = x - cx0
+    let pdy = y - cy0
+    let b = pdx * cdx + pdy * cdy + r0 * dr
+    let c = pdx * pdx + pdy * pdy - r0 * r0
+    if a.abs() < 1e-6 {
+        if b.abs() < 1e-9 { return .None }
+        let tt = c / (2.0 * b)
+        return if r0 + tt * dr >= 0.0 { .Some(tt) } else { .None }
+    }
+    let disc = b * b - a * c
+    if disc < 0.0 { return .None }
+    let sq = disc.sqrt()
+    let t1 = (b + sq) / a
+    let t2 = (b - sq) / a
+    let hi = std.num.max(t1, t2)
+    let lo = std.num.min(t1, t2)
+    if r0 + hi * dr >= 0.0 { return .Some(hi) }
+    if r0 + lo * dr >= 0.0 { return .Some(lo) }
+    .None
+}
+
+priv fn eval_sweep_t(x: f32, y: f32, cx: f32, cy: f32, start: f32, end: f32) -> f32 {
+    let ang = std.f32.atan2(y - cy, x - cx)
+    let tau: f32 = 2.0 * std.f32.PI
+    if ang < 0.0 { ang += tau }
+    if !(end != start) {
+        return if ang < start { 0.0 } else { 1.0 }
+    }
+    (ang - start) / (end - start)
+}
+
+// ------------------------------------------------------------------ Strike PNG decoding (via pkg/image)
+
+priv fn be_u32(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24) | (bytes[at + 1].to_u32() << 16) | (bytes[at + 2].to_u32() << 8) | bytes[at + 3].to_u32()
+}
+
+/// Checks PNG IHDR dimensions and decoded byte budget before inflating via `image.decode`.
+priv fn png_strike_precheck(bytes: [u8]) -> bool fails { PaintError } {
+    if bytes.len() < 33 { return false }
+    let sig: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    for i in 0u64..8u64 {
+        if bytes[i] != sig[i] { return false }
+    }
+    let ihdr_len = be_u32(bytes, 8)
+    if ihdr_len != 13 { return false }
+    if bytes[12] != 0x49 || bytes[13] != 0x48 || bytes[14] != 0x44 || bytes[15] != 0x52 {
+        return false
+    }
+    let w = be_u32(bytes, 16)
+    let h = be_u32(bytes, 20)
+    if w == 0 || h == 0 { return false }
+    if w > STRIKE_MAX_SIDE || h > STRIKE_MAX_SIDE {
+        fail .Unsupported
+    }
+    let depth = bytes[24].to_u64()
+    let color = bytes[25]
+    let channels: u64 = match color { 0 | 3 => 1, 2 => 3, 4 => 2, 6 => 4, _ => return false }
+    if depth == 0 || depth > 16 { return false }
+    let row_bytes = (w.to_u64() * channels * depth + 7) / 8
+    // Conservative decoded estimate (raw filtered rows + RGBA output).
+    let est = h.to_u64() * (row_bytes + 1) + w.to_u64() * h.to_u64() * 4
+    if est > STRIKE_MAX_DECODED_BYTES {
+        fail .Unsupported
+    }
+    true
+}
+
+pub fn decode_strike_png(bytes: [u8]) -> Option<image.Image> fails { PaintError } {
+    if !png_strike_precheck(bytes)? {
+        return .None
+    }
+    let caps = image.Caps { max_pixels: STRIKE_MAX_SIDE.to_u64() * STRIKE_MAX_SIDE.to_u64(), max_chunks: 4096 }
+    let decoded = try {
+        image.decode(bytes, caps)?
+    } catch {
+        image.Error.PixelLimit { .. } => fail .Unsupported
+        _ => return .None
+    }
+    .Some(decoded)
+}
+
+priv fn sample_texel(rgba: [u8], iw: u32, ih: u32, x: i64, y: i64) -> Rgba {
+    let cx = std.num.clamp(x, 0i64, ih_max(iw)).to_u64()
+    let cy = std.num.clamp(y, 0i64, ih_max(ih)).to_u64()
+    let o = (cy * iw.to_u64() + cx) * 4
+    let a = rgba[o + 3].to_f32() / 255.0
+    Rgba {
+        r: (rgba[o].to_f32() / 255.0) * a,
+        g: (rgba[o + 1].to_f32() / 255.0) * a,
+        b: (rgba[o + 2].to_f32() / 255.0) * a,
+        a,
+    }
+}
+
+priv fn ih_max(dim: u32) -> i64 {
+    if dim == 0 { 0 } else { dim.to_i64() - 1 }
+}
+
+priv fn sample_bilinear(rgba: [u8], iw: u32, ih: u32, u: f32, v: f32) -> Rgba {
+    let x0 = u.floor()
+    let y0 = v.floor()
+    let fx = u - x0
+    let fy = v - y0
+    let omx = 1.0 - fx
+    let omy = 1.0 - fy
+    let ix = x0.to_i64()
+    let iy = y0.to_i64()
+    let a = sample_texel(rgba, iw, ih, ix, iy)
+    let b = sample_texel(rgba, iw, ih, ix + 1, iy)
+    let c = sample_texel(rgba, iw, ih, ix, iy + 1)
+    let d = sample_texel(rgba, iw, ih, ix + 1, iy + 1)
+    Rgba {
+        r: (a.r * omx + b.r * fx) * omy + (c.r * omx + d.r * fx) * fy,
+        g: (a.g * omx + b.g * fx) * omy + (c.g * omx + d.g * fx) * fy,
+        b: (a.b * omx + b.b * fx) * omy + (c.b * omx + d.b * fx) * fy,
+        a: (a.a * omx + b.a * fx) * omy + (c.a * omx + d.a * fx) * fy,
+    }
+}
+
+priv fn sample_box(rgba: [u8], iw: u32, ih: u32, u: f32, v: f32, w: f32, h: f32) -> Rgba {
+    let x0 = u - w * 0.5
+    let x1 = u + w * 0.5
+    let y0 = v - h * 0.5
+    let y1 = v + h * 0.5
+    let acc_r: f32 = 0.0
+    let acc_g: f32 = 0.0
+    let acc_b: f32 = 0.0
+    let acc_a: f32 = 0.0
+    let total: f32 = 0.0
+    let iwi = iw.to_i64()
+    let ihi = ih.to_i64()
+    let ty = y0.floor().to_i64()
+    while ty.to_f32() < y1 {
+        let fy = std.num.min(y1, (ty + 1).to_f32()) - std.num.max(y0, ty.to_f32())
+        if fy > 0.0 {
+            let tx = x0.floor().to_i64()
+            while tx.to_f32() < x1 {
+                let fx = std.num.min(x1, (tx + 1).to_f32()) - std.num.max(x0, tx.to_f32())
+                if fx > 0.0 {
+                    let wgt = fx * fy
+                    if tx >= 0 && ty >= 0 && tx < iwi && ty < ihi {
+                        let c = sample_texel(rgba, iw, ih, tx, ty)
+                        acc_r += c.r * wgt
+                        acc_g += c.g * wgt
+                        acc_b += c.b * wgt
+                        acc_a += c.a * wgt
+                    }
+                    total += wgt
+                }
+                tx += 1
+            }
+        }
+        ty += 1
+    }
+    if total <= 0.0 { return rgba_zero() }
+    Rgba { r: acc_r / total, g: acc_g / total, b: acc_b / total, a: acc_a / total }
+}
+
+// ------------------------------------------------------------------ Painter state & command evaluator
+
+pub struct Painter {
+    priv paint_buf_h: u64
+    priv raster: Rasterizer
+    priv mask: Vec<u8>
+    priv w: u32
+    priv h: u32
+    priv layers: Vec<Vec<f32>>
+    priv clips: Vec<Vec<f32>>
+    priv clip_dup_count: Vec<u32>
+    priv xforms: Vec<Affine>
+    priv cmds: Vec<HbPaintCmd>
+    priv stops: Vec<HbColorStop>
+    priv draws: Vec<HbDrawOp>
+    priv img_bytes: Vec<u8>
+    priv grad_offsets: Vec<f32>
+    priv grad_colors: Vec<Rgba>
+    priv strike_cache: Vec<StrikeCacheEntry>
+    priv strike_cache_bytes: u64
+    priv strike_cache_clock: u64
+    priv failed: Option<PaintError>
+    pub live_bytes: u64
+    pub passes: u64
+    pub work: u64
+    pub segments: u64
+    pub depth: u32
+    pub stats: PaintStats
+}
+
+pub fn Painter.new_empty() -> Painter {
+    Painter {
+        paint_buf_h: 0,
+        raster: Rasterizer.new(),
+        mask: [],
+        w: 0,
+        h: 0,
+        layers: [],
+        clips: [],
+        clip_dup_count: [],
+        xforms: [],
+        cmds: [],
+        stops: [],
+        draws: [],
+        img_bytes: [],
+        grad_offsets: [],
+        grad_colors: [],
+        strike_cache: [],
+        strike_cache_bytes: 0,
+        strike_cache_clock: 0,
+        failed: .None,
+        live_bytes: 0,
+        passes: 0,
+        work: 0,
+        segments: 0,
+        depth: 0,
+        stats: PaintStats.default(),
+    }
+}
+
+pub fn Painter.new() -> Painter needs { HbC } {
+    let p = Painter.new_empty()
+    if !(std.os.target() is .Wasm) {
+        p.paint_buf_h = HbC.paint_buf_create()
+    }
+    p
+}
+
+pub fn Painter.deinit(mut p: Painter) needs { HbC } {
+    p.release()
+    p.strike_cache.clear()
+    p.strike_cache_bytes = 0
+    if p.paint_buf_h != 0 {
+        HbC.paint_buf_destroy(p.paint_buf_h)
+        p.paint_buf_h = 0
+    }
+}
+
+pub fn Painter.release(mut p: Painter) {
+    p.layers.clear()
+    p.clips.clear()
+    p.clip_dup_count.clear()
+    p.xforms.clear()
+    p.live_bytes = 0
+}
+
+priv fn painter_fail(mut p: Painter, e: PaintError) {
+    if p.failed.is_none() {
+        p.failed = .Some(e)
+    }
+}
+
+priv fn painter_pass(mut p: Painter) -> bool {
+    p.passes += 1
+    p.work += p.w.to_u64() * p.h.to_u64()
+    if p.work > PAINT_MAX_PIXEL_WORK {
+        painter_fail(mut p, .Unsupported)
+        return false
+    }
+    true
+}
+
+priv fn painter_segment(mut p: Painter) {
+    p.segments += 1
+    if p.segments > PAINT_MAX_SEGMENTS.to_u64() {
+        painter_fail(mut p, .Unsupported)
+    }
+}
+
+priv fn painter_alloc_buf(mut p: Painter, channels: u64, fill: f32) -> Vec<f32> fails { PaintError } {
+    let n = p.w.to_u64() * p.h.to_u64() * channels
+    let bytes = n * 4
+    if p.live_bytes + bytes > PAINT_MAX_LIVE_BYTES {
+        fail .Unsupported
+    }
+    let buf: Vec<f32> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        buf.push(fill)
+    }
+    p.live_bytes += bytes
+    if p.live_bytes > p.stats.live_bytes {
+        p.stats.live_bytes = p.live_bytes
+    }
+    buf
+}
+
+priv fn painter_free_buf(mut p: Painter, bytes: u64) {
+    p.live_bytes = if bytes > p.live_bytes { 0 } else { p.live_bytes - bytes }
+}
+
+pub fn Painter.begin(mut p: Painter, k: f32, left: i32, top_row: i32, w: u32, h: u32) fails { PaintError } {
+    p.release()
+    p.w = w
+    p.h = h
+    p.failed = .None
+    p.live_bytes = 0
+    p.passes = 0
+    p.work = 0
+    p.segments = 0
+    p.depth = 0
+    let base = painter_alloc_buf(mut p, 4, 0.0)?
+    let clip = painter_alloc_buf(mut p, 1, 1.0)?
+    p.layers.push(move base)
+    p.clips.push(move clip)
+    p.clip_dup_count.push(0)
+    p.xforms.push(Affine { a: k, b: 0.0, c: 0.0, d: -k, e: -left.to_f32(), f: top_row.to_f32() })
+}
+
+pub fn Painter.finish(mut p: Painter, mut out: [u8]) fails { PaintError } {
+    if p.passes > p.stats.passes { p.stats.passes = p.passes }
+    if p.work > p.stats.work { p.stats.work = p.work }
+    if p.segments > p.stats.segments { p.stats.segments = p.segments }
+    if p.failed is .Some(e) {
+        p.release()
+        fail e
+    }
+    let count = p.w.to_u64() * p.h.to_u64() * 4
+    let base = p.layers[0].view_of()
+    for i in 0u64..count {
+        out[i] = (base[i].clamp(0.0, 1.0) * 255.0).round().to_u8()
+    }
+    p.release()
+}
+
+priv fn painter_cur_xform(p: Painter) -> Affine {
+    p.xforms[p.xforms.len() - 1]
+}
+
+priv fn painter_push_empty_clip(mut p: Painter) {
+    let last = p.clip_dup_count.len() - 1
+    p.clip_dup_count[last] += 1
+}
+
+priv fn painter_pop_clip(mut p: Painter) {
+    let last = p.clip_dup_count.len() - 1
+    if p.clip_dup_count[last] > 0 {
+        p.clip_dup_count[last] -= 1
+        return
+    }
+    if p.clips.len() <= 1 { return }
+    let popped = p.clips.pop() catch { NotFound => return }
+    let _ = p.clip_dup_count.pop() catch { NotFound => 0 }
+    painter_free_buf(mut p, popped.len() * 4)
+}
+
+priv fn painter_push_coverage(mut p: Painter) {
+    if p.failed.is_some() || !painter_pass(mut p) {
+        painter_push_empty_clip(mut p)
+        return
+    }
+    let n = p.w.to_u64() * p.h.to_u64()
+    p.mask.clear()
+    for _i in 0u64..n { p.mask.push(0) }
+    p.raster.mask(mut p.mask.items.slice_mut(0, n), p.w.to_u64())
+    let clip_res: Result<Vec<f32>, PaintError> = try {
+        .Ok(painter_alloc_buf(mut p, 1, 0.0)?)
+    } catch {
+        PaintError.OutOfMemory => .Err(.OutOfMemory)
+        PaintError.Unsupported => .Err(.Unsupported)
+    }
+    let clip = match clip_res {
+        .Ok(c) => c
+        .Err(e) => {
+            painter_fail(mut p, e)
+            painter_push_empty_clip(mut p)
+            return
+        }
+    }
+    let top_idx = p.clips.len() - 1
+    for i in 0u64..n {
+        clip[i] = p.clips[top_idx][i] * (p.mask[i].to_f32() / 255.0)
+    }
+    p.clips.push(move clip)
+    p.clip_dup_count.push(0)
+}
+
+priv fn painter_load_color_line(mut p: Painter, start: u32, count: u32) {
+    p.grad_offsets.clear()
+    p.grad_colors.clear()
+    let s = start.to_u64()
+    let lim = std.num.min(count, PAINT_MAX_STOPS_PER_GRAD).to_u64()
+    if s + lim > p.stops.len() { return }
+    for i in 0u64..lim {
+        let st = p.stops[s + i]
+        let col = paint_stop_color(st.is_foreground != 0, st.color)
+        p.grad_offsets.push(st.offset)
+        p.grad_colors.push(col)
+        let j = i
+        while j > 0 && p.grad_offsets[j - 1] > st.offset {
+            let po = p.grad_offsets[j - 1]
+            let pc = p.grad_colors[j - 1]
+            p.grad_offsets[j] = po
+            p.grad_colors[j] = pc
+            j -= 1
+        }
+        p.grad_offsets[j] = st.offset
+        p.grad_colors[j] = col
+    }
+}
+
+priv fn painter_fill_solid(mut p: Painter, is_fg: bool, c: u32) {
+    if p.failed.is_some() || !painter_pass(mut p) { return }
+    let rgba = paint_stop_color(is_fg, c)
+    let dst_idx = p.layers.len() - 1
+    let clip_idx = p.clips.len() - 1
+    let n = p.w.to_u64() * p.h.to_u64()
+    let dst_slice = p.layers[dst_idx].items.slice_mut(0, n * 4)
+    for i in 0u64..n {
+        let cov = p.clips[clip_idx][i]
+        if cov > 0.0 {
+            over_pixel(mut dst_slice, i, rgba, cov)
+        }
+    }
+}
+
+priv fn painter_fill_linear(mut p: Painter, cmd: HbPaintCmd) {
+    if p.failed.is_some() || !painter_pass(mut p) { return }
+    let .Some(inv) = painter_cur_xform(p).invert() else { return }
+    let x0 = cmd.a0
+    let y0 = cmd.a1
+    let x1 = cmd.a2
+    let y1 = cmd.a3
+    let x2 = cmd.a4
+    let y2 = cmd.a5
+    let q2x = x2 - x0
+    let q2y = y2 - y0
+    let q1x = x1 - x0
+    let q1y = y1 - y0
+    let s = q2x * q2x + q2y * q2y
+    let ex = x1
+    let ey = y1
+    if s >= 0.000001 {
+        let kk = (q2x * q1x + q2y * q1y) / s
+        ex = x1 - kk * q2x
+        ey = y1 - kk * q2y
+    }
+    let dx = ex - x0
+    let dy = ey - y0
+    let len2 = dx * dx + dy * dy
+    if !(len2 > 1e-12) { return }
+    let inv_len2 = 1.0 / len2
+    painter_load_color_line(mut p, cmd.aux0, cmd.aux1)
+    let dst_idx = p.layers.len() - 1
+    let clip_idx = p.clips.len() - 1
+    let w = p.w.to_u64()
+    let h = p.h.to_u64()
+    let dst_slice = p.layers[dst_idx].items.slice_mut(0, w * h * 4)
+    let offs = p.grad_offsets.view_of()
+    let cols = p.grad_colors.view_of()
+    for y in 0u64..h {
+        let py = y.to_f32() + 0.5
+        for x in 0u64..w {
+            let i = y * w + x
+            let cov = p.clips[clip_idx][i]
+            if cov <= 0.0 { continue }
+            let (qx, qy) = inv.apply(x.to_f32() + 0.5, py)
+            let tt = eval_linear_t(qx, qy, x0, y0, dx, dy, inv_len2)
+            over_pixel(mut dst_slice, i, color_line_at(offs, cols, cmd.aux2, tt), cov)
+        }
+    }
+}
+
+priv fn painter_fill_radial(mut p: Painter, cmd: HbPaintCmd) {
+    if p.failed.is_some() || !painter_pass(mut p) { return }
+    let .Some(inv) = painter_cur_xform(p).invert() else { return }
+    let cx0 = cmd.a0
+    let cy0 = cmd.a1
+    let r0 = cmd.a2
+    let cdx = cmd.a3 - cx0
+    let cdy = cmd.a4 - cy0
+    let dr = cmd.a5 - r0
+    let a = cdx * cdx + cdy * cdy - dr * dr
+    painter_load_color_line(mut p, cmd.aux0, cmd.aux1)
+    let dst_idx = p.layers.len() - 1
+    let clip_idx = p.clips.len() - 1
+    let w = p.w.to_u64()
+    let h = p.h.to_u64()
+    let dst_slice = p.layers[dst_idx].items.slice_mut(0, w * h * 4)
+    let offs = p.grad_offsets.view_of()
+    let cols = p.grad_colors.view_of()
+    for y in 0u64..h {
+        let py = y.to_f32() + 0.5
+        for x in 0u64..w {
+            let i = y * w + x
+            let cov = p.clips[clip_idx][i]
+            if cov <= 0.0 { continue }
+            let (qx, qy) = inv.apply(x.to_f32() + 0.5, py)
+            if eval_radial_t(qx, qy, cx0, cy0, r0, cdx, cdy, dr, a) is .Some(tt) {
+                over_pixel(mut dst_slice, i, color_line_at(offs, cols, cmd.aux2, tt), cov)
+            }
+        }
+    }
+}
+
+priv fn painter_fill_sweep(mut p: Painter, cmd: HbPaintCmd) {
+    if p.failed.is_some() || !painter_pass(mut p) { return }
+    let .Some(inv) = painter_cur_xform(p).invert() else { return }
+    let cx = cmd.a0
+    let cy = cmd.a1
+    let start = cmd.a2
+    let end = cmd.a3
+    painter_load_color_line(mut p, cmd.aux0, cmd.aux1)
+    let dst_idx = p.layers.len() - 1
+    let clip_idx = p.clips.len() - 1
+    let w = p.w.to_u64()
+    let h = p.h.to_u64()
+    let dst_slice = p.layers[dst_idx].items.slice_mut(0, w * h * 4)
+    let offs = p.grad_offsets.view_of()
+    let cols = p.grad_colors.view_of()
+    for y in 0u64..h {
+        let py = y.to_f32() + 0.5
+        for x in 0u64..w {
+            let i = y * w + x
+            let cov = p.clips[clip_idx][i]
+            if cov <= 0.0 { continue }
+            let (qx, qy) = inv.apply(x.to_f32() + 0.5, py)
+            let tt = eval_sweep_t(qx, qy, cx, cy, start, end)
+            over_pixel(mut dst_slice, i, color_line_at(offs, cols, cmd.aux2, tt), cov)
+        }
+    }
+}
+
+priv fn painter_draw_image(mut p: Painter, rgba: [u8], img_w: u32, img_h: u32, info: HbImageInfo) {
+    if !painter_pass(mut p) { return }
+    let ew = info.ext_width.to_f32()
+    let eh = (-info.ext_height).to_f32()
+    if !(ew > 0.0 && eh > 0.0) { return }
+    let xb = info.x_bearing.to_f32()
+    let yb = info.y_bearing.to_f32()
+    let .Some(inv) = painter_cur_xform(p).invert() else { return }
+    let iw = img_w.to_f32()
+    let ih = img_h.to_f32()
+    let sx = (inv.a * inv.a + inv.b * inv.b).sqrt() / ew * iw
+    let sy = (inv.c * inv.c + inv.d * inv.d).sqrt() / eh * ih
+    let minify = sx > 1.0 || sy > 1.0
+    let box_w = std.num.max(sx, 1.0)
+    let box_h = std.num.max(sy, 1.0)
+    let dst_idx = p.layers.len() - 1
+    let clip_idx = p.clips.len() - 1
+    let w = p.w.to_u64()
+    let h = p.h.to_u64()
+    let dst_slice = p.layers[dst_idx].items.slice_mut(0, w * h * 4)
+    if minify && inv.b == 0.0 && inv.c == 0.0 && inv.a > 0.0 && inv.d < 0.0 {
+        // Axis-aligned minification fast path (e.g. sbix/CBDT color emoji strikes): hoist y-span outside x loop
+        // and accumulate integer-scaled premultiplied sums without per-texel divisions or clamps.
+        let iwi = img_w.to_i64()
+        let ihi = img_h.to_i64()
+        let iw_u = img_w.to_u64()
+        let du = inv.a / ew * iw
+        let dv = -inv.d / eh * ih
+        let u_start = (inv.e - xb) / ew * iw
+        let v_start = (yb - inv.f) / eh * ih
+        let half_w = box_w * 0.5
+        let half_h = box_h * 0.5
+        let inv255 = 1.0f32 / 255.0f32
+        let inv65025 = 1.0f32 / 65025.0f32
+        for y in 0u64..h {
+            let v = v_start + (y.to_f32() + 0.5) * dv
+            if v < 0.0 || v >= ih { continue }
+            let y0 = v - half_h
+            let y1 = v + half_h
+            let ty_start = y0.floor().to_i64()
+            let ty_end = y1.ceil().to_i64()
+            let ty_lo = std.num.max(ty_start, 0i64)
+            let ty_hi = std.num.min(ty_end, ihi)
+            let row_base = y * w
+            for x in 0u64..w {
+                let i = row_base + x
+                let cov = p.clips[clip_idx][i]
+                if cov <= 0.0 { continue }
+                let u = u_start + (x.to_f32() + 0.5) * du
+                if u < 0.0 || u >= iw { continue }
+                let x0 = u - half_w
+                let x1 = u + half_w
+                let tx_start = x0.floor().to_i64()
+                let tx_end = x1.ceil().to_i64()
+                let total = (x1 - x0) * (y1 - y0)
+                if total <= 0.0 { continue }
+                let tx_lo = std.num.max(tx_start, 0i64)
+                let tx_hi = std.num.min(tx_end, iwi)
+                let acc_r = 0.0f32
+                let acc_g = 0.0f32
+                let acc_b = 0.0f32
+                let acc_a = 0.0f32
+                let ty = ty_lo
+                while ty < ty_hi {
+                    let tyf = ty.to_f32()
+                    let fy = std.num.min(y1, tyf + 1.0) - std.num.max(y0, tyf)
+                    if fy > 0.0 {
+                        let srow = ty.to_u64() * iw_u
+                        let tx = tx_lo
+                        while tx < tx_hi {
+                            let txf = tx.to_f32()
+                            let fx = std.num.min(x1, txf + 1.0) - std.num.max(x0, txf)
+                            if fx > 0.0 {
+                                let o = (srow + tx.to_u64()) * 4u64
+                                let a_u = rgba[o + 3u64]
+                                if a_u != 0u8 {
+                                    let wgt = fx * fy
+                                    let af = a_u.to_f32()
+                                    let wa = wgt * af
+                                    acc_r += rgba[o].to_f32() * wa
+                                    acc_g += rgba[o + 1u64].to_f32() * wa
+                                    acc_b += rgba[o + 2u64].to_f32() * wa
+                                    acc_a += wa
+                                }
+                            }
+                            tx += 1
+                        }
+                    }
+                    ty += 1
+                }
+                if acc_a > 0.0 {
+                    let inv_tot = 1.0 / total
+                    let c = Rgba {
+                        r: acc_r * (inv_tot * inv65025),
+                        g: acc_g * (inv_tot * inv65025),
+                        b: acc_b * (inv_tot * inv65025),
+                        a: acc_a * (inv_tot * inv255),
+                    }
+                    over_pixel(mut dst_slice, i, c, cov)
+                }
+            }
+        }
+        return
+    }
+    for y in 0u64..h {
+        let py = y.to_f32() + 0.5
+        for x in 0u64..w {
+            let i = y * w + x
+            let cov = p.clips[clip_idx][i]
+            if cov <= 0.0 { continue }
+            let (qx, qy) = inv.apply(x.to_f32() + 0.5, py)
+            let u = (qx - xb) / ew * iw
+            let v = (yb - qy) / eh * ih
+            if u < 0.0 || v < 0.0 || u >= iw || v >= ih { continue }
+            let c = if minify {
+                sample_box(rgba, img_w, img_h, u, v, box_w, box_h)
+            } else {
+                sample_bilinear(rgba, img_w, img_h, u - 0.5, v - 0.5)
+            }
+            over_pixel(mut dst_slice, i, c, cov)
+        }
+    }
+}
+
+priv fn painter_eval_image(mut p: Painter, img_idx: u32) needs { HbC } {
+    if p.failed.is_some() { return }
+    let info = HbImageInfo.default()
+    if HbC.paint_buf_get_image_info(p.paint_buf_h, img_idx, mut info) == 0 {
+        return
+    }
+    if info.format == HB_IMAGE_FORMAT_SVG {
+        painter_fail(mut p, .Unsupported)
+        return
+    }
+    let blen = HbC.paint_buf_image_byte_len(p.paint_buf_h, img_idx).to_u64()
+    if blen == 0 { return }
+    p.img_bytes.clear()
+    for _i in 0u64..blen { p.img_bytes.push(0) }
+    let got = HbC.paint_buf_copy_image_bytes(p.paint_buf_h, img_idx, mut p.img_bytes.items.slice_mut(0, blen)).to_u64()
+    if got == 0 { return }
+    if info.format == HB_IMAGE_FORMAT_PNG {
+        let raw_slice = p.img_bytes.view_of()[0..got]
+        let h = hash_strike_bytes(raw_slice)
+        let hit_idx: Option<u64> = .None
+        for ci in 0u64..p.strike_cache.len() {
+            if p.strike_cache[ci].hash == h
+                && p.strike_cache[ci].raw.len() == got
+                && bytes_eq(p.strike_cache[ci].raw.view_of(), raw_slice)
+            {
+                hit_idx = .Some(ci)
+                break
+            }
+        }
+        if hit_idx is .Some(ci) {
+            p.strike_cache_clock += 1
+            p.strike_cache[ci].used = p.strike_cache_clock
+            let cached_w = p.strike_cache[ci].w
+            let cached_h = p.strike_cache[ci].h
+            let cached_px = std.mem.take(mut p.strike_cache[ci].pixels)
+            painter_draw_image(mut p, cached_px.view_of(), cached_w, cached_h, info)
+            p.strike_cache[ci].pixels = move cached_px
+            return
+        }
+        let maybe_res: Result<Option<image.Image>, PaintError> = try {
+            .Ok(decode_strike_png(p.img_bytes.items.slice_mut(0, got))?)
+        } catch {
+            PaintError.OutOfMemory => .Err(.OutOfMemory)
+            PaintError.Unsupported => .Err(.Unsupported)
+        }
+        match maybe_res {
+            .Ok(.Some(img)) => {
+                painter_draw_image(mut p, img.pixels.view_of(), img.w, img.h, info)
+                let entry_bytes = got + img.pixels.len()
+                if entry_bytes <= STRIKE_CACHE_MAX_BYTES / 2u64 {
+                    while p.strike_cache.len() >= STRIKE_CACHE_MAX_ENTRIES
+                        || (p.strike_cache_bytes + entry_bytes > STRIKE_CACHE_MAX_BYTES && !p.strike_cache.is_empty())
+                    {
+                        let vic = 0u64
+                        for vi in 1u64..p.strike_cache.len() {
+                            if p.strike_cache[vi].used < p.strike_cache[vic].used { vic = vi }
+                        }
+                        let vbytes = p.strike_cache[vic].raw.len() + p.strike_cache[vic].pixels.len()
+                        p.strike_cache_bytes = if vbytes > p.strike_cache_bytes { 0 } else { p.strike_cache_bytes - vbytes }
+                        let last = p.strike_cache.len() - 1
+                        if vic != last {
+                            let tmp = p.strike_cache.pop() catch { NotFound => break }
+                            p.strike_cache[vic] = move tmp
+                        } else {
+                            let _ = p.strike_cache.pop() catch { NotFound => break }
+                        }
+                    }
+                    if p.strike_cache_bytes + entry_bytes <= STRIKE_CACHE_MAX_BYTES {
+                        let raw_copy: Vec<u8> = Vec.with_capacity(got)
+                        for bi in 0u64..got { raw_copy.push(p.img_bytes[bi]) }
+                        p.strike_cache_clock += 1
+                        p.strike_cache_bytes += entry_bytes
+                        p.strike_cache.push(StrikeCacheEntry {
+                            hash: h,
+                            used: p.strike_cache_clock,
+                            raw: move raw_copy,
+                            w: img.w,
+                            h: img.h,
+                            pixels: move img.pixels,
+                        })
+                    }
+                }
+            }
+            .Ok(.None) => {}
+            .Err(e) => {
+                painter_fail(mut p, e)
+                return
+            }
+        }
+    } else if info.format == HB_IMAGE_FORMAT_BGRA {
+        let n = info.width.to_u64() * info.height.to_u64()
+        if n == 0 || n * 4 != got { return }
+        let rgba: Vec<u8> = Vec.with_capacity(n * 4)
+        for i in 0u64..n {
+            let b = p.img_bytes[i * 4]
+            let g = p.img_bytes[i * 4 + 1]
+            let r = p.img_bytes[i * 4 + 2]
+            let a = p.img_bytes[i * 4 + 3]
+            let ur = if a == 0 { 0u8 } else { std.num.min(255u32, (r.to_u32() * 255 + a.to_u32() / 2) / a.to_u32()).to_u8() }
+            let ug = if a == 0 { 0u8 } else { std.num.min(255u32, (g.to_u32() * 255 + a.to_u32() / 2) / a.to_u32()).to_u8() }
+            let ub = if a == 0 { 0u8 } else { std.num.min(255u32, (b.to_u32() * 255 + a.to_u32() / 2) / a.to_u32()).to_u8() }
+            rgba.push(ur)
+            rgba.push(ug)
+            rgba.push(ub)
+            rgba.push(a)
+        }
+        painter_draw_image(mut p, rgba.view_of(), info.width, info.height, info)
+    }
+}
+
+pub fn Painter.exec_cmd(mut p: Painter, cmd: HbPaintCmd) needs { HbC } {
+    match cmd.kind {
+        HB_PAINT_PUSH_TRANSFORM => {
+            let t = Affine { a: cmd.a0, b: cmd.a1, c: cmd.a2, d: cmd.a3, e: cmd.a4, f: cmd.a5 }
+            p.xforms.push(painter_cur_xform(p).mul(t))
+        }
+        HB_PAINT_POP_TRANSFORM => {
+            if p.xforms.len() > 1 {
+                let _ = p.xforms.pop() catch { NotFound => Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 } }
+            }
+        }
+        HB_PAINT_PUSH_CLIP_RECT => {
+            if p.failed.is_some() {
+                painter_push_empty_clip(mut p)
+                return
+            }
+            p.raster.reset(p.w, p.h)
+            let m = painter_cur_xform(p)
+            for _i in 0u64..4u64 { painter_segment(mut p) }
+            let (x0, y0) = m.apply(cmd.a0, cmd.a1)
+            let (x1, y1) = m.apply(cmd.a2, cmd.a1)
+            let (x2, y2) = m.apply(cmd.a2, cmd.a3)
+            let (x3, y3) = m.apply(cmd.a0, cmd.a3)
+            p.raster.move_to(x0, y0)
+            p.raster.line_to(x1, y1)
+            p.raster.line_to(x2, y2)
+            p.raster.line_to(x3, y3)
+            p.raster.close_path()
+            painter_push_coverage(mut p)
+        }
+        HB_PAINT_PUSH_CLIP_GLYPH => {
+            if p.failed.is_some() {
+                painter_push_empty_clip(mut p)
+                return
+            }
+            p.raster.reset(p.w, p.h)
+            let m = painter_cur_xform(p)
+            let start = cmd.aux0.to_u64()
+            let count = cmd.aux1.to_u64()
+            let lx: f32 = 0.0
+            let ly: f32 = 0.0
+            for i in 0u64..count {
+                if start + i >= p.draws.len() { break }
+                let op = p.draws[start + i]
+                match op.kind {
+                    HB_DRAW_MOVE => {
+                        painter_segment(mut p)
+                        let (qx, qy) = m.apply(op.x1, op.y1)
+                        p.raster.move_to(qx, qy)
+                        lx = op.x1
+                        ly = op.y1
+                    }
+                    HB_DRAW_LINE => {
+                        painter_segment(mut p)
+                        let (qx, qy) = m.apply(op.x1, op.y1)
+                        p.raster.line_to(qx, qy)
+                        lx = op.x1
+                        ly = op.y1
+                    }
+                    HB_DRAW_QUAD => {
+                        painter_segment(mut p)
+                        let t: f32 = 2.0 / 3.0
+                        let (c1x, c1y) = m.apply(lx + (op.x1 - lx) * t, ly + (op.y1 - ly) * t)
+                        let (c2x, c2y) = m.apply(op.x2 + (op.x1 - op.x2) * t, op.y2 + (op.y1 - op.y2) * t)
+                        let (ex, ey) = m.apply(op.x2, op.y2)
+                        p.raster.cube_to(c1x, c1y, c2x, c2y, ex, ey)
+                        lx = op.x2
+                        ly = op.y2
+                    }
+                    HB_DRAW_CUBIC => {
+                        painter_segment(mut p)
+                        let (ax, ay) = m.apply(op.x1, op.y1)
+                        let (bx, by) = m.apply(op.x2, op.y2)
+                        let (ex, ey) = m.apply(op.x3, op.y3)
+                        p.raster.cube_to(ax, ay, bx, by, ex, ey)
+                        lx = op.x3
+                        ly = op.y3
+                    }
+                    _ => { p.raster.close_path() }
+                }
+            }
+            painter_push_coverage(mut p)
+        }
+        HB_PAINT_POP_CLIP => { painter_pop_clip(mut p) }
+        HB_PAINT_PUSH_GROUP => {
+            p.depth += 1
+            if p.depth > p.stats.depth { p.stats.depth = p.depth }
+            if p.failed.is_some() { return }
+            if p.depth > PAINT_MAX_GROUP_DEPTH {
+                painter_fail(mut p, .Unsupported)
+                return
+            }
+            let layer_res: Result<Vec<f32>, PaintError> = try {
+                .Ok(painter_alloc_buf(mut p, 4, 0.0)?)
+            } catch {
+                PaintError.OutOfMemory => .Err(.OutOfMemory)
+                PaintError.Unsupported => .Err(.Unsupported)
+            }
+            match layer_res {
+                .Ok(layer) => p.layers.push(move layer)
+                .Err(e) => {
+                    painter_fail(mut p, e)
+                    return
+                }
+            }
+        }
+        HB_PAINT_POP_GROUP => {
+            if p.depth > 0 { p.depth -= 1 }
+            if p.failed.is_some() || p.layers.len() < 2 || !painter_pass(mut p) { return }
+            let src = p.layers.pop() catch { NotFound => return }
+            let src_bytes = src.len() * 4
+            let dst_idx = p.layers.len() - 1
+            let clip_idx = p.clips.len() - 1
+            let n = p.w.to_u64() * p.h.to_u64()
+            let dst_slice = p.layers[dst_idx].items.slice_mut(0, n * 4)
+            let mode = cmd.aux0
+            for i in 0u64..n {
+                let cov = p.clips[clip_idx][i]
+                if cov <= 0.0 { continue }
+                let o = i * 4
+                let s = Rgba { r: src[o], g: src[o + 1], b: src[o + 2], a: src[o + 3] }
+                let d = Rgba { r: dst_slice[o], g: dst_slice[o + 1], b: dst_slice[o + 2], a: dst_slice[o + 3] }
+                let r = paint_composite(mode, s, d)
+                dst_slice[o] = d.r + (r.r - d.r) * cov
+                dst_slice[o + 1] = d.g + (r.g - d.g) * cov
+                dst_slice[o + 2] = d.b + (r.b - d.b) * cov
+                dst_slice[o + 3] = d.a + (r.a - d.a) * cov
+            }
+            painter_free_buf(mut p, src_bytes)
+        }
+        HB_PAINT_COLOR => { painter_fill_solid(mut p, cmd.aux0 != 0, cmd.aux1) }
+        HB_PAINT_IMAGE => { painter_eval_image(mut p, cmd.aux0) }
+        HB_PAINT_LINEAR_GRAD => { painter_fill_linear(mut p, cmd) }
+        HB_PAINT_RADIAL_GRAD => { painter_fill_radial(mut p, cmd) }
+        HB_PAINT_SWEEP_GRAD => { painter_fill_sweep(mut p, cmd) }
+        _ => {}
+    }
+}
+
+/// Paints glyph `glyph` of HarfBuzz font `font_h` (unscaled font units) into `out` (`w * h * 4` premultiplied RGBA).
+pub fn Painter.paint(
+    mut p: Painter,
+    font_h: u64,
+    glyph: u32,
+    k: f32,
+    left: i32,
+    top_row: i32,
+    w: u32,
+    h: u32,
+    mut out: [u8],
+) needs { HbC } fails { PaintError } {
+    assert out.len() == w.to_u64() * h.to_u64() * 4
+    let painted: i32 = 0
+    let st = HbC.font_paint_glyph_collect(
+        font_h,
+        glyph,
+        p.paint_buf_h,
+        0,
+        PAINT_FOREGROUND,
+        PAINT_MAX_SEGMENTS,
+        PAINT_MAX_CMDS,
+        PAINT_MAX_STOPS_TOTAL,
+        mut painted,
+    )
+    if st == HB_ERR_OOM { fail .OutOfMemory }
+    if st != HB_OK { fail .Unsupported }
+    let cmd_n = HbC.paint_buf_cmd_count(p.paint_buf_h).to_u64()
+    let stop_n = HbC.paint_buf_stop_count(p.paint_buf_h).to_u64()
+    let draw_n = HbC.paint_buf_draw_count(p.paint_buf_h).to_u64()
+    p.cmds.clear()
+    for _i in 0u64..cmd_n { p.cmds.push(HbPaintCmd.default()) }
+    if cmd_n > 0 {
+        let _ = HbC.paint_buf_copy_cmds(p.paint_buf_h, 0, mut p.cmds.items.slice_mut(0, cmd_n))
+    }
+    p.stops.clear()
+    for _i in 0u64..stop_n { p.stops.push(HbColorStop.default()) }
+    if stop_n > 0 {
+        let _ = HbC.paint_buf_copy_stops(p.paint_buf_h, 0, mut p.stops.items.slice_mut(0, stop_n))
+    }
+    p.draws.clear()
+    for _i in 0u64..draw_n { p.draws.push(HbDrawOp.default()) }
+    if draw_n > 0 {
+        let _ = HbC.paint_buf_copy_draws(p.paint_buf_h, 0, mut p.draws.items.slice_mut(0, draw_n))
+    }
+    p.begin(k, left, top_row, w, h)?
+    for i in 0u64..cmd_n {
+        p.exec_cmd(p.cmds[i])
+    }
+    p.finish(mut out)?
+}

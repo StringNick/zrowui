@@ -1,0 +1,1719 @@
+namespace zrowui_core_text_doc
+
+// Private owner-thread text document model, staged upload pipeline, routing registry,
+// frame selection snapshot, and requested-byte memory probe fixtures.
+// Consolidates text_document.zig, text_document_upload.zig, text_document_registry.zig,
+// and text_document_memory_probe.zig. Uses zrowui_text.GraphemeStream (Unicode 18.0, no GCP1 blob).
+
+pub const DOC_MAX_CHUNK_UPLOAD: u64 = 256u64 << 10u64
+
+@derive(Copy, Eq, Show, Default)
+pub struct DocEndpoint {
+    pub index: u64
+    pub byte: u64
+    pub affinity: DocAffinity
+}
+
+pub struct DocObjectInput {
+    pub byte: u64
+    pub alternative: Vec<u8>
+}
+
+pub struct DocSegmentInput {
+    pub id: Vec<u8>
+    pub text: Vec<u8>
+    pub separator_after: Vec<u8>
+    pub objects: Vec<DocObjectInput>
+}
+
+pub struct DocPosition {
+    pub segment: Vec<u8>
+    pub byte: i64
+    pub affinity: DocAffinity
+}
+
+pub struct DocRange {
+    pub anchor: DocPosition
+    pub caret: DocPosition
+}
+
+pub struct DocEnvelope {
+    pub present: bool
+    pub bytes: Vec<u8>
+    pub revision: u64
+}
+
+pub fn DocEnvelope.empty() -> DocEnvelope {
+    DocEnvelope { present: false, bytes: [], revision: 0u64 }
+}
+
+pub fn DocEnvelope.take(mut e: DocEnvelope) -> Option<DocEnvelope> {
+    if !e.present { return .None }
+    e.present = false
+    let data = std.mem.take(mut e.bytes)
+    let rev = e.revision
+    e.revision = 0u64
+    .Some(DocEnvelope { present: true, bytes: data, revision: rev })
+}
+
+pub struct DocUpload {
+    pub active: bool
+    pub bytes: Vec<u8>
+    pub target_len: u64
+    pub used: u64
+    pub revision: u64
+}
+
+pub fn DocUpload.init() -> DocUpload {
+    DocUpload { active: false, bytes: [], target_len: 0u64, used: 0u64, revision: 0u64 }
+}
+
+pub fn DocUpload.abort(mut u: DocUpload) {
+    u.active = false
+    u.bytes.clear()
+    u.target_len = 0u64
+    u.used = 0u64
+    u.revision = 0u64
+}
+
+pub fn DocUpload.begin(mut u: DocUpload, revision: u64, size: u64) fails { DocError } {
+    if u.active { fail .Invalid }
+    if size > DOC_MAX_ENVELOPE { fail .Limit }
+    if size < 32u64 { fail .Invalid }
+    u.bytes = Vec.with_capacity(size)
+    u.target_len = size
+    u.used = 0u64
+    u.revision = revision
+    u.active = true
+}
+
+pub fn DocUpload.append(mut u: DocUpload, offset: u64, chunk: [u8]) fails { DocError } {
+    if !u.active { fail .Invalid }
+    if chunk.len() > DOC_MAX_CHUNK_UPLOAD { fail .Limit }
+    if offset != u.used || chunk.len() == 0u64 || chunk.len() > u.target_len - u.used {
+        fail .Invalid
+    }
+    u.bytes.push_bytes(chunk)
+    u.used += chunk.len()
+}
+
+pub fn DocUpload.take(mut u: DocUpload) -> DocEnvelope fails { DocError } {
+    if !u.active || u.used != u.target_len { fail .Invalid }
+    let env = DocEnvelope { present: true, bytes: std.mem.take(mut u.bytes), revision: u.revision }
+    u.active = false
+    u.target_len = 0u64
+    u.used = 0u64
+    u.revision = 0u64
+    env
+}
+
+@derive(Copy, Eq, Show)
+pub enum StagedStatus {
+    Progress
+    NeedsBuffers
+    Parsed
+    Ready
+    Invalid
+    Limit
+    Scratch
+    Stale
+    Obsolete
+}
+
+pub struct StagedState {
+    pub envelope: DocEnvelope
+    pub parser: UploadParser
+    pub has_parsed: bool
+    pub parsed_segments: Vec<DocSegmentDesc>
+    pub parsed_objects: Vec<DocObjectDesc>
+    pub has_scratch: bool
+    pub scratch: CandidateScratch
+    pub has_preflight: bool
+    pub preflight: ContentPreflight
+    pub has_storage: bool
+    pub storage: ContentStorage
+    pub has_candidate: bool
+    pub candidate: CandidatePrepare
+    pub has_base: bool
+    pub base: u64
+    pub snapshot_segments: Vec<DocSegmentDesc>
+    pub snapshot_objects: Vec<DocObjectDesc>
+    pub snapshot_payload: Vec<u8>
+    pub stale: bool
+    pub obsolete: bool
+}
+
+pub struct PendingPrepared {
+    pub storage: ContentStorage
+    pub scratch: CandidateScratch
+    pub candidate: CandidatePrepare
+    pub in_segments: Vec<DocSegmentDesc>
+    pub in_objects: Vec<DocObjectDesc>
+    pub in_payload: Vec<u8>
+    pub old_segments: Vec<DocSegmentDesc>
+    pub old_objects: Vec<DocObjectDesc>
+    pub old_payload: Vec<u8>
+    pub has_base: bool
+    pub base: u64
+    pub target: u64
+}
+
+pub const FRAME_SEL_MAX_SEGMENTS: u64 = 256u64
+
+@derive(Copy, Eq, Show, Default)
+pub struct FrameSelPoint {
+    pub segment: u64
+    pub byte: u64
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct FrameSelSpan {
+    pub segment: u64
+    pub start: u64
+    pub end: u64
+}
+
+pub struct DocFrameSelection {
+    pub anchor: Option<FrameSelPoint>
+    pub caret: Option<FrameSelPoint>
+    pub spans: Vec<FrameSelSpan>
+}
+
+pub fn DocFrameSelection.empty() -> DocFrameSelection {
+    DocFrameSelection { anchor: .None, caret: .None, spans: [] }
+}
+
+/// Active document state owned by a single owner thread (offset-indexed, zero raw pointers).
+pub struct TextDocument {
+    pub has_pending: bool
+    pub pending: Option<PendingPrepared>
+    pub has_staged: bool
+    pub staged: Option<StagedState>
+    pub segments: Vec<DocSegmentDesc>
+    pub objects: Vec<DocObjectDesc>
+    pub payload: Vec<u8>
+    pub boundary_ranges: Vec<BoundaryRange>
+    pub words: Vec<u64>
+    pub previous: Vec<u32>
+    pub index: Map<Vec<u8>, u64>
+    pub has_sorted_ids: bool
+    pub sorted_ids: Vec<ByteSpan>
+    pub sorted_ordinals: Vec<u32>
+    pub has_revision: bool
+    pub revision: u64
+    pub anchor: DocEndpoint
+    pub caret: DocEndpoint
+    pub has_serial: bool
+    pub selection_serial: u64
+}
+
+pub fn TextDocument.init() -> TextDocument {
+    TextDocument {
+        has_pending: false
+        pending: .None
+        has_staged: false
+        staged: .None
+        segments: []
+        objects: []
+        payload: []
+        boundary_ranges: []
+        words: []
+        previous: []
+        index: Map.new()
+        has_sorted_ids: false
+        sorted_ids: []
+        sorted_ordinals: []
+        has_revision: false
+        revision: 0u64
+        anchor: DocEndpoint.default()
+        caret: DocEndpoint.default()
+        has_serial: true
+        selection_serial: 0u64
+    }
+}
+
+priv fn doc_selection_mutated(mut d: TextDocument) {
+    if d.has_serial {
+        if d.selection_serial == std.u64.MAX {
+            d.has_serial = false
+        } else {
+            d.selection_serial += 1u64
+        }
+    }
+}
+
+priv fn doc_charge(mut total: u64, n: u64) fails { DocError } {
+    if n > DOC_MAX_BYTES - total { fail .Limit }
+    total += n
+}
+
+/// Builds packed grapheme boundary bitset + 256-byte previous-boundary jump table using `zrowui_text.GraphemeStream`.
+pub fn build_doc_boundaries(
+    text: [u8],
+    mut words: Vec<u64>,
+    mut previous: Vec<u32>,
+) -> BoundaryRange {
+    let tlen = text.len()
+    if tlen == 0u64 { return BoundaryRange.default() }
+    let word_off = words.len()
+    let prev_off = previous.len()
+    let wc = (tlen + 63u64) / 64u64
+    let pc = (tlen + 255u64) / 256u64
+    for _ in 0u64..wc {
+        words.push(0u64)
+    }
+    let start: u64 = 0u64
+    while start < tlen {
+        let end = start
+        while end < tlen && text[end] != 0x0Au8 {
+            end += 1u64
+        }
+        if end < tlen { end += 1u64 }
+        let stream = zrowui_text.GraphemeStream.new()
+        let pos = start
+        // Mark paragraph start boundary (0 of slice).
+        if pos < tlen {
+            let wi = word_off + pos / 64u64
+            words[wi] = words[wi] | (1u64 << (pos % 64u64))
+        }
+        while pos < end {
+            let sl = utf8_seq_len(text[pos])
+            if sl == 0u8 || pos + sl.to_u64() > end { break }
+            let .Some(cp) = utf8_decode_strict(text[pos..(pos + sl.to_u64())]) else { break }
+            let is_b = stream.push(cp)
+            if pos > start && is_b && pos < tlen {
+                let wi = word_off + pos / 64u64
+                words[wi] = words[wi] | (1u64 << (pos % 64u64))
+            }
+            pos += sl.to_u64()
+        }
+        start = end
+    }
+    let last: u32 = 0u32
+    for block in 0u64..pc {
+        previous.push(last)
+        let first = block * 4u64
+        let lim = min_u64(first + 4u64, wc)
+        for i in first..lim {
+            let w = words[word_off + i]
+            if w != 0u64 {
+                last = (i * 64u64 + 63u64 - clz64(w)).to_u32()
+            }
+        }
+    }
+    BoundaryRange {
+        word_off: word_off.to_u32()
+        word_len: wc.to_u32()
+        prev_off: prev_off.to_u32()
+        prev_len: pc.to_u32()
+    }
+}
+
+/// Clamps `byte` down to the nearest grapheme boundary in O(1) (at most 4 word probes).
+pub fn clamp_boundary(
+    br: BoundaryRange,
+    words: [u64],
+    previous: [u32],
+    text_len: u64,
+    byte: i64,
+) -> u64 {
+    if byte <= 0i64 { return 0u64 }
+    let off = byte.to_u64()
+    if off >= text_len { return text_len }
+    let block = off / 256u64
+    let i = off / 64u64
+    let shift = off % 64u64
+    let mask = std.u64.MAX >> (63u64 - shift)
+    let word = words[br.word_off.to_u64() + i] & mask
+    loop {
+        if word != 0u64 {
+            return i * 64u64 + 63u64 - clz64(word)
+        }
+        if i == block * 4u64 {
+            return previous[br.prev_off.to_u64() + block].to_u64()
+        }
+        i -= 1u64
+        word = words[br.word_off.to_u64() + i]
+    }
+}
+
+/// Computes rebased byte offset across a text replacement using UTF-8-safe prefix/suffix trimming.
+pub fn rebase_offset(old: [u8], next: [u8], offset: u64, affinity: DocAffinity) -> u64 {
+    if bytes_eq(old, next) { return offset }
+    let min_len = min_u64(old.len(), next.len())
+    let prefix: u64 = 0u64
+    while prefix < min_len && old[prefix] == next[prefix] {
+        prefix += 1u64
+    }
+    while prefix > 0u64 && ((prefix < old.len() && tb_is_cont(old[prefix])) || (prefix < next.len() && tb_is_cont(next[prefix]))) {
+        prefix -= 1u64
+    }
+    let max_suf = min_len - prefix
+    let suffix: u64 = 0u64
+    while suffix < max_suf && old[old.len() - suffix - 1u64] == next[next.len() - suffix - 1u64] {
+        suffix += 1u64
+    }
+    while suffix > 0u64 && (tb_is_cont(old[old.len() - suffix]) || tb_is_cont(next[next.len() - suffix])) {
+        suffix -= 1u64
+    }
+    let old_end = old.len() - suffix
+    let new_end = next.len() - suffix
+    if prefix == 0u64 && suffix == 0u64 && old.len() != 0u64 { return 0u64 }
+    if offset < prefix { return offset }
+    if offset > old_end { return new_end + (offset - old_end) }
+    if offset == old_end && old_end > prefix { return new_end }
+    if affinity == .After { new_end } else { prefix }
+}
+
+priv fn doc_pack_inputs(
+    inputs: [DocSegmentInput],
+) -> (Vec<DocSegmentDesc>, Vec<DocObjectDesc>, Vec<u8>) {
+    let segs: Vec<DocSegmentDesc> = Vec.with_capacity(inputs.len())
+    let objs: Vec<DocObjectDesc> = []
+    let pay: Vec<u8> = []
+    for i in 0u64..inputs.len() {
+        let s = inputs[i]
+        let id_off = pay.len().to_u32()
+        pay.push_bytes(s.id.view_of())
+        let id_sp = ByteSpan { off: id_off, len: s.id.len().to_u32() }
+        let tx_off = pay.len().to_u32()
+        pay.push_bytes(s.text.view_of())
+        let tx_sp = ByteSpan { off: tx_off, len: s.text.len().to_u32() }
+        let sep_off = pay.len().to_u32()
+        pay.push_bytes(s.separator_after.view_of())
+        let sep_sp = ByteSpan { off: sep_off, len: s.separator_after.len().to_u32() }
+        let obj_first = objs.len().to_u32()
+        for j in 0u64..s.objects.len() {
+            let o = s.objects[j]
+            let a_off = pay.len().to_u32()
+            pay.push_bytes(o.alternative.view_of())
+            objs.push(DocObjectDesc {
+                byte: o.byte.to_u32()
+                alternative: ByteSpan { off: a_off, len: o.alternative.len().to_u32() }
+            })
+        }
+        segs.push(DocSegmentDesc {
+            id: id_sp
+            text: tx_sp
+            separator_after: sep_sp
+            obj_first: obj_first
+            obj_count: s.objects.len().to_u32()
+        })
+    }
+    (segs, objs, pay)
+}
+
+priv fn doc_map_endpoint(
+    old_segs: [DocSegmentDesc],
+    old_pay: [u8],
+    ep: DocEndpoint,
+    next_segs: [DocSegmentDesc],
+    next_pay: [u8],
+    next_br: [BoundaryRange],
+    next_words: [u64],
+    next_prev: [u32],
+    associations: [u32],
+    plans: [RebasePlan],
+) -> DocEndpoint {
+    if next_segs.len() == 0u64 || old_segs.len() == 0u64 {
+        return DocEndpoint { index: 0u64, byte: 0u64, affinity: ep.affinity }
+    }
+    let _ = old_pay
+    let mapped = associations[ep.index]
+    if mapped == ID_JOIN_MISSING {
+        return DocEndpoint { index: 0u64, byte: 0u64, affinity: ep.affinity }
+    }
+    let mi = mapped.to_u64()
+    let byte = plans[ep.index].map(ep.byte, ep.affinity)
+    let clamped = clamp_boundary(
+        next_br[mi],
+        next_words,
+        next_prev,
+        next_segs[mi].text.len.to_u64(),
+        byte.to_i64(),
+    )
+    DocEndpoint { index: mi, byte: clamped, affinity: ep.affinity }
+}
+
+priv fn doc_candidate_to_staged(st: CandidateStatus) -> StagedStatus {
+    match st {
+        .Progress => .Progress
+        .Done => .Ready
+        .ContentInvalid | .ContentInvalidUtf8 | .ContentTableInvalid | .TransitionInvalid => .Invalid
+        .ContentLimit | .ContentTableLimit | .TransitionLimit => .Limit
+        .ContentScratch | .TransitionScratch => .Scratch
+    }
+}
+
+pub fn TextDocument.cancel_prepared(mut d: TextDocument) {
+    d.has_pending = false
+    d.pending = .None
+}
+
+pub fn TextDocument.cancel_staged(mut d: TextDocument) {
+    d.has_staged = false
+    d.staged = .None
+}
+
+priv fn doc_invalidate_staged(mut d: TextDocument) {
+    let .Some(st) = std.mem.take(mut d.staged) else { return }
+    if st.has_preflight || st.has_candidate {
+        st.obsolete = true
+        st.has_candidate = false
+        st.has_preflight = false
+        st.has_scratch = false
+        st.has_storage = false
+        st.snapshot_segments.clear()
+        st.snapshot_objects.clear()
+        st.snapshot_payload.clear()
+    }
+    d.staged = .Some(st)
+}
+
+pub fn TextDocument.begin_prepared(
+    mut d: TextDocument,
+    target: u64,
+    inputs: [DocSegmentInput],
+    caps: ContentCapacities,
+) fails { DocError } {
+    if d.has_pending || d.has_staged { fail .Busy }
+    if d.has_revision && target <= d.revision { fail .StaleRevision }
+    let (in_segs, in_objs, in_pay) = doc_pack_inputs(inputs)
+    let storage = ContentStorage.with_capacities(caps)
+    let scratch = CandidateScratch.init(in_segs.len(), d.segments.len())?
+    let content = ContentPrepare.init(in_segs.len(), scratch.content_ids.len(), scratch.content_a.len(), scratch.content_b.len())
+    let cand = CandidatePrepare.init(content)
+    d.pending = .Some(PendingPrepared {
+        storage: storage
+        scratch: scratch
+        candidate: cand
+        in_segments: in_segs
+        in_objects: in_objs
+        in_payload: in_pay
+        old_segments: d.segments.clone()
+        old_objects: d.objects.clone()
+        old_payload: d.payload.clone()
+        has_base: d.has_revision
+        base: d.revision
+        target: target
+    })
+    d.has_pending = true
+}
+
+pub fn TextDocument.advance_prepared(mut d: TextDocument, budget: u64) -> Option<CandidateStatus> {
+    let .Some(p) = d.pending.take() else { return .None }
+    let st = p.candidate.advance(
+        p.in_segments.view_of(),
+        p.in_objects.view_of(),
+        p.in_payload.view_of(),
+        p.old_segments.view_of(),
+        p.old_payload.view_of(),
+        mut p.storage,
+        mut p.scratch,
+        budget,
+    )
+    d.pending = .Some(p)
+    .Some(st)
+}
+
+pub fn TextDocument.adopt_prepared(mut d: TextDocument) fails { DocError } {
+    let .Some(p) = d.pending.take() else { fail .NoPending }
+    if p.candidate.phase != .Done {
+        d.pending = .Some(p)
+        fail .NotReady
+    }
+    if p.has_base != d.has_revision || (p.has_base && p.base != d.revision) || (d.has_revision && p.target <= d.revision) {
+        d.pending = .Some(p)
+        fail .StaleRevision
+    }
+    let anchor = doc_map_endpoint(
+        d.segments.view_of(), d.payload.view_of(), d.anchor,
+        p.storage.segments.view_of(), p.storage.payload.view_of(),
+        p.storage.outputs.view_of(), p.storage.words.view_of(), p.storage.previous.view_of(),
+        p.scratch.associations.view_of(), p.scratch.plans.view_of(),
+    )
+    let caret = doc_map_endpoint(
+        d.segments.view_of(), d.payload.view_of(), d.caret,
+        p.storage.segments.view_of(), p.storage.payload.view_of(),
+        p.storage.outputs.view_of(), p.storage.words.view_of(), p.storage.previous.view_of(),
+        p.scratch.associations.view_of(), p.scratch.plans.view_of(),
+    )
+    d.has_pending = false
+    d.segments = std.mem.take(mut p.storage.segments)
+    d.objects = std.mem.take(mut p.storage.objects)
+    d.payload = std.mem.take(mut p.storage.payload)
+    d.boundary_ranges = std.mem.take(mut p.storage.outputs)
+    d.words = std.mem.take(mut p.storage.words)
+    d.previous = std.mem.take(mut p.storage.previous)
+    d.sorted_ids = std.mem.take(mut p.storage.ids)
+    d.sorted_ordinals = std.mem.take(mut p.storage.ordinals)
+    d.has_sorted_ids = true
+    d.index = Map.new()
+    d.anchor = anchor
+    d.caret = caret
+    d.has_revision = true
+    d.revision = p.target
+    doc_selection_mutated(mut d)
+}
+
+pub fn TextDocument.begin_staged(mut d: TextDocument, mut upload: DocUpload) fails { DocError } {
+    if d.has_pending || d.has_staged { fail .Busy }
+    if !upload.active || upload.used != upload.target_len { fail .Invalid }
+    let parser = UploadParser.init_deferred(upload.target_len)?
+    let env = upload.take()?
+    d.staged = .Some(StagedState {
+        envelope: env
+        parser: parser
+        has_parsed: false
+        parsed_segments: []
+        parsed_objects: []
+        has_scratch: false
+        scratch: CandidateScratch.empty()
+        has_preflight: false
+        preflight: ContentPreflight {
+            validator: DescriptorOrchestrator {
+                sort: IdSort.empty()
+                sort_count: 0u64
+                validator: DescriptorValidator.init()
+                index: 0u64
+                id_bytes: 0u64
+                phase: .Done
+            }
+            sizer: ContentSizer.init()
+            phase: .Done
+        }
+        has_storage: false
+        storage: ContentStorage.empty()
+        has_candidate: false
+        candidate: CandidatePrepare.init(ContentPrepare.init(0u64, 0u64, 0u64, 0u64))
+        has_base: false
+        base: 0u64
+        snapshot_segments: []
+        snapshot_objects: []
+        snapshot_payload: []
+        stale: false
+        obsolete: false
+    })
+    d.has_staged = true
+}
+
+priv fn staged_status_of(st: StagedState) -> StagedStatus {
+    if st.obsolete { return .Obsolete }
+    if st.stale { return .Stale }
+    if st.has_candidate {
+        return doc_candidate_to_staged(st.candidate.status())
+    }
+    if st.has_preflight {
+        return match st.preflight.phase {
+            .Done => .Ready
+            .Invalid => .Invalid
+            .Limit => .Limit
+            .SizingLimit => .Scratch
+            _ => .Progress
+        }
+    }
+    match st.parser.status() {
+        .Pending => .Progress
+        .NeedsBuffers => .NeedsBuffers
+        .Done => .Parsed
+        .Invalid => .Invalid
+        .Limit => .Limit
+        .Scratch => .Scratch
+    }
+}
+
+pub fn TextDocument.staged_status(d: TextDocument) -> Option<StagedStatus> {
+    if d.staged is .Some(st) {
+        .Some(staged_status_of(st))
+    } else {
+        .None
+    }
+}
+
+pub fn TextDocument.advance_staged(mut d: TextDocument, budget: u64) -> Option<StagedStatus> {
+    let .Some(st) = d.staged.take() else { return .None }
+    if st.obsolete {
+        d.staged = .Some(st)
+        return .Some(.Obsolete)
+    }
+    if st.stale {
+        d.staged = .Some(st)
+        return .Some(.Stale)
+    }
+    if st.has_candidate {
+        let cs = st.candidate.advance(
+            st.parsed_segments.view_of(),
+            st.parsed_objects.view_of(),
+            st.envelope.bytes.view_of(),
+            st.snapshot_segments.view_of(),
+            st.snapshot_payload.view_of(),
+            mut st.storage,
+            mut st.scratch,
+            budget,
+        )
+        let out = doc_candidate_to_staged(cs)
+        d.staged = .Some(st)
+        return .Some(out)
+    }
+    if st.has_preflight {
+        let ps = st.preflight.advance(
+            st.parsed_segments.view_of(),
+            st.parsed_objects.view_of(),
+            st.envelope.bytes.view_of(),
+            mut st.scratch.content_ids.items.slice_mut(0u64, st.scratch.content_ids.len()),
+            mut st.scratch.content_a.items.slice_mut(0u64, st.scratch.content_a.len()),
+            mut st.scratch.content_b.items.slice_mut(0u64, st.scratch.content_b.len()),
+            budget,
+        )
+        let out: StagedStatus = match ps {
+            .Progress => .Progress
+            .Done => .Ready
+            .Invalid => .Invalid
+            .Limit => .Limit
+            .SizingLimit => .Scratch
+        }
+        d.staged = .Some(st)
+        return .Some(out)
+    }
+    let rem = budget
+    let seg_cap = st.parsed_segments.cap()
+    let obj_cap = st.parsed_objects.cap()
+    while rem != 0u64 && st.parser.status() == .Pending {
+        rem -= 1u64
+        let _ = st.parser.step(
+            st.envelope.bytes.view_of(),
+            mut st.parsed_segments,
+            mut st.parsed_objects,
+            seg_cap,
+            obj_cap,
+            1u64,
+        )
+    }
+    let out = staged_status_of(st)
+    d.staged = .Some(st)
+    .Some(out)
+}
+
+pub fn TextDocument.allocate_staged_buffers(mut d: TextDocument) fails { DocError } {
+    let .Some(st) = d.staged.take() else { fail .NoPending }
+    let .Some(counts) = st.parser.counts() else {
+        d.staged = .Some(st)
+        fail .NotReady
+    }
+    st.parsed_segments = Vec.with_capacity(counts.segments)
+    st.parsed_objects = Vec.with_capacity(counts.objects)
+    let res: Result<(), DocError> = try {
+        st.parser.attach_buffers(counts.segments, counts.objects)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    d.staged = .Some(st)
+    if res is .Err(e) {
+        fail match e {
+            DocError.Limit => DocError.Limit
+            _ => DocError.Invalid
+        }
+    }
+}
+
+pub fn TextDocument.admit_staged(mut d: TextDocument) fails { DocError } {
+    let .Some(st) = d.staged.take() else { fail .NoPending }
+    if st.obsolete {
+        d.staged = .Some(st)
+        fail .StaleRevision
+    }
+    if st.has_preflight || st.has_scratch || st.has_storage || st.has_candidate || st.parser.phase != .Done {
+        d.staged = .Some(st)
+        fail .NotReady
+    }
+    if d.has_revision && st.envelope.revision <= d.revision {
+        st.stale = true
+        d.staged = .Some(st)
+        fail .StaleRevision
+    }
+    let scratch_res = try { CandidateScratch.init(st.parsed_segments.len(), d.segments.len())? } catch { e => {
+        d.staged = .Some(st)
+        fail e
+    } }
+    let pf = ContentPreflight.init(
+        st.parsed_segments.len(),
+        scratch_res.content_ids.len(),
+        scratch_res.content_a.len(),
+        scratch_res.content_b.len(),
+    ) catch { _ => {
+        d.staged = .Some(st)
+        fail .Invalid
+    } }
+    st.scratch = scratch_res
+    st.has_scratch = true
+    st.preflight = pf
+    st.has_preflight = true
+    st.has_base = d.has_revision
+    st.base = d.revision
+    st.snapshot_segments = d.segments.clone()
+    st.snapshot_objects = d.objects.clone()
+    st.snapshot_payload = d.payload.clone()
+    d.staged = .Some(st)
+}
+
+pub fn TextDocument.allocate_staged_storage(mut d: TextDocument) fails { DocError } {
+    let .Some(st) = d.staged.take() else { fail .NoPending }
+    if st.obsolete || st.stale {
+        d.staged = .Some(st)
+        fail .StaleRevision
+    }
+    if st.has_candidate || st.has_storage || !st.has_preflight {
+        d.staged = .Some(st)
+        fail .NotReady
+    }
+    let .Some(caps) = st.preflight.result() else {
+        d.staged = .Some(st)
+        fail .NotReady
+    }
+    if st.has_base != d.has_revision || (st.has_base && st.base != d.revision) || (d.has_revision && st.envelope.revision <= d.revision) {
+        d.staged = .Some(st)
+        fail .StaleRevision
+    }
+    st.storage = ContentStorage.with_capacities(caps)
+    st.has_storage = true
+    let content = ContentPrepare.init(
+        st.parsed_segments.len(),
+        st.scratch.content_ids.len(),
+        st.scratch.content_a.len(),
+        st.scratch.content_b.len(),
+    )
+    st.has_preflight = false
+    st.candidate = CandidatePrepare.init(content)
+    st.has_candidate = true
+    d.staged = .Some(st)
+}
+
+pub fn TextDocument.adopt_staged(mut d: TextDocument) fails { DocError } {
+    let .Some(st) = d.staged.take() else { fail .NoPending }
+    if st.obsolete {
+        d.staged = .Some(st)
+        fail .StaleRevision
+    }
+    if !st.has_candidate || st.candidate.phase != .Done {
+        d.staged = .Some(st)
+        fail .NotReady
+    }
+    if st.has_base != d.has_revision || (st.has_base && st.base != d.revision) || (d.has_revision && st.envelope.revision <= d.revision) {
+        d.staged = .Some(st)
+        fail .StaleRevision
+    }
+    let anchor = doc_map_endpoint(
+        d.segments.view_of(), d.payload.view_of(), d.anchor,
+        st.storage.segments.view_of(), st.storage.payload.view_of(),
+        st.storage.outputs.view_of(), st.storage.words.view_of(), st.storage.previous.view_of(),
+        st.scratch.associations.view_of(), st.scratch.plans.view_of(),
+    )
+    let caret = doc_map_endpoint(
+        d.segments.view_of(), d.payload.view_of(), d.caret,
+        st.storage.segments.view_of(), st.storage.payload.view_of(),
+        st.storage.outputs.view_of(), st.storage.words.view_of(), st.storage.previous.view_of(),
+        st.scratch.associations.view_of(), st.scratch.plans.view_of(),
+    )
+    let target = st.envelope.revision
+    d.has_staged = false
+    d.segments = std.mem.take(mut st.storage.segments)
+    d.objects = std.mem.take(mut st.storage.objects)
+    d.payload = std.mem.take(mut st.storage.payload)
+    d.boundary_ranges = std.mem.take(mut st.storage.outputs)
+    d.words = std.mem.take(mut st.storage.words)
+    d.previous = std.mem.take(mut st.storage.previous)
+    d.sorted_ids = std.mem.take(mut st.storage.ids)
+    d.sorted_ordinals = std.mem.take(mut st.storage.ordinals)
+    d.has_sorted_ids = true
+    d.index = Map.new()
+    d.anchor = anchor
+    d.caret = caret
+    d.has_revision = true
+    d.revision = target
+    doc_selection_mutated(mut d)
+}
+
+/// Synchronous atomic document update (validates all IDs, UTF-8, limits, and objects before swapping).
+pub fn TextDocument.update(mut d: TextDocument, revision: u64, inputs: [DocSegmentInput]) fails { DocError } {
+    if d.has_revision && revision <= d.revision { fail .StaleRevision }
+    if inputs.len() > DOC_MAX_COUNT { fail .Limit }
+    let next_segs: Vec<DocSegmentDesc> = Vec.with_capacity(inputs.len())
+    let next_objs: Vec<DocObjectDesc> = []
+    let next_pay: Vec<u8> = []
+    let next_br: Vec<BoundaryRange> = Vec.with_capacity(inputs.len())
+    let next_words: Vec<u64> = []
+    let next_prev: Vec<u32> = []
+    let next_ids: Vec<ByteSpan> = Vec.with_capacity(inputs.len())
+    let total: u64 = 0u64
+    let id_bytes: u64 = 0u64
+    let obj_total: u64 = 0u64
+    for i in 0u64..inputs.len() {
+        let s = inputs[i]
+        doc_charge(mut id_bytes, s.id.len())?
+        if s.id.len() == 0u64 { fail .Invalid }
+        if !zrowui_text.utf8_valid(s.text.view_of()) || !zrowui_text.utf8_valid(s.separator_after.view_of()) {
+            fail .Invalid
+        }
+        if s.objects.len() > DOC_MAX_COUNT - obj_total { fail .Limit }
+        obj_total += s.objects.len()
+        doc_charge(mut total, s.text.len())?
+        doc_charge(mut total, s.separator_after.len())?
+        let obj_first = next_objs.len().to_u32()
+        let has_prev = false
+        let prev_byte: u64 = 0u64
+        for j in 0u64..s.objects.len() {
+            let obj = s.objects[j]
+            if has_prev && obj.byte <= prev_byte { fail .Invalid }
+            let tlen = s.text.len()
+            if obj.byte > tlen || tlen - obj.byte < 3u64
+                || s.text[obj.byte] != 0xEFu8
+                || s.text[obj.byte + 1u64] != 0xBFu8
+                || s.text[obj.byte + 2u64] != 0xBCu8
+                || !zrowui_text.utf8_valid(obj.alternative.view_of())
+            {
+                fail .Invalid
+            }
+            doc_charge(mut total, obj.alternative.len())?
+            let a_off = next_pay.len().to_u32()
+            next_pay.push_bytes(obj.alternative.view_of())
+            next_objs.push(DocObjectDesc {
+                byte: obj.byte.to_u32()
+                alternative: ByteSpan { off: a_off, len: obj.alternative.len().to_u32() }
+            })
+            has_prev = true
+            prev_byte = obj.byte
+        }
+        let id_off = next_pay.len().to_u32()
+        next_pay.push_bytes(s.id.view_of())
+        let id_span = ByteSpan { off: id_off, len: s.id.len().to_u32() }
+        let tx_off = next_pay.len().to_u32()
+        next_pay.push_bytes(s.text.view_of())
+        let sep_off = next_pay.len().to_u32()
+        next_pay.push_bytes(s.separator_after.view_of())
+        let br = build_doc_boundaries(s.text.view_of(), mut next_words, mut next_prev)
+        next_br.push(br)
+        next_ids.push(id_span)
+        next_segs.push(DocSegmentDesc {
+            id: id_span
+            text: ByteSpan { off: tx_off, len: s.text.len().to_u32() }
+            separator_after: ByteSpan { off: sep_off, len: s.separator_after.len().to_u32() }
+            obj_first: obj_first
+            obj_count: s.objects.len().to_u32()
+        })
+    }
+    let next_ords: Vec<u32> = []
+    if inputs.len() > 0u64 {
+        let count = inputs.len()
+        let sort_a: Vec<u32> = Vec.filled(count, 0u32)
+        let sort_b: Vec<u32> = Vec.filled(count, 0u32)
+        let sorter = IdSort.init(count, count, count)?
+        while sorter.state != .Done {
+            let _ = sorter.step(next_ids.view_of(), next_pay.view_of(), mut sort_a.slice_mut(0u64, count), mut sort_b.slice_mut(0u64, count), 4096u64)
+        }
+        if sorter.outcome != .Success { fail .Invalid }
+        next_ords = if sorter.source_a { move sort_a } else { move sort_b }
+    }
+    let anchor = doc_rebase_endpoint_sorted(d, d.anchor, next_segs.view_of(), next_pay.view_of(), next_br.view_of(), next_words.view_of(), next_prev.view_of(), next_ids.view_of(), next_ords.view_of())
+    let caret = doc_rebase_endpoint_sorted(d, d.caret, next_segs.view_of(), next_pay.view_of(), next_br.view_of(), next_words.view_of(), next_prev.view_of(), next_ids.view_of(), next_ords.view_of())
+    d.cancel_prepared()
+    doc_invalidate_staged(mut d)
+    d.has_sorted_ids = true
+    d.sorted_ids = move next_ids
+    d.sorted_ordinals = move next_ords
+    d.segments = next_segs
+    d.objects = next_objs
+    d.payload = next_pay
+    d.boundary_ranges = next_br
+    d.words = next_words
+    d.previous = next_prev
+    d.index = Map.new()
+    d.anchor = anchor
+    d.caret = caret
+    d.has_revision = true
+    d.revision = revision
+    doc_selection_mutated(mut d)
+}
+
+priv fn doc_rebase_endpoint_sorted(
+    d: TextDocument,
+    ep: DocEndpoint,
+    next_segs: [DocSegmentDesc],
+    next_pay: [u8],
+    next_br: [BoundaryRange],
+    next_words: [u64],
+    next_prev: [u32],
+    next_ids: [ByteSpan],
+    next_ords: [u32],
+) -> DocEndpoint {
+    if next_segs.len() == 0u64 || d.segments.len() == 0u64 {
+        return DocEndpoint { index: 0u64, byte: 0u64, affinity: ep.affinity }
+    }
+    let old_seg = d.segments[ep.index]
+    let old_id = old_seg.id.slice_of(d.payload.view_of())
+    let lk = IdLookup.init(next_ords.len())
+    while !lk.done() {
+        let _ = lk.step(next_ids, next_pay, next_ords, old_id, 4096u64)
+    }
+    let .Some(ord) = lk.result() else {
+        return DocEndpoint { index: 0u64, byte: 0u64, affinity: ep.affinity }
+    }
+    let i = ord.to_u64()
+    let byte = rebase_offset(
+        old_seg.text.slice_of(d.payload.view_of()),
+        next_segs[i].text.slice_of(next_pay),
+        ep.byte,
+        ep.affinity,
+    )
+    let clamped = clamp_boundary(next_br[i], next_words, next_prev, next_segs[i].text.len.to_u64(), byte.to_i64())
+    DocEndpoint { index: i, byte: clamped, affinity: ep.affinity }
+}
+
+priv fn doc_normalize_point(d: TextDocument, seg_id: [u8], byte: i64, affinity: DocAffinity) -> DocEndpoint fails { DocError } {
+    if d.segments.len() == 0u64 {
+        if seg_id.len() != 0u64 || byte != 0i64 { fail .Invalid }
+        return DocEndpoint { index: 0u64, byte: 0u64, affinity: affinity }
+    }
+    let idx: u64 = if d.has_sorted_ids {
+        let lk = IdLookup.init(d.sorted_ordinals.len())
+        while !lk.done() {
+            let _ = lk.step(d.sorted_ids.view_of(), d.payload.view_of(), d.sorted_ordinals.view_of(), seg_id, 4096u64)
+        }
+        let .Some(ord) = lk.result() else { fail .Invalid }
+        ord.to_u64()
+    } else {
+        let key: Vec<u8> = []
+        key.push_bytes(seg_id)
+        let .Some(found) = d.index.lookup(key) else { fail .Invalid }
+        found
+    }
+    let clamped = clamp_boundary(
+        d.boundary_ranges[idx],
+        d.words.view_of(),
+        d.previous.view_of(),
+        d.segments[idx].text.len.to_u64(),
+        byte,
+    )
+    DocEndpoint { index: idx, byte: clamped, affinity: affinity }
+}
+
+pub fn TextDocument.set_selection(
+    mut d: TextDocument,
+    anchor_id: [u8],
+    anchor_byte: i64,
+    anchor_aff: DocAffinity,
+    caret_id: [u8],
+    caret_byte: i64,
+    caret_aff: DocAffinity,
+) fails { DocError } {
+    let a = doc_normalize_point(d, anchor_id, anchor_byte, anchor_aff)?
+    let b = doc_normalize_point(d, caret_id, caret_byte, caret_aff)?
+    d.anchor = a
+    d.caret = b
+    doc_selection_mutated(mut d)
+}
+
+pub fn TextDocument.selection(d: TextDocument) -> DocRange {
+    let id_a: Vec<u8> = []
+    let id_b: Vec<u8> = []
+    if d.segments.len() != 0u64 {
+        id_a.push_bytes(d.segments[d.anchor.index].id.slice_of(d.payload.view_of()))
+        id_b.push_bytes(d.segments[d.caret.index].id.slice_of(d.payload.view_of()))
+    }
+    DocRange {
+        anchor: DocPosition { segment: id_a, byte: d.anchor.byte.to_i64(), affinity: d.anchor.affinity }
+        caret: DocPosition { segment: id_b, byte: d.caret.byte.to_i64(), affinity: d.caret.affinity }
+    }
+}
+
+priv fn frame_endpoint_valid(d: TextDocument, ep: DocEndpoint) -> bool {
+    if ep.index >= d.segments.len() || ep.index >= d.boundary_ranges.len() { return false }
+    let tlen = d.segments[ep.index].text.len.to_u64()
+    if ep.byte > tlen { return false }
+    if ep.byte == tlen { return true }
+    let br = d.boundary_ranges[ep.index]
+    let word = ep.byte / 64u64
+    word < br.word_len.to_u64() && (d.words[br.word_off.to_u64() + word] & (1u64 << (ep.byte % 64u64))) != 0u64
+}
+
+pub fn TextDocument.frame_selection(d: TextDocument) -> DocFrameSelection fails { DocError } {
+    let out = DocFrameSelection.empty()
+    if d.segments.len() == 0u64 {
+        if d.anchor.index != 0u64 || d.caret.index != 0u64 || d.anchor.byte != 0u64 || d.caret.byte != 0u64 {
+            fail .Invalid
+        }
+        return out
+    }
+    if !frame_endpoint_valid(d, d.anchor) || !frame_endpoint_valid(d, d.caret) {
+        fail .Invalid
+    }
+    out.anchor = .Some(FrameSelPoint { segment: d.anchor.index, byte: d.anchor.byte })
+    out.caret = .Some(FrameSelPoint { segment: d.caret.index, byte: d.caret.byte })
+    let a = d.anchor
+    let b = d.caret
+    if a.index > b.index || (a.index == b.index && a.byte > b.byte) {
+        let tmp = a
+        a = b
+        b = tmp
+    }
+    if b.index - a.index >= FRAME_SEL_MAX_SEGMENTS { fail .Limit }
+    for i in a.index..=b.index {
+        let start = if i == a.index { a.byte } else { 0u64 }
+        let end = if i == b.index { b.byte } else { d.segments[i].text.len.to_u64() }
+        if start < end {
+            out.spans.push(FrameSelSpan { segment: i, start: start, end: end })
+        }
+    }
+    out
+}
+
+pub fn TextDocument.select_all(mut d: TextDocument) {
+    doc_selection_mutated(mut d)
+    if d.segments.len() == 0u64 { return }
+    d.anchor = DocEndpoint { index: 0u64, byte: 0u64, affinity: .Before }
+    let last_idx = d.segments.len() - 1u64
+    let last_len = d.segments[last_idx].text.len.to_u64()
+    d.caret = DocEndpoint { index: last_idx, byte: last_len, affinity: .Before }
+    if last_idx != 0u64 || last_len != 0u64 {
+        d.anchor.affinity = .After
+    }
+}
+
+pub fn TextDocument.selected_text(d: TextDocument, mut out: Vec<u8>) {
+    out.clear()
+    if d.segments.len() == 0u64 { return }
+    let a = d.anchor
+    let b = d.caret
+    if a.index > b.index || (a.index == b.index && a.byte > b.byte) {
+        let tmp = a
+        a = b
+        b = tmp
+    }
+    let pay = d.payload.view_of()
+    for i in a.index..=b.index {
+        let seg = d.segments[i]
+        let txt = seg.text.slice_of(pay)
+        let from = if i == a.index { a.byte } else { 0u64 }
+        let to = if i == b.index { b.byte } else { txt.len() }
+        let at = from
+        let obj_first = seg.obj_first.to_u64()
+        for j in 0u64..seg.obj_count.to_u64() {
+            let obj = d.objects[obj_first + j]
+            let ob = obj.byte.to_u64()
+            if ob < from { continue }
+            if ob + 3u64 > to { break }
+            out.push_bytes(txt[at..ob])
+            out.push_bytes(obj.alternative.slice_of(pay))
+            at = ob + 3u64
+        }
+        out.push_bytes(txt[at..to])
+        if i != b.index {
+            out.push_bytes(seg.separator_after.slice_of(pay))
+        }
+    }
+}
+
+// ---- Session, GenerationSource, Owner ----
+
+@derive(Copy, Eq, Show)
+pub enum DocSessionPhase {
+    Idle
+    Upload
+    Parse
+    Preflight
+    Candidate
+    Terminal
+}
+
+@derive(Copy, Eq, Show)
+pub enum DocSessionOutcome {
+    Adopted
+    Cancelled
+    Invalid
+    Limit
+    Scratch
+    Stale
+    Obsolete
+}
+
+@derive(Copy, Eq, Show)
+pub enum DocSessionStatus {
+    Idle
+    Uploading
+    Progress
+    NeedsBuffers
+    Parsed
+    PreflightReady
+    ReadyToAdopt
+    Terminal
+}
+
+@derive(Copy, Eq, Show)
+pub struct DocSessionPoll {
+    pub phase: DocSessionPhase
+    pub status: DocSessionStatus
+    pub outcome: Option<DocSessionOutcome>
+}
+
+@derive(Copy)
+pub struct GenerationSource {
+    pub last: u64
+}
+
+pub fn GenerationSource.init() -> GenerationSource {
+    GenerationSource { last: 0u64 }
+}
+
+pub fn GenerationSource.next(mut g: GenerationSource) -> u64 fails { DocError } {
+    if g.last == std.u64.MAX { fail .Exhausted }
+    g.last += 1u64
+    g.last
+}
+
+pub struct DocOwner {
+    pub doc: TextDocument
+    pub upload: DocUpload
+    pub has_last_token: bool
+    pub last_token: u64
+    pub has_token: bool
+    pub token: u64
+    pub phase: DocSessionPhase
+    pub outcome: Option<DocSessionOutcome>
+    pub stopped: bool
+    pub live: bool
+}
+
+pub fn DocOwner.init() -> DocOwner {
+    DocOwner {
+        doc: TextDocument.init()
+        upload: DocUpload.init()
+        has_last_token: false
+        last_token: 0u64
+        has_token: false
+        token: 0u64
+        phase: .Idle
+        outcome: .None
+        stopped: false
+        live: true
+    }
+}
+
+priv fn owner_check(o: DocOwner, token: u64) fails { DocError } {
+    if !o.live || o.stopped { fail .Stopped }
+    if !o.has_token || o.token != token { fail .StaleToken }
+}
+
+pub fn DocOwner.begin(mut o: DocOwner, mut source: GenerationSource, target: u64, size: u64) -> u64 fails { DocError } {
+    if !o.live || o.stopped { fail .Stopped }
+    let token = source.next()?
+    if o.has_last_token && token <= o.last_token { fail .StaleToken }
+    if o.phase != .Idle || o.doc.has_pending || o.doc.has_staged { fail .Busy }
+    o.upload.begin(target, size)?
+    o.has_last_token = true
+    o.last_token = token
+    o.has_token = true
+    o.token = token
+    o.phase = .Upload
+    o.outcome = .None
+    token
+}
+
+pub fn DocOwner.append(mut o: DocOwner, token: u64, offset: u64, bytes: [u8]) fails { DocError } {
+    owner_check(o, token)?
+    if o.phase != .Upload { fail .NotReady }
+    o.upload.append(offset, bytes)?
+}
+
+pub fn DocOwner.finish(mut o: DocOwner, token: u64) fails { DocError } {
+    owner_check(o, token)?
+    if o.phase != .Upload { fail .NotReady }
+    let up = DocUpload {
+        active: o.upload.active
+        bytes: std.mem.take(mut o.upload.bytes)
+        target_len: o.upload.target_len
+        used: o.upload.used
+        revision: o.upload.revision
+    }
+    o.upload.active = false
+    o.upload.target_len = 0u64
+    o.upload.used = 0u64
+    o.upload.revision = 0u64
+    o.doc.begin_staged(mut up) catch {
+        e => {
+            o.upload = up
+            fail e
+        }
+    }
+    o.phase = .Parse
+}
+
+pub fn DocOwner.poll(o: DocOwner, token: u64) -> DocSessionPoll fails { DocError } {
+    if !o.live { fail .Stopped }
+    if !o.has_token || o.token != token { fail .StaleToken }
+    if o.outcome is .Some(oc) {
+        return DocSessionPoll { phase: .Terminal, status: .Terminal, outcome: .Some(oc) }
+    }
+    if o.phase == .Upload {
+        return DocSessionPoll { phase: .Upload, status: .Uploading, outcome: .None }
+    }
+    if o.phase == .Idle {
+        return DocSessionPoll { phase: .Idle, status: .Idle, outcome: .None }
+    }
+    let .Some(st) = o.doc.staged_status() else { fail .NoPending }
+    let term: Option<DocSessionOutcome> = match st {
+        .Invalid => .Some(.Invalid)
+        .Limit => .Some(.Limit)
+        .Scratch => .Some(.Scratch)
+        .Stale => .Some(.Stale)
+        .Obsolete => .Some(.Obsolete)
+        _ => .None
+    }
+    if term is .Some(oc) {
+        return DocSessionPoll { phase: .Terminal, status: .Terminal, outcome: .Some(oc) }
+    }
+    let status: DocSessionStatus = match st {
+        .Progress => .Progress
+        .NeedsBuffers => .NeedsBuffers
+        .Parsed => .Parsed
+        .Ready => if o.phase == .Preflight { .PreflightReady } else { .ReadyToAdopt }
+        _ => .Terminal
+    }
+    DocSessionPoll { phase: o.phase, status: status, outcome: .None }
+}
+
+pub fn DocOwner.advance(mut o: DocOwner, token: u64, budget: u64) -> DocSessionPoll fails { DocError } {
+    owner_check(o, token)?
+    let rem = budget
+    while rem != 0u64 {
+        rem -= 1u64
+        if o.poll(token)?.status != .Progress { break }
+        let _ = o.doc.advance_staged(1u64)
+    }
+    let res = o.poll(token)?
+    if budget != 0u64 && res.status == .Terminal {
+        o.outcome = res.outcome
+    }
+    res
+}
+
+pub fn DocOwner.allocate_buffers(mut o: DocOwner, token: u64) fails { DocError } {
+    owner_check(o, token)?
+    if o.poll(token)?.status != .NeedsBuffers { fail .NotReady }
+    o.doc.allocate_staged_buffers()?
+}
+
+pub fn DocOwner.admit(mut o: DocOwner, token: u64) fails { DocError } {
+    owner_check(o, token)?
+    if o.poll(token)?.status != .Parsed { fail .NotReady }
+    o.doc.admit_staged() catch {
+        DocError.StaleRevision => {
+            o.outcome = .Some(.Stale)
+            fail .StaleRevision
+        }
+        e => { fail e }
+    }
+    o.phase = .Preflight
+}
+
+pub fn DocOwner.allocate_storage(mut o: DocOwner, token: u64) fails { DocError } {
+    owner_check(o, token)?
+    if o.poll(token)?.status != .PreflightReady { fail .NotReady }
+    o.doc.allocate_staged_storage()?
+    o.phase = .Candidate
+}
+
+pub fn DocOwner.adopt(mut o: DocOwner, token: u64) fails { DocError } {
+    owner_check(o, token)?
+    if o.poll(token)?.status != .ReadyToAdopt { fail .NotReady }
+    o.doc.adopt_staged()?
+    o.phase = .Terminal
+    o.outcome = .Some(.Adopted)
+}
+
+priv fn owner_release(mut o: DocOwner) {
+    if o.phase == .Upload {
+        o.upload.abort()
+    } else if o.phase != .Idle && o.phase != .Terminal {
+        o.doc.cancel_staged()
+    }
+}
+
+pub fn DocOwner.cancel(mut o: DocOwner, token: u64) fails { DocError } {
+    owner_check(o, token)?
+    if o.poll(token)?.status == .Terminal { fail .NotReady }
+    owner_release(mut o)
+    o.phase = .Terminal
+    o.outcome = .Some(.Cancelled)
+}
+
+pub fn DocOwner.acknowledge(mut o: DocOwner, token: u64) fails { DocError } {
+    if !o.has_token || o.token != token { fail .StaleToken }
+    if o.poll(token)?.status != .Terminal { fail .NotReady }
+    owner_release(mut o)
+    o.phase = .Idle
+    o.outcome = .None
+    o.has_token = false
+    o.token = 0u64
+}
+
+pub fn DocOwner.stop(mut o: DocOwner) {
+    if o.stopped { return }
+    if o.has_token {
+        let pol = try { o.poll(o.token)? } catch { _ => DocSessionPoll { phase: .Terminal, status: .Terminal, outcome: .Some(.Cancelled) } }
+        owner_release(mut o)
+        o.phase = .Terminal
+        o.outcome = if pol.status == .Terminal { pol.outcome } else { .Some(.Cancelled) }
+    }
+    o.stopped = true
+}
+
+// ---- text_document_registry ----
+
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct DocHandle {
+    pub identity: u64
+}
+
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct DocToken {
+    pub owner: DocHandle
+    pub generation: u64
+}
+
+pub struct DocBinding {
+    pub index: u32
+    pub generation: u32
+    pub revision: u64
+    pub segment: u64
+    pub id: Vec<u8>
+    pub incarnation: u64
+}
+
+pub const DOC_MAX_BINDINGS: u64 = 256u64
+
+@derive(Copy, Eq, Show, Default)
+pub struct SelectionStamp {
+    pub registry_id: u64
+    pub token: DocToken
+    pub serial: u64
+}
+
+pub struct RegistryFrameSelection {
+    pub context: u64
+    pub service: u64
+    pub stamp: SelectionStamp
+    pub revision: u64
+    pub selection: DocFrameSelection
+}
+
+pub struct DocRegistry {
+    pub registry_id: u64
+    pub source: GenerationSource
+    pub last_identity: u64
+    pub last_binding: u64
+    pub has_owner: bool
+    pub owner: DocOwner
+    pub closed: bool
+    pub bindings: Vec<DocBinding>
+}
+
+pub fn DocRegistry.init(registry_id: u64) -> DocRegistry {
+    DocRegistry {
+        registry_id: registry_id
+        source: GenerationSource.init()
+        last_identity: 0u64
+        last_binding: 0u64
+        has_owner: false
+        owner: DocOwner.init()
+        closed: false
+        bindings: []
+    }
+}
+
+pub fn DocRegistry.clear_bindings(mut r: DocRegistry) {
+    r.bindings.clear()
+}
+
+pub fn DocRegistry.create(mut r: DocRegistry) -> DocHandle fails { DocError } {
+    if r.closed { fail .Stopped }
+    if r.has_owner { fail .Busy }
+    if r.last_identity == std.u64.MAX { fail .Exhausted }
+    r.last_identity += 1u64
+    r.owner = DocOwner.init()
+    r.has_owner = true
+    DocHandle { identity: r.last_identity }
+}
+
+priv fn reg_check_owner(r: DocRegistry, handle: DocHandle) fails { DocError } {
+    if r.closed || handle.identity == 0u64 || handle.identity != r.last_identity || !r.has_owner {
+        fail .StaleOwner
+    }
+}
+
+priv fn reg_check_session(r: DocRegistry, token: DocToken) fails { DocError } {
+    reg_check_owner(r, token.owner)?
+    let _ = r.owner.poll(token.generation)?
+}
+
+priv fn reg_check_active(r: DocRegistry, token: DocToken) fails { DocError } {
+    reg_check_session(r, token)?
+    if r.owner.stopped { fail .Stopped }
+}
+
+pub fn DocRegistry.validate_session(r: DocRegistry, token: DocToken) fails { DocError } {
+    reg_check_session(r, token)?
+}
+
+pub fn DocRegistry.begin(mut r: DocRegistry, handle: DocHandle, target: u64, size: u64) -> DocToken fails { DocError } {
+    reg_check_owner(r, handle)?
+    let gen = r.owner.begin(mut r.source, target, size)?
+    r.clear_bindings()
+    DocToken { owner: handle, generation: gen }
+}
+
+pub fn DocRegistry.append(mut r: DocRegistry, token: DocToken, offset: u64, bytes: [u8]) fails { DocError } {
+    reg_check_session(r, token)?
+    r.owner.append(token.generation, offset, bytes)?
+}
+
+pub fn DocRegistry.finish(mut r: DocRegistry, token: DocToken) fails { DocError } {
+    reg_check_session(r, token)?
+    r.owner.finish(token.generation)?
+}
+
+pub fn DocRegistry.poll(r: DocRegistry, token: DocToken) -> DocSessionPoll fails { DocError } {
+    reg_check_owner(r, token.owner)?
+    r.owner.poll(token.generation)?
+}
+
+pub fn DocRegistry.advance(mut r: DocRegistry, token: DocToken, budget: u64) -> DocSessionPoll fails { DocError } {
+    reg_check_session(r, token)?
+    r.owner.advance(token.generation, budget)?
+}
+
+pub fn DocRegistry.allocate_buffers(mut r: DocRegistry, token: DocToken) fails { DocError } {
+    reg_check_session(r, token)?
+    r.owner.allocate_buffers(token.generation)?
+}
+
+pub fn DocRegistry.admit(mut r: DocRegistry, token: DocToken) fails { DocError } {
+    reg_check_session(r, token)?
+    r.owner.admit(token.generation)?
+}
+
+pub fn DocRegistry.allocate_storage(mut r: DocRegistry, token: DocToken) fails { DocError } {
+    reg_check_session(r, token)?
+    r.owner.allocate_storage(token.generation)?
+}
+
+pub fn DocRegistry.adopt(mut r: DocRegistry, token: DocToken) fails { DocError } {
+    reg_check_session(r, token)?
+    r.owner.adopt(token.generation)?
+    r.clear_bindings()
+}
+
+pub fn DocRegistry.cancel(mut r: DocRegistry, token: DocToken) fails { DocError } {
+    reg_check_session(r, token)?
+    r.owner.cancel(token.generation)?
+}
+
+pub fn DocRegistry.acknowledge(mut r: DocRegistry, token: DocToken) fails { DocError } {
+    reg_check_session(r, token)?
+    r.owner.acknowledge(token.generation)?
+    r.clear_bindings()
+}
+
+pub fn DocRegistry.stop(mut r: DocRegistry, token: DocToken) fails { DocError } {
+    reg_check_session(r, token)?
+    r.owner.stop()
+    r.clear_bindings()
+}
+
+pub fn DocRegistry.bind(
+    mut r: DocRegistry,
+    token: DocToken,
+    revision: u64,
+    index: u32,
+    generation: u32,
+    id: [u8],
+    node_text: [u8],
+) fails { DocError } {
+    reg_check_active(r, token)?
+    if !r.owner.doc.has_revision || r.owner.doc.revision != revision { fail .StaleRevision }
+    let found = false
+    let seg_idx: u64 = 0u64
+    let pay = r.owner.doc.payload.view_of()
+    for i in 0u64..r.owner.doc.segments.len() {
+        let seg = r.owner.doc.segments[i]
+        if bytes_eq(seg.id.slice_of(pay), id) {
+            if !bytes_eq(seg.text.slice_of(pay), node_text) { fail .Invalid }
+            found = true
+            seg_idx = i
+            break
+        }
+    }
+    if !found { fail .Invalid }
+    for b in r.bindings.view_of() {
+        if b.index == index || bytes_eq(b.id.view_of(), id) { fail .Invalid }
+    }
+    if r.bindings.len() >= DOC_MAX_BINDINGS || id.len() > 4096u64 { fail .Limit }
+    if r.last_binding == std.u64.MAX { fail .Exhausted }
+    let copy: Vec<u8> = []
+    copy.push_bytes(id)
+    let inc = r.last_binding + 1u64
+    r.bindings.push(DocBinding {
+        index: index
+        generation: generation
+        revision: revision
+        segment: seg_idx
+        id: copy
+        incarnation: inc
+    })
+    r.last_binding = inc
+}
+
+pub fn DocRegistry.selection_stamp(r: DocRegistry, token: DocToken) -> Option<SelectionStamp> fails { DocError } {
+    reg_check_active(r, token)?
+    if !r.owner.doc.has_serial { return .None }
+    .Some(SelectionStamp {
+        registry_id: r.registry_id
+        token: token
+        serial: r.owner.doc.selection_serial
+    })
+}
+
+pub fn DocRegistry.selection_stamp_current(r: DocRegistry, stamp: SelectionStamp) -> bool {
+    if stamp.registry_id != r.registry_id { return false }
+    let ok = try {
+        reg_check_active(r, stamp.token)?
+        true
+    } catch { _ => false }
+    if !ok || !r.owner.doc.has_serial { return false }
+    r.owner.doc.selection_serial == stamp.serial
+}
+
+pub fn DocRegistry.frame_selection(
+    r: DocRegistry,
+    token: DocToken,
+    context: u64,
+    service: u64,
+) -> RegistryFrameSelection fails { DocError } {
+    if context == 0u64 || service == 0u64 { fail .Invalid }
+    reg_check_active(r, token)?
+    if !r.owner.doc.has_revision { fail .NotReady }
+    if !r.owner.doc.has_serial { fail .Exhausted }
+    let sel = r.owner.doc.frame_selection()?
+    RegistryFrameSelection {
+        context: context
+        service: service
+        stamp: SelectionStamp { registry_id: r.registry_id, token: token, serial: r.owner.doc.selection_serial }
+        revision: r.owner.doc.revision
+        selection: sel
+    }
+}
+
+pub fn DocRegistry.frame_selection_current(
+    r: DocRegistry,
+    snap: RegistryFrameSelection,
+    context: u64,
+    service: u64,
+) -> bool {
+    if context == 0u64 || service == 0u64 || snap.context != context || snap.service != service
+        || snap.stamp.registry_id != r.registry_id
+    {
+        return false
+    }
+    let ok = try {
+        reg_check_active(r, snap.stamp.token)?
+        true
+    } catch { _ => false }
+    if !ok { return false }
+    r.owner.doc.has_revision && r.owner.doc.revision == snap.revision
+        && r.owner.doc.has_serial && r.owner.doc.selection_serial == snap.stamp.serial
+}
+
+pub fn DocRegistry.set_selection(
+    mut r: DocRegistry,
+    token: DocToken,
+    anchor_id: [u8],
+    anchor_byte: i64,
+    anchor_aff: DocAffinity,
+    caret_id: [u8],
+    caret_byte: i64,
+    caret_aff: DocAffinity,
+) fails { DocError } {
+    reg_check_active(r, token)?
+    r.owner.doc.set_selection(anchor_id, anchor_byte, anchor_aff, caret_id, caret_byte, caret_aff)?
+}
+
+pub fn DocRegistry.select_all(mut r: DocRegistry, token: DocToken) fails { DocError } {
+    reg_check_active(r, token)?
+    r.owner.doc.select_all()
+}
+
+pub fn DocRegistry.selected_text(r: DocRegistry, token: DocToken, mut out: Vec<u8>) fails { DocError } {
+    reg_check_active(r, token)?
+    r.owner.doc.selected_text(mut out)
+}
+
+pub fn DocRegistry.selection_snapshot(r: DocRegistry, token: DocToken, mut out: Vec<u8>) fails { DocError } {
+    reg_check_active(r, token)?
+    if !r.owner.doc.has_revision { fail .NotReady }
+    let range = r.owner.doc.selection()
+    let max_id = DOC_MAX_CHUNK - 32u64
+    if range.anchor.segment.len() > max_id || range.caret.segment.len() > max_id - range.anchor.segment.len() {
+        fail .Limit
+    }
+    out.clear()
+    let header: Vec<u8> = Vec.with_capacity(40u64)
+    for _ in 0u64..40u64 { header.push(0u8) }
+    let hs = header.items.slice_mut(0u64, 40u64)
+    wr_u64_le(mut hs, 0u64, r.owner.doc.revision)
+    wr_u32_le(mut hs, 8u64, range.anchor.segment.len().to_u32())
+    wr_u32_le(mut hs, 12u64, range.caret.segment.len().to_u32())
+    wr_i64_le(mut hs, 16u64, range.anchor.byte)
+    wr_i64_le(mut hs, 24u64, range.caret.byte)
+    hs[32] = if range.anchor.affinity == .Before { 0u8 } else { 1u8 }
+    hs[33] = if range.caret.affinity == .Before { 0u8 } else { 1u8 }
+    out.push_bytes(header.view_of())
+    out.push_bytes(range.anchor.segment.view_of())
+    out.push_bytes(range.caret.segment.view_of())
+}
+
+pub fn DocRegistry.destroy(mut r: DocRegistry, handle: DocHandle) fails { DocError } {
+    if !r.closed && handle.identity != 0u64 && handle.identity == r.last_identity && !r.has_owner {
+        return
+    }
+    reg_check_owner(r, handle)?
+    r.owner.stop()
+    r.has_owner = false
+    r.clear_bindings()
+}
+
+pub fn DocRegistry.deinit(mut r: DocRegistry) {
+    if r.closed { return }
+    r.has_owner = false
+    r.closed = true
+    r.clear_bindings()
+    r.owner.stop()
+}
+
+// ---- text_document_memory_probe fixtures ----
+
+pub fn build_large_doc_fixture(size: u64) -> Vec<u8> {
+    let total = 64u64 + 2u64 * size
+    let b: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0u64..total { b.push(0u8) }
+    let s = b.items.slice_mut(0u64, total)
+    s[0] = 0x5Au8
+    s[1] = 0x44u8
+    s[2] = 0x55u8
+    s[3] = 0x31u8
+    wr_u32_le(mut s, 8u64, 1u32)
+    wr_u32_le(mut s, 32u64, 64u32)
+    wr_u32_le(mut s, 36u64, size.to_u32())
+    wr_u32_le(mut s, 40u64, (64u64 + size).to_u32())
+    wr_u32_le(mut s, 44u64, size.to_u32())
+    wr_u32_le(mut s, 48u64, total.to_u32())
+    for i in 64u64..(64u64 + size) { s[i] = 0x69u8 }
+    for i in (64u64 + size)..total { s[i] = 0x74u8 }
+    b
+}

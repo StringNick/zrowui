@@ -1,0 +1,566 @@
+// Terminal entry state combining VtAdapter, EventRing, Policy, PasteState, KeybindTable,
+// ClipReadTable, and optional live IoSession (PTY).
+namespace zrowui_terminal
+
+@derive(Copy, Eq, Show)
+pub struct TerminalSpec {
+    pub cols: u32
+    pub rows: u32
+    pub cell_width_px: u32
+    pub cell_height_px: u32
+    pub scrollback_bytes: u32
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ExportKind {
+    Text,
+    Snapshot,
+    Selection,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExportChunk {
+    pub total: u64
+    pub offset: u64
+    pub length: u64
+    pub revision: u64
+}
+
+pub struct ExportSlot {
+    pub valid: bool
+    pub revision: u64
+    pub bytes: Vec<u8>
+}
+
+pub fn ExportSlot.empty() -> ExportSlot {
+    ExportSlot { valid: false, revision: 0u64, bytes: [] }
+}
+
+pub fn size_is_malformed(cols: u32, rows: u32) -> bool {
+    cols == 0u32 || rows == 0u32
+}
+
+pub fn size_within_caps(cols: u32, rows: u32, cell_width_px: u32, cell_height_px: u32) -> bool {
+    cols <= MAX_COLS && rows <= MAX_ROWS && cell_width_px <= MAX_CELL_PX && cell_height_px <= MAX_CELL_PX
+}
+
+pub struct TerminalEntry {
+    pub key: u64
+    pub vt: VtAdapter
+    pub revision: u64
+    pub events: EventRing
+    pub text_export: ExportSlot
+    pub snapshot_export: ExportSlot
+    pub selection_export: ExportSlot
+    pub policy: Policy
+    pub paste: PasteState
+    pub reasons: u32
+    pub pty: Option<IoSession>
+    pub keybinds: KeybindTable
+    pub option_as_alt: bool
+    pub is_dark: bool
+    pub has_theme: bool
+    pub render_held: bool
+    pub render_hold_since_ns: u64
+    pub clip: ClipReadTable
+}
+
+pub fn TerminalEntry.new(spec: TerminalSpec) -> TerminalEntry {
+    TerminalEntry {
+        key: 0u64,
+        vt: VtAdapter.new(spec.cols, spec.rows, spec.cell_width_px, spec.cell_height_px, spec.scrollback_bytes),
+        revision: 0u64,
+        events: EventRing.default(),
+        text_export: ExportSlot.empty(),
+        snapshot_export: ExportSlot.empty(),
+        selection_export: ExportSlot.empty(),
+        policy: Policy.default(),
+        paste: PasteState.new(),
+        reasons: 0u32,
+        pty: .None,
+        keybinds: KeybindTable.new(),
+        option_as_alt: false,
+        is_dark: true,
+        has_theme: false,
+        render_held: false,
+        render_hold_since_ns: 0u64,
+        clip: ClipReadTable.new(),
+    }
+}
+
+pub fn TerminalEntry.accept_event(mut e: TerminalEntry, kind: EventKind, flags: u32, payload: [u8]) {
+    if !e.events.push_bytes(kind, flags, payload) {
+        e.events.count_lost()
+    }
+    e.reasons = e.reasons | reason_of_event(kind)
+}
+
+pub fn TerminalEntry.accept_two(mut e: TerminalEntry, kind: EventKind, flags: u32, a: [u8], b: [u8]) {
+    if !e.events.push_two(kind, flags, a, b) {
+        e.events.count_lost()
+    }
+    e.reasons = e.reasons | reason_of_event(kind)
+}
+
+pub fn TerminalEntry.accept_three(mut e: TerminalEntry, kind: EventKind, flags: u32, a: [u8], b: [u8], c: [u8]) {
+    if !e.events.push_three(kind, flags, a, b, c) {
+        e.events.count_lost()
+    }
+    e.reasons = e.reasons | reason_of_event(kind)
+}
+
+pub fn TerminalEntry.count_input_dropped(mut e: TerminalEntry) {
+    e.events.count_lost()
+    e.reasons = e.reasons | REASON_INPUT_DROPPED
+}
+
+fn record_text_event(mut e: TerminalEntry, kind: EventKind, text: str) {
+    let raw = std.bytes.of_str(text)
+    let p = utf8_prefix_len(raw.view_of(), EVENT_TEXT_BYTES)
+    let flags = if p.truncated { EVENT_FLAG_TRUNCATED } else { 0u32 }
+    e.accept_event(kind, flags, raw.view_of()[0u64..p.len])
+}
+
+fn record_notify_event(mut e: TerminalEntry, title: str, body: str) {
+    let tb = std.bytes.of_str(title)
+    let bb = std.bytes.of_str(body)
+    let tp = utf8_prefix_len(tb.view_of(), EVENT_NOTIFY_TITLE_BYTES)
+    let bp = utf8_prefix_len(bb.view_of(), EVENT_NOTIFY_BODY_BYTES)
+    let hdr = [0u8; 8]
+    zrowui_ext.write_u32_le(mut hdr, 0u64, tp.len.to_u32())
+    zrowui_ext.write_u32_le(mut hdr, 4u64, bp.len.to_u32())
+    let flags = if tp.truncated || bp.truncated { EVENT_FLAG_TRUNCATED } else { 0u32 }
+    e.accept_three(.Notify, flags, hdr, tb.view_of()[0u64..tp.len], bb.view_of()[0u64..bp.len])
+}
+
+fn record_clipboard_write(mut e: TerminalEntry, standard: bool, data: [u8], refused: bool) {
+    if !standard {
+        return
+    }
+    let mime = std.bytes.of_str("text/plain")
+    let total = SZ_CLIPBOARD_HEADER + SZ_CLIPBOARD_ITEM_HEADER + mime.len() + data.len()
+    if refused || total > EVENT_CLIPBOARD_BYTES {
+        e.accept_event(.Clipboard, EVENT_FLAG_REFUSED, [])
+        return
+    }
+    let hdr = [0u8; 16]
+    zrowui_ext.write_u32_le(mut hdr, 0u64, 0u32) // standard location
+    zrowui_ext.write_u32_le(mut hdr, 4u64, 1u32) // 1 item
+    zrowui_ext.write_u32_le(mut hdr, 8u64, mime.len().to_u32())
+    zrowui_ext.write_u32_le(mut hdr, 12u64, data.len().to_u32())
+    e.accept_three(.Clipboard, 0u32, hdr, mime.view_of(), data)
+}
+
+fn record_progress_event(mut e: TerminalEntry, state: u32, progress: i32) {
+    if state > PROGRESS_PAUSE {
+        return
+    }
+    let buf = [0u8; 8]
+    zrowui_ext.write_u32_le(mut buf, 0u64, state)
+    zrowui_ext.write_i32_le(mut buf, 4u64, progress)
+    e.accept_event(.Progress, 0u32, buf)
+}
+
+fn record_prompt_event(mut e: TerminalEntry, ev: vt.PromptEvent) {
+    let kind: u32 = match ev {
+        .PromptStart => PROMPT_KIND_PROMPT_START,
+        .CommandStart => PROMPT_KIND_INPUT_START,
+        .CommandExecuted => PROMPT_KIND_OUTPUT_START,
+        .CommandEnd { .. } => PROMPT_KIND_COMMAND_END,
+    }
+    let has_exit: u32 = 0u32
+    let exit_code: i32 = 0i32
+    if ev is .CommandEnd { exit_code: .Some(c) } {
+        has_exit = 1u32
+        exit_code = c
+    }
+    let buf = [0u8; 24]
+    zrowui_ext.write_u32_le(mut buf, 0u64, kind)
+    zrowui_ext.write_u32_le(mut buf, 4u64, PROMPT_TYPE_PRIMARY)
+    zrowui_ext.write_u32_le(mut buf, 8u64, has_exit)
+    zrowui_ext.write_i32_le(mut buf, 12u64, exit_code)
+    zrowui_ext.write_u32_le(mut buf, 16u64, 0u32)
+    zrowui_ext.write_u32_le(mut buf, 20u64, 0u32)
+    e.accept_event(.Prompt, 0u32, buf)
+}
+
+fn queue_vt_reply(mut e: TerminalEntry, data: [u8]) {
+    if data.len() == 0u64 {
+        return
+    }
+    if e.pty is .Some(_) {
+        let paste_open = e.paste.phase == .Sending
+        let .Some(s) = std.mem.replace(mut e.pty, .None) else {
+            return
+        }
+        s.queue_reply(data, paste_open)
+        e.pty = .Some(move s)
+    }
+}
+
+fn kv_lookup(kvs: [vt.KittyKv], key: str) -> Option<str> {
+    for i in 0u64..kvs.len() {
+        if kvs[i].key == key {
+            return .Some(kvs[i].value.clone())
+        }
+    }
+    .None
+}
+
+fn term_str(term: vt.OscTerminator) -> str {
+    match term {
+        .Bel => "\x07",
+        .St => "\x1b\\",
+    }
+}
+
+fn handle_kitty_clipboard(mut e: TerminalEntry, clip: vt.KittyClipboard, term: vt.OscTerminator) {
+    let tstr = term_str(term)
+    let kitty_id = kv_lookup(clip.metadata.view_of(), "id") ?? ""
+    if !is_valid_kitty_id(kitty_id) || !is_valid_osc_terminator(tstr) {
+        return
+    }
+    let loc = kv_lookup(clip.metadata.view_of(), "loc") ?? "clipboard"
+    let is_primary = loc == "primary"
+    let is_standard = !is_primary
+    if clip.kind == "read" {
+        if e.pty.is_none() || e.policy.clipboard_read == .Deny {
+            return
+        }
+        let mimes: Vec<str> = []
+        let list = false
+        match clip.payload {
+            .Some(b) => {
+                let s = std.text.from_utf8_lossy(b.view_of())
+                let parts = s.split(" ")
+                for i in 0u64..parts.len() {
+                    let p = parts[i].trim()
+                    if p == "." {
+                        list = true
+                    } else if p.len() > 0u64 {
+                        mimes.push(p)
+                    }
+                }
+            }
+            .None => {
+                mimes.push("text/plain")
+            }
+        }
+        if e.clip.enqueue_kitty(mut e.events, list, is_primary, kitty_id, mimes.view_of(), tstr) is .Some(_) {
+            e.reasons = e.reasons | REASON_CLIPBOARD_REQUEST
+        } else {
+            let ref_pkt = make_kitty_refusal(kitty_id, tstr)
+            queue_vt_reply(mut e, ref_pkt.view_of())
+        }
+    } else if clip.kind == "write" || clip.kind == "wdata" {
+        if !is_standard {
+            return
+        }
+        let raw: Vec<u8> = match clip.payload {
+            .Some(b) => {
+                let cleaned = strip_ascii_ws(b.view_of())
+                try {
+                    std.enc.base64_decode_vec_with(cleaned.view_of(), .Standard, .Lenient)?
+                } catch {
+                    std.Malformed { .. } => {
+                        record_clipboard_write(mut e, true, [], true)
+                        return
+                    }
+                }
+            }
+            .None => [],
+        }
+        if e.policy.clipboard_write == .Deny {
+            record_clipboard_write(mut e, true, [], true)
+        } else {
+            record_clipboard_write(mut e, true, raw.view_of(), false)
+        }
+    }
+}
+
+fn process_side_events(mut e: TerminalEntry) {
+    let sides = std.mem.take(mut e.vt.side_events)
+    for i in 0u64..sides.len() {
+        let ev = sides[i]
+        match ev {
+            .Osc52Read { selector, primary, terminator } => {
+                if !is_valid_osc52_selector(selector) || !is_valid_osc_terminator(terminator) {
+                    continue
+                }
+                if e.pty.is_none() || e.policy.clipboard_read == .Deny {
+                    continue
+                }
+                if e.clip.enqueue_osc52(mut e.events, selector, primary, terminator) is .Some(_) {
+                    e.reasons = e.reasons | REASON_CLIPBOARD_REQUEST
+                } else {
+                    let ref_pkt = make_osc52_refusal(selector, terminator)
+                    queue_vt_reply(mut e, ref_pkt.view_of())
+                }
+            }
+            .Osc52Write { standard, data, refused, .. } => {
+                if e.policy.clipboard_write == .Deny {
+                    record_clipboard_write(mut e, standard, [], true)
+                } else {
+                    record_clipboard_write(mut e, standard, data.view_of(), refused)
+                }
+            }
+            .Progress { state, progress } => {
+                record_progress_event(mut e, state, progress)
+            }
+            .Notify { title, body } => {
+                record_notify_event(mut e, title, body)
+            }
+            .MouseShiftCapture(on) => {
+                e.vt.set_mouse_shift_capture(on)
+            }
+        }
+    }
+}
+
+fn process_vt_events(mut e: TerminalEntry) {
+    let vts = std.mem.take(mut e.vt.vt_events)
+    for i in 0u64..vts.len() {
+        let ev = vts[i]
+        match ev {
+            .Bell => {
+                e.accept_event(.Bell, 0u32, [])
+            }
+            .Title(t) => {
+                record_text_event(mut e, .Title, t)
+            }
+            .Cwd(c) => {
+                record_text_event(mut e, .Cwd, c)
+            }
+            .Reply(b) => {
+                queue_vt_reply(mut e, b.view_of())
+            }
+            .PromptMark(pe) => {
+                record_prompt_event(mut e, pe)
+            }
+            .OscExt(.KittyNotification { notification, .. }) => {
+                let body = if notification.encoding_base64 {
+                    let dec: Vec<u8> = try {
+                        std.enc.base64_decode_vec_with(std.bytes.of_str(notification.payload).view_of(), .Standard, .Lenient)?
+                    } catch {
+                        std.Malformed { .. } => [],
+                    }
+                    std.text.from_utf8_lossy(dec.view_of())
+                } else {
+                    notification.payload
+                }
+                record_notify_event(mut e, notification.app_name, body)
+            }
+            .OscExt(.KittyClipboard { clipboard, term }) => {
+                handle_kitty_clipboard(mut e, clipboard, term)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn clear_stale_exports(mut e: TerminalEntry, max_age: u64) {
+    if e.text_export.valid && e.revision >= e.text_export.revision && e.revision - e.text_export.revision > max_age {
+        e.text_export = ExportSlot.empty()
+    }
+    if e.snapshot_export.valid && e.revision >= e.snapshot_export.revision && e.revision - e.snapshot_export.revision > max_age {
+        e.snapshot_export = ExportSlot.empty()
+    }
+    if e.selection_export.valid && (
+        !e.vt.has_selection()
+            || (e.revision >= e.selection_export.revision && e.revision - e.selection_export.revision > max_age)
+    ) {
+        e.selection_export = ExportSlot.empty()
+    }
+}
+
+pub fn TerminalEntry.feed(mut e: TerminalEntry, data: [u8]) {
+    if data.len() == 0u64 {
+        return
+    }
+    e.vt.feed_bytes(data)
+    process_side_events(mut e)
+    process_vt_events(mut e)
+    let held = e.vt.sync_output()
+    e.render_held = held
+    if !held {
+        e.render_hold_since_ns = 0u64
+    }
+    e.revision += 1u64
+    clear_stale_exports(mut e, 256u64)
+}
+
+pub fn TerminalEntry.feed_str(mut e: TerminalEntry, s: str) {
+    let b = std.bytes.of_str(s)
+    e.feed(b.view_of())
+}
+
+pub fn TerminalEntry.resize(mut e: TerminalEntry, cols: u32, rows: u32, cell_w: u32, cell_h: u32) {
+    e.vt.resize(cols, rows, cell_w, cell_h)
+    e.revision += 1u64
+    clear_stale_exports(mut e, 256u64)
+}
+
+pub fn TerminalEntry.resize_grid(
+    mut e: TerminalEntry,
+    mut pool: PtyPool,
+    cols: u32,
+    rows: u32,
+    cell_w: u32,
+    cell_h: u32,
+) needs { pty.PtySys, std.os.Libc } fails { TermError } {
+    e.resize(cols, rows, cell_w, cell_h)
+    if e.pty is .Some(s) {
+        s.resize(mut pool, PtySize {
+            cols: cols,
+            rows: rows,
+            width_px: cols * cell_w,
+            height_px: rows * cell_h,
+        })?
+    }
+}
+
+pub fn TerminalEntry.reset(mut e: TerminalEntry) {
+    e.vt.reset()
+    e.text_export = ExportSlot.empty()
+    e.snapshot_export = ExportSlot.empty()
+    e.selection_export = ExportSlot.empty()
+    e.render_held = false
+    e.render_hold_since_ns = 0u64
+    e.revision += 1u64
+}
+
+fn produce_export(e: TerminalEntry, kind: ExportKind) -> ExportSlot fails { TermError } {
+    let data: Vec<u8> = match kind {
+        .Text => e.vt.export_plain(),
+        .Snapshot => e.vt.export_vt(),
+        .Selection => e.vt.export_selection(),
+    }
+    if data.len() > MAX_EXPORT_BYTES {
+        fail .Limit
+    }
+    ExportSlot { valid: true, revision: e.revision, bytes: move data }
+}
+
+pub fn TerminalEntry.export_chunk(mut e: TerminalEntry, kind: ExportKind, offset: u64, mut out: [u8]) -> ExportChunk fails { TermError } {
+    if offset == 0u64 {
+        let built = produce_export(e, kind)?
+        match kind {
+            .Text => { e.text_export = move built }
+            .Snapshot => { e.snapshot_export = move built }
+            .Selection => { e.selection_export = move built }
+        }
+    }
+    let slot = match kind {
+        .Text => std.mem.replace(mut e.text_export, ExportSlot.empty()),
+        .Snapshot => std.mem.replace(mut e.snapshot_export, ExportSlot.empty()),
+        .Selection => std.mem.replace(mut e.selection_export, ExportSlot.empty()),
+    }
+    if !slot.valid {
+        fail .Stale
+    }
+    if offset > slot.bytes.len() {
+        match kind {
+            .Text => { e.text_export = move slot }
+            .Snapshot => { e.snapshot_export = move slot }
+            .Selection => { e.selection_export = move slot }
+        }
+        fail .Invalid
+    }
+    let rem = slot.bytes.len() - offset
+    let take = if out.len() < rem { out.len() } else { rem }
+    for i in 0u64..take {
+        out[i] = slot.bytes[offset + i]
+    }
+    let chunk = ExportChunk {
+        total: slot.bytes.len(),
+        offset: offset,
+        length: take,
+        revision: slot.revision,
+    }
+    if offset + take < slot.bytes.len() {
+        match kind {
+            .Text => { e.text_export = move slot }
+            .Snapshot => { e.snapshot_export = move slot }
+            .Selection => { e.selection_export = move slot }
+        }
+    }
+    chunk
+}
+
+pub fn TerminalEntry.send_input_bytes(mut e: TerminalEntry, mut pool: PtyPool, data: [u8]) needs { pty.PtySys, std.os.Libc } fails { TermError } {
+    if data.len() == 0u64 {
+        return
+    }
+    if e.pty is .Some(_) {
+        let .Some(s) = std.mem.replace(mut e.pty, .None) else {
+            fail .Stale
+        }
+        if s.phase != .Running || s.input_ended {
+            e.pty = .Some(move s)
+            fail .Stale
+        }
+        let pushed: std.Result<(), TermError> = try {
+            s.outbound.push_key(data)?
+            std.Result.Ok(())
+        } catch {
+            TermError.Busy => std.Result.Err(.Busy),
+            TermError.Limit => std.Result.Err(.Limit),
+            TermError.Stale => std.Result.Err(.Stale),
+            TermError.Invalid => std.Result.Err(.Invalid),
+            TermError.Shutdown => std.Result.Err(.Shutdown),
+            TermError.OutOfMemory => std.Result.Err(.OutOfMemory),
+            TermError.Internal => std.Result.Err(.Internal),
+        }
+        if pushed is .Err(err) {
+            e.pty = .Some(move s)
+            fail err
+        }
+        let flushed = s.flush_pending(mut pool)
+        e.pty = .Some(move s)
+        if flushed == .Failed {
+            fail .Stale
+        }
+    } else {
+        e.accept_event(.Input, 0u32, data)
+    }
+}
+
+pub fn TerminalEntry.notify_size(mut e: TerminalEntry) needs { pty.PtySys, std.os.Libc } {
+    if !e.vt.in_band_resize() {
+        return
+    }
+    let report = e.vt.encode_resize_report_bytes()
+    if report.len() == 0u64 {
+        return
+    }
+    if e.pty is .Some(_) {
+        let paste_open = e.paste.phase == .Sending
+        let .Some(s) = std.mem.replace(mut e.pty, .None) else {
+            return
+        }
+        s.queue_reply(report.view_of(), paste_open)
+        e.pty = .Some(move s)
+    } else {
+        e.accept_event(.Input, 0u32, report.view_of())
+    }
+}
+
+pub fn TerminalEntry.notify_color_scheme(mut e: TerminalEntry) needs { pty.PtySys, std.os.Libc } {
+    if !e.vt.color_scheme_reports() {
+        return
+    }
+    let report = e.vt.encode_color_scheme_report_bytes()
+    if report.len() == 0u64 {
+        return
+    }
+    if e.pty is .Some(_) {
+        let paste_open = e.paste.phase == .Sending
+        let .Some(s) = std.mem.replace(mut e.pty, .None) else {
+            return
+        }
+        s.queue_reply(report.view_of(), paste_open)
+        e.pty = .Some(move s)
+    } else {
+        e.accept_event(.Input, 0u32, report.view_of())
+    }
+}

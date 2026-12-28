@@ -1,0 +1,857 @@
+namespace zrowui_core_text_doc
+
+// Windowed paragraph layout session, shaping, hit testing, caret movement, and selection rects.
+// Ported from core/field_layout.zig (lines 826-1622), generic over Wave 2A `ShapePort`.
+
+/// What a field's layout was built for (font, scale, wrap width, face generation, paragraph opts).
+@derive(Copy, Eq, Show, Default)
+pub struct LayoutKey {
+    pub size: f32
+    pub scale: f32
+    pub weight: u16
+    pub width: f32
+    pub family: u64
+    pub faces: u64
+    pub line_height: f32
+    pub variant: u64
+    pub italic: bool
+    pub oblique: bool
+    pub letter_spacing: f32
+    pub para: u64
+    pub features: u64
+    pub variations: u64
+}
+
+pub fn LayoutKey.default_one() -> LayoutKey {
+    let k = LayoutKey.default()
+    k.scale = 1.0f32
+    k
+}
+
+priv fn f32_key_bits(v: f32) -> u32 {
+    if v.is_nan() { return 0x7FC0_0000u32 }
+    if v == 0.0f32 { return 0u32 }
+    std.f32.to_bits(v)
+}
+
+/// Bit-normalized equality (treats `-0.0 == +0.0` and canonical NaNs as equal so NaN never thrashes the cache).
+pub fn LayoutKey.same(a: LayoutKey, b: LayoutKey) -> bool {
+    f32_key_bits(a.size) == f32_key_bits(b.size)
+        && f32_key_bits(a.scale) == f32_key_bits(b.scale)
+        && a.weight == b.weight
+        && f32_key_bits(a.width) == f32_key_bits(b.width)
+        && a.family == b.family
+        && a.faces == b.faces
+        && f32_key_bits(a.line_height) == f32_key_bits(b.line_height)
+        && a.variant == b.variant
+        && a.italic == b.italic
+        && a.oblique == b.oblique
+        && f32_key_bits(a.letter_spacing) == f32_key_bits(b.letter_spacing)
+        && a.para == b.para
+        && a.features == b.features
+        && a.variations == b.variations
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct CaretBox {
+    pub x: f32
+    pub y: f32
+    pub h: f32
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct LineEdge {
+    pub target: u32
+    pub upstream: bool
+}
+
+/// Owned layout state of a single `TextField`.
+pub struct LayoutStore {
+    pub keyed: bool
+    pub key: LayoutKey
+    pub stale: bool
+    pub version: u64
+    pub index: HeightIndex
+    pub cache: BlockCache
+    pub empty_h: f32
+    pub atoms_epoch: u32
+    pub anchor_p: u32
+    pub anchor_top: f64
+    pub published: Option<f64>
+    pub win_lo: u32
+    pub win_hi: u32
+    pub shaped: u64
+    pub resets: u64
+    pub text_align: u8
+    pub scratch: Vec<u8>
+    pub serials: Vec<u32>
+}
+
+pub fn LayoutStore.new() -> LayoutStore {
+    LayoutStore {
+        keyed: false
+        key: LayoutKey.default_one()
+        stale: true
+        version: 0u64
+        index: HeightIndex.new()
+        cache: BlockCache.new()
+        empty_h: 0.0f32
+        atoms_epoch: 0u32
+        anchor_p: 0u32
+        anchor_top: 0.0f64
+        published: .None
+        win_lo: 0u32
+        win_hi: 0u32
+        shaped: 0u64
+        resets: 0u64
+        text_align: ALIGN_LEFT
+        scratch: []
+        serials: []
+    }
+}
+
+pub fn LayoutStore.laid_out(st: LayoutStore) -> bool {
+    st.keyed && !st.stale && st.cache.len() != 0u64
+}
+
+fn shift_ordinal(p: u32, first: u32, old_count: u32, new_count: u32, delta: i64) -> u32 {
+    if p >= first + old_count {
+        let shifted = p.to_i64() + delta
+        if shifted > first.to_i64() { shifted.to_u32() } else { first }
+    } else {
+        min_u32(p, first + new_count)
+    }
+}
+
+pub fn LayoutStore.drop(mut st: LayoutStore) {
+    st.cache.drop_all()
+    st.stale = true
+}
+
+pub fn LayoutStore.apply(mut st: LayoutStore, span: ParaSpan, version: u64) {
+    match span {
+        .All => st.stale = true
+        .Span { first, old_count, new_count } => {
+            if st.stale || !st.keyed { return }
+            if old_count == 0u32 && new_count == 0u32 {
+                st.version = version
+                return
+            }
+            let n = st.index.count()
+            if first.to_u64() + old_count.to_u64() > n.to_u64() {
+                st.stale = true
+                return
+            }
+            let end = first + old_count
+            let delta = new_count.to_i64() - old_count.to_i64()
+            let anchor_inside = st.anchor_p > first && st.anchor_p < end
+            let first_top = if anchor_inside { st.index.top(first) } else { 0.0f64 }
+            let ok = try {
+                st.index.splice(first, old_count, new_count)?
+                true
+            } catch {
+                _ => false
+            }
+            if !ok {
+                st.stale = true
+                return
+            }
+            st.cache.drop_range(first, end)
+            st.cache.shift(end, delta)
+            st.version = version
+            if st.anchor_p >= end {
+                st.anchor_p = (st.anchor_p.to_i64() + delta).to_u32()
+            } else if anchor_inside {
+                st.anchor_p = first
+                st.anchor_top = first_top
+            }
+            st.win_lo = shift_ordinal(st.win_lo, first, old_count, new_count, delta)
+            st.win_hi = shift_ordinal(st.win_hi, first, old_count, new_count, delta)
+        }
+    }
+}
+
+pub fn LayoutStore.trim(mut st: LayoutStore) {
+    let painted = sat_sub_u32(st.win_hi, st.win_lo).to_u64()
+    st.cache.trim(max_u64(LAYOUT_MIN_CACHE, 4u64 * painted), st.win_lo, st.win_hi)
+}
+
+/// Active shaping/query configuration for a `TextField`'s layout store.
+@derive(Copy)
+pub struct LayoutConfig {
+    pub font: FontSpec
+    pub wrap_w: f32
+    pub opts: TextPara
+    pub text_align: u8
+}
+
+pub fn LayoutConfig.open<E: ShapePort>(
+    engine: E,
+    mut st: LayoutStore,
+    ed: zrowui_text.Editor,
+    font: FontSpec,
+    wrap_w: f32,
+    opts: TextPara,
+    text_align: u8,
+) -> LayoutConfig fails { ShapeError } {
+    if !(font.scale > 0.0f32) || !font.scale.is_finite() { fail .Failed }
+    let eff_wrap_w = if wrap_w.is_finite() && wrap_w > 0.0f32 { wrap_w } else { 0.0f32 }
+    let key = LayoutKey {
+        size: font.size
+        scale: font.scale
+        weight: font.weight
+        width: eff_wrap_w
+        family: font.family_key
+        faces: engine.font_generation()
+        line_height: font.line_height
+        variant: font.variant
+        italic: font.italic
+        oblique: font.oblique
+        letter_spacing: font.letter_spacing
+        para: opts.key()
+        features: font.features_key
+        variations: font.variations_key
+    }
+    let eff_align = if eff_wrap_w > 0.0f32 { text_align } else { ALIGN_LEFT }
+    let unkeyed = (font.has_unkeyed_families && font.family_key == 0u64)
+        || (font.has_unkeyed_features && font.features_key == 0u64)
+        || (font.has_unkeyed_variations && font.variations_key == 0u64)
+    if !st.keyed || unkeyed || !st.key.same(key) || st.text_align != eff_align {
+        let empty_h = engine.measure_line_height(font)?
+        st.drop()
+        st.key = key
+        st.keyed = true
+        st.text_align = eff_align
+        st.empty_h = empty_h
+        st.published = .None
+    }
+    let paras = display_para_count(ed)
+    if st.stale || st.version != ed.buf.version || st.index.count() != paras {
+        st.cache.drop_all()
+        st.index.empty_h = st.empty_h
+        st.index.reset_all(paras)
+        st.stale = false
+        st.version = ed.buf.version
+        st.resets += 1u64
+        if paras > 0u32 && st.anchor_p >= paras {
+            st.anchor_p = paras - 1u32
+        }
+    }
+    if st.atoms_epoch != ed.atoms.epoch {
+        st.cache.drop_all()
+        st.atoms_epoch = ed.atoms.epoch
+    }
+    LayoutConfig { font: font, wrap_w: eff_wrap_w, opts: opts, text_align: eff_align }
+}
+
+fn find_bytes(hay: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    if needle.len() == 0u64 || needle.len() > hay.len() || from > hay.len() - needle.len() {
+        return .None
+    }
+    let last = hay.len() - needle.len()
+    for i in from..=last {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+pub fn layout_atom_runs<E: ShapePort>(
+    engine: E,
+    mut st: LayoutStore,
+    ed: zrowui_text.Editor,
+    p: u32,
+    para: [u8],
+    font: FontSpec,
+    mut runs: Vec<RichRun>,
+    mut boxes: Vec<AtomBox>,
+) fails { ShapeError } {
+    if ed.atoms.live.len() == 0u64 || ed.opts.secure { return }
+    if !(font.scale > 0.0f32) || !font.scale.is_finite() { fail .Failed }
+    st.serials.clear()
+    let ranges = display_atom_ranges(ed, p)
+    if ranges.n >= 1u8 {
+        let placed = ed.atoms.live_in(ranges.s0, ranges.e0)
+        for i in 0u64..placed.len() {
+            st.serials.push(placed[i].serial)
+        }
+    }
+    if ranges.n >= 2u8 {
+        let placed = ed.atoms.live_in(ranges.s1, ranges.e1)
+        for i in 0u64..placed.len() {
+            st.serials.push(placed[i].serial)
+        }
+    }
+    if st.serials.len() == 0u64 { return }
+    let obj_utf8: [u8; 3] = [0xEFu8, 0xBFu8, 0xBCu8]
+    let next: u64 = 0u64
+    let at: u64 = 0u64
+    let local16: u32 = 0u32
+    let scanned: u64 = 0u64
+    while next < st.serials.len() {
+        let .Some(idx) = find_bytes(para, at, obj_utf8) else { break }
+        let serial = st.serials[next]
+        next += 1u64
+        let cs = zrowui_text.grapheme_prev(para, idx + 3u64)
+        let ce = zrowui_text.grapheme_next(para, idx)
+        local16 += zrowui_text.utf16_units(para[scanned..cs])
+        scanned = cs
+        let len16 = zrowui_text.utf16_units(para[cs..ce])
+        let atom = ed.atoms.atom(serial)
+        let label_w = engine.measure_width(atom.label, font)?
+        let w = label_w + 2.0f32 * CHIP_PAD_EM * font.size
+        let r = RichRun.default()
+        r.start = local16
+        r.end = local16 + len16
+        r.mask = RICH_INLINE_OBJECT_MASK
+        r.spacing = w / font.scale
+        runs.push(r)
+        boxes.push(AtomBox { off16: local16, len16: len16, serial: serial, width: w })
+        at = ce
+    }
+}
+
+fn shape_paragraph<E: ShapePort>(
+    engine: E,
+    cfg: LayoutConfig,
+    mut st: LayoutStore,
+    ed: zrowui_text.Editor,
+    p: u32,
+) -> LayoutBlock fails { ShapeError } {
+    st.scratch.clear()
+    display_append_para(ed, p, mut st.scratch)
+    let para = st.scratch.view_of()
+    let b = LayoutBlock.empty()
+    let text_copy: Vec<u8> = Vec.with_capacity(para.len())
+    for i in 0u64..para.len() {
+        text_copy.push(para[i])
+    }
+    b.text = move text_copy
+    b.len16 = zrowui_text.utf16_units(para)
+    if para.len() == 0u64 {
+        b.stops.push(zrowui_text.CaretStop { utf16: 0u32, utf8: 0u32, lead: 0.0f32, trail: 0.0f32 })
+        b.lines.push(zrowui_text.CaretLine {
+            first: 0u32
+            count: 1u32
+            rtl: 0u8
+            truncated: 0u8
+            _pad: [0u8; 6]
+        })
+        b.line_top.push(0.0f32)
+        b.line_height.push(st.empty_h)
+        b.line_width.push(0.0f32)
+        b.height = st.empty_h
+        return b
+    }
+    let runs: Vec<RichRun> = []
+    let boxes: Vec<AtomBox> = []
+    layout_atom_runs(engine, mut st, ed, p, b.text.view_of(), cfg.font, mut runs, mut boxes)?
+    let shaped = try {
+        engine.shape_caret(b.text.view_of(), cfg.font, cfg.wrap_w, runs.view_of(), cfg.opts)?
+    } catch {
+        ShapeError.Unsupported => {
+            if runs.len() == 0u64 { fail .Unsupported }
+            runs.clear()
+            boxes.clear()
+            engine.shape_caret(b.text.view_of(), cfg.font, cfg.wrap_w, runs.view_of(), cfg.opts)?
+        }
+        e => fail e
+    }
+    let n = min_u64(shaped.lines.len(), shaped.metrics.len())
+    let view = zrowui_text.CaretStops {
+        lines: shaped.lines.view_of()
+        stops: shaped.stops.view_of()
+    }
+    for li in 0u64..n {
+        let first = b.stops.len().to_u32()
+        let cl = shaped.lines[li]
+        let sl = shaped.metrics[li]
+        let shift = if cfg.wrap_w > 0.0f32 && cfg.text_align != ALIGN_LEFT {
+            align_shift(cfg.text_align, cfg.wrap_w, sl.width, cl.rtl != 0u8)
+        } else {
+            0.0f32
+        }
+        let line_stops = view.line_stops(li)
+        for j in 0u64..line_stops.len() {
+            let st0 = line_stops[j]
+            b.stops.push(zrowui_text.CaretStop {
+                utf16: st0.utf16
+                utf8: st0.utf8
+                lead: st0.lead + shift
+                trail: st0.trail + shift
+            })
+        }
+        b.lines.push(zrowui_text.CaretLine {
+            first: first
+            count: cl.count
+            rtl: cl.rtl
+            truncated: cl.truncated
+            _pad: [0u8; 6]
+        })
+        b.line_top.push(sl.top)
+        b.line_height.push(sl.height)
+        b.line_width.push(sl.width)
+        b.width = max_f32(b.width, sl.width)
+    }
+    b.height = shaped.height
+    b.atoms = move boxes
+    b.runs = move runs
+    b
+}
+
+/// Ensures paragraph `p` is shaped in `st.cache` and returns its entry index.
+pub fn layout_ensure_block<E: ShapePort>(
+    engine: E,
+    cfg: LayoutConfig,
+    mut st: LayoutStore,
+    ed: zrowui_text.Editor,
+    p: u32,
+) -> u64 fails { ShapeError } {
+    if st.cache.find_index(p) is .Some(idx) {
+        return idx
+    }
+    let blk = shape_paragraph(engine, cfg, mut st, ed, p)?
+    let h = blk.height
+    st.cache.put(p, move blk)
+    st.index.set(p, h)
+    st.shaped += 1u64
+    st.cache.find_index(p) ?? 0u64
+}
+
+pub fn layout_width(st: LayoutStore) -> f32 {
+    let w = 0.0f32
+    for i in 0u64..st.cache.entries.len() {
+        w = max_f32(w, st.cache.entries[i].blk.width)
+    }
+    w
+}
+
+pub fn layout_first_line_height<E: ShapePort>(
+    engine: E,
+    cfg: LayoutConfig,
+    mut st: LayoutStore,
+    ed: zrowui_text.Editor,
+) -> f32 fails { ShapeError } {
+    let idx = layout_ensure_block(engine, cfg, mut st, ed, 0u32)?
+    let b = st.cache.entries[idx].blk
+    if b.line_height.len() != 0u64 { b.line_height[0] } else { st.empty_h }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LayoutLoc {
+    pub p: u32
+    pub cache_idx: u64
+    pub base: u32
+    pub pos: zrowui_text.CaretPosition
+}
+
+pub fn layout_locate<E: ShapePort>(
+    engine: E,
+    cfg: LayoutConfig,
+    mut st: LayoutStore,
+    ed: zrowui_text.Editor,
+    pos: zrowui_text.CaretPosition,
+) -> LayoutLoc fails { ShapeError } {
+    let idx16 = min_u32(pos.index, display_len16(ed))
+    let cnt = st.index.count()
+    let p = if cnt == 0u32 { 0u32 } else { min_u32(display_para_of16(ed, idx16), cnt - 1u32) }
+    let ci = layout_ensure_block(engine, cfg, mut st, ed, p)?
+    let base = display_para_start16(ed, p)
+    let blen = st.cache.entries[ci].blk.len16
+    LayoutLoc {
+        p: p
+        cache_idx: ci
+        base: base
+        pos: zrowui_text.CaretPosition {
+            index: min_u32(sat_sub_u32(idx16, base), blen)
+            affinity: pos.affinity
+        }
+    }
+}
+
+pub fn layout_caret_box<E: ShapePort>(
+    engine: E,
+    cfg: LayoutConfig,
+    mut st: LayoutStore,
+    ed: zrowui_text.Editor,
+    pos: zrowui_text.CaretPosition,
+) -> Option<CaretBox> fails { ShapeError } {
+    let l = layout_locate(engine, cfg, mut st, ed, pos)?
+    let b = st.cache.entries[l.cache_idx].blk
+    let v = b.view()
+    let .Some(x) = zrowui_text.caret_x(v, l.pos) else { return .None }
+    let li = zrowui_text.caret_line_of(v, l.pos)
+    .Some(CaretBox {
+        x: x
+        y: st.index.top(l.p).to_f32() + b.line_top[li]
+        h: b.line_height[li]
+    })
+}
+
+pub fn layout_caret_x<E: ShapePort>(
+    engine: E,
+    cfg: LayoutConfig,
+    mut st: LayoutStore,
+    ed: zrowui_text.Editor,
+    pos: zrowui_text.CaretPosition,
+) -> Option<f32> fails { ShapeError } {
+    let l = layout_locate(engine, cfg, mut st, ed, pos)?
+    zrowui_text.caret_x(st.cache.entries[l.cache_idx].blk.view(), l.pos)
+}
+
+pub fn layout_para_rtl<E: ShapePort>(
+    engine: E,
+    cfg: LayoutConfig,
+    mut st: LayoutStore,
+    ed: zrowui_text.Editor,
+    off16: u32,
+) -> bool fails { ShapeError } {
+    let l = layout_locate(engine, cfg, mut st, ed, zrowui_text.CaretPosition { index: off16, affinity: .Downstream })?
+    let b = st.cache.entries[l.cache_idx].blk
+    b.lines.len() != 0u64 && b.lines[0].rtl != 0u8
+}
+
+pub fn layout_hit<E: ShapePort>(
+    engine: E,
+    cfg: LayoutConfig,
+    mut st: LayoutStore,
+    ed: zrowui_text.Editor,
+    x: f32,
+    y: f32,
+) -> zrowui_text.CaretPosition fails { ShapeError } {
+    let n = st.index.count()
+    if n == 0u32 {
+        return zrowui_text.CaretPosition { index: 0u32, affinity: .Downstream }
+    }
+    let p = min_u32(st.index.at(y.to_f64()).p, n - 1u32)
+    let ci = layout_ensure_block(engine, cfg, mut st, ed, p)?
+    let guard: u32 = 0u32
+    while guard < 64u32 {
+        let t = st.index.top(p).to_f32()
+        let h = st.cache.entries[ci].blk.height
+        if y < t && p > 0u32 {
+            p -= 1u32
+        } else if y >= t + h && p + 1u32 < n {
+            p += 1u32
+        } else {
+            break
+        }
+        ci = layout_ensure_block(engine, cfg, mut st, ed, p)?
+        guard += 1u32
+    }
+    let base = display_para_start16(ed, p)
+    let b = st.cache.entries[ci].blk
+    if b.lines.len() == 0u64 {
+        return zrowui_text.CaretPosition { index: base, affinity: .Downstream }
+    }
+    let ly = y - st.index.top(p).to_f32()
+    let li: u64 = 0u64
+    while li + 1u64 < b.lines.len() && b.line_top[li + 1u64] <= ly {
+        li += 1u64
+    }
+    let r = zrowui_text.caret_position_at(b.view(), li, x)
+    zrowui_text.CaretPosition { index: r.index + base, affinity: r.affinity }
+}
+
+pub fn layout_line_edge<E: ShapePort>(
+    engine: E,
+    cfg: LayoutConfig,
+    mut st: LayoutStore,
+    ed: zrowui_text.Editor,
+    pos: zrowui_text.CaretPosition,
+    to_end: bool,
+) -> Option<LineEdge> fails { ShapeError } {
+    let l = layout_locate(engine, cfg, mut st, ed, pos)?
+    let v = st.cache.entries[l.cache_idx].blk.view()
+    if v.lines.len() == 0u64 { return .None }
+    let li = zrowui_text.caret_line_of(v, l.pos)
+    let ls = v.line_stops(li)
+    let target = if to_end { ls[ls.len() - 1u64].utf16 } else { ls[0].utf16 }
+    let upstream = to_end && li + 1u64 < v.lines.len() && v.line_stops(li + 1u64)[0].utf16 == target
+    .Some(LineEdge { target: target + l.base, upstream: upstream })
+}
+
+pub fn layout_visual_line<E: ShapePort>(
+    engine: E,
+    cfg: LayoutConfig,
+    mut st: LayoutStore,
+    ed: zrowui_text.Editor,
+    d: u32,
+) -> Option<(u32, u32)> fails { ShapeError } {
+    let l = layout_locate(engine, cfg, mut st, ed, zrowui_text.CaretPosition { index: d, affinity: .Downstream })?
+    let v = st.cache.entries[l.cache_idx].blk.view()
+    if v.lines.len() == 0u64 { return .None }
+    let ls = v.line_stops(zrowui_text.caret_line_at(v, l.pos.index))
+    .Some((ls[0].utf16 + l.base, ls[ls.len() - 1u64].utf16 + l.base))
+}
+
+pub fn layout_visual_next<E: ShapePort>(
+    engine: E,
+    cfg: LayoutConfig,
+    mut st: LayoutStore,
+    ed: zrowui_text.Editor,
+    z: zrowui_text.CaretPosition,
+    direction: i8,
+) -> Option<zrowui_text.CaretPosition> fails { ShapeError } {
+    let l = layout_locate(engine, cfg, mut st, ed, z)?
+    let v = st.cache.entries[l.cache_idx].blk.view()
+    let next = zrowui_text.caret_move(v, l.pos, direction)
+    if next.index != l.pos.index || next.affinity != l.pos.affinity {
+        return .Some(zrowui_text.CaretPosition { index: next.index + l.base, affinity: next.affinity })
+    }
+    let rtl = v.lines.len() != 0u64 && v.lines[0].rtl != 0u8
+    let step: i64 = if rtl { -direction.to_i64() } else { direction.to_i64() }
+    let target = l.p.to_i64() + step
+    if target < 0i64 || target >= st.index.count().to_i64() { return .None }
+    let q = target.to_u32()
+    if step > 0i64 {
+        return .Some(zrowui_text.CaretPosition { index: display_para_start16(ed, q), affinity: .Downstream })
+    }
+    let qci = layout_ensure_block(engine, cfg, mut st, ed, q)?
+    let qb = st.cache.entries[qci].blk
+    let qbase = display_para_start16(ed, q)
+    if qb.lines.len() == 0u64 {
+        return .Some(zrowui_text.CaretPosition { index: qbase, affinity: .Downstream })
+    }
+    let last = qb.lines[qb.lines.len() - 1u64]
+    let stop_idx = (last.first + last.count - 1u32).to_u64()
+    .Some(zrowui_text.CaretPosition {
+        index: qb.stops[stop_idx].utf16 + qbase
+        affinity: .Upstream
+    })
+}
+
+pub fn layout_at_edge<E: ShapePort>(
+    engine: E,
+    cfg: LayoutConfig,
+    mut st: LayoutStore,
+    ed: zrowui_text.Editor,
+    pos: zrowui_text.CaretPosition,
+    up: bool,
+) -> bool fails { ShapeError } {
+    let l = layout_locate(engine, cfg, mut st, ed, pos)?
+    let v = st.cache.entries[l.cache_idx].blk.view()
+    if v.lines.len() == 0u64 { return true }
+    let li = zrowui_text.caret_line_of(v, l.pos)
+    if up {
+        l.p == 0u32 && li == 0u64
+    } else {
+        l.p + 1u32 == st.index.count() && li + 1u64 == v.lines.len()
+    }
+}
+
+pub fn layout_vertical_move<E: ShapePort>(
+    engine: E,
+    cfg: LayoutConfig,
+    mut st: LayoutStore,
+    ed: zrowui_text.Editor,
+    from: zrowui_text.CaretPosition,
+    dir: i32,
+    goal_x: Option<f32>,
+) -> Option<zrowui_text.VStep> fails { ShapeError } {
+    let l = layout_locate(engine, cfg, mut st, ed, from)?
+    let v = st.cache.entries[l.cache_idx].blk.view()
+    if v.lines.len() == 0u64 { return .None }
+    let li = zrowui_text.caret_line_of(v, l.pos).to_i64()
+    let x = match goal_x {
+        .Some(gx) => gx
+        .None => match zrowui_text.caret_x(v, l.pos) {
+            .Some(cx) => cx
+            .None => return .None
+        }
+    }
+    let t = li + dir.to_i64()
+    if t >= 0i64 && t < v.lines.len().to_i64() {
+        let r = zrowui_text.caret_position_at(v, t.to_u64(), x)
+        return .Some(zrowui_text.VStep {
+            pos: zrowui_text.CaretPosition { index: r.index + l.base, affinity: r.affinity }
+            x: x
+        })
+    }
+    let q = l.p.to_i64() + dir.to_i64()
+    if q < 0i64 || q >= st.index.count().to_i64() { return .None }
+    let qp = q.to_u32()
+    let qci = layout_ensure_block(engine, cfg, mut st, ed, qp)?
+    let qv = st.cache.entries[qci].blk.view()
+    if qv.lines.len() == 0u64 { return .None }
+    let target_line = if dir < 0i32 { qv.lines.len() - 1u64 } else { 0u64 }
+    let r = zrowui_text.caret_position_at(qv, target_line, x)
+    .Some(zrowui_text.VStep {
+        pos: zrowui_text.CaretPosition { index: r.index + display_para_start16(ed, qp), affinity: r.affinity }
+        x: x
+    })
+}
+
+/// Computes selection rectangles for display range `[a_in, b_in)` across `[first_line, first_line + line_count)`.
+pub fn rects_in(
+    blk: LayoutBlock,
+    top: f32,
+    base: u32,
+    first_line: u64,
+    line_count: u64,
+    a_in: u32,
+    b_in: u32,
+    font_px: f32,
+    break_after: bool,
+    mut out: Vec<Rect>,
+) {
+    let a = sat_sub_u32(min_u32(a_in, b_in), base)
+    let b = sat_sub_u32(max_u32(a_in, b_in), base)
+    if a == b { return }
+    let v = blk.view()
+    for li in first_line..(first_line + line_count) {
+        let ls = v.line_stops(li)
+        if ls.len() == 0u64 { continue }
+        let line_start = ls[0].utf16
+        let line_end = ls[ls.len() - 1u64].utf16
+        if line_end < a || line_start >= b { continue }
+        let ly = top + blk.line_top[li]
+        let lh = blk.line_height[li]
+        let first_out = out.len()
+        if ls.len() >= 2u64 {
+            for j in 0u64..(ls.len() - 1u64) {
+                let c0 = ls[j].utf16
+                let c1 = ls[j + 1u64].utf16
+                let lo = max_u32(a, c0)
+                let hi = min_u32(b, c1)
+                if lo >= hi || c1 == c0 { continue }
+                let xa = ls[j].lead
+                let xb = ls[j + 1u64].trail
+                let rtl = xa > xb
+                let x0 = min_f32(xa, xb)
+                let w = f32_abs(xb - xa)
+                let denom = (c1 - c0).to_f32()
+                let left = (lo - c0).to_f32() / denom
+                let right = (hi - c0).to_f32() / denom
+                if rtl {
+                    let t = left
+                    left = 1.0f32 - right
+                    right = 1.0f32 - t
+                }
+                let r = Rect { x: x0 + left * w, y: ly, w: (right - left) * w, h: lh }
+                if out.len() > first_out {
+                    let last_idx = out.len() - 1u64
+                    let last = out[last_idx]
+                    if last.x + last.w >= r.x - 0.01f32 && last.x <= r.x + 0.01f32 {
+                        last.w = max_f32(last.x + last.w, r.x + r.w) - last.x
+                        out[last_idx] = last
+                        continue
+                    }
+                }
+                out.push(r)
+            }
+        }
+        let hard = if li + 1u64 < v.lines.len() {
+            v.line_stops(li + 1u64)[0].utf16 > line_end
+        } else {
+            break_after
+        }
+        if a <= line_end && b > line_end && hard {
+            let width = font_px / 3.0f32
+            let trail = ls[ls.len() - 1u64].trail
+            let x = if v.lines[li].rtl != 0u8 { trail - width } else { trail }
+            out.push(Rect { x: x, y: ly, w: width, h: lh })
+        }
+        let mine_len = out.len() - first_out
+        if mine_len == 0u64 { continue }
+        for i in 1u64..mine_len {
+            let k = i
+            while k > 0u64 && out[first_out + k - 1u64].x > out[first_out + k].x {
+                let tmp = out[first_out + k - 1u64]
+                out[first_out + k - 1u64] = out[first_out + k]
+                out[first_out + k] = tmp
+                k -= 1u64
+            }
+        }
+        let keep: u64 = 0u64
+        for i in 0u64..mine_len {
+            let r = out[first_out + i]
+            if r.w <= 0.0f32 { continue }
+            if keep > 0u64 {
+                let prev = out[first_out + keep - 1u64]
+                if prev.y == r.y && prev.x + prev.w >= r.x - 0.01f32 {
+                    prev.w = max_f32(prev.x + prev.w, r.x + r.w) - prev.x
+                    out[first_out + keep - 1u64] = prev
+                    continue
+                }
+            }
+            out[first_out + keep] = r
+            keep += 1u64
+        }
+        while out.len() > first_out + keep {
+            let _ = out.pop() catch { NotFound => Rect.default() }
+        }
+    }
+}
+
+pub fn layout_selection_rects<E: ShapePort>(
+    engine: E,
+    cfg: LayoutConfig,
+    mut st: LayoutStore,
+    ed: zrowui_text.Editor,
+    p: u32,
+    a: u32,
+    b: u32,
+    font_px: f32,
+    mut out: Vec<Rect>,
+) fails { ShapeError } {
+    let ci = layout_ensure_block(engine, cfg, mut st, ed, p)?
+    let blk = st.cache.entries[ci].blk
+    rects_in(
+        blk,
+        st.index.top(p).to_f32(),
+        display_para_start16(ed, p),
+        0u64,
+        blk.lines.len(),
+        a,
+        b,
+        font_px,
+        p + 1u32 < st.index.count(),
+        mut out,
+    )
+}
+
+pub fn layout_range_bounds<E: ShapePort>(
+    engine: E,
+    cfg: LayoutConfig,
+    mut st: LayoutStore,
+    ed: zrowui_text.Editor,
+    a_in: u32,
+    b_in: u32,
+    font_px: f32,
+) -> Option<Rect> fails { ShapeError } {
+    let a = min_u32(a_in, b_in)
+    let b = max_u32(a_in, b_in)
+    if a == b { return .None }
+    let rects: Vec<Rect> = []
+    let pa = display_para_of16(ed, a)
+    let pb = display_para_of16(ed, b)
+    layout_selection_rects(engine, cfg, mut st, ed, pa, a, b, font_px, mut rects)?
+    if pb != pa {
+        layout_selection_rects(engine, cfg, mut st, ed, pb, a, b, font_px, mut rects)?
+    }
+    if pb > pa + 1u32 {
+        let t = st.index.top(pa + 1u32).to_f32()
+        let w = if cfg.wrap_w > 0.0f32 { cfg.wrap_w } else { layout_width(st) }
+        rects.push(Rect { x: 0.0f32, y: t, w: w, h: st.index.top(pb).to_f32() - t })
+    }
+    if rects.len() == 0u64 { return .None }
+    let x0 = f32_pos_inf()
+    let y0 = f32_pos_inf()
+    let x1 = f32_neg_inf()
+    let y1 = f32_neg_inf()
+    for i in 0u64..rects.len() {
+        let r = rects[i]
+        x0 = min_f32(x0, r.x)
+        y0 = min_f32(y0, r.y)
+        x1 = max_f32(x1, r.x + r.w)
+        y1 = max_f32(y1, r.y + r.h)
+    }
+    .Some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}

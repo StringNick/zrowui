@@ -1,0 +1,305 @@
+// What a node draws around its content, in paint order (`render/paint.zig` drawNode, paintInsetShadows, paintBorder,
+// paintOutline): outer shadows, background, inset shadows, border. The border of a node that clips children is drawn after them.
+namespace zrowui_render
+
+@derive(Copy)
+struct NodeBox {
+    /// The box in device pixels, as laid out and on the device grid.
+    pub raw: [f32; 4]
+    pub rect: [f32; 4]
+    /// Corner radii in points, in pixels as set, and fitted to `rect`.
+    pub corners_pt: [f32; 4]
+    pub corners: [f32; 4]
+    pub radii: [f32; 4]
+    /// Border widths in pixels: as set (clips and the padding box use these) and as drawn.
+    pub widths: [f32; 4]
+    pub drawn: [f32; 4]
+    pub sides: [zrowui_core_tree.Color; 4]
+    pub any_border: bool
+    pub has_border: bool
+    pub scale: f32
+    pub continuous: bool
+    pub snap: bool
+    pub opacity: f32
+    pub matrix: u32
+}
+
+fn node_box_of(
+    st: zrowui_core_tree.PaintStyle,
+    rtl: bool,
+    raw: [f32; 4],
+    scale: f32,
+    continuous: bool,
+    snap: bool,
+    opacity: f32,
+    matrix: u32,
+) -> NodeBox {
+    let rect = non_negative_size(if snap { zrowui_render_raster.snap_rect(raw[0], raw[1], raw[2], raw[3]) } else { raw })
+    let corners_pt = zrowui_core_tree.style_radii_of(st, rtl)
+    let corners = scale_corners(corners_pt, scale)
+    let sides = zrowui_core_tree.style_side_colors_of(st, rtl)
+    let bd = st.border
+    let any_border = bd[0] > 0.0f32 || bd[1] > 0.0f32 || bd[2] > 0.0f32 || bd[3] > 0.0f32
+    NodeBox {
+        raw: raw,
+        rect: rect,
+        corners_pt: corners_pt,
+        corners: corners,
+        radii: zrowui_render_raster.fit_radii(corners, rect[2], rect[3]),
+        widths: scale_corners(bd, scale),
+        drawn: [border_px(bd[0], scale), border_px(bd[1], scale), border_px(bd[2], scale), border_px(bd[3], scale)],
+        sides: sides,
+        any_border: any_border,
+        has_border: any_border && (sides[0].a != 0u8 || sides[1].a != 0u8 || sides[2].a != 0u8 || sides[3].a != 0u8),
+        scale: scale,
+        continuous: continuous,
+        snap: snap,
+        opacity: opacity,
+        matrix: matrix,
+    }
+}
+
+fn box_finite(r: [f32; 4]) -> bool { r[0].is_finite() && r[1].is_finite() && r[2].is_finite() && r[3].is_finite() }
+
+fn box_op(b: NodeBox, rect: [f32; 4], radii: [f32; 4], kind: zrowui_render_raster.RenderOpKind) -> zrowui_render_raster.RenderOp {
+    let op = zrowui_render_raster.render_op_default(kind)
+    op.rect = rect
+    op.radii = zrowui_render_raster.fit_radii(radii, rect[2], rect[3])
+    op.color = zrowui_core_anim.COLOR_CLEAR
+    op.continuous = b.continuous
+    op.opacity = b.opacity
+    op.transform = b.matrix
+    op
+}
+
+/// The area inside the border and its radii.
+fn node_box_inside(b: NodeBox) -> zrowui_render_raster.InnerClip {
+    let raw = zrowui_render_raster.inner_clip(b.raw, b.corners, b.widths)
+    let w = std.f32.max(raw.rect[2], 0.0f32)
+    let h = std.f32.max(raw.rect[3], 0.0f32)
+    zrowui_render_raster.InnerClip {
+        rect: if b.snap { zrowui_render_raster.snap_rect(raw.rect[0], raw.rect[1], w, h) } else { [raw.rect[0], raw.rect[1], w, h] },
+        radii: raw.radii,
+    }
+}
+
+/// Corners grown by `by` pixels, none below 0; a square corner stays square.
+fn grown_corners(c: [f32; 4], by: f32) -> [f32; 4] {
+    let out = c
+    for i in 0u64..4u64 { out[i] = if c[i] > 0.0f32 { std.f32.max(c[i] + by, 0.0f32) } else { 0.0f32 } }
+    out
+}
+
+/// The gradient bound to `PROP_BACKGROUND_PAINT`, with its stops when it has more than two colours.
+fn node_gradient(ctx: zrowui_core_tree.Context, idx: u32) -> Option<zrowui_core_anim.FxStopGradient> {
+    let ps = ctx.tree.nodes[idx.to_u64()].paint_slot
+    if ps == zrowui_core_wire.NONE_INDEX { return .None }
+    let .Some(raw) = ctx.tree.paints[ps.to_u64()].groups.get(zrowui_core_tree.PROP_BACKGROUND_PAINT) else { return .None }
+    let rid = zrowui_core_wire.ResourceId.from_u64(raw)
+    if !ctx.resources.alive(rid, zrowui_core_tree.RES_KIND_GRADIENT) { return .None }
+    (try zrowui_core_anim.fx_parse_gradient_stops(ctx.resources.entries[rid.index().to_u64()].data.view_of())).ok()
+}
+
+fn gradient_shows(g: zrowui_core_anim.FxStopGradient) -> bool {
+    if g.count == 0u32 { return g.gradient.color.a != 0u8 || g.gradient.color2.a != 0u8 }
+    for i in 0u64..g.count.to_u64() { if g.stops[i].color.a != 0u8 { return true } }
+    false
+}
+
+/// Shades `fx` with a gradient over `points` and returns the colour of the op.
+fn shade_gradient(
+    g: zrowui_core_anim.FxStopGradient,
+    points: [f32; 4],
+    mut fx: zrowui_render_raster.RenderFx,
+    mut out: zrowui_render_raster.OpList,
+) -> zrowui_core_anim.Color {
+    fx.gradient = points
+    if g.count == 0u32 {
+        fx.paint = .Linear
+        fx.color2 = g.gradient.color2
+        return g.gradient.color
+    }
+    let first = out.stops.len().to_u32()
+    for i in 0u64..g.count.to_u64() {
+        out.stops.push(zrowui_render_raster.RenderStop { color: g.stops[i].color, at: g.stops[i].at })
+    }
+    fx.paint = .LinearStops
+    fx.stops = [first, out.stops.len().to_u32()]
+    fx.color2 = g.stops[g.count.to_u64() - 1u64].color
+    g.stops[0u64].color
+}
+
+/// Draws the box of node `idx`. With `border_over` the border is left for `paint_node_border`, after the children it clips.
+fn paint_node_box(
+    ctx: zrowui_core_tree.Context,
+    idx: u32,
+    st: zrowui_core_tree.PaintStyle,
+    b: NodeBox,
+    border_over: bool,
+    mut out: zrowui_render_raster.OpList,
+) {
+    if !box_finite(b.raw) || !box_finite(b.rect) { return }
+    let k = b.scale
+    let inset_seen = false
+    let casts = st.has_shadow || node_has_shadow_list(ctx, idx)
+    if casts {
+        let list = node_shadows(ctx, idx, st)
+        for i in 0u64..list.count.to_u64() {
+            let s = list.items[i]
+            if s.color.a == 0u8 { continue }
+            if s.inset {
+                inset_seen = true
+                continue
+            }
+            let sr = shadow_rect(b.raw, s.dx * k, s.dy * k, s.spread * k, b.snap)
+            if !box_finite(sr) || !(s.blur * k).is_finite() { continue }
+            let op = box_op(b, sr, grown_corners(b.corners, s.spread * k), .Shadow)
+            op.color = s.color
+            op.blur = s.blur * k
+            let fx = zrowui_render_raster.render_fx_default()
+            fx.cast = b.rect
+            fx.cast_radii = b.radii
+            op.fx = out.add_fx(fx)
+            out.ops.push(op)
+        }
+    }
+
+    let border_here = b.has_border && !border_over
+    let border_apart = border_here && inset_seen
+    let gradient = node_gradient(ctx, idx)
+    let points: Option<[f32; 4]> = .None
+    if gradient is .Some(g) {
+        if gradient_shows(g) { points = gradient_points(b.rect, g.gradient.points) }
+    }
+    let has_bg = if gradient.is_some() {
+        points.is_some()
+    } else {
+        (st.has_background && st.background.a != 0u8) || st.has_wide_background
+    }
+    let apart = has_bg && b.any_border && st.background_clip == zrowui_core_tree.BACKGROUND_CLIP_PADDING_BOX
+    if apart {
+        let inner = node_box_inside(b)
+        if inner.rect[2] > 0.0f32 && inner.rect[3] > 0.0f32 {
+            let op = box_op(b, inner.rect, inner.radii, .Fill)
+            fill_background(st, gradient, points, mut op, mut out)
+            out.ops.push(op)
+        }
+    }
+    let ring = border_here && !border_apart
+    if (has_bg && !apart) || ring {
+        let op = box_op(b, b.rect, b.corners, .Fill)
+        if has_bg && !apart { fill_background(st, gradient, points, mut op, mut out) }
+        if ring { put_border(st, b, mut op, mut out) }
+        out.ops.push(op)
+    }
+    if inset_seen { paint_inset_shadows(node_shadows(ctx, idx, st), b, mut out) }
+    if border_apart { paint_node_border(st, b, mut out) }
+}
+
+fn fill_background(
+    st: zrowui_core_tree.PaintStyle,
+    gradient: Option<zrowui_core_anim.FxStopGradient>,
+    points: Option<[f32; 4]>,
+    mut op: zrowui_render_raster.RenderOp,
+    mut out: zrowui_render_raster.OpList,
+) {
+    if gradient is .Some(g) {
+        let .Some(at) = points else { return }
+        let fx = zrowui_render_raster.render_fx_default()
+        op.color = shade_gradient(g, at, mut fx, mut out)
+        op.fx = out.add_fx(fx)
+        return
+    }
+    if st.has_background { op.color = to_anim_color(st.background) }
+    if st.has_wide_background {
+        let fx = zrowui_render_raster.render_fx_default()
+        fx.has_wide_background = true
+        fx.wide_background = st.wide_background
+        op.fx = out.add_fx(fx)
+    }
+}
+
+/// Puts the border of `b` in `op`; a plain solid one needs no `fx`.
+fn put_border(st: zrowui_core_tree.PaintStyle, b: NodeBox, mut op: zrowui_render_raster.RenderOp, mut out: zrowui_render_raster.OpList) {
+    let s = b.sides
+    let one_colour = s[0] == s[1] && s[1] == s[2] && s[2] == s[3]
+    let one_width = zrowui_render_raster.uniform_widths(b.drawn)
+    op.border = to_anim_color(s[0])
+    if one_width { op.border_w = b.drawn[0] }
+    let dashed = st.border_style == zrowui_core_tree.BORDER_STYLE_DASHED
+    let dotted = st.border_style == zrowui_core_tree.BORDER_STYLE_DOTTED
+    if one_colour && one_width && !dashed && !dotted { return }
+    if op.fx == 0u32 { op.fx = out.add_fx(zrowui_render_raster.render_fx_default()) }
+    let at = op.fx.to_u64() - 1u64
+    if !one_width { out.fx[at].border_sides = b.drawn }
+    if !one_colour {
+        out.fx[at].has_border_colors = true
+        out.fx[at].border_colors = [to_anim_color(s[0]), to_anim_color(s[1]), to_anim_color(s[2]), to_anim_color(s[3])]
+    }
+    out.fx[at].dashed = dashed
+    out.fx[at].dotted = dotted
+}
+
+/// The border alone: over inset shadows, or over the children the node clips.
+fn paint_node_border(st: zrowui_core_tree.PaintStyle, b: NodeBox, mut out: zrowui_render_raster.OpList) {
+    if !box_finite(b.rect) { return }
+    let op = box_op(b, b.rect, b.corners, .Fill)
+    put_border(st, b, mut op, mut out)
+    out.ops.push(op)
+}
+
+/// CSS `inset` shadows: inside the border, over the background.
+fn paint_inset_shadows(list: zrowui_core_anim.FxShadows, b: NodeBox, mut out: zrowui_render_raster.OpList) {
+    let inner = node_box_inside(b)
+    if !box_finite(inner.rect) || !(inner.rect[2] > 0.0f32 && inner.rect[3] > 0.0f32) { return }
+    let k = b.scale
+    for i in 0u64..list.count.to_u64() {
+        let s = list.items[i]
+        if !s.inset || s.color.a == 0u8 { continue }
+        let hole = shadow_rect(inner.rect, s.dx * k, s.dy * k, -s.spread * k, b.snap)
+        if !box_finite(hole) || !(s.blur * k).is_finite() { continue }
+        let op = box_op(b, hole, grown_corners(inner.radii, -s.spread * k), .Shadow)
+        op.color = s.color
+        op.blur = s.blur * k
+        let fx = zrowui_render_raster.render_fx_default()
+        fx.inset = true
+        fx.cast = inner.rect
+        fx.cast_radii = zrowui_render_raster.fit_radii(inner.radii, inner.rect[2], inner.rect[3])
+        op.fx = out.add_fx(fx)
+        out.ops.push(op)
+    }
+}
+
+/// The clip a node puts around its children: inside the border, whatever the border's colour.
+fn node_clip_op(b: NodeBox, world: zrowui_core_anim.Mat) -> zrowui_render_raster.RenderOp {
+    let raw = zrowui_render_raster.inner_clip(b.raw, if b.any_border { b.corners } else { b.radii }, b.widths)
+    let r = zrowui_render_raster.clip_rect(raw.rect, raw.radii, b.snap, world)
+    let op = zrowui_render_raster.render_op_default(.PushClip)
+    op.rect = r
+    op.radii = zrowui_render_raster.fit_radii(raw.radii, r[2], r[3])
+    op.continuous = b.continuous
+    op.transform = b.matrix
+    op
+}
+
+/// A ring `outline_width` wide, `outline_offset` outside the box, over the node and its children. It takes no room in layout.
+fn paint_node_outline(st: zrowui_core_tree.PaintStyle, b: NodeBox, mut out: zrowui_render_raster.OpList) {
+    if !(st.outline_width > 0.0f32) || st.outline_color.a == 0u8 { return }
+    let g = (st.outline_offset + st.outline_width) * b.scale
+    let r = b.raw
+    let w = r[2] + 2.0f32 * g
+    let h = r[3] + 2.0f32 * g
+    if !(w > 0.0f32 && h > 0.0f32) { return }
+    let rect: [f32; 4] = if b.snap { zrowui_render_raster.snap_rect(r[0] - g, r[1] - g, w, h) } else { [r[0] - g, r[1] - g, w, h] }
+    if !box_finite(rect) { return }
+    let op = box_op(b, rect, grown_corners(b.corners, g), .Fill)
+    op.border = to_anim_color(st.outline_color)
+    op.border_w = std.f32.min(st.outline_width * b.scale, std.f32.min(rect[2], rect[3]) / 2.0f32)
+    if st.outline_style != zrowui_core_tree.OUTLINE_STYLE_SOLID {
+        let fx = zrowui_render_raster.render_fx_default()
+        fx.dashed = st.outline_style == zrowui_core_tree.OUTLINE_STYLE_DASHED
+        fx.dotted = st.outline_style == zrowui_core_tree.OUTLINE_STYLE_DOTTED
+        op.fx = out.add_fx(fx)
+    }
+    out.ops.push(op)
+}

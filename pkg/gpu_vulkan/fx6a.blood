@@ -1,0 +1,1049 @@
+// FX6a and app shade execution over zrowui_gpu_core.Fx6aContext (ports zrowui gpu/vulkan/fx6a.zig).
+namespace zrowui_gpu_vulkan
+
+pub const FX6A_UNIFORM_ALIGN: u64 = 256u64
+pub const FX6A_BLOCK_OFFSET: u64 = FX6A_UNIFORM_ALIGN
+pub const FX6A_UNIFORM_STRIDE: u64 = FX6A_UNIFORM_ALIGN + 256u64
+pub const FX6A_NO_REPLACE: str = "FX6a backdrop replace composite needs dualSrcBlend"
+pub const FX6A_CONTENT_BLUR_INPUT: u32 = zrowui_gpu_core.INPUT_CONTENT_BLUR
+
+@derive(Copy, Eq, Show, Default)
+pub struct HostBuffer {
+    pub buffer: u64
+    pub memory: u64
+    pub mapped: u64
+    pub size: u64
+    pub coherent: bool
+}
+
+pub fn HostBuffer.empty() -> HostBuffer {
+    HostBuffer { buffer: 0u64, memory: 0u64, mapped: 0u64, size: 0u64, coherent: false }
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct FxTex {
+    pub image: VkImageRec
+    pub fb: u64
+}
+
+pub fn FxTex.kind(t: FxTex) -> zrowui_gpu_core.ScratchKind {
+    if t.fb != 0u64 { .Target } else { .Storage }
+}
+
+pub fn FxTex.sampled_layout(t: FxTex) -> i32 {
+    if t.fb != 0u64 {
+        zrowui_vulkan_gen.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL.raw
+    } else {
+        zrowui_vulkan_gen.VK_IMAGE_LAYOUT_GENERAL.raw
+    }
+}
+
+/// Per-frame-slot descriptor pool and shade uniform buffer.
+@derive(Copy)
+pub struct FxFrameSets {
+    pub pool: u64
+    pub uniforms: HostBuffer
+}
+
+pub fn FxFrameSets.new() -> FxFrameSets {
+    FxFrameSets { pool: 0u64, uniforms: HostBuffer.empty() }
+}
+
+pub fn FxFrameSets.reset(mut s: FxFrameSets, dev: u64) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if s.pool != 0u64 {
+        check_vk(VkDlBridgeC.reset_desc_pool(dev, s.pool), .FrameFailed)?
+    }
+}
+
+pub fn FxFrameSets.deinit(mut s: FxFrameSets, dev: u64) needs { VkDlBridgeC } {
+    if s.pool != 0u64 {
+        VkDlBridgeC.destroy_desc_pool(dev, s.pool)
+        s.pool = 0u64
+    }
+    if s.uniforms.buffer != 0u64 {
+        VkDlBridgeC.free_host_buffer(dev, s.uniforms.buffer, s.uniforms.memory, s.uniforms.mapped)
+        s.uniforms = HostBuffer.empty()
+    }
+}
+
+pub fn FxFrameSets.deinit_core(mut s: FxFrameSets, mut c: Core) needs { VkDlBridgeC } {
+    if s.pool != 0u64 {
+        VkDlBridgeC.destroy_desc_pool(c.dev, s.pool)
+        s.pool = 0u64
+    }
+    if s.uniforms.buffer != 0u64 {
+        c.free_host_buffer(s.uniforms)
+        s.uniforms = HostBuffer.empty()
+    }
+}
+
+pub fn FxFrameSets.alloc(mut s: FxFrameSets, dev: u64, layout: u64) -> u64 needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let max_fx = zrowui_gpu_core.MAX_EFFECTS
+    if s.pool == 0u64 {
+        let types: [u32; 4] = [
+            zrowui_vulkan_gen.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE.raw.to_u32(),
+            zrowui_vulkan_gen.VK_DESCRIPTOR_TYPE_SAMPLER.raw.to_u32(),
+            zrowui_vulkan_gen.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER.raw.to_u32(),
+            zrowui_vulkan_gen.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER.raw.to_u32(),
+        ]
+        let counts: [u32; 4] = [
+            max_fx * IMAGE_LEVELS,
+            max_fx,
+            1u32 + max_fx * SHADE_INPUTS,
+            2u32 * max_fx,
+        ]
+        check_vk(VkDlBridgeC.make_desc_pool(dev, 3u32 * max_fx + 1u32, types, counts, 4u32, mut s.pool), .Resource)?
+    }
+    let layouts: [u64; 1] = [layout]
+    let out: [u64; 1] = [0u64]
+    check_vk(VkDlBridgeC.alloc_desc_sets(dev, s.pool, layouts, 1u32, mut out), .FrameFailed)?
+    out[0u64]
+}
+
+/// Lazily creates the per-slot shade uniform buffer (`MAX_EFFECTS * FX6A_UNIFORM_STRIDE` bytes).
+pub fn FxFrameSets.ensure_uniforms(mut s: FxFrameSets, mut c: Core) -> HostBuffer needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if s.uniforms.buffer == 0u64 {
+        s.uniforms = c.make_host_buffer(
+            zrowui_gpu_core.MAX_EFFECTS.to_u64() * FX6A_UNIFORM_STRIDE,
+            zrowui_vulkan_gen.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            zrowui_vulkan_gen.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        )?
+    }
+    s.uniforms
+}
+
+/// Pure image memory barrier description for FX6a compute/fragment synchronization.
+@derive(Copy, Eq, Show)
+pub struct FxBarrierDesc {
+    pub src_stage: u32
+    pub dst_stage: u32
+    pub src_access: u32
+    pub dst_access: u32
+    pub old_layout: i32
+    pub new_layout: i32
+}
+
+/// Barrier before a storage image's first write of the frame (`UNDEFINED -> GENERAL`).
+pub fn fx6a_storage_start_barrier() -> FxBarrierDesc {
+    FxBarrierDesc {
+        src_stage: zrowui_vulkan_gen.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | zrowui_vulkan_gen.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        dst_stage: zrowui_vulkan_gen.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        src_access: zrowui_vulkan_gen.VK_ACCESS_SHADER_WRITE_BIT,
+        dst_access: zrowui_vulkan_gen.VK_ACCESS_SHADER_READ_BIT | zrowui_vulkan_gen.VK_ACCESS_SHADER_WRITE_BIT,
+        old_layout: zrowui_vulkan_gen.VK_IMAGE_LAYOUT_UNDEFINED.raw,
+        new_layout: zrowui_vulkan_gen.VK_IMAGE_LAYOUT_GENERAL.raw,
+    }
+}
+
+/// Barrier after a kernel dispatch writes a storage image (`GENERAL -> GENERAL`, visible to compute/fragment).
+pub fn fx6a_storage_written_barrier() -> FxBarrierDesc {
+    FxBarrierDesc {
+        src_stage: zrowui_vulkan_gen.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        dst_stage: zrowui_vulkan_gen.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | zrowui_vulkan_gen.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        src_access: zrowui_vulkan_gen.VK_ACCESS_SHADER_WRITE_BIT,
+        dst_access: zrowui_vulkan_gen.VK_ACCESS_SHADER_READ_BIT | zrowui_vulkan_gen.VK_ACCESS_SHADER_WRITE_BIT,
+        old_layout: zrowui_vulkan_gen.VK_IMAGE_LAYOUT_GENERAL.raw,
+        new_layout: zrowui_vulkan_gen.VK_IMAGE_LAYOUT_GENERAL.raw,
+    }
+}
+
+/// Rounded-up 8x8 compute dispatch group count for a `w x h` pass.
+pub fn fx6a_dispatch_groups(w: u32, h: u32) -> [u32; 2] {
+    [(w + 7u32) / 8u32, (h + 7u32) / 8u32]
+}
+
+/// Pure descriptor binding plan for a custom `STEP_SHADE` pass (bindings 0..5).
+@derive(Copy, Eq, Show)
+pub struct ShadeBindingPlan {
+    pub input_mask: u32
+    pub blur_binding: u32
+    pub builtins_offset: u64
+    pub block_offset: u64
+    pub block_range: u64
+    pub views_mask: u32
+}
+
+/// Validates and computes uniform offsets and descriptor bindings for one `STEP_SHADE` step.
+pub fn plan_shade_bindings(step_index: u32, flag: u32, words: u32) -> Option<ShadeBindingPlan> {
+    if step_index >= zrowui_gpu_core.MAX_EFFECTS {
+        return .None
+    }
+    let valid_mask = (1u32 << SHADE_INPUTS) - 1u32
+    if (flag & ~valid_mask) != 0u32 {
+        return .None
+    }
+    let word_bytes = words.to_u64() * 4u64
+    if word_bytes > FX6A_UNIFORM_STRIDE - FX6A_BLOCK_OFFSET {
+        return .None
+    }
+    let base = step_index.to_u64() * FX6A_UNIFORM_STRIDE
+    let blur_binding = if (flag & FX6A_CONTENT_BLUR_INPUT) != 0u32 { 3u32 } else { 2u32 }
+    .Some(ShadeBindingPlan {
+        input_mask: flag,
+        blur_binding: blur_binding,
+        builtins_offset: base,
+        block_offset: base + FX6A_BLOCK_OFFSET,
+        block_range: std.num.max(word_bytes, 16u64),
+        views_mask: flag & valid_mask,
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub enum FxOutcome {
+    Drawn,
+    Deferred,
+}
+
+@derive(Copy, Eq, Show)
+pub struct FxTarget {
+    pub framebuffer: u64
+    pub pass: u64
+    pub copy_pipe: u64
+}
+
+/// True when `image` (1-based) is the output of one of `effects`.
+pub fn is_synthetic_image(effects: [zrowui_gpu_core.Effect], image: u32) -> bool {
+    for e in effects {
+        if e.image == image {
+            return true
+        }
+    }
+    false
+}
+
+fn counted_picture(out: [zrowui_gpu_core.PictureRes], image: u32, mut deferred: u64) -> bool {
+    if image == 0u32 || image.to_u64() > out.len() {
+        return false
+    }
+    match out[image.to_u64() - 1u64] {
+        .Deferred => {
+            deferred += 1u64
+            true
+        }
+        .Failed => false,
+        .Picture { .. } => true,
+    }
+}
+
+/// Validates that every picture sampled by batches or shades is present (returning deferred count, or `.None` if missing).
+pub fn sample_pictures(
+    effects: [zrowui_gpu_core.Effect],
+    batches: [zrowui_gpu_core.Batch],
+    shades: [zrowui_gpu_core.Shade],
+    out: [zrowui_gpu_core.PictureRes],
+) -> Option<u64> {
+    let deferred: u64 = 0u64
+    for b in batches {
+        if b.image == 0u32 || b.count == 0u32 || is_synthetic_image(effects, b.image) {
+            continue
+        }
+        if !counted_picture(out, b.image, mut deferred) {
+            return .None
+        }
+    }
+    for sh in shades {
+        for k in 0u64..2u64 {
+            let img = sh.images[k]
+            if img != 0u32 && !counted_picture(out, img, mut deferred) {
+                return .None
+            }
+        }
+    }
+    .Some(deferred)
+}
+
+/// Serializes `zrowui_vulkan_gen.Fx6aArgs` into a 40-byte little-endian push constant buffer.
+pub fn encode_fx6a_args(a: zrowui_vulkan_gen.Fx6aArgs) -> [u8; 40] {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(a.d)
+    b.push_u32_le(a.radius)
+    b.push_u32_le(std.f32.to_bits(a.sigma))
+    b.push_u32_le(a.vertical)
+    b.push_u32_le(a.origin[0u64].to_u32())
+    b.push_u32_le(a.origin[1u64].to_u32())
+    b.push_u32_le(a.tint)
+    b.push_u32_le(a.rgba)
+    b.push_u32_le(a.dst[0u64].to_u32())
+    b.push_u32_le(a.dst[1u64].to_u32())
+    let out: [u8; 40] = [0u8; 40]
+    let v = b.view_of()
+    for i in 0u64..40u64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+/// Serializes `zrowui_vulkan_gen.RenderPush` into a 16-byte little-endian push constant buffer.
+pub fn encode_render_push(tw: f32, th: f32, ox: f32, oy: f32) -> [u8; 16] {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(std.f32.to_bits(tw))
+    b.push_u32_le(std.f32.to_bits(th))
+    b.push_u32_le(std.f32.to_bits(ox))
+    b.push_u32_le(std.f32.to_bits(oy))
+    let out: [u8; 16] = [0u8; 16]
+    let v = b.view_of()
+    for i in 0u64..16u64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+/// Serializes `zrowui_vulkan_gen.EffectPush` into a 32-byte little-endian push constant buffer.
+pub fn encode_effect_push(frame: [f32; 2], origin: [f32; 2], pts_w: f32, pts_h: f32, local_x: f32, local_y: f32) -> [u8; 32] {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(std.f32.to_bits(frame[0]))
+    b.push_u32_le(std.f32.to_bits(frame[1]))
+    b.push_u32_le(std.f32.to_bits(origin[0]))
+    b.push_u32_le(std.f32.to_bits(origin[1]))
+    b.push_u32_le(std.f32.to_bits(pts_w))
+    b.push_u32_le(std.f32.to_bits(pts_h))
+    b.push_u32_le(std.f32.to_bits(local_x))
+    b.push_u32_le(std.f32.to_bits(local_y))
+    let out: [u8; 32] = [0u8; 32]
+    let v = b.view_of()
+    for i in 0u64..32u64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+/// Serializes `zrowui_vulkan_gen.EffectBuiltins` into a 48-byte little-endian uniform block.
+pub fn encode_effect_builtins(sh: zrowui_gpu_core.Shade, scale: f32, ox: i32, oy: i32, src_w: u32, src_h: u32, pts_w: f32, pts_h: f32) -> [u8; 48] {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(std.f32.to_bits(sh.box_size[0u64]))
+    b.push_u32_le(std.f32.to_bits(sh.box_size[1u64]))
+    b.push_u32_le(std.f32.to_bits(scale))
+    b.push_u32_le(std.f32.to_bits(sh.time))
+    b.push_u32_le(std.f32.to_bits(ox.to_f32()))
+    b.push_u32_le(std.f32.to_bits(oy.to_f32()))
+    b.push_u32_le(std.f32.to_bits(src_w.to_f32()))
+    b.push_u32_le(std.f32.to_bits(src_h.to_f32()))
+    b.push_u32_le(std.f32.to_bits(sh.local[0u64]))
+    b.push_u32_le(std.f32.to_bits(sh.local[1u64]))
+    b.push_u32_le(std.f32.to_bits(pts_w))
+    b.push_u32_le(std.f32.to_bits(pts_h))
+    let out: [u8; 48] = [0u8; 48]
+    let v = b.view_of()
+    for i in 0u64..48u64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+/// Validates an effect plan before any device work begins (rejects replace without dualSrcBlend and out-of-range indices).
+pub fn validate_fx6a_steps(
+    has_replace_pipeline: bool,
+    batches: [zrowui_gpu_core.Batch],
+    steps: [zrowui_gpu_core.EffectStep],
+    shade_count: u64,
+) -> Option<str> {
+    if !has_replace_pipeline {
+        for b in batches {
+            if (b.pclass & zrowui_vulkan_gen.CLASS_REPLACE) != 0u32 {
+                return .Some(FX6A_NO_REPLACE)
+            }
+        }
+    }
+    if shade_count > zrowui_gpu_core.MAX_EFFECTS.to_u64() {
+        return .Some("FX6a invalid ordered effect plan")
+    }
+    for st in steps {
+        if st.kind == zrowui_gpu_core.STEP_PRESENT {
+            continue
+        }
+        if st.target >= zrowui_gpu_core.FX6A_INDICES {
+            return .Some("FX6a invalid ordered effect plan")
+        }
+    }
+    .None
+}
+
+/// Validates plan refusal word into `(GpuError, message)`.
+pub fn fx6a_plan_refusal(refusal: u32, step_count: u64) -> Option<(zrowui_gpu_core.GpuError, str)> {
+    match refusal {
+        zrowui_gpu_core.PLAN_REFUSAL_NONE => {
+            if step_count == 0u64 {
+                .Some((.FrameFailed, "FX6a invalid ordered effect plan"))
+            } else {
+                .None
+            }
+        }
+        zrowui_gpu_core.PLAN_REFUSAL_MALFORMED => .Some((.FrameFailed, "FX6a invalid ordered effect plan")),
+        zrowui_gpu_core.PLAN_REFUSAL_KERNEL => .Some((.Limit, "FX6a source/sigma/kernel limit")),
+        zrowui_gpu_core.PLAN_REFUSAL_SCRATCH => .Some((.Limit, "FX6a per-frame scratch limit")),
+        zrowui_gpu_core.PLAN_REFUSAL_SAMPLES => .Some((.Limit, "FX6a kernel sample limit")),
+        _ => .Some((.FrameFailed, "FX6a invalid ordered effect plan")),
+    }
+}
+
+/// Records the final canvas copy onto `target` via `fx6a_copy`.
+pub fn record_fx6a_copy(
+    dev: u64,
+    layouts: Layouts,
+    cb: u64,
+    mut frame_sets: FxFrameSets,
+    canvas_view: u64,
+    tw: u32,
+    th: u32,
+    target: FxTarget,
+) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let set = frame_sets.alloc(dev, layouts.copy_set)?
+    VkDlBridgeC.update_desc_combined_sampler(
+        dev, set, 0u32, canvas_view, zrowui_vulkan_gen.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL.raw,
+    )
+    VkDlBridgeC.cmd_begin_render_pass(dev, cb, target.pass, target.framebuffer, tw, th, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    VkDlBridgeC.cmd_bind_pipeline(dev, cb, zrowui_vulkan_gen.VK_PIPELINE_BIND_POINT_GRAPHICS.raw, target.copy_pipe)
+    let one: [u64; 1] = [set]
+    VkDlBridgeC.cmd_bind_desc_sets(dev, cb, zrowui_vulkan_gen.VK_PIPELINE_BIND_POINT_GRAPHICS.raw, layouts.copy_layout, 0u32, one, 1u32)
+    VkDlBridgeC.cmd_set_viewport(dev, cb, tw.to_f32(), th.to_f32())
+    VkDlBridgeC.cmd_set_scissor(dev, cb, 0i32, 0i32, tw, th)
+    VkDlBridgeC.cmd_draw(dev, cb, 4u32, 1u32, 0u32, 0u32)
+    VkDlBridgeC.cmd_end_render_pass(dev, cb)
+}
+
+/// Records one FX6a compute kernel dispatch (`fx6a_down` or `fx6a_gaussian`).
+pub fn record_fx6a_kernel(
+    dev: u64,
+    layouts: Layouts,
+    pipe: u64,
+    cb: u64,
+    mut compute: ComputeSets,
+    src_view: u64,
+    src_layout: i32,
+    dst: FxTex,
+    args: zrowui_vulkan_gen.Fx6aArgs,
+    w: u32,
+    h: u32,
+) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if w == 0u32 || h == 0u32 || src_view == dst.image.view || dst.fb != 0u64 {
+        fail .FrameFailed
+    }
+    let set = compute.alloc(dev, layouts.image_pass)?
+    VkDlBridgeC.update_desc_image_pair(
+        dev, set, src_view, src_layout, dst.image.view, zrowui_vulkan_gen.VK_IMAGE_LAYOUT_GENERAL.raw,
+    )
+    VkDlBridgeC.cmd_bind_pipeline(dev, cb, zrowui_vulkan_gen.VK_PIPELINE_BIND_POINT_COMPUTE.raw, pipe)
+    let one: [u64; 1] = [set]
+    VkDlBridgeC.cmd_bind_desc_sets(dev, cb, zrowui_vulkan_gen.VK_PIPELINE_BIND_POINT_COMPUTE.raw, layouts.fx6a_layout, 0u32, one, 1u32)
+    let push = encode_fx6a_args(args)
+    VkDlBridgeC.cmd_push_constants(dev, cb, layouts.fx6a_layout, zrowui_vulkan_gen.VK_SHADER_STAGE_COMPUTE_BIT, 0u32, push)
+    let grp = fx6a_dispatch_groups(w, h)
+    VkDlBridgeC.cmd_dispatch(dev, cb, grp[0u64], grp[1u64], 1u32)
+    let bar = fx6a_storage_written_barrier()
+    VkDlBridgeC.cmd_image_barrier(
+        dev, cb,
+        bar.src_stage,
+        bar.dst_stage,
+        bar.src_access,
+        bar.dst_access,
+        bar.old_layout,
+        bar.new_layout,
+        dst.image.image,
+    )
+}
+
+// ---- Device-backed FX6a scratch pool & full step-list interpreter ----
+
+fn fx_slot_off(frame: u32, index: u32) -> u64 {
+    frame.to_u64() * zrowui_gpu_core.FX6A_INDICES.to_u64() + index.to_u64()
+}
+
+fn fx_bit_get(words: [u64; 5], index: u32) -> bool {
+    let w = (index / 64u32).to_u64()
+    let b = index % 64u32
+    (words[w] & (1u64 << b.to_u64())) != 0u64
+}
+
+fn fx_bit_set(mut words: [u64; 5], index: u32) {
+    let w = (index / 64u32).to_u64()
+    let b = index % 64u32
+    words[w] = words[w] | (1u64 << b.to_u64())
+}
+
+fn fx_win_used_get(w: zrowui_gpu_core.Fx6aWindow, frame: u32, index: u32) -> bool {
+    let base = frame.to_u64() * 5u64
+    let word = (index / 64u32).to_u64()
+    let bit = index % 64u32
+    (w.used[base + word] & (1u64 << bit.to_u64())) != 0u64
+}
+
+fn fx_win_used_set(mut w: zrowui_gpu_core.Fx6aWindow, frame: u32, index: u32) {
+    let base = frame.to_u64() * 5u64
+    let word = (index / 64u32).to_u64()
+    let bit = index % 64u32
+    w.used[base + word] = w.used[base + word] | (1u64 << bit.to_u64())
+}
+
+fn Core.fx_store_tex(mut c: Core, tex: FxTex) -> u64 {
+    if c.fx_free_textures.len() > 0u64 {
+        let id = c.fx_free_textures.pop() catch { _ => 0u64 }
+        if id != 0u64 && id <= c.fx_textures.len() {
+            c.fx_textures[id - 1u64] = tex
+            return id
+        }
+    }
+    c.fx_textures.push(tex)
+    c.fx_textures.len()
+}
+
+fn Core.fx_tex_by_id(c: Core, tex_id: u64) -> Option<FxTex> {
+    if tex_id == 0u64 || tex_id > c.fx_textures.len() {
+        return .None
+    }
+    let t = c.fx_textures[tex_id - 1u64]
+    if t.image.image == 0u64 { .None } else { .Some(t) }
+}
+
+fn Core.fx_make_tex(mut c: Core, kind: zrowui_gpu_core.ScratchKind, w: u32, h: u32) -> Option<u64> needs { VkDlBridgeC } {
+    let usage = match kind {
+        .Target => zrowui_vulkan_gen.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | zrowui_vulkan_gen.VK_IMAGE_USAGE_SAMPLED_BIT,
+        .Storage => zrowui_vulkan_gen.VK_IMAGE_USAGE_STORAGE_BIT | zrowui_vulkan_gen.VK_IMAGE_USAGE_SAMPLED_BIT,
+    }
+    let img = c.make_image(w, h, TARGET_FORMAT, usage) catch { _ => { return .None } }
+    let fb: u64 = 0u64
+    if kind == .Target {
+        if VkDlBridgeC.make_framebuffer(c.dev, c.passes.scratch_clear, img.view, w, h, mut fb) != 0i32 {
+            c.free_image(img)
+            return .None
+        }
+    }
+    .Some(c.fx_store_tex(FxTex { image: vk_image_to_rec(img), fb: fb }))
+}
+
+fn Core.fx_retire_tex_id(mut c: Core, tex_id: u64) {
+    if tex_id == 0u64 || tex_id > c.fx_textures.len() {
+        return
+    }
+    let t = c.fx_textures[tex_id - 1u64]
+    if t.fb != 0u64 {
+        c.retire_now(DeadItem.simple(.Framebuffer, t.fb))
+    }
+    if t.image.image != 0u64 {
+        c.retire_now(DeadItem.image(vk_rec_to_image(t.image)))
+    }
+    c.fx_textures[tex_id - 1u64] = FxTex { image: VkImageRec.empty(), fb: 0u64 }
+    c.fx_free_textures.push(tex_id)
+}
+
+fn Core.fx_release_slot(mut c: Core, win_id: u64, frame: u32, index: u32) {
+    let off = fx_slot_off(frame, index)
+    let entry = c.fx_ctx.windows[win_id].slots[off]
+    if !entry.present {
+        return
+    }
+    c.fx_retire_tex_id(entry.tex)
+    c.fx_ctx.windows[win_id].slots[off] = zrowui_gpu_core.ScratchSlot.empty()
+    c.fx_ctx.windows[win_id].frame_bytes[frame.to_u64()] -= entry.cost
+    if c.fx_ctx.bytes >= entry.cost {
+        c.fx_ctx.bytes -= entry.cost
+    } else {
+        c.fx_ctx.bytes = 0u64
+    }
+}
+
+fn Core.fx_reclaim(mut c: Core, win_id: u64, frame: u32, need: u64) fails { zrowui_gpu_core.GpuError } {
+    for k in 1u32..zrowui_gpu_core.FX6A_INDICES {
+        if c.fx_ctx.bytes + need <= c.fx_ctx.cap {
+            break
+        }
+        if !fx_win_used_get(c.fx_ctx.windows[win_id], frame, k) {
+            c.fx_release_slot(win_id, frame, k)
+        }
+    }
+    let n_win = c.fx_ctx.windows.len()
+    while c.fx_ctx.bytes + need > c.fx_ctx.cap {
+        let found = false
+        let best_win: u64 = 0u64
+        let best_frame: u32 = 0u32
+        let most: u64 = 0u64
+        for oi in 0u64..n_win {
+            let o = c.fx_ctx.windows[oi]
+            if !o.alive { continue }
+            let total: u64 = 0u64
+            let largest: u64 = 0u64
+            let at: u32 = 0u32
+            for j in 0u32..zrowui_gpu_core.FX6A_FRAMES {
+                let fb = o.frame_bytes[j.to_u64()]
+                total += fb
+                let is_self = oi == win_id && j == frame
+                let is_rec = o.has_recording && o.recording_slot == j
+                let is_busy = (o.busy & (1u32 << j)) != 0u32
+                if is_self || is_rec || is_busy || fb <= largest { continue }
+                largest = fb
+                at = j
+            }
+            if largest != 0u64 && total > most {
+                most = total
+                best_win = oi
+                best_frame = at
+                found = true
+            }
+        }
+        if !found { break }
+        for k in 1u32..zrowui_gpu_core.FX6A_INDICES {
+            let off = fx_slot_off(best_frame, k)
+            if c.fx_ctx.windows[best_win].slots[off].cost != 0u64 {
+                c.fx_release_slot(best_win, best_frame, k)
+            }
+        }
+        c.fx_ctx.evictions += 1u64
+    }
+    if c.fx_ctx.bytes + need <= c.fx_ctx.cap {
+        return
+    }
+    let held: u64 = 0u64
+    for oi in 0u64..n_win {
+        let o = c.fx_ctx.windows[oi]
+        if !o.alive { continue }
+        for j in 0u32..zrowui_gpu_core.FX6A_FRAMES {
+            let is_busy = (o.busy & (1u32 << j)) != 0u32
+            let other_rec = oi != win_id && o.has_recording && o.recording_slot == j
+            if is_busy || other_rec {
+                held += o.frame_bytes[j.to_u64()]
+            }
+        }
+    }
+    let clamped = if held < c.fx_ctx.bytes { held } else { c.fx_ctx.bytes }
+    if held != 0u64 && (c.fx_ctx.bytes - clamped + need) <= c.fx_ctx.cap {
+        c.fx_ctx.windows[win_id].limit = 3u32
+        c.fx_ctx.busy_frames += 1u64
+        fail .Busy
+    }
+    c.fx_ctx.windows[win_id].limit = 2u32
+    fail .Limit
+}
+
+fn Core.fx_texture_of(
+    mut c: Core,
+    win_id: u64,
+    frame: u32,
+    index: u32,
+    w: u32,
+    h: u32,
+    budgeted: bool,
+    kind: zrowui_gpu_core.ScratchKind,
+) -> FxTex needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let off = fx_slot_off(frame, index)
+    let cur = c.fx_ctx.windows[win_id].slots[off]
+    if cur.present {
+        if c.fx_tex_by_id(cur.tex) is .Some(t) {
+            if t.image.w == w && t.image.h == h && t.kind() == kind && (cur.cost != 0u64) == budgeted {
+                fx_win_used_set(mut c.fx_ctx.windows[win_id], frame, index)
+                return t
+            }
+        }
+        c.fx_release_slot(win_id, frame, index)
+    }
+    let busy = c.fx_ctx.windows[win_id].busy
+    for j in 0u32..zrowui_gpu_core.FX6A_FRAMES {
+        if j == frame || (busy & (1u32 << j)) != 0u32 { continue }
+        let joff = fx_slot_off(j, index)
+        let cand = c.fx_ctx.windows[win_id].slots[joff]
+        if !cand.present || (cand.cost != 0u64) != budgeted { continue }
+        let .Some(ct) = c.fx_tex_by_id(cand.tex) else { continue }
+        if ct.image.w != w || ct.image.h != h || ct.kind() != kind { continue }
+        c.fx_ctx.windows[win_id].slots[off] = cand
+        c.fx_ctx.windows[win_id].frame_bytes[frame.to_u64()] += cand.cost
+        c.fx_ctx.windows[win_id].frame_bytes[j.to_u64()] -= cand.cost
+        c.fx_ctx.windows[win_id].slots[joff] = zrowui_gpu_core.ScratchSlot.empty()
+        c.fx_ctx.taken += 1u64
+        fx_win_used_set(mut c.fx_ctx.windows[win_id], frame, index)
+        return ct
+    }
+    let bytes = w.to_u64() * h.to_u64() * 4u64
+    if budgeted && c.fx_ctx.bytes + bytes > c.fx_ctx.cap {
+        c.fx_reclaim(win_id, frame, bytes)?
+    }
+    let .Some(tex_id) = c.fx_make_tex(kind, w, h) else {
+        fail .OutOfMemory
+    }
+    c.fx_ctx.allocations += 1u64
+    c.fx_ctx.windows[win_id].allocations += 1u64
+    let made = c.fx_textures[tex_id - 1u64]
+    let actual = if made.image.has_alloc { made.image.alloc.size } else { bytes }
+    let final_bytes = if actual > bytes { actual } else { bytes }
+    if budgeted && c.fx_ctx.bytes + final_bytes > c.fx_ctx.cap {
+        c.fx_reclaim(win_id, frame, final_bytes) catch {
+            e => {
+                c.fx_retire_tex_id(tex_id)
+                fail e
+            },
+        }
+    }
+    let cost = if budgeted { final_bytes } else { 0u64 }
+    c.fx_ctx.windows[win_id].slots[off] = zrowui_gpu_core.ScratchSlot { present: true, tex: tex_id, cost: cost }
+    fx_win_used_set(mut c.fx_ctx.windows[win_id], frame, index)
+    if budgeted {
+        c.fx_ctx.windows[win_id].frame_bytes[frame.to_u64()] += final_bytes
+        c.fx_ctx.bytes += final_bytes
+        if c.fx_ctx.bytes > c.fx_ctx.peak {
+            c.fx_ctx.peak = c.fx_ctx.bytes
+        }
+    }
+    made
+}
+
+pub fn Core.fx_plain_frame(mut c: Core, win_id: u64) {
+    if win_id >= c.fx_ctx.windows.len() || !c.fx_ctx.windows[win_id].alive {
+        return
+    }
+    let idle = c.fx_ctx.windows[win_id].idle
+    if idle > zrowui_gpu_core.FX6A_IDLE_FRAMES {
+        return
+    }
+    if idle < zrowui_gpu_core.FX6A_IDLE_FRAMES {
+        c.fx_ctx.windows[win_id].idle += 1u32
+    }
+    if c.fx_ctx.windows[win_id].idle < zrowui_gpu_core.FX6A_IDLE_FRAMES || c.fx_ctx.windows[win_id].busy != 0u32 {
+        return
+    }
+    c.fx_ctx.windows[win_id].idle = zrowui_gpu_core.FX6A_IDLE_FRAMES + 1u32
+    let held = false
+    let total = zrowui_gpu_core.FX6A_FRAMES.to_u64() * zrowui_gpu_core.FX6A_INDICES.to_u64()
+    for i in 0u64..total {
+        if c.fx_ctx.windows[win_id].slots[i].present {
+            held = true
+            break
+        }
+    }
+    if !held { return }
+    for f in 0u32..zrowui_gpu_core.FX6A_FRAMES {
+        for k in 0u32..zrowui_gpu_core.FX6A_INDICES {
+            c.fx_release_slot(win_id, f, k)
+        }
+    }
+    c.fx_ctx.released += 1u64
+    c.fx_ctx.windows[win_id].released += 1u64
+}
+
+pub fn Core.fx_leave(mut c: Core, win_id: u64) {
+    if win_id >= c.fx_ctx.windows.len() || !c.fx_ctx.windows[win_id].alive {
+        return
+    }
+    for f in 0u32..zrowui_gpu_core.FX6A_FRAMES {
+        for k in 0u32..zrowui_gpu_core.FX6A_INDICES {
+            c.fx_release_slot(win_id, f, k)
+        }
+    }
+    c.fx_ctx.windows[win_id].alive = false
+    c.fx_ctx.windows[win_id].has_recording = false
+    c.fx_ctx.windows[win_id].ready_pending = false
+}
+
+pub fn Core.fx_deinit_vk(mut c: Core) {
+    for wi in 0u64..c.fx_ctx.windows.len() {
+        c.fx_leave(wi)
+    }
+    for i in 0u64..c.fx_textures.len() {
+        let t = c.fx_textures[i]
+        if t.fb != 0u64 {
+            c.retire_now(DeadItem.simple(.Framebuffer, t.fb))
+        }
+        if t.image.image != 0u64 {
+            c.retire_now(DeadItem.image(vk_rec_to_image(t.image)))
+        }
+        c.fx_textures[i] = FxTex { image: VkImageRec.empty(), fb: 0u64 }
+    }
+    c.fx_textures.clear()
+    c.fx_free_textures.clear()
+    c.fx_ctx.windows.clear()
+    c.fx_ctx.bytes = 0u64
+}
+
+pub fn Core.fx_window_stats_snap(c: Core, win_id: u64) -> zrowui_gpu_core.SurfaceFx6aStats {
+    if win_id >= c.fx_ctx.windows.len() {
+        return zrowui_gpu_core.SurfaceFx6aStats {
+            bytes: 0u64, canvas: 0u64, textures: 0u64, allocations: 0u64, released: 0u64, released_idle: 0u64,
+        }
+    }
+    let o = c.fx_ctx.windows[win_id]
+    let bytes: u64 = 0u64
+    let canvas: u64 = 0u64
+    let textures: u64 = 0u64
+    for j in 0u32..zrowui_gpu_core.FX6A_FRAMES {
+        bytes += o.frame_bytes[j.to_u64()]
+    }
+    let total = zrowui_gpu_core.FX6A_FRAMES.to_u64() * zrowui_gpu_core.FX6A_INDICES.to_u64()
+    for i in 0u64..total {
+        let sl = o.slots[i]
+        if !sl.present { continue }
+        textures += 1u64
+        if sl.cost == 0u64 {
+            if c.fx_tex_by_id(sl.tex) is .Some(t) {
+                canvas += if t.image.has_alloc { t.image.alloc.size } else { t.image.w.to_u64() * t.image.h.to_u64() * 4u64 }
+            }
+        }
+    }
+    zrowui_gpu_core.SurfaceFx6aStats {
+        bytes: bytes + canvas,
+        canvas: canvas,
+        textures: textures,
+        allocations: o.allocations,
+        released: o.released,
+        released_idle: o.released_idle,
+    }
+}
+
+fn Core.fx_get_tex(c: Core, win_id: u64, slot: u32, index: u32) -> FxTex fails { zrowui_gpu_core.GpuError } {
+    if index >= zrowui_gpu_core.FX6A_INDICES {
+        fail .FrameFailed
+    }
+    if !fx_win_used_get(c.fx_ctx.windows[win_id], slot, index) {
+        fail .FrameFailed
+    }
+    let entry = c.fx_ctx.windows[win_id].slots[fx_slot_off(slot, index)]
+    if !entry.present {
+        fail .FrameFailed
+    }
+    match c.fx_tex_by_id(entry.tex) {
+        .Some(t) => t,
+        .None => fail .FrameFailed,
+    }
+}
+
+fn Core.fx_get_draw_tex(c: Core, win_id: u64, slot: u32, index: u32) -> FxTex fails { zrowui_gpu_core.GpuError } {
+    let t = c.fx_get_tex(win_id, slot, index)?
+    if t.kind() != .Target {
+        fail .FrameFailed
+    }
+    t
+}
+
+/// Records all steps of an FX6a effect plan into `cb` (halve jobs for input pictures must be recorded ahead).
+pub fn Core.record_fx6a_vk(
+    mut c: Core,
+    win_id: u64,
+    slot: u32,
+    cb: u64,
+    set0: u64,
+    mut frame_sets: FxFrameSets,
+    mut compute: ComputeSets,
+    mut pic_sets: [u64],
+    frame: zrowui_gpu_core.FrameData,
+    clear: [f32; 4],
+    tw: u32,
+    th: u32,
+    target: FxTarget,
+) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if validate_fx6a_steps(c.set.replace != 0u64, frame.batches.view_of(), frame.steps.view_of(), frame.shades.len()).is_some() {
+        fail .FrameFailed
+    }
+    let drawn: [u64; 5] = [0u64; 5]
+    let started: [u64; 5] = [0u64; 5]
+    for st in frame.steps {
+        if st.kind == zrowui_gpu_core.STEP_PRESENT { continue }
+        if st.target >= zrowui_gpu_core.FX6A_INDICES {
+            fail .FrameFailed
+        }
+        if st.kind == zrowui_gpu_core.STEP_DRAW || st.kind == zrowui_gpu_core.STEP_SHADE {
+            fx_bit_set(mut drawn, st.target)
+        }
+    }
+    c.fx_ctx.begin(win_id, slot)
+    let res: Result<(), zrowui_gpu_core.GpuError> = try {
+        for st in frame.steps {
+            match st.kind {
+                zrowui_gpu_core.STEP_NEED => {
+                    let kind: zrowui_gpu_core.ScratchKind = if fx_bit_get(drawn, st.target) { .Target } else { .Storage }
+                    let nw = if st.target == zrowui_gpu_core.FX6A_CANVAS { tw } else { st.w }
+                    let nh = if st.target == zrowui_gpu_core.FX6A_CANVAS { th } else { st.h }
+                    if nw == 0u32 || nh == 0u32 { fail .FrameFailed }
+                    let _t = c.fx_texture_of(win_id, slot, st.target, nw, nh, st.flag != 0u32, kind)?
+                },
+                zrowui_gpu_core.STEP_DRAW => {
+                    if st.first > st.end || st.end.to_u64() > frame.batches.len() { fail .FrameFailed }
+                    let t = c.fx_get_draw_tex(win_id, slot, st.target)?
+                    if t.image.w > c.max_viewport_w || t.image.h > c.max_viewport_h { fail .FrameFailed }
+                    let is_clear = (st.flag & 1u32) != 0u32
+                    let rp = if is_clear { c.passes.scratch_clear } else { c.passes.scratch_load }
+                    let col: [f32; 4] = if st.target == zrowui_gpu_core.FX6A_CANVAS { clear } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+                    let ox = st.args.origin[0u64]
+                    let oy = st.args.origin[1u64]
+                    VkDlBridgeC.cmd_begin_render_pass(c.dev, cb, rp, t.fb, t.image.w, t.image.h, col[0], col[1], col[2], col[3])
+                    let started_draw = false
+                    let bound: u64 = 0u64
+                    let bound_image: u32 = 0u32
+                    let draw_err = false
+                    for bi in st.first..st.end {
+                        let b = frame.batches[bi.to_u64()]
+                        let x0 = std.num.max(b.x.to_i64() - ox.to_i64(), 0i64)
+                        let y0 = std.num.max(b.y.to_i64() - oy.to_i64(), 0i64)
+                        let x1 = std.num.min(b.x.to_i64() + b.w.to_i64() - ox.to_i64(), t.image.w.to_i64())
+                        let y1 = std.num.min(b.y.to_i64() + b.h.to_i64() - oy.to_i64(), t.image.h.to_i64())
+                        if b.count == 0u32 || x1 <= x0 || y1 <= y0 { continue }
+                        if !started_draw {
+                            started_draw = true
+                            let sets2: [u64; 2] = [set0, c.empty_set]
+                            VkDlBridgeC.cmd_bind_desc_sets(c.dev, cb, zrowui_vulkan_gen.VK_PIPELINE_BIND_POINT_GRAPHICS.raw, c.layouts.layout, 0u32, sets2[0u64..2u64], 2u32)
+                            let push = encode_render_push(t.image.w.to_f32(), t.image.h.to_f32(), ox.to_f32(), oy.to_f32())
+                            let push_stages = zrowui_vulkan_gen.VK_SHADER_STAGE_VERTEX_BIT | zrowui_vulkan_gen.VK_SHADER_STAGE_FRAGMENT_BIT
+                            VkDlBridgeC.cmd_push_constants(c.dev, cb, c.layouts.layout, push_stages, 0u32, push[0u64..16u64])
+                            VkDlBridgeC.cmd_set_viewport(c.dev, cb, t.image.w.to_f32(), t.image.h.to_f32())
+                        }
+                        if b.image != 0u32 && b.image != bound_image {
+                            if b.image.to_u64() > pic_sets.len() || pic_sets[b.image.to_u64() - 1u64] == 0u64 {
+                                draw_err = true
+                                break
+                            }
+                            let one_set: [u64; 1] = [pic_sets[b.image.to_u64() - 1u64]]
+                            VkDlBridgeC.cmd_bind_desc_sets(c.dev, cb, zrowui_vulkan_gen.VK_PIPELINE_BIND_POINT_GRAPHICS.raw, c.layouts.layout, 1u32, one_set[0u64..1u64], 1u32)
+                            bound_image = b.image
+                        }
+                        let (want_opt, _q) = c.variants.lookup_or_queue(b.pclass, c.set.general, c.set.replace)
+                        let .Some(want) = want_opt else {
+                            draw_err = true
+                            break
+                        }
+                        if want != bound {
+                            VkDlBridgeC.cmd_bind_pipeline(c.dev, cb, zrowui_vulkan_gen.VK_PIPELINE_BIND_POINT_GRAPHICS.raw, want)
+                            bound = want
+                        }
+                        VkDlBridgeC.cmd_set_scissor(c.dev, cb, x0.to_i32(), y0.to_i32(), (x1 - x0).to_u32(), (y1 - y0).to_u32())
+                        VkDlBridgeC.cmd_draw(c.dev, cb, 4u32, b.count, 0u32, b.first)
+                    }
+                    VkDlBridgeC.cmd_end_render_pass(c.dev, cb)
+                    if draw_err { fail .FrameFailed }
+                },
+                zrowui_gpu_core.STEP_KERNEL => {
+                    let src = c.fx_get_tex(win_id, slot, st.source)?
+                    let dst = c.fx_get_tex(win_id, slot, st.target)?
+                    if dst.kind() != .Storage { fail .FrameFailed }
+                    let pipe = match st.op {
+                        zrowui_gpu_core.PASS_DOWN => c.set.fx6a_down,
+                        zrowui_gpu_core.PASS_GAUSSIAN => c.set.fx6a_gaussian,
+                        _ => fail .FrameFailed,
+                    }
+                    if !fx_bit_get(started, st.target) {
+                        fx_bit_set(mut started, st.target)
+                        let sb = fx6a_storage_start_barrier()
+                        VkDlBridgeC.cmd_image_barrier(
+                            c.dev, cb, sb.src_stage, sb.dst_stage, sb.src_access, sb.dst_access, sb.old_layout, sb.new_layout, dst.image.image,
+                        )
+                    }
+                    record_fx6a_kernel(c.dev, c.layouts, pipe, cb, mut compute, src.image.view, src.sampled_layout(), dst, st.args, st.w, st.h)?
+                },
+                zrowui_gpu_core.STEP_PUBLISH => {
+                    let t = c.fx_get_tex(win_id, slot, st.target)?
+                    if st.image == 0u32 || st.image.to_u64() > pic_sets.len() { fail .FrameFailed }
+                    let set = frame_sets.alloc(c.dev, c.layouts.set1)?
+                    let views: Vec<u64> = Vec.with_capacity(IMAGE_LEVELS.to_u64())
+                    for _k in 0u32..IMAGE_LEVELS {
+                        views.push(t.image.view)
+                    }
+                    VkDlBridgeC.update_desc_set1_levels(c.dev, set, views.view_of(), t.sampled_layout())
+                    pic_sets[st.image.to_u64() - 1u64] = set
+                },
+                zrowui_gpu_core.STEP_SHADE => {
+                    if st.first.to_u64() >= frame.shades.len() || st.first >= zrowui_gpu_core.MAX_EFFECTS { fail .FrameFailed }
+                    let sh = frame.shades[st.first.to_u64()]
+                    if sh.first.to_u64() + sh.words.to_u64() > frame.blocks.len() { fail .FrameFailed }
+                    let .Some(bp) = plan_shade_bindings(st.first, st.flag, sh.words) else { fail .FrameFailed }
+                    if st.end != 0u32 && (st.end == st.target || st.end == st.source) { fail .FrameFailed }
+                    if st.image != 0u32 && (st.image == st.target || st.image == st.source || st.image == st.end) { fail .FrameFailed }
+                    let src = c.fx_get_draw_tex(win_id, slot, st.source)?
+                    let dst = c.fx_get_draw_tex(win_id, slot, st.target)?
+                    if dst.image.w > c.max_viewport_w || dst.image.h > c.max_viewport_h { fail .FrameFailed }
+                    let program = c.effects.pipeline(zrowui_gpu_core.ProgramHandle { slot: sh.slot, generation: sh.generation })
+                    let scale = if sh.scale > 0.0f32 { sh.scale } else { 1.0f32 }
+                    // A step whose source is its target reads no backdrop: the program draws its box over what the target holds.
+                    let direct = st.source == st.target
+                    if direct && (st.flag & zrowui_gpu_core.INPUT_BACKDROP) != 0u32 { fail .FrameFailed }
+                    let shade_frame: [f32; 2] = [dst.image.w.to_f32() / scale, dst.image.h.to_f32() / scale]
+                    let shade_origin: [f32; 2] = if direct { [st.args.origin[0u64].to_f32() / scale, st.args.origin[1u64].to_f32() / scale] } else { [0.0f32, 0.0f32] }
+                    let pts_w = if direct { st.w.to_f32() / scale } else { shade_frame[0] }
+                    let pts_h = if direct { st.h.to_f32() / scale } else { shade_frame[1] }
+                    let sh_set0: u64 = 0u64
+                    let sh_set1: u64 = 0u64
+                    if program is .Some(_p) {
+                        let ubo = frame_sets.ensure_uniforms(mut c)?
+                        let builtins = encode_effect_builtins(sh, scale, st.args.origin[0u64], st.args.origin[1u64], src.image.w, src.image.h, pts_w, pts_h)
+                        if VkDlBridgeC.mapped_write(ubo.mapped, bp.builtins_offset, builtins[0u64..48u64]) != 0i32 { fail .FrameFailed }
+                        if VkDlBridgeC.mapped_zero(ubo.mapped, bp.block_offset, FX6A_UNIFORM_STRIDE - FX6A_BLOCK_OFFSET) != 0i32 { fail .FrameFailed }
+                        if sh.words > 0u32 {
+                            let blk = std.bytes.Bytes.with_capacity(sh.words.to_u64() * 4u64)
+                            for wi in 0u32..sh.words {
+                                blk.push_u32_le(frame.blocks[(sh.first + wi).to_u64()])
+                            }
+                            if VkDlBridgeC.mapped_write(ubo.mapped, bp.block_offset, blk.view_of()) != 0i32 { fail .FrameFailed }
+                        }
+                        c.flush_buffer(ubo)?
+                        sh_set0 = frame_sets.alloc(c.dev, c.layouts.shade_set0)?
+                        sh_set1 = frame_sets.alloc(c.dev, c.layouts.shade_set1)?
+                        let views_6: [u64; 6] = [0u64; 6]
+                        let layouts_6: [i32; 6] = [0i32; 6]
+                        for k in 0u32..SHADE_INPUTS {
+                            if (bp.input_mask & (1u32 << k)) == 0u32 { continue }
+                            if k >= SHADE_SCRATCH_INPUTS {
+                                let img_idx = sh.images[(k - SHADE_SCRATCH_INPUTS).to_u64()]
+                                if img_idx == 0u32 || img_idx.to_u64() > c.pics.cache.out.len() { fail .FrameFailed }
+                                match c.pics.cache.out[img_idx.to_u64() - 1u64] {
+                                    .Picture { slot: pslot } => {
+                                        let t0 = c.pics.cache.entries[pslot].level(0u32)
+                                        if t0 == 0u64 || t0 > c.pics.images.len() { fail .FrameFailed }
+                                        views_6[k.to_u64()] = c.pics.images[t0 - 1u64].view
+                                        layouts_6[k.to_u64()] = zrowui_vulkan_gen.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL.raw
+                                    },
+                                    _ => fail .FrameFailed,
+                                }
+                            } else if k == 0u32 {
+                                views_6[0u64] = src.image.view
+                                layouts_6[0u64] = src.sampled_layout()
+                            } else if k == 1u32 {
+                                if st.end == 0u32 { fail .FrameFailed }
+                                let ct = c.fx_get_tex(win_id, slot, st.end)?
+                                views_6[1u64] = ct.image.view
+                                layouts_6[1u64] = ct.sampled_layout()
+                            } else if k == bp.blur_binding {
+                                if st.image == 0u32 { fail .FrameFailed }
+                                let bt = c.fx_get_tex(win_id, slot, st.image)?
+                                views_6[k.to_u64()] = bt.image.view
+                                layouts_6[k.to_u64()] = bt.sampled_layout()
+                            } else {
+                                fail .FrameFailed
+                            }
+                        }
+                        VkDlBridgeC.update_desc_shade(
+                            c.dev, sh_set0, sh_set1, ubo.buffer,
+                            bp.builtins_offset, 48u64, bp.block_offset, bp.block_range,
+                            bp.input_mask, views_6[0u64..6u64], layouts_6[0u64..6u64],
+                        )
+                    }
+                    VkDlBridgeC.cmd_begin_render_pass(c.dev, cb, if direct { c.passes.scratch_load } else { c.passes.scratch_clear }, dst.fb, dst.image.w, dst.image.h, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                    if program is .Some(p) {
+                        VkDlBridgeC.cmd_bind_pipeline(c.dev, cb, zrowui_vulkan_gen.VK_PIPELINE_BIND_POINT_GRAPHICS.raw, p)
+                        let s2: [u64; 2] = [sh_set0, sh_set1]
+                        VkDlBridgeC.cmd_bind_desc_sets(c.dev, cb, zrowui_vulkan_gen.VK_PIPELINE_BIND_POINT_GRAPHICS.raw, c.layouts.shade_layout, 0u32, s2[0u64..2u64], 2u32)
+                        let ep = encode_effect_push(shade_frame, shade_origin, pts_w, pts_h, sh.local[0u64], sh.local[1u64])
+                        VkDlBridgeC.cmd_push_constants(c.dev, cb, c.layouts.shade_layout, zrowui_vulkan_gen.VK_SHADER_STAGE_VERTEX_BIT, 0u32, ep[0u64..32u64])
+                        VkDlBridgeC.cmd_set_viewport(c.dev, cb, dst.image.w.to_f32(), dst.image.h.to_f32())
+                        VkDlBridgeC.cmd_set_scissor(c.dev, cb, 0i32, 0i32, dst.image.w, dst.image.h)
+                        VkDlBridgeC.cmd_draw(c.dev, cb, 4u32, 1u32, 0u32, 0u32)
+                    }
+                    VkDlBridgeC.cmd_end_render_pass(c.dev, cb)
+                },
+                zrowui_gpu_core.STEP_PRESENT => {
+                    let canvas = c.fx_get_draw_tex(win_id, slot, zrowui_gpu_core.FX6A_CANVAS)?
+                    record_fx6a_copy(c.dev, c.layouts, cb, mut frame_sets, canvas.image.view, tw, th, target)?
+                },
+                _ => fail .FrameFailed,
+            }
+        }
+        for k in 0u32..zrowui_gpu_core.FX6A_INDICES {
+            if !fx_win_used_get(c.fx_ctx.windows[win_id], slot, k) {
+                c.fx_release_slot(win_id, slot, k)
+            }
+        }
+        c.fx_ctx.windows[win_id].idle = 0u32
+        c.fx_ctx.end(win_id)
+        .Ok(())
+    } catch {
+        e => {
+            c.fx_ctx.end(win_id)
+            .Err(e)
+        },
+    }
+    match res {
+        .Ok(()) => {},
+        .Err(e) => fail e,
+    }
+}

@@ -1,0 +1,140 @@
+namespace zrowui_update
+
+// Portable provisional D6 tar+zstd full artifact composition.
+
+@derive(Copy, Eq, Show)
+pub enum FullEncodeError {
+    TarWriteErr(TarWriteError)
+    ZstdErr(ZstdError)
+    OutputPolicyExceeded
+    OutputFailed
+    InvalidConfig
+    InternalSizeMismatch
+}
+
+@derive(Copy, Eq, Show)
+pub struct FullEncodeConfig {
+    pub encoder_memory_bytes: u64
+    pub max_compressed_bytes: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct FullEncodeSummary {
+    pub compressed_sha256: [u8; 32]
+    pub compressed_size: u64
+    pub tar_size: u64
+    pub tree_sha256: [u8; 32]
+    pub unpacked_size: u64
+}
+
+const FULL_ENCODE_MAX_WINDOW_LOG: u8 = 23u8
+
+fn full_encode_window_log(tar_size: u64) -> u8 {
+    let wlog: u8 = ZSTD_MIN_WINDOW_LOG
+    while (wlog < FULL_ENCODE_MAX_WINDOW_LOG && (1u64 << wlog.to_u64()) < tar_size) {
+        wlog += 1u8
+    }
+    wlog
+}
+
+struct FullEncodeBridge {
+    encoder: ZstdStreamEncoder
+    hash: std.crypto.Sha256
+    max_bytes: u64
+    out_bytes: u64
+    in_bytes: u64
+    compressed: Vec<u8>
+    cap_hit: bool
+}
+
+impl TarByteSink for FullEncodeBridge {
+    fn write(mut s: FullEncodeBridge, bytes: [u8]) fails { TarWriteError } {
+        let before = s.compressed.len()
+        zstd_stream_encoder_push(mut s.encoder, bytes, mut s.compressed) catch {
+            _ => { fail .SinkFailed }
+        }
+        s.in_bytes += bytes.len()
+        let added = s.compressed.len() - before
+        if (added > 0u64) {
+            if (added > s.max_bytes - s.out_bytes) {
+                s.cap_hit = true
+                fail .SinkFailed
+            }
+            s.hash.update(s.compressed.view_of()[before..s.compressed.len()])
+            s.out_bytes += added
+        }
+    }
+}
+
+/// Encodes a one-shot `TarPlan` into a single checksummed zstd frame using streaming `std.compress.zstd.Encoder`
+/// (`window_log <= 23` with full Huffman/FSE compression), verifying size cap & returning summary.
+pub fn full_encode<P: TarFileProvider>(
+    mut plan: TarPlan,
+    mut provider: P,
+    config: FullEncodeConfig
+) -> (FullEncodeSummary, Vec<u8>) fails { FullEncodeError } {
+    if (plan.state != .Ready) { fail .TarWriteErr(.InvalidWriterState) }
+    if (config.encoder_memory_bytes == 0u64 ||
+        config.max_compressed_bytes == 0u64 ||
+        config.max_compressed_bytes > DELTA_MAX_ARTIFACT_BYTES) {
+        plan.state = .Failed
+        fail .InvalidConfig
+    }
+    let wlog = full_encode_window_log(plan.tar_size)
+    let need_mem = zstd_conservative_memory_bound(wlog, 0u64)
+    if (config.encoder_memory_bytes < need_mem) {
+        plan.state = .Failed
+        fail .InvalidConfig
+    }
+    let encoder = zstd_stream_encoder_new(
+        ZstdEncodeConfig {
+            source_size: plan.tar_size
+            window_log: wlog
+            patch: false
+            strict_window: false
+        },
+        []
+    ) catch {
+        ze => {
+            plan.state = .Failed
+            fail .ZstdErr(ze)
+        }
+    }
+    let bridge = FullEncodeBridge {
+        encoder: encoder
+        hash: std.crypto.Sha256.new()
+        max_bytes: config.max_compressed_bytes
+        out_bytes: 0u64
+        in_bytes: 0u64
+        compressed: []
+        cap_hit: false
+    }
+    tar_plan_write(mut plan, mut provider, mut bridge) catch {
+        te => {
+            if (bridge.cap_hit) { fail .OutputPolicyExceeded }
+            fail .TarWriteErr(te)
+        }
+    }
+    if (bridge.in_bytes != plan.tar_size) { fail .InternalSizeMismatch }
+    let before_fin = bridge.compressed.len()
+    zstd_stream_encoder_finish(mut bridge.encoder, mut bridge.compressed) catch {
+        ze => { fail .ZstdErr(ze) }
+    }
+    let added_fin = bridge.compressed.len() - before_fin
+    if (added_fin > 0u64) {
+        if (added_fin > bridge.max_bytes - bridge.out_bytes) {
+            fail .OutputPolicyExceeded
+        }
+        bridge.hash.update(bridge.compressed.view_of()[before_fin..bridge.compressed.len()])
+        bridge.out_bytes += added_fin
+    }
+    let digest = bridge.hash.finish()
+    let summary = FullEncodeSummary {
+        compressed_sha256: digest
+        compressed_size: bridge.out_bytes
+        tar_size: plan.tar_size
+        tree_sha256: plan.tree_sha256
+        unpacked_size: plan.unpacked_size
+    }
+    (summary, bridge.compressed)
+}

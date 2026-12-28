@@ -1,0 +1,455 @@
+// Wheel event routing, policy evaluation, trackpad gesture latching, and scroll-snap settlement
+// (merges `wheel.zig` and `settle.zig` over narrow flat-slice `WheelNodeView` interfaces).
+namespace zrowui_core_ax
+
+pub const WHEEL_POLICY_DEFAULT: u32 = 0u32
+pub const WHEEL_POLICY_HORIZONTAL: u32 = 1u32
+pub const WHEEL_POLICY_STOP: u32 = 2u32
+
+pub const WHEEL_PHASE_BEGAN: u32 = 1u32
+pub const WHEEL_PHASE_STATIONARY: u32 = 2u32
+pub const WHEEL_PHASE_CHANGED: u32 = 4u32
+pub const WHEEL_PHASE_ENDED: u32 = 8u32
+pub const WHEEL_PHASE_CANCELLED: u32 = 16u32
+pub const WHEEL_PHASE_MAY_BEGIN: u32 = 32u32
+
+@derive(Copy, Eq, Show)
+pub enum WheelOutcome {
+    Passed
+    Moved
+    Consumed
+}
+
+@derive(Copy, Eq, Show)
+pub struct WheelRouted {
+    pub outcome: WheelOutcome
+    pub frame: bool
+}
+
+/// Converts platform wheel phase bitmask to `ScrollPhase` (cancelled/ended take priority).
+pub fn wheel_phase_of(bits: u32) -> ScrollPhase {
+    if (bits & WHEEL_PHASE_CANCELLED) != 0u32 { return .Cancelled }
+    if (bits & WHEEL_PHASE_ENDED) != 0u32 { return .Ended }
+    if (bits & WHEEL_PHASE_BEGAN) != 0u32 { return .Began }
+    if (bits & WHEEL_PHASE_CHANGED) != 0u32 { return .Changed }
+    if (bits & WHEEL_PHASE_STATIONARY) != 0u32 { return .Stationary }
+    if (bits & WHEEL_PHASE_MAY_BEGIN) != 0u32 { return .MayBegin }
+    .None
+}
+
+pub fn wheel_releases_hold(phase: ScrollPhase, momentum: ScrollPhase) -> bool {
+    match phase {
+        .Began => true
+        .MayBegin => true
+        .Ended => true
+        .Cancelled => true
+        _ => momentum == .Ended || momentum == .Cancelled
+    }
+}
+
+pub fn wheel_ends_gesture(phase: ScrollPhase, momentum: ScrollPhase) -> bool {
+    phase == .Cancelled || momentum == .Cancelled || momentum == .Ended
+}
+
+pub fn wheel_ends_gesture_on(momentum_follows: bool, phase: ScrollPhase, momentum: ScrollPhase) -> bool {
+    wheel_ends_gesture(phase, momentum) || (!momentum_follows && phase == .Ended)
+}
+
+// ---- Snap settlement helpers (`settle.zig`) --------------------------------------------------------
+
+/// Returns the single snapping axis (`0 = x`, `1 = y`), or `.None` if 0 or both axes scroll.
+pub fn snap_axis_of(axes: u8) -> Option<u8> {
+    if axes == SCROLL_AXIS_X { .Some(0u8) }
+    else if axes == SCROLL_AXIS_Y { .Some(1u8) }
+    else { .None }
+}
+
+fn snap_geom_for(v: ScrollView, axis: u8) -> SnapGeometry {
+    let r = scroll_range(v)
+    let rg = if axis == 0u8 { r.x } else { r.y }
+    SnapGeometry { view: if axis == 0u8 { v.w } else { v.h }, min: rg.min, max: rg.max }
+}
+
+/// Target offset `axis` is currently headed toward (active glide/wheel notches, else current offset).
+pub fn snap_pending(m: ScrollMotion, v: ScrollView, axis: u8) -> f64 {
+    let r = scroll_range(v)
+    let rg = if axis == 0u8 { r.x } else { r.y }
+    let cur = if axis == 0u8 { m.x } else { m.y }
+    if m.to is .Some(g) {
+        let to_a = if axis == 0u8 { g.to_x } else { g.to_y }
+        return clamp_range(to_a, rg.min, rg.max)
+    }
+    if m.wheel is .Some(g) {
+        let ch = if axis == 0u8 { g.x } else { g.y }
+        let done = if axis == 0u8 { g.done_x } else { g.done_y }
+        if ch.moving {
+            return clamp_range(cur + (ch.target - done), rg.min, rg.max)
+        }
+    }
+    cur
+}
+
+fn snap_step_of(m: ScrollMotion, v: ScrollView, axes: u8, t: SnapTable, dx: f32, dy: f32) -> Option<(u8, f64)> {
+    let .Some(axis) = snap_axis_of(axes) else { return .None }
+    let d = if axis == 0u8 { dx } else { dy }
+    if axis == 0u8 && v.rtl {
+        d = -d
+    }
+    if d == 0.0f32 || !std.f32.is_finite(d) {
+        return .None
+    }
+    let from = snap_pending(m, v, axis)
+    let at = snap_step(t, snap_geom_for(v, axis), from, d > 0.0f32)
+    if at == from { .None } else { .Some((axis, at)) }
+}
+
+fn snap_targets_of(m: ScrollMotion, v: ScrollView, axis: u8, at: f64) -> ScrollOffset {
+    let x = snap_pending(m, v, 0u8)
+    let y = snap_pending(m, v, 1u8)
+    if axis == 0u8 { x = at } else { y = at }
+    ScrollOffset { x: x, y: y }
+}
+
+pub fn snap_notch(mut m: ScrollMotion, v: ScrollView, axes: u8, t: SnapTable, dx: f32, dy: f32) -> bool {
+    let .Some((axis, at)) = snap_step_of(m, v, axes, t, dx, dy) else { return false }
+    let o = snap_targets_of(m, v, axis, at)
+    try {
+        m.glide_to(o.x.to_f32(), o.y.to_f32(), ScrollAnim.wheel(), 0.0f32, 0.0f32)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn snap_key_target(m: ScrollMotion, v: ScrollView, axes: u8, t: SnapTable, dx: f32, dy: f32) -> Option<ScrollOffset> {
+    let .Some((axis, at)) = snap_step_of(m, v, axes, t, dx, dy) else { return .None }
+    .Some(snap_targets_of(m, v, axis, at))
+}
+
+pub fn snap_release_target(mut m: ScrollMotion, v: ScrollView, axes: u8, t: SnapTable, velocity: f64) -> bool {
+    let .Some(axis) = snap_axis_of(axes) else { return false }
+    let v_ok = if std.f64.is_finite(velocity) { velocity } else { 0.0f64 }
+    let from = snap_pending(m, v, axis)
+    let at = snap_release(t, snap_geom_for(v, axis), from, v_ok)
+    let cap = SNAP_SPRING_SPEED_PER_POINT * std.f64.abs(at - from)
+    let vel_ok = std.f64.clamp(v_ok, -cap, cap)
+    let ox = m.x
+    let oy = m.y
+    let vx = 0.0f32
+    let vy = 0.0f32
+    if axis == 0u8 {
+        ox = at
+        vx = vel_ok.to_f32()
+    } else {
+        oy = at
+        vy = vel_ok.to_f32()
+    }
+    try {
+        m.glide_to(ox.to_f32(), oy.to_f32(), ScrollAnim.smooth(), vx, vy)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+// ---- Narrow wheel route view & Gesture latch -------------------------------------------------------
+
+/// Narrow view of one node along a wheel route (innermost first).
+@derive(Copy, Show, Default)
+pub struct WheelLink {
+    pub handle: zrowui_core_wire.Handle
+    pub dx: f32
+    pub dy: f32
+    pub live: bool
+    pub is_window: bool
+    pub is_scroll: bool
+    pub in_tree: bool
+    pub policy: u32
+    pub scroller_idx: u32
+}
+
+pub fn wheel_wants_delta(is_scroll: bool, policy: u32) -> bool {
+    is_scroll || policy != WHEEL_POLICY_DEFAULT
+}
+
+fn wheel_effective(policy: u32, dx: f32, dy: f32) -> (f32, f32) {
+    if policy == WHEEL_POLICY_HORIZONTAL { (dx + dy, 0.0f32) } else { (dx, dy) }
+}
+
+fn wheel_note_user(mut ss: ScrollState) {
+    ss.bump_intent()
+    ss.cause = zrowui_abi.SCROLL_SCROLL_CAUSE_USER.to_u8()
+    ss.cause_fresh = true
+}
+
+fn snap_table_of(ss: ScrollState) -> Option<SnapTable> {
+    if snap_axis_of(ss.axes).is_some() { ss.snap } else { .None }
+}
+
+pub fn wheel_apply_state(mut ss: ScrollState, dx: f32, dy: f32, precise: bool, clock: ScrollClock) -> bool {
+    if !ss.laid || !std.f32.is_finite(dx) || !std.f32.is_finite(dy) || (dx == 0.0f32 && dy == 0.0f32) {
+        return false
+    }
+    if !precise {
+        if snap_table_of(ss) is .Some(t) {
+            if !snap_notch(mut ss.motion, ss.view(), ss.axes, t, dx, dy) {
+                return false
+            }
+            wheel_note_user(mut ss)
+            return true
+        }
+    }
+    let before = ss.motion.offset()
+    if !ss.motion.scroll_event(clock.now, ss.view(), dx, dy, precise, clock.instant()) {
+        return false
+    }
+    if snap_table_of(ss).is_some() {
+        if snap_axis_of(ss.axes) is .Some(axis) {
+            let after = ss.motion.offset()
+            let delta = if axis == 0u8 { after.x - before.x } else { after.y - before.y }
+            ss.flick.add(clock.now, delta)
+        }
+    }
+    wheel_note_user(mut ss)
+    true
+}
+
+pub fn wheel_step_link(link: WheelLink, mut scrollers: Vec<ScrollState>, precise: bool, clock: ScrollClock) -> WheelOutcome {
+    if !link.live {
+        return .Passed
+    }
+    if link.is_scroll && !link.is_window && link.in_tree && link.scroller_idx != NONE_U32 {
+        let si = link.scroller_idx.to_u64()
+        let (dx, dy) = wheel_effective(link.policy, link.dx, link.dy)
+        if si < scrollers.len() {
+            if wheel_apply_state(mut scrollers[si], dx, dy, precise, clock) {
+                return .Moved
+            }
+        }
+    }
+    if link.policy == WHEEL_POLICY_STOP { .Consumed } else { .Passed }
+}
+
+pub fn wheel_can_move(link: WheelLink, scrollers: [ScrollState], precise: bool, clock: ScrollClock) -> bool {
+    if !link.live || !link.is_scroll || link.is_window || !link.in_tree || link.scroller_idx == NONE_U32 {
+        return false
+    }
+    let (dx, dy) = wheel_effective(link.policy, link.dx, link.dy)
+    if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) || (dx == 0.0f32 && dy == 0.0f32) {
+        return false
+    }
+    let si = link.scroller_idx.to_u64()
+    if si >= scrollers.len() {
+        return false
+    }
+    let ss = scrollers[si]
+    ss.laid && ss.motion.takes(ss.view(), dx, dy, precise, clock.instant())
+}
+
+fn wheel_can_stretch(link: WheelLink, scrollers: [ScrollState]) -> bool {
+    if !link.live || !link.is_scroll || link.is_window || link.scroller_idx == NONE_U32 {
+        return false
+    }
+    let (dx, dy) = wheel_effective(link.policy, link.dx, link.dy)
+    if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) {
+        return false
+    }
+    let si = link.scroller_idx.to_u64()
+    if si >= scrollers.len() {
+        return false
+    }
+    rubber_can_stretch(scrollers[si], dx, dy)
+}
+
+/// Per-window trackpad gesture hold across momentum phases.
+@derive(Copy)
+pub struct WheelGesture {
+    pub latch: ScrollLatch
+    pub gen: u32
+    pub app: u32
+    pub fresh: bool
+    pub flagged_handle: zrowui_core_wire.Handle
+    pub flagged_scroller: u32
+    pub released: bool
+    /// What comes next is from a finger on the content, not from a trackpad.
+    pub touch: bool
+}
+
+pub fn WheelGesture.new() -> WheelGesture {
+    WheelGesture {
+        latch: ScrollLatch.new(), gen: 0u32, app: 0u32, fresh: true,
+        flagged_handle: zrowui_core_wire.Handle.null(), flagged_scroller: NONE_U32, released: false, touch: false,
+    }
+}
+
+fn gesture_set_flags(
+    mut g: WheelGesture,
+    mut scrollers: Vec<ScrollState>,
+    target_scroller: u32,
+    target_handle: zrowui_core_wire.Handle,
+    gesture_on: bool,
+    momentum_on: bool,
+) -> bool {
+    let changed = false
+    if g.flagged_scroller != NONE_U32 && g.flagged_scroller.to_u64() < scrollers.len() {
+        let same = target_scroller == g.flagged_scroller && (gesture_on || momentum_on)
+        if !same {
+            let idx = g.flagged_scroller.to_u64()
+            changed = scrollers[idx].gesture || scrollers[idx].momentum
+            scrollers[idx].gesture = false
+            scrollers[idx].momentum = false
+            g.flagged_scroller = NONE_U32
+            g.flagged_handle = zrowui_core_wire.Handle.null()
+        }
+    }
+    if target_scroller != NONE_U32 && (gesture_on || momentum_on) && target_scroller.to_u64() < scrollers.len() {
+        let idx = target_scroller.to_u64()
+        if scrollers[idx].gesture != gesture_on || scrollers[idx].momentum != momentum_on {
+            changed = true
+        }
+        scrollers[idx].gesture = gesture_on
+        scrollers[idx].momentum = momentum_on
+        g.flagged_scroller = target_scroller
+        g.flagged_handle = target_handle
+    }
+    changed
+}
+
+pub fn WheelGesture.reset(mut g: WheelGesture, mut scrollers: Vec<ScrollState>) -> bool {
+    g.latch.reset()
+    g.fresh = true
+    g.released = false
+    gesture_set_flags(mut g, mut scrollers, NONE_U32, zrowui_core_wire.Handle.null(), false, false)
+}
+
+/// Routes one wheel or trackpad phase event along `chain` (innermost first).
+pub fn WheelGesture.route(
+    mut g: WheelGesture,
+    mut scrollers: Vec<ScrollState>,
+    chain: [WheelLink],
+    precise: bool,
+    phase: ScrollPhase,
+    momentum: ScrollPhase,
+    clock: ScrollClock,
+) -> WheelRouted {
+    let in_gesture = phase != .None || momentum != .None
+    if !in_gesture {
+        let cleared = g.reset(mut scrollers)
+        for i in 0u64..chain.len() {
+            match wheel_step_link(chain[i], mut scrollers, precise, clock) {
+                .Moved => return WheelRouted { outcome: .Moved, frame: true }
+                .Consumed => return WheelRouted { outcome: .Consumed, frame: cleared }
+                .Passed => {}
+            }
+        }
+        return WheelRouted { outcome: .Passed, frame: cleared }
+    }
+    let cands: [LatchCandidate; 64] = [LatchCandidate.default(); 64]
+    let cand_len: u64 = 0u64
+    let stopped = false
+    let sum_dx = 0.0f32
+    let sum_dy = 0.0f32
+    for i in 0u64..chain.len() {
+        let l = chain[i]
+        if !l.live {
+            continue
+        }
+        if cand_len == 0u64 {
+            sum_dx = l.dx
+            sum_dy = l.dy
+        }
+        if cand_len < 64u64 {
+            cands[cand_len] = LatchCandidate {
+                id: l.handle.index
+                can_move: wheel_can_move(l, scrollers.view_of(), precise, clock)
+                can_stretch: precise && wheel_can_stretch(l, scrollers.view_of())
+            }
+            cand_len += 1u64
+        }
+        if l.policy == WHEEL_POLICY_STOP {
+            stopped = true
+            break
+        }
+    }
+    if phase == .Began || phase == .MayBegin {
+        g.fresh = true
+        g.released = false
+    }
+    let prev = g.latch.held_id()
+    let target = g.latch.route(phase, momentum, sum_dx, sum_dy, cands[0u64..cand_len])
+    let g_on = phase == .Began || phase == .Changed || phase == .Stationary
+    let m_on = momentum == .Began || momentum == .Changed || momentum == .Stationary
+    let .Some(t_id) = target else {
+        let ch = gesture_set_flags(mut g, mut scrollers, NONE_U32, zrowui_core_wire.Handle.null(), g_on, m_on)
+        return WheelRouted { outcome: if stopped { .Consumed } else { .Passed }, frame: ch }
+    }
+    let link_opt: Option<WheelLink> = .None
+    for i in 0u64..chain.len() {
+        if chain[i].handle.index == t_id {
+            link_opt = .Some(chain[i])
+            break
+        }
+    }
+    let .Some(link) = link_opt else {
+        let ch = gesture_set_flags(mut g, mut scrollers, NONE_U32, zrowui_core_wire.Handle.null(), false, false)
+        return WheelRouted { outcome: .Passed, frame: ch }
+    }
+    let si = link.scroller_idx
+    if si == NONE_U32 || si.to_u64() >= scrollers.len() {
+        let ch = gesture_set_flags(mut g, mut scrollers, NONE_U32, zrowui_core_wire.Handle.null(), false, false)
+        return WheelRouted { outcome: .Passed, frame: ch }
+    }
+    let same_prev = match prev { .Some(p) => p == t_id, .None => false }
+    if same_prev && !g.fresh && g.gen != 0u32 && g.gen != link.handle.generation {
+        // Node slot was reused with a new generation mid-gesture; drop stale latch.
+        let _ = g.reset(mut scrollers)
+        return WheelRouted { outcome: .Passed, frame: true }
+    }
+    if g.fresh || !same_prev {
+        g.gen = link.handle.generation
+        g.latch.gen = link.handle.generation
+        g.app = scrollers[si.to_u64()].app_moves
+        g.fresh = false
+    }
+    let changed = gesture_set_flags(mut g, mut scrollers, si, link.handle, g_on, m_on)
+    if scrollers[si.to_u64()].app_moves != g.app {
+        return WheelRouted { outcome: .Consumed, frame: changed }
+    }
+    let snap_opt = snap_table_of(scrollers[si.to_u64()])
+    if snap_opt is .Some(table) {
+        if momentum != .None {
+            if momentum == .Ended || momentum == .Cancelled {
+                g.released = false
+            }
+            return WheelRouted { outcome: .Consumed, frame: changed }
+        }
+        if phase == .Ended {
+            let moved = false
+            if link.dx != 0.0f32 || link.dy != 0.0f32 {
+                moved = wheel_step_link(link, mut scrollers, precise, clock) == .Moved
+            }
+            let v = scrollers[si.to_u64()].flick.velocity(clock.now)
+            scrollers[si.to_u64()].flick.reset()
+            g.released = true
+            wheel_note_user(mut scrollers[si.to_u64()])
+            let view_snap = scrollers[si.to_u64()].view()
+            let axes_snap = scrollers[si.to_u64()].axes
+            let settled = snap_release_target(mut scrollers[si.to_u64()].motion, view_snap, axes_snap, table, v)
+            return WheelRouted { outcome: if moved || settled { .Moved } else { .Consumed }, frame: true }
+        }
+    }
+    scrollers[si.to_u64()].touch = g.touch
+    if precise && rubber_elastic(scrollers[si.to_u64()]) {
+        let (dx, dy) = wheel_effective(link.policy, link.dx, link.dy)
+        let moved = rubber_gesture_event(mut scrollers[si.to_u64()], dx, dy, phase, momentum, clock)
+        if moved {
+            wheel_note_user(mut scrollers[si.to_u64()])
+        }
+        return WheelRouted { outcome: if moved { .Moved } else { .Consumed }, frame: changed || moved }
+    }
+    if link.dx == 0.0f32 && link.dy == 0.0f32 {
+        return WheelRouted { outcome: .Consumed, frame: changed }
+    }
+    let out = wheel_step_link(link, mut scrollers, precise, clock)
+    WheelRouted { outcome: if out == .Moved { .Moved } else { .Consumed }, frame: changed || out == .Moved }
+}

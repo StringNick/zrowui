@@ -1,0 +1,685 @@
+// Springs, transition/zrow cubic-bezier solvers, premultiplied RGBA8 color mixing, and loop clock arithmetic.
+// Exact f64 spring and cubic-bezier math for zrowui.
+namespace zrowui_core_anim
+
+pub const SPRING_MAX_DURATION_MS: u32 = 60000u32
+pub const SPRING_MAX_NS: u64 = 60000u64 * NS_PER_MS
+pub const SMOOTH_NS: i64 = 500i64 * 1000000i64
+pub const SPRING_NO_VELOCITY_BITS: u32 = 0x7fc00000u32
+pub const LOOP_MAX_PERIOD_MS: u32 = 60000u32
+pub const LOOP_PHASE_SCALE: u32 = 65536u32
+
+// ---- Analytic spring math (`scroll_math.zig`) -----------------------------------------------
+
+/// Physical spring parameters: mass, stiffness, damping, and rest epsilon.
+@derive(Copy, Eq, Show)
+pub struct SpringParams {
+    pub m: f64
+    pub k: f64
+    pub c: f64
+    pub eps: f64
+}
+
+fn ns_to_seconds_i64(d: i64) -> f64 {
+    let sec = d / 1000000000i64
+    let nsec = d % 1000000000i64
+    sec.to_f64() + nsec.to_f64() / 1e9f64
+}
+
+fn validate_spring(s: SpringParams) -> SpringParams fails { AnimError } {
+    let w = s.k / s.m
+    let a = s.c / s.m
+    if std.f64.is_infinite(w) || std.f64.is_infinite(a) || w == 0.0f64 || a == 0.0f64 || std.f64.is_nan(w) || std.f64.is_nan(a) {
+        fail .BadSpring
+    }
+    s
+}
+
+/// Spring options `(duration, bounce)` -> physical spring. Zero duration means 500 ms.
+pub fn spring_from_duration(duration_ns: i64, bounce: f64) -> SpringParams fails { AnimError } {
+    if duration_ns < 0i64 || !std.f64.is_finite(bounce) || bounce <= -1.0f64 || bounce >= 1.0f64 {
+        fail .BadSpring
+    }
+    let d = if duration_ns == 0i64 { SMOOTH_NS } else { duration_ns }
+    let w = 2.0f64 * PI_F64 / ns_to_seconds_i64(d)
+    let ratio = if bounce < 0.0f64 { 1.0f64 / (1.0f64 + bounce) } else { 1.0f64 - bounce }
+    validate_spring(SpringParams { m: 1.0f64, k: w * w, c: 2.0f64 * ratio * w, eps: 0.001f64 })?
+}
+
+pub fn spring_physical(m: f64, k: f64, c: f64) -> SpringParams fails { AnimError } {
+    if !(m > 0.0f64) || !(k > 0.0f64) || !(c > 0.0f64)
+        || !std.f64.is_finite(m) || !std.f64.is_finite(k) || !std.f64.is_finite(c) {
+        fail .BadSpring
+    }
+    validate_spring(SpringParams { m: m, k: k, c: c, eps: 0.001f64 })?
+}
+
+/// Exact precomputed smooth spring (500 ms, bounce 0).
+pub fn smooth_spring() -> SpringParams {
+    let w = 2.0f64 * PI_F64 / 0.5f64
+    SpringParams { m: 1.0f64, k: w * w, c: 2.0f64 * w, eps: 0.001f64 }
+}
+
+pub fn gentle_spring() -> SpringParams {
+    let w = 2.0f64 * PI_F64 / 0.65f64
+    SpringParams { m: 1.0f64, k: w * w, c: 2.0f64 * w, eps: 0.001f64 }
+}
+
+pub fn snappy_spring() -> SpringParams {
+    let w = 2.0f64 * PI_F64 / 0.5f64
+    let ratio = 1.0f64 - 0.15f64
+    SpringParams { m: 1.0f64, k: w * w, c: 2.0f64 * ratio * w, eps: 0.001f64 }
+}
+
+pub fn bouncy_spring() -> SpringParams {
+    let w = 2.0f64 * PI_F64 / 0.5f64
+    let ratio = 1.0f64 - 0.3f64
+    SpringParams { m: 1.0f64, k: w * w, c: 2.0f64 * ratio * w, eps: 0.001f64 }
+}
+
+pub fn spring_of_ns(duration_ns: u64, bounce: f64) -> SpringParams {
+    (try { spring_from_duration(duration_ns.to_i64(), bounce)? } catch { _ => smooth_spring() })
+}
+
+/// Go `math.Exp` (arm64 FreeBSD e_exp.c with explicit FMA) for deterministic f64 parity.
+@overflow(wrap)
+pub fn go_exp(x: f64) -> f64 {
+    let ln2_hi = 6.93147180369123816490e-01f64
+    let ln2_lo = 1.90821492927058770002e-10f64
+    let log2e = 1.44269504088896338700e+00f64
+    let overflow = 7.09782712893383973096e+02f64
+    let underflow = -7.45133219101941108420e+02f64
+    let near_zero = 1.0f64 / 268435456.0f64
+    let p1 = 1.66666666666666657415e-01f64
+    let p2 = -2.77777777770155933842e-03f64
+    let p3 = 6.61375632143793436117e-05f64
+    let p4 = -1.65339022054652515390e-06f64
+    let p5 = 4.13813679705723846039e-08f64
+    if std.f64.is_nan(x) {
+        return x
+    }
+    if x > overflow {
+        return std.f64.INFINITY
+    }
+    if x < underflow {
+        return 0.0f64
+    }
+    let ax = if x < 0.0f64 { -x } else { x }
+    if ax < near_zero {
+        return 1.0f64 + x
+    }
+    let kf = if x < 0.0f64 { std.f64.fma(log2e, x, -0.5f64) } else { std.f64.fma(log2e, x, 0.5f64) }
+    let k = kf.to_i64()
+    let kk = k.to_f64()
+    let hi = std.f64.fma(-kk, ln2_hi, x)
+    let lo = kk * ln2_lo
+    let r = hi - lo
+    let t = r * r
+    let p = std.f64.fma(t, p5, p4)
+    p = std.f64.fma(t, p, p3)
+    p = std.f64.fma(t, p, p2)
+    p = std.f64.fma(t, p, p1)
+    let c = std.f64.fma(-p, t, r)
+    let y = 1.0f64 - ((lo - (r * c) / (2.0f64 - c)) - hi)
+    let bits = std.f64.to_bits(y)
+    let frac = bits & 0x000fffffffffffffu64
+    let e = (bits >> 52u64).to_i64() + k
+    let m = 1.0f64
+    if e < 1i64 {
+        e += 52i64
+        m = std.f64.from_bits(0x3cb0000000000000u64) // 2^-52
+    }
+    let out = std.f64.from_bits((e.to_u64() << 52u64) | frac)
+    m * out
+}
+
+/// Go `math.Sincos` (Cephes with explicit FMA) for deterministic f64 parity. Returns `(sin, cos)`.
+pub fn go_sincos(x_in: f64) -> (f64, f64) {
+    let pi4a = 7.85398125648498535156e-1f64
+    let pi4b = 3.77489470793079817668e-8f64
+    let pi4c = 2.69515142907905952645e-15f64
+    let reduce_threshold = 536870912.0f64
+    if x_in == 0.0f64 {
+        return (x_in, 1.0f64)
+    }
+    if std.f64.is_nan(x_in) || std.f64.is_infinite(x_in) {
+        return (std.f64.NAN, std.f64.NAN)
+    }
+    let x = x_in
+    let sin_sign = false
+    let cos_sign = false
+    if x < 0.0f64 {
+        x = -x
+        sin_sign = true
+    }
+    if x >= reduce_threshold {
+        let (s, c) = std.f64.sin_cos(x)
+        return (if sin_sign { -s } else { s }, c)
+    }
+    let j = (x * (4.0f64 / PI_F64)).to_u64()
+    let y = j.to_f64()
+    if (j & 1u64) == 1u64 {
+        j += 1u64
+        y += 1.0f64
+    }
+    j = j & 7u64
+    let z = std.f64.fma(-y, pi4a, x)
+    z = std.f64.fma(-y, pi4b, z)
+    z = std.f64.fma(-y, pi4c, z)
+    if j > 3u64 {
+        j -= 4u64
+        sin_sign = !sin_sign
+        cos_sign = !cos_sign
+    }
+    if j > 1u64 {
+        cos_sign = !cos_sign
+    }
+    let zz = z * z
+    let pc = -1.13585365213876817300e-11f64
+    pc = std.f64.fma(zz, pc, 2.08757008419747316778e-9f64)
+    pc = std.f64.fma(zz, pc, -2.75573141792967388112e-7f64)
+    pc = std.f64.fma(zz, pc, 2.48015872888517045348e-5f64)
+    pc = std.f64.fma(zz, pc, -1.38888888888730564116e-3f64)
+    pc = std.f64.fma(zz, pc, 4.16666666666665929218e-2f64)
+    let ps = 1.58962301576546568060e-10f64
+    ps = std.f64.fma(zz, ps, -2.50507477628578072866e-8f64)
+    ps = std.f64.fma(zz, ps, 2.75573136213857245213e-6f64)
+    ps = std.f64.fma(zz, ps, -1.98412698295895385996e-4f64)
+    ps = std.f64.fma(zz, ps, 8.33333333332211858878e-3f64)
+    ps = std.f64.fma(zz, ps, -1.66666666666666307295e-1f64)
+    let cos_v = std.f64.fma(zz * zz, pc, std.f64.fma(-0.5f64, zz, 1.0f64))
+    let sin_v = std.f64.fma(z * zz, ps, z)
+    if j == 1u64 || j == 2u64 {
+        let tmp = sin_v
+        sin_v = cos_v
+        cos_v = tmp
+    }
+    if cos_sign { cos_v = -cos_v }
+    if sin_sign { sin_v = -sin_v }
+    (sin_v, cos_v)
+}
+
+/// Analytic damped spring solution analytic damped spring solver. Returns `(x, v)`.
+pub fn solve_spring(x: f64, v: f64, m: f64, k: f64, c: f64, dt: f64) -> (f64, f64) {
+    if x == 0.0f64 && v == 0.0f64 {
+        return (0.0f64, 0.0f64)
+    }
+    let w = std.f64.sqrt(k / m)
+    let a = (c / m) / 2.0f64
+    let d = std.f64.fma(-w, w, a * a)
+    let ad = if d < 0.0f64 { -d } else { d }
+    if ad < 1e-8f64 * w * w {
+        let b = std.f64.fma(a, x, v)
+        let decay = go_exp(-a * dt)
+        return (std.f64.fma(b, dt, x) * decay, std.f64.fma(-(a * b), dt, v) * decay)
+    }
+    if d < 0.0f64 {
+        let f = std.f64.sqrt(-d)
+        let b = std.f64.fma(x, a, v) / f
+        let (sn, cs) = go_sincos(f * dt)
+        let decay = go_exp(-a * dt)
+        let y = std.f64.fma(x, cs, b * sn)
+        let dy = std.f64.fma(b, cs, -(x * sn))
+        return (y * decay, std.f64.fma(-y, a, f * dy) * decay)
+    }
+    let f = std.f64.sqrt(d)
+    let r1 = -(w * w) / (a + f)
+    let r2 = -(a + f)
+    let c1 = std.f64.fma(-r2, x, v) / (r1 - r2)
+    let c2 = x - c1
+    let e1 = go_exp(r1 * dt)
+    let e2 = go_exp(r2 * dt)
+    let u = c1 * e1
+    let z = c2 * e2
+    (std.f64.fma(c1, e1, z), std.f64.fma(r1, u, r2 * z))
+}
+
+// ---- Transition easing & tagged Curve enum (replaces Zig `extern union Curve`) -------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Easing {
+    Linear
+    EaseOut
+    EaseInOut
+    SpringGentle
+    SpringSmooth
+    SpringSnappy
+    SpringCustom
+    SpringBouncy
+    EaseIn
+    CubicBezier
+    SpringPhysical
+}
+
+pub fn easing_to_u8(e: Easing) -> u8 {
+    match e {
+        .Linear => 0u8
+        .EaseOut => 1u8
+        .EaseInOut => 2u8
+        .SpringGentle => 3u8
+        .SpringSmooth => 4u8
+        .SpringSnappy => 5u8
+        .SpringCustom => 6u8
+        .SpringBouncy => 7u8
+        .EaseIn => 8u8
+        .CubicBezier => 9u8
+        .SpringPhysical => 10u8
+    }
+}
+
+pub fn easing_from_u8(v: u8) -> Option<Easing> {
+    match v {
+        0u8 => .Some(.Linear)
+        1u8 => .Some(.EaseOut)
+        2u8 => .Some(.EaseInOut)
+        3u8 => .Some(.SpringGentle)
+        4u8 => .Some(.SpringSmooth)
+        5u8 => .Some(.SpringSnappy)
+        6u8 => .Some(.SpringCustom)
+        7u8 => .Some(.SpringBouncy)
+        8u8 => .Some(.EaseIn)
+        9u8 => .Some(.CubicBezier)
+        10u8 => .Some(.SpringPhysical)
+        _ => .None
+    }
+}
+
+pub fn easing_is_spring(e: Easing) -> bool {
+    let v = easing_to_u8(e)
+    (v >= 3u8 && v <= 7u8) || e == .SpringPhysical
+}
+
+/// Control points `(x1, y1, x2, y2)` for transition `CubicBezier`.
+@derive(Copy, Show)
+pub struct Bezier4 {
+    pub x1: f32 = 0.0f32
+    pub y1: f32 = 0.0f32
+    pub x2: f32 = 0.0f32
+    pub y2: f32 = 0.0f32
+}
+
+/// Safe tagged enum replacing Zig `extern union Curve`.
+@derive(Copy, Show)
+pub enum Curve {
+    Spring(SpringParams)
+    Bezier(Bezier4)
+}
+
+pub fn curve_default() -> Curve {
+    .Spring(smooth_spring())
+}
+
+pub fn curve_ease(e: Easing, t: f32) -> f32 {
+    match e {
+        .Linear => t
+        .EaseOut => {
+            let u = 1.0f32 - t
+            1.0f32 - u * u * u
+        }
+        .EaseInOut => {
+            if t < 0.5f32 {
+                4.0f32 * t * t * t
+            } else {
+                let u = 2.0f32 - 2.0f32 * t
+                1.0f32 - u * u * u / 2.0f32
+            }
+        }
+        .EaseIn => t * t * t
+        _ => t
+    }
+}
+
+/// Transition `CubicBezier` solver: safeguarded Newton-bisection in f64 clamped to `[0, 1]`.
+pub fn transition_cubic_bezier(p: Bezier4, x: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        return 0.0f32
+    }
+    if x <= 0.0f32 || x >= 1.0f32 {
+        return x
+    }
+    if !std.f32.is_finite(p.x1) || !std.f32.is_finite(p.x2) || !std.f32.is_finite(p.y1) || !std.f32.is_finite(p.y2) {
+        return x
+    }
+    let x1 = std.f64.clamp(p.x1.to_f64(), 0.0f64, 1.0f64)
+    let x2 = std.f64.clamp(p.x2.to_f64(), 0.0f64, 1.0f64)
+    let cx = 3.0f64 * x1
+    let bx = 3.0f64 * (x2 - x1) - cx
+    let ax = 1.0f64 - cx - bx
+    let cy = 3.0f64 * p.y1.to_f64()
+    let by = 3.0f64 * (p.y2 - p.y1).to_f64() - cy
+    let ay = 1.0f64 - cy - by
+    let xx = x.to_f64()
+    let lo = 0.0f64
+    let hi = 1.0f64
+    let t = xx
+    for _ in 0u32..40u32 {
+        let e = ((ax * t + bx) * t + cx) * t - xx
+        if e < 0.0f64 { lo = t } else { hi = t }
+        if (hi - lo) < 1e-7f64 {
+            break
+        }
+        let dx = (3.0f64 * ax * t + 2.0f64 * bx) * t + cx
+        let adx = if dx < 0.0f64 { -dx } else { dx }
+        let next = if adx >= 1e-6f64 { t - e / dx } else { (lo + hi) * 0.5f64 }
+        t = if next > lo && next < hi { next } else { (lo + hi) * 0.5f64 }
+    }
+    (((ay * t + by) * t + cy) * t).to_f32()
+}
+
+pub fn curve_progress(e: Easing, curve: Curve, t: f32) -> f32 {
+    if e == .CubicBezier {
+        match curve {
+            .Bezier(b) => transition_cubic_bezier(b, t)
+            .Spring(_) => t
+        }
+    } else {
+        curve_ease(e, t)
+    }
+}
+
+/// Premultiplied alpha RGBA8 color mix premultiplied alpha mix.
+pub fn mix_color(a: Color, b: Color, k: f32) -> Color {
+    let aa = a.a.to_f32() / 255.0f32
+    let ba = b.a.to_f32() / 255.0f32
+    let alpha = aa + (ba - aa) * k
+    if alpha <= 0.0f32 {
+        return COLOR_CLEAR
+    }
+    let ar = a.r.to_f32() * aa
+    let br = b.r.to_f32() * ba
+    let ag = a.g.to_f32() * aa
+    let bg = b.g.to_f32() * ba
+    let ab = a.b.to_f32() * aa
+    let bb = b.b.to_f32() * ba
+    let r = (ar + (br - ar) * k) / alpha
+    let g = (ag + (bg - ag) * k) / alpha
+    let bl = (ab + (bb - ab) * k) / alpha
+    Color {
+        r: std.num.clamp(r + 0.5f32, 0.0f32, 255.0f32).to_u8()
+        g: std.num.clamp(g + 0.5f32, 0.0f32, 255.0f32).to_u8()
+        b: std.num.clamp(bl + 0.5f32, 0.0f32, 255.0f32).to_u8()
+        a: std.num.clamp(alpha * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8()
+    }
+}
+
+// ---- Loop clock arithmetic (`core/loop.zig`) ------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum LoopEasing {
+    Linear
+    SineInOut
+    EaseInOut
+    Step
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoopDirection {
+    Repeat
+    Alternate
+    Once
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoopOrigin {
+    Clock
+    Mount
+}
+
+pub fn loop_easing_to_u8(e: LoopEasing) -> u8 {
+    match e { .Linear => 0u8, .SineInOut => 1u8, .EaseInOut => 2u8, .Step => 3u8 }
+}
+
+pub fn loop_easing_from_u8(v: u8) -> Option<LoopEasing> {
+    match v { 0u8 => .Some(.Linear), 1u8 => .Some(.SineInOut), 2u8 => .Some(.EaseInOut), 3u8 => .Some(.Step), _ => .None }
+}
+
+pub fn loop_dir_to_u8(d: LoopDirection) -> u8 {
+    match d { .Repeat => 0u8, .Alternate => 1u8, .Once => 2u8 }
+}
+
+pub fn loop_dir_from_u8(v: u8) -> Option<LoopDirection> {
+    match v { 0u8 => .Some(.Repeat), 1u8 => .Some(.Alternate), 2u8 => .Some(.Once), _ => .None }
+}
+
+pub fn loop_origin_to_u8(o: LoopOrigin) -> u8 {
+    match o { .Clock => 0u8, .Mount => 1u8 }
+}
+
+pub fn loop_origin_from_u8(v: u8) -> Option<LoopOrigin> {
+    match v { 0u8 => .Some(.Clock), 1u8 => .Some(.Mount), _ => .None }
+}
+
+@derive(Copy, Show)
+pub struct LoopSpec {
+    pub period_ns: u64 = 0u64
+    pub reduced_period_ns: u64 = 0u64
+    pub easing: LoopEasing = .Linear
+    pub direction: LoopDirection = .Repeat
+    pub origin: LoopOrigin = .Clock
+    pub reduced: u32 = 0u32
+    pub from: f32 = 0.0f32
+    pub to: f32 = 0.0f32
+}
+
+@derive(Copy, Show)
+pub struct LoopClock {
+    pub now_ns: u64 = 0u64
+    pub still: bool = true
+    pub untimed: bool = false
+    pub mount_ns: u64 = 0u64
+}
+
+@derive(Copy, Show)
+pub struct LoopMorph {
+    pub period_ns: u64 = 0u64
+    pub reduced_period_ns: u64 = 0u64
+    pub easing: LoopEasing = .Linear
+    pub origin: LoopOrigin = .Clock
+    pub reduced: u32 = 0u32
+}
+
+@derive(Copy, Show)
+pub struct MorphSegment {
+    pub index: u32
+    pub e: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct TrimWindow {
+    pub start: u16
+    pub length: u32
+}
+
+pub fn loop_timing_word(period_ms: u32, easing: LoopEasing, dir: LoopDirection, reduced: u32, origin: LoopOrigin) -> u64 {
+    period_ms.to_u64()
+        | (loop_easing_to_u8(easing).to_u64() << 32u64)
+        | (loop_dir_to_u8(dir).to_u64() << 40u64)
+        | (reduced.to_u64() << 42u64)
+        | (loop_origin_to_u8(origin).to_u64() << 58u64)
+}
+
+pub fn loop_range_word(from: f32, to: f32) -> u64 {
+    std.f32.to_bits(from).to_u64() | (std.f32.to_bits(to).to_u64() << 32u64)
+}
+
+pub fn loop_timing_ok(word: u64) -> bool {
+    zrowui_abi.loop_timing(word)
+}
+
+pub fn loop_range_ok(word: u64) -> bool {
+    zrowui_abi.loop_range(word)
+}
+
+pub fn loop_morph_ok(word: u64) -> bool {
+    zrowui_abi.loop_morph_timing(word)
+}
+
+pub fn loop_is_once(timing: u64) -> bool {
+    ((timing >> 40u64) & 3u64) == 2u64
+}
+
+pub fn loop_is_mount(timing: u64) -> bool {
+    ((timing >> 58u64) & 1u64) == 1u64
+}
+
+pub fn loop_decode(timing: u64, range: u64) -> Option<LoopSpec> {
+    if !loop_timing_ok(timing) || !loop_range_ok(range) {
+        return .None
+    }
+    let .Some(easing) = loop_easing_from_u8(((timing >> 32u64) & 0xffu64).to_u8()) else { return .None }
+    let .Some(dir) = loop_dir_from_u8(((timing >> 40u64) & 3u64).to_u8()) else { return .None }
+    let .Some(origin) = loop_origin_from_u8(((timing >> 58u64) & 1u64).to_u8()) else { return .None }
+    .Some(LoopSpec {
+        period_ns: (timing & 0xffffffffu64) * NS_PER_MS
+        reduced_period_ns: 0u64
+        easing: easing
+        direction: dir
+        origin: origin
+        reduced: ((timing >> 42u64) & 0xffffu64).to_u32()
+        from: std.f32.from_bits((range & 0xffffffffu64).to_u32())
+        to: std.f32.from_bits(((range >> 32u64) & 0xffffffffu64).to_u32())
+    })
+}
+
+pub fn loop_decode_morph(word: u64) -> Option<LoopMorph> {
+    if !loop_morph_ok(word) {
+        return .None
+    }
+    let .Some(easing) = loop_easing_from_u8(((word >> 32u64) & 0xffu64).to_u8()) else { return .None }
+    let .Some(origin) = loop_origin_from_u8(((word >> 58u64) & 1u64).to_u8()) else { return .None }
+    .Some(LoopMorph {
+        period_ns: (word & 0xffffffffu64) * NS_PER_MS
+        reduced_period_ns: 0u64
+        easing: easing
+        origin: origin
+        reduced: ((word >> 42u64) & 0xffffu64).to_u32()
+    })
+}
+
+fn loop_active_period(period_ns: u64, reduced_period_ns: u64, clock: LoopClock) -> Option<u64> {
+    if clock.still {
+        if clock.untimed || reduced_period_ns == 0u64 {
+            return .None
+        }
+        return .Some(reduced_period_ns)
+    }
+    .Some(period_ns)
+}
+
+fn loop_phase_at(period_ns: u64, reduced_period_ns: u64, reduced: u32, origin: LoopOrigin, clock: LoopClock) -> f64 {
+    let .Some(active_ns) = loop_active_period(period_ns, reduced_period_ns, clock) else {
+        return reduced.to_f64() / LOOP_PHASE_SCALE.to_f64()
+    }
+    let start = match origin { .Clock => 0u64, .Mount => clock.mount_ns }
+    let into = sat_sub_u64(clock.now_ns, start) % active_ns
+    into.to_f64() / active_ns.to_f64()
+}
+
+fn loop_once_progress(period_ns: u64, reduced_period_ns: u64, clock: LoopClock) -> f64 {
+    let .Some(active_ns) = loop_active_period(period_ns, reduced_period_ns, clock) else {
+        return 1.0f64
+    }
+    let into = sat_sub_u64(clock.now_ns, clock.mount_ns)
+    if into >= active_ns {
+        return 1.0f64
+    }
+    into.to_f64() / active_ns.to_f64()
+}
+
+pub fn loop_finished(l: LoopSpec, clock: LoopClock) -> bool {
+    l.direction == .Once && loop_once_progress(l.period_ns, l.reduced_period_ns, clock) >= 1.0f64
+}
+
+pub fn loop_phase_of(l: LoopSpec, clock: LoopClock) -> f64 {
+    if l.direction == .Once {
+        loop_once_progress(l.period_ns, l.reduced_period_ns, clock)
+    } else {
+        loop_phase_at(l.period_ns, l.reduced_period_ns, l.reduced, l.origin, clock)
+    }
+}
+
+pub fn loop_morph_phase(m: LoopMorph, clock: LoopClock) -> f64 {
+    loop_phase_at(m.period_ns, m.reduced_period_ns, m.reduced, m.origin, clock)
+}
+
+fn bezier_axis(a: f64, b: f64, s: f64) -> f64 {
+    ((1.0f64 - 3.0f64 * b + 3.0f64 * a) * s + (3.0f64 * b - 6.0f64 * a)) * s * s + 3.0f64 * a * s
+}
+
+/// zrow's 24-step bisection cubic-bezier solver (distinct from transition and RN solvers).
+pub fn zrow_cubic_bezier(x1: f64, y1: f64, x2: f64, y2: f64, t_in: f64) -> f64 {
+    let t = std.f64.clamp(t_in, 0.0f64, 1.0f64)
+    let lo = 0.0f64
+    let hi = 1.0f64
+    let s = t
+    for _ in 0u32..24u32 {
+        if bezier_axis(x1, x2, s) < t { lo = s } else { hi = s }
+        s = (lo + hi) / 2.0f64
+    }
+    bezier_axis(y1, y2, s)
+}
+
+pub fn loop_ease(e: LoopEasing, u: f64) -> f64 {
+    match e {
+        .Linear => u
+        .SineInOut => 0.5f64 - 0.5f64 * std.f64.cos(PI_F64 * u)
+        .EaseInOut => zrow_cubic_bezier(0.42f64, 0.0f64, 0.58f64, 1.0f64, u)
+        .Step => if u < 0.5f64 { 0.0f64 } else { 1.0f64 }
+    }
+}
+
+pub fn loop_ramp(l: LoopSpec, clock: LoopClock) -> Option<f64> {
+    if loop_finished(l, clock) {
+        return .None
+    }
+    let phase = loop_phase_of(l, clock)
+    match l.direction {
+        .Repeat => .Some(phase)
+        .Once => .Some(phase)
+        .Alternate => .Some(if phase < 0.5f64 { 2.0f64 * phase } else { 2.0f64 - 2.0f64 * phase })
+    }
+}
+
+pub fn loop_value(l: LoopSpec, clock: LoopClock) -> f32 {
+    let .Some(u) = loop_ramp(l, clock) else { return l.to }
+    let e = loop_ease(l.easing, u)
+    (l.from.to_f64() + (l.to.to_f64() - l.from.to_f64()) * e).to_f32()
+}
+
+pub fn loop_segment_of(phase: f64, keyframes: u32, easing: LoopEasing) -> MorphSegment {
+    if keyframes == 0u32 {
+        return MorphSegment { index: 0u32, e: 0.0f64 }
+    }
+    let s = std.f64.clamp(phase, 0.0f64, 1.0f64) * keyframes.to_f64()
+    let fl = std.f64.floor(s).to_u32()
+    let idx = if fl < keyframes { fl } else { keyframes - 1u32 }
+    let local = std.f64.clamp(s - idx.to_f64(), 0.0f64, 1.0f64)
+    MorphSegment { index: idx, e: loop_ease(easing, local) }
+}
+
+pub fn loop_phase_key(phase: f64) -> u16 {
+    let q = std.f64.floor(std.f64.clamp(phase, 0.0f64, 1.0f64) * LOOP_PHASE_SCALE.to_f64())
+    let mx = (LOOP_PHASE_SCALE - 1u32).to_f64()
+    (if q < mx { q } else { mx }).to_u16()
+}
+
+pub fn loop_restarts(old: u64, new_w: u64) -> bool {
+    let dir_bits = if loop_is_once(old) || loop_is_once(new_w) { 3u64 << 40u64 } else { 0u64 }
+    let mask = 0xffffffffu64 | (1u64 << 58u64) | dir_bits
+    ((old ^ new_w) & mask) != 0u64
+}
+
+pub fn loop_range_restarts(timing: u64, old: Option<u64>, new_w: u64) -> bool {
+    loop_is_once(timing) && match old { .None => true, .Some(o) => o != new_w }
+}
+
+pub fn trim_window(start: f32, length: f32) -> TrimWindow {
+    if !std.f32.is_finite(start) || !std.f32.is_finite(length) {
+        return TrimWindow { start: 0u16, length: 0u32 }
+    }
+    let s = start - std.f32.floor(start)
+    let q = std.f32.floor(s * LOOP_PHASE_SCALE.to_f32()).to_u32()
+    let st = if q < LOOP_PHASE_SCALE - 1u32 { q } else { LOOP_PHASE_SCALE - 1u32 }
+    let len = std.num.clamp(std.f32.round(length * LOOP_PHASE_SCALE.to_f32()), 0.0f32, LOOP_PHASE_SCALE.to_f32())
+    TrimWindow { start: st.to_u16(), length: len.to_u32() }
+}

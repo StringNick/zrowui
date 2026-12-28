@@ -1,0 +1,878 @@
+namespace zrowui_engine
+
+// Layout computation, geometry publication, text shaping context, offscreen Metal GPU
+// rendering, and frame film capture on `EngineContext`.
+
+/// Portable deterministic leaf measurer used when no font context is attached.
+@derive(Copy, Eq, Show)
+pub struct DefaultLeafMeasurer {
+    pub char_w: f32
+    pub line_h: f32
+}
+
+impl zrowui_layout.LeafMeasurer for DefaultLeafMeasurer {
+    fn measure(m: DefaultLeafMeasurer, _node: u32, text: [u8], avail_w: f32) -> [f32; 4] {
+        let len = text.len().to_f32()
+        if len == 0.0f32 {
+            return [0.0f32, 0.0f32, zrowui_layout.NAN_F32, zrowui_layout.NAN_F32]
+        }
+        let max_w = len * m.char_w
+        let asc = m.line_h * 0.8f32
+        if avail_w >= zrowui_layout.INF_F32 || avail_w >= max_w {
+            return [max_w, m.line_h, asc, asc]
+        }
+        let eff = if avail_w > m.char_w { avail_w } else { m.char_w }
+        let per_line = std.f32.max(1.0f32, std.f32.floor(eff / m.char_w))
+        let lines = std.f32.ceil(len / per_line)
+        [std.f32.min(max_w, eff), lines * m.line_h, asc, (lines - 1.0f32) * m.line_h + asc]
+    }
+}
+
+/// Computes Flexbox + CSS Grid layout for window `root`.
+/// Uses O(1) `layout_dirty_serial` skip when nothing affecting layout is dirty,
+/// incremental `IncrOptions.dirty` when viewport/scale match an already-laid window,
+/// and defers `publish_window` on windowed trees until a `ctx.published` consumer
+/// calls `ensure_published(root)` (matching Zig's `zrowui_compute_layout`).
+pub fn EngineContext.compute_layout(
+    mut e: EngineContext,
+    root: zrowui_core_wire.Handle,
+    w_pt: f32,
+    h_pt: f32,
+) fails { zrowui_layout.LayoutError } {
+    let m = DefaultLeafMeasurer { char_w: 8.0f32, line_h: 18.0f32 }
+    wake_deferred(mut e)
+    e.compute_layout_with_gen<DefaultLeafMeasurer>(root, w_pt, h_pt, m, 0u64)?
+}
+
+/// Whether the view of scroller `s` is nearer than one view to content its last layout put off.
+fn deferred_near(s: zrowui_core_ax.ScrollState) -> bool {
+    if !s.culled { return false }
+    let x = s.motion.x.to_f32()
+    let y = s.motion.y.to_f32()
+    let r = s.cull_reach
+    !(x - s.view_w >= r[0] && x + 2.0f32 * s.view_w <= r[2] && y - s.view_h >= r[1] && y + 2.0f32 * s.view_h <= r[3])
+}
+
+/// The scrollers that came near what their last layout put off are laid out again; the rest of their content is skipped as clean.
+fn wake_deferred(mut e: EngineContext) {
+    if !e.layout.scroll_culled { return }
+    let any = false
+    for i in 0u64..e.scrolls.len() {
+        if !e.scrolls[i].culled { continue }
+        any = true
+        if !deferred_near(e.scrolls[i]) { continue }
+        // Asked once: the layout sets it again.
+        e.scrolls[i].culled = false
+        if i >= e.pump.scroll_nodes.len() || !e.ctx.tree.is_live(e.pump.scroll_nodes[i]) { continue }
+        let bits = zrowui_core_wire.Dirty.with(zrowui_core_wire.Dirty.measure(), zrowui_core_wire.Dirty.geometry())
+        e.ctx.tree.propagate_dirty_links(e.pump.scroll_nodes[i].index, bits, mut e.ctx.windows)
+    }
+    e.layout.scroll_culled = any
+}
+
+/// Computes layout from real text shaping when `e.text_ctx` is attached,
+/// falling back to `DefaultLeafMeasurer` when no font context is installed.
+pub fn EngineContext.compute_layout_hb(
+    mut e: EngineContext,
+    root: zrowui_core_wire.Handle,
+    w_pt: f32,
+    h_pt: f32,
+) needs { zrowui_text_engine.HbC } fails { zrowui_layout.LayoutError } {
+    if e.fields.is_empty() { return e.layout_hb_pass(root, w_pt, h_pt)? }
+    size_fields(mut e)
+    e.layout_hb_pass(root, w_pt, h_pt)?
+    // The height of several lines follows from a width only the layout knows: at the first frame and when that width changes.
+    if refit_fields(mut e) { e.layout_hb_pass(root, w_pt, h_pt)? }
+    // What came into view may be taller than estimated.
+    if show_fields(mut e, h_pt) { size_fields(mut e); e.layout_hb_pass(root, w_pt, h_pt)? }
+}
+
+fn EngineContext.layout_hb_pass(
+    mut e: EngineContext,
+    root: zrowui_core_wire.Handle,
+    w_pt: f32,
+    h_pt: f32,
+) needs { zrowui_text_engine.HbC } fails { zrowui_layout.LayoutError } {
+    let tc_gen: u64 = match std.mem.replace<Option<zrowui_render.TextContext>>(mut e.text_ctx, .None) {
+        .Some(tc) => {
+            let g = tc.generation
+            e.text_ctx = .Some(move tc)
+            g
+        },
+        .None => 0u64,
+    }
+    if tc_gen == 0u64 {
+        e.compute_layout(root, w_pt, h_pt)?
+        return
+    }
+    settle_leaves(mut e, root)
+    wake_deferred(mut e)
+    let ls_slot = e.ensure_layout_state_slot(root)
+    let win_idx = e.ctx.windows.find(root.index, root.generation)
+    let ls = e.layout_states[ls_slot]
+    let cur_struct = e.ctx.tree.structural_serial
+    let cur_shape = e.ctx.tree.shape_serial
+    let same_vp = ls.layout_ready
+        && ls.w_pt == w_pt
+        && ls.h_pt == h_pt
+        && ls.scale == e.scale
+        && ls.last_hb_gen == tc_gen
+        && e.layout.laid_valid
+    if win_idx is .Some(wi) {
+        if same_vp && !e.ctx.windows.list[wi].dirty_list.overflow {
+            let needs_layout = e.ctx.tree.layout_dirty_serial != ls.last_layout_dirty
+            let tree_changed = cur_struct != ls.last_structural || cur_shape != ls.last_shape
+            let has_text_work = e.ctx.tree.text_marks_all || !e.ctx.tree.text_marks.is_empty()
+            if !needs_layout && !tree_changed && !has_text_work {
+                return
+            }
+        }
+    }
+    for _cq_round in 0u32..4u32 {
+        e.layout.cq_text_changed = false
+        e.settle_text_leaves(root)
+        if _cq_round == 0u32 && same_vp {
+            let overflowed = if win_idx is .Some(wi) { e.ctx.windows.list[wi].dirty_list.overflow } else { true }
+            if !overflowed
+                && e.ctx.tree.layout_dirty_serial == ls.last_layout_dirty
+                && cur_struct == ls.last_structural
+                && cur_shape == ls.last_shape
+            {
+                break
+            }
+        }
+        let m = LeafTextMeasurer { leaves: std.mem.take(mut e.text_leaves), scale: e.scale }
+        let failed: Option<zrowui_layout.LayoutError> = try {
+            e.compute_layout_with_gen<LeafTextMeasurer>(root, w_pt, h_pt, m, tc_gen)?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        e.text_leaves = std.mem.take(mut m.leaves)
+        if failed is .Some(err) { fail err }
+        if !e.layout.cq_text_changed { break }
+    }
+}
+
+/// Computes layout using a caller-supplied `LeafMeasurer` implementation.
+pub fn EngineContext.compute_layout_with<M: zrowui_layout.LeafMeasurer>(
+    mut e: EngineContext,
+    root: zrowui_core_wire.Handle,
+    w_pt: f32,
+    h_pt: f32,
+    measurer: M,
+) fails { zrowui_layout.LayoutError } {
+    e.compute_layout_with_gen<M>(root, w_pt, h_pt, measurer, 0u64)?
+}
+
+fn EngineContext.compute_layout_with_gen<M: zrowui_layout.LeafMeasurer>(
+    mut e: EngineContext,
+    root: zrowui_core_wire.Handle,
+    w_pt: f32,
+    h_pt: f32,
+    measurer: M,
+    hb_gen: u64,
+) fails { zrowui_layout.LayoutError } {
+    let ls_slot = e.ensure_layout_state_slot(root)
+    let win_idx = e.ctx.windows.find(root.index, root.generation)
+    let ls = e.layout_states[ls_slot]
+    let cur_struct = e.ctx.tree.structural_serial
+    let cur_shape = e.ctx.tree.shape_serial
+    let cur_layout_dirty = e.ctx.tree.layout_dirty_serial
+    let same_size = ls.w_pt == w_pt && ls.h_pt == h_pt
+    // Another size of the window is another size of its root and nothing else: what keeps its box is passed over. Container queries look
+    // at sizes the boxes do not say.
+    let same_vp = ls.layout_ready
+        && (same_size || (!e.layout.container_used && !e.layout.size_resets))
+        && ls.scale == e.scale
+        && ls.last_hb_gen == hb_gen
+        && e.layout.laid_valid
+
+    if win_idx is .Some(wi) {
+        if same_vp && !e.ctx.windows.list[wi].dirty_list.overflow {
+            let needs_layout = cur_layout_dirty != ls.last_layout_dirty || !same_size
+            let tree_changed = cur_struct != ls.last_structural || cur_shape != ls.last_shape
+            if !needs_layout && !tree_changed {
+                return
+            }
+            if e.ctx.tree.side_slots_dirty {
+                e.sync_tree_side_slots()
+            } else if tree_changed {
+                e.layout.ensure_node_capacity(e.ctx.tree.nodes.len())
+            }
+            let dirty_opts = zrowui_layout.IncrOptions.dirty(zrowui_layout.Roots.empty(), true, e.scale, 0u32)
+            zrowui_layout.layout_run_incremental<M>(
+                mut e.layout, mut e.ctx, mut e.scrolls.items.slice_mut(0u64, e.scrolls.len()),
+                root, w_pt, h_pt, measurer, true, dirty_opts, .Some(wi),
+            )?
+            let any_moved = !e.layout.touched.is_empty()
+            let pub_dirty = ls.published_dirty || any_moved || tree_changed || e.find_published_slot(root).is_none()
+            let prev_stall = e.layout_states[ls_slot].stall_slot
+            e.layout_states[ls_slot] = WindowLayoutState {
+                root: root,
+                w_pt: w_pt,
+                h_pt: h_pt,
+                scale: e.scale,
+                layout_ready: true,
+                last_structural: e.ctx.tree.structural_serial,
+                last_shape: e.ctx.tree.shape_serial,
+                last_hb_gen: hb_gen,
+                last_layout_dirty: e.ctx.tree.layout_dirty_serial,
+                published_dirty: pub_dirty,
+                stall_slot: prev_stall,
+            }
+            motion_laid_out(mut e, root, w_pt, h_pt)
+            return
+        }
+    }
+
+    e.sync_tree_side_slots()
+    let reset_opts = zrowui_layout.IncrOptions.reset(true, e.scale, 0u32)
+    zrowui_layout.layout_run_incremental<M>(
+        mut e.layout, mut e.ctx, mut e.scrolls.items.slice_mut(0u64, e.scrolls.len()),
+        root, w_pt, h_pt, measurer, true, reset_opts, win_idx,
+    )?
+    let pub_dirty: bool = if e.ctx.windows.list.is_empty() {
+        e.publish_window(root)
+        false
+    } else {
+        true
+    }
+    let prev_stall2 = e.layout_states[ls_slot].stall_slot
+    e.layout_states[ls_slot] = WindowLayoutState {
+        root: root,
+        w_pt: w_pt,
+        h_pt: h_pt,
+        scale: e.scale,
+        layout_ready: true,
+        last_structural: e.ctx.tree.structural_serial,
+        last_shape: e.ctx.tree.shape_serial,
+        last_hb_gen: hb_gen,
+        last_layout_dirty: e.ctx.tree.layout_dirty_serial,
+        published_dirty: pub_dirty,
+        stall_slot: prev_stall2,
+    }
+    motion_laid_out(mut e, root, w_pt, h_pt)
+}
+
+/// Lazily publishes `Tree` layout boxes into `ctx.published` when deferred by windowed layout.
+@inline
+pub fn EngineContext.ensure_published(mut e: EngineContext, root: zrowui_core_wire.Handle) -> u64 {
+    if e.find_layout_state_slot(root) is .Some(ls_slot) {
+        if e.layout_states[ls_slot].published_dirty {
+            e.publish_window(root)
+            let fresh = e.ensure_published_slot(root)
+            sync_scroll_spaces(mut e, fresh)
+            return fresh
+        }
+    }
+    let pub_slot = e.ensure_published_slot(root)
+    if !e.ctx.published[pub_slot].valid {
+        e.publish_window(root)
+    }
+    sync_scroll_spaces(mut e, pub_slot)
+    pub_slot
+}
+
+/// Marks a window's published snapshot stale so the next `ensure_published`
+/// consumer (`request_focus`, `feed`, `hit_test_point`) republishes immediately.
+pub fn EngineContext.mark_published_dirty(mut e: EngineContext, root: zrowui_core_wire.Handle) {
+    if e.find_layout_state_slot(root) is .Some(ls_slot) {
+        e.layout_states[ls_slot].published_dirty = true
+    } else if e.find_published_slot(root) is .Some(pub_slot) {
+        e.ctx.published[pub_slot].valid = false
+    }
+}
+
+/// Publishes `Tree` layout boxes into `ctx.published` for hit-testing and input routing.
+/// Defers 2D CSR `HitGrid` construction until repeated hit queries arrive at the same scroll/layout epoch.
+pub fn EngineContext.publish_window(mut e: EngineContext, root: zrowui_core_wire.Handle) {
+    let slot = e.ensure_published_slot(root)
+    e.ctx.published[slot].publish_full_deferred_grid(e.ctx.tree, e.ctx.resources, mut e.ctx.published_stats)
+    let _ = e.ensure_input_slot(root)
+    e.sync_published_geometry(slot)
+    if e.find_layout_state_slot(root) is .Some(ls_slot) {
+        e.layout_states[ls_slot].published_dirty = false
+    }
+}
+
+/// Reads pre-order `[x, y, w, h]` layout rectangles for `root`'s subtree.
+pub fn EngineContext.read_rects(
+    e: EngineContext,
+    root: zrowui_core_wire.Handle,
+    mut out: [f32],
+) -> u32 fails { zrowui_layout.LayoutError } {
+    zrowui_layout.read_rects(e.layout, e.ctx.tree, e.scrolls.view_of(), root, mut out)?
+}
+
+/// Single-pass rect read into reusable `e.abi_rects_buf`, returning the rectangle count.
+/// Populates `e.abi_rects_buf[0..(count * 4)]` without per-call heap allocation.
+pub fn EngineContext.read_rects_into_buf(
+    mut e: EngineContext,
+    root: zrowui_core_wire.Handle,
+) -> u32 fails { zrowui_layout.LayoutError } {
+    let est = e.ctx.tree.live.to_u64() * 4u64
+    let buf = std.mem.replace<Vec<f32>>(mut e.abi_rects_buf, [])
+    while buf.len() < est {
+        buf.push(0.0f32)
+    }
+    let got_res: Result<u32, zrowui_layout.LayoutError> = try {
+        let g = zrowui_layout.read_rects(e.layout, e.ctx.tree, e.scrolls.view_of(), root, mut buf.items.slice_mut(0u64, buf.len()))?
+        let need = g.to_u64() * 4u64
+        if need > buf.len() {
+            while buf.len() < need {
+                buf.push(0.0f32)
+            }
+            .Ok(zrowui_layout.read_rects(e.layout, e.ctx.tree, e.scrolls.view_of(), root, mut buf.items.slice_mut(0u64, need))?)
+        } else {
+            .Ok(g)
+        }
+    } catch {
+        err => .Err(err),
+    }
+    e.abi_rects_buf = move buf
+    match got_res {
+        .Ok(g) => g,
+        .Err(err) => fail err,
+    }
+}
+
+/// Convenience helper allocating and returning all pre-order `[x, y, w, h]` rects for `root` in a single walk.
+pub fn EngineContext.read_rects_vec(
+    e: EngineContext,
+    root: zrowui_core_wire.Handle,
+) -> Vec<f32> fails { zrowui_layout.LayoutError } {
+    let est = e.ctx.tree.live.to_u64() * 4u64
+    let out: Vec<f32> = Vec.with_capacity<f32>(est)
+    for _i in 0u64..est {
+        out.push(0.0f32)
+    }
+    let got = zrowui_layout.read_rects(e.layout, e.ctx.tree, e.scrolls.view_of(), root, mut out.items.slice_mut(0u64, out.len()))?
+    let want = got.to_u64() * 4u64
+    if want > out.len() {
+        while out.len() < want {
+            out.push(0.0f32)
+        }
+        let got2 = zrowui_layout.read_rects(e.layout, e.ctx.tree, e.scrolls.view_of(), root, mut out.items.slice_mut(0u64, want))?
+        let want2 = got2.to_u64() * 4u64
+        if out.len() > want2 {
+            return out.slice(0u64, want2)
+        }
+        return out
+    }
+    if out.len() > want {
+        return out.slice(0u64, want)
+    }
+    out
+}
+
+/// Pure virtual/fixed frame timestamp resolver (never reads wall clock).
+pub fn EngineContext.frame_now_ns_pure(e: EngineContext) -> u64 {
+    if e.motion_host.fixed_ns is .Some(t) {
+        return t
+    }
+    if e.ctx.clock.is_virtual() {
+        return e.ctx.clock.now_with_real(0u64)
+    }
+    0u64
+}
+
+/// Unified frame timestamp resolver: `motion_host.fixed_ns` -> virtual `ctx.clock` -> optional monotonic clock.
+pub fn EngineContext.frame_now_ns(e: EngineContext, fallback_real: bool) -> u64 needs { zrowui_ffi_shims.ThreadShimC } {
+    if e.motion_host.fixed_ns is .Some(t) {
+        return t
+    }
+    if e.ctx.clock.is_virtual() {
+        return e.ctx.clock.now_with_real(0u64)
+    }
+    if fallback_real { zrowui_ffi_shims.monotonic_ns() } else { 0u64 }
+}
+
+fn gpu_err_to_stall(err: zrowui_gpu_core.GpuError) -> (u32, u32) {
+    let st: i32 = match err {
+        .OutOfMemory => zrowui_abi.ZROWUI_E_NO_MEMORY,
+        .Busy => zrowui_abi.ZROWUI_E_BUSY,
+        .Limit => zrowui_abi.ZROWUI_E_LIMIT,
+        .NoDevice | .Unavailable => zrowui_abi.ZROWUI_E_UNAVAILABLE,
+        .Invalid => zrowui_abi.ZROWUI_E_INVALID_ARG,
+        .ShaderCompile | .Resource | .FrameFailed => zrowui_abi.ZROWUI_E_RENDER_FAILED,
+    }
+    let cause = match err {
+        .ShaderCompile => zrowui_abi.OBSERVE_FRAME_CAUSE_EFFECT_FAILED,
+        _ => zrowui_abi.OBSERVE_FRAME_CAUSE_GPU_COMMAND,
+    }
+    (st.to_u32(), cause)
+}
+
+fn stall_note_gpu_failure(mut e: EngineContext, root: zrowui_core_wire.Handle, err: zrowui_gpu_core.GpuError) {
+    if e.ensure_stall_slot(root) is .Some(slot) {
+        let (st, cause) = gpu_err_to_stall(err)
+        e.ctx.stall.record_failure(slot, st, cause, .Some(root))
+    }
+}
+
+fn stall_clear_gpu_failure(mut e: EngineContext, root: zrowui_core_wire.Handle) {
+    if e.find_layout_state_slot(root) is .Some(ls_slot) {
+        if e.layout_states[ls_slot].stall_slot is .Some(slot) {
+            e.ctx.stall.clear_failure(slot)
+        }
+    }
+}
+
+/// Installs a live HarfBuzz `TextContext` on this engine.
+pub fn EngineContext.set_text_context(
+    mut e: EngineContext,
+    move tc: zrowui_render.TextContext,
+) needs { zrowui_text_engine.HbC } {
+    match std.mem.replace(mut e.text_ctx, .None) {
+        .Some(old) => old.deinit()
+        .None => ()
+    }
+    return_scrolls(mut e)
+    e.text_ctx = .Some(move tc)
+    e.text_leaves.clear()
+}
+
+/// Selects the GPU backend (`Auto`, `Metal`, `D3D12`, or `Vulkan`) on this engine's renderer.
+pub fn EngineContext.set_gpu_backend(
+    mut e: EngineContext,
+    kind: zrowui_render.GpuBackendKind,
+) needs {
+    zrowui_gpu_metal.MetalC,
+    zrowui_gpu_d3d12.D3D12C,
+    zrowui_gpu_vulkan.VkDlBridgeC,
+} {
+    e.renderer.set_gpu_backend(kind)
+}
+
+/// Returns the configured GPU backend selector (`Auto`, `Metal`, `D3D12`, or `Vulkan`).
+pub fn EngineContext.gpu_backend(e: EngineContext) -> zrowui_render.GpuBackendKind {
+    e.renderer.gpu_backend()
+}
+
+/// Returns the resolved active GPU backend name (`"metal"`, `"d3d12"`, or `"vulkan"`).
+pub fn EngineContext.active_gpu_backend_name(e: EngineContext) -> str {
+    e.renderer.active_backend_name()
+}
+
+/// Where the pointer is over `root`, in points of the window.
+fn window_pointer(e: EngineContext, root: zrowui_core_wire.Handle) -> Option<[f32; 2]> {
+    for i in 0u64..e.inputs.len() {
+        if e.inputs[i].root == root {
+            let st = e.inputs[i].state
+            return if st.have_pos { .Some([st.last_x, st.last_y]) } else { .None }
+        }
+    }
+    .None
+}
+
+/// Prepares layout, motion, scrolls, text glyph atlases, and GPU instance/batch buffers
+/// (`e.renderer.lists.batches`) without invoking a native GPU backend. Used by WASM32/WebGL2.
+pub fn EngineContext.prepare_frame_batches(
+    mut e: EngineContext,
+    root: zrowui_core_wire.Handle,
+    w_px: u32,
+    h_px: u32,
+    scale: f32,
+    clear: zrowui_core_anim.Color,
+) -> bool needs {
+    zrowui_text_engine.HbC,
+    zrowui_ffi_shims.ThreadShimC,
+} fails { zrowui_render_raster.BatchError } {
+    if e.text_ctx.is_none() { return false }
+    let eff_scale = if scale > 0.0f32 { scale } else { 1.0f32 }
+    e.scale = eff_scale
+    let env = zrowui_render.PaintEnv.default_for(w_px, h_px, eff_scale)
+    env.now_ns = e.frame_now_ns(true)
+    env.pointer = window_pointer(e, root)
+    env.still = e.is_reduced_motion()
+    env.animated = begin_motion_frame(mut e, root, w_px, h_px, eff_scale, false)
+    env.motion_settled = !e.renderer.needs_frame
+    if frame_scrolls(mut e, root, eff_scale) { e.renderer.needs_frame = true }
+    env.settled = !e.renderer.needs_frame
+    env.laid = e.layout.stats.laid
+    let taken = std.mem.replace<Option<zrowui_render.TextContext>>(mut e.text_ctx, .None)
+    let .Some(tc) = taken else { return false }
+    lend_scrolls(mut e)
+    lend_fields(mut e, mut env)
+    let prep_res: Result<bool, zrowui_render_raster.BatchError> = try {
+        .Ok(e.renderer.prepare_at(mut e.ctx, mut tc, root, w_px, h_px, eff_scale, clear, env)?)
+    } catch {
+        err => .Err(err),
+    }
+    return_scrolls(mut e)
+    return_fields(mut e, mut env)
+    e.text_ctx = .Some(move tc)
+    let _kept = match prep_res {
+        .Ok(k) => k,
+        .Err(err) => fail err,
+    }
+    if e.renderer.painter.live_fx_moving() { e.renderer.needs_frame = true }
+    e.frames_rendered += 1u64
+    let pub_slot = e.ensure_published_slot(root)
+    if !e.published_geom_current(pub_slot, w_px, h_px, eff_scale) {
+        e.sync_published_geometry(pub_slot)
+    }
+    e.renderer.wants_another_frame()
+}
+
+/// Renders `root` offscreen on the configured GPU backend (Metal or Vulkan) into `out_rgba` (`w_px * h_px * 4` bytes).
+pub fn EngineContext.render_offscreen_rgba(
+    mut e: EngineContext,
+    root: zrowui_core_wire.Handle,
+    w_px: u32,
+    h_px: u32,
+    clear: zrowui_core_anim.Color,
+    mut out_rgba: [u8],
+) -> zrowui_gpu_core.FrameTimes needs {
+    zrowui_text_engine.HbC,
+    zrowui_gpu_metal.MetalC,
+    zrowui_gpu_metal.MetalShadersC,
+    zrowui_gpu_d3d12.D3D12C,
+    zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC,
+    zrowui_gpu_vulkan.VkSpvC,
+    zrowui_ffi_shims.ThreadShimC,
+} fails { zrowui_gpu_core.GpuError } {
+    if e.text_ctx.is_none() {
+        stall_note_gpu_failure(mut e, root, .NoDevice)
+        fail .NoDevice
+    }
+    let env = zrowui_render.PaintEnv.default_for(w_px, h_px, e.scale)
+    env.now_ns = e.frame_now_ns(false)
+    env.pointer = window_pointer(e, root)
+    env.still = e.is_reduced_motion()
+    env.animated = begin_motion_frame(mut e, root, w_px, h_px, e.scale, false)
+    env.motion_settled = !e.renderer.needs_frame
+    if frame_scrolls(mut e, root, e.scale) { e.renderer.needs_frame = true }
+    env.settled = !e.renderer.needs_frame
+    env.laid = e.layout.stats.laid
+    let taken = std.mem.replace<Option<zrowui_render.TextContext>>(mut e.text_ctx, .None)
+    let .Some(tc) = taken else {
+        stall_note_gpu_failure(mut e, root, .NoDevice)
+        fail .NoDevice
+    }
+    lend_scrolls(mut e)
+    lend_fields(mut e, mut env)
+    let times = try {
+        e.renderer.render_rgba_scaled(
+            mut e.ctx,
+            mut tc,
+            root,
+            w_px,
+            h_px,
+            e.scale,
+            clear,
+            env,
+            e.image_payloads.view_of(),
+            false,
+            mut out_rgba,
+        )?
+    } catch {
+        err => {
+            return_scrolls(mut e)
+            return_fields(mut e, mut env)
+            e.text_ctx = .Some(move tc)
+            stall_note_gpu_failure(mut e, root, err)
+            fail err
+        },
+    }
+    return_scrolls(mut e)
+    return_fields(mut e, mut env)
+    e.text_ctx = .Some(move tc)
+    stall_clear_gpu_failure(mut e, root)
+    if e.renderer.painter.live_fx_moving() { e.renderer.needs_frame = true }
+    e.frames_rendered += 1u64
+    e.last_paint_us = times.encode_ns / 1000u64
+    let pub_slot = e.ensure_published_slot(root)
+    if !e.published_geom_current(pub_slot, w_px, h_px, e.scale) {
+        e.sync_published_geometry(pub_slot)
+    }
+    times
+}
+
+/// Renders `root` offscreen on the configured GPU backend (Metal or Vulkan) at an explicit scale factor.
+pub fn EngineContext.render_offscreen_rgba_scaled(
+    mut e: EngineContext,
+    root: zrowui_core_wire.Handle,
+    w_px: u32,
+    h_px: u32,
+    scale: f32,
+    clear: zrowui_core_anim.Color,
+    straight: bool,
+    mut out_rgba: [u8],
+) -> zrowui_gpu_core.FrameTimes needs {
+    zrowui_text_engine.HbC,
+    zrowui_gpu_metal.MetalC,
+    zrowui_gpu_metal.MetalShadersC,
+    zrowui_gpu_d3d12.D3D12C,
+    zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC,
+    zrowui_gpu_vulkan.VkSpvC,
+    zrowui_ffi_shims.ThreadShimC,
+} fails { zrowui_gpu_core.GpuError } {
+    if e.text_ctx.is_none() {
+        stall_note_gpu_failure(mut e, root, .NoDevice)
+        fail .NoDevice
+    }
+    let env = zrowui_render.PaintEnv.default_for(w_px, h_px, scale)
+    env.now_ns = e.frame_now_ns(false)
+    env.pointer = window_pointer(e, root)
+    env.still = e.is_reduced_motion()
+    env.animated = begin_motion_frame(mut e, root, w_px, h_px, scale, false)
+    env.motion_settled = !e.renderer.needs_frame
+    if frame_scrolls(mut e, root, scale) { e.renderer.needs_frame = true }
+    env.settled = !e.renderer.needs_frame
+    env.laid = e.layout.stats.laid
+    let taken = std.mem.replace<Option<zrowui_render.TextContext>>(mut e.text_ctx, .None)
+    let .Some(tc) = taken else {
+        stall_note_gpu_failure(mut e, root, .NoDevice)
+        fail .NoDevice
+    }
+    lend_scrolls(mut e)
+    lend_fields(mut e, mut env)
+    let times = try {
+        e.renderer.render_rgba_scaled(
+            mut e.ctx,
+            mut tc,
+            root,
+            w_px,
+            h_px,
+            scale,
+            clear,
+            env,
+            e.image_payloads.view_of(),
+            straight,
+            mut out_rgba,
+        )?
+    } catch {
+        err => {
+            return_scrolls(mut e)
+            return_fields(mut e, mut env)
+            e.text_ctx = .Some(move tc)
+            stall_note_gpu_failure(mut e, root, err)
+            fail err
+        },
+    }
+    return_scrolls(mut e)
+    return_fields(mut e, mut env)
+    e.text_ctx = .Some(move tc)
+    stall_clear_gpu_failure(mut e, root)
+    if e.renderer.painter.live_fx_moving() { e.renderer.needs_frame = true }
+    e.frames_rendered += 1u64
+    e.last_paint_us = times.encode_ns / 1000u64
+    let pub_slot = e.ensure_published_slot(root)
+    if !e.published_geom_current(pub_slot, w_px, h_px, scale) {
+        e.sync_published_geometry(pub_slot)
+    }
+    times
+}
+
+/// Zero-copy offscreen render directly into `out_rgba` on Metal; falls back to reusable
+/// `e.scratch_rgba` on Vulkan (returning `wrote_direct = false` so caller copies out).
+pub fn EngineContext.render_offscreen_rgba_scaled_ptr(
+    mut e: EngineContext,
+    root: zrowui_core_wire.Handle,
+    w_px: u32,
+    h_px: u32,
+    scale: f32,
+    clear: zrowui_core_anim.Color,
+    straight: bool,
+    out_rgba: std.ffi.MutPtr<u8>,
+    out_cap: u32,
+) -> (zrowui_gpu_core.FrameTimes, bool) needs {
+    zrowui_text_engine.HbC,
+    zrowui_gpu_metal.MetalC,
+    zrowui_gpu_metal.MetalShadersC,
+    zrowui_gpu_d3d12.D3D12C,
+    zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC,
+    zrowui_gpu_vulkan.VkSpvC,
+    zrowui_ffi_shims.ThreadShimC,
+} fails { zrowui_gpu_core.GpuError } {
+    if e.text_ctx.is_none() {
+        stall_note_gpu_failure(mut e, root, .NoDevice)
+        fail .NoDevice
+    }
+    let scratch = std.mem.replace<Vec<u8>>(mut e.scratch_rgba, [])
+    let env = zrowui_render.PaintEnv.default_for(w_px, h_px, scale)
+    env.now_ns = e.frame_now_ns(false)
+    env.pointer = window_pointer(e, root)
+    env.still = e.is_reduced_motion()
+    env.animated = begin_motion_frame(mut e, root, w_px, h_px, scale, false)
+    env.motion_settled = !e.renderer.needs_frame
+    if frame_scrolls(mut e, root, scale) { e.renderer.needs_frame = true }
+    env.settled = !e.renderer.needs_frame
+    env.laid = e.layout.stats.laid
+    let taken = std.mem.replace<Option<zrowui_render.TextContext>>(mut e.text_ctx, .None)
+    let .Some(tc) = taken else {
+        e.scratch_rgba = move scratch
+        stall_note_gpu_failure(mut e, root, .NoDevice)
+        fail .NoDevice
+    }
+    lend_scrolls(mut e)
+    lend_fields(mut e, mut env)
+    let res = try {
+        e.renderer.render_rgba_scaled_ptr(
+            mut e.ctx,
+            mut tc,
+            root,
+            w_px,
+            h_px,
+            scale,
+            clear,
+            env,
+            e.image_payloads.view_of(),
+            straight,
+            out_rgba,
+            out_cap,
+            mut scratch,
+        )?
+    } catch {
+        err => {
+            return_scrolls(mut e)
+            return_fields(mut e, mut env)
+            e.scratch_rgba = move scratch
+            e.text_ctx = .Some(move tc)
+            stall_note_gpu_failure(mut e, root, err)
+            fail err
+        },
+    }
+    return_scrolls(mut e)
+    return_fields(mut e, mut env)
+    e.scratch_rgba = move scratch
+    e.text_ctx = .Some(move tc)
+    stall_clear_gpu_failure(mut e, root)
+    if e.renderer.painter.live_fx_moving() { e.renderer.needs_frame = true }
+    e.frames_rendered += 1u64
+    e.last_paint_us = res.0.encode_ns / 1000u64
+    res
+}
+
+/// Presents `root` directly onto the bound native `CAMetalLayer` (Metal).
+/// When `mode == .Capture`, `capture` receives `w_px * h_px * 4` raw BGRA8 pixels.
+pub fn EngineContext.present_layer_frame(
+    mut e: EngineContext,
+    root: zrowui_core_wire.Handle,
+    w_px: u32,
+    h_px: u32,
+    scale: f32,
+    clear: zrowui_core_anim.Color,
+    mode: zrowui_gpu_core.PresentMode,
+    mut capture: [u8],
+) -> (zrowui_gpu_core.FrameTimes, u32, u32) needs {
+    zrowui_text_engine.HbC,
+    zrowui_gpu_metal.MetalC,
+    zrowui_gpu_metal.MetalShadersC,
+    zrowui_gpu_d3d12.D3D12C,
+    zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC,
+    zrowui_gpu_vulkan.VkSpvC,
+    zrowui_ffi_shims.ThreadShimC,
+} fails { zrowui_gpu_core.GpuError } {
+    if e.text_ctx.is_none() {
+        stall_note_gpu_failure(mut e, root, .NoDevice)
+        fail .NoDevice
+    }
+    let env = zrowui_render.PaintEnv.default_for(w_px, h_px, scale)
+    env.now_ns = e.frame_now_ns(true)
+    env.pointer = window_pointer(e, root)
+    env.still = e.is_reduced_motion()
+    e.pump.presents = true
+    env.animated = begin_motion_frame(mut e, root, w_px, h_px, scale, true)
+    env.motion_settled = !e.renderer.needs_frame
+    if frame_scrolls(mut e, root, scale) { e.renderer.needs_frame = true }
+    env.settled = !e.renderer.needs_frame
+    env.laid = e.layout.stats.laid
+    let taken = std.mem.replace<Option<zrowui_render.TextContext>>(mut e.text_ctx, .None)
+    let .Some(tc) = taken else {
+        stall_note_gpu_failure(mut e, root, .NoDevice)
+        fail .NoDevice
+    }
+    lend_scrolls(mut e)
+    lend_fields(mut e, mut env)
+    let res = try {
+        e.renderer.present_frame(
+            mut e.ctx,
+            mut tc,
+            root,
+            w_px,
+            h_px,
+            scale,
+            clear,
+            env,
+            e.image_payloads.view_of(),
+            mode,
+            mut capture,
+        )?
+    } catch {
+        err => {
+            return_scrolls(mut e)
+            return_fields(mut e, mut env)
+            e.text_ctx = .Some(move tc)
+            stall_note_gpu_failure(mut e, root, err)
+            fail err
+        },
+    }
+    return_scrolls(mut e)
+    return_fields(mut e, mut env)
+    e.text_ctx = .Some(move tc)
+    stall_clear_gpu_failure(mut e, root)
+    let (times, _cw, _ch) = res
+    if e.renderer.painter.live_fx_moving() { e.renderer.needs_frame = true }
+    e.frames_rendered += 1u64
+    e.last_paint_us = times.encode_ns / 1000u64
+    let pub_slot = e.ensure_published_slot(root)
+    if !e.published_geom_current(pub_slot, w_px, h_px, scale) {
+        e.sync_published_geometry(pub_slot)
+    }
+    res
+}
+
+fn EngineContext.published_geom_current(
+    e: EngineContext,
+    pub_slot: u64,
+    w_px: u32,
+    h_px: u32,
+    scale: f32,
+) -> bool {
+    if pub_slot >= e.published_geoms.len() || pub_slot >= e.ctx.published.len() {
+        return false
+    }
+    if !e.layout.touched.is_empty() {
+        return false
+    }
+    if !e.ctx.published[pub_slot].has_stamp || e.ctx.published[pub_slot].stamp != e.ctx.tree.structural_serial || e.ctx.published[pub_slot].shape != e.ctx.tree.shape_serial {
+        return false
+    }
+    let pg = e.published_geoms[pub_slot]
+    pg.w_px == w_px && pg.h_px == h_px && pg.scale == scale
+}
+
+pub fn EngineContext.layer_stats(e: EngineContext) -> zrowui_gpu_core.LayerStats needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C } {
+    e.renderer.layer_stats()
+}
+pub fn EngineContext.film_arm(
+    mut e: EngineContext,
+    root: zrowui_core_wire.Handle,
+    capacity: u32,
+    want_ops: bool,
+    want_pixels: bool,
+    side: u32,
+    diagnostics: bool,
+) -> bool {
+    let slot = e.ensure_film_slot(root)
+    e.films[slot].film.arm_options(capacity, want_ops, want_pixels, side, diagnostics)
+}
+
+pub fn EngineContext.film_clear(mut e: EngineContext, root: zrowui_core_wire.Handle) {
+    if e.find_film_slot(root) is .Some(slot) {
+        e.films[slot].film.clear()
+    }
+}
+
+pub fn EngineContext.film_disarm(mut e: EngineContext, root: zrowui_core_wire.Handle) {
+    if e.find_film_slot(root) is .Some(slot) {
+        e.films[slot].film.disarm()
+    }
+}

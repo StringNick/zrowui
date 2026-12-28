@@ -1,0 +1,647 @@
+namespace zrowui_core_input
+
+// Focus routing, requests, hidden/inert/disabled drops, modal scope transitions,
+// inner stops, link/ax/selection presses (`core/input_focus.zig`).
+// FIX: `scope_step_from` tests `focus_in_ended` via `reaches` directly against the
+// ended modal's node index even when that modal was removed or hidden, so a popover
+// anchored to a descendant of the ended modal still restores focus to the opener.
+
+pub fn set_focus(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    new_opt: Option<u32>,
+    reason: u32,
+    ts: u64,
+) {
+    let cur = st.live_index(tree, win, st.focus)
+    let cur_same = match (cur, new_opt) {
+        (.Some(a), .Some(b)) => a == b,
+        (.None, .None) => true,
+        _ => false,
+    }
+    if !cur_same || (cur.is_none() && st.focus.generation != 0u32) {
+        pan_retire_key(mut st, tree, win, ts, .Report)
+    }
+    if cur.is_none() {
+        st.focus = zrowui_core_wire.Handle.null()
+    }
+    if cur_same {
+        return
+    }
+    set_text_focus(mut st, .None, false)
+    if new_opt is .Some(n) {
+        if st.native_node(tree, n) {
+            if !st.stopped {
+                release_all_keys(mut st, tree, win, root, ts)
+            } else {
+                reset_held_keys(mut st)
+            }
+        }
+    }
+    if is_user_focus_move(reason) && !(reason == zrowui_core_wire.FOCUS_REASON_POINTER && new_opt.is_none()) {
+        st.focus_gen = wrap_inc_u32(st.focus_gen)
+    }
+    if cur is .Some(c) {
+        focus_event(mut st, tree, zrowui_core_wire.EVENT_TYPE_BLUR, c, reason, ts)
+    }
+    st.focus = match new_opt {
+        .Some(n) => handle_of(tree, n),
+        .None => zrowui_core_wire.Handle.null(),
+    }
+    st.focus_visible = if new_opt.is_none() {
+        false
+    } else if reason == zrowui_core_wire.FOCUS_REASON_TAB || reason == zrowui_core_wire.FOCUS_REASON_SHIFT_TAB {
+        true
+    } else if reason == zrowui_core_wire.FOCUS_REASON_POINTER {
+        false
+    } else {
+        st.last_keyboard
+    }
+    st.stop = INPUT_STOP_NONE
+    if new_opt is .Some(n) {
+        focus_event(mut st, tree, zrowui_core_wire.EVENT_TYPE_FOCUS, n, reason, ts)
+        if !st.native_node(tree, n) && !text_managed(tree, n) {
+            let count = inner_stops_of(tree, n)
+            if count != 0u32 {
+                if reason == zrowui_core_wire.FOCUS_REASON_TAB {
+                    st.stop = 0u32
+                } else if reason == zrowui_core_wire.FOCUS_REASON_SHIFT_TAB {
+                    st.stop = count - 1u32
+                }
+                stop_event(mut st, tree, n, reason, ts)
+            }
+        }
+        if reason == zrowui_core_wire.FOCUS_REASON_TAB
+            || reason == zrowui_core_wire.FOCUS_REASON_SHIFT_TAB
+            || reason == zrowui_core_wire.FOCUS_REASON_REQUEST
+            || reason == zrowui_core_wire.FOCUS_REASON_SCOPE
+            || reason == zrowui_core_wire.FOCUS_REASON_RESTORE
+        {
+            st.bars_changed = true
+        }
+    }
+}
+
+@overflow(wrap)
+fn wrap_inc_u32(x: u32) -> u32 {
+    x + 1u32
+}
+
+pub fn apply_focus_request(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+) {
+    let req = st.focus_request
+    if req.generation == 0u32 || st.stopped {
+        return
+    }
+    st.focus_request = zrowui_core_wire.Handle.null()
+    let clear = st.focus_request_clear
+    st.focus_request_clear = false
+    st.focus_request_restore = false
+    let js = st.focus_request_js
+    st.focus_request_js = true
+    if focus_request_refusal(st, tree, win, req, clear) is .Some(why) {
+        if js {
+            focus_dropped(mut st, req, why)
+        }
+        return
+    }
+    let root = st.root
+    if clear {
+        set_focus(mut st, tree, win, root, .None, zrowui_core_wire.FOCUS_REASON_REQUEST, st.now_ns)
+    } else {
+        set_focus(mut st, tree, win, root, .Some(req.index), zrowui_core_wire.FOCUS_REASON_REQUEST, st.now_ns)
+    }
+}
+
+pub fn focus_request_refusal(
+    st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    req: zrowui_core_wire.Handle,
+    clear: bool,
+) -> Option<u32> {
+    if st.focus_request_gen != st.focus_gen {
+        return .Some(zrowui_abi.INPUT_FOCUS_DROP_STALE)
+    }
+    if !tree.is_live(st.root) {
+        return .Some(zrowui_abi.INPUT_FOCUS_DROP_GONE)
+    }
+    let root = st.root
+    let idx_opt = st.live_index(tree, win, req)
+    let .Some(i) = idx_opt else {
+        if !tree.is_live(req) {
+            return .Some(zrowui_abi.INPUT_FOCUS_DROP_GONE)
+        }
+        return if inert_within(tree, req.index).is_some() {
+            .Some(zrowui_abi.INPUT_FOCUS_DROP_HIDDEN)
+        } else {
+            .Some(zrowui_abi.INPUT_FOCUS_DROP_GONE)
+        }
+    }
+    if clear {
+        return if i == root.index { .None } else { .Some(zrowui_abi.INPUT_FOCUS_DROP_GONE) }
+    }
+    if !has_flag(tree, i, .Focusable) {
+        return .Some(zrowui_abi.INPUT_FOCUS_DROP_NOT_FOCUSABLE)
+    }
+    if top_modal(tree, win, root) is .Some(m) {
+        if !reaches(tree, root, i, m) {
+            return .Some(zrowui_abi.INPUT_FOCUS_DROP_OUTSIDE_SCOPE)
+        }
+    }
+    .None
+}
+
+pub fn focus_dropped(mut st: InputState, h: zrowui_core_wire.Handle, why: u32) {
+    if st.stopped && st.has_native_adapter {
+        return
+    }
+    let ts = st.now_ns
+    let p = zrowui_core_wire.InputFocus {
+        target_index: h.index,
+        target_generation: h.generation,
+        reason: why,
+        timestamp_lo: (ts & 0xFFFF_FFFFu64).to_u32(),
+        timestamp_hi: (ts >> 32u64).to_u32(),
+        focus_gen: st.focus_gen,
+    }
+    let bytes = encode_focus_buf(p)
+    let _ = emit_critical_accepted(mut st, EVT_FOCUS_DROPPED, bytes[0u64..24u64])
+}
+
+@derive(Copy)
+pub struct InertFocusInfo {
+    pub index: u32
+    pub reason: zrowui_core_tree.InertReason
+}
+
+pub fn inert_focus(st: InputState, tree: zrowui_core_tree.Tree) -> Option<InertFocusInfo> {
+    if st.focus.generation == 0u32 || !tree.is_live(st.focus) {
+        return .None
+    }
+    let .Some(why) = inert_within(tree, st.focus.index) else { return .None }
+    .Some(InertFocusInfo { index: st.focus.index, reason: why })
+}
+
+pub fn drop_inert_focus(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+) {
+    if st.focus.generation == 0u32 {
+        return
+    }
+    if !tree.is_live(st.root) {
+        pan_retire_key(mut st, tree, win, st.now_ns, .Report)
+        set_text_focus(mut st, .None, false)
+        st.focus = zrowui_core_wire.Handle.null()
+        st.focus_visible = false
+        return
+    }
+    let root = st.root
+    if st.live_index(tree, win, st.focus).is_none() {
+        pan_retire_key(mut st, tree, win, st.now_ns, .Report)
+        set_text_focus(mut st, .None, false)
+        if inert_focus(st, tree) is .Some(f) {
+            let reason = if f.reason is .Hidden {
+                zrowui_core_wire.FOCUS_REASON_HIDDEN
+            } else {
+                zrowui_core_wire.FOCUS_REASON_INERT
+            }
+            focus_event(mut st, tree, zrowui_core_wire.EVENT_TYPE_BLUR, f.index, reason, st.now_ns)
+        }
+        st.focus = zrowui_core_wire.Handle.null()
+        st.focus_visible = false
+        return
+    }
+    let fi = st.focus.index
+    let ps = tree.nodes[fi.to_u64()].paint_slot
+    if ps != zrowui_core_wire.NONE_INDEX && tree.paints[ps.to_u64()].field_slot != zrowui_core_wire.NONE_INDEX {
+        let mode = (node_prop_get(tree, fi, zrowui_core_text_doc.PROP_TEXT_MODE) ?? 0u64).to_u32()
+        if (mode & zrowui_core_text_doc.TEXT_MODE_DISABLED) != 0u32 {
+            set_focus(mut st, tree, win, root, .None, zrowui_core_wire.FOCUS_REASON_DISABLED, st.now_ns)
+            return
+        }
+    }
+    if !has_flag(tree, fi, .Focusable) && !st.native_owns(st.focus) {
+        set_focus(mut st, tree, win, root, .None, zrowui_core_wire.FOCUS_REASON_DISABLED, st.now_ns)
+    }
+}
+
+pub fn scope_step(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+) {
+    if !tree.is_live(st.root) {
+        return
+    }
+    let before = match st.live_index(tree, win, st.focus) {
+        .Some(f) => handle_of(tree, f),
+        .None => zrowui_core_wire.Handle.null(),
+    }
+    scope_step_from(mut st, mut tree, win, before)
+}
+
+pub fn apply_focus_and_scope(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+) {
+    let before = if tree.is_live(st.root) {
+        match st.live_index(tree, win, st.focus) {
+            .Some(f) => handle_of(tree, f),
+            .None => zrowui_core_wire.Handle.null(),
+        }
+    } else {
+        zrowui_core_wire.Handle.null()
+    }
+    apply_focus_request(mut st, tree, win)
+    scope_step_from(mut st, mut tree, win, before)
+}
+
+/// Checks if `node_idx` reaches `modal_handle` even if `modal_handle` is no longer live/interactive
+/// (e.g. a popover anchored to a descendant of a modal whose own node was just removed or hidden).
+fn reaches_saved_modal(
+    tree: zrowui_core_tree.Tree,
+    root: zrowui_core_wire.Handle,
+    node_idx: u32,
+    modal_h: zrowui_core_wire.Handle,
+) -> bool {
+    if modal_h.index.to_u64() >= tree.nodes.len() {
+        return false
+    }
+    reaches(tree, root, node_idx, modal_h.index)
+}
+
+pub fn scope_step_from(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    before: zrowui_core_wire.Handle,
+) {
+    let opener_before = before
+    if tree.modal_nodes.is_empty() && st.scope_len == 0u32 {
+        return
+    }
+    if st.stopped || !tree.is_live(st.root) {
+        return
+    }
+    let root = st.root
+    let ts = st.now_ns
+    let nh = zrowui_core_wire.Handle.null()
+    let ended_opener: [zrowui_core_wire.Handle; 16] = [nh; 16]
+    let ended_modal: [zrowui_core_wire.Handle; 16] = [nh; 16]
+    let ended_len: u64 = 0u64
+    let focus_in_ended = false
+    let kept: u32 = 0u32
+    let cur_focus = st.live_index(tree, win, st.focus)
+    for k in 0u64..st.scope_len.to_u64() {
+        let sc = st.scopes[k]
+        let alive = match st.live_index(tree, win, sc.modal) {
+            .Some(m) => {
+                let ps = tree.nodes[m.to_u64()].paint_slot
+                if ps != zrowui_core_wire.NONE_INDEX {
+                    (tree.paints[ps.to_u64()].style.layer & zrowui_core_tree.LAYER_MODAL) != 0u8
+                } else {
+                    false
+                }
+            },
+            .None => false,
+        }
+        if alive {
+            st.scopes[kept.to_u64()] = sc
+            kept += 1u32
+            continue
+        }
+        if ended_len < MODAL_CAP {
+            ended_opener[ended_len] = sc.opener
+            ended_modal[ended_len] = sc.modal
+            ended_len += 1u64
+        }
+        // FIX: previously Zig checked `self.live(root, sc.modal)` which returned null when the modal
+        // was removed/hidden, missing focus held inside a popover anchored to that modal.
+        if cur_focus is .Some(f) {
+            if reaches_saved_modal(tree, root, f, sc.modal) {
+                focus_in_ended = true
+            }
+        }
+    }
+    st.scope_len = kept
+    if ended_len != 0u64 {
+        for k in 0u64..kept.to_u64() {
+            let o_opt = st.live_index(tree, win, st.scopes[k].opener)
+            for e in 0u64..ended_len {
+                let inside = match o_opt {
+                    .Some(oi) => reaches_saved_modal(tree, root, oi, ended_modal[e]),
+                    .None => true,
+                }
+                if inside {
+                    st.scopes[k].opener = ended_opener[e]
+                    break
+                }
+            }
+        }
+    }
+    let top = top_modal(tree, win, root)
+    if ended_len != 0u64 {
+        let f = st.live_index(tree, win, st.focus)
+        let outside = match (top, f) {
+            (.Some(m), .Some(fi)) => !reaches(tree, root, fi, m),
+            _ => false,
+        }
+        if f.is_none() || focus_in_ended || outside {
+            for e in 0u64..ended_len {
+                let .Some(o) = st.live_index(tree, win, ended_opener[e]) else { continue }
+                if !has_flag(tree, o, .Focusable) {
+                    continue
+                }
+                if top is .Some(m) {
+                    if !reaches(tree, root, o, m) {
+                        continue
+                    }
+                }
+                set_focus(mut st, tree, win, root, .Some(o), zrowui_core_wire.FOCUS_REASON_RESTORE, ts)
+                opener_before = handle_of(tree, o)
+                break
+            }
+        }
+    }
+    let began = false
+    if !tree.modal_nodes.is_empty() {
+        let fresh: [u32; 16] = [0u32; 16]
+        let fresh_len: u64 = 0u64
+        for idx in 0u64..tree.modal_nodes.len() {
+            let m = tree.modal_nodes[idx]
+            if !interactive(tree, win, m) {
+                continue
+            }
+            let h = handle_of(tree, m)
+            let known = false
+            for k in 0u64..st.scope_len.to_u64() {
+                if st.scopes[k].modal == h {
+                    known = true
+                    break
+                }
+            }
+            if known || fresh_len == MODAL_CAP {
+                continue
+            }
+            let at = fresh_len
+            while at > 0u64 && precedes(tree, m, fresh[at - 1u64]) {
+                fresh[at] = fresh[at - 1u64]
+                at -= 1u64
+            }
+            fresh[at] = m
+            fresh_len += 1u64
+        }
+        for idx in 0u64..fresh_len {
+            if st.scope_len.to_u64() == MODAL_CAP {
+                break
+            }
+            let m = fresh[idx]
+            let opener = opener_before
+            if st.live_index(tree, win, opener) is .Some(o) {
+                if reaches(tree, root, o, m) {
+                    for e in 0u64..ended_len {
+                        if ended_opener[e].generation != 0u32 {
+                            opener = ended_opener[e]
+                            break
+                        }
+                    }
+                }
+            }
+            st.scopes[st.scope_len.to_u64()] = ModalScope { modal: handle_of(tree, m), opener: opener }
+            st.scope_len += 1u32
+            began = true
+        }
+        top = top_modal(tree, win, root)
+        if began {
+            if top is .Some(m) {
+                pointer_leaves_scope(mut st, mut tree, win, root, m, ts)
+            }
+        }
+    }
+    let .Some(m) = top else { return }
+    let f = st.live_index(tree, win, st.focus)
+    let inside = match f { .Some(fi) => reaches(tree, root, fi, m), .None => false }
+    if inside || (f.is_none() && !began) {
+        return
+    }
+    let entry = scope_entry(tree, root, m)
+    set_focus(mut st, tree, win, root, entry, zrowui_core_wire.FOCUS_REASON_SCOPE, ts)
+}
+
+pub fn pointer_leaves_scope(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    m: u32,
+    ts: u64,
+) {
+    let raw = RawInput.pointer(.Cancel, st.last_x, st.last_y, 0u32, st.modifiers, ts)
+    revoke_pointer_scope(mut st, mut tree, win, root, m, raw)
+    touch_cancel_outside_scope(mut st, mut tree, win, root, m, st.modifiers, ts)
+    if st.have_pos && st.capture.generation == 0u32 {
+        let mv = RawInput.pointer(.Move, st.last_x, st.last_y, 0u32, st.modifiers, ts)
+        mv.pointer_type = st.hover_device
+        let _ = update_hover(mut st, tree, win, root, mv)
+    }
+}
+
+pub fn focus_event(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    event_type: u16,
+    idx: u32,
+    reason: u32,
+    ts: u64,
+) {
+    let h = handle_of(tree, idx)
+    if st.native_owns(h) {
+        st.native_calls.push(NativeCall {
+            kind: .Focus,
+            target: h,
+            pointer_kind: .Down,
+            button: 0u32,
+            buttons_held: st.held,
+            modifiers: st.modifiers,
+            focused: event_type == EVT_FOCUS,
+            reason: reason,
+            x: 0.0f32,
+            y: 0.0f32,
+            timestamp_ns: ts,
+        })
+    }
+    focus_event_js(mut st, event_type, h, reason, ts)
+}
+
+pub fn focus_event_js(
+    mut st: InputState,
+    event_type: u16,
+    h: zrowui_core_wire.Handle,
+    reason: u32,
+    ts: u64,
+) {
+    if st.stopped && st.has_native_adapter {
+        return
+    }
+    let p = zrowui_core_wire.InputFocus {
+        target_index: h.index,
+        target_generation: h.generation,
+        reason: reason,
+        timestamp_lo: (ts & 0xFFFF_FFFFu64).to_u32(),
+        timestamp_hi: (ts >> 32u64).to_u32(),
+        focus_gen: st.focus_gen,
+    }
+    let bytes = encode_focus_buf(p)
+    let _ = emit_critical_accepted(mut st, event_type, bytes[0u64..24u64])
+}
+
+pub fn stop_event(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    idx: u32,
+    reason: u32,
+    ts: u64,
+) {
+    if st.stopped && st.has_native_adapter {
+        return
+    }
+    let h = handle_of(tree, idx)
+    let p = zrowui_core_wire.InputStop {
+        target_index: h.index,
+        target_generation: h.generation,
+        stop: st.stop,
+        reason: reason,
+        timestamp_lo: (ts & 0xFFFF_FFFFu64).to_u32(),
+        timestamp_hi: (ts >> 32u64).to_u32(),
+    }
+    let bytes = encode_stop_buf(p)
+    let _ = emit_critical_accepted(mut st, EVT_INNER_STOP, bytes[0u64..24u64])
+}
+
+pub fn walk_stops(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    c: u32,
+    backward: bool,
+    ts: u64,
+) -> bool {
+    if st.native_node(tree, c) || text_managed(tree, c) {
+        return false
+    }
+    let count = inner_stops_of(tree, c)
+    if count == 0u32 {
+        return false
+    }
+    if st.stop != INPUT_STOP_NONE && st.stop >= count {
+        st.stop = count - 1u32
+    }
+    let next_opt: Option<u32> = if st.stop == INPUT_STOP_NONE {
+        .Some(if backward { count - 1u32 } else { 0u32 })
+    } else if backward {
+        if st.stop == 0u32 { .None } else { .Some(st.stop - 1u32) }
+    } else {
+        if st.stop + 1u32 >= count { .None } else { .Some(st.stop + 1u32) }
+    }
+    let .Some(next) = next_opt else { return false }
+    st.stop = next
+    let reason = if backward { zrowui_core_wire.FOCUS_REASON_SHIFT_TAB } else { zrowui_core_wire.FOCUS_REASON_TAB }
+    stop_event(mut st, tree, c, reason, ts)
+    true
+}
+
+pub fn link_press(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    h: zrowui_core_wire.Handle,
+    link: u32,
+    table: u32,
+) -> bool {
+    if link >= INNER_STOPS_MAX || !tree.is_live(h) {
+        return false
+    }
+    if st.stopped && st.has_native_adapter {
+        return false
+    }
+    let ts = st.now_ns
+    let p = zrowui_core_wire.InputStop {
+        target_index: h.index,
+        target_generation: h.generation,
+        stop: link,
+        reason: table,
+        timestamp_lo: (ts & 0xFFFF_FFFFu64).to_u32(),
+        timestamp_hi: (ts >> 32u64).to_u32(),
+    }
+    let bytes = encode_stop_buf(p)
+    let _ = emit_critical_accepted(mut st, EVT_LINK_PRESS, bytes[0u64..24u64])
+    true
+}
+
+pub fn ax_press(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    h: zrowui_core_wire.Handle,
+) -> bool {
+    let root = st.root
+    let .Some(i) = st.live_index(tree, win, h) else { return false }
+    if top_modal(tree, win, root) is .Some(m) {
+        if !in_scope(tree, root, m, i) {
+            return false
+        }
+    }
+    if st.stopped && st.has_native_adapter {
+        return false
+    }
+    let .Some(t) = pointer_target(st, tree, root, i) else { return false }
+    if st.native_node(tree, t) {
+        return false
+    }
+    let .Some(r) = rect_of(tree, win, t) else { return false }
+    let ts = st.now_ns
+    let .Some(p) = pointer_payload(st, tree, win, root, t, r.x + r.w * 0.5f32, r.y + r.h * 0.5f32, 0u32, 0u32, ts) else {
+        return false
+    }
+    p.click_count = 1u32
+    let bytes = encode_pointer_buf(p)
+    let _ = emit_critical_accepted(mut st, EVT_PRESS, bytes[0u64..76u64])
+    true
+}
+
+pub fn selection_event(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    h: zrowui_core_wire.Handle,
+    start: u32,
+    end: u32,
+    dragging: bool,
+    ts: u64,
+) -> bool {
+    if !tree.is_live(h) {
+        return false
+    }
+    if st.stopped && st.has_native_adapter {
+        return false
+    }
+    let p = zrowui_core_wire.InputSelection {
+        target_index: h.index,
+        target_generation: h.generation,
+        start: start,
+        end: end,
+        flags: if dragging { INPUT_SELECTION_FLAG_DRAGGING } else { 0u32 },
+        timestamp_lo: (ts & 0xFFFF_FFFFu64).to_u32(),
+        timestamp_hi: (ts >> 32u64).to_u32(),
+        reserved: 0u32,
+    }
+    let bytes = encode_selection_buf(p)
+    let _ = emit_critical_accepted(mut st, EVT_TEXT_SELECTION, bytes[0u64..32u64])
+    true
+}

@@ -1,0 +1,400 @@
+namespace zrowui_services
+
+// Portable service-12 audio player table, strict PCM16 WAV parser, event ring,
+// and `next_event` waiter (`services/audio.zig`). Replaces raw C vtable pointers
+// with a typed Blood `AudioBackend` trait (plug-in point for AVAudioPlayer / AAudio).
+
+@derive(Copy, Eq, Show)
+pub enum AudioError {
+    Invalid,
+    Limit,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WavClip {
+    pub channels: u8
+    pub sample_rate: u32
+    pub pcm_offset: u64
+    pub pcm_len: u64
+}
+
+/// Strict RIFF/WAVE PCM16 validation and payload bounds extraction (`services/audio.zig` `parseWav`).
+pub fn audio_parse_wav(b: [u8]) -> WavClip fails { AudioError } {
+    if b.len() > zrowui_core_tree.AUDIO_MAX_BYTES { fail .Limit }
+    if b.len() < 12u64
+        || !sw_starts_with(b, std.bytes.of_str("RIFF").view_of())
+        || !sw_bytes_eq(b[8u64..12u64], std.bytes.of_str("WAVE").view_of())
+        || sw_u32_le(b, 4u64).to_u64() + 8u64 != b.len()
+    {
+        fail .Invalid
+    }
+    let pos: u64 = 12u64
+    let block_align: u32 = 0u32
+    let channels: u8 = 0u8
+    let rate: u32 = 0u32
+    let data_start: Option<u64> = .None
+    let data_len: u64 = 0u64
+    let fmt_tag = std.bytes.of_str("fmt ")
+    let data_tag = std.bytes.of_str("data")
+    while pos < b.len() {
+        if b.len() - pos < 8u64 { fail .Invalid }
+        let tag = b[pos..(pos + 4u64)]
+        let len = sw_u32_le(b, pos + 4u64).to_u64()
+        pos += 8u64
+        if len > b.len() - pos { fail .Invalid }
+        if sw_bytes_eq(tag, fmt_tag.view_of()) {
+            if block_align != 0u32 || len != 16u64 { fail .Invalid }
+            let fmt = sw_u16_le(b, pos)
+            let ch = sw_u16_le(b, pos + 2u64)
+            rate = sw_u32_le(b, pos + 4u64)
+            let byte_rate = sw_u32_le(b, pos + 8u64)
+            block_align = sw_u16_le(b, pos + 12u64).to_u32()
+            let bits = sw_u16_le(b, pos + 14u64)
+            if fmt != 1u16
+                || (ch != 1u16 && ch != 2u16)
+                || rate == 0u32 || rate > 48000u32
+                || block_align != ch.to_u32() * 2u32
+                || bits != 16u16
+                || byte_rate != rate * block_align
+            {
+                fail .Invalid
+            }
+            channels = ch.to_u8()
+        } else if sw_bytes_eq(tag, data_tag.view_of()) {
+            if data_start.is_some() || len == 0u64 { fail .Invalid }
+            data_start = .Some(pos)
+            data_len = len
+        }
+        pos += len
+        if (len & 1u64) != 0u64 {
+            if pos == b.len() { fail .Invalid }
+            pos += 1u64
+        }
+    }
+    let .Some(start) = data_start else { fail .Invalid }
+    if block_align == 0u32 || (data_len % block_align.to_u64()) != 0u64 { fail .Invalid }
+    if data_len / block_align.to_u64() > rate.to_u64() * 10u64 { fail .Limit }
+    WavClip {
+        channels: channels,
+        sample_rate: rate,
+        pcm_offset: start,
+        pcm_len: data_len,
+    }
+}
+
+/// Maps backend `i32` status codes (`services.h` convention) to request status codes.
+pub fn audio_map_status(rc: i32) -> i32 {
+    match rc {
+        0i32 => zrowui_core_wire.STATUS_OK.code(),
+        -1i32 | -6i32 => zrowui_core_wire.STATUS_INVALID_ARG.code(),
+        -3i32 => zrowui_core_wire.STATUS_LIMIT.code(),
+        -5i32 => zrowui_core_wire.STATUS_FORMAT_UNAVAILABLE.code(),
+        -7i32 => zrowui_core_wire.STATUS_CANCELED.code(),
+        -9i32 => zrowui_core_wire.STATUS_UNAVAILABLE.code(),
+        -10i32 => zrowui_core_wire.STATUS_NO_MEMORY.code(),
+        -11i32 => zrowui_core_wire.STATUS_SHUTDOWN.code(),
+        -14i32 => zrowui_core_wire.STATUS_BUSY.code(),
+        _ => zrowui_core_wire.STATUS_PLATFORM_FAILED.code(),
+    }
+}
+
+pub trait AudioBackend {
+    fn create(mut b: Self, wav: [u8]) -> (i32, u64)
+    fn play(mut b: Self, native: u64, handle: u64, generation: u64) -> i32
+    fn pause(mut b: Self, native: u64)
+    fn stop(mut b: Self, native: u64)
+    fn set(mut b: Self, native: u64, op: u32, value: f32)
+    fn free(mut b: Self, native: u64)
+}
+
+@derive(Copy)
+pub struct FakeAudioBackend {
+    pub next_native: u64
+    pub create_rc: i32
+    pub play_rc: i32
+    pub created: u32
+    pub freed: u32
+    pub plays: u32
+    pub pauses: u32
+    pub stops: u32
+    pub last_set_op: u32
+    pub last_set_val: f32
+}
+
+pub fn FakeAudioBackend.new() -> FakeAudioBackend {
+    FakeAudioBackend {
+        next_native: 1u64,
+        create_rc: 0i32,
+        play_rc: 0i32,
+        created: 0u32,
+        freed: 0u32,
+        plays: 0u32,
+        pauses: 0u32,
+        stops: 0u32,
+        last_set_op: 0u32,
+        last_set_val: 0.0f32,
+    }
+}
+
+impl AudioBackend for FakeAudioBackend {
+    fn create(mut b: FakeAudioBackend, _wav: [u8]) -> (i32, u64) {
+        if b.create_rc != 0i32 { return (b.create_rc, 0u64) }
+        let h = b.next_native
+        b.next_native += 1u64
+        b.created += 1u32
+        (0i32, h)
+    }
+    fn play(mut b: FakeAudioBackend, _native: u64, _handle: u64, _generation: u64) -> i32 {
+        if b.play_rc != 0i32 { return b.play_rc }
+        b.plays += 1u32
+        0i32
+    }
+    fn pause(mut b: FakeAudioBackend, _native: u64) { b.pauses += 1u32 }
+    fn stop(mut b: FakeAudioBackend, _native: u64) { b.stops += 1u32 }
+    fn set(mut b: FakeAudioBackend, _native: u64, op: u32, value: f32) {
+        b.last_set_op = op
+        b.last_set_val = value
+    }
+    fn free(mut b: FakeAudioBackend, _native: u64) { b.freed += 1u32 }
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct AudioPlayer {
+    pub handle: u64
+    pub native: u64
+    pub bytes: u64
+    pub generation: u64
+    pub playing: bool
+    pub ended: bool
+}
+
+pub fn AudioPlayer.empty() -> AudioPlayer {
+    AudioPlayer { handle: 0u64, native: 0u64, bytes: 0u64, generation: 0u64, playing: false, ended: false }
+}
+
+pub struct AudioService<B: AudioBackend> {
+    pub backend: B
+    pub players: Vec<AudioPlayer>
+    pub bytes: u64
+    pub waiter: u64
+    pub events: Vec<[u8; 32]>
+    pub overflow: bool
+    pub inflight: Vec<u64>
+    pub stopping: bool
+}
+
+pub fn AudioService.new<B: AudioBackend>(move backend: B) -> AudioService<B> {
+    let players: Vec<AudioPlayer> = Vec.with_capacity<AudioPlayer>(AUDIO_MAX_PLAYERS)
+    for _i in 0u64..AUDIO_MAX_PLAYERS { players.push(AudioPlayer.empty()) }
+    let inflight: Vec<u64> = Vec.with_capacity<u64>(AUDIO_MAX_EVENTS)
+    for _i in 0u64..AUDIO_MAX_EVENTS { inflight.push(0u64) }
+    AudioService {
+        backend: move backend,
+        players: move players,
+        bytes: 0u64,
+        waiter: 0u64,
+        events: [],
+        overflow: false,
+        inflight: move inflight,
+        stopping: false,
+    }
+}
+
+fn audio_find_player<B: AudioBackend>(s: AudioService<B>, handle: u64) -> Option<u64> {
+    if handle == 0u64 { return .None }
+    for i in 0u64..s.players.len() {
+        if s.players[i].handle == handle { return .Some(i) }
+    }
+    .None
+}
+
+fn audio_release_slot<B: AudioBackend>(mut s: AudioService<B>, idx: u64) {
+    let native = s.players[idx].native
+    let nbytes = s.players[idx].bytes
+    if s.bytes >= nbytes { s.bytes -= nbytes } else { s.bytes = 0u64 }
+    s.players[idx] = AudioPlayer.empty()
+    if native != 0u64 {
+        AudioBackend.free(mut s.backend, native)
+    }
+}
+
+pub fn AudioService.pending<B: AudioBackend>(mut s: AudioService<B>, r: zrowui_core_wire.Requests) -> u64 {
+    let count = s.events.len()
+    for i in 0u64..s.inflight.len() {
+        let id = s.inflight[i]
+        if id != 0u64 && !r.result_pending(id) { s.inflight[i] = 0u64 }
+        if s.inflight[i] != 0u64 { count += 1u64 }
+    }
+    count
+}
+
+pub fn AudioService.flush<B: AudioBackend>(mut s: AudioService<B>, r: zrowui_core_wire.Requests) {
+    if s.waiter == 0u64 { return }
+    let id = s.waiter
+    let empty: Vec<u8> = []
+    if s.overflow {
+        if r.complete(id, zrowui_core_wire.STATUS_LIMIT.code(), empty.view_of()) == zrowui_core_wire.STATUS_OK.code() {
+            s.waiter = 0u64
+            s.overflow = false
+        }
+        return
+    }
+    if s.events.is_empty() { return }
+    let _ = s.pending(r)
+    let front = s.events[0]
+    let (rc, final_st) = r.complete_final(id, zrowui_core_wire.STATUS_OK.code(), front)
+    if rc == zrowui_core_wire.STATUS_OK.code() {
+        s.waiter = 0u64
+        if final_st != zrowui_core_wire.STATUS_OK.code() { return }
+        for i in 0u64..s.inflight.len() {
+            if s.inflight[i] == 0u64 {
+                s.inflight[i] = id
+                break ()
+            }
+        }
+        let next_evs: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(s.events.len() - 1u64)
+        for i in 1u64..s.events.len() { next_evs.push(s.events[i]) }
+        s.events = move next_evs
+    }
+}
+
+pub fn AudioService.done<B: AudioBackend>(
+    mut s: AudioService<B>,
+    r: zrowui_core_wire.Requests,
+    handle: u64,
+    generation: u64,
+    kind: u32,
+) {
+    if s.stopping { return }
+    let .Some(idx) = audio_find_player(s, handle) else { return }
+    if !s.players[idx].playing || s.players[idx].generation != generation { return }
+    s.players[idx].playing = false
+    s.players[idx].ended = true
+    if s.pending(r) >= AUDIO_MAX_EVENTS {
+        s.overflow = true
+    } else {
+        s.events.push(audio_encode_result(handle, generation, kind))
+    }
+    s.flush(r)
+}
+
+pub fn AudioService.cancel<B: AudioBackend>(mut s: AudioService<B>, r: zrowui_core_wire.Requests, id: u64) {
+    if s.waiter == id && id != 0u64 {
+        s.waiter = 0u64
+        let empty: Vec<u8> = []
+        let _ = r.complete(id, zrowui_core_wire.STATUS_CANCELED.code(), empty.view_of())
+    }
+}
+
+pub fn AudioService.start<B: AudioBackend>(
+    mut s: AudioService<B>,
+    r: zrowui_core_wire.Requests,
+    view: zrowui_core_wire.RequestView,
+) -> i32 {
+    if s.stopping { return zrowui_core_wire.STATUS_SHUTDOWN.code() }
+    if view.flags != 0u32 { return zrowui_core_wire.STATUS_INVALID_ARG.code() }
+    let op = view.op.to_u32()
+    let a = zrowui_core_tree.audio_parse_args(op, view.args.view_of(), view.payload.view_of()) catch {
+        _ => return zrowui_core_wire.STATUS_INVALID_ARG.code(),
+    }
+    if op == AUDIO_OP_NEXT_EVENT {
+        if s.waiter != 0u64 { return zrowui_core_wire.STATUS_BUSY.code() }
+        s.waiter = view.id
+        s.flush(r)
+        if s.waiter == view.id { let _ = r.park(view.id) }
+        return zrowui_core_wire.STATUS_OK.code()
+    }
+    if op == AUDIO_OP_CREATE {
+        let _ = audio_parse_wav(view.payload.view_of()) catch {
+            AudioError.Limit => return zrowui_core_wire.STATUS_LIMIT.code(),
+            _ => return zrowui_core_wire.STATUS_INVALID_ARG.code(),
+        }
+        if s.bytes + view.payload.len() > AUDIO_MAX_RETAINED {
+            return zrowui_core_wire.STATUS_LIMIT.code()
+        }
+        let free_idx: u64 = std.u64.MAX
+        for i in 0u64..s.players.len() {
+            if s.players[i].handle == 0u64 { free_idx = i; break () }
+        }
+        if free_idx == std.u64.MAX { return zrowui_core_wire.STATUS_LIMIT.code() }
+        let (rc, cand) = AudioBackend.create(mut s.backend, view.payload.view_of())
+        if rc != 0i32 { return audio_map_status(rc) }
+        if s.stopping {
+            AudioBackend.free(mut s.backend, cand)
+            return zrowui_core_wire.STATUS_SHUTDOWN.code()
+        }
+        let res = audio_encode_result(view.id, 0u64, 0u32)
+        let (crc, final_st) = r.complete_final(view.id, zrowui_core_wire.STATUS_OK.code(), res)
+        if crc == zrowui_core_wire.STATUS_OK.code() && final_st == zrowui_core_wire.STATUS_OK.code() {
+            s.players[free_idx] = AudioPlayer {
+                handle: view.id,
+                native: cand,
+                bytes: view.payload.len(),
+                generation: 0u64,
+                playing: false,
+                ended: false,
+            }
+            s.bytes += view.payload.len()
+        } else {
+            AudioBackend.free(mut s.backend, cand)
+        }
+        return zrowui_core_wire.STATUS_OK.code()
+    }
+    let .Some(idx) = audio_find_player(s, a.handle) else {
+        return zrowui_core_wire.STATUS_STALE_HANDLE.code()
+    }
+    match op {
+        2u32 => {
+            if !s.players[idx].playing {
+                if s.players[idx].generation == std.u64.MAX { return zrowui_core_wire.STATUS_LIMIT.code() }
+                if s.players[idx].ended { AudioBackend.stop(mut s.backend, s.players[idx].native) }
+                let next_gen = s.players[idx].generation + 1u64
+                s.players[idx].generation = next_gen
+                let rc = AudioBackend.play(mut s.backend, s.players[idx].native, s.players[idx].handle, next_gen)
+                if s.stopping || s.players[idx].handle != a.handle {
+                    return zrowui_core_wire.STATUS_SHUTDOWN.code()
+                }
+                if rc != 0i32 { return audio_map_status(rc) }
+                s.players[idx].playing = true
+                s.players[idx].ended = false
+            }
+        },
+        3u32 => {
+            s.players[idx].playing = false
+            AudioBackend.pause(mut s.backend, s.players[idx].native)
+        },
+        4u32 => {
+            s.players[idx].playing = false
+            s.players[idx].ended = false
+            AudioBackend.stop(mut s.backend, s.players[idx].native)
+        },
+        5u32 | 6u32 => {
+            AudioBackend.set(mut s.backend, s.players[idx].native, op, std.f32.from_bits(a.value))
+        },
+        7u32 => {
+            AudioBackend.set(mut s.backend, s.players[idx].native, op, a.value.to_f32())
+        },
+        8u32 => audio_release_slot(mut s, idx),
+        _ => return zrowui_core_wire.STATUS_INVALID_ARG.code(),
+    }
+    let empty: Vec<u8> = []
+    let _ = r.complete(view.id, zrowui_core_wire.STATUS_OK.code(), empty.view_of())
+    zrowui_core_wire.STATUS_OK.code()
+}
+
+pub fn AudioService.stop<B: AudioBackend>(mut s: AudioService<B>, r: zrowui_core_wire.Requests) {
+    s.stopping = true
+    for i in 0u64..s.players.len() {
+        if s.players[i].handle != 0u64 || s.players[i].native != 0u64 {
+            audio_release_slot(mut s, i)
+        }
+    }
+    if s.waiter != 0u64 {
+        let empty: Vec<u8> = []
+        let _ = r.complete(s.waiter, zrowui_core_wire.STATUS_SHUTDOWN.code(), empty.view_of())
+    }
+    s.waiter = 0u64
+    s.events.clear()
+    s.overflow = false
+    for i in 0u64..s.inflight.len() { s.inflight[i] = 0u64 }
+}

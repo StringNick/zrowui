@@ -1,0 +1,184 @@
+// Vulkan submission completion tracking and graveyard (ports zrowui gpu/vulkan/completion.zig).
+// Fences only (Vulkan 1.1 floor; timeline semaphores are 1.2 core).
+namespace zrowui_gpu_vulkan
+
+@derive(Copy, Eq, Show, Default)
+pub struct CompletionResult {
+    pub gpu_ns: u64
+    pub failed: bool
+}
+
+/// Overflow- and wrap-safe GPU timestamp delta in nanoseconds (returns 0 on failure/out-of-order/non-finite).
+@overflow(wrap)
+pub fn gpu_ns(ok: bool, t0: u64, t1: u64, mask: u64, period: f32) -> u64 {
+    if !ok {
+        return 0u64
+    }
+    let delta = (t1 - t0) & mask
+    if delta > mask / 2u64 {
+        return 0u64
+    }
+    let ns = delta.to_f64() * period.to_f64()
+    if !std.f64.is_finite(ns) || ns < 0.0f64 {
+        return 0u64
+    }
+    if ns >= 18446744073709551616.0f64 {
+        return std.u64.MAX
+    }
+    ns.to_u64()
+}
+
+@derive(Copy, Eq, Show)
+pub struct PendingSubmission {
+    pub serial: u64
+    pub fence: u64
+    pub queries: u64
+    pub slot_index: u32
+    pub has_report: bool
+    pub surface_id: u64
+}
+
+/// Serial-ordered submission FIFO polled via `vkWaitForFences` (zero foreign runtime entry).
+pub struct CompletionTracker {
+    pub dev: u64
+    pub timestamp_mask: u64
+    pub timestamp_period: f32
+    pub wait_ns: u64
+    pub lost: bool
+    pub fifo: Vec<PendingSubmission>
+    pub head: u64
+    pub submitted: u64
+    pub completed: u64
+    pub reported: u64
+    pub stalls: u32
+    pub stopped: bool
+    pub test_gate: bool
+}
+
+pub fn CompletionTracker.new(dev: u64, timestamp_mask: u64, timestamp_period: f32, wait_ns: u64) -> CompletionTracker {
+    CompletionTracker {
+        dev: dev,
+        timestamp_mask: timestamp_mask,
+        timestamp_period: timestamp_period,
+        wait_ns: wait_ns,
+        lost: false,
+        fifo: [],
+        head: 0u64,
+        submitted: 0u64,
+        completed: 0u64,
+        reported: 0u64,
+        stalls: 0u32,
+        stopped: false,
+        test_gate: false,
+    }
+}
+
+pub fn CompletionTracker.push(mut c: CompletionTracker, fence: u64, queries: u64, slot_index: u32, has_report: bool, surface_id: u64) -> u64 {
+    c.submitted += 1u64
+    let serial = c.submitted
+    c.fifo.push(PendingSubmission {
+        serial: serial,
+        fence: fence,
+        queries: queries,
+        slot_index: slot_index,
+        has_report: has_report,
+        surface_id: surface_id,
+    })
+    serial
+}
+
+pub fn CompletionTracker.is_idle(c: CompletionTracker) -> bool {
+    c.completed == c.submitted && c.head >= c.fifo.len()
+}
+
+/// Polls/waits the oldest pending submission using `timeout_ns`.
+/// Returns `.Some((pending, result))` when one submission retired (or failed), `.None` on timeout/empty/gated.
+pub fn CompletionTracker.poll_one(mut c: CompletionTracker, timeout_ns: u64) -> Option<(PendingSubmission, CompletionResult)> needs { VkDlBridgeC } {
+    if c.test_gate || c.head >= c.fifo.len() {
+        return .None
+    }
+    let p = c.fifo[c.head]
+    let rc = VkDlBridgeC.wait_fence(c.dev, p.fence, timeout_ns)
+    if rc == 2i32 { // VK_TIMEOUT
+        c.stalls += 1u32
+        return .None
+    }
+    let outcome = CompletionResult { gpu_ns: 0u64, failed: false }
+    if rc == 0i32 { // VK_SUCCESS
+        if p.queries != 0u64 {
+            let t0: u64 = 0u64
+            let t1: u64 = 0u64
+            let q = VkDlBridgeC.get_query_timestamps(c.dev, p.queries, mut t0, mut t1)
+            outcome.gpu_ns = gpu_ns(q == 0i32, t0, t1, c.timestamp_mask, c.timestamp_period)
+        }
+    } else {
+        // Any non-timeout wait error fails the device for good so graveyard refuses unsafe frees.
+        c.lost = true
+        outcome.failed = true
+    }
+    c.head += 1u64
+    c.completed = p.serial
+    if c.head == c.fifo.len() {
+        c.fifo.clear()
+        c.head = 0u64
+    }
+    .Some((p, outcome))
+}
+
+pub fn CompletionTracker.mark_reported(mut c: CompletionTracker, serial: u64) {
+    if serial > c.reported {
+        c.reported = serial
+    }
+}
+
+pub fn CompletionTracker.finish(mut c: CompletionTracker) -> bool {
+    c.stopped = true
+    let empty = c.head >= c.fifo.len()
+    if empty {
+        c.fifo.clear()
+        c.head = 0u64
+    }
+    empty
+}
+
+/// Generic serial-tagged graveyard entry storing an integer handle/tag (`u64`) for pure unit tests.
+@derive(Copy, Eq, Show)
+pub struct DeadEntry<T: Copy> {
+    pub serial: u64
+    pub item: T
+}
+
+/// Objects retired at a submission serial, drained in retirement order once `serial <= completed`.
+pub struct Graveyard<T: Copy> {
+    pub entries: Vec<DeadEntry<T>>
+}
+
+pub fn Graveyard.new<T: Copy>() -> Graveyard<T> {
+    Graveyard { entries: [] }
+}
+
+pub fn Graveyard.len<T: Copy>(g: Graveyard<T>) -> u64 {
+    g.entries.len()
+}
+
+pub fn Graveyard.retire<T: Copy>(mut g: Graveyard<T>, serial: u64, item: T) {
+    g.entries.push(DeadEntry { serial: serial, item: item })
+}
+
+/// Collects and returns all items whose serial is `<= completed` in exact retirement order.
+pub fn Graveyard.collect_ready<T: Copy>(mut g: Graveyard<T>, completed: u64) -> Vec<T> {
+    let freed: Vec<T> = []
+    let kept: Vec<DeadEntry<T>> = []
+    let n = g.entries.len()
+    for i in 0u64..n {
+        let s = g.entries[i].serial
+        let item = g.entries[i].item
+        if s <= completed {
+            freed.push(item)
+        } else {
+            kept.push(DeadEntry { serial: s, item: item })
+        }
+    }
+    g.entries = kept
+    freed
+}

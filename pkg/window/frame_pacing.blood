@@ -1,0 +1,361 @@
+namespace zrowui_window
+
+// Frame pacing, unpresented-frame retry budget, pure 64-bit timer-arg packing,
+// presentation wake state machine, and occlusion grace (`packages/native/src/window/frame.zig`).
+// Zero 32-bit global `arg_state` slab — pure `u64` packing works on 64-bit targets and WASM32.
+
+pub const NS_PER_MS: u64 = 1_000_000u64
+pub const NS_PER_S: u64 = 1_000_000_000u64
+
+pub const CLOSE_ESCAPE_NS: u64 = 5u64 * NS_PER_S
+pub const FRESH_WINDOW_GRACE_NS: u64 = 500u64 * NS_PER_MS
+pub const UNPRESENTED_OVERDUE_NS: u64 = 250u64 * NS_PER_MS
+pub const UNPRESENTED_RETRY_MAX_NS: u64 = 512u64 * NS_PER_MS
+pub const MAX_UNPRESENTED_REDRAWS: u8 = 8u8
+
+// Present wake state bits (shared between GPU completion thread and main thread).
+pub const PRESENT_LINK: u8 = 0u8
+pub const PRESENT_IDLE: u8 = 1u8
+pub const PRESENT_POSTED: u8 = 2u8
+
+@derive(Copy, Eq, Show)
+pub enum PresentMode {
+    Async,
+    Transaction,
+    Capture,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PresentationNewest {
+    Confirmed,
+    InFlight,
+    Unconfirmed,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Presentation {
+    pub newest: PresentationNewest
+    pub committed: u32
+    pub last_presented: Option<u32>
+    pub due_in_ns: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct TimerTarget {
+    pub id: u64
+    pub token: u32
+}
+
+/// Pure 64-bit `(id, token)` packing: stores 24-bit `token` in bits 8..32 while keeping
+/// the slot in bits 0..8 and generation in bits 32..64 (exact parity with `window/frame.zig`).
+pub fn pack_id_arg(id: u64, token: u32) -> u64 {
+    let tok24 = token & 0xFF_FFFFu32
+    (id & 0xFFFF_FFFF_0000_0000u64) | (tok24.to_u64() << 8u64) | (id & 0xFFu64)
+}
+
+pub fn unpack_id_arg(word: u64) -> Option<TimerTarget> {
+    if word == 0u64 {
+        return .None
+    }
+    let id = (word & 0xFFFF_FFFF_0000_0000u64) | (word & 0xFFu64)
+    let token = ((word >> 8u64) & 0xFF_FFFFu64).to_u32()
+    .Some(TimerTarget { id: id, token: token })
+}
+
+/// Exponential backoff wait before redraw `n` (2..) of an unpresented budget: 16 ms doubling up to 512 ms.
+pub fn unpresented_delay_ns(n: u8) -> u64 {
+    let clamped = std.num.min(std.num.max(n, 2u8) - 2u8, 5u8)
+    let base = 16u64 * NS_PER_MS
+    std.num.min(base << clamped.to_u64(), UNPRESENTED_RETRY_MAX_NS)
+}
+
+/// Evaluates whether the newest committed frame is confirmed, in flight, or unconfirmed.
+pub fn presentation_of(committed: u32, last_presented: Option<u32>, not_presented: u64, age_ns: u64) -> Presentation {
+    let p = Presentation {
+        newest: .Confirmed,
+        committed: committed,
+        last_presented: last_presented,
+        due_in_ns: 0u64,
+    }
+    if committed == 0u32 {
+        return p
+    }
+    let newest = committed - 1u32
+    if last_presented is .Some(seq) {
+        if seq == newest {
+            return p
+        }
+    }
+    let not_pres_flag = (not_presented >> 32u64) != 0u64
+    let not_pres_seq = (not_presented & 0xFFFF_FFFFu64).to_u32()
+    if not_pres_flag && not_pres_seq == newest {
+        return Presentation {
+            newest: .Unconfirmed,
+            committed: committed,
+            last_presented: last_presented,
+            due_in_ns: 0u64,
+        }
+    }
+    if age_ns >= UNPRESENTED_OVERDUE_NS {
+        return Presentation {
+            newest: .Unconfirmed,
+            committed: committed,
+            last_presented: last_presented,
+            due_in_ns: 0u64,
+        }
+    }
+    Presentation {
+        newest: .InFlight,
+        committed: committed,
+        last_presented: last_presented,
+        due_in_ns: UNPRESENTED_OVERDUE_NS - age_ns,
+    }
+}
+
+/// Unpresented-frame redraw budget state per window.
+@derive(Copy, Eq, Show, Default)
+pub struct UnpresentedState {
+    pub redraws: u8
+    pub mark: u32
+    pub armed: bool
+    pub token: u32
+    pub retry_ns: u64
+    pub due_ns: u64
+    pub newest_commit_ns: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct RedrawDecision {
+    pub request_redraw: bool
+    pub schedule_due_ns: Option<u64>
+    pub schedule_token: u32
+}
+
+@overflow(wrap)
+pub fn UnpresentedState.new_episode(mut st: UnpresentedState) {
+    st.redraws = 0u8
+    st.retry_ns = 0u64
+    st.armed = false
+    st.token = (st.token + 1u32) & 0xFF_FFFFu32
+}
+
+@overflow(wrap)
+pub fn UnpresentedState.schedule(mut st: UnpresentedState, due_ns: u64) -> Option<u32> {
+    if st.armed && st.due_ns <= due_ns {
+        return .None
+    }
+    st.armed = true
+    st.token = (st.token + 1u32) & 0xFF_FFFFu32
+    st.due_ns = due_ns
+    .Some(st.token)
+}
+
+@overflow(wrap)
+pub fn UnpresentedState.evaluate(
+    mut st: UnpresentedState,
+    hidden: bool,
+    visible: bool,
+    drawn_once: bool,
+    frames_failing: bool,
+    dirty: bool,
+    p: Presentation,
+    at_ns: u64,
+) -> RedrawDecision {
+    let none = RedrawDecision { request_redraw: false, schedule_due_ns: .None, schedule_token: 0u32 }
+    if hidden || !visible || !drawn_once || frames_failing {
+        return none
+    }
+    if p.newest is .Confirmed {
+        st.redraws = 0u8
+        st.retry_ns = 0u64
+        return none
+    }
+    if p.last_presented is .Some(seq) {
+        if st.redraws != 0u8 && (seq - st.mark) < 0x8000_0000u32 {
+            st.redraws = 0u8
+            st.retry_ns = 0u64
+        }
+    }
+    if st.redraws >= MAX_UNPRESENTED_REDRAWS {
+        return none
+    }
+    if dirty {
+        let due = sat_add_u64(at_ns, UNPRESENTED_OVERDUE_NS)
+        let tok = st.schedule(due)
+        if tok is .Some(t) {
+            return RedrawDecision { request_redraw: false, schedule_due_ns: .Some(due), schedule_token: t }
+        }
+        return none
+    }
+    match p.newest {
+        .Confirmed => none,
+        .InFlight => {
+            let due = sat_add_u64(at_ns, p.due_in_ns)
+            let tok = st.schedule(due)
+            if tok is .Some(t) {
+                return RedrawDecision { request_redraw: false, schedule_due_ns: .Some(due), schedule_token: t }
+            }
+            none
+        },
+        .Unconfirmed => {
+            if st.redraws != 0u8 && at_ns < st.retry_ns {
+                let due = st.retry_ns
+                let tok = st.schedule(due)
+                if tok is .Some(t) {
+                    return RedrawDecision { request_redraw: false, schedule_due_ns: .Some(due), schedule_token: t }
+                }
+                return none
+            }
+            st.redraws += 1u8
+            st.mark = p.committed
+            st.retry_ns = sat_add_u64(at_ns, unpresented_delay_ns(st.redraws + 1u8))
+            let due = sat_add_u64(at_ns, UNPRESENTED_OVERDUE_NS)
+            let tok = st.schedule(due)
+            RedrawDecision {
+                request_redraw: true,
+                schedule_due_ns: if tok.is_some() { .Some(due) } else { .None },
+                schedule_token: tok ?? 0u32,
+            }
+        },
+    }
+}
+
+pub fn UnpresentedState.fired(
+    mut st: UnpresentedState,
+    token: u32,
+    hidden: bool,
+    visible: bool,
+    drawn_once: bool,
+    frames_failing: bool,
+    dirty: bool,
+    p: Presentation,
+    at_ns: u64,
+) -> RedrawDecision {
+    if !st.armed || token != st.token {
+        return RedrawDecision { request_redraw: false, schedule_due_ns: .None, schedule_token: 0u32 }
+    }
+    st.armed = false
+    st.evaluate(hidden, visible, drawn_once, frames_failing, dirty, p, at_ns)
+}
+
+/// Forward-only monotonic sequence comparison for GPU `not_presented` reports (u32 wrap-safe).
+@overflow(wrap)
+pub fn should_store_not_presented(old: u64, cseq: u32) -> bool {
+    if (old >> 32u64) == 0u64 {
+        return true
+    }
+    let old_seq = (old & 0xFFFF_FFFFu64).to_u32()
+    (cseq - old_seq - 1u32) < 0x7FFF_FFFFu32
+}
+
+/// Fresh-window occlusion grace: AppKit reports new windows as not visible for ~50-100 ms.
+pub fn occlusion_grace(seen_visible: bool, age_ns: u64) -> bool {
+    !seen_visible && age_ns < FRESH_WINDOW_GRACE_NS
+}
+
+/// `window_state` occluded bit: set only when covered and shown.
+pub fn occluded_bit(occluded: bool, hidden: bool) -> u32 {
+    if occluded && !hidden { zrowui_abi.PLATFORM_WINDOW_EV_OCCLUDED } else { 0u32 }
+}
+
+/// Real presentation target of a display-link tick; 0 for timer ticks or stale targets.
+pub fn link_target(tick_target_ns: u64, tick_enter_ns: u64, tick_is_timer: bool) -> u64 {
+    if tick_target_ns == 0u64 || tick_is_timer {
+        return 0u64
+    }
+    if tick_target_ns > tick_enter_ns { tick_target_ns } else { 0u64 }
+}
+
+/// Clamps GPU ring cursor on reset or lap.
+pub fn perf_gpu_start(seen: u32, count: u32, ring: u32) -> u32 {
+    let s = if seen > count { 0u32 } else { seen }
+    if count - s > ring { count - ring } else { s }
+}
+
+pub fn resize_mode(capture_next: bool) -> PresentMode {
+    if capture_next { .Capture } else { .Transaction }
+}
+
+pub fn frame_mode(capture_next: bool, otherwise: PresentMode) -> PresentMode {
+    if capture_next { .Capture } else { otherwise }
+}
+
+pub fn health_waiting(startup_health: u32, hidden: bool, visible: bool, state_flags: u32, capture: bool, committed: u32, presented_next: u32) -> bool {
+    startup_health == 1u32
+        && !hidden
+        && visible
+        && (state_flags & zrowui_abi.INPUT_WINDOW_STATE_VISIBLE) != 0u32
+        && !capture
+        && committed > presented_next
+}
+
+pub fn link_idle(
+    health_wait: bool,
+    dirty: bool,
+    has_pending_move: bool,
+    has_deferred_ends: bool,
+    input_pending: bool,
+    gesture_moves: bool,
+    reports_owed: bool,
+    reports_stalled: bool,
+    text_owed: bool,
+    attached_hover: bool,
+) -> bool {
+    !health_wait
+        && !dirty
+        && !has_pending_move
+        && !has_deferred_ends
+        && !input_pending
+        && !gesture_moves
+        && (!reports_owed || reports_stalled)
+        && !text_owed
+        && !attached_hover
+}
+
+/// Saturating `u64` addition and subtraction helpers (shared across `zrowui_window`).
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+pub fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+pub fn sat_u32(v: u64) -> u32 {
+    if v > std.u32.MAX.to_u64() { std.u32.MAX } else { v.to_u32() }
+}
+
+/// Atomic present-wake coordination without mutable globals (owned inside `WindowRecord`).
+pub linear struct PresentWake {
+    pub state: std.sync.Atomic<u8>
+}
+
+pub fn PresentWake.new() -> PresentWake {
+    PresentWake { state: std.sync.Atomic.new(PRESENT_IDLE) }
+}
+
+pub fn PresentWake.set_running(w: PresentWake, on: bool) -> bool {
+    if on {
+        w.state.store(PRESENT_LINK, .Release)
+        return false
+    }
+    let _prev = w.state.swap(PRESENT_IDLE, .AcqRel)
+    true
+}
+
+pub fn PresentWake.present_wake_owed(w: PresentWake) -> bool {
+    w.state.fetch_or(PRESENT_POSTED, .AcqRel) == PRESENT_IDLE
+}
+
+pub fn PresentWake.post_if_unposted(w: PresentWake) -> bool {
+    (w.state.fetch_or(PRESENT_POSTED, .AcqRel) & PRESENT_POSTED) == 0u8
+}
+
+pub fn PresentWake.finish_main(w: PresentWake) {
+    let _prev = w.state.swap(PRESENT_IDLE, .AcqRel)
+}
+
+pub fn PresentWake.close(move w: PresentWake) {
+    let PresentWake { state } = w
+    let _v = state.into_inner()
+}

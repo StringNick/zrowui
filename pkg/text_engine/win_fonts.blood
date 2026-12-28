@@ -1,0 +1,436 @@
+// Windows system font discovery via DirectWrite with %WINDIR%\Fonts and
+// %LOCALAPPDATA%\Microsoft\Windows\Fonts fallbacks.
+namespace zrowui_text_engine
+
+const WIN_SANS: str = "Sans"
+const WIN_MONO: str = "Mono"
+
+pub struct WinFontSpec {
+    pub slot_family: str
+    pub dwrite_family: str
+    pub weight: u16
+    pub italic: bool
+    pub fallback_file: str
+    pub fallback_index: u32
+}
+
+pub struct WinFontPath {
+    pub family: str
+    pub weight: u16
+    pub italic: bool
+    pub path: str
+    pub face_index: u32
+}
+
+/// Clamps an OpenType/CSS weight to DirectWrite's valid numeric range (1..999).
+/// Weight 0 defaults to Regular (400).
+pub fn win_font_weight_clamp(weight: u16) -> u16 {
+    if weight == 0 { return 400 }
+    if weight > 999 { return 999 }
+    weight
+}
+
+/// Converts a boolean italic style flag to the C ABI integer convention (0 = normal, 1 = italic).
+pub fn win_italic_flag(italic: bool) -> i32 {
+    if italic { 1 } else { 0 }
+}
+
+/// Normalizes a Windows font path:
+/// - strips `\\?\UNC\` (rewriting to `\\`) and `\\?\` extended-length prefixes
+/// - converts `/` to `\`
+/// - collapses duplicate internal `\` (preserving a leading UNC `\\`)
+/// - removes trailing `\` except on a drive root (`C:\`)
+pub fn win_normalize_path(raw: str) -> str {
+    let start: u64 = 0
+    let is_unc = false
+    if raw.len() >= 8
+        && (raw.byte(0) == 0x5C || raw.byte(0) == 0x2F)
+        && (raw.byte(1) == 0x5C || raw.byte(1) == 0x2F)
+        && raw.byte(2) == 0x3F
+        && (raw.byte(3) == 0x5C || raw.byte(3) == 0x2F)
+        && ascii_lower(raw.byte(4)) == 0x75
+        && ascii_lower(raw.byte(5)) == 0x6E
+        && ascii_lower(raw.byte(6)) == 0x63
+        && (raw.byte(7) == 0x5C || raw.byte(7) == 0x2F)
+    {
+        start = 8
+        is_unc = true
+    } else if raw.len() >= 4
+        && (raw.byte(0) == 0x5C || raw.byte(0) == 0x2F)
+        && (raw.byte(1) == 0x5C || raw.byte(1) == 0x2F)
+        && raw.byte(2) == 0x3F
+        && (raw.byte(3) == 0x5C || raw.byte(3) == 0x2F)
+    {
+        start = 4
+    } else if raw.len() >= 2
+        && (raw.byte(0) == 0x5C || raw.byte(0) == 0x2F)
+        && (raw.byte(1) == 0x5C || raw.byte(1) == 0x2F)
+    {
+        start = 2
+        is_unc = true
+    }
+
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 2)
+    if is_unc {
+        out.push_byte(0x5C)
+        out.push_byte(0x5C)
+    }
+    let prev_sep = is_unc
+    for i in start..raw.len() {
+        let b = raw.byte(i)
+        let is_sep = b == 0x5C || b == 0x2F
+        if is_sep {
+            if !prev_sep {
+                out.push_byte(0x5C)
+                prev_sep = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_sep = false
+        }
+    }
+
+    let s = std.bytes.Bytes.into_str_lossy(move out)
+    let len = s.len()
+    while len > 0 && s.byte(len - 1) == 0x5C {
+        // Keep drive root like `C:\`.
+        if len == 3 && s.byte(1) == 0x3A {
+            break
+        }
+        // Keep bare UNC prefix `\\`.
+        if len == 2 && s.byte(0) == 0x5C && s.byte(1) == 0x5C {
+            break
+        }
+        len -= 1
+    }
+    if len == s.len() {
+        return s
+    }
+    let trimmed = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        trimmed.push_byte(s.byte(i))
+    }
+    std.bytes.Bytes.into_str_lossy(move trimmed)
+}
+
+/// Joins a Windows directory path and filename with a single backslash.
+pub fn win_join_path(dir: str, file: str) -> str {
+    if dir.len() == 0 {
+        return win_normalize_path(file)
+    }
+    if file.len() == 0 {
+        return win_normalize_path(dir)
+    }
+    let norm_dir = win_normalize_path(dir)
+    let out = std.bytes.Bytes.with_capacity(norm_dir.len() + 1 + file.len())
+    out.push_str(norm_dir)
+    if norm_dir.len() > 0 && norm_dir.byte(norm_dir.len() - 1) != 0x5C {
+        out.push_byte(0x5C)
+    }
+    let fstart: u64 = 0
+    while fstart < file.len() && (file.byte(fstart) == 0x5C || file.byte(fstart) == 0x2F) {
+        fstart += 1
+    }
+    for i in fstart..file.len() {
+        let b = file.byte(i)
+        out.push_byte(if b == 0x2F { 0x5C } else { b })
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Canonical case-insensitive deduplication key for a font file path and collection face index.
+pub fn win_dedup_key(path: str, face_index: u32) -> str {
+    let norm = win_normalize_path(path)
+    let out = std.bytes.Bytes.with_capacity(norm.len() + 12)
+    for i in 0u64..norm.len() {
+        out.push_byte(ascii_lower(norm.byte(i)))
+    }
+    out.push_str("#$face_index")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_spec(
+    mut out: Vec<WinFontSpec>,
+    slot_family: str,
+    dwrite_family: str,
+    weight: u16,
+    italic: bool,
+    fallback_file: str,
+    fallback_index: u32,
+) {
+    out.push(WinFontSpec {
+        slot_family: slot_family.clone(),
+        dwrite_family: dwrite_family.clone(),
+        weight,
+        italic,
+        fallback_file: fallback_file.clone(),
+        fallback_index,
+    })
+}
+
+/// Ordered Windows UI sans candidates: Segoe UI Variable (Win11) -> Segoe UI (Win10/11).
+pub fn win_sans_candidates() -> Vec<WinFontSpec> {
+    let out: Vec<WinFontSpec> = []
+    // Segoe UI Variable Text (Windows 11 variable font; falls back to Segoe UI on Windows 10).
+    push_spec(mut out, WIN_SANS, "Segoe UI Variable Text", 400, false, "SegUIVar.ttf", 0)
+    push_spec(mut out, WIN_SANS, "Segoe UI Variable Text", 500, false, "SegUIVar.ttf", 0)
+    push_spec(mut out, WIN_SANS, "Segoe UI Variable Text", 600, false, "SegUIVar.ttf", 0)
+    push_spec(mut out, WIN_SANS, "Segoe UI Variable Text", 700, false, "SegUIVar.ttf", 0)
+    // Segoe UI static faces (present on Windows 10 and 11, including italics).
+    push_spec(mut out, WIN_SANS, "Segoe UI", 400, false, "segoeui.ttf", 0)
+    push_spec(mut out, WIN_SANS, "Segoe UI", 600, false, "seguisb.ttf", 0)
+    push_spec(mut out, WIN_SANS, "Segoe UI", 700, false, "segoeuib.ttf", 0)
+    push_spec(mut out, WIN_SANS, "Segoe UI", 400, true, "segoeuii.ttf", 0)
+    push_spec(mut out, WIN_SANS, "Segoe UI", 600, true, "seguisbi.ttf", 0)
+    push_spec(mut out, WIN_SANS, "Segoe UI", 700, true, "segoeuiz.ttf", 0)
+    out
+}
+
+/// Ordered Windows monospace candidates: Cascadia Mono -> Consolas -> Courier New.
+pub fn win_mono_candidates() -> Vec<WinFontSpec> {
+    let out: Vec<WinFontSpec> = []
+    push_spec(mut out, WIN_MONO, "Cascadia Mono", 400, false, "CascadiaMono.ttf", 0)
+    push_spec(mut out, WIN_MONO, "Cascadia Mono", 700, false, "CascadiaMono.ttf", 0)
+    push_spec(mut out, WIN_MONO, "Consolas", 400, false, "consola.ttf", 0)
+    push_spec(mut out, WIN_MONO, "Consolas", 700, false, "consolab.ttf", 0)
+    push_spec(mut out, WIN_MONO, "Consolas", 400, true, "consolai.ttf", 0)
+    push_spec(mut out, WIN_MONO, "Consolas", 700, true, "consolaz.ttf", 0)
+    push_spec(mut out, WIN_MONO, "Courier New", 400, false, "cour.ttf", 0)
+    push_spec(mut out, WIN_MONO, "Courier New", 700, false, "courbd.ttf", 0)
+    out
+}
+
+/// Ordered emoji, symbol, CJK, complex-script, and Cyrillic/Greek/Hebrew/Arabic fallbacks.
+pub fn win_fallback_candidates() -> Vec<WinFontSpec> {
+    let out: Vec<WinFontSpec> = []
+    push_spec(mut out, "Segoe UI Emoji", "Segoe UI Emoji", 400, false, "seguiemj.ttf", 0)
+    push_spec(mut out, "Segoe UI Symbol", "Segoe UI Symbol", 400, false, "seguisym.ttf", 0)
+    push_spec(mut out, "Yu Gothic UI", "Yu Gothic UI", 400, false, "YuGothR.ttc", 0)
+    push_spec(mut out, "Yu Gothic UI", "Yu Gothic UI", 700, false, "YuGothB.ttc", 0)
+    push_spec(mut out, "Microsoft YaHei UI", "Microsoft YaHei UI", 400, false, "msyh.ttc", 0)
+    push_spec(mut out, "Microsoft YaHei UI", "Microsoft YaHei UI", 700, false, "msyhbd.ttc", 0)
+    push_spec(mut out, "Microsoft JhengHei UI", "Microsoft JhengHei UI", 400, false, "msjh.ttc", 0)
+    push_spec(mut out, "Malgun Gothic", "Malgun Gothic", 400, false, "malgun.ttf", 0)
+    push_spec(mut out, "Malgun Gothic", "Malgun Gothic", 700, false, "malgunbd.ttf", 0)
+    push_spec(mut out, "Nirmala UI", "Nirmala UI", 400, false, "Nirmala.ttc", 0)
+    push_spec(mut out, "Leelawadee UI", "Leelawadee UI", 400, false, "LeelawUI.ttf", 0)
+    push_spec(mut out, "Ebrima", "Ebrima", 400, false, "ebrima.ttf", 0)
+    push_spec(mut out, "Arial", "Arial", 400, false, "arial.ttf", 0)
+    push_spec(mut out, "Arial", "Arial", 700, false, "arialbd.ttf", 0)
+    out
+}
+
+/// Returns `%WINDIR%\Fonts` via the Windows bridge, or `.None` on non-Windows targets.
+pub fn windows_fonts_dir() -> Option<str> needs { HbC } {
+    if std.os.target() is .Windows {
+        let cap: u64 = 512
+        let buf: Vec<u8> = std.Vec.zeroed_u8(cap)
+        let out_len: u32 = 0
+        let rc = HbC.win_fonts_dir(mut buf.items.slice_mut(0, cap), mut out_len)
+        if rc == -5 && out_len > 0 && out_len <= 32768 {
+            let big_cap = out_len.to_u64()
+            let big_buf: Vec<u8> = std.Vec.zeroed_u8(big_cap)
+            rc = HbC.win_fonts_dir(mut big_buf.items.slice_mut(0, big_cap), mut out_len)
+            if rc != 0 || out_len == 0 {
+                return .None
+            }
+            let n = std.num.min(out_len.to_u64(), big_cap)
+            let out = std.bytes.Bytes.with_capacity(n)
+            out.push_bytes(big_buf.items.slice_mut(0, n))
+            return .Some(win_normalize_path(std.bytes.Bytes.into_str_lossy(move out)))
+        }
+        if rc != 0 || out_len == 0 {
+            return .None
+        }
+        let n = std.num.min(out_len.to_u64(), cap)
+        let out = std.bytes.Bytes.with_capacity(n)
+        out.push_bytes(buf.items.slice_mut(0, n))
+        return .Some(win_normalize_path(std.bytes.Bytes.into_str_lossy(move out)))
+    }
+    .None
+}
+
+/// Returns `%LOCALAPPDATA%\Microsoft\Windows\Fonts` via the Windows bridge, or `.None` on non-Windows targets.
+pub fn windows_user_fonts_dir() -> Option<str> needs { HbC } {
+    if std.os.target() is .Windows {
+        let cap: u64 = 512
+        let buf: Vec<u8> = std.Vec.zeroed_u8(cap)
+        let out_len: u32 = 0
+        let rc = HbC.win_user_fonts_dir(mut buf.items.slice_mut(0, cap), mut out_len)
+        if rc == -5 && out_len > 0 && out_len <= 32768 {
+            let big_cap = out_len.to_u64()
+            let big_buf: Vec<u8> = std.Vec.zeroed_u8(big_cap)
+            rc = HbC.win_user_fonts_dir(mut big_buf.items.slice_mut(0, big_cap), mut out_len)
+            if rc != 0 || out_len == 0 {
+                return .None
+            }
+            let n = std.num.min(out_len.to_u64(), big_cap)
+            let out = std.bytes.Bytes.with_capacity(n)
+            out.push_bytes(big_buf.items.slice_mut(0, n))
+            return .Some(win_normalize_path(std.bytes.Bytes.into_str_lossy(move out)))
+        }
+        if rc != 0 || out_len == 0 {
+            return .None
+        }
+        let n = std.num.min(out_len.to_u64(), cap)
+        let out = std.bytes.Bytes.with_capacity(n)
+        out.push_bytes(buf.items.slice_mut(0, n))
+        return .Some(win_normalize_path(std.bytes.Bytes.into_str_lossy(move out)))
+    }
+    .None
+}
+
+/// Resolves any named Windows font family (e.g. `"Inter"`, `"Segoe UI"`, `"JetBrains Mono"`,
+/// `"Cascadia Code"`, `"Consolas"`) via DirectWrite to `(normalized_path, face_index)`.
+pub fn resolve_windows_font_family(family: str, weight: u16, italic: bool) -> Option<(str, u32)> needs { HbC } {
+    if std.os.target() is .Windows {
+        if family.len() == 0 || family.len() > MAX_FAMILY_BYTES.to_u64() {
+            return .None
+        }
+        let w = win_font_weight_clamp(weight)
+        let it = win_italic_flag(italic)
+        let cap: u64 = 1024
+        let buf: Vec<u8> = std.Vec.zeroed_u8(cap)
+        let out_len: u32 = 0
+        let face_index: u32 = 0
+        let rc = HbC.win_find_font_path(
+            std.bytes.of_str(family),
+            w,
+            it,
+            mut buf.items.slice_mut(0, cap),
+            mut out_len,
+            mut face_index,
+        )
+        if rc == -5 && out_len > 0 && out_len <= 32768 {
+            let big_cap = out_len.to_u64()
+            let big_buf: Vec<u8> = std.Vec.zeroed_u8(big_cap)
+            rc = HbC.win_find_font_path(
+                std.bytes.of_str(family),
+                w,
+                it,
+                mut big_buf.items.slice_mut(0, big_cap),
+                mut out_len,
+                mut face_index,
+            )
+            if rc != 0 || out_len == 0 {
+                return .None
+            }
+            let n = std.num.min(out_len.to_u64(), big_cap)
+            let out = std.bytes.Bytes.with_capacity(n)
+            out.push_bytes(big_buf.items.slice_mut(0, n))
+            return .Some((win_normalize_path(std.bytes.Bytes.into_str_lossy(move out)), face_index))
+        }
+        if rc != 0 || out_len == 0 {
+            return .None
+        }
+        let n = std.num.min(out_len.to_u64(), cap)
+        let out = std.bytes.Bytes.with_capacity(n)
+        out.push_bytes(buf.items.slice_mut(0, n))
+        return .Some((win_normalize_path(std.bytes.Bytes.into_str_lossy(move out)), face_index))
+    }
+    .None
+}
+
+priv fn win_spec_seen(seen: [str], key: str) -> bool {
+    for i in 0u64..seen.len() {
+        if seen[i] == key { return true }
+    }
+    false
+}
+
+priv fn win_resolve_spec_candidates(
+    spec: WinFontSpec,
+    sys_dir: Option<str>,
+    user_dir: Option<str>,
+    mut seen: Vec<str>,
+    mut out: Vec<WinFontPath>,
+) needs { HbC } {
+    let slot_key = "${spec.slot_family}:${spec.weight}:${win_italic_flag(spec.italic)}"
+    if resolve_windows_font_family(spec.dwrite_family, spec.weight, spec.italic) is .Some((path, idx)) {
+        let k = "$slot_key|${win_dedup_key(path, idx)}"
+        if !win_spec_seen(seen.view_of(), k) {
+            seen.push(k)
+            out.push(WinFontPath {
+                family: spec.slot_family.clone(),
+                weight: spec.weight,
+                italic: spec.italic,
+                path,
+                face_index: idx,
+            })
+        }
+        return
+    }
+    if sys_dir is .Some(dir) && spec.fallback_file.len() > 0 {
+        let path = win_join_path(dir, spec.fallback_file)
+        let k = "$slot_key|${win_dedup_key(path, spec.fallback_index)}"
+        if !win_spec_seen(seen.view_of(), k) {
+            seen.push(k)
+            out.push(WinFontPath {
+                family: spec.slot_family.clone(),
+                weight: spec.weight,
+                italic: spec.italic,
+                path,
+                face_index: spec.fallback_index,
+            })
+        }
+    }
+    if user_dir is .Some(dir) && spec.fallback_file.len() > 0 {
+        let path = win_join_path(dir, spec.fallback_file)
+        let k = "$slot_key|${win_dedup_key(path, spec.fallback_index)}"
+        if !win_spec_seen(seen.view_of(), k) {
+            seen.push(k)
+            out.push(WinFontPath {
+                family: spec.slot_family.clone(),
+                weight: spec.weight,
+                italic: spec.italic,
+                path,
+                face_index: spec.fallback_index,
+            })
+        }
+    }
+}
+
+/// Discovers ordered Windows default font file paths via DirectWrite first, with
+/// `%WINDIR%\Fonts` and `%LOCALAPPDATA%\Microsoft\Windows\Fonts` fallbacks.
+pub fn default_windows_font_paths() -> Vec<WinFontPath> needs { HbC } {
+    let out: Vec<WinFontPath> = []
+    if !(std.os.target() is .Windows) {
+        return out
+    }
+    let sys_dir = windows_fonts_dir()
+    let user_dir = windows_user_fonts_dir()
+    let seen: Vec<str> = []
+
+    let sans = win_sans_candidates()
+    for i in 0u64..sans.len() {
+        win_resolve_spec_candidates(sans[i], sys_dir.clone(), user_dir.clone(), mut seen, mut out)
+    }
+    let mono = win_mono_candidates()
+    for i in 0u64..mono.len() {
+        win_resolve_spec_candidates(mono[i], sys_dir.clone(), user_dir.clone(), mut seen, mut out)
+    }
+    let fallbacks = win_fallback_candidates()
+    for i in 0u64..fallbacks.len() {
+        win_resolve_spec_candidates(fallbacks[i], sys_dir.clone(), user_dir.clone(), mut seen, mut out)
+    }
+    out
+}
+
+/// Maps Windows system fonts (Segoe UI Variable / Segoe UI, Cascadia Mono / Consolas,
+/// Segoe UI Emoji, Segoe UI Symbol, CJK, complex-script, and Cyrillic fallbacks) using
+/// DirectWrite lookup first with `%WINDIR%\Fonts` fallback.
+pub fn windows_system_fonts() -> BundledProvider needs { HbC } {
+    let b = BundledProvider.new(WIN_SANS)
+    b.monospace = .Some(WIN_MONO)
+    let paths = default_windows_font_paths()
+    for i in 0u64..paths.len() {
+        let p = paths[i]
+        let _ = b.add_mapped(p.family, p.weight, p.italic, p.path, p.face_index, .None)
+    }
+    b
+}
+
+/// Alias matching `load_windows_default_fonts` naming.
+pub fn load_windows_default_fonts() -> BundledProvider needs { HbC } {
+    windows_system_fonts()
+}

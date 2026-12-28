@@ -1,0 +1,510 @@
+// Multi-extension context integration: fair result draining, wire record emission,
+// reverse-order quiesce/release teardown, and request/describe dispatch
+// (parity with ext/integration.zig).
+namespace zrowui_ext
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TeardownStepKind {
+    Began,
+    Quiesced,
+    Released,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TeardownStep {
+    pub kind: TeardownStepKind
+    pub slot: u8
+}
+
+pub struct TeardownTrace {
+    pub began: Vec<u8>
+    pub released: Vec<u8>
+    pub steps: Vec<TeardownStep>
+}
+
+pub fn TeardownTrace.new() -> TeardownTrace {
+    TeardownTrace { began: [], released: [], steps: [] }
+}
+
+pub fn TeardownTrace.clear(mut t: TeardownTrace) {
+    t.began.clear()
+    t.released.clear()
+    t.steps.clear()
+}
+
+pub fn TeardownTrace.note(mut t: TeardownTrace, kind: TeardownStepKind, slot: u64) {
+    if t.steps.len() < 3u64 * MAX_EXTENSIONS {
+        t.steps.push(TeardownStep { kind: kind, slot: slot.to_u8() })
+    }
+}
+
+pub fn TeardownTrace.note_began(mut t: TeardownTrace, slot: u64) {
+    if t.began.len() < MAX_EXTENSIONS {
+        t.began.push(slot.to_u8())
+    }
+    t.note(.Began, slot)
+}
+
+pub fn TeardownTrace.note_released(mut t: TeardownTrace, slot: u64) {
+    if t.released.len() < MAX_EXTENSIONS {
+        t.released.push(slot.to_u8())
+    }
+    t.note(.Released, slot)
+}
+
+pub struct IntegrationState {
+    pub slots: Vec<LoadedSlot>
+    pub teardown: TeardownTrace
+    pub result_start: u64
+}
+
+pub fn IntegrationState.new() -> IntegrationState {
+    IntegrationState {
+        slots: [],
+        teardown: TeardownTrace.new(),
+        result_start: 0u64,
+    }
+}
+
+pub fn IntegrationState.slot_count(st: IntegrationState) -> u64 {
+    st.slots.len()
+}
+
+pub fn IntegrationState.extension_id_at(st: IntegrationState, idx: u64) -> u64 {
+    if idx >= st.slots.len() { 0u64 } else { st.slots[idx].header.extension_id }
+}
+
+pub fn IntegrationState.request_slot(st: IntegrationState, ext_id: u64) -> Option<u64> {
+    for i in 0u64..st.slots.len() {
+        if st.slots[i].header.extension_id == ext_id && st.slots[i].has_request() {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn IntegrationState.slot_of_identity(st: IntegrationState, identity: u64) -> Option<u64> {
+    for i in 0u64..st.slots.len() {
+        if st.slots[i].ctx.identity == identity {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn IntegrationState.has_attachments(st: IntegrationState) -> bool {
+    for i in 0u64..st.slots.len() {
+        if st.slots[i].ctx.has_registry && !st.slots[i].ctx.attachment_registry.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// Emits one unsent result chunk from slot `i` preserving the input reserve.
+pub fn emit_result_chunk(
+    mut st: IntegrationState,
+    slot_idx: u64,
+    events: zrowui_core_wire.Events,
+) -> bool needs { zrowui_core_wire.RingCopyC, zrowui_ffi_shims.EventRingC } {
+    if slot_idx >= st.slots.len() || !st.slots[slot_idx].ctx.has_registered {
+        return false
+    }
+    let ext_id = st.slots[slot_idx].ctx.registered_id
+    let is_pending = st.slots[slot_idx].ctx.results.pending.is_some()
+    let frame_buf: [u8; 256] = [0u8; 256]
+    let encoded_len: u64 = 0u64
+    if is_pending {
+        let .Some(batch) = st.slots[slot_idx].ctx.results.pending else {
+            return false
+        }
+        if !batch.has_unsent() {
+            return false
+        }
+        encoded_len = batch.encode(ext_id, mut frame_buf[0u64..ENVELOPE_MAX_FRAME_BYTES])
+    } else {
+        let .Some(batch) = st.slots[slot_idx].ctx.results.terminal else {
+            return false
+        }
+        if !batch.has_unsent() {
+            return false
+        }
+        encoded_len = batch.encode(ext_id, mut frame_buf[0u64..ENVELOPE_MAX_FRAME_BYTES])
+    }
+    let emitted = try {
+        let _ = events.emit_critical_reserving(
+            zrowui_core_wire.EVENT_TYPE_EXTENSION,
+            frame_buf[0u64..encoded_len],
+            zrowui_core_wire.EVENT_INPUT_RESERVE_ITEMS,
+            zrowui_core_wire.EVENT_INPUT_RESERVE_BYTES,
+        )?
+        true
+    } catch {
+        _ => false
+    }
+    if !emitted {
+        return false
+    }
+    if is_pending {
+        let .Some(p) = std.mem.replace(mut st.slots[slot_idx].ctx.results.pending, .None) else {
+            return true
+        }
+        p.cursor += 1u64
+        if p.has_unsent() {
+            st.slots[slot_idx].ctx.results.pending = .Some(move p)
+        }
+    } else {
+        let .Some(t) = std.mem.replace(mut st.slots[slot_idx].ctx.results.terminal, .None) else {
+            return true
+        }
+        t.cursor += 1u64
+        st.slots[slot_idx].ctx.results.terminal = .Some(move t)
+        st.slots[slot_idx].ctx.results.release_exhausted()
+    }
+    true
+}
+
+pub fn flush_results_slot(
+    mut st: IntegrationState,
+    slot_idx: u64,
+    events: zrowui_core_wire.Events,
+) needs { zrowui_core_wire.RingCopyC, zrowui_ffi_shims.EventRingC } {
+    for _k in 0u64..MAX_RESULT_FRAMES {
+        if !emit_result_chunk(mut st, slot_idx, events) {
+            return
+        }
+    }
+}
+
+/// Fair round-robin draining across all extensions so no single slot starves others under back-pressure.
+pub fn flush_results_fair(
+    mut st: IntegrationState,
+    events: zrowui_core_wire.Events,
+) needs { zrowui_core_wire.RingCopyC, zrowui_ffi_shims.EventRingC } {
+    let n = st.slots.len()
+    if n == 0u64 {
+        return
+    }
+    for _round in 0u64..MAX_RESULT_FRAMES {
+        let first = st.result_start % n
+        let moved = false
+        for k in 0u64..n {
+            let i = (first + k) % n
+            if emit_result_chunk(mut st, i, events) {
+                moved = true
+                st.result_start = (i + 1u64) % n
+            }
+        }
+        if !moved {
+            return
+        }
+    }
+}
+
+/// Encodes a 48B little-endian `AttachmentChange` wire record (exact golden parity with zrowui).
+pub fn encode_attachment_change_record(ext_id: u64, ch: AttachmentChange, mut out: [u8]) {
+    assert out.len() >= 48u64
+    write_u32_le(mut out, 0u64, zrowui_core_wire.ATTACHMENT_CHANGE_VERSION)
+    write_u32_le(mut out, 4u64, ch.reasons)
+    write_u64_le(mut out, 8u64, ext_id)
+    write_u64_le(mut out, 16u64, ch.sequence)
+    write_u64_le(mut out, 24u64, ch.token.context)
+    write_u32_le(mut out, 32u64, ch.token.registration_generation)
+    write_u32_le(mut out, 36u64, ch.token.slot)
+    write_u32_le(mut out, 40u64, ch.token.generation)
+    write_u32_le(mut out, 44u64, 0u32)
+}
+
+/// Encodes a 40B little-endian `ResourceChange` wire record (exact golden parity with zrowui).
+pub fn encode_resource_change_record(ext_id: u64, ch: ResourceChange, mut out: [u8]) {
+    assert out.len() >= 40u64
+    write_u32_le(mut out, 0u64, zrowui_core_wire.RESOURCE_CHANGE_VERSION)
+    write_u32_le(mut out, 4u64, ch.reasons)
+    write_u64_le(mut out, 8u64, ext_id)
+    write_u64_le(mut out, 16u64, ch.sequence)
+    write_u64_le(mut out, 24u64, ch.resource)
+    let flags = if ch.resync { zrowui_core_wire.RESOURCE_CHANGE_FLAG_RESYNC } else { 0u32 }
+    write_u32_le(mut out, 32u64, flags)
+    write_u32_le(mut out, 36u64, 0u32)
+}
+
+pub fn flush_records_slot(
+    mut st: IntegrationState,
+    slot_idx: u64,
+    events: zrowui_core_wire.Events,
+    now_ns: u64,
+) needs { zrowui_core_wire.RingCopyC, zrowui_ffi_shims.EventRingC } {
+    if slot_idx >= st.slots.len() {
+        return
+    }
+    if st.slots[slot_idx].ctx.has_pending_cmd {
+        let cmd = st.slots[slot_idx].ctx.pending_cmd
+        let cb = std.bytes.Bytes.with_capacity(32u64)
+        zrowui_core_wire.encode_command_event_window(mut cb, zrowui_core_wire.CommandEventWindow {
+            command_id: cmd.id,
+            source: zrowui_core_wire.COMMAND_SOURCE_CONTEXT,
+            reserved: [0u8; 3],
+            focus_index: 0u32,
+            focus_generation: 0u32,
+            time: now_ns,
+            window_index: 0u32,
+            window_generation: 0u32,
+        })
+        let ok = try {
+            let _ = events.emit_critical_reserving(
+                zrowui_core_wire.EVENT_TYPE_COMMAND,
+                cb.view_of(),
+                zrowui_core_wire.EVENT_INPUT_RESERVE_ITEMS,
+                zrowui_core_wire.EVENT_INPUT_RESERVE_BYTES,
+            )?
+            true
+        } catch {
+            _ => false
+        }
+        if !ok {
+            return
+        }
+        st.slots[slot_idx].ctx.has_pending_cmd = false
+    }
+    if !st.slots[slot_idx].ctx.has_registered {
+        return
+    }
+    let ext_id = st.slots[slot_idx].header.extension_id
+    // Attachment changes first; a refusal stops resource records for this turn.
+    if st.slots[slot_idx].ctx.has_registry && st.slots[slot_idx].ctx.changes.pending_count() != 0u64 {
+        let rec_buf: [u8; 48] = [0u8; 48]
+        while true {
+            let changes = std.mem.replace(mut st.slots[slot_idx].ctx.changes, AttachmentChangeTable.new())
+            let seq = st.slots[slot_idx].ctx.sequence
+            let peeked = changes.peek_next(st.slots[slot_idx].ctx.attachment_registry, seq)
+            st.slots[slot_idx].ctx.changes = move changes
+            let .Some(ch) = peeked else {
+                break
+            }
+            encode_attachment_change_record(ext_id, ch, mut rec_buf[0u64..48u64])
+            let ok = try {
+                let _ = events.emit_critical_reserving(
+                    zrowui_core_wire.EVENT_TYPE_ATTACHMENT_CHANGE,
+                    rec_buf[0u64..48u64],
+                    zrowui_core_wire.EVENT_INPUT_RESERVE_ITEMS,
+                    zrowui_core_wire.EVENT_INPUT_RESERVE_BYTES,
+                )?
+                true
+            } catch {
+                _ => false
+            }
+            if !ok {
+                st.slots[slot_idx].ctx.changes.note_deferred(ch.token.slot)
+                return
+            }
+            st.slots[slot_idx].ctx.changes.commit_delivered(ch.token.slot, mut st.slots[slot_idx].ctx.sequence)
+        }
+    }
+    if st.slots[slot_idx].ctx.changes.pending_count() == 0u64 && st.slots[slot_idx].ctx.resource_marks.has_pending() {
+        let rbuf: [u8; 40] = [0u8; 40]
+        while true {
+            let .Some((rslot, ch)) = st.slots[slot_idx].ctx.resource_marks.peek_next(st.slots[slot_idx].ctx.sequence) else {
+                break
+            }
+            encode_resource_change_record(ext_id, ch, mut rbuf[0u64..40u64])
+            let ok = try {
+                let _ = events.emit_critical_reserving(
+                    zrowui_core_wire.EVENT_TYPE_RESOURCE_CHANGE,
+                    rbuf[0u64..40u64],
+                    zrowui_core_wire.EVENT_INPUT_RESERVE_ITEMS,
+                    zrowui_core_wire.EVENT_INPUT_RESERVE_BYTES,
+                )?
+                true
+            } catch {
+                _ => false
+            }
+            if !ok {
+                st.slots[slot_idx].ctx.resource_marks.note_deferred(rslot)
+                return
+            }
+            st.slots[slot_idx].ctx.resource_marks.commit_delivered(rslot, mut st.slots[slot_idx].ctx.sequence)
+        }
+    }
+}
+
+pub fn integration_flush(
+    mut st: IntegrationState,
+    events: zrowui_core_wire.Events,
+    now_ns: u64,
+) needs { zrowui_core_wire.RingCopyC, zrowui_ffi_shims.EventRingC } {
+    flush_results_fair(mut st, events)
+    for i in 0u64..st.slots.len() {
+        flush_records_slot(mut st, i, events, now_ns)
+    }
+}
+
+/// Dispatches a framed request (`describe`, `call`, or `replay`) to the owning slot.
+pub fn dispatch_request_slot(
+    mut st: IntegrationState,
+    caller_tid: u64,
+    bytes: [u8],
+    events: zrowui_core_wire.Events,
+) needs { ExtTrampC, zrowui_core_wire.RingCopyC, zrowui_ffi_shims.EventRingC } fails { ExtError } {
+    let decoded = decode_request(bytes)?
+    let .Some(slot_idx) = st.request_slot(decoded.header.extension) else {
+        fail .StaleHandle
+    }
+    if !st.slots[slot_idx].has_handle {
+        if st.slots[slot_idx].ctx.closed {
+            fail .Shutdown
+        }
+        fail .StaleHandle
+    }
+    let handle = st.slots[slot_idx].handle
+    st.slots[slot_idx].ctx.validate(caller_tid, handle)?
+    let h = decoded.header
+    if h.kind != REQUEST_KIND_DESCRIBE {
+        if h.context != handle.context || h.registration_generation != handle.generation {
+            fail .StaleHandle
+        }
+    }
+    if h.kind == REQUEST_KIND_REPLAY {
+        st.slots[slot_idx].ctx.resubscribe(caller_tid, handle, h.replay_sequence)?
+        flush_results_slot(mut st, slot_idx, events)
+        return
+    }
+    st.slots[slot_idx].ctx.begin_operation(caller_tid, handle, h.operation)?
+    let reply = RequestReply.new()
+    if h.kind == REQUEST_KIND_DESCRIBE {
+        encode_describe_reply(
+            st.slots[slot_idx].header.request_protocol_version,
+            st.slots[slot_idx].header.extension_id,
+            handle.context,
+            handle.generation,
+            mut reply.bytes.items.slice_mut(0u64, DESCRIBE_REPLY_SIZE),
+        )
+        reply.kind = .Succeeded
+        reply.refusal = .None
+        reply.len = DESCRIBE_REPLY_SIZE
+    } else if st.slots[slot_idx].state_ptr != 0u64 {
+        let payload: Vec<u8> = Vec.with_capacity(decoded.payload_len)
+        for i in 0u64..decoded.payload_len {
+            payload.push(bytes[decoded.payload_offset + i])
+        }
+        let lane_len: u32 = 0u32
+        let lane_kind: u32 = 0u32
+        let lane_refusal: u32 = 0u32
+        let _ = ExtTrampC.call_request(
+            st.slots[slot_idx].module_ptr,
+            st.slots[slot_idx].state_ptr,
+            h.operation,
+            payload.view_of(),
+            mut reply.bytes.items.slice_mut(0u64, MAX_REPLY_BYTES),
+            mut lane_len,
+            mut lane_kind,
+            mut lane_refusal,
+        )
+        settle_request_reply(lane_len, MAX_REPLY_BYTES.to_u32(), lane_kind, lane_refusal, mut reply)
+    }
+    let env_kind = match reply.kind {
+        .Succeeded => EnvelopeKind.Succeeded,
+        .Refused => EnvelopeKind.Refused,
+    }
+    st.slots[slot_idx].ctx.finish_operation(
+        caller_tid,
+        handle,
+        h.operation,
+        env_kind,
+        reply.refusal,
+        reply.bytes.items.slice_mut(0u64, reply.len),
+    )?
+    flush_results_slot(mut st, slot_idx, events)
+}
+
+/// Non-blocking reverse-order admission close across all slots.
+pub fn begin_stop_all(
+    mut st: IntegrationState,
+    caller_tid: u64,
+    mut io_backend: IoBackendState,
+    events: zrowui_core_wire.Events,
+    now_ns: u64,
+) needs { zrowui_core_wire.RingCopyC, zrowui_ffi_shims.EventRingC } {
+    let n = st.slots.len()
+    for k in 0u64..n {
+        let i = n - 1u64 - k
+        if st.slots[i].has_handle {
+            st.teardown.note_began(i)
+        }
+        st.slots[i].started_timer = false
+        st.slots[i].input_dispatching = false
+        flush_results_slot(mut st, i, events)
+        flush_records_slot(mut st, i, events, now_ns)
+        st.slots[i].ctx.teardown(caller_tid)
+        st.slots[i].ctx.has_attachment_host = false
+        st.slots[i].surface_state.close(caller_tid)
+        st.slots[i].has_handle = false
+        if st.slots[i].has_io() {
+            st.slots[i].ctx.readiness.begin_cancel_all(mut io_backend)
+        }
+    }
+}
+
+/// Cancels all IO watches across every `io_ready` slot with a single shared wait.
+pub fn cancel_all_readiness(mut st: IntegrationState, mut io_backend: IoBackendState) -> bool {
+    let tables: Vec<IoTable> = []
+    let indices: Vec<u64> = []
+    for i in 0u64..st.slots.len() {
+        if st.slots[i].has_io() {
+            let t = std.mem.replace(mut st.slots[i].ctx.readiness, IoTable.new())
+            tables.push(move t)
+            indices.push(i)
+        }
+    }
+    if tables.len() == 0u64 {
+        return true
+    }
+    let ok = cancel_all_shared(mut tables.items.slice_mut(0u64, tables.len()), mut io_backend)
+    for k in 0u64..indices.len() {
+        let idx = indices[k]
+        let t = std.mem.replace(mut tables[k], IoTable.new())
+        st.slots[idx].ctx.readiness = move t
+    }
+    ok
+}
+
+/// Full teardown: reverse `begin_stop`, shared readiness cancel wait, reverse `quiesce` all before
+/// ANY `release`, then strict reverse-prefix non-blocking `release` (a BUSY slot holds all earlier ones).
+pub fn finish_all(
+    mut st: IntegrationState,
+    caller_tid: u64,
+    mut io_backend: IoBackendState,
+    events: zrowui_core_wire.Events,
+    now_ns: u64,
+) -> bool needs { ExtTrampC, zrowui_core_wire.RingCopyC, zrowui_ffi_shims.EventRingC } {
+    let n = st.slots.len()
+    for i in 0u64..n {
+        if st.slots[i].ctx.owner_thread != caller_tid {
+            return false
+        }
+    }
+    begin_stop_all(mut st, caller_tid, mut io_backend, events, now_ns)
+    let _ = cancel_all_readiness(mut st, mut io_backend)
+    for k in 0u64..n {
+        let i = n - 1u64 - k
+        st.teardown.note(.Quiesced, i)
+        st.slots[i].quiesce()
+    }
+    let all = true
+    for k in 0u64..n {
+        let i = n - 1u64 - k
+        if !all {
+            continue
+        }
+        if st.slots[i].has_io() && !st.slots[i].ctx.readiness.is_empty() {
+            all = false
+            continue
+        }
+        let had_state = st.slots[i].state_ptr != 0u64
+        if !st.slots[i].release() {
+            all = false
+        } else if had_state {
+            st.teardown.note_released(i)
+        }
+    }
+    all
+}

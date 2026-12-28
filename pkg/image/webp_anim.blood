@@ -1,0 +1,219 @@
+// Multi-frame Animated WebP decoder over Blood's official `pkg/image` WebP codec.
+// Parses RIFF/WEBP, VP8X animation flag, ANIM background/loop count, and ANMF frames,
+// wrapping each embedded VP8/VP8L (+ optional ALPH) payload as a standalone WebP container
+// before compositing onto the full RGBA8 canvas with proper blend & dispose semantics.
+namespace zrowui_image
+
+priv const WEBP_ANIM_FLAG_DISPOSE_BG: u8 = 0x01u8
+priv const WEBP_ANIM_FLAG_NO_BLEND: u8 = 0x02u8
+priv const WEBP_VP8X_FLAG_ALPHA: u8 = 0x10u8
+
+/// Returns true if `data` is an extended WebP with the `VP8X` animation bit set.
+pub fn is_animated_webp(data: [u8]) -> bool {
+    let .Some(end) = webp_riff_end(data) else { return false }
+    let .Some(first) = webp_chunk_at(data, 12u64, end) else { return false }
+    webp_tag_eq(data, first, b"VP8X")
+        && first.body_len == WEBP_VP8X_SIZE
+        && (data[first.body_at] & WEBP_FLAG_ANIMATION) != 0u8
+}
+
+priv fn push_riff_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn push_riff_u24_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+}
+
+priv fn append_riff_chunk(mut out: Vec<u8>, tag: [u8], body: [u8]) {
+    out.push_bytes(tag)
+    push_riff_u32_le(mut out, body.len().to_u32())
+    out.push_bytes(body)
+    if (body.len() & 1u64) != 0u64 {
+        out.push(0u8)
+    }
+}
+
+priv fn wrap_standalone_webp(
+    fw: u32,
+    fh: u32,
+    data: [u8],
+    alph_opt: Option<WebpChunk>,
+    img_chunk: WebpChunk,
+) -> Vec<u8> {
+    let img_tag = data[img_chunk.tag_at..img_chunk.tag_at + 4u64]
+    let img_body = data[img_chunk.body_at..img_chunk.body_at + img_chunk.body_len]
+    let img_wire = 8u64 + img_chunk.body_len + (img_chunk.body_len & 1u64)
+    match alph_opt {
+        .None => {
+            let riff_size = (4u64 + img_wire).to_u32()
+            let out: Vec<u8> = Vec.with_capacity(8u64 + riff_size.to_u64())
+            out.push_bytes(b"RIFF")
+            push_riff_u32_le(mut out, riff_size)
+            out.push_bytes(b"WEBP")
+            append_riff_chunk(mut out, img_tag, img_body)
+            move out
+        },
+        .Some(ac) => {
+            let alph_body = data[ac.body_at..ac.body_at + ac.body_len]
+            let alph_wire = 8u64 + ac.body_len + (ac.body_len & 1u64)
+            let vp8x_wire = 18u64
+            let riff_size = (4u64 + vp8x_wire + alph_wire + img_wire).to_u32()
+            let out: Vec<u8> = Vec.with_capacity(8u64 + riff_size.to_u64())
+            out.push_bytes(b"RIFF")
+            push_riff_u32_le(mut out, riff_size)
+            out.push_bytes(b"WEBP")
+            let vp8x_body: Vec<u8> = Vec.with_capacity(10u64)
+            vp8x_body.push(WEBP_VP8X_FLAG_ALPHA)
+            vp8x_body.push(0u8)
+            vp8x_body.push(0u8)
+            vp8x_body.push(0u8)
+            push_riff_u24_le(mut vp8x_body, fw - 1u32)
+            push_riff_u24_le(mut vp8x_body, fh - 1u32)
+            append_riff_chunk(mut out, b"VP8X", vp8x_body.view_of())
+            append_riff_chunk(mut out, b"ALPH", alph_body)
+            append_riff_chunk(mut out, img_tag, img_body)
+            move out
+        },
+    }
+}
+
+/// Decodes a multi-frame Animated WebP into tightly packed premultiplied sRGB RGBA8 frames.
+pub fn decode_webp_anim(
+    p: DecodePlan,
+    data: [u8],
+    budget: u64,
+    cancel: std.sync.Atomic<u32>,
+) -> DecodedImage fails { ImageError } {
+    decode_webp_anim_max(p, data, budget, MAX_IMAGE_FRAMES, cancel)?
+}
+
+/// Decodes up to `max_frames` frames of an Animated WebP into premultiplied sRGB RGBA8 frames.
+pub fn decode_webp_anim_max(
+    p: DecodePlan,
+    data: [u8],
+    budget: u64,
+    max_frames: u32,
+    cancel: std.sync.Atomic<u32>,
+) -> DecodedImage fails { ImageError } {
+    if is_canceled(cancel) { fail .Canceled }
+    if p.bytes > budget { fail .Limit }
+    let .Some(end) = webp_riff_end(data) else { fail .Malformed }
+    let .Some(first) = webp_chunk_at(data, 12u64, end) else { fail .Malformed }
+    if !webp_tag_eq(data, first, b"VP8X") || first.body_len != WEBP_VP8X_SIZE { fail .Malformed }
+    if (data[first.body_at] & WEBP_FLAG_ANIMATION) == 0u8 { fail .Malformed }
+
+    let cw = std.bytes.load_u24_le(data, first.body_at + 4u64) + 1u32
+    let ch = std.bytes.load_u24_le(data, first.body_at + 7u64) + 1u32
+    if cw != p.header.width || ch != p.header.height { fail .Malformed }
+    let canvas_bytes = checked_mul(checked_mul(cw.to_u64(), ch.to_u64())?, 4u64)?
+    let limit = std.num.min<u64>(MAX_IMAGE_FRAMES.to_u64(), max_frames.to_u64())
+    let max_frames_budget = std.num.min<u64>(limit, budget / p.bytes)
+    let frame_cap = kept_frames(max_frames_budget, p.bytes)
+    let transforms: Vec<Transform> = []
+    if colour_prepare(p.colour, data) is .Some(t) {
+        transforms.push(move t)
+    }
+
+    let saw_anim = false
+    let loop_count: u32 = 0u32
+    let count: u32 = 0u32
+    let canvas: Vec<u8> = Vec.filled(canvas_bytes, 0u8)
+    let all_pixels: Vec<u8> = Vec.with_capacity_u8(p.bytes)
+    let delays: Vec<u32> = []
+
+    let i = first.next
+    while webp_chunk_at(data, i, end) is .Some(c) {
+        i = c.next
+        if webp_tag_eq(data, c, b"ANIM") {
+            if saw_anim || c.body_len < 6u64 { fail .Malformed }
+            // ANIM.bgcolor (bytes 0..4) is a viewer hint only (RFC 9649 §2.7.2.2).
+            loop_count = std.bytes.load_u16_le(data, c.body_at + 4u64).to_u32()
+            saw_anim = true
+        } else if webp_tag_eq(data, c, b"ANMF") {
+            if !saw_anim || c.body_len < WEBP_ANMF_HEADER + 8u64 { fail .Malformed }
+            if count >= frame_cap {
+                if max_frames == 1u32 { break }
+                continue
+            }
+            if is_canceled(cancel) { fail .Canceled }
+            let fx = std.bytes.load_u24_le(data, c.body_at) * 2u32
+            let fy = std.bytes.load_u24_le(data, c.body_at + 3u64) * 2u32
+            let fw = std.bytes.load_u24_le(data, c.body_at + 6u64) + 1u32
+            let fh = std.bytes.load_u24_le(data, c.body_at + 9u64) + 1u32
+            let dur_ms = std.bytes.load_u24_le(data, c.body_at + 12u64)
+            let fflags = data[c.body_at + 15u64]
+            let dispose_bg = (fflags & WEBP_ANIM_FLAG_DISPOSE_BG) != 0u8
+            // WebP polarity: bit 1 == 0 means alpha-blend (OVER); bit 1 == 1 means do not blend (SOURCE).
+            let blend_over = (fflags & WEBP_ANIM_FLAG_NO_BLEND) == 0u8
+            if fw > MAX_SIDE || fh > MAX_SIDE { fail .TooLarge }
+            if fx.to_u64() + fw.to_u64() > cw.to_u64() || fy.to_u64() + fh.to_u64() > ch.to_u64() {
+                fail .Malformed
+            }
+            let fend = c.body_at + c.body_len
+            let .Some(fc) = webp_chunk_at(data, c.body_at + WEBP_ANMF_HEADER, fend) else {
+                fail .Malformed
+            }
+            let alph_opt: Option<WebpChunk> = .None
+            let img_chunk = fc
+            if webp_tag_eq(data, fc, b"ALPH") {
+                if fc.body_len < 1u64 || (data[fc.body_at] & 3u8) > 1u8 { fail .Malformed }
+                let .Some(next_fc) = webp_chunk_at(data, fc.next, fend) else { fail .Malformed }
+                if !webp_tag_eq(data, next_fc, b"VP8 ") { fail .Malformed }
+                alph_opt = .Some(fc)
+                img_chunk = next_fc
+            } else if !webp_is_image(data, fc) {
+                fail .Malformed
+            }
+            let (bw, bh) = webp_bitstream_size(data, img_chunk)?
+            if bw != fw || bh != fh { fail .Malformed }
+            let sub_pixels = checked_mul(fw.to_u64(), fh.to_u64())?
+            if sub_pixels > image.MAX_RASTER_PIXELS { fail .TooLarge }
+            let sub_webp = wrap_standalone_webp(fw, fh, data, alph_opt, img_chunk)
+            let caps = image.Caps { max_pixels: sub_pixels, max_chunks: image.DEFAULT_MAX_CHUNKS }
+            let img = image.decode(sub_webp.view_of(), caps) catch {
+                image.Error.PixelLimit { .. } => fail .TooLarge,
+                image.Error.Unsupported => fail .Unsupported,
+                image.Error.Malformed => fail .Malformed,
+            }
+            if img.w != fw || img.h != fh || img.pixels.len() != sub_pixels * 4u64 {
+                fail .Malformed
+            }
+            let cv = canvas.view_of_mut()
+            composite_rgba8_rect(mut cv, cw, ch, img.pixels.view_of(), fx, fy, fw, fh, blend_over)
+            emit_canvas_frame(mut all_pixels, canvas.view_of(), cw, ch, p, transforms, cancel)?
+            delays.push(clamp_delay(dur_ms.to_f64()))
+            count += 1u32
+            if dispose_bg {
+                // RFC 9649 §2.7.2.2: dispose-to-background always clears to transparent black.
+                let cv2 = canvas.view_of_mut()
+                fill_rgba8_rect(mut cv2, cw, ch, fx, fy, fw, fh, 0u8, 0u8, 0u8, 0u8)
+            }
+        } else if webp_is_image(data, c) || webp_tag_eq(data, c, b"ALPH") {
+            fail .Malformed
+        }
+    }
+
+    if !saw_anim || count == 0u32 { fail .Malformed }
+    let flags: u32 = if p.scaled { INFO_FLAG_DOWNSCALED } else { 0u32 }
+    if count > 1u32 {
+        flags = flags | INFO_FLAG_ANIMATED
+    } else {
+        delays.clear()
+    }
+    DecodedImage {
+        width: p.width,
+        height: p.height,
+        orientation: 0u32,
+        flags,
+        pixels: move all_pixels,
+        frames: count,
+        delays: move delays,
+        loops: loop_count,
+    }
+}

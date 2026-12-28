@@ -1,0 +1,2052 @@
+namespace zrowui_layout
+
+// Flex length resolution, single-line dispatch, box layout, viewport culling, and scrollers
+// (`layout/flex.zig`).
+
+/// Computes `[start_offset, between_gap]` for alignment mode `j` (`0..6`).
+@inline
+pub fn justify_offsets(j: u8, free: f32, n: u64) -> [f32; 2] {
+    let nf = n.to_f32()
+    match j {
+        1u8 => [free / 2.0f32, 0.0f32],
+        2u8 => [free, 0.0f32],
+        4u8 => if n > 1u64 { [0.0f32, free / (n - 1u64).to_f32()] } else { [0.0f32, 0.0f32] },
+        5u8 => if n > 0u64 { [free / nf / 2.0f32, free / nf] } else { [0.0f32, 0.0f32] },
+        6u8 => {
+            let d = (n + 1u64).to_f32()
+            [free / d, free / d]
+        },
+        _ => [0.0f32, 0.0f32],
+    }
+}
+
+/// Cross size placed for `it` inside a line of `line_cross` (stretches when allowed and auto-sized).
+@inline
+pub fn placed_cross(
+    eng: LayoutEngine,
+    it: FlexItem,
+    s: Style,
+    xs: Ext,
+    line_cross: f32,
+    row: bool,
+    align_items: u8,
+    ix: bool,
+    pw: f32,
+    ph: f32,
+) -> f32 {
+    if eng.pinned_size(it.node).is_some() { return it.cross }
+    let stretch_ok = if ix {
+        stretches_x(xs.align_self, s.auto_m, align_items, row)
+    } else {
+        align_items == zrowui_core_tree.ALIGN_STRETCH
+    }
+    if stretch_ok
+        && resolve_len(if row { s.height } else { s.width }, if row { ph } else { pw }).is_none()
+        && effective_ratio(eng, it.node) == 0.0f32
+    {
+        if row {
+            clamp_h(eng, it.node, line_cross - it.margin_cross, ph)
+        } else {
+            clamp_w(eng, it.node, line_cross - it.margin_cross, pw)
+        }
+    } else {
+        it.cross
+    }
+}
+
+/// Main-axis border-box offset of `items[idx]` inside a column line (`start..end`).
+pub fn main_off_of(
+    eng: LayoutEngine,
+    ps: Style,
+    start: u64,
+    end: u64,
+    idx: u64,
+    content_main: f32,
+    line_main: f32,
+    gap: f32,
+    cx: bool,
+    ix: bool,
+    any_auto: u8,
+) -> f32 {
+    let rev = cx && eng.xo(ps).reverse
+    let ms: u8 = if rev { 2u8 } else { 0u8 }
+    let me: u8 = if rev { 0u8 } else { 2u8 }
+    let free_main = std.f32.max(content_main - line_main, 0.0f32)
+    let autos: f32 = 0.0f32
+    if ix && (any_auto & ((1u8 << ms) | (1u8 << me))) != 0u8 {
+        for i in start..end {
+            let a = eng.lays[eng.items[i].node.to_u64()].s.auto_m
+            autos += (((a >> ms) & 1u8) + ((a >> me) & 1u8)).to_f32()
+        }
+    }
+    let jo: [f32; 2] = if !cx { [0.0f32, 0.0f32] } else { justify_offsets(eng.xo(ps).justify, free_main, end - start) }
+    let auto_sz: f32 = 0.0f32
+    if autos > 0.0f32 {
+        jo = [0.0f32, 0.0f32]
+        auto_sz = free_main / autos
+    }
+    let pos = jo[0]
+    for i in start..end {
+        let it = eng.items[i]
+        let s = eng.lays[it.node.to_u64()].s
+        let xs = if ix { eng.xo(s) } else { Ext.default_ext() }
+        let mm: [f32; 4] = if ix && s.ext != 0u32 { xs.m } else { [s.margin; 4] }
+        let start_m = if rev { mm[2] } else { mm[0] }
+        let end_m = if rev { mm[0] } else { mm[2] }
+        if ix {
+            if ((s.auto_m >> ms) & 1u8) != 0u8 { start_m = auto_sz }
+            if ((s.auto_m >> me) & 1u8) != 0u8 { end_m = auto_sz }
+        }
+        if i == idx {
+            let off = pos + start_m
+            return if rev { content_main - off - it.main } else { off }
+        }
+        pos += if !cx { start_m + it.main + end_m } else { start_m + it.main + end_m + gap + jo[1] }
+    }
+    NAN_F32
+}
+
+@inline
+pub fn relative_offset(xi: [Len; 4], pw: f32, ph: f32, flip_x: bool, flip_y: bool) -> [f32; 2] {
+    let dx: f32 = -0.0f32
+    if resolve_len(xi[3], pw) is .Some(v) {
+        dx = if flip_x { -v } else { v }
+    } else if resolve_len(xi[1], pw) is .Some(v) {
+        dx = if flip_x { v } else { -v }
+    }
+    let dy: f32 = -0.0f32
+    if resolve_len(xi[0], ph) is .Some(v) {
+        dy = if flip_y { -v } else { v }
+    } else if resolve_len(xi[2], ph) is .Some(v) {
+        dy = if flip_y { v } else { -v }
+    }
+    [dx, dy]
+}
+
+@inline
+fn flex_inner(it: FlexItem) -> f32 {
+    std.f32.max(it.base - it.pad, 0.0f32)
+}
+
+/// Resolves flexible main sizes of `items[start..end]` to fill `space` (CSS Flexbox 9.7 / Yoga).
+/// Scales initial free space by the sum of unfrozen flex factors when that sum is `< 1.0`.
+@overflow(wrap)
+pub fn resolve_flexible(lays: [LayState], mut items: [FlexItem], start: u64, end: u64, space: f32, growing: bool) {
+    let initial_free = space
+    for i in start..end {
+        let ni = items[i].node.to_u64()
+        let factor = if growing { lays[ni].s.grow } else { lays[ni].s.shrink }
+        let base = items[i].base
+        let hyp = items[i].hyp
+        let frozen = factor == 0.0f32 || (growing && base > hyp) || (!growing && base < hyp)
+        items[i].frozen = frozen
+        items[i].main = hyp
+        if frozen {
+            initial_free -= hyp + items[i].margin_main
+        } else {
+            initial_free -= base + items[i].margin_main
+        }
+    }
+    let n = end - start
+    for _pass in 0u64..n {
+        let free = space
+        let sum: f32 = 0.0f32
+        let flex_factor_sum: f32 = 0.0f32
+        for i in start..end {
+            if items[i].frozen {
+                free -= items[i].main + items[i].margin_main
+            } else {
+                let ni = items[i].node.to_u64()
+                free -= items[i].base + items[i].margin_main
+                if growing {
+                    let g = lays[ni].s.grow
+                    sum += g
+                    flex_factor_sum += g
+                } else {
+                    let sh = lays[ni].s.shrink
+                    sum += sh * flex_inner(items[i])
+                    flex_factor_sum += sh
+                }
+            }
+        }
+        if sum == 0.0f32 { break }
+        if flex_factor_sum < 1.0f32 {
+            let scaled = initial_free * flex_factor_sum
+            if (growing && scaled < free) || (!growing && scaled > free) {
+                free = scaled
+            }
+        }
+        let violation: f32 = 0.0f32
+        for i in start..end {
+            if items[i].frozen { continue }
+            let ni = items[i].node.to_u64()
+            let base = items[i].base
+            let raw = if growing {
+                base + free * lays[ni].s.grow / sum
+            } else {
+                base + free * lays[ni].s.shrink * flex_inner(items[i]) / sum
+            }
+            let clamped = std.f32.max(items[i].min_main, std.f32.min(raw, items[i].max_main))
+            let v = clamped - raw
+            items[i].violation = v
+            violation += v
+            items[i].main = clamped
+        }
+        if violation == 0.0f32 { break }
+        for i in start..end {
+            if !items[i].frozen && ((violation > 0.0f32 && items[i].violation > 0.0f32) || (violation < 0.0f32 && items[i].violation < 0.0f32)) {
+                items[i].frozen = true
+            }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn place_leaf_fast(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    c: u32,
+    w: f32,
+    h: f32,
+) {
+    let ci = c.to_u64()
+    if eng.tracking {
+        if eng.incr && skippable(eng, ctx.tree, c, w, h) {
+            eng.n_skipped += 1u64
+            eng.skips.push(c)
+            return
+        }
+        eng.touched.push(c)
+        eng.n_laid += 1u64
+        if !eng.incr {
+            let dr = ctx.tree.nodes[ci].dirty.raw()
+            if (dr & 0x18u8) != 0x18u8 {
+                ctx.tree.nodes[ci].dirty = zrowui_core_wire.Dirty.from_raw(dr | 0x18u8)
+            }
+        }
+    }
+    if ctx.tree.nodes[ci].cull.raw() != 0u8 && !eng.in_reflow {
+        ctx.tree.nodes[ci].cull = zrowui_core_wire.Cull.none()
+    }
+    eng.lays[ci].w = w
+    eng.lays[ci].h = h
+}
+
+/// Fast Path A (Row-specialized): single-line row flex over plain children with zero `Ext`/measurer/pins/containers.
+@overflow(wrap)
+fn flex_single_line_plain_row<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    m: M,
+    ei: u32,
+    cw: f32,
+    ch: f32,
+    commit: bool,
+) -> Used {
+    let eii = ei.to_u64()
+    let pw = if cw < INF_F32 { cw } else if eng.vp_node == ei { eng.vp[0] } else { -1.0f32 }
+    let ph = if ch < INF_F32 { ch } else if eng.vp_node == ei { eng.vp[1] } else { -1.0f32 }
+    let first = eng.items.len()
+    let line_main: f32 = 0.0f32
+    let any_lazy = false
+    let any_grow = false
+    let any_shrink = false
+    let c = ctx.tree.nodes[eii].first
+    while c != NONE_IDX {
+        let ci = c.to_u64()
+        let cm = eng.lays[ci].s.margin
+        let mm = cm + cm
+        let pad = eng.lays[ci].s.pad_x
+        let is_leaf = ctx.tree.nodes[ci].first == NONE_IDX
+        let base: f32 = 0.0f32
+        let min_main: f32 = 0.0f32
+        let lazy = false
+        if eng.lays[ci].s.width.kind is .Px {
+            base = eng.lays[ci].s.width.v
+            min_main = if is_leaf { pad } else { base }
+            lazy = !is_leaf
+        } else if eng.lays[ci].s.width.kind is .Percent && pw >= 0.0f32 {
+            base = eng.lays[ci].s.width.v / 100.0f32 * pw
+            min_main = if is_leaf { pad } else { base }
+            lazy = !is_leaf
+        } else if is_leaf {
+            base = pad
+            min_main = pad
+        } else if eng.lays[ci].kids_plain {
+            let pw_v = content_width_plain(mut eng, ctx.tree, c)
+            if pw_v >= 0.0f32 {
+                base = pw_v
+                min_main = pw_v
+            } else {
+                base = content_width(mut eng, mut ctx, mut scrolls, m, c, true)
+                if (eng.lays[ci].intr_ok & 2u8) != 0u8 {
+                    min_main = eng.lays[ci].intr[1]
+                } else {
+                    min_main = content_min_width(mut eng, mut ctx, mut scrolls, m, c)
+                }
+            }
+        } else {
+            base = content_width(mut eng, mut ctx, mut scrolls, m, c, true)
+            if (eng.lays[ci].intr_ok & 2u8) != 0u8 {
+                min_main = eng.lays[ci].intr[1]
+            } else {
+                min_main = content_min_width(mut eng, mut ctx, mut scrolls, m, c)
+            }
+        }
+        if eng.lays[ci].s.grow > 0.0f32 { any_grow = true }
+        if eng.lays[ci].s.shrink > 0.0f32 { any_shrink = true }
+        min_main = std.f32.max(min_main, pad)
+        base = std.f32.max(base, pad)
+        if lazy && base < min_main {
+            let cw_min = if eng.lays[ci].kids_plain {
+                let pv = content_width_plain(mut eng, ctx.tree, c)
+                if pv >= 0.0f32 { pv } else { content_min_width(mut eng, mut ctx, mut scrolls, m, c) }
+            } else {
+                content_min_width(mut eng, mut ctx, mut scrolls, m, c)
+            }
+            min_main = std.f32.max(std.f32.min(min_main, cw_min), pad)
+            lazy = false
+        }
+        any_lazy = any_lazy || lazy
+        let hyp = std.f32.max(min_main, base)
+        line_main += hyp + mm
+        eng.items.push(FlexItem {
+            node: c,
+            base: base,
+            hyp: hyp,
+            min_main: min_main,
+            max_main: INF_F32,
+            main: hyp,
+            cross: 0.0f32,
+            grown: 0.0f32,
+            violation: 0.0f32,
+            margin_main: mm,
+            margin_cross: mm,
+            baseline: false,
+            last: false,
+            asc: 0.0f32,
+            pad: pad,
+            frozen: false,
+            lazy_min: lazy,
+            line_start: false,
+        })
+        c = ctx.tree.nodes[ci].next
+    }
+    let end = eng.items.len()
+    let n_items = end - first
+    if n_items > 0u64 && cw < INF_F32 {
+        let growing = line_main < cw
+        if (growing && any_grow) || (!growing && line_main > cw && any_shrink) {
+            if any_lazy && !growing {
+                for i in first..end {
+                    if eng.items[i].lazy_min {
+                        let nd = eng.items[i].node
+                        let ndi = nd.to_u64()
+                        let cmin = if eng.lays[ndi].kids_plain {
+                            let pv = content_width_plain(mut eng, ctx.tree, nd)
+                            if pv >= 0.0f32 { pv } else { content_min_width(mut eng, mut ctx, mut scrolls, m, nd) }
+                        } else {
+                            content_min_width(mut eng, mut ctx, mut scrolls, m, nd)
+                        }
+                        eng.items[i].min_main = std.f32.max(std.f32.min(eng.items[i].min_main, cmin), eng.items[i].pad)
+                        eng.items[i].lazy_min = false
+                    }
+                }
+            }
+            if commit && !growing { eng.lays[eii].compressed = true }
+            resolve_flexible(eng.lays, mut eng.items, first, end, cw, growing)
+            line_main = 0.0f32
+            for i in first..end {
+                line_main += eng.items[i].main + eng.items[i].margin_main
+            }
+        }
+    }
+    let line_cross: f32 = 0.0f32
+    for i in first..end {
+        let node = eng.items[i].node
+        let ni = node.to_u64()
+        let it_main = eng.items[i].main
+        let it_mm = eng.items[i].margin_main
+        let is_leaf = ctx.tree.nodes[ni].first == NONE_IDX
+        let cross: f32 = if eng.lays[ni].s.height.kind is .Px {
+            std.f32.max(eng.lays[ni].s.height.v, eng.lays[ni].s.pad_y)
+        } else if eng.lays[ni].s.height.kind is .Percent && ph >= 0.0f32 {
+            std.f32.max(eng.lays[ni].s.height.v / 100.0f32 * ph, eng.lays[ni].s.pad_y)
+        } else if is_leaf {
+            eng.lays[ni].s.pad_y
+        } else {
+            let py = eng.lays[ni].s.pad_y
+            let nm = eng.lays[ni].nmeasure.to_u64()
+            let cached = false
+            let ch_v: f32 = 0.0f32
+            for mi in 0u64..nm {
+                if eng.lays[ni].measures[mi].avail_w == it_main {
+                    ch_v = eng.lays[ni].measures[mi].h
+                    cached = true
+                    break
+                }
+            }
+            if !cached {
+                let px = eng.lays[ni].s.pad_x
+                let avail_w = std.f32.max(it_main - px, 0.0f32)
+                ch_v = flex_dispatch(mut eng, mut ctx, mut scrolls, m, node, avail_w, INF_F32, false).h + py
+                remember_measure(mut eng, node, it_main, ch_v)
+            }
+            std.f32.max(ch_v, py)
+        }
+        eng.items[i].cross = cross
+        line_cross = std.f32.max(line_cross, cross + it_mm)
+    }
+    if n_items > 0u64 && ch < INF_F32 {
+        line_cross = ch
+    }
+    let used = Used { w: line_main, h: line_cross }
+    if !commit {
+        eng.items.truncate(first)
+        return used
+    }
+    let ox = eng.lays[eii].s.pad_left
+    let oy = eng.lays[eii].s.pad_top
+    let pos: f32 = 0.0f32
+    let trk_reset = eng.tracking && !eng.incr
+    for i in first..end {
+        let node = eng.items[i].node
+        let ni = node.to_u64()
+        let it_main = eng.items[i].main
+        let cm = eng.lays[ni].s.margin
+        let main_off = pos + cm
+        let is_auto_c = (eng.lays[ni].s.height.kind is .Auto) || ((eng.lays[ni].s.height.kind is .Percent) && ph < 0.0f32)
+        let cross: f32 = if is_auto_c {
+            std.f32.max(line_cross - eng.items[i].margin_cross, eng.lays[ni].s.pad_y)
+        } else {
+            eng.items[i].cross
+        }
+        if ctx.tree.nodes[ni].first == NONE_IDX {
+            if trk_reset {
+                eng.touched.push(node)
+                eng.n_laid += 1u64
+                let dr = ctx.tree.nodes[ni].dirty.raw()
+                if (dr & 0x18u8) != 0x18u8 {
+                    ctx.tree.nodes[ni].dirty = zrowui_core_wire.Dirty.from_raw(dr | 0x18u8)
+                }
+                if ctx.tree.nodes[ni].cull.raw() != 0u8 && !eng.in_reflow {
+                    ctx.tree.nodes[ni].cull = zrowui_core_wire.Cull.none()
+                }
+                eng.lays[ni].x = ox + main_off
+                eng.lays[ni].y = oy + cm
+                eng.lays[ni].w = it_main
+                eng.lays[ni].h = cross
+            } else {
+                eng.lays[ni].x = ox + main_off
+                eng.lays[ni].y = oy + cm
+                place_leaf_fast(mut eng, mut ctx, node, it_main, cross)
+            }
+        } else {
+            eng.lays[ni].x = ox + main_off
+            eng.lays[ni].y = oy + cm
+            layout_box_in(mut eng, mut ctx, mut scrolls, m, node, it_main, cross)
+        }
+        pos += cm + it_main + cm
+    }
+    eng.had_abs = false
+    eng.items.truncate(first)
+    used
+}
+
+/// Fast Path A: single-line flex over plain children with default container (`ext == 0 && kids_plain`).
+/// Zero `Ext` checks, zero gap/justify/reverse/auto-margin/aspect-ratio/baseline/abs/band branches.
+@overflow(wrap)
+fn flex_single_line_plain<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    m: M,
+    ei: u32,
+    cw: f32,
+    ch: f32,
+    commit: bool,
+) -> Used {
+    let eii = ei.to_u64()
+    let row = eng.lays[eii].s.row
+    let no_meas = !eng.has_measurer
+    if row && no_meas && !eng.container_used {
+        return flex_single_line_plain_row(mut eng, mut ctx, mut scrolls, m, ei, cw, ch, commit)
+    }
+    let main_size = if row { cw } else { ch }
+    let cross_size = if row { ch } else { cw }
+    let pw = pct_base(eng, ei, cw, 0u64)
+    let ph = pct_base(eng, ei, ch, 1u64)
+    let first = eng.items.len()
+    let line_main: f32 = 0.0f32
+    let any_lazy = false
+    let any_grow = false
+    let any_shrink = false
+    let c = ctx.tree.nodes[eii].first
+    while c != NONE_IDX {
+        let ci = c.to_u64()
+        let cm = eng.lays[ci].s.margin
+        let mm = cm + cm
+        let pad = if row { eng.lays[ci].s.pad_x } else { eng.lays[ci].s.pad_y }
+        let is_leaf = no_meas && ctx.tree.nodes[ci].first == NONE_IDX
+        let base: f32 = 0.0f32
+        let min_main: f32 = 0.0f32
+        let lazy = false
+        if row {
+            if eng.lays[ci].s.width.kind is .Px {
+                base = eng.lays[ci].s.width.v
+                min_main = base
+                lazy = !is_leaf
+                if is_leaf { min_main = pad }
+            } else if resolve_len(eng.lays[ci].s.width, pw) is .Some(v) {
+                base = v
+                min_main = if is_leaf { pad } else { v }
+                lazy = !is_leaf
+            } else if is_leaf {
+                base = pad
+                min_main = pad
+            } else {
+                base = content_width(mut eng, mut ctx, mut scrolls, m, c, true)
+                min_main = base
+                lazy = true
+            }
+        } else {
+            if eng.lays[ci].s.height.kind is .Px {
+                base = eng.lays[ci].s.height.v
+                min_main = if is_leaf { pad } else { base }
+                lazy = !is_leaf
+            } else if resolve_len(eng.lays[ci].s.height, ph) is .Some(v) {
+                base = v
+                min_main = if is_leaf { pad } else { v }
+                lazy = !is_leaf
+            } else if is_leaf {
+                base = pad
+                min_main = pad
+            } else {
+                let cross_w = cross_of(mut eng, mut ctx, mut scrolls, m, c, cw, pw, zrowui_core_tree.ALIGN_STRETCH, false, false)
+                base = content_height(mut eng, mut ctx, mut scrolls, m, c, cross_w)
+                min_main = base
+            }
+        }
+        if eng.lays[ci].s.grow > 0.0f32 { any_grow = true }
+        if eng.lays[ci].s.shrink > 0.0f32 { any_shrink = true }
+        min_main = std.f32.max(min_main, pad)
+        base = std.f32.max(base, pad)
+        if lazy && base < min_main {
+            min_main = content_min_plain(mut eng, mut ctx, mut scrolls, m, c, min_main, pad, row, cw, pw)
+            lazy = false
+        }
+        any_lazy = any_lazy || lazy
+        let hyp = std.f32.max(min_main, std.f32.min(base, INF_F32))
+        line_main += hyp + mm
+        eng.items.push(FlexItem {
+            node: c,
+            base: base,
+            hyp: hyp,
+            min_main: min_main,
+            max_main: INF_F32,
+            main: hyp,
+            cross: 0.0f32,
+            grown: 0.0f32,
+            violation: 0.0f32,
+            margin_main: mm,
+            margin_cross: mm,
+            baseline: false,
+            last: false,
+            asc: 0.0f32,
+            pad: pad,
+            frozen: false,
+            lazy_min: lazy,
+            line_start: false,
+        })
+        c = ctx.tree.nodes[ci].next
+    }
+    let end = eng.items.len()
+    let n_items = end - first
+    let refit = n_items > 0u64 && main_size < INF_F32
+    if refit {
+        let growing = line_main < main_size
+        if (growing && any_grow) || (!growing && line_main > main_size && any_shrink) {
+            if any_lazy && !growing {
+                settle_mins(mut eng, mut ctx, mut scrolls, m, first, end, row, cw, pw, zrowui_core_tree.ALIGN_STRETCH, false, false)
+            }
+            if commit && !growing { eng.lays[eii].compressed = true }
+            resolve_flexible(eng.lays, mut eng.items, first, end, main_size, growing)
+            line_main = 0.0f32
+            for i in first..end {
+                line_main += eng.items[i].main + eng.items[i].margin_main
+            }
+        }
+    }
+    let line_cross: f32 = 0.0f32
+    for i in first..end {
+        let node = eng.items[i].node
+        let ni = node.to_u64()
+        let it_main = eng.items[i].main
+        let it_mm = eng.items[i].margin_main
+        let is_leaf = no_meas && ctx.tree.nodes[ni].first == NONE_IDX
+        let cross: f32 = if row {
+            if is_leaf {
+                let h_val: f32 = if eng.lays[ni].s.height.kind is .Px {
+                    eng.lays[ni].s.height.v
+                } else if eng.lays[ni].s.height.kind is .Percent && ph >= 0.0f32 {
+                    eng.lays[ni].s.height.v / 100.0f32 * ph
+                } else {
+                    eng.lays[ni].s.pad_y
+                }
+                std.f32.max(h_val, eng.lays[ni].s.pad_y)
+            } else {
+                height_at(mut eng, mut ctx, mut scrolls, m, node, it_main, ph)
+            }
+        } else if eng.lays[ni].s.width.kind is .Px {
+            std.f32.max(eng.lays[ni].s.width.v, eng.lays[ni].s.pad_x)
+        } else if eng.lays[ni].s.width.kind is .Percent && pw >= 0.0f32 {
+            std.f32.max(eng.lays[ni].s.width.v / 100.0f32 * pw, eng.lays[ni].s.pad_x)
+        } else if cw < INF_F32 {
+            std.f32.max(cw - it_mm, eng.lays[ni].s.pad_x)
+        } else if is_leaf {
+            eng.lays[ni].s.pad_x
+        } else {
+            fit_width(mut eng, mut ctx, mut scrolls, m, node, cw - it_mm, pw)
+        }
+        eng.items[i].cross = cross
+        line_cross = std.f32.max(line_cross, cross + it_mm)
+    }
+    if n_items > 0u64 && cross_size < INF_F32 {
+        line_cross = cross_size
+    }
+    let used = if row { Used { w: line_main, h: line_cross } } else { Used { w: line_cross, h: line_main } }
+    if !commit {
+        eng.items.truncate(first)
+        return used
+    }
+    let ox = eng.lays[eii].s.pad_left
+    let oy = eng.lays[eii].s.pad_top
+    let pos: f32 = 0.0f32
+    for i in first..end {
+        let node = eng.items[i].node
+        let ni = node.to_u64()
+        let it_main = eng.items[i].main
+        let it_cross = eng.items[i].cross
+        let cm = eng.lays[ni].s.margin
+        let main_off = pos + cm
+        let is_auto_c = if row {
+            (eng.lays[ni].s.height.kind is .Auto) || ((eng.lays[ni].s.height.kind is .Percent) && ph < 0.0f32)
+        } else {
+            (eng.lays[ni].s.width.kind is .Auto) || ((eng.lays[ni].s.width.kind is .Percent) && pw < 0.0f32)
+        }
+        let cross: f32 = if is_auto_c {
+            let pad_c = if row { eng.lays[ni].s.pad_y } else { eng.lays[ni].s.pad_x }
+            std.f32.max(line_cross - eng.items[i].margin_cross, pad_c)
+        } else {
+            it_cross
+        }
+        let is_leaf = no_meas && ctx.tree.nodes[ni].first == NONE_IDX
+        if row {
+            eng.lays[ni].x = ox + main_off
+            eng.lays[ni].y = oy + cm
+            if is_leaf {
+                place_leaf_fast(mut eng, mut ctx, node, it_main, cross)
+            } else {
+                layout_box_in(mut eng, mut ctx, mut scrolls, m, node, it_main, cross)
+            }
+        } else {
+            eng.lays[ni].x = ox + cm
+            eng.lays[ni].y = oy + main_off
+            if is_leaf {
+                place_leaf_fast(mut eng, mut ctx, node, cross, it_main)
+            } else {
+                layout_box_in(mut eng, mut ctx, mut scrolls, m, node, cross, it_main)
+            }
+        }
+        pos += cm + it_main + cm
+    }
+    eng.had_abs = false
+    eng.items.truncate(first)
+    used
+}
+
+/// Fast Path B: container with `gap`/`justify`/`align_items` over plain children (`kids_plain`, `!wrap`, `!reverse`).
+/// Zero per-child `Ext` checks, zero auto-margin/aspect-ratio/baseline/abs/band/reverse branches.
+@overflow(wrap)
+fn flex_single_line_container<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    m: M,
+    ei: u32,
+    cw: f32,
+    ch: f32,
+    commit: bool,
+) -> Used {
+    let eii = ei.to_u64()
+    let es_ext = eng.lays[eii].s.ext.to_u64()
+    let row = eng.lays[eii].s.row
+    let main_size = if row { cw } else { ch }
+    let cross_size = if row { ch } else { cw }
+    let pw = pct_base(eng, ei, cw, 0u64)
+    let ph = pct_base(eng, ei, ch, 1u64)
+    let gap = gap_px(if row { eng.exts[es_ext].gap_column } else { eng.exts[es_ext].gap_row }, if row { pw } else { ph })
+    let align_items = eng.exts[es_ext].align_items
+    let justify = eng.exts[es_ext].justify
+    let first = eng.items.len()
+    let line_main: f32 = 0.0f32
+    let no_meas = !eng.has_measurer
+    let any_lazy = false
+    let any_grow = false
+    let any_shrink = false
+    let c = ctx.tree.nodes[eii].first
+    while c != NONE_IDX {
+        let ci = c.to_u64()
+        let cm = eng.lays[ci].s.margin
+        let mm = cm + cm
+        let pad = if row { eng.lays[ci].s.pad_x } else { eng.lays[ci].s.pad_y }
+        let is_leaf = no_meas && ctx.tree.nodes[ci].first == NONE_IDX
+        let base: f32 = 0.0f32
+        let min_main: f32 = 0.0f32
+        let lazy = false
+        if row {
+            if eng.lays[ci].s.width.kind is .Px {
+                base = eng.lays[ci].s.width.v
+                min_main = if is_leaf { pad } else { base }
+                lazy = !is_leaf
+            } else if resolve_len(eng.lays[ci].s.width, pw) is .Some(v) {
+                base = v
+                min_main = if is_leaf { pad } else { v }
+                lazy = !is_leaf
+            } else if is_leaf {
+                base = pad
+                min_main = pad
+            } else {
+                base = content_width(mut eng, mut ctx, mut scrolls, m, c, true)
+                min_main = base
+                lazy = true
+            }
+        } else {
+            if eng.lays[ci].s.height.kind is .Px {
+                base = eng.lays[ci].s.height.v
+                min_main = if is_leaf { pad } else { base }
+                lazy = !is_leaf
+            } else if resolve_len(eng.lays[ci].s.height, ph) is .Some(v) {
+                base = v
+                min_main = if is_leaf { pad } else { v }
+                lazy = !is_leaf
+            } else if is_leaf {
+                base = pad
+                min_main = pad
+            } else {
+                let cross_w = cross_of(mut eng, mut ctx, mut scrolls, m, c, cw, pw, align_items, false, false)
+                base = content_height(mut eng, mut ctx, mut scrolls, m, c, cross_w)
+                min_main = base
+            }
+        }
+        if eng.lays[ci].s.grow > 0.0f32 { any_grow = true }
+        if eng.lays[ci].s.shrink > 0.0f32 { any_shrink = true }
+        min_main = std.f32.max(min_main, pad)
+        base = std.f32.max(base, pad)
+        if lazy && base < min_main {
+            min_main = content_min_plain(mut eng, mut ctx, mut scrolls, m, c, min_main, pad, row, cw, pw)
+            lazy = false
+        }
+        any_lazy = any_lazy || lazy
+        let hyp = std.f32.max(min_main, std.f32.min(base, INF_F32))
+        if eng.items.len() > first { line_main += gap }
+        line_main += hyp + mm
+        eng.items.push(FlexItem {
+            node: c,
+            base: base,
+            hyp: hyp,
+            min_main: min_main,
+            max_main: INF_F32,
+            main: hyp,
+            cross: 0.0f32,
+            grown: 0.0f32,
+            violation: 0.0f32,
+            margin_main: mm,
+            margin_cross: mm,
+            baseline: false,
+            last: false,
+            asc: 0.0f32,
+            pad: pad,
+            frozen: false,
+            lazy_min: lazy,
+            line_start: false,
+        })
+        c = ctx.tree.nodes[ci].next
+    }
+    let end = eng.items.len()
+    let n_items = end - first
+    let refit = n_items > 0u64 && main_size < INF_F32
+    let gaps: f32 = if n_items == 0u64 { 0.0f32 } else { gap * (n_items - 1u64).to_f32() }
+    if refit {
+        let growing = line_main - gaps < main_size - gaps
+        if (growing && any_grow) || (!growing && line_main > main_size && any_shrink) {
+            if any_lazy && line_main > main_size {
+                settle_mins(mut eng, mut ctx, mut scrolls, m, first, end, row, cw, pw, align_items, false, false)
+            }
+            if commit && !growing { eng.lays[eii].compressed = true }
+            resolve_flexible(eng.lays, mut eng.items, first, end, main_size - gaps, growing)
+            line_main = gaps
+            for i in first..end {
+                line_main += eng.items[i].main + eng.items[i].margin_main
+            }
+        }
+    }
+    let stretches = align_items == zrowui_core_tree.ALIGN_STRETCH
+    let line_cross: f32 = 0.0f32
+    for i in first..end {
+        let node = eng.items[i].node
+        let ni = node.to_u64()
+        let it_main = eng.items[i].main
+        let it_mm = eng.items[i].margin_main
+        let is_leaf = no_meas && ctx.tree.nodes[ni].first == NONE_IDX
+        let cross: f32 = if row {
+            if is_leaf {
+                let hv: f32 = if eng.lays[ni].s.height.kind is .Px {
+                    eng.lays[ni].s.height.v
+                } else if eng.lays[ni].s.height.kind is .Percent && ph >= 0.0f32 {
+                    eng.lays[ni].s.height.v / 100.0f32 * ph
+                } else {
+                    eng.lays[ni].s.pad_y
+                }
+                std.f32.max(hv, eng.lays[ni].s.pad_y)
+            } else {
+                height_at(mut eng, mut ctx, mut scrolls, m, node, it_main, ph)
+            }
+        } else if eng.lays[ni].s.width.kind is .Px {
+            std.f32.max(eng.lays[ni].s.width.v, eng.lays[ni].s.pad_x)
+        } else if eng.lays[ni].s.width.kind is .Percent && pw >= 0.0f32 {
+            std.f32.max(eng.lays[ni].s.width.v / 100.0f32 * pw, eng.lays[ni].s.pad_x)
+        } else if cw < INF_F32 && stretches {
+            std.f32.max(cw - it_mm, eng.lays[ni].s.pad_x)
+        } else if is_leaf {
+            eng.lays[ni].s.pad_x
+        } else {
+            fit_width(mut eng, mut ctx, mut scrolls, m, node, cw - it_mm, pw)
+        }
+        eng.items[i].cross = cross
+        line_cross = std.f32.max(line_cross, cross + it_mm)
+    }
+    if n_items > 0u64 && cross_size < INF_F32 {
+        line_cross = cross_size
+    }
+    let used = if row { Used { w: line_main, h: line_cross } } else { Used { w: line_cross, h: line_main } }
+    if !commit {
+        eng.items.truncate(first)
+        return used
+    }
+    let ox = content_x(eng, eng.lays[eii].s)
+    let oy = content_y(eng, eng.lays[eii].s)
+    let content_main = if main_size < INF_F32 { main_size } else { line_main }
+    let free_main = std.f32.max(content_main - line_main, 0.0f32)
+    let jo = justify_offsets(justify, free_main, n_items)
+    let pos = jo[0]
+    let between = jo[1]
+    for i in first..end {
+        let node = eng.items[i].node
+        let ni = node.to_u64()
+        let it_main = eng.items[i].main
+        let it_cross = eng.items[i].cross
+        let it_mc = eng.items[i].margin_cross
+        let cm = eng.lays[ni].s.margin
+        let main_off = pos + cm
+        let free_c = line_cross - it_cross - it_mc
+        let cross_off: f32 = if align_items == zrowui_core_tree.ALIGN_CENTER {
+            free_c / 2.0f32
+        } else if align_items == zrowui_core_tree.ALIGN_END {
+            free_c
+        } else {
+            0.0f32
+        }
+        cross_off += cm
+        let is_auto_c = if row {
+            (eng.lays[ni].s.height.kind is .Auto) || ((eng.lays[ni].s.height.kind is .Percent) && ph < 0.0f32)
+        } else {
+            (eng.lays[ni].s.width.kind is .Auto) || ((eng.lays[ni].s.width.kind is .Percent) && pw < 0.0f32)
+        }
+        let cross: f32 = if stretches && is_auto_c {
+            let pad_c = if row { eng.lays[ni].s.pad_y } else { eng.lays[ni].s.pad_x }
+            std.f32.max(line_cross - it_mc, pad_c)
+        } else {
+            it_cross
+        }
+        let is_leaf = no_meas && ctx.tree.nodes[ni].first == NONE_IDX
+        if row {
+            eng.lays[ni].x = ox + main_off
+            eng.lays[ni].y = oy + cross_off
+            if is_leaf {
+                place_leaf_fast(mut eng, mut ctx, node, it_main, cross)
+            } else {
+                layout_box_in(mut eng, mut ctx, mut scrolls, m, node, it_main, cross)
+            }
+        } else {
+            eng.lays[ni].x = ox + cross_off
+            eng.lays[ni].y = oy + main_off
+            if is_leaf {
+                place_leaf_fast(mut eng, mut ctx, node, cross, it_main)
+            } else {
+                layout_box_in(mut eng, mut ctx, mut scrolls, m, node, cross, it_main)
+            }
+        }
+        pos += cm + it_main + cm + gap + between
+    }
+    eng.had_abs = false
+    eng.items.truncate(first)
+    used
+}
+
+@inline
+fn content_min_plain<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    m: M,
+    c: u32,
+    upper: f32,
+    pad: f32,
+    row: bool,
+    cw: f32,
+    pw: f32,
+) -> f32 {
+    let content = if row {
+        content_min_width(mut eng, mut ctx, mut scrolls, m, c)
+    } else {
+        let cross_w = cross_of(mut eng, mut ctx, mut scrolls, m, c, cw, pw, zrowui_core_tree.ALIGN_STRETCH, false, false)
+        clamp_h(eng, c, content_height(mut eng, mut ctx, mut scrolls, m, c, cross_w), INF_F32)
+    }
+    std.f32.max(std.f32.min(upper, content), pad)
+}
+
+/// Fast path for a single-child container holding one plain auto-sized child (no margin/padding/grow).
+/// Avoids `eng.items` vector work and redundant intrinsic width/height re-measurement passes.
+@overflow(wrap)
+fn flex_single_plain_child<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    m: M,
+    ei: u32,
+    c: u32,
+    cw: f32,
+    ch: f32,
+    commit: bool,
+    cx: bool,
+) -> Used {
+    let eii = ei.to_u64()
+    let ci = c.to_u64()
+    let row = eng.lays[eii].s.row
+    let align_items = if cx { eng.exts[eng.lays[eii].s.ext.to_u64()].align_items } else { zrowui_core_tree.ALIGN_STRETCH }
+    let justify = if cx { eng.exts[eng.lays[eii].s.ext.to_u64()].justify } else { 0u8 }
+    let stretches = align_items == zrowui_core_tree.ALIGN_STRETCH
+    let main_size = if row { cw } else { ch }
+    let cross_size = if row { ch } else { cw }
+
+    // Two-level fused fast path: single non-stretching parent -> plain single-child wrapper -> plain non-wrapping text leaf.
+    // Collapses 18+ layout/measure calls into 1 measure + direct placement of wrapper and leaf.
+    if commit
+        && !stretches
+        && !eng.in_reflow
+        && !eng.any_rtl
+        && eng.has_measurer
+        && eng.lays[ci].kids_plain
+        && ctx.tree.nodes[ci].text_slot == NONE_IDX
+        && ctx.tree.nodes[ci].cull.raw() == 0u8
+    {
+        let g = ctx.tree.nodes[ci].first
+        if g != NONE_IDX {
+            let gi = g.to_u64()
+            if ctx.tree.nodes[gi].next == NONE_IDX
+                && ctx.tree.nodes[gi].first == NONE_IDX
+                && ctx.tree.nodes[gi].cull.raw() == 0u8
+            {
+                let gs = eng.lays[gi].s
+                let cext = eng.lays[ci].s.ext
+                let c_plain_box = cext == 0u32 || (
+                    !eng.exts[cext.to_u64()].stack
+                    && !eng.exts[cext.to_u64()].grid
+                    && eng.exts[cext.to_u64()].wrap == zrowui_core_tree.WRAP_NONE
+                    && !eng.exts[cext.to_u64()].reverse
+                    && eng.exts[cext.to_u64()].scroll == 0u8
+                    && eng.exts[cext.to_u64()].border[0] == 0.0f32
+                    && eng.exts[cext.to_u64()].border[1] == 0.0f32
+                    && eng.exts[cext.to_u64()].border[2] == 0.0f32
+                    && eng.exts[cext.to_u64()].border[3] == 0.0f32
+                )
+                if c_plain_box
+                    && gs.ext == 0u32
+                    && gs.auto_m == 0u8
+                    && (gs.width.kind is .Auto)
+                    && (gs.height.kind is .Auto)
+                    && gs.margin == 0.0f32
+                    && gs.pad_x == 0.0f32
+                    && gs.pad_y == 0.0f32
+                    && gs.grow == 0.0f32
+                {
+                    if node_text_bytes(ctx.tree, g) is .Some(t) {
+                        if !t.is_empty() {
+                            eng.n_measures += 1u64
+                            let sz = LeafMeasurer.measure(m, g, t, INF_F32)
+                            let child_w = sz[0]
+                            let child_h = sz[1]
+                            if child_w <= cw {
+                                eng.lays[gi].intr[0] = child_w
+                                eng.lays[gi].intr_ok = eng.lays[gi].intr_ok | 1u8
+                                eng.lays[ci].intr[0] = child_w
+                                eng.lays[ci].intr_ok = eng.lays[ci].intr_ok | 1u8
+                                remember_measure(mut eng, g, child_w, child_h)
+                                remember_measure(mut eng, c, child_w, child_h)
+                                let line_main = if row { child_w } else { child_h }
+                                let line_cross = if cross_size < INF_F32 { cross_size } else if row { child_h } else { child_w }
+                                let used = if row { Used { w: line_main, h: line_cross } } else { Used { w: line_cross, h: line_main } }
+                                let ox = content_x(eng, eng.lays[eii].s)
+                                let oy = content_y(eng, eng.lays[eii].s)
+                                let content_main = if main_size < INF_F32 { main_size } else { line_main }
+                                let free_main = std.f32.max(content_main - line_main, 0.0f32)
+                                let main_off = justify_offsets(justify, free_main, 1u64)[0]
+                                let child_cross = if row { child_h } else { child_w }
+                                let free_c = line_cross - child_cross
+                                let cross_off: f32 = if align_items == zrowui_core_tree.ALIGN_CENTER {
+                                    free_c / 2.0f32
+                                } else if align_items == zrowui_core_tree.ALIGN_END {
+                                    free_c
+                                } else {
+                                    0.0f32
+                                }
+                                if row {
+                                    eng.lays[ci].x = ox + main_off
+                                    eng.lays[ci].y = oy + cross_off
+                                } else {
+                                    eng.lays[ci].x = ox + cross_off
+                                    eng.lays[ci].y = oy + main_off
+                                }
+                                let skip_c = eng.tracking && eng.incr && skippable(eng, ctx.tree, c, child_w, child_h)
+                                if skip_c {
+                                    eng.n_skipped += 1u64
+                                    eng.skips.push(c)
+                                } else {
+                                    if eng.tracking {
+                                        eng.touched.push(c)
+                                        eng.n_laid += 1u64
+                                        if !eng.incr {
+                                            let dr = ctx.tree.nodes[ci].dirty.raw()
+                                            if (dr & 0x18u8) != 0x18u8 {
+                                                ctx.tree.nodes[ci].dirty = zrowui_core_wire.Dirty.from_raw(dr | 0x18u8)
+                                            }
+                                        }
+                                    }
+                                    eng.lays[ci].w = child_w
+                                    eng.lays[ci].h = child_h
+                                    eng.lays[ci].compressed = false
+                                    eng.lays[gi].x = 0.0f32
+                                    eng.lays[gi].y = 0.0f32
+                                    let skip_g = eng.tracking && eng.incr && skippable(eng, ctx.tree, g, child_w, child_h)
+                                    if skip_g {
+                                        eng.n_skipped += 1u64
+                                        eng.skips.push(g)
+                                    } else {
+                                        if eng.tracking {
+                                            eng.touched.push(g)
+                                            eng.n_laid += 1u64
+                                            if !eng.incr {
+                                                let dr = ctx.tree.nodes[gi].dirty.raw()
+                                                if (dr & 0x18u8) != 0x18u8 {
+                                                    ctx.tree.nodes[gi].dirty = zrowui_core_wire.Dirty.from_raw(dr | 0x18u8)
+                                                }
+                                            }
+                                        }
+                                        eng.lays[gi].w = child_w
+                                        eng.lays[gi].h = child_h
+                                        set_ink(mut eng, g, sz)
+                                    }
+                                }
+                                eng.had_abs = false
+                                return used
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let child_w: f32 = 0.0f32
+    let child_h: f32 = 0.0f32
+    if row {
+        let base_w = content_width(mut eng, mut ctx, mut scrolls, m, c, true)
+        if cw < INF_F32 && base_w > cw && eng.lays[ci].s.shrink > 0.0f32 {
+            let min_w = content_min_width(mut eng, mut ctx, mut scrolls, m, c)
+            child_w = std.f32.max(min_w, cw)
+            if commit { eng.lays[eii].compressed = true }
+        } else {
+            child_w = base_w
+        }
+        child_h = content_height(mut eng, mut ctx, mut scrolls, m, c, child_w)
+    } else {
+        child_w = if cw < INF_F32 && stretches {
+            cw
+        } else {
+            let mx = content_width(mut eng, mut ctx, mut scrolls, m, c, true)
+            if cw >= INF_F32 || mx <= cw {
+                mx
+            } else {
+                let mn = content_width(mut eng, mut ctx, mut scrolls, m, c, false)
+                std.f32.min(mx, std.f32.max(mn, cw))
+            }
+        }
+        child_h = content_height(mut eng, mut ctx, mut scrolls, m, c, child_w)
+        if commit && ch < INF_F32 && child_h > ch && eng.lays[ci].s.shrink > 0.0f32 {
+            eng.lays[eii].compressed = true
+        }
+    }
+    let line_main = if row { child_w } else { child_h }
+    let line_cross = if cross_size < INF_F32 { cross_size } else if row { child_h } else { child_w }
+    let used = if row { Used { w: line_main, h: line_cross } } else { Used { w: line_cross, h: line_main } }
+    if !commit {
+        return used
+    }
+    let ox = content_x(eng, eng.lays[eii].s)
+    let oy = content_y(eng, eng.lays[eii].s)
+    let content_main = if main_size < INF_F32 { main_size } else { line_main }
+    let free_main = std.f32.max(content_main - line_main, 0.0f32)
+    let main_off = justify_offsets(justify, free_main, 1u64)[0]
+    let child_cross = if row { child_h } else { child_w }
+    let free_c = line_cross - child_cross
+    let cross_off: f32 = if align_items == zrowui_core_tree.ALIGN_CENTER {
+        free_c / 2.0f32
+    } else if align_items == zrowui_core_tree.ALIGN_END {
+        free_c
+    } else {
+        0.0f32
+    }
+    let placed_cross = if stretches { line_cross } else { child_cross }
+    if row {
+        eng.lays[ci].x = ox + main_off
+        eng.lays[ci].y = oy + cross_off
+        layout_box_in(mut eng, mut ctx, mut scrolls, m, c, child_w, placed_cross)
+    } else {
+        eng.lays[ci].x = ox + cross_off
+        eng.lays[ci].y = oy + main_off
+        layout_box_in(mut eng, mut ctx, mut scrolls, m, c, placed_cross, child_h)
+    }
+    eng.had_abs = false
+    used
+}
+
+/// Dispatches container `ei` to stack, grid, flex-wrap, fast plain/container single-line, or general single-line flex.
+pub fn flex_dispatch<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    m: M,
+    ei: u32,
+    cw: f32,
+    ch: f32,
+    commit: bool,
+) -> Used {
+    let eii = ei.to_u64()
+    if commit { eng.lays[eii].compressed = false }
+    let ext = eng.lays[eii].s.ext
+    let cx = ext != 0u32
+    let ix = !eng.lays[eii].kids_plain
+    let want_probe = eng.probe_want
+    eng.probe_want = false
+    if cx {
+        let exi = ext.to_u64()
+        if eng.exts[exi].stack {
+            eng.probe_want = want_probe
+            return flex_stack_pass(mut eng, mut ctx, mut scrolls, m, ei, cw, ch, commit, ix)
+        }
+        if eng.exts[exi].grid {
+            eng.probe_want = want_probe
+            return grid_t(mut eng, mut ctx, mut scrolls, m, ei, cw, ch, commit)
+        }
+        if eng.exts[exi].wrap != zrowui_core_tree.WRAP_NONE {
+            eng.probe_want = want_probe
+            return flex_wrap_pass(mut eng, mut ctx, mut scrolls, m, ei, cw, ch, commit, ix)
+        }
+        if !ix && !eng.exts[exi].reverse && !eng.use_pins && !eng.any_baseline && !eng.has_band && !want_probe {
+            let c0 = ctx.tree.nodes[eii].first
+            if c0 != NONE_IDX && ctx.tree.nodes[c0.to_u64()].next == NONE_IDX && !eng.container_used {
+                let cs = eng.lays[c0.to_u64()].s
+                if cs.auto_m == 0u8 && (cs.width.kind is .Auto) && (cs.height.kind is .Auto) && cs.margin == 0.0f32 && cs.pad_x == 0.0f32 && cs.pad_y == 0.0f32 && cs.grow == 0.0f32 {
+                    return flex_single_plain_child(mut eng, mut ctx, mut scrolls, m, ei, c0, cw, ch, commit, true)
+                }
+            }
+            return flex_single_line_container(mut eng, mut ctx, mut scrolls, m, ei, cw, ch, commit)
+        }
+    } else if !ix && !eng.use_pins && !eng.any_baseline && !eng.has_band && !want_probe {
+        let c0 = ctx.tree.nodes[eii].first
+        if c0 != NONE_IDX && ctx.tree.nodes[c0.to_u64()].next == NONE_IDX && !eng.container_used {
+            let cs = eng.lays[c0.to_u64()].s
+            if cs.auto_m == 0u8 && (cs.width.kind is .Auto) && (cs.height.kind is .Auto) && cs.margin == 0.0f32 && cs.pad_x == 0.0f32 && cs.pad_y == 0.0f32 && cs.grow == 0.0f32 {
+                return flex_single_plain_child(mut eng, mut ctx, mut scrolls, m, ei, c0, cw, ch, commit, false)
+            }
+        }
+        return flex_single_line_plain(mut eng, mut ctx, mut scrolls, m, ei, cw, ch, commit)
+    }
+    flex_single_line(mut eng, mut ctx, mut scrolls, m, ei, cw, ch, commit, cx, ix, want_probe)
+}
+
+/// General single-line flex solver (handles all `Ext` properties, baselines, pins, reverse, auto margins, bands).
+@overflow(wrap)
+pub fn flex_single_line<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    m: M,
+    ei: u32,
+    cw: f32,
+    ch: f32,
+    commit: bool,
+    cx: bool,
+    ix: bool,
+    want_probe: bool,
+) -> Used {
+    let eii = ei.to_u64()
+    let es_ext = eng.lays[eii].s.ext.to_u64()
+    let row = eng.lays[eii].s.row
+    let main_size = if row { cw } else { ch }
+    let pw = pct_base(eng, ei, cw, 0u64)
+    let ph = pct_base(eng, ei, ch, 1u64)
+    let cross_size = if row { ch } else { cw }
+    let gap: f32 = if !cx {
+        0.0f32
+    } else {
+        gap_px(if row { eng.exts[es_ext].gap_column } else { eng.exts[es_ext].gap_row }, if row { pw } else { ph })
+    }
+    let align_items = if !cx { zrowui_core_tree.ALIGN_STRETCH } else { eng.exts[es_ext].align_items }
+    let first = eng.items.len()
+    let col = collect_items(mut eng, mut ctx, mut scrolls, m, ei, cw, ch, commit, cx, ix, false)
+    let end = eng.items.len()
+    let n_items = end - first
+    let line_main = col.line_main
+    let refit = n_items > 0u64 && main_size < INF_F32
+    let gaps: f32 = if !cx || n_items == 0u64 { 0.0f32 } else { gap * (n_items - 1u64).to_f32() }
+    if refit {
+        if col.any_lazy && line_main > main_size {
+            settle_mins(mut eng, mut ctx, mut scrolls, m, first, end, row, cw, pw, align_items, ix, false)
+        }
+        let growing = line_main - gaps < main_size - gaps
+        if commit && !growing && line_main > main_size { eng.lays[eii].compressed = true }
+        resolve_flexible(eng.lays, mut eng.items, first, end, main_size - gaps, growing)
+        line_main = gaps
+    }
+
+    let line_cross: f32 = 0.0f32
+    let base_asc: f32 = 0.0f32
+    let base_desc: f32 = 0.0f32
+    let last_asc: f32 = 0.0f32
+    let last_desc: f32 = 0.0f32
+    let use_pins = eng.use_pins
+    let any_bl = eng.any_baseline
+    for i in first..end {
+        let node = eng.items[i].node
+        let ni = node.to_u64()
+        let cext = eng.lays[ni].s.ext
+        let ar: f32 = if ix && cext != 0u32 { effective_ratio(eng, node) } else { 0.0f32 }
+        let it_main = eng.items[i].main
+        let it_mc = eng.items[i].margin_cross
+        let cross: f32 = if use_pins && eng.pinned_size(node) is .Some(pin) {
+            if row { pin[1] } else { pin[0] }
+        } else if ar > 0.0f32 {
+            ratio_cross(eng, node, ar, it_main, row, cw, ch, pw, ph, it_mc, align_items)
+        } else if row {
+            height_at(mut eng, mut ctx, mut scrolls, m, node, it_main, ph)
+        } else if resolve_len(eng.lays[ni].s.width, pw) is .Some(v) {
+            clamp_w(eng, node, v, pw)
+        } else if cw < INF_F32 && stretches_in(eng, eng.lays[ni].s, align_items, false, ix) {
+            clamp_w(eng, node, cw - it_mc, pw)
+        } else {
+            fit_width(mut eng, mut ctx, mut scrolls, m, node, cw - it_mc, pw)
+        }
+        eng.items[i].cross = cross
+        if any_bl && eng.items[i].baseline {
+            let is_last = eng.items[i].last
+            let asc = baseline_asc(mut eng, mut ctx, mut scrolls, m, node, it_main, cross, is_last)
+            eng.items[i].asc = asc
+            if is_last {
+                last_asc = std.f32.max(last_asc, asc)
+                last_desc = std.f32.max(last_desc, cross + it_mc - asc)
+            } else {
+                base_asc = std.f32.max(base_asc, asc)
+                base_desc = std.f32.max(base_desc, cross + it_mc - asc)
+            }
+        } else {
+            line_cross = std.f32.max(line_cross, cross + it_mc)
+        }
+        if refit {
+            line_main += it_main + eng.items[i].margin_main
+        }
+    }
+    line_cross = std.f32.max(line_cross, std.f32.max(base_asc + base_desc, last_asc + last_desc))
+    if n_items > 0u64 && cross_size < INF_F32 {
+        line_cross = cross_size
+    }
+    if want_probe {
+        let cm = if main_size < INF_F32 { main_size } else { line_main }
+        eng.probe_base = if row {
+            flex_first_baseline(mut eng, mut ctx, mut scrolls, m, first, end, base_asc, line_cross, ix, align_items)
+        } else {
+            column_baseline(mut eng, mut ctx, mut scrolls, m, eng.lays[eii].s, first, end, false, cm, line_main, gap, cx, ix, col.any_auto, line_cross, pw, ph, align_items)
+        }
+        eng.probe_last = if row {
+            flex_last_baseline(mut eng, mut ctx, mut scrolls, m, first, end, last_desc, line_cross, ix, align_items)
+        } else {
+            column_baseline(mut eng, mut ctx, mut scrolls, m, eng.lays[eii].s, first, end, true, cm, line_main, gap, cx, ix, col.any_auto, line_cross, pw, ph, align_items)
+        }
+    }
+    let used = if row { Used { w: line_main, h: line_cross } } else { Used { w: line_cross, h: line_main } }
+    if !commit {
+        items_shrink(mut eng, first)
+        return used
+    }
+
+    let ox = content_x(eng, eng.lays[eii].s)
+    let oy = content_y(eng, eng.lays[eii].s)
+    let content_main = if main_size < INF_F32 { main_size } else { line_main }
+    let rev = cx && eng.exts[es_ext].reverse
+    let ms: u8 = if row { if rev { 1u8 } else { 3u8 } } else { if rev { 2u8 } else { 0u8 } }
+    let me: u8 = if row { if rev { 3u8 } else { 1u8 } } else { if rev { 0u8 } else { 2u8 } }
+    let cs: u8 = if row { 0u8 } else { 3u8 }
+    let ce: u8 = if row { 2u8 } else { 1u8 }
+    let free_main = std.f32.max(content_main - line_main, 0.0f32)
+    let autos: f32 = 0.0f32
+    if ix && (col.any_auto & ((1u8 << ms) | (1u8 << me))) != 0u8 {
+        for i in first..end {
+            let a = eng.lays[eng.items[i].node.to_u64()].s.auto_m
+            autos += (((a >> ms) & 1u8) + ((a >> me) & 1u8)).to_f32()
+        }
+    }
+    let jo: [f32; 2] = if !cx { [0.0f32, 0.0f32] } else { justify_offsets(eng.exts[es_ext].justify, free_main, n_items) }
+    let auto_sz: f32 = 0.0f32
+    if autos > 0.0f32 {
+        jo = [0.0f32, 0.0f32]
+        auto_sz = free_main / autos
+    }
+    let pos = jo[0]
+    let between = jo[1]
+    for i in first..end {
+        let it = eng.items[i]
+        let ni = it.node.to_u64()
+        let s = eng.lays[ni].s
+        let has_x = ix && s.ext != 0u32
+        let cei = s.ext.to_u64()
+        let mm: [f32; 4] = if has_x { eng.exts[cei].m } else { [s.margin; 4] }
+        let start_m = if row { mm[3] } else { mm[0] }
+        let end_m = if row { mm[1] } else { mm[2] }
+        if rev {
+            let tmp = start_m
+            start_m = end_m
+            end_m = tmp
+        }
+        let auto_s = ((s.auto_m >> cs) & 1u8) != 0u8
+        let auto_e = ((s.auto_m >> ce) & 1u8) != 0u8
+        if ix {
+            if ((s.auto_m >> ms) & 1u8) != 0u8 { start_m = auto_sz }
+            if ((s.auto_m >> me) & 1u8) != 0u8 { end_m = auto_sz }
+        }
+        let main_off = pos + start_m
+        if rev { main_off = content_main - main_off - it.main }
+        let cross_off: f32 = 0.0f32
+        if cx || ix {
+            let free = line_cross - it.cross - it.margin_cross
+            if auto_s && auto_e {
+                cross_off = std.f32.max(free, 0.0f32) / 2.0f32
+            } else if auto_s {
+                cross_off = std.f32.max(free, 0.0f32)
+            } else if !auto_e {
+                let sa = if has_x { eng.exts[cei].align_self } else { zrowui_core_tree.ALIGN_AUTO_SENTINEL }
+                let a = if sa != zrowui_core_tree.ALIGN_AUTO_SENTINEL { sa } else { align_items }
+                if a == zrowui_core_tree.ALIGN_CENTER {
+                    cross_off = free / 2.0f32
+                } else if a == zrowui_core_tree.ALIGN_END {
+                    cross_off = free
+                }
+            }
+        }
+        if it.baseline {
+            cross_off = if it.last { line_cross - last_desc - it.asc } else { base_asc - it.asc }
+        }
+        cross_off += if row { mm[0] } else { mm[3] }
+        let xs_align = if has_x { eng.exts[cei].align_self } else { zrowui_core_tree.ALIGN_AUTO_SENTINEL }
+        let xs_ratio = if has_x { effective_ratio(eng, it.node) } else { 0.0f32 }
+        let cross: f32 = if use_pins && eng.pinned_size(it.node).is_some() {
+            it.cross
+        } else {
+            let stretch_ok = if ix {
+                stretches_x(xs_align, s.auto_m, align_items, row)
+            } else {
+                align_items == zrowui_core_tree.ALIGN_STRETCH
+            }
+            if stretch_ok
+                && resolve_len(if row { s.height } else { s.width }, if row { ph } else { pw }).is_none()
+                && xs_ratio == 0.0f32
+            {
+                if row { clamp_h(eng, it.node, line_cross - it.margin_cross, ph) }
+                else { clamp_w(eng, it.node, line_cross - it.margin_cross, pw) }
+            } else {
+                it.cross
+            }
+        }
+        let moved = has_x && eng.exts[cei].inset_set
+        if row {
+            eng.lays[ni].x = ox + main_off
+            eng.lays[ni].y = oy + cross_off
+            if moved {
+                layout_box(mut eng, mut ctx, mut scrolls, m, it.node, it.main, cross)
+            } else {
+                place_item(mut eng, mut ctx, mut scrolls, m, it.node, it.main, cross)
+            }
+        } else {
+            eng.lays[ni].x = ox + cross_off
+            eng.lays[ni].y = oy + main_off
+            if moved {
+                layout_box(mut eng, mut ctx, mut scrolls, m, it.node, cross, it.main)
+            } else {
+                place_item(mut eng, mut ctx, mut scrolls, m, it.node, cross, it.main)
+            }
+        }
+        if moved {
+            let d = relative_offset(eng.exts[cei].inset, pw, ph, rev && row, rev && !row)
+            eng.lays[ni].x += d[0]
+            eng.lays[ni].y += d[1]
+        }
+        pos += if !cx { start_m + it.main + end_m } else { start_m + it.main + end_m + gap + between }
+    }
+    eng.had_abs = ix && col.saw_abs
+    items_shrink(mut eng, first)
+    used
+}
+
+// ---- Box placement, viewport culling, scrollers, absolute children, mirroring -------------
+
+pub fn place_blank_text<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    m: M,
+    c: u32,
+    parent: u32,
+) {
+    let ps = eng.lays[parent.to_u64()].s
+    eng.lays[c.to_u64()].x = content_x(eng, ps)
+    eng.lays[c.to_u64()].y = content_y(eng, ps)
+    layout_box(mut eng, mut ctx, mut scrolls, m, c, 0.0f32, 0.0f32)
+}
+
+pub fn layout_box<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    m: M,
+    i: u32,
+    w: f32,
+    h: f32,
+) {
+    if eng.has_band {
+        let saved_b = eng.band
+        eng.has_band = false
+        layout_box_in(mut eng, mut ctx, mut scrolls, m, i, w, h)
+        eng.has_band = true
+        eng.band = saved_b
+        return
+    }
+    layout_box_in(mut eng, mut ctx, mut scrolls, m, i, w, h)
+}
+
+fn layout_box_in<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    m: M,
+    i: u32,
+    w: f32,
+    h: f32,
+) {
+    let ii = i.to_u64()
+    if eng.tracking {
+        if eng.incr && skippable(eng, ctx.tree, i, w, h) {
+            eng.n_skipped += 1u64
+            eng.skips.push(i)
+            return
+        }
+        eng.touched.push(i)
+        eng.n_laid += 1u64
+        if !eng.incr {
+            let dr = ctx.tree.nodes[ii].dirty.raw()
+            if (dr & 0x18u8) != 0x18u8 {
+                ctx.tree.nodes[ii].dirty = zrowui_core_wire.Dirty.from_raw(dr | 0x18u8)
+            }
+        }
+    }
+    if eng.in_reflow && (eng.displayed.closing[ii] || reflow_keeps(eng, ctx.tree, i, w, h)) { return }
+    if ctx.tree.nodes[ii].cull.raw() != 0u8 {
+        if ctx.tree.nodes[ii].cull.has(.Deferred) {
+            refresh_kids_plain(mut eng, ctx.tree, i)
+            mark_stale(mut ctx.tree, i)
+        }
+        // A reflow gives the boxes back: what the layout had put off is still to be laid out.
+        if !eng.in_reflow { ctx.tree.nodes[ii].cull = zrowui_core_wire.Cull.none() }
+    }
+    layout_own(mut eng, mut ctx, mut scrolls, m, i, w, h)
+}
+
+fn layout_own<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    m: M,
+    i: u32,
+    w: f32,
+    h: f32,
+) {
+    let ii = i.to_u64()
+    eng.lays[ii].w = w
+    eng.lays[ii].h = h
+    if eng.depth >= MAX_DEPTH {
+        eng.fail_with(.Limit)
+        return
+    }
+    eng.depth += 1u32
+    let ext = eng.lays[ii].s.ext
+    if eng.has_scrolls && ext != 0u32 && eng.exts[ext.to_u64()].scroll != 0u8 {
+        layout_scroller(mut eng, mut ctx, mut scrolls, m, i, w, h)
+        eng.depth -= 1u32
+        return
+    }
+    if ctx.tree.nodes[ii].first == NONE_IDX {
+        if eng.has_measurer {
+            measure_ink(mut eng, ctx.tree, m, i, w)
+        }
+        eng.depth -= 1u32
+        return
+    }
+    if eng.has_measurer && ctx.tree.nodes[ii].text_slot != NONE_IDX {
+        measure_ink(mut eng, ctx.tree, m, i, w)
+    }
+    let px = eng.lays[ii].s.pad_x
+    let py = eng.lays[ii].s.pad_y
+    let _ = flex_dispatch(mut eng, mut ctx, mut scrolls, m, i, std.f32.max(w - px, 0.0f32), std.f32.max(h - py, 0.0f32), true)
+    if eng.had_abs {
+        layout_absolute(mut eng, mut ctx, mut scrolls, m, i)
+    }
+    if eng.any_rtl && rtl_box(eng, eng.lays[ii].s) {
+        mirror_children(mut eng, ctx.tree, scrolls, i)
+    }
+    eng.depth -= 1u32
+}
+
+@inline
+fn place_item<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    m: M,
+    c: u32,
+    w: f32,
+    h: f32,
+) {
+    if !eng.has_band {
+        layout_box_in(mut eng, mut ctx, mut scrolls, m, c, w, h)
+        return
+    }
+    place_item_banded(mut eng, mut ctx, mut scrolls, m, c, w, h)
+}
+
+@cold
+fn place_item_banded<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    m: M,
+    c: u32,
+    w: f32,
+    h: f32,
+) {
+    let b = eng.band
+    let ci = c.to_u64()
+    let l = eng.lays[ci]
+    let x = l.x
+    let y = l.y
+    let outside = x + w < b[0] || x > b[2] || y + h < b[1] || y > b[3]
+    if eng.in_reflow && outside && !eng.displayed.open[ci] && contained(eng, ctx.tree, scrolls, c) {
+        eng.lays[ci].w = w
+        eng.lays[ci].h = h
+        // Another pass may ask for it nearer to the view.
+        eng.displayed.open_up(ctx.tree, c)
+        return
+    }
+    if outside && !eng.in_reflow && !ctx.tree.nodes[ci].cull.has(.Keep) && !(eng.incr && skippable(eng, ctx.tree, c, w, h)) && contained(eng, ctx.tree, scrolls, c) {
+        let again = ctx.tree.nodes[ci].cull.has(.Deferred) && l.w == w && l.h == h
+        eng.lays[ci].w = w
+        eng.lays[ci].h = h
+        if !ctx.tree.nodes[ci].cull.has(.Deferred) {
+            mark_stale(mut ctx.tree, c)
+        }
+        ctx.tree.nodes[ci].cull.set(.Deferred, true)
+        eng.n_deferred += 1u64
+        let p = ctx.tree.nodes[ci].parent
+        while p != eng.vp_node && p != NONE_IDX && !ctx.tree.nodes[p.to_u64()].cull.has(.Holds) {
+            ctx.tree.nodes[p.to_u64()].cull.set(.Holds, true)
+            p = ctx.tree.nodes[p.to_u64()].parent
+        }
+        if eng.band_scroll_slot != NONE_IDX && eng.band_scroll_slot.to_u64() < scrolls.len() {
+            let si = eng.band_scroll_slot.to_u64()
+            let o = eng.band_org
+            scrolls[si].culled = true
+            let r = scrolls[si].cull_reach
+            if x + w < b[0] {
+                r[0] = std.f32.max(r[0], o[0] + x + w)
+            } else if x > b[2] {
+                r[2] = std.f32.min(r[2], o[0] + x)
+            } else if y + h < b[1] {
+                r[1] = std.f32.max(r[1], o[1] + y + h)
+            } else {
+                r[3] = std.f32.min(r[3], o[1] + y)
+            }
+            scrolls[si].cull_reach = r
+        }
+        if again {
+            if eng.tracking { eng.skips.push(c) }
+        } else if eng.tracking {
+            eng.touched.push(c)
+            if !eng.incr {
+                let dr = ctx.tree.nodes[ci].dirty.raw()
+                if (dr & 0x18u8) != 0x18u8 {
+                    ctx.tree.nodes[ci].dirty = zrowui_core_wire.Dirty.from_raw(dr | 0x18u8)
+                }
+            }
+        }
+        return
+    }
+    let saved_org = eng.band_org
+    eng.band = [b[0] - x, b[1] - y, b[2] - x, b[3] - y]
+    eng.band_org = [saved_org[0] + x, saved_org[1] + y]
+    layout_box_in(mut eng, mut ctx, mut scrolls, m, c, w, h)
+    eng.has_band = true
+    eng.band = b
+    eng.band_org = saved_org
+}
+
+fn mark_stale(mut tree: zrowui_core_tree.Tree, c: u32) {
+    let d = tree.nodes[c.to_u64()].first
+    while d != NONE_IDX {
+        let di = d.to_u64()
+        tree.nodes[di].cull.set(.Stale, true)
+        if tree.nodes[di].first != NONE_IDX {
+            d = tree.nodes[di].first
+            continue
+        }
+        let u = d
+        while u != c && tree.nodes[u.to_u64()].next == NONE_IDX {
+            u = tree.nodes[u.to_u64()].parent
+        }
+        if u == c { break }
+        d = tree.nodes[u.to_u64()].next
+    }
+}
+
+fn refresh_kids_plain(mut eng: LayoutEngine, tree: zrowui_core_tree.Tree, root: u32) {
+    let d = root
+    while true {
+        let di = d.to_u64()
+        if tree.nodes[di].first != NONE_IDX {
+            recompute_kids_plain(mut eng, tree, d)
+            d = tree.nodes[di].first
+            continue
+        }
+        let u = d
+        while u != root && tree.nodes[u.to_u64()].next == NONE_IDX {
+            u = tree.nodes[u.to_u64()].parent
+        }
+        if u == root { return }
+        d = tree.nodes[u.to_u64()].next
+    }
+}
+
+fn is_virtual_node(eng: LayoutEngine, scrolls: [zrowui_core_ax.ScrollState], idx: u32) -> bool {
+    let i = idx.to_u64()
+    if i >= eng.lays.len() || !eng.lays[i].scroll || i >= eng.scroll_slot_of.len() { return false }
+    let slot = eng.scroll_slot_of[i]
+    if slot == NONE_IDX || slot.to_u64() >= scrolls.len() { return false }
+    scrolls[slot.to_u64()].virtual_rows()
+}
+
+fn contained(eng: LayoutEngine, tree: zrowui_core_tree.Tree, scrolls: [zrowui_core_ax.ScrollState], c: u32) -> bool {
+    if tree.nodes[c.to_u64()].sticky_kid || is_virtual_node(eng, scrolls, c) { return false }
+    let d = tree.nodes[c.to_u64()].first
+    while d != NONE_IDX {
+        let di = d.to_u64()
+        if tree.nodes[di].sticky_kid || is_virtual_node(eng, scrolls, d) || leaves_box_node(tree, d) {
+            return false
+        }
+        if tree.nodes[di].first != NONE_IDX {
+            d = tree.nodes[di].first
+            continue
+        }
+        let u = d
+        while u != c && tree.nodes[u.to_u64()].next == NONE_IDX {
+            u = tree.nodes[u.to_u64()].parent
+        }
+        if u == c { break }
+        d = tree.nodes[u.to_u64()].next
+    }
+    true
+}
+
+@inline
+fn skippable(eng: LayoutEngine, tree: zrowui_core_tree.Tree, i: u32, w: f32, h: f32) -> bool {
+    let ii = i.to_u64()
+    if eng.lays[ii].w != w || eng.lays[ii].h != h || tree.nodes[ii].kind == zrowui_core_wire.NODE_KIND_WINDOW { return false }
+    if tree.nodes[ii].cull.has(.Deferred) || tree.nodes[ii].cull.has(.Stale) || tree.nodes[ii].cull.has(.Holds) { return false }
+    if tree.nodes[ii].dirty.has_flag(.Measure) || tree.nodes[ii].dirty.has_flag(.Geometry) || tree.nodes[ii].dirty.has_flag(.Desc) || !tree.nodes[ii].gfx.has(.Laid) {
+        return false
+    }
+    if eng.has_measurer && tree.nodes[ii].first == NONE_IDX && tree.nodes[ii].text_slot != NONE_IDX {
+        if ii >= eng.ink.len() || !std.f32.is_finite(eng.ink[ii][0]) || !std.f32.is_finite(eng.ink[ii][1]) {
+            return false
+        }
+    }
+    let ext = eng.lays[ii].s.ext
+    if eng.has_scrolls && ext != 0u32 {
+        let exi = ext.to_u64()
+        if (eng.exts[exi].scroll & zrowui_core_tree.SCROLL_AXIS_Y.to_u8()) != 0u8 && !eng.exts[exi].virt && !(eng.lays[ii].s.height.kind is .Px) {
+            return false
+        }
+    }
+    true
+}
+
+fn height_definite<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    m: M,
+    i: u32,
+    w: f32,
+    h: f32,
+) -> bool {
+    let p = ctx.tree.nodes[i.to_u64()].parent
+    if p == NONE_IDX { return true }
+    let ps = eng.lays[p.to_u64()].s
+    let parent_y = eng.has_scrolls && ps.ext != 0u32 && (eng.xo(ps).scroll & zrowui_core_tree.SCROLL_AXIS_Y.to_u8()) != 0u8
+    let cb = if parent_y { INF_F32 } else { std.f32.max(eng.lays[p.to_u64()].h - ps.pad_y, 0.0f32) }
+    if resolve_len(eng.lays[i.to_u64()].s.height, known_size(cb)).is_some() { return true }
+    let nat = clamp_h(eng, i, natural_height(mut eng, mut ctx, mut scrolls, m, i, w, cb), cb)
+    h != nat
+}
+
+@cold
+fn layout_scroller<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    m: M,
+    i: u32,
+    w: f32,
+    h: f32,
+) {
+    let ii = i.to_u64()
+    let l = eng.lays[ii]
+    let x = eng.xo(l.s)
+    let ss_slot_u = eng.scroll_slot_of[ii]
+    if ss_slot_u == NONE_IDX || ss_slot_u.to_u64() >= scrolls.len() {
+        return
+    }
+    let si = ss_slot_u.to_u64()
+    scrolls[si].view_w = w
+    scrolls[si].view_h = h
+    if scrolls[si].area {
+        measure_ink(mut eng, ctx.tree, m, i, w)
+        return
+    }
+    scrolls[si].laid = true
+    if x.virt {
+        if eng.in_reflow {
+            reflow_virtual_rows(mut eng, mut ctx, mut scrolls, m, i, w, h, si)
+        } else {
+            layout_virtual(mut eng, mut ctx, mut scrolls, m, i, w, h, si)
+        }
+        if rtl_box(eng, eng.lays[ii].s) {
+            mirror_children(mut eng, ctx.tree, scrolls, i)
+        }
+        return
+    }
+    let cw = std.f32.max(w - l.s.pad_x, 0.0f32)
+    let ch = std.f32.max(h - l.s.pad_y, 0.0f32)
+    let lw = content_avail_w(eng, i, cw)
+    let scrolls_y = (x.scroll & zrowui_core_tree.SCROLL_AXIS_Y.to_u8()) != 0u8
+    let lh = if scrolls_y { INF_F32 } else { ch }
+    let def_y = !scrolls_y || height_definite(mut eng, mut ctx, mut scrolls, m, i, w, h)
+    let saved_vp_node = eng.vp_node
+    let saved_vp = eng.vp
+    let saved_has_band = eng.has_band
+    let saved_band = eng.band
+    let saved_band_slot = eng.band_scroll_slot
+    let saved_band_org = eng.band_org
+    eng.vp_node = i
+    eng.vp = scroll_viewport(cw, ch, def_y)
+    eng.has_band = false
+    eng.band_scroll_slot = NONE_IDX
+    scrolls[si].culled = false
+    if eng.culls && (eng.tracking || eng.in_reflow) {
+        let sx = (x.scroll & zrowui_core_tree.SCROLL_AXIS_X.to_u8()) != 0u8 && !rtl_box(eng, eng.lays[ii].s)
+        let sy = scrolls_y
+        if sx || sy {
+            let ox = scrolls[si].motion.x.to_f32()
+            let oy = scrolls[si].motion.y.to_f32()
+            eng.has_band = true
+            eng.band = [
+                if sx { ox - BAND_VIEWS * w } else { NEG_INF_F32 },
+                if sy { oy - BAND_VIEWS * h } else { NEG_INF_F32 },
+                if sx { ox + (1.0f32 + BAND_VIEWS) * w } else { INF_F32 },
+                if sy { oy + (1.0f32 + BAND_VIEWS) * h } else { INF_F32 },
+            ]
+            eng.band_scroll_slot = ss_slot_u
+            eng.band_org = [0.0f32, 0.0f32]
+            scrolls[si].cull_reach = [NEG_INF_F32, NEG_INF_F32, INF_F32, INF_F32]
+        }
+    }
+    let used = flex_dispatch(mut eng, mut ctx, mut scrolls, m, i, lw, lh, true)
+    eng.vp_node = saved_vp_node
+    eng.vp = saved_vp
+    eng.has_band = saved_has_band
+    eng.band = saved_band
+    eng.band_scroll_slot = saved_band_slot
+    eng.band_org = saved_band_org
+    scrolls[si].content_w = std.f32.max(used.w, cw).to_f64() + l.s.pad_x.to_f64()
+    scrolls[si].content_h = std.f32.max(used.h, ch).to_f64() + l.s.pad_y.to_f64()
+    scrolls[si].occupied_w = used.w.to_f64() + l.s.pad_x.to_f64()
+    scrolls[si].occupied_h = used.h.to_f64() + l.s.pad_y.to_f64()
+    scrolls[si].base_y = 0.0f64
+    if eng.had_abs {
+        layout_absolute(mut eng, mut ctx, mut scrolls, m, i)
+    }
+    if rtl_box(eng, eng.lays[ii].s) {
+        mirror_children(mut eng, ctx.tree, scrolls, i)
+    }
+}
+
+pub fn relayout<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    m: M,
+    c: u32,
+    w: f32,
+    h: f32,
+) {
+    if eng.pinned_size(c) is .Some(pin) {
+        layout_box(mut eng, mut ctx, mut scrolls, m, c, pin[0], pin[1])
+        return
+    }
+    layout_box(mut eng, mut ctx, mut scrolls, m, c, w, h)
+}
+
+pub fn relayout_width<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    m: M,
+    c: u32,
+    w: f32,
+) {
+    if eng.pinned_size(c) is .Some(pin) {
+        layout_box(mut eng, mut ctx, mut scrolls, m, c, pin[0], pin[1])
+        return
+    }
+    let parent = ctx.tree.nodes[c.to_u64()].parent
+    let pb = border_of(eng, eng.lays[parent.to_u64()].s)
+    let ph = (eng.lays[parent.to_u64()].h - pb[0]) - pb[2]
+    let s = eng.lays[c.to_u64()].s
+    let xi = eng.xo(s).inset
+    let fixed = resolve_len(s.height, ph).is_some() || (resolve_len(xi[0], ph).is_some() && resolve_len(xi[2], ph).is_some())
+    let r = ratio_of(eng, c)
+    let h = if fixed {
+        eng.lays[c.to_u64()].h
+    } else if r > 0.0f32 {
+        clamp_h(eng, c, w / r, ph)
+    } else {
+        height_at(mut eng, mut ctx, mut scrolls, m, c, w, ph)
+    }
+    layout_box(mut eng, mut ctx, mut scrolls, m, c, w, h)
+}
+
+fn justify_static(j: u8, reverse: bool) -> u8 {
+    match j {
+        1u8 | 5u8 | 6u8 => 2u8, // center
+        2u8 => if reverse { 0u8 } else { 1u8 },
+        _ => if reverse { 1u8 } else { 0u8 },
+    }
+}
+
+fn align_static(a: u8, wrap_reverse: bool) -> u8 {
+    if a == zrowui_core_tree.ALIGN_CENTER { return 2u8 }
+    let is_end = a == zrowui_core_tree.ALIGN_END
+    if wrap_reverse {
+        if is_end { 0u8 } else { 1u8 }
+    } else {
+        if is_end { 1u8 } else { 0u8 }
+    }
+}
+
+fn static_pos(mode: u8, box_sz: f32, size: f32, m_near: f32, m_far: f32) -> f32 {
+    if mode == 1u8 {
+        box_sz - size - m_far
+    } else if mode == 2u8 {
+        (box_sz - (size + m_near + m_far)) / 2.0f32 + m_near
+    } else {
+        m_near
+    }
+}
+
+@cold
+pub fn layout_absolute<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    m: M,
+    e: u32,
+) {
+    let ei = e.to_u64()
+    let es = eng.lays[ei].s
+    let ex = eng.xo(es)
+    let eb = border_of(eng, es)
+    let pw = (eng.lays[ei].w - eb[1]) - eb[3]
+    let ph = (eng.lays[ei].h - eb[0]) - eb[2]
+    let main_mode: u8 = if ex.virt { 0u8 } else { justify_static(ex.justify, ex.reverse) }
+    let c = ctx.tree.nodes[ei].first
+    while c != NONE_IDX {
+        let ci = c.to_u64()
+        if !eng.lays[ci].s.abs || ctx.tree.nodes[ci].out_of_flow() {
+            c = ctx.tree.nodes[ci].next
+            continue
+        }
+        let s = eng.lays[ci].s
+        let xs = eng.xo(s)
+        if !xs.absolute {
+            c = ctx.tree.nodes[ci].next
+            continue
+        }
+        let xi = xs.inset
+        let mxs = margin_x(eng, s, false)
+        let mys = margin_y(eng, s, false)
+        let top = resolve_len(xi[0], ph)
+        let right = resolve_len(xi[1], pw)
+        let bottom = resolve_len(xi[2], ph)
+        let left = resolve_len(xi[3], pw)
+        let wd: Option<f32> = match resolve_len(s.width, pw) {
+            .Some(v) => .Some(v),
+            .None => match (left, right) {
+                (.Some(lv), .Some(rv)) => .Some(clamp_w(eng, c, pw - lv - rv - mxs, pw)),
+                _ => .None,
+            },
+        }
+        let hd: Option<f32> = match resolve_len(s.height, ph) {
+            .Some(v) => .Some(v),
+            .None => match (top, bottom) {
+                (.Some(tv), .Some(bv)) => .Some(clamp_h(eng, c, ph - tv - bv - mys, ph)),
+                _ => .None,
+            },
+        }
+        let r = ratio_of(eng, c)
+        let w: f32 = 0.0f32
+        let h: f32 = 0.0f32
+        if eng.pinned_size(c) is .Some(pin) {
+            w = pin[0]
+            h = pin[1]
+        } else if r > 0.0f32 && (wd.is_none() != hd.is_none()) {
+            if wd is .Some(v) {
+                w = clamp_w(eng, c, v, pw)
+                h = clamp_h(eng, c, v / r, ph)
+            } else {
+                let hv = hd ?? 0.0f32
+                h = clamp_h(eng, c, hv, ph)
+                w = clamp_w(eng, c, hv * r, pw)
+            }
+        } else {
+            w = match wd {
+                .Some(v) => clamp_w(eng, c, v, pw),
+                .None => fit_width(mut eng, mut ctx, mut scrolls, m, c, pw - mxs, pw),
+            }
+            h = match hd {
+                .Some(v) => clamp_h(eng, c, v, ph),
+                .None => height_at(mut eng, mut ctx, mut scrolls, m, c, w, ph),
+            }
+        }
+        let auto_l = (s.auto_m & 0b1000u8) != 0u8
+        let auto_r = (s.auto_m & 0b0010u8) != 0u8
+        let auto_t = (s.auto_m & 0b0001u8) != 0u8
+        let auto_b = (s.auto_m & 0b0100u8) != 0u8
+        let x = (left ?? 0.0f32) + mside(eng, s, 3u64)
+        if left.is_none() && right.is_none() {
+            let mode = if es.row {
+                main_mode
+            } else if ex.virt {
+                0u8
+            } else {
+                let al = if xs.align_self != zrowui_core_tree.ALIGN_AUTO_SENTINEL { xs.align_self } else { ex.align_items }
+                align_static(al, ex.wrap == zrowui_core_tree.WRAP_REVERSE)
+            }
+            x = static_pos(mode, pw, w, mside(eng, s, 3u64), mside(eng, s, 1u64))
+        } else if left.is_none() && right is .Some(rv) {
+            x = pw - rv - w - mside(eng, s, 1u64)
+        } else if left is .Some(lv) {
+            if right is .Some(rv) {
+                let free = pw - lv - rv - w - mxs
+                if auto_l && auto_r { x += std.f32.max(free, 0.0f32) / 2.0f32 } else if auto_l { x += std.f32.max(free, 0.0f32) }
+            }
+        }
+        let y = (top ?? 0.0f32) + mside(eng, s, 0u64)
+        if top.is_none() && bottom.is_none() {
+            let mode = if !es.row {
+                main_mode
+            } else if ex.virt {
+                0u8
+            } else {
+                let al = if xs.align_self != zrowui_core_tree.ALIGN_AUTO_SENTINEL { xs.align_self } else { ex.align_items }
+                align_static(al, ex.wrap == zrowui_core_tree.WRAP_REVERSE)
+            }
+            y = static_pos(mode, ph, h, mside(eng, s, 0u64), mside(eng, s, 2u64))
+        } else if top.is_none() && bottom is .Some(bv) {
+            y = ph - bv - h - mside(eng, s, 2u64)
+        } else if top is .Some(tv) {
+            if bottom is .Some(bv) {
+                let free = ph - tv - bv - h - mys
+                if auto_t && auto_b { y += std.f32.max(free, 0.0f32) / 2.0f32 } else if auto_t { y += std.f32.max(free, 0.0f32) }
+            }
+        }
+        eng.lays[ci].x = (if rtl_box(eng, es) { eb[1] } else { eb[3] }) + x
+        eng.lays[ci].y = eb[0] + y
+        layout_box(mut eng, mut ctx, mut scrolls, m, c, w, h)
+        c = ctx.tree.nodes[ci].next
+    }
+}
+
+/// Mirrors child `x` positions inside an RTL container (`x' = W - x - w`).
+@cold
+pub fn mirror_children(mut eng: LayoutEngine, tree: zrowui_core_tree.Tree, scrolls: [zrowui_core_ax.ScrollState], i: u32) {
+    let ii = i.to_u64()
+    let l = eng.lays[ii]
+    let box_w = l.w
+    let content_w = box_w
+    if eng.has_scrolls && l.scroll && (eng.xo(l.s).scroll & zrowui_core_tree.SCROLL_AXIS_X.to_u8()) != 0u8 {
+        if ii < eng.scroll_slot_of.len() {
+            let slot = eng.scroll_slot_of[ii]
+            if slot != NONE_IDX && slot.to_u64() < scrolls.len() {
+                content_w = std.f32.max(scrolls[slot.to_u64()].content_w.to_f32(), box_w)
+            }
+        }
+    }
+    let c = tree.nodes[ii].first
+    while c != NONE_IDX {
+        let ci = c.to_u64()
+        if !tree.nodes[ci].out_of_flow() {
+            let cl = eng.lays[ci]
+            let w = if cl.s.abs && !cl.s.content { box_w } else { content_w }
+            eng.lays[ci].x = w - cl.x - cl.w
+        }
+        c = tree.nodes[ci].next
+    }
+}

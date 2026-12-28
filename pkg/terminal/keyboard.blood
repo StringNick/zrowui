@@ -1,0 +1,304 @@
+// Key press/release handling, keybind dispatch, IME routing, focus reports, and clear-screen helper.
+namespace zrowui_terminal
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum KeyRoute {
+    Done,
+    Forward,
+    Ime,
+}
+
+fn identity_of_key(bytes: [u8]) -> Option<str> {
+    if bytes.len() == 0u64 || bytes.len() > MAX_KEY_BYTES.to_u64() {
+        return .None
+    }
+    if bytes.len() == 1u64 && bytes[0] >= 0x41u8 && bytes[0] <= 0x5au8 {
+        let lower: [u8; 1] = [bytes[0] + 0x20u8]
+        return .Some(std.text.from_utf8_lossy(lower))
+    }
+    let s = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => { return .None }
+    }
+    .Some(s)
+}
+
+fn find_keybind(entry: TerminalEntry, ev: zrowui_ext.KeyEvent) -> Option<u64> {
+    let mods = ev.modifiers & KEYBIND_MODS_ALL
+    if identity_of_key(ev.key.view_of()) is .Some(name) {
+        if entry.keybinds.find_index(mods, name) is .Some(idx) {
+            return .Some(idx)
+        }
+    }
+    let .Some(mapped) = key_mapping(ev.code) else {
+        return .None
+    }
+    if mapped.unshifted == 0u32 {
+        return .None
+    }
+    let pos_name = std.text.from_scalar(mapped.unshifted)
+    entry.keybinds.find_index(mods, pos_name)
+}
+
+fn first_printable_codepoint(bytes: [u8]) -> Option<u32> {
+    if bytes.len() == 0u64 {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => { return .None }
+    }
+    let cp = std.text.decode_char(s, 0u64).c
+    if is_text_codepoint(cp) { .Some(cp) } else { .None }
+}
+
+fn single_codepoint(bytes: [u8]) -> Option<u32> {
+    if bytes.len() == 0u64 {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => { return .None }
+    }
+    let d = std.text.decode_char(s, 0u64)
+    if d.len == s.len() { .Some(d.c) } else { .None }
+}
+
+pub fn erase_scrollback(mut entry: TerminalEntry) -> bool {
+    if entry.vt.is_alt_screen() {
+        return false
+    }
+    let cur = entry.vt.term.cursor()
+    let seq = if cur.row > 0u64 {
+        "\x1b[3J\x1b[H\x1b[${cur.row}M\x1b[1;${cur.col + 1u64}H"
+    } else {
+        "\x1b[3J"
+    }
+    entry.feed_str(seq)
+    true
+}
+
+fn can_send_text_performable(entry: TerminalEntry) -> bool {
+    !entry.vt.is_alt_screen() && entry.vt.kitty_flags() == 0u8
+}
+
+fn emit_keybind_event(mut entry: TerminalEntry, b_idx: u64) {
+    let kb = entry.keybinds.items[b_idx]
+    let hdr = [0u8; 8]
+    zrowui_ext.write_u32_le(mut hdr, 0u64, KeybindAction.to_u32(kb.action))
+    zrowui_ext.write_u32_le(mut hdr, 4u64, kb.mods)
+    entry.accept_two(.Keybind, 0u32, hdr, std.bytes.of_str(kb.key).view_of())
+}
+
+fn send_raw_key_bytes(mut v: View, mut entry: TerminalEntry, mut pool: PtyPool, data: [u8], reset: bool, now_ns: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    if reset {
+        reset_for_send(mut entry)
+    }
+    let ok = try {
+        entry.send_input_bytes(mut pool, data)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !ok {
+        entry.count_input_dropped()
+        return false
+    }
+    v.restart_blink(now_ns)
+    true
+}
+
+fn encode_and_send_key(
+    mut v: View,
+    mut entry: TerminalEntry,
+    mut pool: PtyPool,
+    mapped: KeyMapping,
+    action: vt.KeyAction,
+    mods: u32,
+    now_ns: u64,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    let opt_alt: vt.OptionAsAlt = if entry.option_as_alt { .Both } else { .None }
+    let bytes = entry.vt.encode_key_bytes(vt.KeyEvent {
+        key: mapped.key,
+        mods: key_mods_from_ui(mods),
+        action: action,
+    }, opt_alt)
+    if bytes.len() == 0u64 {
+        return true
+    }
+    send_raw_key_bytes(mut v, mut entry, mut pool, bytes.view_of(), action != .Release, now_ns)
+}
+
+fn apply_bound_action(
+    mut v: View,
+    mut entry: TerminalEntry,
+    mut pool: PtyPool,
+    b_idx: u64,
+    now_ns: u64,
+) -> Option<KeyRoute> needs { pty.PtySys, std.os.Libc } {
+    let kb_emit = entry.keybinds.items[b_idx].emit
+    let kb_action = entry.keybinds.items[b_idx].action
+    let kb_perf = entry.keybinds.items[b_idx].performable
+    if kb_emit {
+        emit_keybind_event(mut entry, b_idx)
+        return .Some(.Done)
+    }
+    match kb_action {
+        .Ignore => .Some(.Done),
+        .ClearScreen => {
+            if erase_scrollback(mut entry) {
+                v.repaint = true
+                .Some(.Done)
+            } else if kb_perf {
+                .None
+            } else {
+                .Some(.Done)
+            }
+        }
+        .ZoomIn => {
+            v.zoom_by(1i32)
+            .Some(.Done)
+        }
+        .ZoomOut => {
+            v.zoom_by(-1i32)
+            .Some(.Done)
+        }
+        .ZoomReset => {
+            v.zoom_reset()
+            .Some(.Done)
+        }
+        .Copy => {
+            // Host clipboard copy is performed by the caller; never clear selection without copying.
+            let has_sel = entry.vt.has_selection()
+            if has_sel {
+                .Some(.Done)
+            } else if kb_perf {
+                .None
+            } else {
+                .Some(.Done)
+            }
+        }
+        .Paste => {
+            // Host clipboard text is provided by caller in integrated UI mode.
+            if kb_perf { .None } else { .Some(.Done) }
+        }
+        .SelectAll => {
+            let _ = select_all_view(mut v, mut entry)
+            .Some(.Done)
+        }
+        .ScrollPageUp => if scroll_action_view(mut v, mut entry, .PageUp) || !kb_perf { .Some(.Done) } else { .None },
+        .ScrollPageDown => if scroll_action_view(mut v, mut entry, .PageDown) || !kb_perf { .Some(.Done) } else { .None },
+        .ScrollToTop => if scroll_action_view(mut v, mut entry, .ToTop) || !kb_perf { .Some(.Done) } else { .None },
+        .ScrollToBottom => if scroll_action_view(mut v, mut entry, .ToBottom) || !kb_perf { .Some(.Done) } else { .None },
+        .ScrollPrevPrompt => if scroll_action_view(mut v, mut entry, .PrevPrompt) || !kb_perf { .Some(.Done) } else { .None },
+        .ScrollNextPrompt => if scroll_action_view(mut v, mut entry, .NextPrompt) || !kb_perf { .Some(.Done) } else { .None },
+        .SendText => {
+            if kb_perf && !can_send_text_performable(entry) {
+                return .None
+            }
+            let payload = std.bytes.of_str(entry.keybinds.items[b_idx].text)
+            let _ = send_raw_key_bytes(mut v, mut entry, mut pool, payload.view_of(), true, now_ns)
+            .Some(.Done)
+        }
+    }
+}
+
+pub fn handle_key_event(
+    mut v: View,
+    mut entry: TerminalEntry,
+    mut pool: PtyPool,
+    ev: zrowui_ext.KeyEvent,
+    now_ns: u64,
+) -> KeyRoute needs { pty.PtySys, std.os.Libc } {
+    if ev.up {
+        if v.has_taken_key && v.taken_key_code == ev.code {
+            v.has_taken_key = false
+            return .Done
+        }
+        if v.has_pending_key && v.pending_key.code == ev.code {
+            v.has_pending_key = false
+        }
+        if (ev.modifiers & MOD_META) != 0u32 {
+            return .Forward
+        }
+        let .Some(mapped) = key_mapping(ev.code) else {
+            return .Forward
+        }
+        let _ = encode_and_send_key(mut v, mut entry, mut pool, mapped, .Release, ev.modifiers & 0x0fu32, now_ns)
+        return .Done
+    }
+
+    v.has_pending_key = false
+    if v.preedit.is_active() && !ev.after_ime && (ev.modifiers & MOD_META) == 0u32 {
+        return .Ime
+    }
+    if find_keybind(entry, ev) is .Some(b_idx) {
+        if apply_bound_action(mut v, mut entry, mut pool, b_idx, now_ns) is .Some(route) {
+            if route == .Done {
+                v.has_taken_key = true
+                v.taken_key_code = ev.code
+            }
+            return route
+        }
+    }
+    if (ev.modifiers & MOD_META) != 0u32 {
+        return .Forward
+    }
+    let .Some(mapped) = key_mapping(ev.code) else {
+        if first_printable_codepoint(ev.text.view_of()).is_none() {
+            return .Forward
+        }
+        if !ev.after_ime {
+            return .Ime
+        }
+        let _ = send_raw_key_bytes(mut v, mut entry, mut pool, ev.text.view_of(), true, now_ns)
+        return .Done
+    }
+    let mods = ev.modifiers & 0x0fu32
+    if types_text(mapped) && !ev.after_ime && (mods & MOD_CTRL) == 0u32 && ((mods & MOD_ALT) == 0u32 || !entry.option_as_alt) {
+        v.has_pending_key = true
+        v.pending_key = PendingKey { code: ev.code, mapping: mapped, mods: mods, repeat: ev.repeat }
+        return .Ime
+    }
+    let action: vt.KeyAction = if ev.repeat { .Repeat } else { .Press }
+    let _ = encode_and_send_key(mut v, mut entry, mut pool, mapped, action, mods, now_ns)
+    .Done
+}
+
+pub fn commit_pending_ime(
+    mut v: View,
+    mut entry: TerminalEntry,
+    mut pool: PtyPool,
+    text: [u8],
+    pending: Option<PendingKey>,
+    now_ns: u64,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    if text.len() == 0u64 {
+        return true
+    }
+    if pending is .Some(p) {
+        if single_codepoint(text) is .Some(cp) {
+            let mapped = KeyMapping { key: .Char(cp), unshifted: p.mapping.unshifted }
+            let action: vt.KeyAction = if p.repeat { .Repeat } else { .Press }
+            if entry.vt.kitty_flags() != 0u8 {
+                return encode_and_send_key(mut v, mut entry, mut pool, mapped, action, p.mods, now_ns)
+            }
+            if (p.mods & MOD_CTRL) != 0u32 || ((p.mods & MOD_ALT) != 0u32 && entry.option_as_alt) {
+                return encode_and_send_key(mut v, mut entry, mut pool, mapped, action, p.mods, now_ns)
+            }
+        }
+    }
+    send_raw_key_bytes(mut v, mut entry, mut pool, text, true, now_ns)
+}
+
+pub fn focus_changed(mut entry: TerminalEntry, mut pool: PtyPool, focused: bool) needs { pty.PtySys, std.os.Libc } {
+    if !entry.vt.focus_events() {
+        return
+    }
+    let bytes = entry.vt.encode_focus_bytes(focused)
+    if bytes.len() == 0u64 {
+        return
+    }
+    try {
+        entry.send_input_bytes(mut pool, bytes.view_of())?
+    } catch {
+        _ => entry.count_input_dropped(),
+    }
+}

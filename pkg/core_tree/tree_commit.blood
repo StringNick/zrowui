@@ -1,0 +1,401 @@
+namespace zrowui_core_tree
+
+// Transactional rollback and commit phases split from `tree_apply.blood`.
+
+fn tree_rollback(
+    mut tree: Tree,
+    mut res: ResourceTable,
+    mut windows: WindowRegistry,
+    mut sc: TxScratch,
+    resources_enabled: bool,
+) {
+    let none = zrowui_core_wire.NONE_INDEX
+    tree.z_pending = false
+    tree.direction_pending = false
+    tree.press_delta = 0i64
+    tree.modal_delta = 0i64
+    windows.creating = 0u32
+    let i = sc.undo.len()
+    while i > 0u64 {
+        i -= 1u64
+        let u = sc.undo[i]
+        match u.tag_raw {
+            8u8 => { // ResRelease
+                res.unrelease(u.a)
+            },
+            0u8 => { // Create
+                if tree.live > 0u32 { tree.live -= 1u32 }
+                if u.a != 0u32 {
+                    tree.free_paint(u.node)
+                    tree.free_hi(u.node)
+                    tree.free_text(u.node)
+                    tree.layout.reset_slot(u.node)
+                    tree.nodes[u.node.to_u64()].state = .Free
+                    tree.nodes[u.node.to_u64()].kind = 0u32
+                    tree.nodes[u.node.to_u64()].next_free = tree.free_head
+                    tree.free_head = u.node
+                } else {
+                    tree.free_paint(u.node)
+                    tree.free_hi(u.node)
+                    tree.free_text(u.node)
+                    tree.layout.reset_slot(u.node)
+                    let _ = tree.nodes.pop() catch { NotFound => Node.empty() }
+                    while tree.layout.boxes.len() > tree.nodes.len() {
+                        tree.layout.pop_slot()
+                    }
+                }
+            },
+            1u8 => { // Move
+                if tree.nodes[u.node.to_u64()].parent != none {
+                    tree.unlink(u.node)
+                }
+                if u.a != none {
+                    tree.link_before(u.a, u.node, u.b)
+                }
+                tree.nodes[u.node.to_u64()].gfx.set(.Laid, u.v != 0u64)
+            },
+            2u8 => { // Release
+                tree.nodes[u.node.to_u64()].state = .Live
+            },
+            13u8 | 14u8 | 15u8 => { tree.depart_rollback(u) }, // DepartAdd / DepartDel / DepartEnd
+            3u8 | 4u8 => { // Prop / Unset
+                let id = u.b
+                if group_of(id) != LAYOUT_GROUP {
+                    let ps = tree.nodes[u.node.to_u64()].paint_slot
+                    if ps != none {
+                        if resources_enabled && u.tag_raw == 3u8 {
+                            if tree.paints[ps.to_u64()].groups.get(id) is .Some(cur_val) {
+                                res.release_prop(id, cur_val)
+                            }
+                        }
+                        let restore_val: Option<u64> = if u.d != 0u32 { .Some(u.v) } else { .None }
+                        tree.paints[ps.to_u64()].groups.restore(id, restore_val)
+                        tree.paints[ps.to_u64()].dirty = false
+                    }
+                } else {
+                    let bit = 1u32 << id
+                    if id >= LAYOUT_SLOTS.to_u32() {
+                        let hs = tree.nodes[u.node.to_u64()].hi_slot
+                        if hs != none {
+                            tree.his[hs.to_u64()].slots[(id - LAYOUT_SLOTS.to_u32()).to_u64()] = u.v
+                        }
+                    } else {
+                        tree.nodes[u.node.to_u64()].props[id.to_u64()] = u.v
+                    }
+                    if u.d != 0u32 {
+                        tree.nodes[u.node.to_u64()].mask = tree.nodes[u.node.to_u64()].mask | bit
+                    } else {
+                        tree.nodes[u.node.to_u64()].mask = tree.nodes[u.node.to_u64()].mask & (0xFFFFFFFFu32 ^ bit)
+                    }
+                    if id == PROP_POSITION {
+                        tree.sticky_set(u.node, u.d != 0u32 && u.v == POSITION_STICKY.to_u64())
+                    }
+                }
+            },
+            5u8 => { // Splice
+                let ts = tree.nodes[u.node.to_u64()].text_slot
+                if ts != none {
+                    let s0 = u.saved_start.to_u64()
+                    let sl = u.saved_len.to_u64()
+                    let restored = sc.saved.view_of()[s0..(s0 + sl)]
+                    splice_bytes_in_place(mut tree.texts[ts.to_u64()].bytes, u.a.to_u64(), u.b.to_u64(), restored)
+                    tree.nodes[u.node.to_u64()].text_len = tree.texts[ts.to_u64()].bytes.len().to_u32()
+                    tree.nodes[u.node.to_u64()].text_pending = u.d != 0u32
+                }
+            },
+            10u8 => { // Str (window title restore)
+                if u.a == 0u32 {
+                    if windows.find(u.node, tree.nodes[u.node.to_u64()].generation) is .Some(widx) {
+                        let s0 = u.saved_start.to_u64()
+                        let sl = u.saved_len.to_u64()
+                        let restored = (try std.text.from_utf8_slice(sc.saved.view_of()[s0..(s0 + sl)])).ok() ?? ""
+                        windows.list[widx].title = move restored
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    // Settle slack/empty sparse prop groups after rollback.
+    for j in 0u64..sc.undo.len() {
+        let u = sc.undo[j]
+        if (u.tag_raw == 3u8 || u.tag_raw == 4u8) && group_of(u.b) != LAYOUT_GROUP && u.node.to_u64() < tree.nodes.len() {
+            let ps = tree.nodes[u.node.to_u64()].paint_slot
+            if ps != none {
+                tree.paints[ps.to_u64()].groups.settle(group_of(u.b))
+            }
+        }
+    }
+    sc.clear()
+}
+
+/// Returns `true` when non-group-0 property `id` can affect node layout, sizing, flow, or RTL edges.
+@inline
+pub fn prop_affects_layout(id: u32) -> bool {
+    id == PROP_HIDDEN
+        || id == PROP_FLEX_WRAP
+        || id == PROP_ALIGN_CONTENT
+        || id == PROP_CHILD_LAYOUT
+        || id == PROP_LAYOUT_DIRECTION
+        || id == PROP_MARGIN_START
+        || id == PROP_MARGIN_END
+        || id == PROP_PADDING_START
+        || id == PROP_PADDING_END
+        || id == PROP_BORDER_WIDTH
+        || id == PROP_BORDER_TOP
+        || id == PROP_BORDER_RIGHT
+        || id == PROP_BORDER_BOTTOM
+        || id == PROP_BORDER_LEFT
+        || id == PROP_BORDER_START_WIDTH
+        || id == PROP_BORDER_END_WIDTH
+        || id == PROP_INSET_START
+        || id == PROP_INSET_END
+        || id == PROP_ASPECT_RATIO
+        || id == PROP_GRID_TEMPLATE_COLUMNS
+        || id == PROP_GRID_TEMPLATE_ROWS
+        || id == PROP_GRID_AUTO_COLUMNS
+        || id == PROP_GRID_AUTO_ROWS
+        || id == PROP_GRID_AUTO_FLOW
+        || id == PROP_JUSTIFY_ITEMS
+        || id == PROP_JUSTIFY_SELF
+        || id == PROP_GRID_COLUMN_START
+        || id == PROP_GRID_COLUMN_END
+        || id == PROP_GRID_ROW_START
+        || id == PROP_GRID_ROW_END
+        || id == PROP_CONTAINER_TYPE
+        || id == PROP_CONTAINER_NAME
+        || id == PROP_CONTAINER_STYLE
+        || id == PROP_FONT_SIZE
+        || id == PROP_FONT_WEIGHT
+        || id == PROP_FONT_STYLE
+        || id == PROP_FONT_VARIANT
+        || id == PROP_FONT_FAMILY
+        || id == PROP_FONT_FEATURE_SETTINGS
+        || id == PROP_FONT_VARIATION_SETTINGS
+        || id == PROP_LINE_HEIGHT
+        || id == PROP_TEXT_FLAGS
+        || id == PROP_TEXT_ALIGN
+        || id == PROP_TEXT_TRANSFORM
+        || id == PROP_TEXT_FIELD
+        || id == PROP_TEXT_LINES
+        || id == PROP_LETTER_SPACING
+        || id == PROP_WRITING_DIRECTION
+        || id == PROP_WORD_BREAK
+        || id == PROP_TEXT_WRAP
+        || id == PROP_WHITE_SPACE
+        || id == PROP_TAB_SIZE
+        || id == PROP_TEXT_INDENT
+        || id == PROP_OVERFLOW_WRAP
+        || id == PROP_TEXT_LANGUAGE
+        || id == PROP_INCLUDE_FONT_PADDING
+        || id == PROP_TEXT_BOX_TRIM
+        || id == PROP_TEXT_BOX_EDGE
+        || id == PROP_ELLIPSIS_FITTING
+        || id == PROP_IMAGE
+        || id == PROP_IMAGE_FIT
+        || id == PROP_VECTOR
+        || id == PROP_SCROLL
+        || id == PROP_SCROLL_CONTENT
+        || id == PROP_VIRTUAL
+        || id == PROP_ROW
+        || id == PROP_ANCHOR
+        || id == PROP_ANCHOR_OFFSET
+        || id == PROP_ANCHOR_SIZE
+        || id == PROP_ANCHOR_PADDING
+        || id == PROP_PLACEMENT
+        || id == PROP_LAYER
+}
+
+@overflow(wrap)
+fn tree_commit(
+    mut tree: Tree,
+    mut res: ResourceTable,
+    mut windows: WindowRegistry,
+    mut sc: TxScratch,
+    resources_enabled: bool,
+) {
+    let none = zrowui_core_wire.NONE_INDEX
+    let mask = sc.op_mask
+    tree.commits += 1u64
+    tree.press_delta = 0i64
+    tree.modal_delta = 0i64
+    windows.creating = 0u32
+    tree.nodes_created += sc.created_count
+    tree.props_written += sc.props_count
+    tree.texts_written += sc.texts_count
+
+    // Mark side slots dirty on Create, Release, TextSplice, or SetSemantics.
+    if (mask & ((1u32 << 0u32) | (1u32 << 2u32) | (1u32 << 5u32) | (1u32 << 12u32))) != 0u32 {
+        tree.side_slots_dirty = true
+    }
+    if (mask & ((1u32 << 0u32) | (1u32 << 1u32) | (1u32 << 2u32) | (1u32 << 5u32))) != 0u32 {
+        tree.note_patch_other()
+    }
+
+    // 1. Register newly created windows & FrameRequests.
+    if (mask & ((1u32 << 0u32) | (1u32 << 17u32))) != 0u32 {
+        for i in 0u64..sc.undo.len() {
+            let tag = sc.undo[i].tag_raw
+            let node = sc.undo[i].node
+            let nu = node.to_u64()
+            if tag == 0u8 && sc.undo[i].b == zrowui_core_wire.NODE_KIND_WINDOW {
+                let ps = tree.nodes[nu].paint_slot
+                let cfg = if ps != none {
+                    WindowConfig.from_store(tree.paints[ps.to_u64()].groups)
+                } else {
+                    WindowConfig.default_config()
+                }
+                let _ = windows.add(node, tree.nodes[nu].generation, cfg) catch { _ => 0u64 }
+            } else if tag == 17u8 { // FrameRequest
+                if windows.find(node, tree.nodes[nu].generation) is .Some(widx) {
+                    windows.list[widx].tree_dirty = true
+                }
+            }
+        }
+    }
+
+    // 2. Resolve RTL layout direction before decoding styles (window roots, direction writes, and moved subtrees).
+    if tree.direction_used || tree.direction_pending {
+        if tree.direction_pending {
+            tree.layout_dirty_serial = tree.layout_dirty_serial + 1u64
+        }
+        tree.direction_pending = false
+        for i in 0u64..windows.list.len() {
+            if !windows.list[i].released {
+                resolve_direction_from(mut tree, windows.list[i].node)
+            }
+        }
+        if (mask & ((1u32 << 3u32) | (1u32 << 4u32))) != 0u32 {
+            for i in 0u64..sc.undo.len() {
+                let tag = sc.undo[i].tag_raw
+                if (tag == 3u8 || tag == 4u8) && sc.undo[i].b == PROP_LAYOUT_DIRECTION {
+                    tree.direction_used = true
+                    resolve_direction_from(mut tree, sc.undo[i].node)
+                }
+            }
+        }
+        if (mask & (1u32 << 1u32)) != 0u32 {
+            for i in 0u64..sc.undo.len() {
+                if sc.undo[i].tag_raw == 1u8 && sc.undo[i].node.to_u64() < tree.nodes.len() {
+                    resolve_direction_from(mut tree, sc.undo[i].node)
+                }
+            }
+        }
+    }
+
+    // 3. Release replaced resource refs, settle emptied blocks, decode dirty styles & update registries.
+    if (mask & ((1u32 << 3u32) | (1u32 << 4u32))) != 0u32 {
+        // A node that moved or was removed ends its leave before the writes of `hidden` start new ones.
+        if !tree.leaves.is_empty() {
+            for i in 0u64..sc.undo.len() {
+                if sc.undo[i].tag_raw == 1u8 && sc.undo[i].node.to_u64() < tree.nodes.len() { tree.leave_moved(sc.undo[i].node) }
+            }
+        }
+        for i in 0u64..sc.undo.len() {
+            let tag = sc.undo[i].tag_raw
+            if tag != 3u8 && tag != 4u8 { continue }
+            let node = sc.undo[i].node
+            let nu = node.to_u64()
+            let id = sc.undo[i].b
+            let had_old = sc.undo[i].d != 0u32
+            if group_of(id) == LAYOUT_GROUP {
+                tree.note_patch_other()
+                tree.propagate_dirty_prop(node, zrowui_core_wire.Dirty.layout(), false, mut windows)
+                continue
+            }
+            if resources_enabled && had_old {
+                res.release_prop(id, sc.undo[i].v)
+            }
+            if id == PROP_CURSOR {
+                if tag == 3u8 && !had_old {
+                    tree.cursor_count += 1u32
+                } else if tag == 4u8 && had_old && tree.cursor_count > 0u32 {
+                    tree.cursor_count -= 1u32
+                }
+            }
+            let n_kind = tree.nodes[nu].kind
+            let n_gen = tree.nodes[nu].generation
+            if n_kind == zrowui_core_wire.NODE_KIND_WINDOW && prop_window_only(id) {
+                if windows.find(node, n_gen) is .Some(widx) {
+                    let ps_w = tree.nodes[nu].paint_slot
+                    if ps_w != none {
+                        windows.list[widx].config = WindowConfig.from_store(tree.paints[ps_w.to_u64()].groups)
+                        windows.list[widx].config_dirty = true
+                    }
+                }
+            }
+            let ps = tree.nodes[nu].paint_slot
+            if ps == none { continue }
+            let ps_u = ps.to_u64()
+            if tag == 4u8 {
+                tree.paints[ps_u].groups.settle(group_of(id))
+            }
+            let full = tree.paints[ps_u].dirty
+            if !full && !(tag == 3u8 && had_old) {
+                if id == PROP_TEXT_FIELD || id == PROP_SCROLL {
+                    tree.side_slots_dirty = true
+                }
+                if id == PROP_TRANSITION_LIST && tag == 4u8 {
+                    let th = tree.paints[ps_u].groups.get(PROP_TRANSITION_LIST) ?? 0u64
+                    if th == 0u64 {
+                        tree.paints[ps_u].style.transition_list_slot = none
+                    }
+                }
+                if is_container_prop(id) {
+                    tree.container_reg_sync(node, ps_u)
+                }
+                if prop_affects_layout(id) {
+                    tree.note_patch_other()
+                    tree.propagate_dirty_prop(node, zrowui_core_wire.Dirty.layout(), is_inherited_text(id), mut windows)
+                }
+                continue
+            }
+            let new_val = if tag == 3u8 { sc.new_vals[sc.undo[i].c.to_u64()] } else { 0u64 }
+            tree_paint_prop_committed(mut tree, res, mut windows, node, id, full, new_val)
+        }
+    }
+
+    // A node that came back from its exit has no use for the motion state the exit left, unless it has a transition.
+    if (mask & ((1u32 << 1u32) | (1u32 << 2u32))) != 0u32 {
+        for i in 0u64..sc.undo.len() {
+            if sc.undo[i].tag_raw == 14u8 { tree.depart_drop_state(sc.undo[i].node, sc.undo[i].a) }
+        }
+    }
+
+    // 4. Rebuild touched z-index chains.
+    if tree.z_pending {
+        tree.z_pending = false
+        for i in 0u64..sc.z_touched_parents.len() {
+            tree.z_touch(sc.z_touched_parents[i])
+        }
+    }
+
+    // 5. Propagate dirty flags for structural moves and splices.
+    if (mask & ((1u32 << 1u32) | (1u32 << 5u32) | (1u32 << 8u32))) != 0u32 {
+        for i in 0u64..sc.undo.len() {
+            let tag = sc.undo[i].tag_raw
+            if tag == 1u8 {
+                let ua = sc.undo[i].a
+                if ua != none { tree.propagate_dirty(ua, zrowui_core_wire.Dirty.children(), mut windows) }
+                let np = tree.nodes[sc.undo[i].node.to_u64()].parent
+                if np != none { tree.propagate_dirty(np, zrowui_core_wire.Dirty.children(), mut windows) }
+            } else if tag == 5u8 {
+                let v = sc.undo[i].v
+                let place: Option<(u32, u32)> = if sc.undo[i].c != 0u32 { .Some(((v & 0xFFFF_FFFFu64).to_u32(), (v >> 32u64).to_u32())) } else { .None }
+                tree.append_note(sc.undo[i].node, place)
+                tree.propagate_dirty(sc.undo[i].node, zrowui_core_wire.Dirty.text(), mut windows)
+            } else if tag == 8u8 {
+                res.reap(sc.undo[i].a)
+            }
+        }
+    }
+
+    // 6. Finalize released nodes & return slots to intrusive freelist.
+    if (mask & (1u32 << 2u32)) != 0u32 {
+        for i in 0u64..sc.undo.len() {
+            if sc.undo[i].tag_raw != 2u8 { continue }
+            tree_free_node(mut tree, mut res, mut windows, sc.undo[i].node, resources_enabled)
+        }
+    }
+    sc.clear()
+}

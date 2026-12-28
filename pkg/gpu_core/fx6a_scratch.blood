@@ -1,0 +1,574 @@
+// Portable FX6a scratch texture budget & reuse policy (ports zrowui packages/native/src/gpu/fx6a_scratch.zig).
+// Uses flat Vec<ScratchSlot> per window and explicit frame slots (no Vec<Option<Struct>> mutation).
+namespace zrowui_gpu_core
+
+pub const FX6A_INDICES: u32 = 1u32 + 4u32 * MAX_EFFECTS
+pub const FX6A_FRAMES: u32 = 3u32
+pub const FX6A_IDLE_FRAMES: u32 = FX6A_FRAMES
+const USED_WORDS: u64 = 5u64 // ceil(257 / 64)
+
+@derive(Copy, Eq, Show)
+pub enum ScratchKind {
+    Target,
+    Storage,
+}
+
+/// Texture kind by plan index when nothing else draws into it (0 and 1+4i are targets).
+pub fn fx6a_kind_of(index: u32) -> ScratchKind {
+    if index == 0u32 || ((index - 1u32) % 4u32) == 0u32 {
+        .Target
+    } else {
+        .Storage
+    }
+}
+
+pub fn fx6a_low_size(e: Effect) -> [u32; 2] {
+    [(e.w + e.downsample - 1u32) / e.downsample, (e.h + e.downsample - 1u32) / e.downsample]
+}
+
+pub fn fx6a_source_size(e: Effect) -> [u32; 2] {
+    if !fx_tiled(e.is_material(), e.w, e.h) {
+        return [e.w, e.h]
+    }
+    let tw = if e.w < FX6A_TILE_SIDE { e.w } else { FX6A_TILE_SIDE }
+    let th = if e.h < FX6A_TILE_SIDE { e.h } else { FX6A_TILE_SIDE }
+    [tw, th]
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScratchError {
+    OutOfMemory,
+    Busy,
+    Limit,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScratchSlot {
+    pub present: bool
+    pub tex: u64
+    pub cost: u64
+}
+
+pub fn ScratchSlot.empty() -> ScratchSlot {
+    ScratchSlot { present: false, tex: 0u64, cost: 0u64 }
+}
+
+/// Backend hooks for scratch texture allocation, inspection, and retirement.
+pub trait ScratchOps {
+    fn make(mut b: Self, kind: ScratchKind, w: u32, h: u32) -> Option<u64>
+    fn tex_bytes(b: Self, tex: u64) -> u64
+    fn tex_size(b: Self, tex: u64) -> [u32; 2]
+    fn tex_kind(b: Self, tex: u64) -> ScratchKind
+    fn free_tex(mut b: Self, tex: u64)
+    fn fault(mut b: Self) -> bool
+}
+
+/// One window/surface's scratch table (`FX6A_FRAMES * FX6A_INDICES` flat array).
+pub struct Fx6aWindow {
+    pub alive: bool
+    pub slots: Vec<ScratchSlot>
+    pub frame_bytes: [u64; 3]
+    pub used: [u64; 15] // 3 frames * 5 bit-words
+    pub busy: u32
+    pub idle: u32
+    pub limit: u32
+    pub has_recording: bool
+    pub recording_slot: u32
+    pub ready_pending: bool
+    pub ready_tag: u64
+    pub allocations: u64
+    pub released: u64
+    pub released_idle: u64
+}
+
+pub fn Fx6aWindow.new() -> Fx6aWindow {
+    let total = FX6A_FRAMES.to_u64() * FX6A_INDICES.to_u64()
+    let slots: Vec<ScratchSlot> = Vec.with_capacity(total)
+    for _i in 0u64..total {
+        slots.push(ScratchSlot.empty())
+    }
+    Fx6aWindow {
+        alive: true,
+        slots: slots,
+        frame_bytes: [0u64; 3],
+        used: [0u64; 15],
+        busy: 0u32,
+        idle: 0u32,
+        limit: 0u32,
+        has_recording: false,
+        recording_slot: 0u32,
+        ready_pending: false,
+        ready_tag: 0u64,
+        allocations: 0u64,
+        released: 0u64,
+        released_idle: 0u64,
+    }
+}
+
+fn slot_offset(frame: u32, index: u32) -> u64 {
+    frame.to_u64() * FX6A_INDICES.to_u64() + index.to_u64()
+}
+
+fn clear_used(mut w: Fx6aWindow, frame: u32) {
+    let base = frame.to_u64() * USED_WORDS
+    for i in 0u64..USED_WORDS {
+        w.used[base + i] = 0u64
+    }
+}
+
+fn set_used(mut w: Fx6aWindow, frame: u32, index: u32) {
+    let base = frame.to_u64() * USED_WORDS
+    let word = (index / 64u32).to_u64()
+    let bit = index % 64u32
+    w.used[base + word] = w.used[base + word] | (1u64 << bit.to_u64())
+}
+
+fn is_used(w: Fx6aWindow, frame: u32, index: u32) -> bool {
+    let base = frame.to_u64() * USED_WORDS
+    let word = (index / 64u32).to_u64()
+    let bit = index % 64u32
+    (w.used[base + word] & (1u64 << bit.to_u64())) != 0u64
+}
+
+/// Device-wide FX6a scratch coordinator (caller-synchronized across windows).
+pub struct Fx6aContext {
+    pub windows: Vec<Fx6aWindow>
+    pub cap: u64
+    pub bytes: u64
+    pub peak: u64
+    pub evictions: u64
+    pub busy_frames: u64
+    pub allocations: u64
+    pub taken: u64
+    pub released: u64
+    pub released_idle: u64
+    pub inflight: u32
+}
+
+pub fn Fx6aContext.new() -> Fx6aContext {
+    Fx6aContext {
+        windows: [],
+        cap: FX6A_CONTEXT_BYTES,
+        bytes: 0u64,
+        peak: 0u64,
+        evictions: 0u64,
+        busy_frames: 0u64,
+        allocations: 0u64,
+        taken: 0u64,
+        released: 0u64,
+        released_idle: 0u64,
+        inflight: 0u32,
+    }
+}
+
+/// Registers a new window and returns its window ID.
+pub fn Fx6aContext.join(mut ctx: Fx6aContext) -> u64 {
+    let n = ctx.windows.len()
+    for i in 0u64..n {
+        if !ctx.windows[i].alive {
+            ctx.windows[i] = Fx6aWindow.new()
+            return i
+        }
+    }
+    ctx.windows.push(Fx6aWindow.new())
+    n
+}
+
+fn Fx6aContext.release_slot<B: ScratchOps>(mut ctx: Fx6aContext, mut b: B, win_id: u64, frame: u32, index: u32) {
+    let off = slot_offset(frame, index)
+    let entry = ctx.windows[win_id].slots[off]
+    if !entry.present {
+        return
+    }
+    ScratchOps.free_tex(mut b, entry.tex)
+    ctx.windows[win_id].slots[off] = ScratchSlot.empty()
+    ctx.windows[win_id].frame_bytes[frame.to_u64()] -= entry.cost
+    ctx.bytes -= entry.cost
+}
+
+pub fn Fx6aContext.leave<B: ScratchOps>(mut ctx: Fx6aContext, mut b: B, win_id: u64) {
+    if !ctx.windows[win_id].alive {
+        return
+    }
+    for f in 0u32..FX6A_FRAMES {
+        for k in 0u32..FX6A_INDICES {
+            ctx.release_slot(mut b, win_id, f, k)
+        }
+    }
+    ctx.windows[win_id].alive = false
+    ctx.windows[win_id].has_recording = false
+    ctx.windows[win_id].ready_pending = false
+}
+
+fn Fx6aContext.fits(ctx: Fx6aContext, need: u64) -> bool {
+    ctx.bytes + need <= ctx.cap
+}
+
+pub fn Fx6aContext.begin(mut ctx: Fx6aContext, win_id: u64, frame: u32) {
+    clear_used(mut ctx.windows[win_id], frame)
+    ctx.windows[win_id].limit = 0u32
+    ctx.windows[win_id].has_recording = true
+    ctx.windows[win_id].recording_slot = frame
+}
+
+pub fn Fx6aContext.end(mut ctx: Fx6aContext, win_id: u64) {
+    ctx.windows[win_id].has_recording = false
+}
+
+fn same_tex<B: ScratchOps>(b: B, tex: u64, width: u32, height: u32, kind: ScratchKind) -> bool {
+    let sz = b.tex_size(tex)
+    sz[0u64] == width && sz[1u64] == height && b.tex_kind(tex) == kind
+}
+
+pub fn Fx6aContext.texture<B: ScratchOps>(
+    mut ctx: Fx6aContext,
+    mut b: B,
+    win_id: u64,
+    frame: u32,
+    index: u32,
+    width: u32,
+    height: u32,
+    budgeted: bool,
+) -> u64 fails { ScratchError } {
+    ctx.texture_of(mut b, win_id, frame, index, width, height, budgeted, fx6a_kind_of(index))?
+}
+
+pub fn Fx6aContext.texture_of<B: ScratchOps>(
+    mut ctx: Fx6aContext,
+    mut b: B,
+    win_id: u64,
+    frame: u32,
+    index: u32,
+    width: u32,
+    height: u32,
+    budgeted: bool,
+    kind: ScratchKind,
+) -> u64 fails { ScratchError } {
+    if b.fault() {
+        fail .OutOfMemory
+    }
+    let off = slot_offset(frame, index)
+    let cur = ctx.windows[win_id].slots[off]
+    if cur.present {
+        if same_tex(b, cur.tex, width, height, kind) && (cur.cost != 0u64) == budgeted {
+            set_used(mut ctx.windows[win_id], frame, index)
+            return cur.tex
+        }
+        ctx.release_slot(mut b, win_id, frame, index)
+    }
+
+    // Reuse from a completed frame slot of the same window.
+    let busy = ctx.windows[win_id].busy
+    for j in 0u32..FX6A_FRAMES {
+        if j == frame || (busy & (1u32 << j)) != 0u32 {
+            continue
+        }
+        let joff = slot_offset(j, index)
+        let cand = ctx.windows[win_id].slots[joff]
+        if !cand.present {
+            continue
+        }
+        if !same_tex(b, cand.tex, width, height, kind) || (cand.cost != 0u64) != budgeted {
+            continue
+        }
+        ctx.windows[win_id].slots[off] = cand
+        ctx.windows[win_id].frame_bytes[frame.to_u64()] += cand.cost
+        ctx.windows[win_id].frame_bytes[j.to_u64()] -= cand.cost
+        ctx.windows[win_id].slots[joff] = ScratchSlot.empty()
+        ctx.taken += 1u64
+        set_used(mut ctx.windows[win_id], frame, index)
+        return cand.tex
+    }
+
+    let bytes = width.to_u64() * height.to_u64() * 4u64
+    if budgeted && !ctx.fits(bytes) {
+        ctx.reclaim(mut b, win_id, frame, bytes)?
+    }
+    let made = b.make(kind, width, height)
+    let .Some(tex) = made else {
+        fail .OutOfMemory
+    }
+    ctx.allocations += 1u64
+    ctx.windows[win_id].allocations += 1u64
+    let actual = ScratchOps.tex_bytes(b, tex)
+    let final_bytes = if actual > bytes { actual } else { bytes }
+    if budgeted && !ctx.fits(final_bytes) {
+        try {
+            ctx.reclaim(mut b, win_id, frame, final_bytes)?
+        } catch {
+            err => {
+                ScratchOps.free_tex(mut b, tex)
+                fail err
+            },
+        }
+    }
+    let cost = if budgeted { final_bytes } else { 0u64 }
+    ctx.windows[win_id].slots[off] = ScratchSlot { present: true, tex: tex, cost: cost }
+    set_used(mut ctx.windows[win_id], frame, index)
+    if budgeted {
+        ctx.windows[win_id].frame_bytes[frame.to_u64()] += final_bytes
+        ctx.bytes += final_bytes
+        if ctx.bytes > ctx.peak {
+            ctx.peak = ctx.bytes
+        }
+    }
+    tex
+}
+
+fn Fx6aContext.reclaim<B: ScratchOps>(
+    mut ctx: Fx6aContext,
+    mut b: B,
+    win_id: u64,
+    frame: u32,
+    need: u64,
+) fails { ScratchError } {
+    for k in 1u32..FX6A_INDICES {
+        if ctx.fits(need) {
+            break
+        }
+        if !is_used(ctx.windows[win_id], frame, k) {
+            ctx.release_slot(mut b, win_id, frame, k)
+        }
+    }
+    let n_win = ctx.windows.len()
+    while !ctx.fits(need) {
+        let found = false
+        let best_win: u64 = 0u64
+        let best_frame: u32 = 0u32
+        let most: u64 = 0u64
+        for oi in 0u64..n_win {
+            let o = ctx.windows[oi]
+            if !o.alive {
+                continue
+            }
+            let total: u64 = 0u64
+            let largest: u64 = 0u64
+            let at: u32 = 0u32
+            for j in 0u32..FX6A_FRAMES {
+                let fb = o.frame_bytes[j.to_u64()]
+                total += fb
+                let is_self = oi == win_id && j == frame
+                let is_rec = o.has_recording && o.recording_slot == j
+                let is_busy = (o.busy & (1u32 << j)) != 0u32
+                if is_self || is_rec || is_busy || fb <= largest {
+                    continue
+                }
+                largest = fb
+                at = j
+            }
+            if largest != 0u64 && total > most {
+                most = total
+                best_win = oi
+                best_frame = at
+                found = true
+            }
+        }
+        if !found {
+            break
+        }
+        for k in 1u32..FX6A_INDICES {
+            let off = slot_offset(best_frame, k)
+            if ctx.windows[best_win].slots[off].cost != 0u64 {
+                ctx.release_slot(mut b, best_win, best_frame, k)
+            }
+        }
+        ctx.evictions += 1u64
+    }
+    if ctx.fits(need) {
+        return
+    }
+    let held: u64 = 0u64
+    for oi in 0u64..n_win {
+        let o = ctx.windows[oi]
+        if !o.alive {
+            continue
+        }
+        for j in 0u32..FX6A_FRAMES {
+            let is_busy = (o.busy & (1u32 << j)) != 0u32
+            let other_rec = oi != win_id && o.has_recording && o.recording_slot == j
+            if is_busy || other_rec {
+                held += o.frame_bytes[j.to_u64()]
+            }
+        }
+    }
+    let clamped = if held < ctx.bytes { held } else { ctx.bytes }
+    if held != 0u64 && (ctx.bytes - clamped + need) <= ctx.cap {
+        ctx.windows[win_id].limit = 3u32
+        fail .Busy
+    } else {
+        ctx.windows[win_id].limit = 2u32
+        fail .Limit
+    }
+}
+
+pub fn Fx6aContext.finish<B: ScratchOps>(mut ctx: Fx6aContext, mut b: B, win_id: u64, frame: u32) {
+    for k in 0u32..FX6A_INDICES {
+        if !is_used(ctx.windows[win_id], frame, k) {
+            ctx.release_slot(mut b, win_id, frame, k)
+        }
+    }
+}
+
+pub fn Fx6aContext.count_busy(mut ctx: Fx6aContext, win_id: u64) {
+    if ctx.windows[win_id].limit == 3u32 {
+        ctx.busy_frames += 1u64
+    }
+}
+
+fn Fx6aContext.let_go<B: ScratchOps>(mut ctx: Fx6aContext, mut b: B, win_id: u64) -> bool {
+    ctx.windows[win_id].idle = FX6A_IDLE_FRAMES + 1u32
+    let held = false
+    let total = FX6A_FRAMES.to_u64() * FX6A_INDICES.to_u64()
+    for i in 0u64..total {
+        if ctx.windows[win_id].slots[i].present {
+            held = true
+            break
+        }
+    }
+    if !held {
+        return false
+    }
+    for f in 0u32..FX6A_FRAMES {
+        for k in 0u32..FX6A_INDICES {
+            ctx.release_slot(mut b, win_id, f, k)
+        }
+    }
+    true
+}
+
+pub fn Fx6aContext.effect_frame(mut ctx: Fx6aContext, win_id: u64) {
+    ctx.windows[win_id].idle = 0u32
+}
+
+pub fn Fx6aContext.plain_frame<B: ScratchOps>(mut ctx: Fx6aContext, mut b: B, win_id: u64) {
+    if ctx.windows[win_id].idle > FX6A_IDLE_FRAMES {
+        return
+    }
+    if ctx.windows[win_id].idle < FX6A_IDLE_FRAMES {
+        ctx.windows[win_id].idle += 1u32
+    }
+    if ctx.windows[win_id].idle < FX6A_IDLE_FRAMES || ctx.windows[win_id].busy != 0u32 {
+        return
+    }
+    if ctx.let_go(mut b, win_id) {
+        ctx.released += 1u64
+        ctx.windows[win_id].released += 1u64
+    }
+}
+
+/// Returns `true` if frames in flight deferred release (fires `ready_tag` once last completes).
+pub fn Fx6aContext.idle_release<B: ScratchOps>(
+    mut ctx: Fx6aContext,
+    mut b: B,
+    win_id: u64,
+    ready_tag: u64,
+) -> bool {
+    let idle = ctx.windows[win_id].idle
+    if idle == 0u32 || idle > FX6A_IDLE_FRAMES {
+        return false
+    }
+    ctx.windows[win_id].ready_pending = true
+    ctx.windows[win_id].ready_tag = ready_tag
+    if ctx.windows[win_id].busy != 0u32 {
+        return true
+    }
+    ctx.windows[win_id].ready_pending = false
+    ctx.windows[win_id].ready_tag = 0u64
+    if ctx.let_go(mut b, win_id) {
+        ctx.released_idle += 1u64
+        ctx.windows[win_id].released_idle += 1u64
+    }
+    false
+}
+
+pub fn Fx6aContext.disarm(mut ctx: Fx6aContext, win_id: u64) {
+    ctx.windows[win_id].ready_pending = false
+    ctx.windows[win_id].ready_tag = 0u64
+}
+
+pub fn Fx6aContext.sent(mut ctx: Fx6aContext, win_id: u64, frame: u32) {
+    ctx.windows[win_id].busy = ctx.windows[win_id].busy | (1u32 << frame)
+}
+
+/// Marks `frame` completed; returns `.Some(ready_tag)` if an armed idle callback should fire now.
+pub fn Fx6aContext.completed(mut ctx: Fx6aContext, win_id: u64, frame: u32) -> Option<u64> {
+    let bit = 1u32 << frame
+    let was = ctx.windows[win_id].busy
+    ctx.windows[win_id].busy = was & ~bit
+    if was != bit || !ctx.windows[win_id].ready_pending {
+        return .None
+    }
+    let tag = ctx.windows[win_id].ready_tag
+    ctx.windows[win_id].ready_pending = false
+    ctx.windows[win_id].ready_tag = 0u64
+    .Some(tag)
+}
+
+pub fn Fx6aContext.stats<B: ScratchOps>(ctx: Fx6aContext, b: B) -> Fx6aStats {
+    let allocated: u64 = 0u64
+    let canvas: u64 = 0u64
+    let n_win = ctx.windows.len()
+    for oi in 0u64..n_win {
+        let o = ctx.windows[oi]
+        if !o.alive {
+            continue
+        }
+        let total = FX6A_FRAMES.to_u64() * FX6A_INDICES.to_u64()
+        for i in 0u64..total {
+            let s = o.slots[i]
+            if !s.present {
+                continue
+            }
+            let tb = ScratchOps.tex_bytes(b, s.tex)
+            if s.cost != 0u64 {
+                allocated += tb
+            } else {
+                canvas += tb
+            }
+        }
+    }
+    Fx6aStats {
+        bytes: ctx.bytes,
+        cap: ctx.cap,
+        peak: ctx.peak,
+        allocated: allocated,
+        evictions: ctx.evictions,
+        busy_frames: ctx.busy_frames,
+        device_allocated: 0u64,
+        allocations: ctx.allocations,
+        canvas: canvas,
+        taken: ctx.taken,
+        released: ctx.released,
+        released_idle: ctx.released_idle,
+        kept: 0u64,
+    }
+}
+
+pub fn Fx6aContext.window_stats<B: ScratchOps>(ctx: Fx6aContext, b: B, win_id: u64) -> SurfaceFx6aStats {
+    let o = ctx.windows[win_id]
+    let bytes: u64 = 0u64
+    let canvas: u64 = 0u64
+    let textures: u64 = 0u64
+    for j in 0u32..FX6A_FRAMES {
+        bytes += o.frame_bytes[j.to_u64()]
+    }
+    let total = FX6A_FRAMES.to_u64() * FX6A_INDICES.to_u64()
+    for i in 0u64..total {
+        let s = o.slots[i]
+        if !s.present {
+            continue
+        }
+        textures += 1u64
+        if s.cost == 0u64 {
+            canvas += ScratchOps.tex_bytes(b, s.tex)
+        }
+    }
+    SurfaceFx6aStats {
+        bytes: bytes + canvas,
+        canvas: canvas,
+        textures: textures,
+        allocations: o.allocations,
+        released: o.released,
+        released_idle: o.released_idle,
+    }
+}

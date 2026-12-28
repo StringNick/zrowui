@@ -1,0 +1,411 @@
+// Pure Blood VT adapter replacing ghostty.zig + bridge.zig.
+// Built directly on pkg/vt (Terminal, Snapshot, PageList/BVTP zstd, KittyGraphicsStore,
+// OSC 8/99/133/5522) plus osc_scanner.blood (OSC 52, OSC 9;4, OSC 9/777, XTSHIFTESCAPE).
+namespace zrowui_terminal
+
+pub const XTVERSION_ID: str = "zrowui-terminal (vt)"
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DefaultCursorStyle {
+    Block,
+    Bar,
+    Underline,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SearchResult {
+    pub total: u32
+    pub selected: i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScrollbarInfo {
+    pub total: u64
+    pub offset: u64
+    pub len: u64
+}
+
+pub struct VtAdapter {
+    pub term: vt.Terminal
+    pub scanner: OscScanner
+    pub default_cursor_style: DefaultCursorStyle
+    pub default_cursor_blink: bool
+    pub mouse_shift_capture: bool
+    pub has_mouse_shift_capture: bool
+    pub cell_width_px: u32
+    pub cell_height_px: u32
+    pub search_needle: str
+    pub search_matches: Vec<vt.SearchMatch>
+    pub search_selected: i32
+    pub term_revision: u64
+    pub search_revision: u64
+    pub side_events: Vec<SideEvent>
+    pub vt_events: Vec<vt.Event>
+}
+
+pub fn VtAdapter.new(cols: u32, rows: u32, cell_width_px: u32, cell_height_px: u32, scrollback_bytes: u32) -> VtAdapter {
+    let cfg = vt.Config {
+        size: vt.GridSize.new(rows.to_u64(), cols.to_u64()),
+        scrollback: .Bytes(scrollback_bytes.to_u64()),
+        color_scheme: .Dark,
+    }
+    let term = vt.Terminal.with_config(cfg)
+    VtAdapter {
+        term: move term,
+        scanner: OscScanner.new(),
+        default_cursor_style: .Block,
+        default_cursor_blink: true,
+        mouse_shift_capture: false,
+        has_mouse_shift_capture: false,
+        cell_width_px: cell_width_px,
+        cell_height_px: cell_height_px,
+        search_needle: "",
+        search_matches: [],
+        search_selected: -1i32,
+        term_revision: 0u64,
+        search_revision: std.u64.MAX,
+        side_events: [],
+        vt_events: [],
+    }
+}
+
+pub fn VtAdapter.cols(a: VtAdapter) -> u32 {
+    a.term.cols().to_u32()
+}
+
+pub fn VtAdapter.rows(a: VtAdapter) -> u32 {
+    a.term.rows().to_u32()
+}
+
+pub fn VtAdapter.pixel_size(a: VtAdapter) -> Option<vt.PixelSize> {
+    if a.cell_width_px == 0u32 || a.cell_height_px == 0u32 {
+        .None
+    } else {
+        .Some(vt.PixelSize.new(a.cols() * a.cell_width_px, a.rows() * a.cell_height_px))
+    }
+}
+
+pub fn VtAdapter.feed_bytes(mut a: VtAdapter, data: [u8]) {
+    if data.len() == 0u64 {
+        return
+    }
+    a.scanner.scan(data, mut a.side_events)
+    a.term.feed(data)
+    a.term.drain_events(mut a.vt_events)
+    a.term_revision += 1u64
+}
+
+pub fn VtAdapter.feed_str(mut a: VtAdapter, s: str) {
+    let b = std.bytes.of_str(s)
+    a.feed_bytes(b.view_of())
+}
+
+pub fn VtAdapter.resize(mut a: VtAdapter, cols: u32, rows: u32, cell_width_px: u32, cell_height_px: u32) {
+    a.cell_width_px = cell_width_px
+    a.cell_height_px = cell_height_px
+    let px: Option<vt.PixelSize> = if cell_width_px > 0u32 && cell_height_px > 0u32 {
+        .Some(vt.PixelSize.new(cols * cell_width_px, rows * cell_height_px))
+    } else {
+        .None
+    }
+    a.term.resize_with_pixels(vt.GridSize.new(rows.to_u64(), cols.to_u64()), px)
+    a.term_revision += 1u64
+    // Invalidate cached search coordinates if a query is active.
+    if a.search_needle.len() > 0u64 {
+        a.search_matches = a.term.find_all(a.search_needle)
+        a.search_revision = a.term_revision
+        if a.search_matches.len() == 0u64 {
+            a.search_selected = -1i32
+            a.term.clear_selection()
+        } else if a.search_selected >= a.search_matches.len().to_i32() {
+            a.search_selected = 0i32
+        }
+    }
+}
+
+pub fn VtAdapter.reset(mut a: VtAdapter) {
+    a.term.reset()
+    a.scanner.reset()
+    a.mouse_shift_capture = false
+    a.has_mouse_shift_capture = false
+    a.search_needle = ""
+    a.search_matches.clear()
+    a.search_selected = -1i32
+    a.term_revision += 1u64
+    a.search_revision = std.u64.MAX
+    a.side_events.clear()
+    a.vt_events.clear()
+}
+
+pub fn VtAdapter.set_cursor_profile(mut a: VtAdapter, style: DefaultCursorStyle, blink: bool) {
+    a.default_cursor_style = style
+    a.default_cursor_blink = blink
+}
+
+pub fn VtAdapter.set_mouse_shift_capture(mut a: VtAdapter, capture: bool) {
+    a.mouse_shift_capture = capture
+    a.has_mouse_shift_capture = true
+}
+
+pub fn VtAdapter.shift_bypasses_mouse(a: VtAdapter, shift_held: bool) -> bool {
+    if !shift_held {
+        return false
+    }
+    if a.has_mouse_shift_capture {
+        !a.mouse_shift_capture
+    } else {
+        true
+    }
+}
+
+/// Scrolls the viewport using the wire protocol's sign convention (negative = up, positive = down).
+/// Bridges to `vt.ScrollTarget.Delta` where positive = up into history.
+pub fn VtAdapter.scroll_rows_wire(mut a: VtAdapter, rows_down_positive: i32) {
+    if rows_down_positive == 0i32 {
+        return
+    }
+    let delta_up = 0i64 - rows_down_positive.to_i64()
+    a.term.scroll(.Delta(delta_up))
+}
+
+pub fn VtAdapter.scroll_top(mut a: VtAdapter) {
+    a.term.scroll(.Top)
+}
+
+pub fn VtAdapter.scroll_bottom(mut a: VtAdapter) {
+    a.term.scroll(.Bottom)
+}
+
+pub fn VtAdapter.scroll_prompt(mut a: VtAdapter, delta: i32) {
+    if delta == 0i32 {
+        return
+    }
+    let sb_len = a.term.scrollback_len()
+    let offset = a.term.viewport_offset()
+    let top_abs = if sb_len >= offset { sb_len - offset } else { 0u64 }
+    let target_opt = if delta < 0i32 {
+        a.term.prev_prompt_row(top_abs)
+    } else {
+        a.term.next_prompt_row(top_abs)
+    }
+    let .Some(target_abs) = target_opt else {
+        return
+    }
+    let new_offset = if sb_len > target_abs { sb_len - target_abs } else { 0u64 }
+    let diff = new_offset.to_i64() - offset.to_i64()
+    if diff != 0i64 {
+        a.term.scroll(.Delta(diff))
+    }
+}
+
+pub fn VtAdapter.scrollbar(a: VtAdapter) -> ScrollbarInfo {
+    let vp_rows = a.term.rows()
+    let sb_len = a.term.scrollback_len()
+    let offset = a.term.viewport_offset()
+    let total = sb_len + vp_rows
+    let top = if sb_len >= offset { sb_len - offset } else { 0u64 }
+    ScrollbarInfo { total: total, offset: top, len: vp_rows }
+}
+
+pub fn VtAdapter.select_all(mut a: VtAdapter) {
+    let total = a.term.total_rows()
+    let cols = a.term.cols()
+    if total == 0u64 || cols == 0u64 {
+        return
+    }
+    a.term.set_selection(vt.Selection {
+        anchor: vt.AbsPoint.new(0u64, 0u64),
+        focus: vt.AbsPoint.new(total - 1u64, cols - 1u64),
+        kind: .Char,
+    })
+}
+
+pub fn VtAdapter.has_selection(a: VtAdapter) -> bool {
+    a.term.selection().is_some()
+}
+
+pub fn VtAdapter.mouse_tracking_active(a: VtAdapter) -> bool {
+    a.term.modes().mouse_tracking != .None
+}
+
+pub fn VtAdapter.bracketed_paste(a: VtAdapter) -> bool {
+    a.term.modes().bracketed_paste
+}
+
+pub fn VtAdapter.is_alt_screen(a: VtAdapter) -> bool {
+    a.term.is_alt_screen()
+}
+
+pub fn VtAdapter.focus_events(a: VtAdapter) -> bool {
+    a.term.modes().focus_events
+}
+
+pub fn VtAdapter.alt_scroll(a: VtAdapter) -> bool {
+    a.term.modes().alt_scroll
+}
+
+pub fn VtAdapter.sync_output(a: VtAdapter) -> bool {
+    a.term.modes().sync_output
+}
+
+pub fn VtAdapter.in_band_resize(a: VtAdapter) -> bool {
+    a.term.modes().in_band_resize
+}
+
+pub fn VtAdapter.color_scheme_reports(a: VtAdapter) -> bool {
+    a.term.modes().color_scheme_reports
+}
+
+pub fn VtAdapter.kitty_flags(a: VtAdapter) -> u8 {
+    a.term.kitty_flags().bits()
+}
+
+pub fn VtAdapter.compress_cold_scrollback(mut a: VtAdapter, max_pages: u64) -> vt.CompressReport {
+    a.term.compress_cold_scrollback(max_pages)
+}
+
+pub fn VtAdapter.scrollback_stats(a: VtAdapter) -> vt.ScrollbackStats {
+    a.term.scrollback_stats()
+}
+
+fn scroll_abs_row_into_view(mut a: VtAdapter, abs_row: u64) {
+    let sb_len = a.term.scrollback_len()
+    let vp_rows = a.term.rows()
+    let offset = a.term.viewport_offset()
+    if vp_rows == 0u64 {
+        return
+    }
+    let top = if sb_len >= offset { sb_len - offset } else { 0u64 }
+    let bottom_excl = top + vp_rows
+    if abs_row >= top && abs_row < bottom_excl {
+        return
+    }
+    let new_top = if abs_row < top {
+        abs_row
+    } else if abs_row + 1u64 >= vp_rows {
+        abs_row + 1u64 - vp_rows
+    } else {
+        0u64
+    }
+    let new_offset = if sb_len > new_top { sb_len - new_top } else { 0u64 }
+    let delta_up = new_offset.to_i64() - offset.to_i64()
+    if delta_up != 0i64 {
+        a.term.scroll(.Delta(delta_up))
+    }
+}
+
+fn apply_search_selection(mut a: VtAdapter, idx: u64) {
+    let m = a.search_matches[idx]
+    let end_col = if m.end_col > m.start_col { m.end_col - 1u64 } else { m.start_col }
+    a.term.set_selection(vt.Selection {
+        anchor: vt.AbsPoint.new(m.abs_row, m.start_col),
+        focus: vt.AbsPoint.new(m.abs_row, end_col),
+        kind: .Char,
+    })
+    scroll_abs_row_into_view(mut a, m.abs_row)
+}
+
+/// Full-text search cursor (`set`, `next`, `prev`, `clear`) over `vt.Terminal.find_all`.
+pub fn VtAdapter.search(mut a: VtAdapter, action: u32, query: str) -> SearchResult fails { TermError } {
+    if action == SEARCH_CLEAR || (action == SEARCH_SET && query.len() == 0u64) {
+        a.search_needle = ""
+        a.search_matches.clear()
+        a.search_selected = -1i32
+        a.search_revision = std.u64.MAX
+        a.term.clear_selection()
+        return SearchResult { total: 0u32, selected: -1i32 }
+    }
+    if action == SEARCH_SET {
+        a.search_needle = query.clone()
+        a.search_matches = a.term.find_all(a.search_needle)
+        a.search_revision = a.term_revision
+        a.search_selected = -1i32
+    } else if action == SEARCH_NEXT || action == SEARCH_PREV {
+        if a.search_needle.len() > 0u64 && a.search_revision != a.term_revision {
+            a.search_matches = a.term.find_all(a.search_needle)
+            a.search_revision = a.term_revision
+        }
+    } else {
+        fail .Invalid
+    }
+    let total = a.search_matches.len()
+    if total == 0u64 {
+        a.search_selected = -1i32
+        a.term.clear_selection()
+        return SearchResult { total: 0u32, selected: -1i32 }
+    }
+    let next_idx: u64 = if action == SEARCH_SET {
+        0u64
+    } else if action == SEARCH_NEXT {
+        if a.search_selected < 0i32 {
+            0u64
+        } else {
+            (a.search_selected.to_u64() + 1u64) % total
+        }
+    } else {
+        if a.search_selected <= 0i32 {
+            total - 1u64
+        } else {
+            a.search_selected.to_u64() - 1u64
+        }
+    }
+    let clamped_total = if total > std.u32.MAX.to_u64() { std.u32.MAX } else { total.to_u32() }
+    a.search_selected = if next_idx <= std.i32.MAX.to_u64() { next_idx.to_i32() } else { -1i32 }
+    apply_search_selection(mut a, next_idx)
+    SearchResult { total: clamped_total, selected: a.search_selected }
+}
+
+pub fn VtAdapter.export_plain(a: VtAdapter) -> Vec<u8> {
+    let s = a.term.format_plain(a.term.scrollback_len())
+    std.bytes.of_str(s)
+}
+
+pub fn VtAdapter.export_vt(a: VtAdapter) -> Vec<u8> {
+    let s = a.term.format_vt(a.term.scrollback_len())
+    std.bytes.of_str(s)
+}
+
+pub fn VtAdapter.export_selection(a: VtAdapter) -> Vec<u8> {
+    if a.term.selection().is_none() {
+        return []
+    }
+    let s = a.term.selected_text()
+    std.bytes.of_str(s)
+}
+
+pub fn VtAdapter.encode_key_bytes(a: VtAdapter, ev: vt.KeyEvent, option_as_alt: vt.OptionAsAlt) -> Vec<u8> {
+    let out = a.term.encode_key(ev, option_as_alt)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn VtAdapter.encode_mouse_bytes(a: VtAdapter, ev: vt.MouseEvent) -> Vec<u8> {
+    let out = a.term.encode_mouse(ev)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn VtAdapter.encode_focus_bytes(a: VtAdapter, focused: bool) -> Vec<u8> {
+    let out = a.term.encode_focus(focused)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn VtAdapter.encode_resize_report_bytes(a: VtAdapter) -> Vec<u8> {
+    let out = a.term.encode_resize_report()
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn VtAdapter.encode_color_scheme_report_bytes(a: VtAdapter) -> Vec<u8> {
+    let out = a.term.encode_color_scheme_report()
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn key_mods_from_ui(bits: u32) -> vt.KeyMods {
+    vt.KeyMods {
+        shift: (bits & 1u32) != 0u32,
+        ctrl: (bits & 2u32) != 0u32,
+        alt: (bits & 4u32) != 0u32,
+        super_key: (bits & 8u32) != 0u32,
+        caps_lock: false,
+        num_lock: false,
+        alt_side: .Either,
+    }
+}

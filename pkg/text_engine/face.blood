@@ -1,0 +1,407 @@
+// One loaded HarfBuzz font face, its OpenType vertical metrics, and LRU variation instances.
+namespace zrowui_text_engine
+
+@derive(Copy, Eq, Default)
+pub struct FaceMetrics {
+    pub ascent: f32
+    pub descent: f32
+    pub leading: f32
+    pub underline_position: f32
+    pub underline_thickness: f32
+    pub x_height: f32
+    pub cap_height: f32
+    pub os2_strike_position: f32
+    pub os2_strike_size: f32
+    pub has_os2: bool
+    pub x_min: f32
+    pub y_min: f32
+    pub x_max: f32
+    pub y_max: f32
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColorKind {
+    None
+    Colr
+    Bitmap
+    Svg
+}
+
+@derive(Copy, Eq, Default)
+pub struct Axis {
+    pub min: f32
+    pub default_val: f32
+    pub max: f32
+}
+
+@derive(Copy, Eq, Default)
+priv struct VariedInstance {
+    pub wght: f32
+    pub opsz: f32
+    pub vars: u32
+    pub ptem: f32
+    pub font_h: u64
+    pub used: u64
+}
+
+pub const MAX_FACE_VARIED: u64 = 64
+
+pub struct Face {
+    pub blob_h: u64
+    pub face_h: u64
+    pub font_h: u64
+    pub upem: f32
+    pub metrics: FaceMetrics
+    pub color: bool
+    pub color_kind: ColorKind
+    /// It has shapes: outlines HarfBuzz reads, or colour glyphs.
+    pub draws: bool
+    pub variable: bool
+    pub wght: Option<Axis>
+    pub wdth: Option<Axis>
+    pub opsz: Option<Axis>
+    pub weight_range: Option<[u16; 2]>
+    /// Axis values that stand for this face's weight, instead of the weight itself.
+    pub preset: Option<[FontVariation; 2]>
+    /// The face spaces its glyphs by point size (`trak`).
+    pub tracks: bool
+    priv varied: Vec<VariedInstance>
+    pub clock: u64
+    pub varied_created: u64
+}
+
+priv fn be_i16(data: [u8], at: u64) -> Option<i16> {
+    if at + 2 > data.len() {
+        return .None
+    }
+    let u: u16 = (data[at].to_u16() << 8) | data[at + 1].to_u16()
+    if u >= 0x8000 {
+        .Some((u.to_i32() - 65536).to_i16())
+    } else {
+        .Some(u.to_i16())
+    }
+}
+
+priv fn read_metrics(face_h: u64) -> FaceMetrics needs { HbC } {
+    let m = FaceMetrics.default()
+    let hhea = hb_read_face_table(face_h, hb_tag4([0x68, 0x68, 0x65, 0x61])) // "hhea"
+    let os2 = hb_read_face_table(face_h, hb_tag4([0x4F, 0x53, 0x2F, 0x32])) // "OS/2"
+    let post = hb_read_face_table(face_h, hb_tag4([0x70, 0x6F, 0x73, 0x74])) // "post"
+    let head = hb_read_face_table(face_h, hb_tag4([0x68, 0x65, 0x61, 0x64])) // "head"
+    if be_i16(hhea.view_of(), 4) is .Some(a) && be_i16(hhea.view_of(), 6) is .Some(d) && be_i16(hhea.view_of(), 8) is .Some(g) {
+        m.ascent = a.to_f32()
+        m.descent = -d.to_f32()
+        m.leading = g.to_f32()
+    }
+    if m.ascent + m.descent == 0.0 {
+        if be_i16(os2.view_of(), 68) is .Some(a) && be_i16(os2.view_of(), 70) is .Some(d) && be_i16(os2.view_of(), 72) is .Some(g) {
+            m.ascent = a.to_f32()
+            m.descent = -d.to_f32()
+            m.leading = g.to_f32()
+        }
+    }
+    m.cap_height = m.ascent
+    if be_i16(post.view_of(), 8) is .Some(p) { m.underline_position = p.to_f32() }
+    if be_i16(post.view_of(), 10) is .Some(t) { m.underline_thickness = t.to_f32() }
+    if be_i16(os2.view_of(), 26) is .Some(sz) && be_i16(os2.view_of(), 28) is .Some(pos) {
+        m.os2_strike_size = sz.to_f32()
+        m.os2_strike_position = pos.to_f32()
+        m.has_os2 = true
+    }
+    if be_i16(os2.view_of(), 0) is .Some(ver) && ver >= 2 {
+        if be_i16(os2.view_of(), 86) is .Some(xh) { m.x_height = xh.to_f32() }
+        if be_i16(os2.view_of(), 88) is .Some(ch) && ch > 0 { m.cap_height = ch.to_f32() }
+    }
+    if be_i16(head.view_of(), 36) is .Some(v) { m.x_min = v.to_f32() }
+    if be_i16(head.view_of(), 38) is .Some(v) { m.y_min = v.to_f32() }
+    if be_i16(head.view_of(), 40) is .Some(v) { m.x_max = v.to_f32() }
+    if be_i16(head.view_of(), 42) is .Some(v) { m.y_max = v.to_f32() }
+    m
+}
+
+priv fn read_axis(face_h: u64, tag_bytes: [u8; 4]) -> Option<Axis> needs { HbC } {
+    let info = HbAxisInfo.default()
+    if HbC.ot_var_find_axis_info(face_h, hb_tag4(tag_bytes), mut info) == 0 {
+        return .None
+    }
+    if !(info.min_value <= info.default_value && info.default_value <= info.max_value) {
+        return .None
+    }
+    .Some(Axis { min: info.min_value, default_val: info.default_value, max: info.max_value })
+}
+
+priv fn face_from_blob(blob_h: u64, index: u32) -> Face needs { HbC } fails { EngineError } {
+    if blob_h == 0 {
+        fail .BadFont
+    }
+    let face_h = HbC.face_create(blob_h, index)
+    if face_h == 0 {
+        HbC.blob_destroy(blob_h)
+        fail .BadFont
+    }
+    let upem = HbC.face_get_upem(face_h)
+    if HbC.face_get_glyph_count(face_h) == 0 || upem == 0 {
+        HbC.face_destroy(face_h)
+        HbC.blob_destroy(blob_h)
+        fail .BadFont
+    }
+    let font_h = HbC.font_create(face_h)
+    if font_h == 0 {
+        HbC.face_destroy(face_h)
+        HbC.blob_destroy(blob_h)
+        fail .OutOfMemory
+    }
+    HbC.font_set_scale(font_h, upem.to_i32(), upem.to_i32())
+    let colr = HbC.ot_color_has_layers(face_h) != 0 || HbC.ot_color_has_paint(face_h) != 0
+    let png = HbC.ot_color_has_png(face_h) != 0
+    let svg = HbC.ot_color_has_svg(face_h) != 0
+    let kind: ColorKind = if colr { .Colr } else if png { .Bitmap } else if svg { .Svg } else { .None }
+    let variable = HbC.ot_var_has_data(face_h) != 0
+    let wght: Option<Axis> = if variable { read_axis(face_h, [0x77, 0x67, 0x68, 0x74]) } else { .None }
+    let wdth: Option<Axis> = if variable { read_axis(face_h, [0x77, 0x64, 0x74, 0x68]) } else { .None }
+    let opsz: Option<Axis> = if variable { read_axis(face_h, [0x6F, 0x70, 0x73, 0x7A]) } else { .None }
+    Face {
+        blob_h,
+        face_h,
+        font_h,
+        upem: upem.to_f32(),
+        metrics: read_metrics(face_h),
+        color: kind != .None,
+        color_kind: kind,
+        draws: kind != .None || has_outlines(face_h),
+        variable,
+        wght,
+        wdth,
+        opsz,
+        weight_range: .None,
+        preset: .None,
+        tracks: hb_read_face_table(face_h, hb_tag4([0x74, 0x72, 0x61, 0x6B])).len() != 0, // "trak"
+        varied: [],
+        clock: 0,
+        varied_created: 0,
+    }
+}
+
+/// PingFang of macOS 27 has its shapes only in `hvgl`, which HarfBuzz does not read.
+priv fn has_outlines(face_h: u64) -> bool needs { HbC } {
+    let tags: [[u8; 4]; 3] = [[0x67, 0x6C, 0x79, 0x66], [0x43, 0x46, 0x46, 0x20], [0x43, 0x46, 0x46, 0x32]] // "glyf", "CFF ", "CFF2"
+    for i in 0u64..tags.len() {
+        let blob = HbC.face_reference_table(face_h, hb_tag4(tags[i]))
+        if blob == 0 { continue }
+        let n = HbC.blob_get_length(blob)
+        HbC.blob_destroy(blob)
+        if n != 0 { return true }
+    }
+    false
+}
+
+pub fn Face.init_copy(bytes: [u8], index: u32) -> Face needs { HbC } fails { EngineError } {
+    if bytes.len() == 0 || bytes.len() > 0xFFFF_FFFF {
+        fail .BadFont
+    }
+    let blob_h = HbC.blob_create_copy(bytes)
+    face_from_blob(blob_h, index)?
+}
+
+pub fn Face.init_readonly(ptr_raw: u64, len: u32, index: u32) -> Face needs { HbC } fails { EngineError } {
+    if ptr_raw == 0 || len == 0 {
+        fail .BadFont
+    }
+    let blob_h = HbC.blob_create_readonly(ptr_raw, len)
+    face_from_blob(blob_h, index)?
+}
+
+pub fn Face.deinit(mut f: Face) needs { HbC } {
+    for i in 0u64..f.varied.len() {
+        HbC.font_destroy(f.varied[i].font_h)
+    }
+    f.varied.clear()
+    if f.font_h != 0 { HbC.font_destroy(f.font_h); f.font_h = 0 }
+    if f.face_h != 0 { HbC.face_destroy(f.face_h); f.face_h = 0 }
+    if f.blob_h != 0 { HbC.blob_destroy(f.blob_h); f.blob_h = 0 }
+}
+
+pub fn Face.weight_key(f: Face, weight: u16) -> u16 {
+    let .Some(a) = f.wght else { return 0 }
+    let w = weight.to_f32()
+    if f.weight_range is .Some(r) {
+        w = w.clamp(r[0].to_f32(), r[1].to_f32())
+    }
+    w.clamp(a.min, a.max).round().to_u16()
+}
+
+priv fn face_auto_coords(f: Face, wght: f32, opsz: f32, mut out: Vec<HbVariation>) {
+    out.clear()
+    if f.wght.is_some() {
+        out.push(HbVariation { tag: hb_tag4([0x77, 0x67, 0x68, 0x74]), value: wght })
+    }
+    if f.opsz.is_some() {
+        out.push(HbVariation { tag: hb_tag4([0x6F, 0x70, 0x73, 0x7A]), value: opsz })
+    }
+    if f.wdth is .Some(a) {
+        out.push(HbVariation { tag: hb_tag4([0x77, 0x64, 0x74, 0x68]), value: 100.0f32.clamp(a.min, a.max) })
+    }
+    if f.preset is .Some(p) {
+        for i in 0u64..2u64 {
+            let tag = hb_tag4(p[i].tag)
+            let found = false
+            for j in 0u64..out.len() {
+                if out[j].tag == tag {
+                    out[j] = HbVariation { tag, value: p[i].value }
+                    found = true
+                }
+            }
+            if !found { out.push(HbVariation { tag, value: p[i].value }) }
+        }
+    }
+}
+
+priv fn face_cached(mut f: Face, wght: f32, opsz: f32, vars_id: u32, ptem: f32) -> u64 {
+    f.clock += 1
+    for i in 0u64..f.varied.len() {
+        let v = f.varied[i]
+        if v.wght == wght && v.opsz == opsz && v.vars == vars_id && v.ptem == ptem {
+            f.varied[i] = VariedInstance { used: f.clock, ..v }
+            return v.font_h
+        }
+    }
+    0
+}
+
+priv fn face_make_varied(mut f: Face, wght: f32, opsz: f32, vars_id: u32, ptem: f32, coords: [HbVariation]) -> u64 needs { HbC } fails { EngineError } {
+    let font_h = HbC.font_create(f.face_h)
+    if font_h == 0 {
+        fail .OutOfMemory
+    }
+    f.varied_created += 1
+    let scale = f.upem.to_i32()
+    HbC.font_set_scale(font_h, scale, scale)
+    if ptem > 0.0 { HbC.font_set_ptem(font_h, ptem) }
+    HbC.font_set_variations(font_h, coords)
+    let entry = VariedInstance { wght, opsz, vars: vars_id, ptem, font_h, used: f.clock }
+    if f.varied.len() >= MAX_FACE_VARIED {
+        let slot: u64 = 0
+        for i in 1u64..f.varied.len() {
+            if f.varied[i].used < f.varied[slot].used {
+                slot = i
+            }
+        }
+        HbC.font_destroy(f.varied[slot].font_h)
+        f.varied[slot] = entry
+    } else {
+        f.varied.push(entry)
+    }
+    font_h
+}
+
+pub fn Face.instance_font(mut f: Face, weight_key: u16, points: f32, vars: [FontVariation], vars_id: u32) -> u64 needs { HbC } fails { EngineError } {
+    let wght: f32 = if f.wght is .Some(a) {
+        if weight_key == 0 { a.default_val } else { weight_key.to_f32() }
+    } else { 0.0 }
+    let opsz: f32 = if f.opsz is .Some(a) {
+        let pt = if points.is_finite() && points > 0.0 { points } else { a.default_val }
+        pt.clamp(a.min, a.max)
+    } else { 0.0 }
+    let ptem: f32 = if f.tracks && points.is_finite() && points > 0.0 { points } else { 0.0 }
+    if vars_id == 0 || !f.variable {
+        if ptem == 0.0 && f.wght.is_none() && f.opsz.is_none() && f.wdth.is_none() {
+            return f.font_h
+        }
+        let wdth_def = if f.wdth is .Some(a) { a.default_val == 100.0f32.clamp(a.min, a.max) } else { true }
+        let wght_def = if f.wght is .Some(a) { wght == a.default_val } else { true }
+        let opsz_def = if f.opsz is .Some(a) { opsz == a.default_val } else { true }
+        if ptem == 0.0 && f.preset.is_none() && wght_def && opsz_def && wdth_def {
+            return f.font_h
+        }
+        let hit = face_cached(mut f, wght, opsz, 0, ptem)
+        if hit != 0 { return hit }
+        let coords: Vec<HbVariation> = []
+        face_auto_coords(f, wght, opsz, mut coords)
+        return face_make_varied(mut f, wght, opsz, 0, ptem, coords.view_of())?
+    }
+    let hit = face_cached(mut f, wght, opsz, vars_id, ptem)
+    if hit != 0 { return hit }
+    let coords: Vec<HbVariation> = []
+    face_auto_coords(f, wght, opsz, mut coords)
+    let wght_tag: [u8; 4] = [0x77, 0x67, 0x68, 0x74]
+    for i in 0u64..vars.len() {
+        let v = vars[i]
+        let val = v.value
+        if v.tag == wght_tag {
+            if f.weight_range is .Some(r) {
+                val = val.clamp(r[0].to_f32(), r[1].to_f32())
+            }
+        }
+        let tag = hb_tag4(v.tag)
+        let found = false
+        for j in 0u64..coords.len() {
+            if coords[j].tag == tag {
+                coords[j] = HbVariation { tag, value: val }
+                found = true
+                break
+            }
+        }
+        if !found {
+            coords.push(HbVariation { tag, value: val })
+        }
+    }
+    face_make_varied(mut f, wght, opsz, vars_id, ptem, coords.view_of())?
+}
+
+pub fn Face.glyph(f: Face, cp: u32) -> Option<u32> needs { HbC } {
+    let g: u32 = 0
+    if HbC.font_get_nominal_glyph(f.font_h, cp, mut g) == 0 {
+        .None
+    } else {
+        .Some(g)
+    }
+}
+
+pub fn ignorable_cp(cp: u32) -> bool {
+    cp == 0x200B || cp == 0x200C || cp == 0x200D || cp == 0x2060 || cp == 0xFEFF
+        || (cp >= 0x200E && cp <= 0x200F)
+        || (cp >= 0x202A && cp <= 0x202E)
+        || (cp >= 0x2066 && cp <= 0x2069)
+        || cp == 0x00AD || cp == 0x034F
+        || is_variation_selector(cp)
+        || (cp >= 0xE0000 && cp <= 0xE0FFF)
+}
+
+pub fn is_variation_selector(cp: u32) -> bool {
+    (cp >= 0xFE00 && cp <= 0xFE0F)
+        || (cp >= 0xE0100 && cp <= 0xE01EF)
+        || (cp >= 0x180B && cp <= 0x180D)
+        || cp == 0x180F
+}
+
+/// Whether the face can show all of `cps`. One without outlines we can read has the characters in its map, and would leave their places empty.
+pub fn Face.covers(f: Face, cps: [u32]) -> bool needs { HbC } {
+    if !f.draws { return false }
+    for i in 0u64..cps.len() {
+        let cp = cps[i]
+        if f.glyph(cp).is_some() { continue }
+        if ignorable_cp(cp) { continue }
+        if i > 0 && is_variation_selector(cp) { continue }
+        return false
+    }
+    true
+}
+
+pub fn Face.advance(f: Face, g: u32) -> f32 needs { HbC } {
+    HbC.font_get_glyph_h_advance(f.font_h, g).to_f32()
+}
+
+pub fn Face.color_glyph(f: Face, inst_font_h: u64, g: u32) -> bool needs { HbC } {
+    match f.color_kind {
+        .None => false
+        .Svg => true
+        .Colr => HbC.ot_color_glyph_has_paint(f.face_h, g) != 0 || HbC.ot_color_glyph_layer_count(f.face_h, g) != 0
+        .Bitmap => {
+            let blob = HbC.ot_color_glyph_reference_png(inst_font_h, g)
+            if blob == 0 { return false }
+            let n = HbC.blob_get_length(blob)
+            HbC.blob_destroy(blob)
+            n != 0
+        }
+    }
+}

@@ -1,0 +1,314 @@
+namespace zrowui_core_wire
+
+fn parse_frame_at(buf: [u8], off: u64) -> Option<(EventFrameHeader, u64, u64)> {
+    if off >= buf.len() || buf.len() - off < EVENT_HEADER_SIZE {
+        return .None
+    }
+    let hdr = decode_event_header(buf, off) catch { _ => { return .None } }
+    let start = off + EVENT_HEADER_SIZE
+    let end = start + hdr.payload_len.to_u64()
+    .Some((hdr, start, end))
+}
+
+fn mem_ring_read_all(e: Events, from: u32, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    e.inner.with { st =>
+        if st.transport is .Some(t) {
+            if t.has_mem {
+                t.mem.read_at(from, mut out, len)
+            }
+        }
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+fn hot_slot_bits_probe(idx: u64) -> u32 {
+    let b = SlotBits.empty()
+    b.set(idx)
+    let ok = b.is_set(idx)
+    let c = b.count()
+    b.unset(idx)
+    if ok && !b.is_set(idx) && b.count() == 0u32 { c } else { 0u32 }
+}
+
+@budget(max_heap_allocs: 0)
+fn hot_ring_state_probe() -> bool {
+    let s = EventRingState.new(EVENT_RING_BYTES)
+    s.advance(128u32)
+    let ok1 = s.unread() == 128u32 && s.free() == EVENT_RING_BYTES - 128u32
+    let bad = !s.release(129u32)
+    let ok2 = s.release(128u32) && s.unread() == 0u32
+    let ok3 = s.arm_if_drained()
+    ok1 && bad && ok2 && ok3
+}
+
+test "SlotBits and EventRingState hot paths allocate zero heap" {
+    assert EVENT_SLOTS == 337u64
+    assert hot_slot_bits_probe(0u64) == 1u32
+    assert hot_slot_bits_probe(63u64) == 1u32
+    assert hot_slot_bits_probe(64u64) == 1u32
+    assert hot_slot_bits_probe(EVENT_SLOTS - 1u64) == 1u32
+    assert hot_ring_state_probe()
+}
+
+test "MemEventRing: full refusal, release, region wrap, u32 wrap, max 64KiB report frame" {
+    let r = MemEventRing.new(EVENT_RING_BYTES)
+    let frame4k: Vec<u8> = Vec.with_capacity(4096u64)
+    for _i in 0u64..4096u64 {
+        frame4k.push(0x5au8)
+    }
+    let count: u32 = 0u32
+    while r.write_frame(frame4k.view_of()) == .Written {
+        count += 1u32
+    }
+    assert count == EVENT_RING_BYTES / 4096u32
+    assert r.state.free() == 0u32
+    let one: Vec<u8> = [0x78u8]
+    assert r.write_frame(one.view_of()) == .Full
+    assert r.state.unread() == EVENT_RING_BYTES
+    assert r.state.release(wrap_add_u32(r.state.read, 4096u32))
+    assert r.write_frame(frame4k.view_of()) == .Written
+    assert r.write_frame(one.view_of()) == .Full
+
+    // Wrap near u32::MAX and region boundary.
+    let r2 = MemEventRing.new(EVENT_RING_BYTES)
+    let near_max = std.u32.MAX - 99u32
+    r2.state.write = near_max
+    r2.state.read = near_max
+    let pkt: Vec<u8> = Vec.with_capacity(300u64)
+    for i in 0u64..300u64 {
+        pkt.push(((i * 7u64 + 1u64) & 0xffu64).to_u8())
+    }
+    for _step in 0u32..500u32 {
+        let at = r2.state.write
+        assert r2.write_frame(pkt.view_of()) == .Written
+        let back: Vec<u8> = []
+        r2.read_at(at, mut back, 300u64)
+        for i in 0u64..300u64 {
+            assert back[i] == pkt[i]
+        }
+        assert r2.state.release(r2.state.write)
+    }
+    assert r2.state.write < (1u32 << 20u32)
+
+    // Max report frame (16B header + 64 KiB payload) fits at tricky wrap offsets.
+    let max_len = EVENT_HEADER_SIZE + REPORT_FRAME_MAX_PAYLOAD.to_u64()
+    let big: Vec<u8> = Vec.with_capacity(max_len)
+    for i in 0u64..max_len {
+        big.push((i & 0xffu64).to_u8())
+    }
+    let offsets: [u32; 5] = [0u32, 1u32, EVENT_RING_BYTES - 1u32, EVENT_RING_BYTES - 16u32, EVENT_RING_BYTES / 2u32 + 3u32]
+    for oi in 0u64..5u64 {
+        let off = offsets[oi]
+        let r3 = MemEventRing.new(EVENT_RING_BYTES)
+        r3.state.write = off
+        r3.state.read = off
+        assert r3.write_frame(big.view_of()) == .Written
+        let back: Vec<u8> = []
+        r3.read_at(off, mut back, max_len)
+        assert back.len() == max_len
+        assert back[0] == big[0]
+        assert back[max_len - 1u64] == big[max_len - 1u64]
+    }
+    let r4 = MemEventRing.new(EVENT_RING_BYTES)
+    assert r4.write_frame(big.view_of()) == .Written
+    assert r4.write_frame(big.view_of()) == .Written
+    assert r4.write_frame(big.view_of()) == .Written
+    assert r4.write_frame(big.view_of()) == .Full
+}
+
+test "MemEventRing: untrusted release validation and doorbell arm-once semantics" {
+    let r = MemEventRing.new(EVENT_RING_BYTES)
+    let p100: Vec<u8> = Vec.with_capacity(100u64)
+    for _i in 0u64..100u64 { p100.push(1u8) }
+    assert r.write_frame(p100.view_of()) == .Written
+    assert r.doorbell_rings == 0u32
+    assert r.write_frame(p100.view_of()) == .Written
+    assert !r.state.arm_if_drained()
+    assert r.state.release(50u32)
+    assert !r.state.release(201u32)
+    assert !r.state.release(49u32)
+    assert !r.state.release(std.u32.MAX)
+    assert !r.state.release(0x8000_0000u32)
+    assert r.state.read == 50u32
+    assert r.state.unread() == 150u32
+    assert r.state.release(50u32)
+    assert r.state.release(200u32)
+    assert r.state.arm_if_drained()
+    let one: Vec<u8> = [2u8]
+    assert r.write_frame(one.view_of()) == .Written
+    assert r.write_frame(one.view_of()) == .Written
+    assert r.doorbell_rings == 1u32
+    assert r.state.release(202u32)
+    assert r.state.arm_if_drained()
+    r.doorbell_gone = true
+    assert r.write_frame(one.view_of()) == .Closed
+    assert !r.state.armed
+}
+
+test "Events: golden framing, coalescible order, wakes, work_seq, hold-back, invalid read" {
+    provide { RingCopyC, zrowui_ffi_shims.EventRingC } {
+    let e = Events.new()
+    defer e.close()
+    let mem = MemEventRing.new(EVENT_RING_BYTES)
+    e.attach(EventRingTransport.from_mem(move mem))?
+    let abc: Vec<u8> = [97u8, 98u8, 99u8]
+    assert e.emit_critical(0x1234u16, abc.view_of())? == 1u64
+    let raw = mem_ring_read_all(e, 0u32, 19u64)
+    let want: [u8; 19] = [3u8, 0u8, 0u8, 0u8, 0x34u8, 0x12u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 97u8, 98u8, 99u8]
+    for i in 0u64..19u64 {
+        assert raw[i] == want[i]
+    }
+    e.ack_wake()
+    // Reader has unread bytes (19), so ack_wake is held back until consumed(19).
+    assert e.stats().coalesced_pending == 1u32
+    assert e.work_epoch() == 1u64 // ack_wake does not advance work_epoch
+    let c1 = e.consumed(19u32)
+    assert c1.ring && c1.valid && c1.write == 35u32
+    assert e.stats().coalesced_pending == 0u32
+    let ack_raw = mem_ring_read_all(e, 19u32, 16u64)
+    let (ack_hdr, _, _) = parse_frame_at(ack_raw.view_of(), 0u64).unwrap_or((EventFrameHeader { payload_len: 99u32, event_type: 0u16, class_raw: 0u8, reserved: 0u8, seq: 0u64 }, 0u64, 0u64))
+    assert ack_hdr.event_type == EVENT_TYPE_ACK_AVAILABLE && ack_hdr.seq == 2u64 && ack_hdr.payload_len == 0u32
+
+    // Hold-back coalescing: m1, click, m2 before attach arrives as click, m2.
+    let e2 = Events.new()
+    defer e2.close()
+    let m1: Vec<u8> = [1u8]
+    let ck: Vec<u8> = [2u8]
+    let m2: Vec<u8> = [3u8]
+    let _ = e2.emit_coalescible(0u32, 20u16, m1.view_of())?
+    let _ = e2.emit_critical(30u16, ck.view_of())?
+    let _ = e2.emit_coalescible(0u32, 20u16, m2.view_of())?
+    let _ = e2.emit_critical(EVENT_TYPE_INSPECT_CHECKPOINT, m1.view_of())?
+    assert e2.work_epoch() == 3u64
+    e2.platform_wake()
+    e2.image_wake()
+    assert e2.work_epoch() == 5u64
+    let mem2 = MemEventRing.new(EVENT_RING_BYTES)
+    e2.attach(EventRingTransport.from_mem(move mem2))?
+    let st2 = e2.stats()
+    assert st2.coalesced_replaced == 1u32 && st2.coalesced_pending == 0u32
+    let buf2 = mem_ring_read_all(e2, 0u32, st2.frames_written.to_u64() * 17u64)
+    let (h0, s0, _) = parse_frame_at(buf2.view_of(), 0u64).unwrap_or((EventFrameHeader { payload_len: 0u32, event_type: 0u16, class_raw: 0u8, reserved: 0u8, seq: 0u64 }, 0u64, 0u64))
+    assert h0.event_type == 30u16 && buf2[s0] == 2u8
+    let (h1, s1, _) = parse_frame_at(buf2.view_of(), 17u64).unwrap_or((EventFrameHeader { payload_len: 0u32, event_type: 0u16, class_raw: 0u8, reserved: 0u8, seq: 0u64 }, 0u64, 0u64))
+    assert h1.event_type == 20u16 && buf2[s1] == 3u8 && h1.class_raw == EVENT_CLASS_COALESCIBLE
+
+    // Scribbled read index breaks stream.
+    let bad = e2.consumed(999999u32)
+    assert !bad.valid
+    assert (bad.state & EVENTS_STATE_BROKEN) != 0u32
+    assert e2.take_report_dropped()
+    let got_shutdown = try {
+        let _ = e2.emit_critical(16u16, [])?
+        false
+    } catch {
+        WireError.Shutdown => true,
+        _ => false,
+    }
+    assert got_shutdown
+    }
+}
+
+test "Events: extension reserve, gestures, report unit batching and update allowance" {
+    provide { RingCopyC, zrowui_ffi_shims.EventRingC } {
+    let e = Events.new()
+    defer e.close()
+    let ext_hits: u32 = 0u32
+    let empty: Vec<u8> = []
+    let capped = false
+    while !capped {
+        let ok = try {
+            let _ = e.emit_critical_reserving(EVENT_TYPE_EXTENSION, empty.view_of(), EVENT_INPUT_RESERVE_ITEMS, EVENT_INPUT_RESERVE_BYTES)?
+            true
+        } catch {
+            WireError.QueueFull => false,
+            _ => false,
+        }
+        if ok { ext_hits += 1u32 } else { capped = true }
+    }
+    assert ext_hits == EVENT_MAX_CRITICAL_ITEMS - EVENT_INPUT_RESERVE_ITEMS
+    // Focus input still fits in reserved headroom.
+    let focus_bytes: Vec<u8> = Vec.with_capacity(24u64)
+    for _i in 0u64..24u64 { focus_bytes.push(0u8) }
+    let _ = e.emit_critical(EVENT_TYPE_FOCUS, focus_bytes.view_of())?
+    let mem = MemEventRing.new(EVENT_RING_BYTES)
+    e.attach(EventRingTransport.from_mem(move mem))?
+    let first_hdr_buf = mem_ring_read_all(e, 0u32, 16u64)
+    let (fh, _, _) = parse_frame_at(first_hdr_buf.view_of(), 0u64).unwrap_or((EventFrameHeader { payload_len: 0u32, event_type: 0u16, class_raw: 0u8, reserved: 0u8, seq: 0u64 }, 0u64, 0u64))
+    assert fh.class_raw == EVENT_CLASS_EXTENSION
+
+    // Gesture start + terminal commit.
+    let e2 = Events.new()
+    defer e2.close()
+    let g_payload: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let gseq = e2.begin_gesture(EVENT_TYPE_SCROLL, g_payload.view_of())?
+    let g_end = e2.commit_gesture_end(gseq, g_payload.view_of())?
+    assert g_end > gseq
+    assert e2.stats().critical_items == 2u32
+
+    // Report lane multi-frame unit + pool + shutdown.
+    let e3 = Events.new()
+    defer e3.close()
+    let u = e3.begin_report(.Coalesced, 7u32, 1u64)
+    let body32: Vec<u8> = Vec.with_capacity(32u64)
+    for _i in 0u64..32u64 { body32.push(0x5au8) }
+    let per_frame = (REPORT_FRAME_MAX_PAYLOAD.to_u64() - REPORT_BATCH_HEADER_SIZE) / report_record_size(32u64)
+    for i in 0u64..(per_frame + 3u64) {
+        let cls = if i < per_frame { RecordClass.First } else { RecordClass.Update }
+        u.record(e3, cls, EVENT_TYPE_LAYOUT, body32.view_of())?
+    }
+    let committed_seq = u.commit(e3, 1u64)?
+    assert committed_seq is .Some(1u64)
+    assert e3.report_stats().frames[1] == 2u32
+    assert e3.report_stats().update_frames == 1u32
+    let mem3 = MemEventRing.new(EVENT_RING_BYTES)
+    e3.attach(EventRingTransport.from_mem(move mem3))?
+    let rstats = e3.report_stats()
+    assert rstats.frames[1] == 0u32 && rstats.pool_idle == 2u32
+    // Verify batch header + tiling on frame 1.
+    let f1_hdr = mem_ring_read_all(e3, 0u32, 16u64)
+    let f1_len = std.bytes.load_u32_le(f1_hdr.view_of(), 0u64).to_u64()
+    let f1_full = mem_ring_read_all(e3, 0u32, EVENT_HEADER_SIZE + f1_len)
+    let (h1, _, _) = parse_frame_at(f1_full.view_of(), 0u64).unwrap_or((EventFrameHeader { payload_len: 0u32, event_type: 0u16, class_raw: 0u8, reserved: 0u8, seq: 0u64 }, 0u64, 0u64))
+    assert h1.class_raw == EVENT_CLASS_REPORT && h1.event_type == EVENT_TYPE_REPORT_BATCH
+    let f1_payload = mem_ring_read_all(e3, 16u32, h1.payload_len.to_u64())
+    let bh = validate_report_batch(f1_payload.view_of())?
+    assert bh.unit == 7u32 && (bh.flags & REPORT_FLAG_FIRST) != 0u16 && (bh.flags & REPORT_FLAG_LAST) == 0u16
+    assert bh.records == per_frame.to_u32()
+    e3.shutdown()
+    e3.shutdown()
+    assert (e3.stats().state & EVENTS_STATE_SHUTDOWN) != 0u32
+    }
+}
+
+test "ShmEventRing integration: real mmap EventRing + RingCopyC wrap-around + doorbell" {
+    provide { RingCopyC, zrowui_ffi_shims.EventRingC } {
+    let shm = ShmEventRing.open()?
+    defer shm.close()
+    let ring_size = shm.state.size
+    assert ring_size == EVENT_RING_BYTES
+    let near_end = ring_size - 20u32
+    shm.state.write = near_end
+    shm.state.read = near_end
+    let msg: Vec<u8> = Vec.with_capacity(64u64)
+    for i in 0u64..64u64 {
+        msg.push(((i * 3u64 + 11u64) & 0xffu64).to_u8())
+    }
+    assert shm.write_frame(msg.view_of()) == .Written
+    let back: Vec<u8> = Vec.with_capacity(64u64)
+    for _i in 0u64..64u64 { back.push(0u8) }
+    assert shm.read_at(near_end, mut back.items.slice_mut(0u64, 64u64))
+    for i in 0u64..64u64 {
+        assert back[i] == msg[i]
+    }
+    assert shm.state.release(shm.state.write)
+    assert shm.state.arm_if_drained()
+    assert shm.write_frame(msg.view_of()) == .Written
+    assert shm.state.doorbells == 1u32
+    let drained = shm.ring.drain_doorbell()
+    assert drained >= 0i32
+    shm.shutdown_write()
+    }
+}

@@ -1,0 +1,564 @@
+// Bounded PTY outbound queue, readiness watches via zrowui_ext.IoTable, and non-blocking teardown.
+// Non-linear: live pty.Pty handles are owned by PtyPool and referenced by nonzero pty_id.
+namespace zrowui_terminal
+
+pub const IO_READ_BUDGET_BYTES: u64 = 262144u64
+pub const IO_HELD_REPLY_BYTES: u64 = 4096u64
+pub const IO_RELEASE_TIMEOUT_MS: u32 = 500u32
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum IoSessionPhase {
+    Running,
+    Closing,
+    Closed,
+}
+
+pub struct OutboundQueue {
+    pub bytes: Vec<u8>
+    pub head: u64
+    pub used: u64
+    pub item_bytes: Vec<u64>
+    pub first: u64
+    pub count: u64
+    pub replies_dropped: u64
+}
+
+pub fn OutboundQueue.new() -> OutboundQueue {
+    let bytes: Vec<u8> = Vec.with_capacity(OUTBOUND_BYTES)
+    for _ in 0u64..OUTBOUND_BYTES {
+        bytes.push(0u8)
+    }
+    let items: Vec<u64> = Vec.with_capacity(OUTBOUND_ITEMS)
+    for _ in 0u64..OUTBOUND_ITEMS {
+        items.push(0u64)
+    }
+    OutboundQueue {
+        bytes: move bytes,
+        head: 0u64,
+        used: 0u64,
+        item_bytes: move items,
+        first: 0u64,
+        count: 0u64,
+        replies_dropped: 0u64,
+    }
+}
+
+pub fn OutboundQueue.empty() -> OutboundQueue {
+    OutboundQueue {
+        bytes: [],
+        head: 0u64,
+        used: 0u64,
+        item_bytes: [],
+        first: 0u64,
+        count: 0u64,
+        replies_dropped: 0u64,
+    }
+}
+
+pub fn OutboundQueue.accepts(q: OutboundQueue, len: u64) -> bool {
+    if len == 0u64 {
+        return true
+    }
+    let cap = q.bytes.len()
+    let room = if cap >= OUTBOUND_RESERVE_BYTES { cap - OUTBOUND_RESERVE_BYTES } else { 0u64 }
+    len <= room
+        && q.used + len <= room
+        && q.count + OUTBOUND_RESERVE_ITEMS < q.item_bytes.len()
+}
+
+fn OutboundQueue.append(mut q: OutboundQueue, data: [u8]) {
+    let cap = q.bytes.len()
+    let tail = (q.head + q.used) % cap
+    write_wrapped(mut q.bytes.slice_mut(0u64, cap), tail, data)
+    let slot = (q.first + q.count) % q.item_bytes.len()
+    q.item_bytes[slot] = data.len()
+    q.count += 1u64
+    q.used += data.len()
+}
+
+pub fn OutboundQueue.push(mut q: OutboundQueue, data: [u8]) fails { TermError } {
+    if data.len() == 0u64 {
+        return
+    }
+    let cap = q.bytes.len()
+    let usable = if cap >= OUTBOUND_RESERVE_BYTES { cap - OUTBOUND_RESERVE_BYTES } else { 0u64 }
+    if data.len() > usable {
+        fail .Limit
+    }
+    if !q.accepts(data.len()) {
+        fail .Busy
+    }
+    q.append(data)
+}
+
+fn OutboundQueue.push_reserved(mut q: OutboundQueue, data: [u8]) -> bool {
+    if data.len() == 0u64 {
+        return true
+    }
+    let cap = q.bytes.len()
+    let avail = if cap >= q.used { cap - q.used } else { 0u64 }
+    if avail < data.len() || q.count >= q.item_bytes.len() {
+        return false
+    }
+    q.append(data)
+    true
+}
+
+pub fn OutboundQueue.push_partial(mut q: OutboundQueue, data: [u8]) -> u64 {
+    if data.len() == 0u64 || q.count + OUTBOUND_RESERVE_ITEMS >= q.item_bytes.len() {
+        return 0u64
+    }
+    let cap = q.bytes.len()
+    let used_plus_res = q.used + OUTBOUND_RESERVE_BYTES
+    let room = if cap >= used_plus_res { cap - used_plus_res } else { 0u64 }
+    let take = if data.len() < room { data.len() } else { room }
+    if take == 0u64 {
+        return 0u64
+    }
+    q.append(data[0u64..take])
+    take
+}
+
+pub fn OutboundQueue.push_reply(mut q: OutboundQueue, data: [u8]) {
+    if !q.push_reserved(data) {
+        q.replies_dropped += 1u64
+    }
+}
+
+pub fn OutboundQueue.push_key(mut q: OutboundQueue, data: [u8]) fails { TermError } {
+    if !q.push_reserved(data) {
+        fail .Busy
+    }
+}
+
+pub fn OutboundQueue.front_len(q: OutboundQueue) -> u64 {
+    if q.count == 0u64 {
+        return 0u64
+    }
+    let item = q.item_bytes[q.first]
+    let to_end = q.bytes.len() - q.head
+    if item < to_end { item } else { to_end }
+}
+
+pub fn OutboundQueue.front_slice(q: OutboundQueue) -> [u8] from { q } {
+    let n = q.front_len()
+    q.bytes.view_of()[q.head..q.head + n]
+}
+
+pub fn OutboundQueue.consume(mut q: OutboundQueue, n: u64) {
+    let cap = q.bytes.len()
+    q.head = (q.head + n) % cap
+    q.used -= n
+    let rem = q.item_bytes[q.first] - n
+    q.item_bytes[q.first] = rem
+    if rem == 0u64 {
+        q.first = (q.first + 1u64) % q.item_bytes.len()
+        q.count -= 1u64
+    }
+}
+
+pub fn OutboundQueue.clear(mut q: OutboundQueue) {
+    q.head = 0u64
+    q.used = 0u64
+    q.first = 0u64
+    q.count = 0u64
+}
+
+pub struct IoSession {
+    pub pty_id: u32
+    pub pid: u32
+    pub raw_fd: i32
+    pub phase: IoSessionPhase
+    pub outbound: OutboundQueue
+    pub input_ended: bool
+    pub refused_len: u64
+    pub recorded: bool
+    pub exit_seen: bool
+    pub exit_record: Option<ExitRecord>
+    pub killed: bool
+    pub has_deadline: bool
+    pub deadline_ns: u64
+    pub read_watch: Option<zrowui_ext.IoToken>
+    pub read_armed: bool
+    pub write_watch: Option<zrowui_ext.IoToken>
+    pub write_armed: bool
+    pub exit_watch: Option<zrowui_ext.IoToken>
+    pub exit_armed: bool
+    pub held_replies: Vec<u8>
+    pub read_buf: std.bytes.Bytes
+}
+
+pub fn IoSession.new(pty_id: u32, pid: u32, raw_fd: i32) -> IoSession {
+    IoSession {
+        pty_id: pty_id,
+        pid: pid,
+        raw_fd: raw_fd,
+        phase: .Running,
+        outbound: OutboundQueue.new(),
+        input_ended: false,
+        refused_len: 0u64,
+        recorded: false,
+        exit_seen: false,
+        exit_record: .None,
+        killed: false,
+        has_deadline: false,
+        deadline_ns: 0u64,
+        read_watch: .None,
+        read_armed: false,
+        write_watch: .None,
+        write_armed: false,
+        exit_watch: .None,
+        exit_armed: false,
+        held_replies: [],
+        read_buf: std.bytes.Bytes.with_capacity(16384u64),
+    }
+}
+
+pub fn IoSession.drop_queue(mut s: IoSession) {
+    s.outbound.clear()
+    s.refused_len = 0u64
+    if s.held_replies.len() > 0u64 {
+        s.outbound.replies_dropped += 1u64
+        s.held_replies.clear()
+    }
+}
+
+pub fn IoSession.queue_reply(mut s: IoSession, data: [u8], paste_open: bool) {
+    if s.phase != .Running {
+        s.outbound.replies_dropped += 1u64
+        return
+    }
+    if paste_open {
+        if data.len() <= IO_HELD_REPLY_BYTES - s.held_replies.len() {
+            for i in 0u64..data.len() {
+                s.held_replies.push(data[i])
+            }
+        } else {
+            s.outbound.replies_dropped += 1u64
+        }
+        return
+    }
+    s.outbound.push_reply(data)
+}
+
+pub fn IoSession.release_held_replies(mut s: IoSession) {
+    if s.held_replies.len() == 0u64 {
+        return
+    }
+    if s.phase != .Running {
+        s.held_replies.clear()
+        s.outbound.replies_dropped += 1u64
+        return
+    }
+    let tmp = std.mem.take(mut s.held_replies)
+    s.outbound.push_reply(tmp.view_of())
+}
+
+pub fn token_matches(opt: Option<zrowui_ext.IoToken>, tok: zrowui_ext.IoToken) -> bool {
+    match opt {
+        .Some(live) => live.index == tok.index && live.generation == tok.generation,
+        .None => false,
+    }
+}
+
+pub fn IoSession.owns_token(s: IoSession, tok: zrowui_ext.IoToken) -> bool {
+    token_matches(s.read_watch, tok)
+        || token_matches(s.write_watch, tok)
+        || token_matches(s.exit_watch, tok)
+}
+
+pub fn IoSession.attach_watches(
+    mut s: IoSession,
+    mut io_table: zrowui_ext.IoTable,
+    mut io_backend: zrowui_ext.IoBackendState,
+) fails { zrowui_ext.ExtError } {
+    if s.raw_fd >= 0i32 {
+        let rt = io_table.watch(mut io_backend, .Read, s.raw_fd)?
+        s.read_watch = .Some(rt)
+    }
+    if s.pid > 0u32 {
+        let et = io_table.watch(mut io_backend, .Exit, s.pid.to_i32())?
+        s.exit_watch = .Some(et)
+    }
+    s.ensure_armed(mut io_table, mut io_backend)
+}
+
+pub fn IoSession.ensure_armed(
+    mut s: IoSession,
+    mut io_table: zrowui_ext.IoTable,
+    mut io_backend: zrowui_ext.IoBackendState,
+) {
+    if s.phase != .Running {
+        return
+    }
+    if !s.input_ended && !s.read_armed {
+        if s.read_watch is .Some(tok) {
+            s.read_armed = (try io_table.arm(mut io_backend, tok)).is_ok()
+        }
+    }
+    if s.outbound.count > 0u64 && !s.write_armed {
+        if s.write_watch is .None && s.raw_fd >= 0i32 {
+            s.write_watch = (try io_table.watch(mut io_backend, .Write, s.raw_fd)).ok()
+        }
+        if s.write_watch is .Some(tok) {
+            s.write_armed = (try io_table.arm(mut io_backend, tok)).is_ok()
+        }
+    }
+    if s.exit_record.is_none() && !s.exit_seen && !s.exit_armed {
+        if s.exit_watch is .Some(tok) {
+            s.exit_armed = (try io_table.arm(mut io_backend, tok)).is_ok()
+        }
+    }
+}
+
+pub fn IoSession.cancel_io_watches(
+    mut s: IoSession,
+    mut io_table: zrowui_ext.IoTable,
+    mut io_backend: zrowui_ext.IoBackendState,
+) -> bool {
+    if s.read_watch is .Some(tok) {
+        let ok = match (try io_table.cancel(mut io_backend, tok)) {
+            .Ok(_) => true,
+            .Err(zrowui_ext.ExtError.StaleHandle) => true,
+            .Err(_) => false,
+        }
+        if !ok {
+            return false
+        }
+        s.read_watch = .None
+        s.read_armed = false
+    }
+    if s.write_watch is .Some(tok) {
+        let ok = match (try io_table.cancel(mut io_backend, tok)) {
+            .Ok(_) => true,
+            .Err(zrowui_ext.ExtError.StaleHandle) => true,
+            .Err(_) => false,
+        }
+        if !ok {
+            return false
+        }
+        s.write_watch = .None
+        s.write_armed = false
+    }
+    true
+}
+
+pub fn IoSession.cancel_exit_watch(
+    mut s: IoSession,
+    mut io_table: zrowui_ext.IoTable,
+    mut io_backend: zrowui_ext.IoBackendState,
+) {
+    if s.exit_watch is .Some(tok) {
+        let ok = match (try io_table.cancel(mut io_backend, tok)) {
+            .Ok(_) => true,
+            .Err(zrowui_ext.ExtError.StaleHandle) => true,
+            .Err(_) => false,
+        }
+        if ok {
+            s.exit_watch = .None
+            s.exit_armed = false
+        }
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FlushStatus {
+    Drained,
+    Blocked,
+    Failed,
+}
+
+pub fn IoSession.flush_pending(mut s: IoSession, mut pool: PtyPool) -> FlushStatus needs { pty.PtySys, std.os.Libc } {
+    if s.outbound.count == 0u64 {
+        return .Drained
+    }
+    if s.pty_id == 0u32 {
+        s.drop_queue()
+        return .Failed
+    }
+    while s.outbound.count > 0u64 {
+        let n_front = s.outbound.front_len()
+        let out = pool.write_nonblock(s.pty_id, s.outbound.front_slice()[0u64..n_front])
+        match out {
+            .Wrote(n) => {
+                if n == 0u64 {
+                    return .Blocked
+                }
+                s.outbound.consume(n)
+            }
+            .Again => {
+                return .Blocked
+            }
+            .Failed => {
+                s.drop_queue()
+                return .Failed
+            }
+        }
+    }
+    .Drained
+}
+
+pub fn IoSession.try_reap(mut s: IoSession, mut pool: PtyPool) -> Option<ExitRecord> needs { pty.PtySys, std.os.Libc } {
+    if s.exit_record is .Some(rec) {
+        return .Some(rec)
+    }
+    if s.pty_id == 0u32 {
+        return .None
+    }
+    if pool.try_reap(s.pty_id) is .Some(rec) {
+        s.exit_record = .Some(rec)
+        return .Some(rec)
+    }
+    .None
+}
+
+pub fn IoSession.signal(mut s: IoSession, mut pool: PtyPool, sig: u32) needs { pty.PtySys, std.os.Libc } fails { TermError } {
+    if s.phase != .Running || s.exit_record.is_some() || s.exit_seen || s.pty_id == 0u32 {
+        fail .Stale
+    }
+    let pty_sig = posix_signal_to_pty(sig)?
+    pool.signal(s.pty_id, pty_sig)?
+}
+
+pub fn IoSession.resize(s: IoSession, mut pool: PtyPool, size: PtySize) needs { pty.PtySys, std.os.Libc } fails { TermError } {
+    if s.phase != .Running || s.pty_id == 0u32 {
+        return
+    }
+    pool.resize(s.pty_id, size)?
+}
+
+pub fn IoSession.request_end(mut s: IoSession, mut pool: PtyPool, now_ns: u64, timeout_ms: u32) needs { pty.PtySys, std.os.Libc } {
+    if s.exit_record.is_some() || s.has_deadline {
+        return
+    }
+    if s.pty_id != 0u32 {
+        let _r = try pool.signal(s.pty_id, .Hangup)
+    }
+    s.has_deadline = true
+    s.deadline_ns = now_ns + timeout_ms.to_u64() * 1000000u64
+}
+
+pub fn IoSession.advance_leader(mut s: IoSession, mut pool: PtyPool, now_ns: u64) needs { pty.PtySys, std.os.Libc } {
+    if s.exit_record.is_some() {
+        return
+    }
+    let _ = s.try_reap(mut pool)
+    if s.exit_record.is_some() {
+        return
+    }
+    if s.has_deadline {
+        if !s.killed && (s.exit_seen || now_ns >= s.deadline_ns) {
+            if s.pty_id != 0u32 {
+                let _r = try pool.signal(s.pty_id, .Kill)
+            }
+            s.killed = true
+        }
+    } else if !s.exit_seen {
+        return
+    }
+    let _ = s.try_reap(mut pool)
+}
+
+pub fn IoSession.kill_and_close_now(mut s: IoSession, mut pool: PtyPool) needs { pty.PtySys, std.os.Libc } {
+    s.drop_queue()
+    if s.pty_id != 0u32 {
+        if pool.kill_and_close(s.pty_id) is .Some(rec) {
+            s.exit_record = .Some(rec)
+        }
+        s.pty_id = 0u32
+    }
+    s.raw_fd = -1i32
+    s.phase = .Closed
+}
+
+pub struct OrphanRetiree {
+    pub session: IoSession
+}
+
+pub struct OrphanTable {
+    pub items: Vec<OrphanRetiree>
+}
+
+pub fn OrphanTable.new() -> OrphanTable {
+    OrphanTable { items: [] }
+}
+
+pub fn OrphanTable.count(o: OrphanTable) -> u64 {
+    o.items.len()
+}
+
+pub fn OrphanTable.push(mut o: OrphanTable, move s: IoSession) {
+    o.items.push(OrphanRetiree { session: move s })
+}
+
+pub fn OrphanTable.tick(
+    mut o: OrphanTable,
+    mut pool: PtyPool,
+    mut io_table: zrowui_ext.IoTable,
+    mut io_backend: zrowui_ext.IoBackendState,
+    now_ns: u64,
+) needs { pty.PtySys, std.os.Libc } {
+    let i: u64 = 0u64
+    while i < o.items.len() {
+        let done = {
+            let r = std.mem.replace(mut o.items[i], OrphanRetiree {
+                session: IoSession {
+                    pty_id: 0u32,
+                    pid: 0u32,
+                    raw_fd: -1i32,
+                    phase: .Closed,
+                    outbound: OutboundQueue.empty(),
+                    input_ended: true,
+                    refused_len: 0u64,
+                    recorded: true,
+                    exit_seen: true,
+                    exit_record: .None,
+                    killed: true,
+                    has_deadline: false,
+                    deadline_ns: 0u64,
+                    read_watch: .None,
+                    read_armed: false,
+                    write_watch: .None,
+                    write_armed: false,
+                    exit_watch: .None,
+                    exit_armed: false,
+                    held_replies: [],
+                    read_buf: std.bytes.Bytes.new(),
+                }
+            })
+            let _ = r.session.cancel_io_watches(mut io_table, mut io_backend)
+            r.session.advance_leader(mut pool, now_ns)
+            if r.session.exit_record.is_some() {
+                r.session.cancel_exit_watch(mut io_table, mut io_backend)
+            }
+            let finished = r.session.read_watch.is_none()
+                && r.session.write_watch.is_none()
+                && (r.session.exit_record.is_some() || r.session.pty_id == 0u32)
+            if finished {
+                r.session.kill_and_close_now(mut pool)
+                true
+            } else {
+                o.items[i] = move r
+                false
+            }
+        }
+        if done {
+            let last = o.items.len() - 1u64
+            if i != last {
+                let tail = o.items.pop() catch { NotFound => { break } }
+                o.items[i] = move tail
+            } else {
+                let _ = o.items.pop() catch { NotFound => { break } }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+pub fn OrphanTable.shutdown_all(mut o: OrphanTable, mut pool: PtyPool) needs { pty.PtySys, std.os.Libc } {
+    while o.items.len() > 0u64 {
+        let r = o.items.pop() catch { NotFound => { break } }
+        r.session.kill_and_close_now(mut pool)
+    }
+}

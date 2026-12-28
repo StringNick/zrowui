@@ -1,0 +1,312 @@
+namespace zrowui_window
+
+// Window coordinator: frame lifecycle, visibility, unpresented retry, show/hide/close/resize,
+// and config application (`packages/native/src/window.zig` + `window/frame.zig`).
+
+pub fn WindowRecord.set_running(mut w: WindowRecord, on: bool) {
+    if w.link_running == on {
+        return
+    }
+    w.link_running = on
+    if on {
+        w.stats.link_unpauses += 1u64
+        w.stats.state = w.stats.state | zrowui_abi.PLATFORM_WINDOW_STATE_LINK_RUNNING
+        w.present_wake_state = PRESENT_LINK
+    } else {
+        w.stats.state = w.stats.state & ~zrowui_abi.PLATFORM_WINDOW_STATE_LINK_RUNNING
+        w.present_wake_state = PRESENT_IDLE
+    }
+    w.effects.push(.SetPaused(w.id, !on))
+}
+
+pub fn WindowRecord.mark_dirty(mut w: WindowRecord, now_ns: u64) {
+    w.need_full = true
+    if w.offscreen {
+        w.dirty = true
+        return
+    }
+    w.wake(now_ns)
+}
+
+pub fn WindowRecord.mark_scroll(mut w: WindowRecord, now_ns: u64) {
+    w.wake(now_ns)
+}
+
+@overflow(wrap)
+pub fn WindowRecord.wake(mut w: WindowRecord, now_ns: u64) {
+    let _t = now_ns
+    w.dirty = true
+    w.stats.dirty_requests += 1u64
+    if (w.visible || w.draws_occluded()) && !w.hidden {
+        w.set_running(true)
+    }
+}
+
+pub fn WindowRecord.sync_visibility(mut w: WindowRecord, platform_visible: bool, active_space: bool, now_ns: u64) -> bool {
+    let rose = platform_visible && !w.appkit_visible
+    if platform_visible != w.appkit_visible {
+        w.framelog.log_visibility(platform_visible)
+    }
+    w.appkit_visible = platform_visible
+    if platform_visible {
+        w.seen_visible = true
+    }
+    let effective_v = platform_visible || occlusion_grace(w.seen_visible, sat_sub_u64(now_ns, w.created_ns))
+    w.occluded = !effective_v
+    w.visible = !w.occluded || w.draws_occluded()
+    let clear_bits = zrowui_abi.INPUT_WINDOW_STATE_VISIBLE | zrowui_abi.INPUT_WINDOW_STATE_ACTIVE_SPACE
+    let v_bit = if platform_visible { zrowui_abi.INPUT_WINDOW_STATE_VISIBLE } else { 0u32 }
+    let s_bit = if active_space { zrowui_abi.INPUT_WINDOW_STATE_ACTIVE_SPACE } else { 0u32 }
+    w.stats.state = (w.stats.state & ~clear_bits) | v_bit | s_bit
+    if rose {
+        w.unpresented.new_episode()
+    }
+    rose
+}
+
+pub fn WindowRecord.show(mut w: WindowRecord, show_before_first_frame: bool, now_ns: u64) {
+    w.user_closed = false
+    w.closed_sent = false
+    w.request_ns = 0u64
+    w.stats.state = (w.stats.state | zrowui_abi.PLATFORM_WINDOW_STATE_SHOWN) & ~zrowui_abi.PLATFORM_WINDOW_STATE_CLOSED
+    if show_before_first_frame {
+        w.hidden = false
+        w.effects.push(.Show(w.id))
+        if w.dirty {
+            w.set_running(true)
+        } else {
+            w.mark_scroll(now_ns)
+        }
+        return
+    }
+    if w.dirty || !w.drawn_once {
+        w.dirty = false
+        w.drawn_once = true
+        w.stats.frames_drawn += 1u64
+    }
+    w.hidden = false
+    w.effects.push(.Show(w.id))
+    if w.dirty {
+        w.set_running(true)
+    }
+}
+
+pub fn WindowRecord.hide(mut w: WindowRecord) {
+    w.hidden = true
+    w.unpresented.new_episode()
+    w.effects.push(.Hide(w.id))
+    w.stats.state = w.stats.state & ~zrowui_abi.PLATFORM_WINDOW_STATE_SHOWN
+    let keep_running = w.pointer.has_deferred_ends(w.closed_sent, w.retiring)
+        || w.pointer.input_retry_needs_tick(w.hidden, w.occluded)
+        || w.text_owed
+    w.set_running(keep_running)
+}
+
+/// Evaluates `ask` close policy escape (`CLOSE_ESCAPE_NS` = 5 s).
+pub fn WindowRecord.ask_escape(mut w: WindowRecord, now_ns: u64) -> bool {
+    if w.request_ns != 0u64 && sat_sub_u64(now_ns, w.request_ns) >= CLOSE_ESCAPE_NS {
+        return true
+    }
+    if w.request_ns == 0u64 {
+        w.request_ns = now_ns
+    }
+    false
+}
+
+/// Handles close button / `requestClose`. Returns `true` if window closed immediately,
+/// `false` if `window_close_request` should be emitted to JS.
+@overflow(wrap)
+pub fn WindowRecord.on_close(mut w: WindowRecord, now_ns: u64) -> bool {
+    w.stats.close_requests += 1u64
+    let immediate = if w.cfg.close_policy == zrowui_core_tree.WINDOW_CLOSE_IMMEDIATE {
+        true
+    } else {
+        w.ask_escape(now_ns)
+    }
+    if immediate {
+        w.hide_closed(now_ns)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn WindowRecord.hide_closed(mut w: WindowRecord, now_ns: u64) {
+    w.cancel_owned_wheel_for_close(now_ns)
+    w.user_closed = true
+    w.hide()
+    w.stats.state = w.stats.state | zrowui_abi.PLATFORM_WINDOW_STATE_CLOSED
+    let _ = w.emit_closed()
+}
+
+pub fn WindowRecord.emit_closed(mut w: WindowRecord) -> bool {
+    if w.closed_sent {
+        return false
+    }
+    let wait_for_end = w.pointer.close_input_owed()
+    w.closed_sent = !wait_for_end
+    w.has_last_state = false
+    w.has_last_chrome = false
+    !wait_for_end
+}
+
+pub fn WindowRecord.on_resize(
+    mut w: WindowRecord,
+    w_px: u32,
+    h_px: u32,
+    scale: f32,
+    live: bool,
+    resize_draws_inline: bool,
+    now_ns: u64,
+) -> bool {
+    w.stats.resizes += 1u64
+    w.stats.width_px = w_px
+    w.stats.height_px = h_px
+    w.stats.scale_milli = std.f32.round(scale * 1000.0f32).to_u32()
+    if resize_draws_inline && live && !w.hidden {
+        w.dirty = false
+        w.stats.live_frames += 1u64
+        true
+    } else {
+        w.mark_dirty(now_ns)
+        false
+    }
+}
+
+@overflow(wrap)
+pub fn WindowRecord.conclude_capture(mut w: WindowRecord) {
+    w.capture.conclude()
+    if !w.draws_occluded() {
+        w.effects.push(.SetKeepDrawing(w.id, false))
+        if w.occluded {
+            w.visible = false
+        }
+    }
+}
+
+pub fn WindowRecord.finish_frame(mut w: WindowRecord, mode: PresentMode, src_bgra: [u8], pw: u32, ph: u32, stage: SecretStage, effect_vibrancy: bool, secret_rects: [[u32; 4]], inspect_capture: bool) {
+    if mode is .Capture {
+        w.capture.keep_pixels(src_bgra, pw, ph, w.stats.scale_milli, w.stats.frames_drawn, stage, effect_vibrancy, secret_rects)
+        w.conclude_capture()
+        return
+    }
+    if inspect_capture {
+        w.capture.invalidate_inspector()
+    }
+}
+
+pub fn WindowRecord.apply_config(
+    mut w: WindowRecord,
+    next: zrowui_core_tree.WindowConfig,
+    next_title: str,
+    visible_raised: bool,
+    show_before_first_frame: bool,
+    owed_has_closed: bool,
+    now_ns: u64,
+) {
+    let title_changed = next_title != w.title
+    let d = config_diff(w.cfg, next, title_changed)
+    if d.mask != 0u32 {
+        if title_changed {
+            w.title = next_title.clone()
+        }
+        w.effects.push(.Apply(w.id, d.mask))
+    }
+    if d.background || w.cfg.style != next.style {
+        w.clear = clear_of(next.style, next.background_rgb)
+        w.mark_scroll(now_ns)
+    }
+    w.cfg = next
+    if d.show || (visible_raised && w.user_closed) {
+        if w.close_pending(owed_has_closed) {
+            w.show_after_close = true
+        } else {
+            w.show(show_before_first_frame, now_ns)
+        }
+    } else if d.hide {
+        w.show_after_close = false
+        if !w.user_closed {
+            w.hide()
+        }
+    }
+}
+
+pub fn WindowRecord.complete_deferred_show(mut w: WindowRecord, config_dirty: bool, owed_has_closed: bool, show_before_first_frame: bool, now_ns: u64) {
+    if !w.show_after_close || config_dirty || w.close_pending(owed_has_closed) {
+        return
+    }
+    w.show_after_close = false
+    w.show(show_before_first_frame, now_ns)
+}
+
+pub fn WindowRecord.request_capture_with(mut w: WindowRecord, opaque_vibrancy: bool, now_ns: u64) -> bool {
+    if !w.can_capture() {
+        return false
+    }
+    w.capture.capture_requested = true
+    if opaque_vibrancy {
+        w.capture.capture_opaque_vibrancy = true
+    }
+    w.capture.capture_next = true
+    if !w.hidden && w.draws_occluded() {
+        w.effects.push(.SetKeepDrawing(w.id, true))
+    }
+    w.wake(now_ns)
+    true
+}
+
+pub fn WindowRecord.sync_film_capture(mut w: WindowRecord, want_pixels: bool) {
+    if !w.capture.enabled {
+        return
+    }
+    w.capture.capture_film = want_pixels
+    w.capture.capture_next = w.capture.capture_always || w.capture.capture_film || w.capture.capture_requested
+}
+
+pub fn WindowRecord.retire(mut w: WindowRecord, now_ns: u64) {
+    if w.retiring {
+        return
+    }
+    w.retiring = true
+    w.cancel_owned_wheel_for_close(now_ns)
+    w.hide()
+    let _emit = w.emit_closed()
+}
+
+pub fn WindowRecord.destroy(mut w: WindowRecord) {
+    w.release_text_state()
+    w.set_running(false)
+    w.effects.push(.Destroy(w.id))
+    let mask = zrowui_abi.PLATFORM_WINDOW_STATE_OPEN
+        | zrowui_abi.PLATFORM_WINDOW_STATE_LINK_RUNNING
+        | zrowui_abi.PLATFORM_WINDOW_STATE_SHOWN
+        | zrowui_abi.INPUT_WINDOW_STATE_VISIBLE
+    w.stats.state = w.stats.state & ~mask
+    w.surface_live = false
+}
+
+pub fn WindowRecord.fail_frame(mut w: WindowRecord, err: FrameErr, stage: FailStage, laid_out: bool, start_ns: u64, now_ns: u64) -> FailDisposition {
+    w.stats.frame_failures += 1u64
+    let disp = fail_frame_policy(err, stage, laid_out, w.capture.frame_capturing)
+    w.capture.frame_capturing = false
+    if disp.conclude_capture {
+        w.conclude_capture()
+    }
+    if disp.mark_failing {
+        w.frames_failing = true
+    }
+    w.stats.last_failure = disp.status
+    let diag = zrowui_core_wire.FrameDiag.new()
+    diag.fill(disp.cause)
+    w.framelog.log_failure(FrameLogFailure {
+        status: disp.status,
+        stage: stage.name(),
+        record: diag,
+        draw_start_ns: start_ns,
+        after_frame: w.framelog.frames.len().to_u32(),
+    })
+    if disp.retry_dirty {
+        w.mark_dirty(now_ns)
+    }
+    disp
+}

@@ -1,0 +1,845 @@
+// Selecting text that is no field, over as many texts as a container has.
+//
+// `.selectable()` on a container (or `Style.user_select(true)` on a single text) lets the pointer select in it: drag, double and triple click,
+// Shift+click; Cmd+C copies, Cmd+A takes all of it. The app hears nothing of the moves and mounts nothing for them: the engine draws the
+// selected part of every text itself. `on_selection_change` comes once, when the pointer lets go.
+//
+// Events only note where the pointer was; `selection_frame` works them out after the layout of the next frame, where text can be measured. So
+// many moves between two frames cost one.
+//
+// A text is known by its path from the container, made of keys and places among siblings. That is how a row of a virtual list that is
+// scrolled away stays selected: its text is kept from the last mount that had it, and when the row comes back it is the same text again.
+namespace zrowui_ui
+
+/// How a text follows the one before it.
+@derive(Copy, Eq, Show)
+enum Joint {
+    /// Right behind it.
+    None
+    /// On the same line at a distance.
+    Gap
+    Line
+}
+
+struct SelLeaf {
+    path: u64
+    /// Path of the virtual list it is in, 0 when it is in none.
+    list: u64
+    /// Key of its row there.
+    row: str
+    node: zrowui_core_wire.Handle
+    /// UTF-16 units.
+    len: u32
+    before: Joint
+    /// Between the text before and this one may be rows that were never mounted.
+    hole: bool
+    /// The words, from the mount before the text went away.
+    kept: str
+}
+
+/// A virtual list as it is mounted now.
+@derive(Copy)
+struct SelList {
+    path: u64
+    /// Its texts among all.
+    from: u64
+    to: u64
+    /// Rows are left out before the first and after the last one.
+    more_above: bool
+    more_below: bool
+    /// Where its first text is in the scrolled content.
+    y: f64
+}
+
+struct SelWalk {
+    leaves: Vec<SelLeaf>
+    lists: Vec<SelList>
+}
+
+@derive(Copy, Eq, Show)
+struct SelSpot {
+    path: u64
+    at: u32
+}
+
+/// From unit `a` of text `i` to unit `b` of text `j`.
+@derive(Copy, Eq, Show)
+struct SelRange {
+    i: u64
+    a: u32
+    j: u64
+    b: u32
+}
+
+@derive(Copy, Eq, Show)
+enum SelInputKind { Down, Move, Up, Cancel, Hover }
+
+@derive(Copy)
+struct SelInput {
+    kind: SelInputKind
+    x: f32
+    y: f32
+    clicks: u32
+    shift: bool
+    /// Null when the press selects nothing.
+    scope: zrowui_core_wire.Handle
+    hit: zrowui_core_wire.Handle
+    /// The text under the pointer, when it has links.
+    linked: zrowui_core_wire.Handle
+}
+
+pub struct SelectionState {
+    on: bool
+    scope: zrowui_core_wire.Handle
+    unit: zrowui_core_text_doc.SelectUnit
+    /// The unit first pressed, and the one under the pointer.
+    anchor: (SelSpot, SelSpot)
+    focus: (SelSpot, SelSpot)
+    /// Everything, with what is mounted later.
+    all: bool
+    doc: Vec<SelLeaf>
+    lists: Vec<SelList>
+    /// The tree is another than `doc` was made from.
+    stale: bool
+    /// The selection changed since it was last drawn.
+    fresh: bool
+    /// What the app last heard.
+    told: Option<SelRange>
+    todo: Vec<SelInput>
+    /// A press is on, as the events have it; `held` as the frames have it.
+    pressed: bool
+    held: bool
+    moved: bool
+    at: [f32; 2]
+    down: [f32; 2]
+    area: zrowui_core_wire.Handle
+    ticked: f64
+    link_node: zrowui_core_wire.Handle
+    link: str
+    over_link: bool
+}
+
+pub fn SelectionState.new() -> SelectionState {
+    let none = zrowui_core_wire.Handle.null()
+    let spot = SelSpot { path: 0u64, at: 0u32 }
+    SelectionState {
+        on: false, scope: none, unit: .Caret, anchor: (spot, spot), focus: (spot, spot), all: false, doc: [], lists: [], stale: false, fresh: false,
+        told: .None, todo: [], pressed: false, held: false, moved: false, at: [0.0f32; 2], down: [0.0f32; 2], area: none, ticked: 0.0f64 - 1.0f64,
+        link_node: none, link: "", over_link: false,
+    }
+}
+
+// ---- Views ----
+
+/// The text inside can be selected with the pointer, as one, and copied. Buttons, fields and what is `draggable` inside keep their presses and
+/// their text is left out, as is everything under `Style.user_select(false)`. The colour is that of `.selection_color`.
+///
+/// Rows of a virtual list stay selected while they are scrolled away. Give the container another key when it shows another document, or the
+/// selection stays with the rows it had.
+pub fn View.selectable<Msg>(move v: View<Msg>) -> View<Msg> {
+    let r = v.root.to_u64()
+    v.nodes[r].style = v.nodes[r].style.clone().user_select(true)
+    v
+}
+
+// ---- What a press may select ----
+
+/// The node has presses of its own, so none of them selects text.
+fn owns_presses<Msg>(r: Reconciler<Msg>, slot: u32) -> bool {
+    let n = r.nodes[slot.to_u64()]
+    if n.clickable || takes_text<Msg>(n) { return true }
+    for i in 0u64..n.handlers.len() {
+        match n.handlers[i].on {
+            .Click | .DoubleClick | .PointerDown | .PointerMove => return true,
+            _ => {},
+        }
+    }
+    match r.extras.acts.by_slot.get_view(slot) { .Some(b) => b.drag_kind.len() > 0u64, .None => false }
+}
+
+/// The outermost selectable node around `slot` with nothing between that forbids it or takes the press.
+fn scope_around<Msg>(r: Reconciler<Msg>, slot: u32) -> u32 {
+    let found = zrowui_core_wire.NONE_INDEX
+    let s = slot
+    while s != zrowui_core_wire.NONE_INDEX {
+        let i = s.to_u64()
+        match r.nodes[i].style.get_user_select() {
+            .Some(on) => { if on { found = s } else { break } },
+            .None => {},
+        }
+        if owns_presses<Msg>(r, s) || r.nodes[i].raised { break }
+        s = r.nodes[i].parent
+    }
+    found
+}
+
+/// Text that can be selected lies under the pointer.
+fn selects_at<Msg>(r: Reconciler<Msg>, engine: zrowui_engine.EngineContext) -> bool {
+    let slot = slot_under_pointer<Msg>(r, engine)
+    slot != zrowui_core_wire.NONE_INDEX && is_text<Msg>(r, slot) && scope_around<Msg>(r, slot) != zrowui_core_wire.NONE_INDEX
+}
+
+fn is_text<Msg>(r: Reconciler<Msg>, slot: u32) -> bool { r.nodes[slot.to_u64()].kind == .Text && !is_field_leaf<Msg>(r, slot) }
+
+// ---- The texts of a container ----
+
+fn path_step(h: u64, b: u8) -> u64 { (h ^ b.to_u64()).wrapping_mul(1_099_511_628_211u64) }
+
+fn path_of_child(path: u64, key: str, place: u64) -> u64 {
+    let h = path
+    if key.len() > 0u64 {
+        for i in 0u64..key.len() { h = path_step(h, key.byte(i)) }
+        return path_step(h, 0u8)
+    }
+    let n = place
+    for i in 0u32..3u32 {
+        h = path_step(h, (n & 0xFFu64).to_u8())
+        n = n >> 8u64
+    }
+    path_step(h, 1u8)
+}
+
+fn texts_of<Msg>(r: Reconciler<Msg>, engine: zrowui_engine.EngineContext, scope: u32) -> SelWalk {
+    let w = SelWalk { leaves: [], lists: [] }
+    walk_texts<Msg>(r, engine, scope, scope, 14_695_981_039_346_656_037u64, 0u64, "", mut w)
+    w
+}
+
+fn walk_texts<Msg>(
+    r: Reconciler<Msg>, engine: zrowui_engine.EngineContext, slot: u32, scope: u32, path: u64, list: u64, row: str, mut w: SelWalk,
+) {
+    let i = slot.to_u64()
+    let h = r.nodes[i].handle
+    if !engine.ctx.tree.is_live(h) || engine.ctx.tree.nodes[h.index.to_u64()].gfx.has(.Hidden) { return }
+    if slot != scope && (r.nodes[i].style.get_user_select() == .Some(false) || r.nodes[i].raised || owns_presses<Msg>(r, slot)) { return }
+    if is_text<Msg>(r, slot) {
+        let s = std.bytes.of_str(r.nodes[i].text)
+        w.leaves.push(SelLeaf {
+            path: path, list: list, row: row.clone(), node: h, len: zrowui_core_text_doc.utf16_len(s.view_of()), before: .Line, hole: false, kept: "",
+        })
+        return
+    }
+    let n = r.nodes[i].children.len()
+    // A list leaves its place for rows it does not mount.
+    let above = false
+    let below = false
+    if list == 0u64 {
+        for k in 0u64..n {
+            let c = r.nodes[i].children[k].to_u64()
+            if r.nodes[c].key == "__vtop" { above = true }
+            if r.nodes[c].key == "__vbot" { below = true }
+        }
+    }
+    let is_list = above || below
+    let first = w.leaves.len()
+    let last = zrowui_core_wire.NONE_INDEX
+    for k in 0u64..n {
+        let c = r.nodes[i].children[k]
+        // The header that sticks to the top is a second copy of a row.
+        if r.nodes[c.to_u64()].key == "__vsticky" { continue }
+        let had = w.leaves.len()
+        let step = path_of_child(path, r.nodes[c.to_u64()].key, k)
+        if is_list {
+            let key = r.nodes[c.to_u64()].key.clone()
+            walk_texts<Msg>(r, engine, c, scope, step, path, key, mut w)
+        } else {
+            walk_texts<Msg>(r, engine, c, scope, step, list, row, mut w)
+        }
+        if w.leaves.len() == had { continue }
+        if last != zrowui_core_wire.NONE_INDEX { w.leaves[had].before = if is_list { .Line } else { joint_of<Msg>(r, engine, slot, last, c) } }
+        last = c
+    }
+    if is_list {
+        let y = 0.0f64
+        if first < w.leaves.len() {
+            let top = engine.window_rect(h)
+            let mine = engine.window_rect(w.leaves[first].node)
+            if top is .Some(t) { if mine is .Some(m) { y = (m.y - t.y).to_f64() } }
+            if engine.scroll_info(h) is .Some(s) { y += s.y }
+        }
+        w.lists.push(SelList { path: path, from: first, to: w.leaves.len(), more_above: above, more_below: below, y: y })
+    }
+}
+
+/// How the texts of child `b` of `parent` follow those of child `a`.
+fn joint_of<Msg>(r: Reconciler<Msg>, engine: zrowui_engine.EngineContext, parent: u32, a: u32, b: u32) -> Joint {
+    let .Some(p) = engine.window_rect(r.nodes[a.to_u64()].handle) else { return .Line }
+    let .Some(q) = engine.window_rect(r.nodes[b.to_u64()].handle) else { return .Line }
+    let shared = std.f32.min(p.y + p.h, q.y + q.h) - std.f32.max(p.y, q.y)
+    if shared > std.f32.min(p.h, q.h) / 2.0f32 {
+        // Side by side.
+        let room = if q.x >= p.x { q.x - p.x - p.w } else { p.x - q.x - q.w }
+        return if room >= 2.0f32 { .Gap } else { .None }
+    }
+    let fd = r.nodes[parent.to_u64()].style.get_flex_dir()
+    let rows = fd == .Some(.Row) || fd == .Some(.RowReverse)
+    let fw = r.nodes[parent.to_u64()].style.get_flex_wrap()
+    // A row that wraps goes on in the next line.
+    if rows && (fw == .Some(.Wrap) || fw == .Some(.WrapReverse)) { return if (r.nodes[parent.to_u64()].style.get_col_gap() ?? 0.0f32) > 0.0f32 { .Gap } else { .None } }
+    .Line
+}
+
+// ---- The range ----
+
+fn SelectionState.index_of(s: SelectionState, path: u64) -> Option<u64> {
+    for i in 0u64..s.doc.len() { if s.doc[i].path == path { return .Some(i) } }
+    .None
+}
+
+fn spot_before(a: (u64, u32), b: (u64, u32)) -> bool { a.0 < b.0 || a.0 == b.0 && a.1 < b.1 }
+
+/// What is selected, `.None` for nothing. A caret counts when `empty` is set.
+fn SelectionState.range(s: SelectionState, empty: bool) -> Option<SelRange> {
+    if !s.on || s.doc.is_empty() { return .None }
+    let n = s.doc.len() - 1u64
+    if s.all { return .Some(SelRange { i: 0u64, a: 0u32, j: n, b: s.doc[n].len }) }
+    let .Some(p) = s.index_of(s.anchor.0.path) else { return .None }
+    let .Some(q) = s.index_of(s.focus.0.path) else { return .None }
+    let lo = (p, s.anchor.0.at)
+    let hi = (p, s.anchor.1.at)
+    if spot_before((q, s.focus.0.at), lo) { lo = (q, s.focus.0.at) }
+    if spot_before(hi, (q, s.focus.1.at)) { hi = (q, s.focus.1.at) }
+    if !empty && !spot_before(lo, hi) { return .None }
+    .Some(SelRange { i: lo.0, a: std.num.min(lo.1, s.doc[lo.0].len), j: hi.0, b: std.num.min(hi.1, s.doc[hi.0].len) })
+}
+
+fn part_of(g: SelRange, k: u64, len: u32) -> (u32, u32) { (if k == g.i { g.a } else { 0u32 }, if k == g.j { g.b } else { len }) }
+
+fn SelectionState.forget(mut s: SelectionState) {
+    if s.on { s.fresh = true }
+    s.on = false
+    s.all = false
+    s.held = false
+    s.doc.clear()
+    s.lists.clear()
+}
+
+fn words_of<Msg>(r: Reconciler<Msg>, leaf: SelLeaf) -> str {
+    let slot = slot_of_live<Msg>(r, leaf.node)
+    if slot == zrowui_core_wire.NONE_INDEX { leaf.kept.clone() } else { r.nodes[slot.to_u64()].text.clone() }
+}
+
+fn is_blank(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 }
+
+/// The selected text as it reads.
+fn selection_text<Msg>(r: Reconciler<Msg>) -> str {
+    let .Some(g) = r.extras.acts.selection.range(false) else { return "" }
+    texts_between<Msg>(r, g, g.i, g.j + 1u64)
+}
+
+/// The part of it in the row that text `at` is in; empty outside of a virtual list and while its words are not known.
+fn selection_row<Msg>(r: Reconciler<Msg>, g: SelRange, at: u64) -> str {
+    let row = r.extras.acts.selection.doc[at].row.clone()
+    let list = r.extras.acts.selection.doc[at].list
+    if row.is_empty() { return "" }
+    let (lo, hi) = (at, at + 1u64)
+    while lo > g.i && r.extras.acts.selection.doc[lo - 1u64].row == row && r.extras.acts.selection.doc[lo - 1u64].list == list { lo -= 1u64 }
+    while hi <= g.j && r.extras.acts.selection.doc[hi].row == row && r.extras.acts.selection.doc[hi].list == list { hi += 1u64 }
+    texts_between<Msg>(r, g, lo, hi)
+}
+
+fn texts_between<Msg>(r: Reconciler<Msg>, g: SelRange, lo: u64, hi: u64) -> str {
+    let out: Vec<u8> = []
+    for k in lo..hi {
+        let words = words_of<Msg>(r, r.extras.acts.selection.doc[k])
+        let bytes = std.bytes.of_str(words)
+        let (a, b) = part_of(g, k, r.extras.acts.selection.doc[k].len)
+        let part = zrowui_core_text_doc.slice16(bytes.view_of(), a, b)
+        if k > lo {
+            match r.extras.acts.selection.doc[k].before {
+                .None => {},
+                .Line => out.push(10u8),
+                .Gap => {
+                    let apart = out.is_empty() || is_blank(out[out.len() - 1u64]) || part.len() == 0u64 || is_blank(part[0u64])
+                    if !apart { out.push(32u8) }
+                },
+            }
+        }
+        for i in 0u64..part.len() { out.push(part[i]) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---- Mounts ----
+
+/// Before a mount: a selected row of a list may go away in it.
+fn selection_keeps<Msg>(mut r: Reconciler<Msg>) {
+    if !r.extras.acts.selection.on { return }
+    r.extras.acts.selection.stale = true
+    let .Some(g) = r.extras.acts.selection.range(true) else { return }
+    for k in g.i..g.j + 1u64 {
+        if r.extras.acts.selection.doc[k].list == 0u64 { continue }
+        let slot = slot_of_live<Msg>(r, r.extras.acts.selection.doc[k].node)
+        if slot == zrowui_core_wire.NONE_INDEX || r.nodes[slot.to_u64()].text == r.extras.acts.selection.doc[k].kept { continue }
+        r.extras.acts.selection.doc[k].kept = r.nodes[slot.to_u64()].text.clone()
+    }
+}
+
+/// Makes `doc` anew from the tree and puts the selected rows that are scrolled away back in their places.
+fn selection_renew<Msg>(mut r: Reconciler<Msg>, engine: zrowui_engine.EngineContext) {
+    r.extras.acts.selection.stale = false
+    let scope = slot_of_live<Msg>(r, r.extras.acts.selection.scope)
+    if scope == zrowui_core_wire.NONE_INDEX {
+        r.extras.acts.selection.forget()
+        return
+    }
+    let g = r.extras.acts.selection.range(true)
+    let SelWalk { leaves, lists } = texts_of<Msg>(r, engine, scope)
+    let old = std.mem.replace<Vec<SelLeaf>>(mut r.extras.acts.selection.doc, [])
+    let was = std.mem.replace<Vec<SelList>>(mut r.extras.acts.selection.lists, lists.clone())
+    r.extras.acts.selection.doc = if g is .Some(range) { with_rows_out_of_sight(move leaves, lists, old, was, range) } else { move leaves }
+    r.extras.acts.selection.fresh = true
+    if r.extras.acts.selection.all { return }
+    let lost = r.extras.acts.selection.index_of(r.extras.acts.selection.anchor.0.path).is_none()
+        || r.extras.acts.selection.index_of(r.extras.acts.selection.focus.0.path).is_none()
+    if lost { r.extras.acts.selection.forget() }
+}
+
+fn with_rows_out_of_sight(move leaves: Vec<SelLeaf>, lists: Vec<SelList>, old: Vec<SelLeaf>, was: Vec<SelList>, g: SelRange) -> Vec<SelLeaf> {
+    let now: Set<u64> = Set.new()
+    for i in 0u64..leaves.len() { now.insert(leaves[i].path) }
+    // Of each list: what of `old` goes before its rows and what after them.
+    let out: Vec<SelLeaf> = Vec.with_capacity(leaves.len())
+    let taken = 0u64
+    let rest: Vec<SelLeaf> = Vec.with_capacity(leaves.len())
+    while !leaves.is_empty() { rest.push(leaves.pop() catch { NotFound => { break } }) }
+    for l in 0u64..lists.len() {
+        let here = lists[l]
+        while taken < here.from { out.push(rest.pop() catch { NotFound => { break } }); taken += 1u64 }
+        let first = zrowui_core_wire.NONE_INDEX.to_u64()
+        let last = 0u64
+        for i in 0u64..old.len() {
+            if old[i].list != here.path || !now.contains(old[i].path) { continue }
+            if first == zrowui_core_wire.NONE_INDEX.to_u64() { first = i }
+            last = i
+        }
+        let jumped = first == zrowui_core_wire.NONE_INDEX.to_u64()
+        let down = true
+        if jumped { for k in 0u64..was.len() { if was[k].path == here.path { down = here.y >= was[k].y } } }
+        for i in g.i..std.num.min(g.j + 1u64, old.len()) {
+            if old[i].list != here.path || now.contains(old[i].path) || !here.more_above || !(if jumped { down } else { i < first }) { continue }
+            out.push(gone(old, i))
+        }
+        let begin = out.len()
+        while taken < here.to { out.push(rest.pop() catch { NotFound => { break } }); taken += 1u64 }
+        if begin > 0u64 && begin < out.len() && out[begin - 1u64].list == here.path { out[begin].hole = !follows(old, out[begin - 1u64].path, out[begin].path) }
+        let end = out.len()
+        for i in g.i..std.num.min(g.j + 1u64, old.len()) {
+            if old[i].list != here.path || now.contains(old[i].path) || !here.more_below || !(if jumped { !down } else { i > last }) { continue }
+            out.push(gone(old, i))
+        }
+        if end > 0u64 && end < out.len() && out[end - 1u64].list == here.path { out[end].hole = !follows(old, out[end - 1u64].path, out[end].path) }
+    }
+    while !rest.is_empty() { out.push(rest.pop() catch { NotFound => { break } }) }
+    out
+}
+
+fn gone(old: Vec<SelLeaf>, i: u64) -> SelLeaf {
+    SelLeaf {
+        path: old[i].path, list: old[i].list, row: old[i].row.clone(), node: old[i].node, len: old[i].len, before: old[i].before, hole: old[i].hole,
+        kept: old[i].kept.clone(),
+    }
+}
+
+/// `b` came right after `a`.
+fn follows(old: Vec<SelLeaf>, a: u64, b: u64) -> bool {
+    for i in 1u64..old.len() { if old[i].path == b { return old[i - 1u64].path == a && !old[i].hole } }
+    false
+}
+
+// ---- Host events ----
+
+/// After the engine has seen `ev`: notes what matters for the next frame.
+fn selection_sees<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, ev: zrowui_engine.HostInput) {
+    let none = zrowui_core_wire.Handle.null()
+    let note = SelInput { kind: .Move, x: ev.x, y: ev.y, clicks: ev.click_count, shift: false, scope: none, hit: none, linked: none }
+    match ev.kind {
+        .PointerDown => {
+            if ev.button != 0u32 || engine.pump.bar_drag != zrowui_core_wire.NONE_INDEX { return }
+            let slot = slot_under_pointer<Msg>(r, engine)
+            if slot == zrowui_core_wire.NONE_INDEX { return }
+            let scope = scope_around<Msg>(r, slot)
+            note.kind = .Down
+            note.shift = (ev.mods & zrowui_core_wire.INPUT_MOD_SHIFT) != 0u32
+            note.hit = r.nodes[slot.to_u64()].handle
+            note.linked = linked_text<Msg>(r, engine, slot)
+            if scope != zrowui_core_wire.NONE_INDEX {
+                note.scope = r.nodes[scope.to_u64()].handle
+                // As a field does, the text keeps its presses from what is dragged around it.
+                r.extras.acts.drag.armed = false
+            } else if note.linked == none {
+                // A button that works on the selection must find it.
+                if pressed_inside<Msg>(r, slot) || !r.extras.acts.selection.on { return }
+            }
+            r.extras.acts.selection.pressed = true
+        },
+        .PointerMove => {
+            if !r.extras.acts.selection.pressed {
+                let slot = slot_under_pointer<Msg>(r, engine)
+                if slot != zrowui_core_wire.NONE_INDEX { note.linked = linked_text<Msg>(r, engine, slot) }
+                if note.linked == none { over_link<Msg>(mut r, mut engine, none, .None); return }
+                note.kind = .Hover
+            }
+            let n = r.extras.acts.selection.todo.len()
+            if n > 0u64 && r.extras.acts.selection.todo[n - 1u64].kind == note.kind {
+                r.extras.acts.selection.todo[n - 1u64] = note
+                return
+            }
+        },
+        .PointerUp | .PointerCancel => {
+            if !r.extras.acts.selection.pressed || ev.button != 0u32 { return }
+            r.extras.acts.selection.pressed = false
+            note.kind = if ev.kind is .PointerUp { .Up } else { .Cancel }
+        },
+        .PointerExit => {
+            if !r.extras.acts.selection.pressed { over_link<Msg>(mut r, mut engine, none, .None) }
+            return
+        },
+        _ => return,
+    }
+    r.extras.acts.selection.todo.push(note)
+    engine.renderer.needs_frame = true
+}
+
+/// Something at or around `slot` does something with a press, a field aside.
+fn pressed_inside<Msg>(r: Reconciler<Msg>, slot: u32) -> bool {
+    let s = slot
+    while s != zrowui_core_wire.NONE_INDEX {
+        if takes_text<Msg>(r.nodes[s.to_u64()]) { return false }
+        if owns_presses<Msg>(r, s) { return true }
+        s = r.nodes[s.to_u64()].parent
+    }
+    false
+}
+
+fn linked_text<Msg>(r: Reconciler<Msg>, engine: zrowui_engine.EngineContext, slot: u32) -> zrowui_core_wire.Handle {
+    let h = r.nodes[slot.to_u64()].handle
+    if r.nodes[slot.to_u64()].kind == .Text && engine.ctx.tree.has_links(h.index) { h } else { zrowui_core_wire.Handle.null() }
+}
+
+// ---- Frames ----
+
+/// Before the layout: a pointer held near or past the edge of the area scrolls it.
+fn tick_selection<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, now_ms: f64) -> bool {
+    if !r.extras.acts.selection.held { return false }
+    let last = r.extras.acts.selection.ticked
+    r.extras.acts.selection.ticked = 0.0f64 - 1.0f64
+    let at = r.extras.acts.selection.at
+    let down = r.extras.acts.selection.down
+    // A press at the edge is not a drag yet.
+    if std.f32.abs(at[0] - down[0]) + std.f32.abs(at[1] - down[1]) < DRAG_START_PT { return false }
+    let area = r.extras.acts.selection.area
+    let .Some(i) = engine.scroll_info(area) else { return false }
+    let .Some(b) = engine.window_rect(area) else { return false }
+    let px = if i.max_x > 0.5f64 { edge_pull(at[0], b.x, b.w, SELECT_BAND_PT) } else { 0.0f64 }
+    let py = if i.max_y > 0.5f64 { edge_pull(at[1], b.y, b.h, SELECT_BAND_PT) } else { 0.0f64 }
+    let dt = if last < 0.0f64 { 0.0f64 } else { std.f64.clamp(now_ms - last, 0.0f64, 50.0f64) / 1000.0f64 }
+    let x = std.f64.clamp(i.x + px * SCROLL_PT_PER_S * dt, 0.0f64, std.f64.max(i.max_x, 0.0f64))
+    let y = std.f64.clamp(i.y + py * SCROLL_PT_PER_S * dt, 0.0f64, std.f64.max(i.max_y, 0.0f64))
+    if x != i.x || y != i.y {
+        let _ = engine.scroll_set_offset(area, x, y)
+        r.extras.acts.selection.moved = true
+    }
+    let goes = px < 0.0f64 && x > 0.0f64 || px > 0.0f64 && x < i.max_x || py < 0.0f64 && y > 0.0f64 || py > 0.0f64 && y < i.max_y
+    if goes { r.extras.acts.selection.ticked = now_ms }
+    goes
+}
+
+/// Text starts closer to an edge than things that are dragged, so the band is narrower than theirs.
+const SELECT_BAND_PT: f32 = 12.0f32
+
+/// After the layout: works out what the pointer did and shows what is selected.
+fn selection_frame<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext) needs { zrowui_text_engine.HbC } {
+    if r.extras.acts.selection.on && r.extras.acts.selection.stale { selection_renew<Msg>(mut r, engine) }
+    let todo = std.mem.replace<Vec<SelInput>>(mut r.extras.acts.selection.todo, [])
+    for i in 0u64..todo.len() {
+        let e = todo[i]
+        match e.kind {
+            .Down => selection_down<Msg>(mut r, mut engine, e),
+            .Move => {
+                if r.extras.acts.selection.held {
+                    r.extras.acts.selection.at = [e.x, e.y]
+                    r.extras.acts.selection.moved = true
+                }
+            },
+            .Up | .Cancel => {
+                if r.extras.acts.selection.held {
+                    r.extras.acts.selection.at = [e.x, e.y]
+                    selection_follows<Msg>(mut r, mut engine)
+                }
+                r.extras.acts.selection.held = false
+                if e.kind == .Up { follow_link<Msg>(mut r, mut engine, e) }
+                r.extras.acts.selection.link = ""
+            },
+            .Hover => {
+                let hit: Option<(u64, str)> = if e.linked.generation == 0u32 { .None } else { engine.text_run_at(e.linked, e.x, e.y) }
+                over_link<Msg>(mut r, mut engine, e.linked, match hit { .Some(at) => if at.1.is_empty() { .None } else { .Some(at.0) }, .None => .None })
+            },
+        }
+    }
+    if r.extras.acts.selection.moved { selection_follows<Msg>(mut r, mut engine) }
+    if r.extras.acts.selection.fresh { show_selection<Msg>(mut r, mut engine) }
+    if !r.extras.acts.selection.held { tell_selection<Msg>(mut r) }
+}
+
+fn selection_down<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, e: SelInput) needs { zrowui_text_engine.HbC } {
+    r.extras.acts.selection.link_node = e.linked
+    r.extras.acts.selection.link = link_under(mut engine, e.linked, e.x, e.y)
+    let scope = slot_of_live<Msg>(r, e.scope)
+    if scope == zrowui_core_wire.NONE_INDEX {
+        r.extras.acts.selection.forget()
+        return
+    }
+    let extends = e.shift && r.extras.acts.selection.on && r.extras.acts.selection.scope == e.scope
+    r.extras.acts.selection.at = [e.x, e.y]
+    r.extras.acts.selection.down = [e.x, e.y]
+    r.extras.acts.selection.area = area_around(engine, e.hit.index)
+    r.extras.acts.selection.ticked = 0.0f64 - 1.0f64
+    r.extras.acts.selection.held = true
+    if extends {
+        if r.extras.acts.selection.all {
+            let start = SelSpot { path: r.extras.acts.selection.doc[0u64].path, at: 0u32 }
+            r.extras.acts.selection.anchor = (start, start)
+            r.extras.acts.selection.all = false
+        }
+        selection_follows<Msg>(mut r, mut engine)
+        return
+    }
+    r.extras.acts.selection.on = true
+    r.extras.acts.selection.all = false
+    r.extras.acts.selection.scope = e.scope
+    r.extras.acts.selection.unit = zrowui_core_text_doc.unit_of(e.clicks)
+    let SelWalk { leaves, lists } = texts_of<Msg>(r, engine, scope)
+    r.extras.acts.selection.doc = move leaves
+    r.extras.acts.selection.lists = move lists
+    r.extras.acts.selection.fresh = true
+    let .Some(spot) = unit_under<Msg>(r, mut engine) else {
+        r.extras.acts.selection.forget()
+        return
+    }
+    r.extras.acts.selection.anchor = spot
+    r.extras.acts.selection.focus = spot
+}
+
+/// The selection goes to where the pointer is.
+fn selection_follows<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext) needs { zrowui_text_engine.HbC } {
+    r.extras.acts.selection.moved = false
+    let .Some(spot) = unit_under<Msg>(r, mut engine) else { return }
+    if spot == r.extras.acts.selection.focus { return }
+    r.extras.acts.selection.focus = spot
+    r.extras.acts.selection.fresh = true
+}
+
+/// The caret, word or line nearest to the pointer. What an area hides is out of reach: the pointer counts as at its edge.
+fn unit_under<Msg>(r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext) -> Option<(SelSpot, SelSpot)> needs { zrowui_text_engine.HbC } {
+    let at = r.extras.acts.selection.at
+    if engine.window_rect(r.extras.acts.selection.area) is .Some(b) {
+        if b.w > 2.0f32 && b.h > 2.0f32 { at = [std.f32.clamp(at[0], b.x + 1.0f32, b.x + b.w - 1.0f32), std.f32.clamp(at[1], b.y + 1.0f32, b.y + b.h - 1.0f32)] }
+    }
+    let best: Option<u64> = .None
+    let off = [0.0f32, 0.0f32]
+    let above = false
+    for i in 0u64..r.extras.acts.selection.doc.len() {
+        let .Some(b) = engine.window_rect(r.extras.acts.selection.doc[i].node) else { continue }
+        let d = [std.f32.abs(past(at[0], b.x, b.w)), std.f32.abs(past(at[1], b.y, b.h))]
+        if best.is_some() && (d[1] > off[1] || d[1] == off[1] && d[0] >= off[0]) { continue }
+        best = .Some(i)
+        off = d
+        above = at[1] < b.y
+    }
+    let .Some(i) = best else { return .None }
+    let path = r.extras.acts.selection.doc[i].path
+    let len = r.extras.acts.selection.doc[i].len
+    let unit = r.extras.acts.selection.unit
+    let u = 0u32
+    if off[1] > 0.0f32 && above && i == 0u64 {
+        u = 0u32
+    } else if off[1] > 0.0f32 && !above && i + 1u64 == r.extras.acts.selection.doc.len() {
+        u = len
+    } else if engine.text_place(r.extras.acts.selection.doc[i].node) is .Some(p) {
+        u = p.at(at[0], at[1]).offset16
+        // A word is the one of the letter pressed, not of the nearest gap between letters.
+        if unit != .Caret { if p.char_at(at[0], at[1]) is .Some(c) { u = c } }
+    }
+    let words = words_of<Msg>(r, r.extras.acts.selection.doc[i])
+    let bytes = std.bytes.of_str(words)
+    let (a, b) = zrowui_core_text_doc.unit_range(bytes.view_of(), u, unit)
+    .Some((SelSpot { path: path, at: a }, SelSpot { path: path, at: b }))
+}
+
+fn show_selection<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext) {
+    r.extras.acts.selection.fresh = false
+    let picks: Vec<zrowui_core_tree.TextPick> = []
+    if r.extras.acts.selection.range(false) is .Some(g) {
+        let color = selection_color_at<Msg>(r, slot_of_live<Msg>(r, r.extras.acts.selection.scope))
+        for k in g.i..g.j + 1u64 {
+            let h = r.extras.acts.selection.doc[k].node
+            let (a, b) = part_of(g, k, r.extras.acts.selection.doc[k].len)
+            if b > a && engine.ctx.tree.is_live(h) { picks.push(zrowui_core_tree.TextPick { node: h.index, generation: h.generation, start: a, end: b, color: color }) }
+        }
+    }
+    let _ = engine.ctx.tree.set_picks(move picks)
+}
+
+fn selection_color_at<Msg>(r: Reconciler<Msg>, slot: u32) -> zrowui_core_tree.Color {
+    let s = slot
+    while s != zrowui_core_wire.NONE_INDEX {
+        if r.extras.acts.by_slot.get_view(s) is .Some(b) { if b.field.selection is .Some(c) { return c } }
+        s = r.nodes[s.to_u64()].parent
+    }
+    let c = zrowui_core_text_doc.DEFAULT_SELECTION_COLOR
+    zrowui_core_tree.Color.new(c.r, c.g, c.b, c.a)
+}
+
+/// `on_selection_change`, once the selection rests.
+fn tell_selection<Msg>(mut r: Reconciler<Msg>) {
+    let now = r.extras.acts.selection.range(false)
+    if now == r.extras.acts.selection.told { return }
+    r.extras.acts.selection.told = now
+    let s = slot_of_live<Msg>(r, r.extras.acts.selection.scope)
+    while s != zrowui_core_wire.NONE_INDEX {
+        if any_handler<Msg>(r.nodes[s.to_u64()].handlers, .SelectionChange) {
+            let ev = UiEvent.of(.SelectionChange)
+            ev.value = selection_text<Msg>(r)
+            ev.x = r.extras.acts.selection.at[0]
+            ev.y = r.extras.acts.selection.at[1]
+            r.inbox.put(r.nodes[s.to_u64()].handle, .Target, move ev)
+            return
+        }
+        s = r.nodes[s.to_u64()].parent
+    }
+}
+
+// ---- Links ----
+
+/// The pointer is on run `run` of `h`, a link: the hand, and a line under it. `.None`: on no link.
+fn over_link<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, h: zrowui_core_wire.Handle, run: Option<u64>) {
+    r.extras.acts.selection.over_link = run.is_some()
+    engine.light_link(match run { .Some(k) => .Some((h, k)), .None => .None })
+}
+
+fn link_under(mut engine: zrowui_engine.EngineContext, h: zrowui_core_wire.Handle, x: f32, y: f32) -> str needs { zrowui_text_engine.HbC } {
+    if h.generation == 0u32 { return "" }
+    match engine.text_run_at(h, x, y) { .Some(hit) => hit.1.clone(), .None => "" }
+}
+
+/// Let go on the link that was pressed, with nothing selected on the way.
+fn follow_link<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, e: SelInput) needs { zrowui_text_engine.HbC } {
+    if r.extras.acts.selection.link.len() == 0u64 || r.extras.acts.selection.range(false).is_some() { return }
+    let h = r.extras.acts.selection.link_node
+    let link = link_under(mut engine, h, e.x, e.y)
+    if link != r.extras.acts.selection.link { return }
+    let ev = UiEvent.of(.Link)
+    ev.value = move link
+    ev.x = e.x
+    ev.y = e.y
+    r.inbox.put(h, .Nearest, move ev)
+}
+
+// ---- Keys ----
+
+/// Copy and Select All, when no field takes them.
+fn selection_key<Msg>(r: Reconciler<Msg>, engine: zrowui_engine.EngineContext, ev: UiEvent, at: u32) -> ClaimAct {
+    if ev.shift || ev.alt || !(if std.os.target() is .MacOs { ev.meta && !ev.ctrl } else { ev.ctrl && !ev.meta }) { return .None }
+    let latin = ev.key.len() == 1u64
+    let copies = if latin { ev.key == "c" || ev.key == "C" } else { ev.code == char_code(99u8) }
+    let takes = if latin { ev.key == "a" || ev.key == "A" } else { ev.code == char_code(97u8) }
+    if copies && r.extras.acts.selection.range(false).is_some() {
+        // A field with something selected copies that.
+        let own = match doc_at<Msg>(r, engine, at) { .Some(fi) => engine.fields[fi].ed.has_selection(), .None => false }
+        return if own { .None } else { .CopyText }
+    }
+    let scoped = slot_of_live<Msg>(r, r.extras.acts.selection.scope) != zrowui_core_wire.NONE_INDEX
+    if takes && scoped && doc_at<Msg>(r, engine, at).is_none() { .AllText } else { .None }
+}
+
+fn select_all_of<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, scope: u32) {
+    r.extras.acts.selection.forget()
+    let SelWalk { leaves, lists } = texts_of<Msg>(r, engine, scope)
+    r.extras.acts.selection.doc = move leaves
+    r.extras.acts.selection.lists = move lists
+    r.extras.acts.selection.scope = r.nodes[scope.to_u64()].handle
+    r.extras.acts.selection.on = true
+    r.extras.acts.selection.all = true
+    r.extras.acts.selection.stale = true
+    engine.renderer.needs_frame = true
+}
+
+// ---- For the app ----
+
+/// What `sess.selection()` tells beside the text.
+@derive(Eq, Show)
+pub struct SelectionSpan {
+    /// Keys of the virtual rows the selection starts and ends in, empty outside of a virtual list.
+    pub first_row: str
+    pub last_row: str
+    /// The selected text in those two rows, for an app that puts the rest together itself.
+    pub head: str
+    pub tail: str
+    /// `selected_text` has all of it. False when it goes over rows of a virtual list that were never mounted, after Select All or a jump: then
+    /// the app, which knows its rows, puts the text together.
+    pub complete: bool
+}
+
+/// The selected text as it reads: words of one line as they are written, blocks on lines of their own. Empty when nothing is selected. Fields
+/// have their own selection (`field_selection`).
+pub fn AppSession.selected_text<Msg>(s: AppSession<Msg>) -> str { selection_text<Msg>(s.reconciler) }
+
+pub fn AppSession.selection<Msg>(s: AppSession<Msg>) -> Option<SelectionSpan> {
+    let .Some(g) = s.reconciler.extras.acts.selection.range(false) else { return .None }
+    let complete = true
+    for k in g.i + 1u64..g.j + 1u64 { if s.reconciler.extras.acts.selection.doc[k].hole { complete = false } }
+    if s.reconciler.extras.acts.selection.all {
+        for l in 0u64..s.reconciler.extras.acts.selection.lists.len() {
+            let x = s.reconciler.extras.acts.selection.lists[l]
+            if x.more_above || x.more_below { complete = false }
+        }
+    }
+    .Some(SelectionSpan {
+        first_row: s.reconciler.extras.acts.selection.doc[g.i].row.clone(), last_row: s.reconciler.extras.acts.selection.doc[g.j].row.clone(),
+        head: selection_row<Msg>(s.reconciler, g, g.i), tail: selection_row<Msg>(s.reconciler, g, g.j), complete: complete,
+    })
+}
+
+/// Selects all text of the container `id`, a key, a key path or a test id. Rows of a virtual list that are mounted later are selected too.
+/// False when there is no such node.
+pub fn AppSession.select_all<Msg>(mut s: AppSession<Msg>, id: str) -> bool {
+    let .Some(h) = s.reconciler.find_node(id) else { return false }
+    let slot = slot_of_live<Msg>(s.reconciler, h)
+    if slot == zrowui_core_wire.NONE_INDEX { return false }
+    select_all_of<Msg>(mut s.reconciler, mut s.engine, slot)
+    true
+}
+
+pub fn AppSession.clear_selection<Msg>(mut s: AppSession<Msg>) {
+    s.reconciler.extras.acts.selection.forget()
+    s.engine.renderer.needs_frame = true
+}
+
+/// Puts the selected text on the clipboard, as Cmd+C does; for a menu. False when nothing is selected.
+pub fn AppSession.copy_selection<Msg>(mut s: AppSession<Msg>) -> bool {
+    let text = s.selected_text()
+    if text.is_empty() { return false }
+    s.reconciler.extras.acts.fields.copied = .Some(move text)
+    true
+}
+
+/// The link drawn at a window point, empty when there is none.
+pub fn AppSession.link_at<Msg>(mut s: AppSession<Msg>, x: f32, y: f32) -> str needs { zrowui_text_engine.HbC } {
+    let slot = slot_of_hit<Msg>(s.reconciler, s.engine, s.engine.hit_test_point(s.win, x, y) ?? zrowui_core_wire.NONE_INDEX)
+    if slot == zrowui_core_wire.NONE_INDEX { return "" }
+    link_under(mut s.engine, linked_text<Msg>(s.reconciler, s.engine, slot), x, y)
+}
+
+/// The cursor for where the pointer is, in the numbers of `ZROWUI_CURSOR_*`: what the nodes ask for, else a hand over a link and an I-beam over
+/// text that can be selected.
+pub fn AppSession.cursor_kind<Msg>(mut s: AppSession<Msg>) -> u8 {
+    if s.reconciler.extras.acts.selection.held { return zrowui_core_tree.CURSOR_KIND_TEXT }
+    let own = s.engine.cursor_kind(s.win)
+    if own != zrowui_core_tree.CURSOR_KIND_DEFAULT { return own }
+    if s.reconciler.extras.acts.selection.over_link { return zrowui_core_tree.CURSOR_KIND_POINTER }
+    if s.reconciler.extras.selectable_slots.is_empty() { return own }
+    let slot = slot_under_pointer<Msg>(s.reconciler, s.engine)
+    if slot == zrowui_core_wire.NONE_INDEX || !is_text<Msg>(s.reconciler, slot) || scope_around<Msg>(s.reconciler, slot) == zrowui_core_wire.NONE_INDEX { return own }
+    zrowui_core_tree.CURSOR_KIND_TEXT
+}

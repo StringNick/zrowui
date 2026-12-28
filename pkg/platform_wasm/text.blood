@@ -1,0 +1,639 @@
+// WebAssembly text engine reusing zrowui_text (grapheme/bidi/unicode/caret) and
+// zrowui_text_engine (uax14 line breaking) backed by WasmHostPort font metrics & raster.
+// Ports zrowui packages/native/src/platform/wasm/text.zig.
+namespace zrowui_platform_wasm
+
+pub const MAX_FONTS: u64 = 1024u64
+pub const MAX_ADVANCE_CACHE: u64 = 8192u64
+pub const FIT_SLACK: f32 = 1.0f32 / 1024.0f32
+pub const ELLIPSIS_UTF8: str = "…"
+pub const ELLIPSIS_CP: u32 = 0x2026u32
+pub const NO_CLUSTER: u32 = 0xFFFF_FFFFu32
+
+@derive(Copy, Eq, Show)
+pub enum TextError {
+    BadFont,
+    BadText,
+    TooBig,
+    Unsupported,
+    Platform,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextWrapMode {
+    Greedy,
+    Balance,
+    Pretty,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TruncateMode {
+    End,
+    Start,
+    Middle,
+}
+
+@derive(Eq, Show)
+pub struct FontEntry {
+    pub size: f32
+    pub scale: f32
+    pub weight: u32
+    pub italic: bool
+    pub family: u32
+    pub primary_name: str
+    pub ascent: f32
+    pub descent: f32
+    pub leading: f32
+    pub x_height: f32
+    pub m_advance: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct GlyphEntry {
+    pub font_id: u32
+    pub text_off: u32
+    pub text_len: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShapedGlyph {
+    pub id: u32
+    pub font: u32
+    pub x: f32
+    pub y: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShapedLine {
+    pub first: u32
+    pub count: u32
+    pub top: f32
+    pub baseline: f32
+    pub width: f32
+    pub height: f32
+    pub x: f32
+    pub rtl: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct CellMetrics {
+    pub advance: f32
+    pub ascent: f32
+    pub descent: f32
+    pub leading: f32
+    pub underline_position: f32
+    pub underline_thickness: f32
+    pub strikeout_position: f32
+    pub x_height: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct BitmapMeta {
+    pub w: u16
+    pub h: u16
+    pub left: i16
+    pub top: i16
+    pub color: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShapeOptions {
+    pub max_width: f32
+    pub max_lines: u32
+    pub line_height: f32
+    pub letter_spacing: f32
+    pub ellipsis: bool
+    pub truncate: TruncateMode
+    pub wrap: TextWrapMode
+    pub word_break: zrowui_text_engine.WordBreakMode
+    pub break_spaces: bool
+    pub forced_rtl: Option<bool>
+    pub glyph_limit: u64
+    pub justify: bool
+}
+
+pub fn ShapeOptions.default_opts() -> ShapeOptions {
+    ShapeOptions {
+        max_width: 0.0f32,
+        max_lines: 0u32,
+        line_height: 0.0f32,
+        letter_spacing: 0.0f32,
+        ellipsis: false,
+        truncate: .End,
+        wrap: .Greedy,
+        word_break: .Normal,
+        break_spaces: false,
+        forced_rtl: .None,
+        glyph_limit: 65536u64,
+        justify: false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+struct WasmCluster {
+    pub cp_start: u32
+    pub cp_end: u32
+    pub u8_start: u32
+    pub u8_end: u32
+    pub u16_start: u32
+    pub u16_end: u32
+    pub font_id: u32
+    pub adv: f32
+    pub raw_adv: f32
+    pub rune: u32
+    pub trim_ws: bool
+    pub is_nl: bool
+}
+
+@derive(Copy, Eq, Show)
+struct WasmSpan {
+    pub c_start: u32
+    pub c_ce: u32
+    pub c_end: u32
+    pub rtl: bool
+    pub width: f32
+    pub limit: f32
+    pub hard_break: bool
+}
+
+pub fn valid_font_magic(bytes: [u8]) -> bool {
+    if bytes.len() < 12u64 { return false }
+    let a = bytes[0u64]
+    let b = bytes[1u64]
+    let c = bytes[2u64]
+    let d = bytes[3u64]
+    (a == 0u8 && b == 1u8 && c == 0u8 && d == 0u8)
+        || (a == 0x4Fu8 && b == 0x54u8 && c == 0x54u8 && d == 0x4Fu8) // OTTO
+        || (a == 0x74u8 && b == 0x72u8 && c == 0x75u8 && d == 0x65u8) // true
+        || (a == 0x74u8 && b == 0x79u8 && c == 0x70u8 && d == 0x31u8) // typ1
+        || (a == 0x74u8 && b == 0x74u8 && c == 0x63u8 && d == 0x66u8) // ttcf
+        || (a == 0x77u8 && b == 0x4Fu8 && c == 0x46u8 && d == 0x46u8) // wOFF
+        || (a == 0x77u8 && b == 0x4Fu8 && c == 0x46u8 && d == 0x32u8) // wOF2
+}
+
+pub fn family_installed(name: str) -> bool {
+    zrowui_core_tree.font_same_name_str(name, "system-ui")
+        || zrowui_core_tree.font_same_name_str(name, "sans-serif")
+        || zrowui_core_tree.font_same_name_str(name, "serif")
+        || zrowui_core_tree.font_same_name_str(name, "monospace")
+}
+
+fn is_hard_newline(cp: u32) -> bool {
+    cp == 0x0Au32 || cp == 0x0Du32 || cp == 0x0Bu32 || cp == 0x0Cu32
+        || cp == 0x0085u32 || cp == 0x2028u32 || cp == 0x2029u32
+}
+
+fn is_trim_space(cp: u32) -> bool {
+    cp == 0x20u32 || cp == 0x09u32 || cp == 0x3000u32
+}
+
+fn is_whitespace_cluster(cluster: str) -> bool {
+    cluster.is_empty() || cluster == " " || cluster == "\t" || cluster == "\n"
+        || cluster == "\r" || cluster == "\r\n"
+}
+
+pub struct WasmTextEngine {
+    pub identity: u64
+    pub font_gen: u64
+    pub current_epoch: u32
+    pub cfg_gen: u32
+    pub seen_cfg_gen: u32
+    pub builds: u32
+    pub fonts: Vec<FontEntry>
+    pub glyph_pool: Vec<str>
+    pub glyph_map: Map<str, u32>
+    pub adv_cache: Map<str, f32>
+    pub out_glyphs: Vec<ShapedGlyph>
+    pub out_lines: Vec<ShapedLine>
+    pub out_stops: Vec<zrowui_text.CaretStop>
+    pub out_clines: Vec<zrowui_text.CaretLine>
+    pub out_width: f32
+    pub out_height: f32
+}
+
+pub fn WasmTextEngine.new() -> WasmTextEngine {
+    WasmTextEngine {
+        identity: 1u64,
+        font_gen: 1u64,
+        current_epoch: 1u32,
+        cfg_gen: 1u32,
+        seen_cfg_gen: 1u32,
+        builds: 0u32,
+        fonts: [],
+        glyph_pool: [],
+        glyph_map: Map.new(),
+        adv_cache: Map.new(),
+        out_glyphs: [],
+        out_lines: [],
+        out_stops: [],
+        out_clines: [],
+        out_width: 0.0f32,
+        out_height: 0.0f32,
+    }
+}
+
+@overflow(wrap)
+pub fn WasmTextEngine.reset_caches(mut e: WasmTextEngine) {
+    e.fonts.clear()
+    e.glyph_pool.clear()
+    e.glyph_map = Map.new()
+    e.adv_cache = Map.new()
+    e.font_gen += 1u64
+}
+
+@overflow(wrap)
+pub fn WasmTextEngine.notify_fonts_loaded(mut e: WasmTextEngine) {
+    e.current_epoch += 1u32
+    if e.current_epoch == 0u32 { e.current_epoch = 1u32 }
+    e.cfg_gen += 1u32
+}
+
+pub fn WasmTextEngine.follow_system(mut e: WasmTextEngine) -> bool {
+    if e.cfg_gen == e.seen_cfg_gen { return false }
+    e.seen_cfg_gen = e.cfg_gen
+    e.reset_caches()
+    true
+}
+
+pub fn WasmTextEngine.intern_font<H: WasmHostPort>(
+    mut e: WasmTextEngine,
+    host: H,
+    size: f32,
+    scale: f32,
+    weight: u32,
+    italic: bool,
+    family: u32,
+    primary_name: str,
+) -> u32 fails { TextError } {
+    if !(size > 0.0f32) || !std.f32.is_finite(size) || !(scale > 0.0f32) || !std.f32.is_finite(scale) {
+        fail .BadFont
+    }
+    for i in 0u64..e.fonts.len() {
+        let f = e.fonts[i]
+        if f.size == size && f.scale == scale && f.weight == weight && f.italic == italic
+            && f.family == family && f.primary_name == primary_name
+        {
+            return i.to_u32()
+        }
+    }
+    if e.fonts.len() >= MAX_FONTS { fail .BadFont }
+    let (rc, metrics) = WasmHostPort.text_metrics(
+        host,
+        size,
+        scale,
+        weight,
+        italic,
+        family,
+        std.bytes.of_str(primary_name).view_of(),
+    )
+    let asc = if rc == 0i32 && std.f32.is_finite(metrics[0u64]) && metrics[0u64] >= 0.0f32 { metrics[0u64] } else { size * 0.8f32 }
+    let desc = if rc == 0i32 && std.f32.is_finite(metrics[1u64]) && metrics[1u64] >= 0.0f32 { metrics[1u64] } else { size * 0.2f32 }
+    let lead = if rc == 0i32 && std.f32.is_finite(metrics[2u64]) && metrics[2u64] >= 0.0f32 { metrics[2u64] } else { 0.0f32 }
+    let xh = if rc == 0i32 && std.f32.is_finite(metrics[3u64]) && metrics[3u64] >= 0.0f32 { metrics[3u64] } else { size * 0.5f32 }
+    let m_adv = if rc == 0i32 && std.f32.is_finite(metrics[4u64]) && metrics[4u64] >= 0.0f32 { metrics[4u64] } else { size * 0.6f32 }
+    let id = e.fonts.len().to_u32()
+    e.fonts.push(FontEntry {
+        size: size, scale: scale, weight: weight, italic: italic, family: family,
+        primary_name: primary_name.clone(),
+        ascent: asc, descent: desc, leading: lead, x_height: xh, m_advance: m_adv,
+    })
+    id
+}
+
+fn WasmTextEngine.intern_glyph(mut e: WasmTextEngine, font_id: u32, cluster: str) -> u32 {
+    let key = "$font_id:$cluster"
+    if e.glyph_map.lookup(key.clone()) is .Some(existing) {
+        return existing
+    }
+    let idx = e.glyph_pool.len().to_u32()
+    e.glyph_pool.push(cluster.clone())
+    e.glyph_map.insert(key, idx)
+    idx
+}
+
+fn WasmTextEngine.measure_cluster<H: WasmHostPort>(mut e: WasmTextEngine, host: H, font_id: u32, cluster: str) -> f32 {
+    if cluster.is_empty() { return 0.0f32 }
+    let key = "$font_id:$cluster"
+    if e.adv_cache.lookup(key.clone()) is .Some(cached) {
+        return cached
+    }
+    let f = e.fonts[font_id.to_u64()]
+    let w_raw = WasmHostPort.text_measure(
+        host,
+        f.size,
+        f.scale,
+        f.weight,
+        f.italic,
+        f.family,
+        std.bytes.of_str(f.primary_name).view_of(),
+        std.bytes.of_str(cluster).view_of(),
+    )
+    let w = if std.f32.is_finite(w_raw) && w_raw >= 0.0f32 { w_raw } else { 0.0f32 }
+    if cluster.len() <= 64u64 {
+        if e.adv_cache.len() >= MAX_ADVANCE_CACHE {
+            e.adv_cache = Map.new()
+        }
+        e.adv_cache.insert(key, w)
+    }
+    w
+}
+
+/// Shapes UTF-8 text into lines, glyphs, and caret stops using zrowui_text + uax14.
+pub fn WasmTextEngine.shape<H: WasmHostPort>(
+    mut e: WasmTextEngine,
+    host: H,
+    text: str,
+    size: f32,
+    scale: f32,
+    weight: u32,
+    italic: bool,
+    family: u32,
+    fam_name: str,
+    opts: ShapeOptions,
+) fails { TextError } {
+    if !std.f32.is_finite(opts.letter_spacing) || opts.max_width != opts.max_width {
+        fail .BadText
+    }
+    let fid = e.intern_font(host, size, scale, weight, italic, family, fam_name)?
+    let f0 = e.fonts[fid.to_u64()]
+    let bytes = std.bytes.of_str(text)
+    if !zrowui_core_wire.is_valid_utf8(bytes.view_of()) {
+        fail .BadText
+    }
+
+    // Step 1: decode code points + UAX #29 grapheme stream (reuses zrowui_text).
+    let cps: Vec<u32> = []
+    let cp_u8: Vec<u32> = []
+    let cp_u16: Vec<u32> = []
+    let gstart: Vec<bool> = []
+    let stream = zrowui_text.GraphemeStream.new()
+    let off8: u64 = 0u64
+    let off16: u32 = 0u32
+    while off8 < bytes.len() {
+        let d = zrowui_text.decode_utf8(bytes.view_of(), off8)
+        cp_u8.push(off8.to_u32())
+        cp_u16.push(off16)
+        cps.push(d.cp)
+        gstart.push(stream.push(d.cp))
+        off8 += d.len.to_u64()
+        off16 += if d.cp > 0xFFFFu32 { 2u32 } else { 1u32 }
+    }
+    cp_u8.push(off8.to_u32())
+    cp_u16.push(off16)
+
+    // Step 2: UAX #14 line breaks (reuses zrowui_text_engine).
+    let n_cp = cps.len()
+    let lb: Vec<zrowui_text_engine.Break> = Vec.with_capacity<zrowui_text_engine.Break>(n_cp + 1u64)
+    for _i in 0u64..(n_cp + 1u64) {
+        lb.push(.None)
+    }
+    zrowui_text_engine.uax14_breaks(cps.view_of(), mut lb)
+    zrowui_text_engine.uax14_tailor(cps.view_of(), gstart.view_of(), mut lb, opts.word_break, opts.break_spaces)
+
+    // Step 3: Paragraph base direction (reuses zrowui_text.paragraphs_directed).
+    let paras: Vec<zrowui_text.Paragraph> = []
+    zrowui_text.paragraphs_directed(bytes.view_of(), opts.forced_rtl, mut paras)
+    let para_rtl: Vec<bool> = Vec.with_capacity<bool>(n_cp + 1u64)
+    let pi: u64 = 0u64
+    for i in 0u64..(n_cp + 1u64) {
+        let u16p = cp_u16[i]
+        while pi + 1u64 < paras.len() && paras[pi + 1u64].utf16 <= u16p {
+            pi += 1u64
+        }
+        para_rtl.push(pi < paras.len() && paras[pi].rtl != 0u32)
+    }
+
+    // Step 4: Group code points into grapheme clusters and measure advances.
+    let clusters: Vec<WasmCluster> = []
+    let ci: u64 = 0u64
+    while ci < n_cp {
+        let c_start = ci.to_u32()
+        let first_cp = cps[ci]
+        ci += 1u64
+        while ci < n_cp && !gstart[ci] {
+            ci += 1u64
+        }
+        let c_end = ci.to_u32()
+        let u8s = cp_u8[c_start.to_u64()]
+        let u8e = cp_u8[c_end.to_u64()]
+        let is_nl = is_hard_newline(first_cp)
+        let trim_ws = !is_nl && !opts.break_spaces && is_trim_space(first_cp)
+        let raw_adv = if is_nl { 0.0f32 } else { e.measure_cluster(host, fid, text[u8s.to_u64()..u8e.to_u64()].clone()) }
+        let adv = if is_nl { 0.0f32 } else { raw_adv + opts.letter_spacing }
+        clusters.push(WasmCluster {
+            cp_start: c_start, cp_end: c_end, u8_start: u8s, u8_end: u8e,
+            u16_start: cp_u16[c_start.to_u64()], u16_end: cp_u16[c_end.to_u64()],
+            font_id: fid, adv: adv, raw_adv: raw_adv, rune: first_cp,
+            trim_ws: trim_ws, is_nl: is_nl,
+        })
+    }
+
+    // Step 5: Greedy line breaking over clusters using UAX #14 opportunities.
+    let spans: Vec<WasmSpan> = []
+    let nc = clusters.len()
+    let boxed = opts.max_width > 0.0f32 || (opts.ellipsis && opts.max_lines != 0u32)
+    let box_w = if opts.max_width > 0.0f32 { opts.max_width } else { 0.0f32 }
+    if nc == 0u64 {
+        spans.push(WasmSpan {
+            c_start: 0u32, c_ce: 0u32, c_end: 0u32,
+            rtl: para_rtl.len() > 0u64 && para_rtl[0u64],
+            width: 0.0f32, limit: box_w, hard_break: true,
+        })
+    } else {
+        let p_start: u64 = 0u64
+        while p_start < nc {
+            if opts.max_lines != 0u32 && spans.len().to_u32() >= opts.max_lines { break }
+            let p_end = p_start
+            while p_end < nc && !clusters[p_end].is_nl { p_end += 1u64 }
+            let hit_nl = p_end < nc
+            let c_cur = p_start
+            while c_cur < p_end {
+                if opts.max_lines != 0u32 && spans.len().to_u32() >= opts.max_lines { break }
+                let rtl = para_rtl[clusters[c_cur].cp_start.to_u64()]
+                let pen: f32 = 0.0f32
+                let trimmed_w: f32 = 0.0f32
+                let last_brk: Option<u64> = .None
+                let last_brk_w: f32 = 0.0f32
+                let idx = c_cur
+                let broke = false
+                while idx < p_end {
+                    let cl = clusters[idx]
+                    if idx > c_cur && lb[cl.cp_start.to_u64()] != .None {
+                        last_brk = .Some(idx)
+                        last_brk_w = trimmed_w
+                    }
+                    let next_x = pen + cl.adv
+                    if boxed && !cl.trim_ws && idx > c_cur && next_x > box_w + FIT_SLACK {
+                        if last_brk is .Some(brk) {
+                            spans.push(WasmSpan {
+                                c_start: c_cur.to_u32(), c_ce: brk.to_u32(), c_end: brk.to_u32(),
+                                rtl: rtl, width: last_brk_w, limit: box_w, hard_break: false,
+                            })
+                            c_cur = brk
+                            broke = true
+                            break
+                        }
+                    }
+                    pen = next_x
+                    idx += 1u64
+                    if !cl.trim_ws { trimmed_w = pen }
+                }
+                if !broke {
+                    spans.push(WasmSpan {
+                        c_start: c_cur.to_u32(),
+                        c_ce: p_end.to_u32(),
+                        c_end: (if hit_nl { p_end + 1u64 } else { p_end }).to_u32(),
+                        rtl: rtl, width: trimmed_w, limit: box_w, hard_break: true,
+                    })
+                    c_cur = p_end
+                }
+            }
+            if !hit_nl { break }
+            p_start = p_end + 1u64
+        }
+    }
+
+    // Step 6: Emit shaped glyphs, lines, and caret stops (with optional ellipsis truncation).
+    e.out_glyphs.clear()
+    e.out_lines.clear()
+    e.out_stops.clear()
+    e.out_clines.clear()
+    let line_h = if opts.line_height > 0.0f32 { opts.line_height } else { f0.ascent + f0.descent + f0.leading }
+    let line_a = (line_h - f0.ascent - f0.descent) * 0.5f32 + f0.ascent
+    let top: f32 = 0.0f32
+    let max_w: f32 = 0.0f32
+    let n_spans = spans.len()
+    for li in 0u64..n_spans {
+        let sp = spans[li]
+        let first_g = e.out_glyphs.len().to_u32()
+        let first_s = e.out_stops.len().to_u32()
+        let is_last = li + 1u64 == n_spans
+        let has_more = sp.c_end.to_u64() < nc
+        let do_ell = is_last && opts.ellipsis && opts.max_lines != 0u32
+            && n_spans.to_u32() == opts.max_lines && (has_more || sp.width > sp.limit + 0.001f32)
+        let drawn_w = sp.width
+
+        if do_ell {
+            let ell_adv = e.measure_cluster(host, fid, ELLIPSIS_UTF8)
+            let ell_gid = e.intern_glyph(fid, ELLIPSIS_UTF8)
+            let room = sp.limit - ell_adv
+            let pen: f32 = 0.0f32
+            let ha = sp.c_start.to_u64()
+            while room > 0.0f32 && ha < sp.c_ce.to_u64() && pen + clusters[ha].adv <= room + FIT_SLACK {
+                let cl = clusters[ha]
+                let gid = e.intern_glyph(fid, text[cl.u8_start.to_u64()..cl.u8_end.to_u64()].clone())
+                e.out_glyphs.push(ShapedGlyph { id: gid, font: fid, x: pen, y: 0.0f32 })
+                e.out_stops.push(zrowui_text.CaretStop { utf16: cl.u16_start, utf8: cl.u8_start, lead: pen, trail: pen })
+                pen += cl.adv
+                ha += 1u64
+            }
+            e.out_glyphs.push(ShapedGlyph { id: ell_gid, font: fid, x: pen, y: 0.0f32 })
+            drawn_w = pen + ell_adv
+            e.out_stops.push(zrowui_text.CaretStop { utf16: off16, utf8: bytes.len().to_u32(), lead: drawn_w, trail: drawn_w })
+            e.out_clines.push(zrowui_text.CaretLine {
+                first: first_s, count: (e.out_stops.len().to_u32() - first_s),
+                rtl: if sp.rtl { 1u8 } else { 0u8 }, truncated: 1u8, _pad: [0u8; 6],
+            })
+        } else {
+            let pen: f32 = 0.0f32
+            for ci2 in sp.c_start.to_u64()..sp.c_ce.to_u64() {
+                let cl = clusters[ci2]
+                let gid = e.intern_glyph(fid, text[cl.u8_start.to_u64()..cl.u8_end.to_u64()].clone())
+                let gx = if sp.rtl { drawn_w - pen - cl.raw_adv } else { pen }
+                e.out_glyphs.push(ShapedGlyph { id: gid, font: fid, x: gx, y: 0.0f32 })
+                let sx = if sp.rtl { gx + cl.adv } else { gx }
+                e.out_stops.push(zrowui_text.CaretStop { utf16: cl.u16_start, utf8: cl.u8_start, lead: sx, trail: sx })
+                pen += cl.adv
+            }
+            let end_x = if sp.rtl { 0.0f32 } else { drawn_w }
+            let ce16 = if sp.c_ce.to_u64() < nc { clusters[sp.c_ce.to_u64()].u16_start } else { off16 }
+            let ce8 = if sp.c_ce.to_u64() < nc { clusters[sp.c_ce.to_u64()].u8_start } else { bytes.len().to_u32() }
+            e.out_stops.push(zrowui_text.CaretStop { utf16: ce16, utf8: ce8, lead: end_x, trail: end_x })
+            e.out_clines.push(zrowui_text.CaretLine {
+                first: first_s, count: (e.out_stops.len().to_u32() - first_s),
+                rtl: if sp.rtl { 1u8 } else { 0u8 }, truncated: 0u8, _pad: [0u8; 6],
+            })
+        }
+        e.out_lines.push(ShapedLine {
+            first: first_g, count: (e.out_glyphs.len().to_u32() - first_g),
+            top: top, baseline: top + line_a, width: drawn_w, height: line_h,
+            x: 0.0f32, rtl: sp.rtl,
+        })
+        if drawn_w > max_w { max_w = drawn_w }
+        top += line_h
+    }
+    if e.out_glyphs.len() > opts.glyph_limit { fail .TooBig }
+    e.out_width = max_w
+    e.out_height = top
+}
+
+pub fn WasmTextEngine.raster<H: WasmHostPort>(
+    e: WasmTextEngine,
+    host: H,
+    font_id: u32,
+    glyph_id: u32,
+    dx: f32,
+    shade: u32,
+    mut out_buf: [u8],
+) -> BitmapMeta fails { TextError } {
+    if font_id.to_u64() >= e.fonts.len() || glyph_id.to_u64() >= e.glyph_pool.len() {
+        fail .BadFont
+    }
+    let cluster = e.glyph_pool[glyph_id.to_u64()]
+    if is_whitespace_cluster(cluster) {
+        return BitmapMeta { w: 0u16, h: 0u16, left: 0i16, top: 0i16, color: false }
+    }
+    let f = e.fonts[font_id.to_u64()]
+    let (rc, meta) = WasmHostPort.text_raster(
+        host, f.size, f.scale, f.weight, f.italic, f.family,
+        std.bytes.of_str(f.primary_name).view_of(),
+        std.bytes.of_str(cluster).view_of(),
+        dx, shade, mut out_buf,
+    )
+    if rc == -1i32 { fail .TooBig }
+    if rc != 0i32 || meta[0u64] < 0i32 || meta[1u64] < 0i32 { fail .Platform }
+    BitmapMeta {
+        w: meta[0u64].to_u16(),
+        h: meta[1u64].to_u16(),
+        left: meta[2u64].to_i16(),
+        top: meta[3u64].to_i16(),
+        color: meta[4u64] != 0i32,
+    }
+}
+
+pub fn WasmTextEngine.cell_metrics<H: WasmHostPort>(
+    mut e: WasmTextEngine,
+    host: H,
+    size: f32,
+    scale: f32,
+    weight: u32,
+    italic: bool,
+    family: u32,
+    fam_name: str,
+) -> CellMetrics fails { TextError } {
+    let fid = e.intern_font(host, size, scale, weight, italic, family, fam_name)?
+    let f = e.fonts[fid.to_u64()]
+    let thick_raw = std.f32.floor(f.size * 0.06f32 + 0.5f32)
+    let thick = if thick_raw > 1.0f32 { thick_raw } else { 1.0f32 }
+    CellMetrics {
+        advance: f.m_advance,
+        ascent: f.ascent,
+        descent: f.descent,
+        leading: f.leading,
+        underline_position: if f.descent * 0.35f32 > 1.0f32 { f.descent * 0.35f32 } else { 1.0f32 },
+        underline_thickness: thick,
+        strikeout_position: -f.x_height * 0.5f32,
+        x_height: f.x_height,
+    }
+}
+
+pub fn WasmTextEngine.encode_families_header(mut e: WasmTextEngine) -> [u8; 16] {
+    e.builds += 1u32
+    let out: [u8; 16] = [0u8; 16]
+    out[0u64] = 1u8
+    out[4u64] = (e.current_epoch & 0xFFu32).to_u8()
+    out[5u64] = ((e.current_epoch >> 8u32) & 0xFFu32).to_u8()
+    out[6u64] = ((e.current_epoch >> 16u32) & 0xFFu32).to_u8()
+    out[7u64] = ((e.current_epoch >> 24u32) & 0xFFu32).to_u8()
+    out
+}

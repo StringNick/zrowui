@@ -1,0 +1,393 @@
+// Tests for ABI 1.5 trampoline layout, dynamic loader validation, framing, wake coalescing,
+// off-thread foreign-thread safety, and set handle lifecycle.
+namespace zrowui_ext
+
+fn make_valid_header() -> ModuleHeader {
+    ModuleHeader {
+        prefix_size: zrowui_abi.EXT_MODULE_SIZE_1_5.to_u32(),
+        abi_major: zrowui_abi.EXT_ABI_MAJOR,
+        abi_minor: zrowui_abi.EXT_ABI_MINOR,
+        prefix_flags: 0u32,
+        prefix_reserved: 0u32,
+        min_host_minor: 0u16,
+        request_protocol_version: 0u32,
+        extension_id: 0x1122334455667788u64,
+        ns: "zre_sample",
+        max_watches: 0u32,
+        hook_mask: HOOK_BIT_CREATE | HOOK_BIT_QUIESCE | HOOK_BIT_RELEASE | HOOK_BIT_TICK,
+    }
+}
+
+fn start_framed_set(count: u32) -> Vec<u8> {
+    let out: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    write_u32_le(mut out.items.slice_mut(0u64, 4u64), 0u64, count)
+    out
+}
+
+fn push_framed_record(mut out: Vec<u8>, path: str, flags: u32, id_bytes: [u8]) {
+    let hdr_start = out.len()
+    for _i in 0u64..RECORD_HEADER_BYTES {
+        out.push(0u8)
+    }
+    let pb = std.bytes.of_str(path)
+    write_u32_le(mut out.items.slice_mut(hdr_start, hdr_start + RECORD_HEADER_BYTES), 0u64, pb.len().to_u32())
+    write_u32_le(mut out.items.slice_mut(hdr_start, hdr_start + RECORD_HEADER_BYTES), 4u64, flags)
+    if (flags & RECORD_FLAG_UUID) != 0u32 {
+        for k in 0u64..16u64 {
+            if k < id_bytes.len() {
+                out[hdr_start + 8u64 + k] = id_bytes[k]
+            }
+        }
+    }
+    for i in 0u64..pb.len() {
+        out.push(pb[i])
+    }
+    let pad = align_up_u64(pb.len(), 4u64) - pb.len()
+    for _p in 0u64..pad {
+        out.push(0u8)
+    }
+    if (flags & RECORD_FLAG_BUILD_ID) != 0u32 {
+        let len_at = out.len()
+        for _i in 0u64..4u64 {
+            out.push(0u8)
+        }
+        write_u32_le(mut out.items.slice_mut(len_at, len_at + 4u64), 0u64, id_bytes.len().to_u32())
+        for i in 0u64..id_bytes.len() {
+            out.push(id_bytes[i])
+        }
+        let bpad = align_up_u64(id_bytes.len(), 4u64) - id_bytes.len()
+        for _p in 0u64..bpad {
+            out.push(0u8)
+        }
+    }
+}
+
+test "abi_trampoline_layout_and_host_slots" {
+    provide { ExtTrampC } {
+        assert ExtTrampC.verify_abi_layout() == 0i32
+        assert ExtTrampC.host_api_size() == 496u32
+        assert ExtTrampC.host_api_populated_count() == 60u32
+        assert zrowui_abi.EXT_ABI_HASH == 0x0f18d535u32
+        assert ExtTrampC.host_api() != 0u64
+        assert ExtTrampC.host_wake_fn() != 0u64
+    }
+}
+
+test "valid_namespace_rules" {
+    assert valid_namespace("zre_a")
+    assert valid_namespace("zre_Terminal_123")
+    let max64 = std.bytes.Bytes.with_capacity(64u64)
+    max64.push_str("zre_")
+    for _i in 0u64..60u64 {
+        max64.push_byte(0x61u8)
+    }
+    let s64 = std.bytes.Bytes.into_str_lossy(move max64)
+    assert valid_namespace(s64)
+
+    let over65 = std.bytes.Bytes.with_capacity(65u64)
+    over65.push_str("zre_")
+    for _i in 0u64..61u64 {
+        over65.push_byte(0x61u8)
+    }
+    let s65 = std.bytes.Bytes.into_str_lossy(move over65)
+    assert !valid_namespace(s65)
+    assert !valid_namespace("")
+    assert !valid_namespace("zre_")
+    assert !valid_namespace("foo_bar")
+    assert !valid_namespace("zre_bad-name")
+    assert !valid_namespace("zre_has space")
+}
+
+test "check_ext_path_policy" {
+    let fw: Option<str> = .Some("/App/Contents/Frameworks")
+    let no_fw: Option<str> = .None
+
+    assert check_ext_path("rel/ext.dylib", .Regular, .Some("/rel/ext.dylib"), no_fw) is .Some(r0) && r0.reason == .Path
+    assert check_ext_path("/missing.dylib", .Missing, .None, no_fw) is .Some(r1) && r1.reason == .Path
+    assert check_ext_path("/dir", .Other, .Some("/dir"), no_fw) is .Some(r2) && r2.reason == .Path
+    // Symlink allowed in dev mode when outside bundle.
+    assert check_ext_path("/dev/link.dylib", .Symlink, .Some("/dev/real.dylib"), no_fw).is_none()
+    // Symlink forbidden inside packaged bundle.
+    assert check_ext_path("/App/Contents/Frameworks/ext.dylib", .Symlink, .Some("/tmp/real.dylib"), fw) is .Some(r3) && r3.reason == .Path
+    // Direct child regular file in bundle allowed.
+    assert check_ext_path("/App/Contents/Frameworks/ext.dylib", .Regular, .Some("/App/Contents/Frameworks/ext.dylib"), fw).is_none()
+    // Nested subdirectory in bundle forbidden.
+    assert check_ext_path("/App/Contents/Frameworks/sub/ext.dylib", .Regular, .Some("/App/Contents/Frameworks/sub/ext.dylib"), fw) is .Some(r4) && r4.reason == .Path
+}
+
+test "validate_module_header_all_refusals" {
+    let ok = make_valid_header()
+    assert validate_module_header(ok, zrowui_abi.EXT_ABI_MINOR).is_none()
+
+    let small = make_valid_header()
+    small.prefix_size = zrowui_abi.EXT_MODULE_SIZE_1_0.to_u32() - 1u32
+    assert validate_module_header(small, 5u16) is .Some(r0) && r0.reason == .Malformed
+
+    let resv = make_valid_header()
+    resv.prefix_reserved = 1u32
+    assert validate_module_header(resv, 5u16) is .Some(r1) && r1.reason == .Malformed
+
+    let bad_major = make_valid_header()
+    bad_major.abi_major = 2u16
+    assert validate_module_header(bad_major, 5u16) is .Some(r2) && r2.reason == .AbiMajor
+
+    let too_new = make_valid_header()
+    too_new.min_host_minor = 6u16
+    assert validate_module_header(too_new, 5u16) is .Some(r3) && r3.reason == .HostTooOld
+
+    let missing_rel = make_valid_header()
+    missing_rel.hook_mask = HOOK_BIT_CREATE | HOOK_BIT_QUIESCE
+    assert validate_module_header(missing_rel, 5u16) is .Some(r4) && r4.reason == .Malformed
+
+    let zero_id = make_valid_header()
+    zero_id.extension_id = 0u64
+    assert validate_module_header(zero_id, 5u16) is .Some(r5) && r5.reason == .Malformed
+
+    let bad_ns = make_valid_header()
+    bad_ns.ns = "bad_ns"
+    assert validate_module_header(bad_ns, 5u16) is .Some(r6) && r6.reason == .Malformed
+
+    let watch_no_io = make_valid_header()
+    watch_no_io.max_watches = 4u32
+    assert validate_module_header(watch_no_io, 5u16) is .Some(r7) && r7.reason == .Malformed
+
+    let watch_over = make_valid_header()
+    watch_over.hook_mask = watch_over.hook_mask | HOOK_BIT_IO_READY
+    watch_over.max_watches = MAX_WATCHES + 1u32
+    assert validate_module_header(watch_over, 5u16) is .Some(r8) && r8.reason == .WatchSpace
+
+    let req_no_ver = make_valid_header()
+    req_no_ver.hook_mask = req_no_ver.hook_mask | HOOK_BIT_REQUEST
+    assert validate_module_header(req_no_ver, 5u16) is .Some(r9) && r9.reason == .Malformed
+
+    let ver_no_req = make_valid_header()
+    ver_no_req.request_protocol_version = 1u32
+    assert validate_module_header(ver_no_req, 5u16) is .Some(r10) && r10.reason == .Malformed
+
+    // 1.0 prefix size hides 1.3 optional attachment_text hook.
+    let short_text = make_valid_header()
+    short_text.prefix_size = zrowui_abi.EXT_MODULE_SIZE_1_0.to_u32()
+    short_text.hook_mask = short_text.hook_mask | HOOK_BIT_ATTACHMENT_TEXT
+    assert validate_module_header(short_text, 5u16) is .Some(r11) && r11.reason == .Malformed
+}
+
+test "check_extension_set_ordering_and_watch_windows" {
+    let windows = [WatchWindow.default(); 4]
+    let id1 = SetIdentity { id: 1u64, ns: "zre_one", watch: WatchRequest { ready: true, has_max: true, max: 16u32 } }
+    let id2 = SetIdentity { id: 2u64, ns: "zre_two", watch: WatchRequest { ready: true, has_max: true, max: 20u32 } }
+    let id3 = SetIdentity { id: 3u64, ns: "zre_three", watch: WatchRequest { ready: false, has_max: false, max: 0u32 } }
+    let ok_items = [id1, id2, id3]
+    assert check_extension_set(ok_items, mut windows).is_none()
+    assert windows[0].base == 0u32 && windows[0].limit == 16u32
+    assert windows[1].base == 16u32 && windows[1].limit == 20u32
+    assert windows[2].base == 0u32 && windows[2].limit == 0u32
+
+    // Too many (5 > MAX_EXTENSIONS).
+    let five = [
+        SetIdentity { id: 1u64, ns: "zre_one", watch: WatchRequest { ready: true, has_max: true, max: 16u32 } },
+        SetIdentity { id: 2u64, ns: "zre_two", watch: WatchRequest { ready: true, has_max: true, max: 20u32 } },
+        SetIdentity { id: 3u64, ns: "zre_three", watch: WatchRequest { ready: false, has_max: false, max: 0u32 } },
+        SetIdentity { id: 4u64, ns: "zre_four", watch: WatchRequest { ready: false, has_max: false, max: 0u32 } },
+        SetIdentity { id: 5u64, ns: "zre_five", watch: WatchRequest { ready: false, has_max: false, max: 0u32 } },
+    ]
+    assert check_extension_set(five, mut windows) is .Some(r0) && r0.refusal.reason == .TooMany && r0.index == 4u32
+
+    // Duplicate ID reported before duplicate namespace.
+    let dup = [
+        SetIdentity { id: 10u64, ns: "zre_dup", watch: WatchRequest { ready: false, has_max: false, max: 0u32 } },
+        SetIdentity { id: 10u64, ns: "zre_dup", watch: WatchRequest { ready: false, has_max: false, max: 0u32 } },
+    ]
+    assert check_extension_set(dup, mut windows) is .Some(r1) && r1.refusal.reason == .DuplicateId && r1.index == 1u32
+
+    let dup_ns = [
+        SetIdentity { id: 10u64, ns: "zre_same", watch: WatchRequest { ready: false, has_max: false, max: 0u32 } },
+        SetIdentity { id: 11u64, ns: "zre_same", watch: WatchRequest { ready: false, has_max: false, max: 0u32 } },
+    ]
+    assert check_extension_set(dup_ns, mut windows) is .Some(r2) && r2.refusal.reason == .DuplicateNamespace && r2.index == 1u32
+
+    // Watch space overflow (40 + 30 > 64).
+    let over = [
+        SetIdentity { id: 1u64, ns: "zre_w1", watch: WatchRequest { ready: true, has_max: true, max: 40u32 } },
+        SetIdentity { id: 2u64, ns: "zre_w2", watch: WatchRequest { ready: true, has_max: true, max: 30u32 } },
+    ]
+    assert check_extension_set(over, mut windows) is .Some(r3) && r3.refusal.reason == .WatchSpace
+}
+
+test "open_set_framed_and_refusal_encoding" {
+    provide { ExtTrampC, zrowui_ffi_shims.DlShimC } {
+        let reg = LoaderRegistry.new()
+
+        // Empty set (4-byte count = 0) succeeds and closes cleanly.
+        let empty = start_framed_set(0u32)
+        match open_set_framed(mut reg, empty.view_of(), 5u16) {
+            .Ok(h) => {
+                let hbuf = [0u8; 8]
+                write_set_handle(mut hbuf, h)
+                assert read_u32_le(hbuf, 0u64) == h.index
+                assert read_u32_le(hbuf, 4u64) == h.generation
+                assert reg.acquire_set(h).is_some()
+                assert reg.close_set(h) == .Busy
+                reg.release_set_use(h)
+                assert reg.close_set(h) == .Ok
+                assert reg.close_set(h) == .Stale
+                assert reg.acquire_set(h).is_none()
+            }
+            _ => assert false,
+        }
+
+        // Truncated header.
+        let trunc = [0u8; 10]
+        match open_set_framed(mut reg, trunc, 5u16) {
+            .Malformed => {}
+            _ => assert false,
+        }
+
+        // Unknown flags.
+        let bad_flags = start_framed_set(1u32)
+        push_framed_record(mut bad_flags, "/tmp/x.dylib", 0x80u32, [])
+        match open_set_framed(mut reg, bad_flags.view_of(), 5u16) {
+            .Malformed => {}
+            _ => assert false,
+        }
+
+        // Colliding UUID | BUILD_ID flags.
+        let both_flags = start_framed_set(1u32)
+        push_framed_record(mut both_flags, "/tmp/x.dylib", RECORD_FLAG_UUID | RECORD_FLAG_BUILD_ID, [1u8; 16])
+        match open_set_framed(mut reg, both_flags.view_of(), 5u16) {
+            .Malformed => {}
+            _ => assert false,
+        }
+
+        // Invalid BuildID lengths (0 and 33).
+        let bid0 = start_framed_set(1u32)
+        push_framed_record(mut bid0, "/tmp/x.dylib", RECORD_FLAG_BUILD_ID, [])
+        match open_set_framed(mut reg, bid0.view_of(), 5u16) {
+            .Malformed => {}
+            _ => assert false,
+        }
+        let bid33 = start_framed_set(1u32)
+        push_framed_record(mut bid33, "/tmp/x.dylib", RECORD_FLAG_BUILD_ID, [9u8; 33])
+        match open_set_framed(mut reg, bid33.view_of(), 5u16) {
+            .Malformed => {}
+            _ => assert false,
+        }
+
+        // Relative path with valid 20B BuildID refused at index 0 with reason Path.
+        let rel = start_framed_set(1u32)
+        push_framed_record(mut rel, "relative/ext.so", RECORD_FLAG_BUILD_ID, [7u8; 20])
+        match open_set_framed(mut reg, rel.view_of(), 5u16) {
+            .Refused(r, idx) => {
+                assert r.reason == .Path
+                assert idx == 0u32
+                let out = [0u8; 288]
+                write_load_refusal(mut out, r, idx)
+                assert read_u32_le(out, 0u64) == LoadReason.Path.to_u32()
+                assert read_u32_le(out, 4u64) == 0u32
+                assert read_u32_le(out, 24u64) > 0u32
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "wake_coalescing_stale_reuse_and_off_thread_safety" {
+    provide { ExtTrampC } {
+        let base_live = wake_live_count()
+        let .Some(tok) = wake_allocate(0xaaaabbbbccccddddu64, 42u64, 0u64, 0u64) else {
+            assert false
+            return
+        }
+        assert wake_live_count() == base_live + 1u32
+        assert wake_resolve(tok.slot, 0xaaaabbbbccccddddu64) is .Some(42u64)
+        assert wake_resolve(tok.slot, 0x1111u64).is_none()
+
+        // Multiple signals coalesce into a single wake_take.
+        assert wake_signal(tok) == .Ok
+        assert wake_signal(tok) == .Ok
+        // Foreign OS thread wakes without Blood TLS entry.
+        assert ExtTrampC.wake_signal_off_thread(tok.slot, tok.generation) == zrowui_abi.EXT_E_OK
+        assert wake_take(tok)
+        assert !wake_take(tok)
+
+        // Foreign OS thread calling host_api.validate must return EXT_E_BUSY.
+        assert ExtTrampC.validate_off_thread(ExtTrampC.host_api(), 0xaaaabbbbccccddddu64, tok.generation, tok.slot) == zrowui_abi.EXT_E_BUSY
+
+        // Stale mark race helper rejects wrong/stale generation after release.
+        let stale_gen = tok.generation
+        wake_release(tok)
+        assert wake_signal(tok) == .Shutdown
+        assert ExtTrampC.wake_test_mark(tok.slot, stale_gen) == 0i32
+        assert wake_resolve(tok.slot, 0xaaaabbbbccccddddu64).is_none()
+        assert wake_live_count() == base_live
+
+        // Slot reuse advances odd generation and rejects stale token.
+        let .Some(tok2) = wake_allocate(0x9999u64, 77u64, 0u64, 0u64) else {
+            assert false
+            return
+        }
+        if tok2.slot == tok.slot {
+            assert tok2.generation != stale_gen
+            assert wake_signal(WakeToken { slot: tok.slot, generation: stale_gen }) == .Shutdown
+        }
+        wake_release(tok2)
+    }
+}
+
+test "audit: utf8 path refusal, windows paths, and per-slot dispatch isolation" {
+    provide { ExtTrampC, zrowui_ffi_shims.DlShimC } {
+        let reg = LoaderRegistry.new()
+
+        // Invalid UTF-8 bytes in open_set_framed must be refused as Path ("the path is not UTF-8"), not lossy-replaced.
+        let bad_utf8 = start_framed_set(1u32)
+        // 24-byte header: len=5, flags=0, 16B zero uuid
+        bad_utf8.push(5u8); bad_utf8.push(0u8); bad_utf8.push(0u8); bad_utf8.push(0u8)
+        for _k in 0u64..20u64 { bad_utf8.push(0u8) }
+        // Path bytes: "/a\xFF\xFEb" + 3 pad bytes
+        bad_utf8.push(0x2fu8); bad_utf8.push(0x61u8); bad_utf8.push(0xFFu8); bad_utf8.push(0xFEu8); bad_utf8.push(0x62u8)
+        bad_utf8.push(0u8); bad_utf8.push(0u8); bad_utf8.push(0u8)
+        match open_set_framed(mut reg, bad_utf8.view_of(), 5u16) {
+            .Refused(r, idx) => {
+                assert r.reason == .Path
+                assert idx == 0u32
+            },
+            _ => assert false,
+        }
+
+        // Windows drive-letter & UNC paths pass check_ext_path, including backslash frameworks_dir direct-child check.
+        assert check_ext_path(
+            "C:\\app\\lib\\ext\\plug.dll",
+            .Regular,
+            .Some("C:\\app\\lib\\ext\\plug.dll"),
+            .Some("C:\\app\\lib\\ext\\"),
+        ).is_none()
+        assert check_ext_path(
+            "C:/app/lib/ext/plug.dll",
+            .Regular,
+            .Some("C:/app/lib/ext/plug.dll"),
+            .Some("C:/app/lib/ext"),
+        ).is_none()
+        assert check_ext_path(
+            "\\\\server\\share\\plug.dll",
+            .Regular,
+            .Some("\\\\server\\share\\plug.dll"),
+            .None,
+        ).is_none()
+        // Subdirectory under Windows bundle dir must still be refused.
+        assert check_ext_path(
+            "C:\\app\\lib\\ext\\sub\\plug.dll",
+            .Regular,
+            .Some("C:\\app\\lib\\ext\\sub\\plug.dll"),
+            .Some("C:\\app\\lib\\ext\\"),
+        ).is_some()
+
+        // Unique atomic extension identities & per-slot dispatch registration.
+        let id1 = next_ext_identity()
+        let id2 = next_ext_identity()
+        assert id1 != 0u64 && id2 != 0u64 && id1 != id2
+        let .Some(tok) = wake_allocate(id1, 101u64, 0u64, 0u64) else { assert false; return }
+        assert wake_set_dispatch(tok, 0u64, 0x1234u64)
+        // Stale token rejected by set_slot_dispatch.
+        assert !wake_set_dispatch(WakeToken { slot: tok.slot, generation: tok.generation + 2u32 }, 0u64, 0u64)
+        wake_release(tok)
+    }
+}

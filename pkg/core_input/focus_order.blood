@@ -1,0 +1,470 @@
+namespace zrowui_core_input
+
+// Logical focus traversal order (anchor-spliced popup Tab order, `core/focus_order.zig`).
+// Preserves physical pre-order across non-inert subtrees while splicing attached
+// layer subtrees immediately after their anchor (or owner) subtree.
+// Uses dynamic Vec stack with zero arbitrary depth cap (>64 deep trees handled cleanly).
+
+@derive(Copy, Eq, Show)
+struct FocusLink {
+    node: u32
+    target: u32
+}
+
+@derive(Copy, Eq, Show)
+struct FocusWalkFrame {
+    node: u32
+    in_splice: bool
+    cursor: u32
+}
+
+@derive(Copy)
+struct FocusOrderScan {
+    first: Option<u32>
+    last: Option<u32>
+    before: Option<u32>
+    next: Option<u32>
+    seen: bool
+    from: Option<u32>
+    scope: Option<u32>
+}
+
+fn focus_link_valid(tree: zrowui_core_tree.Tree, root_idx: u32, node: u32, target: u32) -> bool {
+    let none = zrowui_core_wire.NONE_INDEX
+    if target == node || target == root_idx {
+        return false
+    }
+    // Verify `target` lies inside `root_idx`'s active (non-inert) subtree and `node` is not an ancestor of `target`.
+    let p = target
+    let steps: u32 = 0u32
+    while steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH + 4u32 {
+        if p == node {
+            return false
+        }
+        if p == root_idx {
+            break
+        }
+        let pi = p.to_u64()
+        if pi >= tree.nodes.len() || tree.nodes[pi].inert_here() {
+            return false
+        }
+        let parent = tree.nodes[pi].parent
+        if parent == none {
+            return false
+        }
+        p = parent
+        steps += 1u32
+    }
+    if p != root_idx {
+        return false
+    }
+    // Verify `target` is not an ancestor of `node` (e.g. a layer's lexical owner wrapping the Layers host).
+    let q = tree.nodes[node.to_u64()].parent
+    let qsteps: u32 = 0u32
+    while q != none && qsteps <= zrowui_core_tree.MAX_LAYOUT_DEPTH + 4u32 {
+        if q == target {
+            return false
+        }
+        if q == root_idx {
+            break
+        }
+        q = tree.nodes[q.to_u64()].parent
+        qsteps += 1u32
+    }
+    true
+}
+
+fn focus_find_target(links: [FocusLink], node: u32) -> Option<u32> {
+    for i in 0u64..links.len() {
+        if links[i].node == node {
+            return .Some(links[i].target)
+        }
+    }
+    .None
+}
+
+fn focus_can_accept(tree: zrowui_core_tree.Tree, root_idx: u32, accepted: [FocusLink], node: u32, target: u32) -> bool {
+    let none = zrowui_core_wire.NONE_INDEX
+    let cur = target
+    let max_steps = accepted.len() + 1u64
+    let step: u64 = 0u64
+    while step <= max_steps {
+        let p = cur
+        let jumped: Option<u32> = .None
+        let psteps: u32 = 0u32
+        while psteps <= zrowui_core_tree.MAX_LAYOUT_DEPTH + 4u32 {
+            if p == node {
+                return false
+            }
+            if focus_find_target(accepted, p) is .Some(t) {
+                jumped = .Some(t)
+                break
+            }
+            if p == root_idx {
+                break
+            }
+            let parent = tree.nodes[p.to_u64()].parent
+            if parent == none {
+                break
+            }
+            p = parent
+            psteps += 1u32
+        }
+        let .Some(next_cur) = jumped else { return true }
+        if next_cur == node {
+            return false
+        }
+        cur = next_cur
+        step += 1u64
+    }
+    false
+}
+
+@overflow(wrap)
+fn focus_link_bit(node: u32) -> u64 {
+    1u64 << (node.to_u64() & 63u64)
+}
+
+fn focus_is_attached(links: [FocusLink], mask: u64, node: u32) -> bool {
+    if (mask & focus_link_bit(node)) == 0u64 {
+        return false
+    }
+    focus_find_target(links, node).is_some()
+}
+
+fn focus_build_links(tree: zrowui_core_tree.Tree, root_idx: u32, candidates: [FocusLink], mut accepted: Vec<FocusLink>) -> u64 {
+    let mask: u64 = 0u64
+    for i in 0u64..candidates.len() {
+        let cand = candidates[i]
+        if focus_can_accept(tree, root_idx, accepted.view_of(), cand.node, cand.target) {
+            accepted.push(cand)
+            mask = mask | focus_link_bit(cand.node)
+        }
+    }
+    mask
+}
+
+fn focus_next_order_step(
+    tree: zrowui_core_tree.Tree,
+    root: zrowui_core_wire.Handle,
+    mut st: FocusOrderScan,
+    idx: u32,
+) {
+    let is_from = match st.from {
+        .Some(f) => f == idx,
+        .None => false,
+    }
+    if is_from {
+        st.seen = true
+    }
+    if !has_flag(tree, idx, .Focusable) {
+        return
+    }
+    if st.scope is .Some(m) {
+        if !reaches(tree, root, idx, m) {
+            return
+        }
+    }
+    if st.first.is_none() {
+        st.first = .Some(idx)
+    }
+    st.last = .Some(idx)
+    if is_from {
+        return
+    }
+    if !st.seen {
+        st.before = .Some(idx)
+    } else if st.next.is_none() {
+        st.next = .Some(idx)
+    }
+}
+
+fn focus_link_target_of(tree: zrowui_core_tree.Tree, idx: u32) -> Option<u32> {
+    match anchor_of(tree, idx) {
+        .Some(a) => .Some(a),
+        .None => owner_of(tree, idx),
+    }
+}
+
+/// Finds the next or previous focusable node in logical (anchor-spliced) Tab order,
+/// restricted to `scope` when `.Some(m)`.
+pub fn next_focusable(
+    tree: zrowui_core_tree.Tree,
+    root: zrowui_core_wire.Handle,
+    from: Option<u32>,
+    backward: bool,
+    scope: Option<u32>,
+) -> Option<u32> {
+    if !tree.is_live(root) {
+        return .None
+    }
+    let none = zrowui_core_wire.NONE_INDEX
+    let candidates: Vec<FocusLink> = []
+    let phys = FocusOrderScan {
+        first: .None,
+        last: .None,
+        before: .None,
+        next: .None,
+        seen: from.is_none(),
+        from: from,
+        scope: scope,
+    }
+    let cur: Option<u32> = .Some(root.index)
+    while cur is .Some(i) {
+        if i != root.index {
+            if focus_link_target_of(tree, i) is .Some(t) {
+                if focus_link_valid(tree, root.index, i, t) {
+                    candidates.push(FocusLink { node: i, target: t })
+                }
+            }
+        }
+        if candidates.is_empty() {
+            focus_next_order_step(tree, root, mut phys, i)
+        }
+        cur = preorder_after(tree, root.index, i)
+    }
+    if candidates.is_empty() {
+        if from.is_none() {
+            return if backward { phys.last } else { phys.first }
+        }
+        return if backward {
+            match phys.before { .Some(v) => .Some(v), .None => phys.last }
+        } else {
+            match phys.next { .Some(v) => .Some(v), .None => phys.first }
+        }
+    }
+    let accepted: Vec<FocusLink> = []
+    let mask = focus_build_links(tree, root.index, candidates.view_of(), mut accepted)
+    let ws = FocusOrderScan {
+        first: .None,
+        last: .None,
+        before: .None,
+        next: .None,
+        seen: from.is_none(),
+        from: from,
+        scope: scope,
+    }
+    let stack: Vec<FocusWalkFrame> = []
+    focus_next_order_step(tree, root, mut ws, root.index)
+    stack.push(FocusWalkFrame { node: root.index, in_splice: false, cursor: first_child(tree, root.index) })
+    while !stack.is_empty() {
+        let top_idx = stack.len() - 1u64
+        if !stack[top_idx].in_splice {
+            let pushed = false
+            while stack[top_idx].cursor != none {
+                let c = stack[top_idx].cursor
+                stack[top_idx].cursor = next_sibling(tree, c)
+                if focus_is_attached(accepted.view_of(), mask, c) {
+                    continue
+                }
+                focus_next_order_step(tree, root, mut ws, c)
+                let fc = first_child(tree, c)
+                stack.push(FocusWalkFrame { node: c, in_splice: false, cursor: fc })
+                pushed = true
+                break
+            }
+            if !pushed {
+                stack[top_idx].in_splice = true
+                stack[top_idx].cursor = 0u32
+            }
+        } else {
+            let idx = stack[top_idx].cursor.to_u64()
+            let target_node = stack[top_idx].node
+            let spliced = false
+            while idx < accepted.len() {
+                let link = accepted[idx]
+                idx += 1u64
+                if link.target != target_node {
+                    continue
+                }
+                stack[top_idx].cursor = idx.to_u32()
+                focus_next_order_step(tree, root, mut ws, link.node)
+                let fc = first_child(tree, link.node)
+                stack.push(FocusWalkFrame { node: link.node, in_splice: false, cursor: fc })
+                spliced = true
+                break
+            }
+            if !spliced {
+                let _ = stack.pop() catch { NotFound => FocusWalkFrame { node: 0u32, in_splice: false, cursor: none } }
+            }
+        }
+    }
+    if from.is_none() {
+        return if backward { ws.last } else { ws.first }
+    }
+    if backward {
+        match ws.before { .Some(v) => .Some(v), .None => ws.last }
+    } else {
+        match ws.next { .Some(v) => .Some(v), .None => ws.first }
+    }
+}
+
+fn node_autofocus(tree: zrowui_core_tree.Tree, idx: u32) -> bool {
+    let ps = tree.nodes[idx.to_u64()].paint_slot
+    if ps == zrowui_core_wire.NONE_INDEX {
+        false
+    } else {
+        tree.paints[ps.to_u64()].style.autofocus
+    }
+}
+
+/// Finds the initial focusable node inside `scope` (autofocus first, else first focusable in logical order).
+pub fn scope_entry(
+    tree: zrowui_core_tree.Tree,
+    root: zrowui_core_wire.Handle,
+    scope: u32,
+) -> Option<u32> {
+    if !tree.is_live(root) {
+        return .None
+    }
+    let none = zrowui_core_wire.NONE_INDEX
+    let candidates: Vec<FocusLink> = []
+    let phys_first: Option<u32> = .None
+    let phys_auto: Option<u32> = .None
+    let cur: Option<u32> = .Some(root.index)
+    while cur is .Some(i) {
+        if i != root.index {
+            if focus_link_target_of(tree, i) is .Some(t) {
+                if focus_link_valid(tree, root.index, i, t) {
+                    candidates.push(FocusLink { node: i, target: t })
+                }
+            }
+        }
+        if candidates.is_empty() && has_flag(tree, i, .Focusable) && reaches(tree, root, i, scope) {
+            if phys_first.is_none() {
+                phys_first = .Some(i)
+            }
+            if phys_auto.is_none() && node_autofocus(tree, i) {
+                phys_auto = .Some(i)
+            }
+        }
+        cur = preorder_after(tree, root.index, i)
+    }
+    if candidates.is_empty() {
+        return match phys_auto { .Some(v) => .Some(v), .None => phys_first }
+    }
+    let accepted: Vec<FocusLink> = []
+    let mask = focus_build_links(tree, root.index, candidates.view_of(), mut accepted)
+    let first: Option<u32> = .None
+    let picked: Option<u32> = .None
+    if has_flag(tree, root.index, .Focusable) && reaches(tree, root, root.index, scope) {
+        first = .Some(root.index)
+        if node_autofocus(tree, root.index) {
+            return .Some(root.index)
+        }
+    }
+    let stack: Vec<FocusWalkFrame> = [
+        FocusWalkFrame { node: root.index, in_splice: false, cursor: first_child(tree, root.index) },
+    ]
+    while !stack.is_empty() {
+        let top_idx = stack.len() - 1u64
+        if !stack[top_idx].in_splice {
+            let pushed = false
+            while stack[top_idx].cursor != none {
+                let c = stack[top_idx].cursor
+                stack[top_idx].cursor = next_sibling(tree, c)
+                if focus_is_attached(accepted.view_of(), mask, c) {
+                    continue
+                }
+                if has_flag(tree, c, .Focusable) && reaches(tree, root, c, scope) {
+                    if first.is_none() {
+                        first = .Some(c)
+                    }
+                    if node_autofocus(tree, c) {
+                        picked = .Some(c)
+                        return picked
+                    }
+                }
+                let fc = first_child(tree, c)
+                stack.push(FocusWalkFrame { node: c, in_splice: false, cursor: fc })
+                pushed = true
+                break
+            }
+            if !pushed {
+                stack[top_idx].in_splice = true
+                stack[top_idx].cursor = 0u32
+            }
+        } else {
+            let idx = stack[top_idx].cursor.to_u64()
+            let target_node = stack[top_idx].node
+            let spliced = false
+            while idx < accepted.len() {
+                let link = accepted[idx]
+                idx += 1u64
+                if link.target != target_node {
+                    continue
+                }
+                stack[top_idx].cursor = idx.to_u32()
+                if has_flag(tree, link.node, .Focusable) && reaches(tree, root, link.node, scope) {
+                    if first.is_none() {
+                        first = .Some(link.node)
+                    }
+                    if node_autofocus(tree, link.node) {
+                        picked = .Some(link.node)
+                        return picked
+                    }
+                }
+                let fc = first_child(tree, link.node)
+                stack.push(FocusWalkFrame { node: link.node, in_splice: false, cursor: fc })
+                spliced = true
+                break
+            }
+            if !spliced {
+                let _ = stack.pop() catch { NotFound => FocusWalkFrame { node: 0u32, in_splice: false, cursor: none } }
+            }
+        }
+    }
+    match picked { .Some(v) => .Some(v), .None => first }
+}
+
+/// `next_focusable` skipping both raw `skip` indices and generational `skip_handles`.
+pub fn next_unskipped_handles(
+    tree: zrowui_core_tree.Tree,
+    root: zrowui_core_wire.Handle,
+    from: Option<u32>,
+    backward: bool,
+    scope: Option<u32>,
+    skip: Vec<u32>,
+    skip_handles: Vec<zrowui_core_wire.Handle>,
+) -> Option<u32> {
+    let first: Option<u32> = .None
+    let at = from
+    loop () {
+        let .Some(n) = next_focusable(tree, root, at, backward, scope) else { return .None }
+        let skipped = false
+        // Not `reaches`: a popup anchored to a skipped node is not in it.
+        let up = n
+        while !skipped && up != zrowui_core_wire.NONE_INDEX {
+            if skip.contains(up) {
+                skipped = true
+            } else if !skip_handles.is_empty() {
+                let gen = tree.nodes[up.to_u64()].generation
+                for si in 0u64..skip_handles.len() {
+                    if skip_handles[si].index == up && skip_handles[si].generation == gen {
+                        skipped = true
+                        break
+                    }
+                }
+            }
+            up = tree.nodes[up.to_u64()].parent
+        }
+        if !skipped { return .Some(n) }
+        if first == .Some(n) { return .None }
+        if first.is_none() { first = .Some(n) }
+        at = .Some(n)
+    }
+    .None
+}
+
+/// `next_focusable` that passes by the nodes in `skip` and what is in them.
+pub fn next_unskipped(
+    tree: zrowui_core_tree.Tree,
+    root: zrowui_core_wire.Handle,
+    from: Option<u32>,
+    backward: bool,
+    scope: Option<u32>,
+    skip: Vec<u32>,
+) -> Option<u32> {
+    let empty: Vec<zrowui_core_wire.Handle> = []
+    next_unskipped_handles(tree, root, from, backward, scope, skip, empty)
+}

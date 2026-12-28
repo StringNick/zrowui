@@ -1,0 +1,465 @@
+// Unified anti-aliased path-mask tiling: absolute tile grid, visible window culling,
+// blank-tile memory, and atlas/overflow fetch shared by vectors, path fills, and text shadows.
+namespace zrowui_render_raster
+
+pub const MASK_TILE: i32 = 256i32
+pub const MASK_LIMIT_PX: f64 = 1.0e6f64
+pub const MASK_TILE_BIAS: i32 = 32768i32
+pub const MASK_MAX_TILE_INDEX: i32 = 3907i32
+pub const MASK_MAX_VISIBLE_TILES: u64 = 1u64 << 16u64
+pub const MASK_MAX_BLANK: u64 = 4096u64
+pub const MASK_SINGLE_WORD: u16 = 65535u16
+const MASK_FUZZ: f64 = 0.01f64
+const BLANK_CAPACITY: u64 = 8192u64
+
+@derive(Copy, Eq, Show, Default)
+pub struct MaskBox {
+    pub x0: i32 = 0i32
+    pub y0: i32 = 0i32
+    pub x1: i32 = 0i32
+    pub y1: i32 = 0i32
+}
+
+@derive(Copy, Show)
+pub enum MaskExtentResult {
+    None
+    Box(MaskBox)
+    TooFar(f64)
+}
+
+pub fn drawn_box_cmds(cmds: [zrowui_core_anim.VectorCommand]) -> Option<[f64; 4]> {
+    let min_x = std.f32.INFINITY
+    let min_y = std.f32.INFINITY
+    let max_x = std.f32.NEG_INFINITY
+    let max_y = std.f32.NEG_INFINITY
+    let has_pending = false
+    let px = 0.0f32
+    let py = 0.0f32
+    for i in 0u64..cmds.len() {
+        let cmd = cmds[i]
+        if cmd.op == .Move {
+            has_pending = true
+            px = cmd.p[0]
+            py = cmd.p[1]
+            continue
+        }
+        if has_pending {
+            min_x = std.f32.min(min_x, px)
+            min_y = std.f32.min(min_y, py)
+            max_x = std.f32.max(max_x, px)
+            max_y = std.f32.max(max_y, py)
+            has_pending = false
+        }
+        let n = zrowui_core_anim.vector_operand_count(cmd.op)
+        let k: u64 = 0u64
+        while k < n {
+            min_x = std.f32.min(min_x, cmd.p[k])
+            min_y = std.f32.min(min_y, cmd.p[k + 1u64])
+            max_x = std.f32.max(max_x, cmd.p[k])
+            max_y = std.f32.max(max_y, cmd.p[k + 1u64])
+            k += 2u64
+        }
+    }
+    if min_x > max_x {
+        .None
+    } else {
+        .Some([min_x.to_f64(), min_y.to_f64(), max_x.to_f64(), max_y.to_f64()])
+    }
+}
+
+pub fn reach_of(style: VectorStyle, scale: f64) -> f64 {
+    if !style.stroke {
+        return if style.fit && scale < VECTOR_FIT_BELOW_SCALE.to_f64() { VECTOR_FIT_SLACK } else { 0.0f64 }
+    }
+    let hw = style.width.to_f64() * scale / 2.0f64
+    let m_miter = if style.join == .Miter { style.miter_limit.to_f64() } else { 1.0f64 }
+    let m_cap = if style.cap == .Square { zrowui_core_anim.SQRT2_F64 } else { 1.0f64 }
+    let reach = hw * std.f64.max(1.0f64, std.f64.max(m_miter, m_cap))
+    if style.fit && scale < VECTOR_FIT_BELOW_SCALE.to_f64() { reach + VECTOR_FIT_SLACK } else { reach }
+}
+
+pub fn extent_of(ctrl: Option<[f64; 4]>, reach: f64, scale: f64, fx: f64, fy: f64) -> MaskExtentResult {
+    let .Some(box) = ctrl else { return .None }
+    let lo_x = std.f64.floor(box[0] * scale + fx - reach - MASK_FUZZ)
+    let lo_y = std.f64.floor(box[1] * scale + fy - reach - MASK_FUZZ)
+    let hi_x = std.f64.ceil(box[2] * scale + fx + reach + MASK_FUZZ)
+    let hi_y = std.f64.ceil(box[3] * scale + fy + reach + MASK_FUZZ)
+    let ax0 = if lo_x < 0.0f64 { -lo_x } else { lo_x }
+    let ay0 = if lo_y < 0.0f64 { -lo_y } else { lo_y }
+    let ax1 = if hi_x < 0.0f64 { -hi_x } else { hi_x }
+    let ay1 = if hi_y < 0.0f64 { -hi_y } else { hi_y }
+    if !(reach < MASK_LIMIT_PX && ax0 < MASK_LIMIT_PX && ay0 < MASK_LIMIT_PX && ax1 < MASK_LIMIT_PX && ay1 < MASK_LIMIT_PX) {
+        let far = std.f64.max(std.f64.max(ax0, ay0), std.f64.max(std.f64.max(ax1, ay1), reach))
+        return .TooFar(if std.f64.is_finite(far) { far } else { std.f64.MAX })
+    }
+    .Box(MaskBox { x0: lo_x.to_i32(), y0: lo_y.to_i32(), x1: hi_x.to_i32(), y1: hi_y.to_i32() })
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct MaskWindow {
+    pub x0: i32 = 0i32
+    pub y0: i32 = 0i32
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub w4: u16 = 0u16
+    pub h4: u16 = 0u16
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct MaskCell {
+    pub x0: i32 = 0i32
+    pub y0: i32 = 0i32
+    pub w4: u16 = 0u16
+    pub h4: u16 = 0u16
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct MaskGrid {
+    pub box: MaskBox
+    pub single: bool = false
+    pub i0: i32 = 0i32
+    pub i1: i32 = -1i32
+    pub j0: i32 = 0i32
+    pub j1: i32 = -1i32
+}
+
+pub fn MaskGrid.count(g: MaskGrid) -> u64 {
+    if g.i0 > g.i1 || g.j0 > g.j1 { return 0u64 }
+    (g.i1 - g.i0 + 1i32).to_u64() * (g.j1 - g.j0 + 1i32).to_u64()
+}
+
+pub fn MaskGrid.cell(g: MaskGrid, i: i32, j: i32) -> MaskCell {
+    if g.single {
+        return MaskCell { x0: g.box.x0, y0: g.box.y0, w4: MASK_SINGLE_WORD, h4: MASK_SINGLE_WORD }
+    }
+    MaskCell {
+        x0: std.num.max(i * MASK_TILE, g.box.x0)
+        y0: std.num.max(j * MASK_TILE, g.box.y0)
+        w4: (i + MASK_TILE_BIAS).to_u16()
+        h4: (j + MASK_TILE_BIAS).to_u16()
+    }
+}
+
+pub fn MaskGrid.window(g: MaskGrid, i: i32, j: i32) -> MaskWindow {
+    if g.single {
+        return MaskWindow {
+            x0: g.box.x0
+            y0: g.box.y0
+            w: (g.box.x1.to_i64() - g.box.x0.to_i64() + 1i64).to_u32()
+            h: (g.box.y1.to_i64() - g.box.y0.to_i64() + 1i64).to_u32()
+            w4: MASK_SINGLE_WORD
+            h4: MASK_SINGLE_WORD
+        }
+    }
+    let cx = i * MASK_TILE
+    let cy = j * MASK_TILE
+    let x0 = std.num.max(cx, g.box.x0)
+    let y0 = std.num.max(cy, g.box.y0)
+    MaskWindow {
+        x0: x0
+        y0: y0
+        w: (std.num.min(cx + MASK_TILE, g.box.x1 + 1i32) - x0).to_u32()
+        h: (std.num.min(cy + MASK_TILE, g.box.y1 + 1i32) - y0).to_u32()
+        w4: (i + MASK_TILE_BIAS).to_u16()
+        h4: (j + MASK_TILE_BIAS).to_u16()
+    }
+}
+
+pub fn mask_grid_of(box: MaskBox, visible: Option<[f64; 4]>) -> MaskGrid {
+    let w = box.x1.to_i64() - box.x0.to_i64() + 1i64
+    let h = box.y1.to_i64() - box.y0.to_i64() + 1i64
+    let single = w <= MASK_TILE.to_i64() && h <= MASK_TILE.to_i64()
+    let g = MaskGrid { box: box, single: single, i0: 0i32, i1: -1i32, j0: 0i32, j1: -1i32 }
+    if single {
+        if visible is .Some(v) {
+            let x0 = box.x0.to_f64()
+            let y0 = box.y0.to_f64()
+            let x1 = box.x1.to_f64()
+            let y1 = box.y1.to_f64()
+            if !(x1 + 1.0f64 > v[0] && x0 < v[2] && y1 + 1.0f64 > v[1] && y0 < v[3]) {
+                return g
+            }
+        }
+        g.i1 = 0i32
+        g.j1 = 0i32
+        return g
+    }
+    let lo_x = box.x0.to_f64()
+    let lo_y = box.y0.to_f64()
+    let hi_x = box.x1.to_f64()
+    let hi_y = box.y1.to_f64()
+    if visible is .Some(v) {
+        lo_x = std.f64.max(lo_x, std.f64.floor(v[0]))
+        lo_y = std.f64.max(lo_y, std.f64.floor(v[1]))
+        hi_x = std.f64.min(hi_x, std.f64.ceil(v[2]) - 1.0f64)
+        hi_y = std.f64.min(hi_y, std.f64.ceil(v[3]) - 1.0f64)
+        if !(lo_x <= hi_x && lo_y <= hi_y) { return g }
+    }
+    let t = MASK_TILE.to_f64()
+    g.i0 = std.num.max(-MASK_MAX_TILE_INDEX, std.f64.floor(lo_x / t).to_i32())
+    g.i1 = std.num.min(MASK_MAX_TILE_INDEX, std.f64.floor(hi_x / t).to_i32())
+    g.j0 = std.num.max(-MASK_MAX_TILE_INDEX, std.f64.floor(lo_y / t).to_i32())
+    g.j1 = std.num.min(MASK_MAX_TILE_INDEX, std.f64.floor(hi_y / t).to_i32())
+    g
+}
+
+// ------------------------------------------------------------------ BlankSet
+
+@derive(Copy, Eq, Show)
+struct BlankSlot {
+    key: VKey
+    used: bool = false
+}
+
+pub struct BlankSet {
+    slots: Vec<BlankSlot>
+    len: u64 = 0u64
+}
+
+pub fn blank_set_new() -> BlankSet {
+    BlankSet { slots: Vec.new(), len: 0u64 }
+}
+
+@overflow(wrap)
+fn rotl64(x: u64, k: u64) -> u64 {
+    (x << k) | (x >> (64u64 - k))
+}
+
+@overflow(wrap)
+fn blank_hash(key: VKey) -> u64 {
+    let a = key.res.to_u64() | (key.gen.to_u64() << 32u64)
+    let b = key.w4.to_u64()
+        | (key.h4.to_u64() << 16u64)
+        | (key.scale_milli.to_u64() << 32u64)
+        | (key.layer.to_u64() << 48u64)
+        | (key.frac.to_u64() << 56u64)
+    let c = key.source.to_u64()
+        | (key.trim_start.to_u64() << 8u64)
+        | (key.trim_length.to_u64() << 24u64)
+        | (key.morph.to_u64() << 48u64)
+    let d = key.size_hi.to_u64() | (key.tile.to_u64() << 32u64)
+    let insets = key.svg_insets[0].to_u64()
+        | (key.svg_insets[1].to_u64() << 8u64)
+        | (key.svg_insets[2].to_u64() << 16u64)
+        | (key.svg_insets[3].to_u64() << 24u64)
+    let e = key.svg_tint.to_u64() | (insets << 32u64)
+    let h = (a * 0x9E3779B97F4A7C15u64)
+        ^ rotl64(b * 0xC2B2AE3D27D4EB4Fu64, 23u64)
+        ^ rotl64(c * 0x165667B19E3779F9u64, 41u64)
+        ^ key.morph_easing.to_u64()
+        ^ (d * 0xD6E8FEB86659FD93u64)
+        ^ rotl64(e * 0x94D049BB133111EBu64, 17u64)
+    h ^= h >> 32u64
+    h *= 0xD6E8FEB86659FD93u64
+    h ^ (h >> 29u64)
+}
+
+@overflow(wrap)
+pub fn BlankSet.contains(b: BlankSet, key: VKey) -> bool {
+    if b.len == 0u64 { return false }
+    let mask = BLANK_CAPACITY - 1u64
+    let i = blank_hash(key) & mask
+    while b.slots[i].used {
+        if b.slots[i].key == key { return true }
+        i = (i + 1u64) & mask
+    }
+    false
+}
+
+pub fn BlankSet.clear(mut b: BlankSet) {
+    if b.len == 0u64 { return }
+    for i in 0u64..b.slots.len() {
+        b.slots[i].used = false
+    }
+    b.len = 0u64
+}
+
+@overflow(wrap)
+pub fn BlankSet.note(mut b: BlankSet, key: VKey) {
+    if b.slots.is_empty() {
+        let empty = vkey_default(0u32, 0u32, 0u16, 0u16, 0u16, 0u8, 0u8)
+        for _i in 0u64..BLANK_CAPACITY {
+            b.slots.push(BlankSlot { key: empty, used: false })
+        }
+    }
+    if b.len >= MASK_MAX_BLANK {
+        b.clear()
+    }
+    let mask = BLANK_CAPACITY - 1u64
+    let i = blank_hash(key) & mask
+    while b.slots[i].used {
+        if b.slots[i].key == key { return }
+        i = (i + 1u64) & mask
+    }
+    b.slots[i] = BlankSlot { key: key, used: true }
+    b.len += 1u64
+}
+
+pub fn BlankSet.count(b: BlankSet) -> u64 {
+    b.len
+}
+
+// ------------------------------------------------------------------ Tiler helpers
+
+@derive(Copy, Eq, Show)
+pub enum PathFetched {
+    Entry(AtlasEntry)
+    Blank
+    Deferred
+    Stored(VectorTileInfo)
+    AtlasFull
+}
+
+@derive(Copy, Eq, Show)
+pub enum TilerState {
+    Fresh
+    Ready
+    Empty
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct MaskTiler {
+    pub exact_singles: bool = false
+    pub absolute_singles: bool = false
+    pub overflow_new: bool = true
+    pub has_overflow: bool = false
+    pub atlas_id: u32 = 0u32
+    pub extent: VectorExtent
+    pub state: TilerState = .Fresh
+}
+
+pub fn mask_tiler_new(exact_singles: bool, absolute_singles: bool, overflow_new: bool, has_overflow: bool, atlas_id: u32) -> MaskTiler {
+    MaskTiler {
+        exact_singles: exact_singles
+        absolute_singles: absolute_singles
+        overflow_new: overflow_new
+        has_overflow: has_overflow
+        atlas_id: atlas_id
+        extent: VectorExtent { x0: 0i32, y0: 0i32, w: 0u32, h: 0u32 }
+        state: .Fresh
+    }
+}
+
+fn mask_pix_all_zero(pix: [u8]) -> bool {
+    for i in 0u64..pix.len() {
+        if pix[i] != 0u8 { return false }
+    }
+    true
+}
+
+pub fn tiler_clip_window(t: MaskTiler, win: MaskWindow) -> (bool, i32, i32, u32, u32) {
+    let tight = t.exact_singles && win.w4 == MASK_SINGLE_WORD
+    if !tight {
+        return (true, win.x0, win.y0, win.w, win.h)
+    }
+    let x0 = std.num.max(win.x0, t.extent.x0)
+    let y0 = std.num.max(win.y0, t.extent.y0)
+    let x1 = std.num.min(win.x0.to_i64() + win.w.to_i64(), t.extent.x0.to_i64() + t.extent.w.to_i64())
+    let y1 = std.num.min(win.y0.to_i64() + win.h.to_i64(), t.extent.y0.to_i64() + t.extent.h.to_i64())
+    if x1 <= x0.to_i64() || y1 <= y0.to_i64() {
+        return (false, 0i32, 0i32, 0u32, 0u32)
+    }
+    (true, x0, y0, (x1 - x0.to_i64()).to_u32(), (y1 - y0.to_i64()).to_u32())
+}
+
+pub fn tiler_store_window(
+    t: MaskTiler
+    mut atlas: Atlas
+    mut blank: BlankSet
+    mut overflow: VectorTextureStore
+    key: VKey
+    win: MaskWindow
+    wx: i32
+    wy: i32
+    mw: u16
+    mh: u16
+    pix: [u8]
+) -> PathFetched {
+    if mask_pix_all_zero(pix) {
+        blank.note(key)
+        return .Blank
+    }
+    let tight = t.exact_singles && win.w4 == MASK_SINGLE_WORD
+    let shelf: u16 = if tight { mh } else { zrowui_core_anim.canvas_mask_class(mh.to_u32()).to_u16() }
+    let left: i16 = (if tight && t.absolute_singles { wx } else { wx - win.x0 }).to_i16()
+    let top: i16 = (if tight && t.absolute_singles { -wy } else { win.y0 - wy }).to_i16()
+    let res: Result<AtlasEntry, u8> = try {
+        .Ok(atlas.vinsert_shelf(key, mw, mh, left, top, pix, shelf)?)
+    } catch {
+        AtlasError.Full => .Err(0u8)
+    }
+    match res {
+        .Ok(e) => .Entry(e)
+        .Err(_) => {
+            if t.has_overflow && t.overflow_new {
+                overflow.note_atlas_full(t.atlas_id, atlas, mw, shelf)
+                if overflow.put(key, mw, mh, left, top, pix, false) is .Some(kept) {
+                    return .Stored(kept)
+                }
+            }
+            .AtlasFull
+        }
+    }
+}
+
+pub fn tiler_fetch_path_missed(
+    mut t: MaskTiler
+    mut atlas: Atlas
+    mut blank: BlankSet
+    mut overflow: VectorTextureStore
+    mut raster: VectorRaster
+    style: VectorStyle
+    cmds: [zrowui_core_anim.VectorCommand]
+    tr: VectorTransform
+    key: VKey
+    win: MaskWindow
+    admit: bool
+    mut charged_bytes: u64
+) -> PathFetched fails { RasterError } {
+    if t.has_overflow {
+        if overflow.find(key) is .Some(hit) {
+            return .Stored(hit)
+        }
+    }
+    if blank.contains(key) {
+        return .Blank
+    }
+    if !admit {
+        return .Deferred
+    }
+    if t.state == .Fresh {
+        let found = raster.path_extent(style, cmds, tr)?
+        match found {
+            .Some(e) => {
+                t.extent = e
+                t.state = .Ready
+            }
+            .None => {
+                t.state = .Empty
+            }
+        }
+    }
+    if t.state == .Empty {
+        blank.note(key)
+        return .Blank
+    }
+    let (ok, wx, wy, ww, wh) = tiler_clip_window(t, win)
+    if !ok {
+        blank.note(key)
+        return .Blank
+    }
+    let tight = t.exact_singles && win.w4 == MASK_SINGLE_WORD
+    let want_shelf = if tight { wh } else { zrowui_core_anim.canvas_mask_class(wh) }
+    if t.has_overflow && t.overflow_new && overflow.over_this_frame() {
+        let cw = std.num.min(ww, 65535u32).to_u16()
+        let ch = std.num.min(want_shelf, 65535u32).to_u16()
+        if overflow.atlas_refuses(t.atlas_id, atlas, cw, ch) {
+            overflow.refuse()
+            return .AtlasFull
+        }
+    }
+    let m = raster.path_window(style, wx, wy, ww, wh)
+    let len = m.w.to_u64() * m.h.to_u64()
+    charged_bytes += len
+    tiler_store_window(t, mut atlas, mut blank, mut overflow, key, win, wx, wy, m.w, m.h, raster.pix.slice_mut(0u64, len))
+}

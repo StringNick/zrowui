@@ -1,0 +1,1647 @@
+namespace zrowui_layout
+
+// Single canonical incremental layout runner: style decode pool, dirty-root derivation,
+// reset/dirty prepare walks, scroll-container fixup, container-query settle loop,
+// anchor pass trigger, and rectangle export (`layout/flex.zig`).
+
+fn ext_take(mut eng: LayoutEngine) -> u32 {
+    if !eng.ext_free.is_empty() {
+        return eng.ext_free.pop() catch { NotFound => 0u32 }
+    }
+    let i = eng.exts.len().to_u32()
+    eng.exts.push(Ext.default_ext())
+    i
+}
+
+@inline
+fn ext_owned(eng: LayoutEngine, n: u32, ext: u32) -> u32 {
+    if ext == 0u32 || ext.to_u64() >= eng.exts.len() || eng.exts[ext.to_u64()].owner != n {
+        0u32
+    } else {
+        ext
+    }
+}
+
+@inline
+fn ext_assign_from_decode(mut eng: LayoutEngine, n: u32, mut s: Style, has_entry: bool, old: u32) {
+    if has_entry {
+        let idx = if old != 0u32 { old } else { ext_take(mut eng) }
+        eng.decode_ext.owner = n
+        eng.exts[idx.to_u64()] = eng.decode_ext
+        s.ext = idx
+    } else {
+        if old != 0u32 {
+            eng.exts[old.to_u64()].owner = NO_OWNER
+            eng.ext_free.push(old)
+        }
+        s.ext = 0u32
+    }
+}
+
+@inline
+fn ext_has_item_props(x: Ext, margin: f32) -> bool {
+    x.absolute
+        || x.blank
+        || x.align_self != zrowui_core_tree.ALIGN_AUTO_SENTINEL
+        || !(x.basis.kind is .Auto)
+        || !(x.min_w.kind is .Auto)
+        || !(x.max_w.kind is .Auto)
+        || !(x.min_h.kind is .Auto)
+        || !(x.max_h.kind is .Auto)
+        || x.ratio != 0.0f32
+        || (x.media[0] > 0.0f32 && x.media[1] > 0.0f32)
+        || x.inset_set
+        || x.m[0] != margin
+        || x.m[1] != margin
+        || x.m[2] != margin
+        || x.m[3] != margin
+        || x.grid_item
+        || x.justify_self != zrowui_core_tree.ALIGN_AUTO_VALUE
+        || x.scroll != 0u8
+        || x.clip
+        || x.mirrored
+}
+
+@inline
+fn is_item_non_plain(eng: LayoutEngine, s: Style) -> bool {
+    s.auto_m != 0u8 || (s.ext != 0u32 && ext_has_item_props(eng.exts[s.ext.to_u64()], s.margin))
+}
+
+pub fn recompute_kids_plain(mut eng: LayoutEngine, tree: zrowui_core_tree.Tree, i: u32) {
+    let plain = true
+    let c = tree.nodes[i.to_u64()].first
+    while c != NONE_IDX {
+        let ci = c.to_u64()
+        if is_item_non_plain(eng, eng.lays[ci].s) {
+            plain = false
+            break
+        }
+        c = tree.nodes[ci].next
+    }
+    eng.lays[i.to_u64()].kids_plain = plain
+}
+
+fn enter_pending(tree: zrowui_core_tree.Tree, idx: u32) -> bool {
+    let ps = tree.nodes[idx.to_u64()].paint_slot
+    if ps == NONE_IDX { return false }
+    let psi = ps.to_u64()
+    tree.paints[psi].style.has_transition() && zrowui_core_tree.enter_decode(tree.paints[psi].groups).is_some()
+}
+
+/// After `enter_pending`: whether the enter plays below a parent that is new as well.
+fn enter_nested(tree: zrowui_core_tree.Tree, idx: u32) -> bool {
+    zrowui_core_tree.enter_timing(tree.paints[tree.nodes[idx.to_u64()].paint_slot.to_u64()].groups).nested
+}
+
+fn is_fresh_layer_host(eng: LayoutEngine, tree: zrowui_core_tree.Tree, parent_idx: u32) -> bool {
+    let p = tree.nodes[parent_idx.to_u64()]
+    if p.parent == NONE_IDX || tree.nodes[p.parent.to_u64()].gfx.has(.Fresh) { return false }
+    if p.paint_slot == NONE_IDX { return false }
+    let st = tree.paints[p.paint_slot.to_u64()].style
+    st.layer != 0u8 || (eng.lays[parent_idx.to_u64()].s.abs && st.pass_through == zrowui_abi.STYLE_POINTER_EVENTS_BOX_NONE.to_u8())
+}
+
+fn put_grid_cold(mut eng: LayoutEngine, n: u32, cold: GridCold) {
+    let need = n.to_u64() + 1u64
+    while eng.grid_cold.len() < need {
+        eng.grid_cold.push(GridCold.empty())
+    }
+    eng.grid_cold[n.to_u64()] = cold
+}
+
+fn track_ref_of_handle(res: zrowui_core_tree.ResourceTable, handle_slot: u32) -> GridTrackRef {
+    if handle_slot == NONE_IDX {
+        GridTrackRef.empty()
+    } else if handle_slot.to_u64() < res.entries.len() {
+        GridTrackRef.from_res(handle_slot)
+    } else {
+        GridTrackRef.empty()
+    }
+}
+
+fn track_ref_of_group(res: zrowui_core_tree.ResourceTable, groups: zrowui_core_tree.GroupTable, prop: u32) -> GridTrackRef {
+    let .Some(h) = groups.get(prop) else { return GridTrackRef.empty() }
+    if h == 0u64 { return GridTrackRef.empty() }
+    let rid = zrowui_core_wire.ResourceId.from_u64(h)
+    let si = rid.index().to_u64()
+    if rid.generation() != 0u32 && si < res.entries.len() {
+        if res.entries[si].live && !res.entries[si].released && res.entries[si].generation == rid.generation() && res.entries[si].kind == zrowui_core_tree.RES_KIND_TRACK_LIST {
+            return GridTrackRef.from_res(rid.index())
+        }
+    }
+    GridTrackRef.empty()
+}
+
+// Group 5 bitmasks for fast single-scan skip in `decode_base`.
+// PROP_MARGIN_START..=PROP_PADDING_END = 349..=352 (slots 29..=32), PROP_INSET_START..=END = 355..=356 (slots 35..=36).
+const LOGICAL_G5_MASK: u64 = (1u64 << 29u64) | (1u64 << 30u64) | (1u64 << 31u64) | (1u64 << 32u64) | (1u64 << 35u64) | (1u64 << 36u64)
+// PROP_GRID_TEMPLATE_COLUMNS..=PROP_GRID_AUTO_ROWS = 362..=365 (slots 42..=45).
+const GRID_G5_MASK: u64 = (1u64 << 42u64) | (1u64 << 43u64) | (1u64 << 44u64) | (1u64 << 45u64)
+
+fn grid_tracks_from_tree(res: zrowui_core_tree.ResourceTable, tree: zrowui_core_tree.Tree, psi: u64) -> (GridTrackRef, GridTrackRef, GridTrackRef, GridTrackRef) {
+    let g5_grid = (tree.paints[psi].groups.group_mask(5u32) & GRID_G5_MASK) != 0u64
+    let cols_slot = tree.paints[psi].style.grid_tracks.columns
+    let cols = if cols_slot != NONE_IDX {
+        track_ref_of_handle(res, cols_slot)
+    } else if g5_grid {
+        track_ref_of_group(res, tree.paints[psi].groups, zrowui_core_tree.PROP_GRID_TEMPLATE_COLUMNS)
+    } else {
+        GridTrackRef.empty()
+    }
+    let rows_slot = tree.paints[psi].style.grid_tracks.rows
+    let rows = if rows_slot != NONE_IDX {
+        track_ref_of_handle(res, rows_slot)
+    } else if g5_grid {
+        track_ref_of_group(res, tree.paints[psi].groups, zrowui_core_tree.PROP_GRID_TEMPLATE_ROWS)
+    } else {
+        GridTrackRef.empty()
+    }
+    let acols_slot = tree.paints[psi].style.grid_tracks.auto_columns
+    let auto_cols = if acols_slot != NONE_IDX {
+        track_ref_of_handle(res, acols_slot)
+    } else if g5_grid {
+        track_ref_of_group(res, tree.paints[psi].groups, zrowui_core_tree.PROP_GRID_AUTO_COLUMNS)
+    } else {
+        GridTrackRef.empty()
+    }
+    let arows_slot = tree.paints[psi].style.grid_tracks.auto_rows
+    let auto_rows = if arows_slot != NONE_IDX {
+        track_ref_of_handle(res, arows_slot)
+    } else if g5_grid {
+        track_ref_of_group(res, tree.paints[psi].groups, zrowui_core_tree.PROP_GRID_AUTO_ROWS)
+    } else {
+        GridTrackRef.empty()
+    }
+    (cols, rows, auto_cols, auto_rows)
+}
+
+fn grid_tracks_from_overlay(res: zrowui_core_tree.ResourceTable, ov: CqScratch) -> (GridTrackRef, GridTrackRef, GridTrackRef, GridTrackRef) {
+    let cols_slot = ov.style.grid_tracks.columns
+    let cols = if ov.grid_cq_table != NONE_IDX && ov.grid_cq_cols != 0u64 {
+        GridTrackRef.from_cq(ov.grid_cq_table, ov.grid_cq_cols)
+    } else if cols_slot != NONE_IDX {
+        track_ref_of_handle(res, cols_slot)
+    } else {
+        GridTrackRef.empty()
+    }
+    let rows_slot = ov.style.grid_tracks.rows
+    let rows = if ov.grid_cq_table != NONE_IDX && ov.grid_cq_rows != 0u64 {
+        GridTrackRef.from_cq(ov.grid_cq_table, ov.grid_cq_rows)
+    } else if rows_slot != NONE_IDX {
+        track_ref_of_handle(res, rows_slot)
+    } else {
+        GridTrackRef.empty()
+    }
+    let acols_slot = ov.style.grid_tracks.auto_columns
+    let auto_cols = if ov.grid_cq_table != NONE_IDX && ov.grid_cq_auto_cols != 0u64 {
+        GridTrackRef.from_cq(ov.grid_cq_table, ov.grid_cq_auto_cols)
+    } else if acols_slot != NONE_IDX {
+        track_ref_of_handle(res, acols_slot)
+    } else {
+        GridTrackRef.empty()
+    }
+    let arows_slot = ov.style.grid_tracks.auto_rows
+    let auto_rows = if ov.grid_cq_table != NONE_IDX && ov.grid_cq_auto_rows != 0u64 {
+        GridTrackRef.from_cq(ov.grid_cq_table, ov.grid_cq_auto_rows)
+    } else if arows_slot != NONE_IDX {
+        track_ref_of_handle(res, arows_slot)
+    } else {
+        GridTrackRef.empty()
+    }
+    (cols, rows, auto_cols, auto_rows)
+}
+
+@derive(Copy, Show)
+struct DecodedBase {
+    st: Style
+    entry: bool
+    out: bool
+    hidden: bool
+}
+
+fn logical_from_groups(base: zrowui_core_tree.LogicalEdges, groups: zrowui_core_tree.GroupTable) -> zrowui_core_tree.LogicalEdges {
+    if (groups.group_mask(5u32) & LOGICAL_G5_MASK) == 0u64 {
+        return base
+    }
+    let lg = base
+    if groups.get(zrowui_core_tree.PROP_MARGIN_START) is .Some(v) {
+        if (v >> 32u64) == 1u64 {
+            lg.margin_start = 0.0f32
+            lg.set_mask = lg.set_mask | (1u16 << 0u16) | (1u16 << 2u16)
+        } else if (v >> 32u64) == 0u64 {
+            let f = std.f32.from_bits((v & 0xFFFF_FFFFu64).to_u32())
+            if std.f32.is_finite(f) {
+                lg.margin_start = f
+                lg.set_mask = (lg.set_mask | (1u16 << 0u16)) & (0xFFFFu16 ^ (1u16 << 2u16))
+            }
+        }
+    }
+    if groups.get(zrowui_core_tree.PROP_MARGIN_END) is .Some(v) {
+        if (v >> 32u64) == 1u64 {
+            lg.margin_end = 0.0f32
+            lg.set_mask = lg.set_mask | (1u16 << 1u16) | (1u16 << 3u16)
+        } else if (v >> 32u64) == 0u64 {
+            let f = std.f32.from_bits((v & 0xFFFF_FFFFu64).to_u32())
+            if std.f32.is_finite(f) {
+                lg.margin_end = f
+                lg.set_mask = (lg.set_mask | (1u16 << 1u16)) & (0xFFFFu16 ^ (1u16 << 3u16))
+            }
+        }
+    }
+    if groups.get(zrowui_core_tree.PROP_PADDING_START) is .Some(v) {
+        let f = std.f32.from_bits((v & 0xFFFF_FFFFu64).to_u32())
+        if (v >> 32u64) == 0u64 && std.f32.is_finite(f) && f >= 0.0f32 {
+            lg.pad_start = f
+            lg.set_mask = lg.set_mask | (1u16 << 4u16)
+        }
+    }
+    if groups.get(zrowui_core_tree.PROP_PADDING_END) is .Some(v) {
+        let f = std.f32.from_bits((v & 0xFFFF_FFFFu64).to_u32())
+        if (v >> 32u64) == 0u64 && std.f32.is_finite(f) && f >= 0.0f32 {
+            lg.pad_end = f
+            lg.set_mask = lg.set_mask | (1u16 << 5u16)
+        }
+    }
+    if groups.get(zrowui_core_tree.PROP_INSET_START) is .Some(v) {
+        lg.inset_start = v
+        lg.set_mask = lg.set_mask | (1u16 << 8u16)
+    }
+    if groups.get(zrowui_core_tree.PROP_INSET_END) is .Some(v) {
+        lg.inset_end = v
+        lg.set_mask = lg.set_mask | (1u16 << 9u16)
+    }
+    lg
+}
+
+fn decode_base(mut eng: LayoutEngine, ctx: zrowui_core_tree.Context, n: u32, root_index: u32, windows_present: bool) -> DecodedBase {
+    let ni = n.to_u64()
+    let overlaid = eng.container_used && cq_overlay_node(mut eng, ctx, n)
+    let st: Style = if overlaid {
+        let (ov_st, ov_x) = decode_style(eng.cq_overlay.mask, eng.cq_overlay.props, eng.cq_overlay.hi)
+        if ov_st.ext == EXT_USED { eng.decode_ext = ov_x }
+        ov_st
+    } else {
+        decode_style_from_tree(ctx.tree, ni, mut eng.decode_ext)
+    }
+    if st.ext == EXT_USED && aligns_baseline(eng.decode_ext) {
+        eng.any_baseline = true
+    }
+    let nested_window = windows_present && ctx.tree.nodes[ni].kind == zrowui_core_wire.NODE_KIND_WINDOW && n != root_index
+    let hidden = (ctx.tree.nodes[ni].gfx.has(.Hidden) || ctx.tree.nodes[ni].vis.has(.Released)) && n != root_index
+    let out = nested_window || hidden
+    if out {
+        Ext.reset_defaults(mut eng.decode_ext)
+        eng.decode_ext.absolute = true
+        st.ext = EXT_USED
+        st.abs = true
+    } else {
+        let pslot = ctx.tree.nodes[ni].paint_slot
+        if pslot != NONE_IDX {
+            let psi = pslot.to_u64()
+            if eng.container_used {
+                let is_fld = ctx.tree.paints[psi].field_slot != NONE_IDX || ctx.tree.paints[psi].groups.has(zrowui_core_tree.PROP_TEXT_FIELD)
+                let ct = if zrowui_core_tree.container_refused_for_node(ctx.tree.paints[psi].groups, is_fld) {
+                    zrowui_core_tree.CONTAINER_TYPE_NORMAL
+                } else {
+                    zrowui_core_tree.container_type_of_store(ctx.tree.paints[psi].groups)
+                }
+                add_container(mut st, mut eng.decode_ext, ct.to_u8())
+            }
+            if overlaid {
+                if eng.cq_overlay.style.logical.set_mask != 0u16 {
+                    add_logical(mut st, mut eng.decode_ext, eng.cq_overlay.style.logical, ctx.tree.nodes[ni].vis.has(.Rtl))
+                }
+                add_border(mut st, mut eng.decode_ext, eng.cq_overlay.style.border)
+                add_wrap(mut st, mut eng.decode_ext, eng.cq_overlay.style.flex_wrap, eng.cq_overlay.style.align_content)
+                add_stack(mut st, mut eng.decode_ext, eng.cq_overlay.style.child_stack)
+                if grid_wanted(eng.cq_overlay.style.child_grid, eng.cq_overlay.style.justify_self, eng.cq_overlay.style.grid_lines) {
+                    let (gc, gr, gac, gar) = grid_tracks_from_overlay(ctx.resources, eng.cq_overlay)
+                    if add_grid(mut st, mut eng.decode_ext, eng.cq_overlay.style.child_grid, gc, gr, gac, gar, eng.cq_overlay.style.grid_flow, eng.cq_overlay.style.justify_items, eng.cq_overlay.style.justify_self, eng.cq_overlay.style.align_content, eng.cq_overlay.style.grid_lines) is .Some(cold) {
+                        if grid_is_sub_cold(ctx.resources, cold) {
+                            eng.any_subgrid = true
+                        }
+                        put_grid_cold(mut eng, n, cold)
+                    }
+                }
+                add_clip(mut st, mut eng.decode_ext, eng.cq_overlay.style.clip)
+                add_ratio(mut st, mut eng.decode_ext, eng.cq_overlay.style.aspect_ratio)
+            } else {
+                let lg = logical_from_groups(ctx.tree.paints[psi].style.logical, ctx.tree.paints[psi].groups)
+                if lg.set_mask != 0u16 {
+                    add_logical(mut st, mut eng.decode_ext, lg, ctx.tree.nodes[ni].vis.has(.Rtl))
+                }
+                add_border(mut st, mut eng.decode_ext, ctx.tree.paints[psi].style.border)
+                add_wrap(mut st, mut eng.decode_ext, ctx.tree.paints[psi].style.flex_wrap, ctx.tree.paints[psi].style.align_content)
+                add_stack(mut st, mut eng.decode_ext, ctx.tree.paints[psi].style.child_stack)
+                if grid_wanted(ctx.tree.paints[psi].style.child_grid, ctx.tree.paints[psi].style.justify_self, ctx.tree.paints[psi].style.grid_lines) {
+                    let (gc, gr, gac, gar) = grid_tracks_from_tree(ctx.resources, ctx.tree, psi)
+                    if add_grid(mut st, mut eng.decode_ext, ctx.tree.paints[psi].style.child_grid, gc, gr, gac, gar, ctx.tree.paints[psi].style.grid_flow, ctx.tree.paints[psi].style.justify_items, ctx.tree.paints[psi].style.justify_self, ctx.tree.paints[psi].style.align_content, ctx.tree.paints[psi].style.grid_lines) is .Some(cold) {
+                        if grid_is_sub_cold(ctx.resources, cold) {
+                            eng.any_subgrid = true
+                        }
+                        put_grid_cold(mut eng, n, cold)
+                    }
+                }
+                add_clip(mut st, mut eng.decode_ext, ctx.tree.paints[psi].style.clip)
+                add_ratio(mut st, mut eng.decode_ext, ctx.tree.paints[psi].style.aspect_ratio)
+            }
+        }
+        if overlaid {
+            add_reverse(mut st, mut eng.decode_ext, eng.cq_overlay.mask, eng.cq_overlay.props)
+        } else {
+            add_reverse_tree(mut st, mut eng.decode_ext, ctx.tree, ni, ctx.tree.nodes[ni].mask)
+        }
+        if ctx.tree.nodes[ni].gfx.has(.Image) && ctx.tree.nodes[ni].first == NONE_IDX {
+            if image_size_of(ctx, n) is .Some(pic) {
+                ensure_ext(mut st, mut eng.decode_ext)
+                eng.decode_ext.media = pic
+            }
+        }
+        if ctx.tree.nodes[ni].kind == zrowui_core_wire.NODE_KIND_TEXT_NODE && !st.abs && blank_text(ctx.tree, n) {
+            ensure_ext(mut st, mut eng.decode_ext)
+            eng.decode_ext.blank = true
+        }
+        if eng.any_rtl {
+            if ctx.tree.nodes[ni].vis.has(.Rtl) && ctx.tree.nodes[ni].first != NONE_IDX {
+                add_rtl(mut st, mut eng.decode_ext)
+            }
+            let parent = ctx.tree.nodes[ni].parent
+            if parent != NONE_IDX && ctx.tree.nodes[parent.to_u64()].vis.has(.Rtl) {
+                add_mirror(mut st, mut eng.decode_ext)
+            }
+        }
+    }
+    let has_entry = st.ext == EXT_USED
+    if st.abs {
+        st.content = (node_prop_opt(ctx.tree, n, zrowui_core_tree.PROP_SCROLL_CONTENT) ?? 0u64) == 1u64
+    }
+    DecodedBase { st: st, entry: has_entry, out: out, hidden: hidden }
+}
+
+@derive(Copy, Show)
+struct DecodedNode {
+    st: Style
+    out: bool
+    hidden: bool
+    virt_changed: bool
+}
+
+fn decode_node(
+    mut eng: LayoutEngine,
+    ctx: zrowui_core_tree.Context,
+    scrolls: [zrowui_core_ax.ScrollState],
+    n: u32,
+    root_index: u32,
+    windows_present: bool,
+) -> DecodedNode {
+    let b = decode_base(mut eng, ctx, n, root_index, windows_present)
+    let st = b.st
+    let has_entry = b.entry
+    let ni = n.to_u64()
+    let old = ext_owned(eng, n, eng.lays[ni].s.ext)
+    let was_virt = old != 0u32 && eng.exts[old.to_u64()].virt
+    let is_virt = false
+    if !b.out {
+        if eng.has_scrolls && ni < eng.scroll_slot_of.len() && eng.scroll_slot_of[ni] != NONE_IDX {
+            let ss_slot = eng.scroll_slot_of[ni].to_u64()
+            if ss_slot < scrolls.len() {
+                if !has_entry {
+                    Ext.reset_defaults(mut eng.decode_ext)
+                    eng.decode_ext.m = [st.margin; 4]
+                    has_entry = true
+                }
+                eng.decode_ext.scroll = scrolls[ss_slot].axes
+                eng.decode_ext.virt = scrolls[ss_slot].virtual_rows()
+                is_virt = eng.decode_ext.virt
+            }
+        }
+        let parent = ctx.tree.nodes[ni].parent
+        if eng.has_scrolls && n != root_index && parent != NONE_IDX && !st.abs && is_virtual_node(eng, scrolls, parent) {
+            if node_prop_opt(ctx.tree, n, zrowui_core_tree.PROP_ROW).is_none() {
+                if !has_entry {
+                    Ext.reset_defaults(mut eng.decode_ext)
+                    eng.decode_ext.m = [st.margin; 4]
+                    has_entry = true
+                }
+                eng.decode_ext.absolute = true
+                st.abs = true
+                st.content = (node_prop_opt(ctx.tree, n, zrowui_core_tree.PROP_SCROLL_CONTENT) ?? 0u64) == 1u64
+            }
+        }
+    }
+    ext_assign_from_decode(mut eng, n, mut st, has_entry, old)
+    if is_item_non_plain(eng, st) && n != root_index {
+        let parent = ctx.tree.nodes[ni].parent
+        if parent != NONE_IDX {
+            eng.lays[parent.to_u64()].kids_plain = false
+        }
+    }
+    eng.lays[ni].decoded = !b.out
+    eng.stats.decoded += 1u64
+    if b.hidden {
+        forget_ink(mut eng, ctx.tree, n)
+    }
+    DecodedNode { st: st, out: b.out, hidden: b.hidden, virt_changed: was_virt || is_virt }
+}
+
+fn decode_hidden_children(
+    mut eng: LayoutEngine,
+    ctx: zrowui_core_tree.Context,
+    scrolls: [zrowui_core_ax.ScrollState],
+    parent: u32,
+    root_index: u32,
+    windows_present: bool,
+) {
+    let c = ctx.tree.nodes[parent.to_u64()].first
+    while c != NONE_IDX {
+        let cu = c.to_u64()
+        let next_c = ctx.tree.nodes[cu].next
+        if (ctx.tree.nodes[cu].gfx.has(.Hidden) || ctx.tree.nodes[cu].vis.has(.Released)) && ctx.tree.nodes[cu].dirty.has_flag(.Style) {
+            let r = decode_node(mut eng, ctx, scrolls, c, root_index, windows_present)
+            eng.lays[cu].s = r.st
+        }
+        c = next_c
+    }
+}
+
+@inline
+fn paint_is_layout_plain(tree: zrowui_core_tree.Tree, psi: u64) -> bool {
+    (tree.paints[psi].groups.group_mask(5u32) & LOGICAL_G5_MASK) == 0u64
+        && tree.paints[psi].style.logical.set_mask == 0u16
+        && tree.paints[psi].style.border[0] <= 0.0f32
+        && tree.paints[psi].style.border[1] <= 0.0f32
+        && tree.paints[psi].style.border[2] <= 0.0f32
+        && tree.paints[psi].style.border[3] <= 0.0f32
+        && tree.paints[psi].style.flex_wrap == zrowui_core_tree.WRAP_NONE
+        && !tree.paints[psi].style.child_stack
+        && !tree.paints[psi].style.child_grid
+        && tree.paints[psi].style.justify_self == zrowui_core_tree.ALIGN_AUTO_VALUE
+        && tree.paints[psi].style.grid_lines[0] == zrowui_core_tree.GRID_LINE_AUTO
+        && tree.paints[psi].style.grid_lines[1] == zrowui_core_tree.GRID_LINE_AUTO
+        && tree.paints[psi].style.grid_lines[2] == zrowui_core_tree.GRID_LINE_AUTO
+        && tree.paints[psi].style.grid_lines[3] == zrowui_core_tree.GRID_LINE_AUTO
+        && !tree.paints[psi].style.clip
+        && !(tree.paints[psi].style.aspect_ratio > 0.0f32)
+}
+
+fn reset_walk_slow_node(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    scrolls: [zrowui_core_ax.ScrollState],
+    n: u32,
+    root_idx: u32,
+    windows_present: bool,
+    fast_no_overlays: bool,
+) -> (bool, bool) {
+    let ni = n.to_u64()
+    let old_ext = eng.lays[ni].s.ext
+    let out = false
+    let hidden = false
+    if fast_no_overlays {
+        hidden = (ctx.tree.nodes[ni].gfx.has(.Hidden) || ctx.tree.nodes[ni].vis.has(.Released)) && n != root_idx
+        let nested_window = windows_present && ctx.tree.nodes[ni].kind == zrowui_core_wire.NODE_KIND_WINDOW && n != root_idx
+        out = hidden || nested_window
+        if out {
+            eng.lays[ni].decoded = false
+            eng.lays[ni].s.ext = EXT_USED
+            eng.lays[ni].s.abs = true
+            Ext.reset_defaults(mut eng.decode_ext)
+            eng.decode_ext.absolute = true
+            eng.lays[ni].s.content = (node_prop_opt(ctx.tree, n, zrowui_core_tree.PROP_SCROLL_CONTENT) ?? 0u64) == 1u64
+        } else {
+            eng.lays[ni] = LayState.empty()
+            eng.lays[ni].decoded = true
+            decode_style_into_lay(ctx.tree, ni, mut eng)
+            if eng.lays[ni].s.ext == EXT_USED && aligns_baseline(eng.decode_ext) {
+                eng.any_baseline = true
+            }
+            let pslot = ctx.tree.nodes[ni].paint_slot
+            if pslot != NONE_IDX {
+                let psi = pslot.to_u64()
+                if (ctx.tree.paints[psi].groups.group_mask(5u32) & LOGICAL_G5_MASK) != 0u64 || ctx.tree.paints[psi].style.logical.set_mask != 0u16 {
+                    let lg = logical_from_groups(ctx.tree.paints[psi].style.logical, ctx.tree.paints[psi].groups)
+                    if lg.set_mask != 0u16 {
+                        add_logical(mut eng.lays[ni].s, mut eng.decode_ext, lg, false)
+                    }
+                }
+                let b0 = ctx.tree.paints[psi].style.border[0]
+                let b1 = ctx.tree.paints[psi].style.border[1]
+                let b2 = ctx.tree.paints[psi].style.border[2]
+                let b3 = ctx.tree.paints[psi].style.border[3]
+                if b0 > 0.0f32 || b1 > 0.0f32 || b2 > 0.0f32 || b3 > 0.0f32 {
+                    add_border(mut eng.lays[ni].s, mut eng.decode_ext, [b0, b1, b2, b3])
+                }
+                let fw = ctx.tree.paints[psi].style.flex_wrap
+                if fw != zrowui_core_tree.WRAP_NONE {
+                    add_wrap(mut eng.lays[ni].s, mut eng.decode_ext, fw, ctx.tree.paints[psi].style.align_content)
+                }
+                if ctx.tree.paints[psi].style.child_stack {
+                    add_stack(mut eng.lays[ni].s, mut eng.decode_ext, true)
+                }
+                if ctx.tree.paints[psi].style.child_grid
+                    || ctx.tree.paints[psi].style.justify_self != zrowui_core_tree.ALIGN_AUTO_VALUE
+                    || ctx.tree.paints[psi].style.grid_lines[0] != zrowui_core_tree.GRID_LINE_AUTO
+                    || ctx.tree.paints[psi].style.grid_lines[1] != zrowui_core_tree.GRID_LINE_AUTO
+                    || ctx.tree.paints[psi].style.grid_lines[2] != zrowui_core_tree.GRID_LINE_AUTO
+                    || ctx.tree.paints[psi].style.grid_lines[3] != zrowui_core_tree.GRID_LINE_AUTO
+                {
+                    let (gc, gr, gac, gar) = grid_tracks_from_tree(ctx.resources, ctx.tree, psi)
+                    if add_grid(mut eng.lays[ni].s, mut eng.decode_ext, ctx.tree.paints[psi].style.child_grid, gc, gr, gac, gar, ctx.tree.paints[psi].style.grid_flow, ctx.tree.paints[psi].style.justify_items, ctx.tree.paints[psi].style.justify_self, ctx.tree.paints[psi].style.align_content, ctx.tree.paints[psi].style.grid_lines) is .Some(cold) {
+                        if grid_is_sub_cold(ctx.resources, cold) {
+                            eng.any_subgrid = true
+                        }
+                        put_grid_cold(mut eng, n, cold)
+                    }
+                }
+                if ctx.tree.paints[psi].style.clip {
+                    add_clip(mut eng.lays[ni].s, mut eng.decode_ext, true)
+                }
+                let ar = ctx.tree.paints[psi].style.aspect_ratio
+                if ar > 0.0f32 {
+                    add_ratio(mut eng.lays[ni].s, mut eng.decode_ext, ar)
+                }
+            }
+            if (ctx.tree.nodes[ni].mask & (1u32 << zrowui_core_tree.PROP_DIRECTION)) != 0u32 {
+                add_reverse_tree(mut eng.lays[ni].s, mut eng.decode_ext, ctx.tree, ni, ctx.tree.nodes[ni].mask)
+            }
+            if ctx.tree.nodes[ni].gfx.has(.Image) && ctx.tree.nodes[ni].first == NONE_IDX {
+                if image_size_of(ctx, n) is .Some(pic) {
+                    ensure_ext(mut eng.lays[ni].s, mut eng.decode_ext)
+                    eng.decode_ext.media = pic
+                }
+            }
+            if ctx.tree.nodes[ni].kind == zrowui_core_wire.NODE_KIND_TEXT_NODE && !eng.lays[ni].s.abs && blank_text(ctx.tree, n) {
+                ensure_ext(mut eng.lays[ni].s, mut eng.decode_ext)
+                eng.decode_ext.blank = true
+            }
+            if eng.lays[ni].s.abs {
+                eng.lays[ni].s.content = (node_prop_opt(ctx.tree, n, zrowui_core_tree.PROP_SCROLL_CONTENT) ?? 0u64) == 1u64
+            }
+        }
+        let has_entry = eng.lays[ni].s.ext == EXT_USED
+        let old = if old_ext != 0u32 && old_ext.to_u64() < eng.exts.len() && eng.exts[old_ext.to_u64()].owner == n { old_ext } else { 0u32 }
+        if has_entry {
+            let idx = if old != 0u32 { old } else { ext_take(mut eng) }
+            eng.decode_ext.owner = n
+            eng.exts[idx.to_u64()] = eng.decode_ext
+            eng.lays[ni].s.ext = idx
+            if is_item_non_plain(eng, eng.lays[ni].s) && n != root_idx {
+                let parent = ctx.tree.nodes[ni].parent
+                if parent != NONE_IDX {
+                    eng.lays[parent.to_u64()].kids_plain = false
+                }
+            }
+        } else {
+            if old != 0u32 {
+                eng.exts[old.to_u64()].owner = NO_OWNER
+                eng.ext_free.push(old)
+            }
+            eng.lays[ni].s.ext = 0u32
+        }
+        if hidden {
+            forget_ink(mut eng, ctx.tree, n)
+        }
+    } else {
+        let d = decode_node(mut eng, ctx, scrolls, n, root_idx, windows_present)
+        out = d.out
+        hidden = d.hidden
+        if out {
+            eng.lays[ni].s = d.st
+            eng.lays[ni].decoded = false
+        } else {
+            eng.lays[ni].x = 0.0f32
+            eng.lays[ni].y = 0.0f32
+            eng.lays[ni].w = 0.0f32
+            eng.lays[ni].h = 0.0f32
+            eng.lays[ni].s = d.st
+            eng.lays[ni].decoded = true
+            eng.lays[ni].kids_plain = true
+            eng.lays[ni].intr[0] = 0.0f32
+            eng.lays[ni].intr[1] = 0.0f32
+            eng.lays[ni].intr_ok = 0u8
+            eng.lays[ni].nmeasure = 0u8
+        }
+    }
+    (out, hidden)
+}
+
+@overflow(wrap)
+fn reset_walk(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    scrolls: [zrowui_core_ax.ScrollState],
+    root_idx: u32,
+    windows_present: bool,
+) -> u64 fails { LayoutError } {
+    let count: u64 = 0u64
+    let depth: u32 = 1u32
+    let n = root_idx
+    let done = false
+    let container_used = eng.container_used
+    let has_scrolls = eng.has_scrolls
+    let any_rtl = eng.any_rtl
+    let has_measurer = eng.has_measurer
+    let fast_no_overlays = !container_used && !has_scrolls && !any_rtl
+    let zero_m: [Measure; 4] = [Measure { avail_w: 0.0f32, h: 0.0f32 }; 4]
+    while !done {
+        let ni = n.to_u64()
+        let out = false
+        let hidden = false
+        let g_raw = ctx.tree.nodes[ni].gfx.raw()
+        let mask = ctx.tree.nodes[ni].mask
+        let dir_v: u64 = if (mask & 1u32) != 0u32 { ctx.tree.nodes[ni].props[0] } else { 0u64 }
+        let kind = ctx.tree.nodes[ni].kind
+        let pslot = ctx.tree.nodes[ni].paint_slot
+        let is_plain_fast = fast_no_overlays
+            && eng.lays[ni].s.ext == 0u32
+            && (pslot == NONE_IDX || paint_is_layout_plain(ctx.tree, pslot.to_u64()))
+            && (mask & EXT_MASK) == 0u32
+            && (g_raw & 0x42u8) == 0u8
+            && (ctx.tree.nodes[ni].vis.raw() & 0x08u8) == 0u8
+            && kind != zrowui_core_wire.NODE_KIND_TEXT_NODE
+            && (!windows_present || kind != zrowui_core_wire.NODE_KIND_WINDOW || n == root_idx)
+            && dir_v != zrowui_core_tree.DIRECTION_ROW_REVERSE
+            && dir_v != zrowui_core_tree.DIRECTION_COLUMN_REVERSE
+        if is_plain_fast {
+            let st = decode_plain_style(ctx.tree, ni, mask, dir_v == zrowui_core_tree.DIRECTION_ROW)
+            eng.lays[ni] = LayState {
+                x: 0.0f32,
+                y: 0.0f32,
+                w: 0.0f32,
+                h: 0.0f32,
+                s: st,
+                decoded: true,
+                kids_plain: true,
+                scroll: false,
+                compressed: false,
+                intr: [0.0f32, 0.0f32],
+                intr_ok: 0u8,
+                nmeasure: 0u8,
+                measures: zero_m,
+                asked: -1.0f32,
+                grown: 0.0f32,
+            }
+            if (g_raw & 0x38u8) != 0x08u8 {
+                if (g_raw & 0x08u8) == 0u8 {
+                    ctx.tree.nodes[ni].gfx.set(.Fresh, true)
+                    let parent = ctx.tree.nodes[ni].parent
+                    let starts = n != root_idx && parent != NONE_IDX
+                        && (!ctx.tree.nodes[parent.to_u64()].gfx.has(.Fresh) || is_fresh_layer_host(eng, ctx.tree, parent))
+                    let keep_enter = ctx.tree.nodes[ni].gfx.has(.Enter)
+                    ctx.tree.nodes[ni].gfx.set(.Enter, enter_pending(ctx.tree, n) && (starts || keep_enter || enter_nested(ctx.tree, n)))
+                    ctx.tree.nodes[ni].gfx.set(.Laid, true)
+                } else if (g_raw & 0x20u8) != 0u8 {
+                    ctx.tree.nodes[ni].gfx.set(.Enter, enter_pending(ctx.tree, n))
+                }
+            }
+        } else {
+            let (so, sh) = reset_walk_slow_node(mut eng, mut ctx, scrolls, n, root_idx, windows_present, fast_no_overlays)
+            out = so
+            hidden = sh
+            if !hidden {
+                let g2 = ctx.tree.nodes[ni].gfx.raw()
+                if (g2 & 0x08u8) == 0u8 {
+                    ctx.tree.nodes[ni].gfx.set(.Fresh, true)
+                    let parent = ctx.tree.nodes[ni].parent
+                    let starts = n != root_idx && parent != NONE_IDX
+                        && (!ctx.tree.nodes[parent.to_u64()].gfx.has(.Fresh) || is_fresh_layer_host(eng, ctx.tree, parent))
+                    let keep_enter = ctx.tree.nodes[ni].gfx.has(.Enter)
+                    ctx.tree.nodes[ni].gfx.set(.Enter, enter_pending(ctx.tree, n) && (starts || keep_enter || enter_nested(ctx.tree, n)))
+                    ctx.tree.nodes[ni].gfx.set(.Laid, true)
+                } else if (g2 & 0x20u8) != 0u8 {
+                    ctx.tree.nodes[ni].gfx.set(.Enter, enter_pending(ctx.tree, n))
+                }
+            }
+        }
+        if has_measurer && ni < eng.ink.len() {
+            eng.ink[ni] = [NAN_F32, NAN_F32]
+        }
+        count += 1u64
+        let first = ctx.tree.nodes[ni].first
+        if first != NONE_IDX && !out {
+            n = first
+            depth += 1u32
+            if depth > MAX_DEPTH { fail .Limit }
+            continue
+        }
+        while true {
+            if (ctx.tree.nodes[n.to_u64()].gfx.raw() & 0x10u8) != 0u8 {
+                ctx.tree.nodes[n.to_u64()].gfx.set(.Fresh, false)
+            }
+            if n == root_idx {
+                done = true
+                break
+            }
+            let cur_next = ctx.tree.nodes[n.to_u64()].next
+            if cur_next != NONE_IDX {
+                n = cur_next
+                break
+            }
+            n = ctx.tree.nodes[n.to_u64()].parent
+            depth -= 1u32
+        }
+    }
+    if fast_no_overlays {
+        eng.stats.decoded += count
+    }
+    count
+}
+
+fn nested_under(tree: zrowui_core_tree.Tree, root: u32, w: u32) -> bool {
+    let c = tree.nodes[w.to_u64()].parent
+    let steps: u32 = 0u32
+    while c != NONE_IDX && steps <= MAX_DEPTH + 1u32 {
+        if c == root { return true }
+        if tree.nodes[c.to_u64()].out_of_tree() { return false }
+        c = tree.nodes[c.to_u64()].parent
+        steps += 1u32
+    }
+    false
+}
+
+@inline
+fn is_listed_for(tree: zrowui_core_tree.Tree, owner: u8, slot: u32) -> bool {
+    let si = slot.to_u64()
+    if si >= tree.nodes.len() { return false }
+    tree.nodes[si].dirty.is_listed() && tree.nodes[si].owner == owner && (tree.nodes[si].state is .Live)
+}
+
+/// Decodes an entire newly revealed subtree under `parent` whose descendants were skipped while `parent` was hidden.
+/// Computes bottom-up `kids_plain` and appends unlaid visible descendants to `eng.fresh`.
+fn decode_revealed_subtree(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    scrolls: [zrowui_core_ax.ScrollState],
+    parent: u32,
+    root_idx: u32,
+    windows_present: bool,
+) -> u64 {
+    let first_child = ctx.tree.nodes[parent.to_u64()].first
+    if first_child == NONE_IDX { return 0u64 }
+    let count: u64 = 0u64
+    let n = first_child
+    let done = false
+    while !done {
+        let ni = n.to_u64()
+        let out = true
+        if ctx.tree.nodes[ni].state is .Live {
+            let dr = decode_node(mut eng, ctx, scrolls, n, root_idx, windows_present)
+            eng.lays[ni].s = dr.st
+            eng.lays[ni].intr_ok = 0u8
+            eng.lays[ni].nmeasure = 0u8
+            eng.lays[ni].kids_plain = true
+            out = dr.out
+            if eng.has_measurer && ni < eng.ink.len() && (!ctx.tree.nodes[ni].gfx.has(.Laid) || ctx.tree.nodes[ni].dirty.has_flag(.Measure)) {
+                eng.ink[ni] = [NAN_F32, NAN_F32]
+            }
+            if !out && !ctx.tree.nodes[ni].gfx.has(.Laid) && !ctx.tree.nodes[ni].gfx.has(.Fresh) {
+                eng.fresh.push(n)
+                ctx.tree.nodes[ni].gfx.set(.Fresh, true)
+            }
+            count += 1u64
+        }
+        let first = ctx.tree.nodes[ni].first
+        if !out && first != NONE_IDX {
+            n = first
+            continue
+        }
+        while true {
+            if n != parent && ctx.tree.nodes[n.to_u64()].first != NONE_IDX {
+                recompute_kids_plain(mut eng, ctx.tree, n)
+            }
+            let cur_next = ctx.tree.nodes[n.to_u64()].next
+            if cur_next != NONE_IDX {
+                n = cur_next
+                break
+            }
+            let up = ctx.tree.nodes[n.to_u64()].parent
+            if up == parent || up == NONE_IDX {
+                done = true
+                break
+            }
+            n = up
+        }
+    }
+    recompute_kids_plain(mut eng, ctx.tree, parent)
+    count
+}
+
+fn needs_subtree_reveal(eng: LayoutEngine, tree: zrowui_core_tree.Tree, parent: u32) -> bool {
+    let c = tree.nodes[parent.to_u64()].first
+    while c != NONE_IDX {
+        let ci = c.to_u64()
+        if tree.nodes[ci].state is .Live
+            && !tree.nodes[ci].gfx.has(.Hidden)
+            && !tree.nodes[ci].vis.has(.Released)
+            && (!eng.lays[ci].decoded || !tree.nodes[ci].gfx.has(.Laid))
+        {
+            return true
+        }
+        c = tree.nodes[ci].next
+    }
+    false
+}
+
+fn prepare_dirty_slot(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    scrolls: [zrowui_core_ax.ScrollState],
+    slot: u32,
+    root_idx: u32,
+    windows_present: bool,
+) -> u64 {
+    let si = slot.to_u64()
+    let db = ctx.tree.nodes[si].dirty.flags.bits()
+    let has_m = (db & zrowui_core_wire.DIRTY_MEASURE_BIT) != 0u8
+    let has_g = (db & zrowui_core_wire.DIRTY_GEOMETRY_BIT) != 0u8
+    let has_d = (db & zrowui_core_wire.DIRTY_DESC_BIT) != 0u8
+    if !(has_m || has_g || has_d) { return 0u64 }
+    eng.lays[si].intr_ok = 0u8
+    eng.lays[si].nmeasure = 0u8
+    if !(has_m || has_g) { return 0u64 }
+    let extra: u64 = 0u64
+    let was_decoded = eng.lays[si].decoded
+    let has_style = (db & zrowui_core_wire.DIRTY_STYLE_BIT) != 0u8
+    let is_image = (ctx.tree.nodes[si].gfx.flags.bits() & zrowui_core_wire.GFX_IMAGE_BIT) != 0u8
+    let is_text = ctx.tree.nodes[si].kind == zrowui_core_wire.NODE_KIND_TEXT_NODE
+    let text_only_measure = was_decoded
+        && !has_g
+        && has_m
+        && is_text
+        && !is_image
+        && (!has_style || (ctx.tree.nodes[si].mask == 0u32 && ctx.tree.nodes[si].paint_slot == NONE_IDX))
+    let do_decode = if text_only_measure {
+        let old_ext = eng.lays[si].s.ext
+        let old_blank = old_ext != 0u32 && eng.exts[old_ext.to_u64()].blank
+        let new_blank = !eng.lays[si].s.abs && blank_text(ctx.tree, slot)
+        old_blank != new_blank
+    } else {
+        has_style || has_g || (has_m && (is_text || is_image)) || !was_decoded
+    }
+    if do_decode {
+        let r = decode_node(mut eng, ctx, scrolls, slot, root_idx, windows_present)
+        eng.lays[si].s = r.st
+        if r.virt_changed {
+            let c = ctx.tree.nodes[si].first
+            while c != NONE_IDX {
+                let cr = decode_node(mut eng, ctx, scrolls, c, root_idx, windows_present)
+                eng.lays[c.to_u64()].s = cr.st
+                c = ctx.tree.nodes[c.to_u64()].next
+            }
+        }
+        if !r.out && ctx.tree.nodes[si].first != NONE_IDX && (!was_decoded || needs_subtree_reveal(eng, ctx.tree, slot)) {
+            extra += decode_revealed_subtree(mut eng, mut ctx, scrolls, slot, root_idx, windows_present)
+        }
+    }
+    if has_m && si < eng.ink.len() {
+        eng.ink[si] = [NAN_F32, NAN_F32]
+    }
+    1u64 + extra
+}
+
+fn prepare_dirty_walk(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    scrolls: [zrowui_core_ax.ScrollState],
+    owner: u8,
+    root_idx: u32,
+    windows_present: bool,
+    mut count: u64,
+) {
+    // Iterative pruned walk over unlisted dirty descendants (O(dirty paths), 0 heap allocs).
+    let lay_mask = zrowui_core_wire.DIRTY_MEASURE_BIT | zrowui_core_wire.DIRTY_GEOMETRY_BIT | zrowui_core_wire.DIRTY_DESC_BIT
+    let fresh_skip_mask = zrowui_core_wire.GFX_HIDDEN_BIT | zrowui_core_wire.GFX_LAID_BIT | zrowui_core_wire.GFX_FRESH_BIT
+    let n = root_idx
+    let done = false
+    while !done {
+        let ni = n.to_u64()
+        let db = ctx.tree.nodes[ni].dirty.flags.bits()
+        let enter_kids = n == root_idx || (db & zrowui_core_wire.DIRTY_DESC_BIT) != 0u8
+        if n != root_idx {
+            let gb = ctx.tree.nodes[ni].gfx.flags.bits()
+            if ((db & lay_mask) != 0u8 || (gb & fresh_skip_mask) == 0u8)
+                && !is_listed_for(ctx.tree, owner, n)
+                && (ctx.tree.nodes[ni].state is .Live)
+            {
+                if (db & lay_mask) != 0u8 {
+                    count += prepare_dirty_slot(mut eng, mut ctx, scrolls, n, root_idx, windows_present)
+                    if (db & zrowui_core_wire.DIRTY_MEASURE_BIT) != 0u8 && ctx.tree.nodes[ni].first != NONE_IDX {
+                        decode_hidden_children(mut eng, ctx, scrolls, n, root_idx, windows_present)
+                        recompute_kids_plain(mut eng, ctx.tree, n)
+                    }
+                }
+                if (gb & fresh_skip_mask) == 0u8 && (ctx.tree.nodes[ni].vis.flags.bits() & zrowui_core_wire.VIS_RELEASED_BIT) == 0u8 {
+                    eng.fresh.push(n)
+                    ctx.tree.nodes[ni].gfx.set(.Fresh, true)
+                }
+            }
+        }
+        let first = ctx.tree.nodes[ni].first
+        if enter_kids && first != NONE_IDX {
+            n = first
+            continue
+        }
+        while true {
+            if n == root_idx {
+                done = true
+                break
+            }
+            let nu = n.to_u64()
+            if ctx.tree.nodes[nu].next != NONE_IDX {
+                n = ctx.tree.nodes[nu].next
+                break
+            }
+            n = ctx.tree.nodes[nu].parent
+        }
+    }
+}
+
+fn prepare_dirty(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    scrolls: [zrowui_core_ax.ScrollState],
+    owner: u8,
+    root_idx: u32,
+    windows_present: bool,
+    list: [u32],
+) -> u64 {
+    let count: u64 = 0u64
+    eng.fresh.clear()
+    let dr = decode_node(mut eng, ctx, scrolls, root_idx, root_idx, windows_present)
+    eng.lays[root_idx.to_u64()].s = dr.st
+    if windows_present && ctx.windows.list.len() > 1u64 {
+        for wi in 0u64..ctx.windows.list.len() {
+            if ctx.windows.list[wi].released { continue }
+            let wnode = ctx.windows.list[wi].node
+            if wnode == root_idx || !nested_under(ctx.tree, root_idx, wnode) {
+                continue
+            }
+            let dw = decode_node(mut eng, ctx, scrolls, wnode, root_idx, true)
+            eng.lays[wnode.to_u64()].s = dw.st
+        }
+    }
+    for li in 0u64..list.len() {
+        let slot = list[li]
+        if !is_listed_for(ctx.tree, owner, slot) || slot == root_idx { continue }
+        count += prepare_dirty_slot(mut eng, mut ctx, scrolls, slot, root_idx, windows_present)
+    }
+    for li in 0u64..list.len() {
+        let slot = list[li]
+        if !is_listed_for(ctx.tree, owner, slot) || slot == root_idx { continue }
+        let su = slot.to_u64()
+        if ctx.tree.nodes[su].dirty.has_flag(.Measure) && ctx.tree.nodes[su].first != NONE_IDX {
+            decode_hidden_children(mut eng, ctx, scrolls, slot, root_idx, windows_present)
+            recompute_kids_plain(mut eng, ctx.tree, slot)
+        }
+    }
+    for li in 0u64..list.len() {
+        let slot = list[li]
+        if !is_listed_for(ctx.tree, owner, slot) || slot == root_idx { continue }
+        let si = slot.to_u64()
+        if ctx.tree.nodes[si].gfx.has(.Hidden) || ctx.tree.nodes[si].vis.has(.Released) { continue }
+        if !ctx.tree.nodes[si].gfx.has(.Laid) {
+            if !ctx.tree.nodes[si].gfx.has(.Fresh) {
+                eng.fresh.push(slot)
+                ctx.tree.nodes[si].gfx.set(.Fresh, true)
+            }
+        } else if ctx.tree.nodes[si].gfx.has(.Enter) {
+            ctx.tree.nodes[si].gfx.set(.Enter, enter_pending(ctx.tree, slot))
+        }
+    }
+    if ctx.tree.nodes[root_idx.to_u64()].dirty.has_flag(.Desc) {
+        prepare_dirty_walk(mut eng, mut ctx, scrolls, owner, root_idx, windows_present, mut count)
+    }
+    decode_hidden_children(mut eng, ctx, scrolls, root_idx, root_idx, windows_present)
+    recompute_kids_plain(mut eng, ctx.tree, root_idx)
+    for fi in 0u64..eng.fresh.len() {
+        let slot = eng.fresh[fi]
+        let si = slot.to_u64()
+        let parent = ctx.tree.nodes[si].parent
+        let starts = parent != NONE_IDX
+            && (!ctx.tree.nodes[parent.to_u64()].gfx.has(.Fresh) || is_fresh_layer_host(eng, ctx.tree, parent))
+        let keep_e = ctx.tree.nodes[si].gfx.has(.Enter)
+        ctx.tree.nodes[si].gfx.set(.Enter, enter_pending(ctx.tree, slot) && (starts || keep_e || enter_nested(ctx.tree, slot)))
+        ctx.tree.nodes[si].gfx.set(.Laid, true)
+    }
+    for fi in 0u64..eng.fresh.len() {
+        ctx.tree.nodes[eng.fresh[fi].to_u64()].gfx.set(.Fresh, false)
+    }
+    count
+}
+
+/// True when `i` is a relayout boundary (fixed-size in-flow scroll container).
+@inline
+pub fn is_boundary(eng: LayoutEngine, tree: zrowui_core_tree.Tree, i: u32) -> bool {
+    let ii = i.to_u64()
+    if ii >= eng.lays.len() || ii >= tree.nodes.len() { return false }
+    if !eng.lays[ii].scroll || tree.nodes[ii].parent == NONE_IDX || !(tree.nodes[ii].state is .Live) { return false }
+    (eng.lays[ii].s.width.kind is .Px) && (eng.lays[ii].s.height.kind is .Px) && !eng.lays[ii].s.abs
+}
+
+/// True when descendant-only layout changes inside `i` cannot alter `i`'s outer box, baseline, or siblings.
+@inline
+fn is_fixed_boundary(eng: LayoutEngine, tree: zrowui_core_tree.Tree, i: u32) -> bool {
+    if is_boundary(eng, tree, i) { return true }
+    let ii = i.to_u64()
+    if ii >= eng.lays.len() || ii >= tree.nodes.len() { return false }
+    let n = tree.nodes[ii]
+    if !(n.state is .Live) || n.parent == NONE_IDX || n.gfx.has(.Hidden) || !n.gfx.has(.Laid) || n.gfx.has(.Fresh) {
+        return false
+    }
+    if n.cull.raw() != 0u8 { return false }
+    if n.dirty.has_flag(.Geometry) || n.dirty.has_flag(.Measure) { return false }
+    if eng.any_baseline || eng.container_used || eng.any_subgrid { return false }
+    let l = eng.lays[ii]
+    if !(l.s.width.kind is .Px) || !(l.s.height.kind is .Px) || l.s.abs { return false }
+    if !std.f32.is_finite(l.w) || !std.f32.is_finite(l.h) { return false }
+    let pi = n.parent.to_u64()
+    if pi >= eng.lays.len() || eng.lays[pi].compressed { return false }
+    let pext = eng.lays[pi].s.ext
+    if pext != 0u32 && eng.exts[pext.to_u64()].grid { return false }
+    true
+}
+
+/// Derives unbounded outermost relayout roots into `eng.dirty_roots` via a top-down walk pruned by `Dirty.Desc`
+/// and `is_fixed_boundary`. Returns `true` when the whole root tree must be laid out instead.
+fn derive_dirty_roots(
+    mut eng: LayoutEngine,
+    ctx: zrowui_core_tree.Context,
+    win_idx: u64,
+    root_idx: u32,
+) -> bool {
+    eng.dirty_roots.clear()
+    if ctx.windows.list[win_idx].dirty_list.overflow { return true }
+    let r_u = root_idx.to_u64()
+    if r_u >= ctx.tree.nodes.len() { return true }
+    let rd = ctx.tree.nodes[r_u].dirty
+    if rd.has_flag(.Measure) || rd.has_flag(.Geometry) { return true }
+    if !rd.has_flag(.Desc) { return false }
+
+    // Top-down iterative walk over `Desc` paths: stops at every outermost `is_fixed_boundary`,
+    // and bails out to `whole = true` if any non-boundary node carries `Measure` or `Geometry`.
+    let n = ctx.tree.nodes[r_u].first
+    if n == NONE_IDX { return false }
+    loop {
+        let ni = n.to_u64()
+        let d = ctx.tree.nodes[ni].dirty
+        let enter = false
+        if d.has_flag(.Measure) || d.has_flag(.Geometry) {
+            eng.dirty_roots.clear()
+            return true
+        }
+        if d.has_flag(.Desc) {
+            if is_fixed_boundary(eng, ctx.tree, n) {
+                eng.dirty_roots.push(n)
+            } else if ctx.tree.nodes[ni].first != NONE_IDX {
+                enter = true
+            } else {
+                eng.dirty_roots.clear()
+                return true
+            }
+        }
+        if enter {
+            n = ctx.tree.nodes[ni].first
+            continue
+        }
+        loop {
+            let nxt = ctx.tree.nodes[n.to_u64()].next
+            if nxt != NONE_IDX {
+                n = nxt
+                break
+            }
+            let p = ctx.tree.nodes[n.to_u64()].parent
+            if p == root_idx || p == NONE_IDX {
+                return false
+            }
+            n = p
+        }
+    }
+    false
+}
+
+/// True when any dirty node in `win_idx`'s dirty list carries Measure or Geometry bits; `.None` on overflow.
+pub fn wants_layout(ctx: zrowui_core_tree.Context, win_idx: u64) -> Option<bool> {
+    let w = ctx.windows.list[win_idx]
+    if w.dirty_list.overflow { return .None }
+    let owner = win_idx.to_u8()
+    for i in 0u64..w.dirty_list.items.len() {
+        let slot = w.dirty_list.items[i]
+        if !is_listed_for(ctx.tree, owner, slot) { continue }
+        let d = ctx.tree.nodes[slot.to_u64()].dirty
+        if d.has_flag(.Measure) || d.has_flag(.Geometry) { return .Some(true) }
+    }
+    .Some(false)
+}
+
+/// Derives the outermost relayout roots from window `win_idx`'s dirty list (`false` on overflow).
+pub fn derive_roots(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    win_idx: u64,
+    root_idx: u32,
+    seed: Option<u32>,
+) -> (bool, Roots) {
+    let out = Roots.empty()
+    let w = ctx.windows.list[win_idx]
+    if w.dirty_list.overflow { return (false, out) }
+    let owner = win_idx.to_u8()
+    let list = w.dirty_list.items.view_of()
+    eng.touched.clear()
+    if seed is .Some(b) { out.add(b) }
+    for li in 0u64..list.len() {
+        let slot = list[li]
+        if !is_listed_for(ctx.tree, owner, slot) { continue }
+        let d = ctx.tree.nodes[slot.to_u64()].dirty
+        if !(d.has_flag(.Measure) || d.has_flag(.Geometry)) { continue }
+        let c = if d.has_flag(.Style) || (d.has_flag(.Geometry) && !d.has_flag(.Measure)) {
+            ctx.tree.nodes[slot.to_u64()].parent
+        } else {
+            slot
+        }
+        if c == NONE_IDX {
+            out.whole = true
+            break
+        }
+        let steps: u32 = 0u32
+        while c != NONE_IDX && steps <= MAX_DEPTH + 1u32 {
+            let ci = c.to_u64()
+            if ctx.tree.nodes[ci].dirty.is_need_seen() { break }
+            ctx.tree.nodes[ci].dirty.set_need_seen(true)
+            eng.touched.push(c)
+            if c == root_idx {
+                out.whole = true
+                break
+            }
+            if is_boundary(eng, ctx.tree, c) {
+                out.add(c)
+                if out.whole { break }
+                break
+            }
+            c = ctx.tree.nodes[ci].parent
+            steps += 1u32
+        }
+        if out.whole || c == NONE_IDX || steps > MAX_DEPTH + 1u32 {
+            out.whole = true
+            break
+        }
+    }
+    for i in 0u64..eng.touched.len() {
+        ctx.tree.nodes[eng.touched[i].to_u64()].dirty.set_need_seen(false)
+    }
+    eng.touched.clear()
+    if out.whole { return (true, out) }
+    // Keep only outermost roots.
+    let keep: u64 = 0u64
+    for i in 0u64..out.len {
+        let r = out.items[i]
+        let covered = false
+        let c = ctx.tree.nodes[r.to_u64()].parent
+        let steps: u32 = 0u32
+        while c != NONE_IDX && steps <= MAX_DEPTH + 1u32 {
+            for j in 0u64..out.len {
+                if out.items[j] == c { covered = true }
+            }
+            if covered { break }
+            c = ctx.tree.nodes[c.to_u64()].parent
+            steps += 1u32
+        }
+        if !covered {
+            out.items[keep] = r
+            keep += 1u64
+        }
+    }
+    out.len = keep
+    (true, out)
+}
+
+/// Consumes layout bits (`Measure`, `Geometry`) from window `win_idx`'s dirty list.
+fn consume_layout_bits(mut ctx: zrowui_core_tree.Context, win_idx: u64) {
+    let clear_mask = zrowui_core_wire.Dirty.with(
+        zrowui_core_wire.Dirty.with(zrowui_core_wire.Dirty.measure(), zrowui_core_wire.Dirty.geometry()),
+        zrowui_core_wire.Dirty.desc(),
+    )
+    let owner = win_idx.to_u8()
+    let root_idx = ctx.windows.list[win_idx].node
+    let items = ctx.windows.list[win_idx].dirty_list.items.view_of()
+    for i in 0u64..items.len() {
+        let slot = items[i]
+        if !is_listed_for(ctx.tree, owner, slot) { continue }
+        let si = slot.to_u64()
+        let next = zrowui_core_wire.Dirty.without(ctx.tree.nodes[si].dirty, clear_mask)
+        ctx.tree.nodes[si].dirty = next
+    }
+    // Also clear pruned dirty descendants when `propagate_dirty` only listed the window root.
+    if root_idx != NONE_IDX && root_idx.to_u64() < ctx.tree.nodes.len() {
+        let n = root_idx
+        let done = false
+        while !done {
+            let ni = n.to_u64()
+            let d = ctx.tree.nodes[ni].dirty
+            let descend = n == root_idx || d.has_flag(.Desc)
+            ctx.tree.nodes[ni].dirty = zrowui_core_wire.Dirty.without(d, clear_mask)
+            let first = ctx.tree.nodes[ni].first
+            if descend && first != NONE_IDX {
+                n = first
+                continue
+            }
+            while true {
+                if n == root_idx {
+                    done = true
+                    break
+                }
+                let nu = n.to_u64()
+                if ctx.tree.nodes[nu].next != NONE_IDX {
+                    n = ctx.tree.nodes[nu].next
+                    break
+                }
+                n = ctx.tree.nodes[nu].parent
+            }
+        }
+    }
+}
+
+fn mark_paint_extent_for_touched(mut eng: LayoutEngine, mut ctx: zrowui_core_tree.Context) {
+    let moved = zrowui_core_wire.Dirty.with(zrowui_core_wire.Dirty.paint(), zrowui_core_wire.Dirty.extent())
+    for i in 0u64..eng.touched.len() {
+        let si = eng.touched[i].to_u64()
+        if si < ctx.tree.nodes.len() {
+            ctx.tree.nodes[si].dirty = zrowui_core_wire.Dirty.with(ctx.tree.nodes[si].dirty, moved)
+        }
+    }
+}
+
+/// Canonical layout entry point (`IncrMode.Reset` for full/first/resize-settle, `IncrMode.Dirty` for incremental reflow).
+pub fn layout_run_incremental<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    root: zrowui_core_wire.Handle,
+    w: f32,
+    h: f32,
+    m: M,
+    has_measurer: bool,
+    opts: IncrOptions,
+    win_idx: Option<u64>,
+) fails { LayoutError } {
+    eng.displayed.active = false
+    eng.has_measurer = has_measurer
+    eng.any_rtl = eng.any_rtl || ctx.tree.any_rtl
+    eng.err = .None
+    if !ctx.tree.is_live(root) { fail .StaleHandle }
+    layout_incremental_round(mut eng, mut ctx, mut scrolls, root, w, h, m, opts, win_idx, 0u32)?
+    if eng.container_used {
+        cq_flush(mut eng)
+    }
+    let is_dirty = (opts.mode is .Dirty) && win_idx.is_some()
+    let has_anchors = opts.anchors && !ctx.tree.anchor_nodes.is_empty()
+    if !is_dirty && !has_anchors && !eng.has_scrolls && !eng.has_measurer {
+        eng.sync_outputs_fused_reset(mut ctx)
+    } else {
+        let only_touched = is_dirty && !has_anchors
+        eng.sync_outputs_to_tree(mut ctx, root.index, mut scrolls, only_touched)
+    }
+}
+
+fn layout_incremental_round<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    root: zrowui_core_wire.Handle,
+    w: f32,
+    h: f32,
+    m: M,
+    opts: IncrOptions,
+    win_idx: Option<u64>,
+    round: u32,
+) fails { LayoutError } {
+    let n_nodes = ctx.tree.nodes.len()
+    eng.ensure_node_capacity(n_nodes)
+    let was_laid_valid = eng.laid_valid
+    eng.laid_valid = false
+    if eng.has_measurer { resize_ink(mut eng, n_nodes) }
+    if round == 0u32 {
+        // Container registry key: O(1) skip when no `@container` nodes exist and none changed.
+        let has_cq = !ctx.tree.container_nodes.is_empty() || eng.container_used
+        let seen = [
+            1u64,
+            ctx.tree.container_serial,
+            ctx.tree.container_nodes.len(),
+            if has_cq { ctx.tree.structural_serial } else { 0u64 },
+            if has_cq { ctx.resources.serial } else { 0u64 },
+            0u64,
+        ]
+        if eng.cq_seen != seen {
+            eng.container_used = cq_sync_nodes(mut eng, ctx)
+        }
+        eng.cq_seen = seen
+    }
+    let windows_present = !ctx.windows.list.is_empty()
+    let kept = eng.lays[root.index.to_u64()]
+    let count: u64 = 0u64
+    let is_dirty = (opts.mode is .Dirty) && win_idx.is_some()
+    if !is_dirty {
+        count = reset_walk(mut eng, mut ctx, scrolls, root.index, windows_present)?
+        eng.stats.reset_runs += 1u64
+    } else {
+        let wi = win_idx ?? 0u64
+        if ctx.windows.list[wi].dirty_list.overflow { fail .Limit }
+        count = prepare_dirty(mut eng, mut ctx, scrolls, wi.to_u8(), root.index, windows_present, ctx.windows.list[wi].dirty_list.items.view_of())
+        eng.stats.dirty_runs += 1u64
+    }
+    eng.layout_runs += 1u64
+    eng.layout_nodes += count
+    eng.items.clear()
+    eng.touched.clear()
+    if eng.touched.len() + count > eng.touched.len() {
+        eng.touched.reserve(count)
+    }
+    eng.skips.clear()
+    eng.n_laid = 0u64
+    eng.n_skipped = 0u64
+    eng.n_deferred = 0u64
+    eng.n_measures = 0u64
+    eng.n_probes = 0u64
+    leaf_memo_bump(mut eng, n_nodes)
+
+    eng.incr = is_dirty
+    eng.tracking = true
+    eng.culls = ctx.tree.anchor_nodes.is_empty()
+    eng.in_reflow = false
+    eng.use_pins = false
+    eng.depth = 0u32
+
+    let use_root = !is_dirty || opts.roots.whole
+    let use_derived = false
+    if is_dirty && !opts.roots.whole && opts.roots.len == 0u64 {
+        let wi = win_idx ?? 0u64
+        let same_root_size = was_laid_valid && eng.lays[root.index.to_u64()].w == w && eng.lays[root.index.to_u64()].h == h
+        if same_root_size && !derive_dirty_roots(mut eng, ctx, wi, root.index) {
+            use_derived = true
+            use_root = false
+        } else {
+            use_root = true
+        }
+    }
+    if use_root {
+        eng.lays[root.index.to_u64()].x = kept.x
+        eng.lays[root.index.to_u64()].y = kept.y
+        layout_box(mut eng, mut ctx, mut scrolls, m, root.index, w, h)
+        eng.stats.roots += 1u64
+    } else if use_derived {
+        let dr = std.mem.replace(mut eng.dirty_roots, [])
+        for ri in 0u64..dr.len() {
+            let b = dr[ri]
+            let bw = eng.lays[b.to_u64()].w
+            let bh = eng.lays[b.to_u64()].h
+            layout_box(mut eng, mut ctx, mut scrolls, m, b, bw, bh)
+            eng.stats.roots += 1u64
+        }
+        eng.dirty_roots = move dr
+    } else {
+        for ri in 0u64..opts.roots.len {
+            let b = opts.roots.items[ri]
+            let bw = eng.lays[b.to_u64()].w
+            let bh = eng.lays[b.to_u64()].h
+            layout_box(mut eng, mut ctx, mut scrolls, m, b, bw, bh)
+            eng.stats.roots += 1u64
+        }
+    }
+    eng.stats.laid += eng.n_laid
+    eng.stats.skipped += eng.n_skipped
+    eng.stats.deferred += eng.n_deferred
+    if eng.n_deferred != 0u64 { eng.scroll_culled = true }
+    eng.stats.measures += eng.n_measures
+    eng.stats.probes += eng.n_probes
+    if eng.err is .Some(e) { fail e }
+
+    if eng.container_used && cq_again(mut eng, mut ctx, round) {
+        let retry = opts
+        retry.mode = .Reset
+        return layout_incremental_round(mut eng, mut ctx, mut scrolls, root, w, h, m, retry, win_idx, round + 1u32)?
+    }
+
+    // Run `anchor_apply` while `eng.tracking == true` and before finalizing `skips`/`touched`/`prev_pos`,
+    // so moved/resized anchored overlays receive `Dirty.paint() | Dirty.extent()`.
+    if opts.anchors && !ctx.tree.anchor_nodes.is_empty() {
+        eng.incr = false
+        eng.depth = 0u32
+        let vp_w = if eng.has_viewport { eng.viewport[0] } else { w }
+        let vp_h = if eng.has_viewport { eng.viewport[1] } else { h }
+        anchor_apply(mut eng, mut ctx, mut scrolls, m, root, vp_w, vp_h, .Full)?
+        if eng.err is .Some(e) { fail e }
+    }
+
+    if !is_dirty && !opts.anchors && !eng.has_scrolls && !eng.has_measurer {
+        // Fast Reset path: dirty Paint|Extent was already marked inline during layout_box_in/place_leaf_fast,
+        // and prev_pos will be written sequentially inside sync_outputs_fused_reset.
+        let _ = 0u8
+    } else {
+        for si in 0u64..eng.skips.len() {
+            let i = eng.skips[si]
+            let ii = i.to_u64()
+            let pv = eng.prev_pos[ii]
+            if eng.lays[ii].x != pv[0] || eng.lays[ii].y != pv[1] {
+                eng.touched.push(i)
+            }
+        }
+        let moved = zrowui_core_wire.Dirty.with(zrowui_core_wire.Dirty.paint(), zrowui_core_wire.Dirty.extent())
+        let t_len = eng.touched.len()
+        let n_len = ctx.tree.nodes.len()
+        for ti in 0u64..t_len {
+            let ii = eng.touched[ti].to_u64()
+            eng.prev_pos[ii] = [eng.lays[ii].x, eng.lays[ii].y]
+            if ii < n_len {
+                ctx.tree.nodes[ii].dirty = zrowui_core_wire.Dirty.with(ctx.tree.nodes[ii].dirty, moved)
+            }
+        }
+    }
+    eng.tracking = false
+    if opts.consume {
+        if win_idx is .Some(wi) {
+            consume_layout_bits(mut ctx, wi)
+        }
+    }
+    eng.laid_valid = true
+    eng.laid_gen = eng.layout_gen
+    eng.laid_font = opts.font_epoch
+    eng.laid_scale = opts.scale
+}
+
+/// Convenience full layout entry point without a custom measurer.
+pub fn layout_run(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    root: zrowui_core_wire.Handle,
+    w: f32,
+    h: f32,
+) fails { LayoutError } {
+    layout_run_incremental(mut eng, mut ctx, mut scrolls, root, w, h, NullLeafMeasurer {}, false, IncrOptions.reset(true, 1.0f32, 0u32), .None)?
+}
+
+/// Convenience full layout entry point with a custom `LeafMeasurer`.
+pub fn layout_run_with<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    root: zrowui_core_wire.Handle,
+    w: f32,
+    h: f32,
+    m: M,
+) fails { LayoutError } {
+    layout_run_incremental(mut eng, mut ctx, mut scrolls, root, w, h, m, true, IncrOptions.reset(true, 1.0f32, 0u32), .None)?
+}
+
+/// Runs standalone anchor placement (`Full` or `Reposition`).
+pub fn place_anchors<M: LeafMeasurer>(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    root: zrowui_core_wire.Handle,
+    m: M,
+    has_measurer: bool,
+    mode: AnchorMode,
+) fails { LayoutError } {
+    if ctx.tree.anchor_nodes.is_empty() { return }
+    eng.has_measurer = has_measurer
+    let vp_w = if eng.has_viewport { eng.viewport[0] } else { eng.lays[root.index.to_u64()].w }
+    let vp_h = if eng.has_viewport { eng.viewport[1] } else { eng.lays[root.index.to_u64()].h }
+    leaf_memo_bump(mut eng, ctx.tree.nodes.len())
+    eng.incr = false
+    eng.depth = 0u32
+    eng.touched.clear()
+    eng.tracking = true
+    let res = try {
+        anchor_apply(mut eng, mut ctx, mut scrolls, m, root, vp_w, vp_h, mode)?
+        if eng.err is .Some(e) { fail e }
+        true
+    } catch {
+        e => {
+            eng.tracking = false
+            fail e
+        },
+    }
+    let _ = res
+    eng.tracking = false
+    let moved = zrowui_core_wire.Dirty.with(zrowui_core_wire.Dirty.paint(), zrowui_core_wire.Dirty.extent())
+    let n_len = ctx.tree.nodes.len()
+    for ti in 0u64..eng.touched.len() {
+        let ii = eng.touched[ti].to_u64()
+        if ii < eng.prev_pos.len() {
+            eng.prev_pos[ii] = [eng.lays[ii].x, eng.lays[ii].y]
+        }
+        if ii < n_len {
+            ctx.tree.nodes[ii].dirty = zrowui_core_wire.Dirty.with(ctx.tree.nodes[ii].dirty, moved)
+        }
+    }
+    eng.sync_outputs_to_tree(mut ctx, root.index, mut scrolls, false)
+}
+
+/// Reads pre-order `(x, y, w, h)` rects relative to each node's parent (`displayed = true` uses `eng.displayed`).
+pub fn read_rects_mode(
+    eng: LayoutEngine,
+    tree: zrowui_core_tree.Tree,
+    scrolls: [zrowui_core_ax.ScrollState],
+    root: zrowui_core_wire.Handle,
+    mut out: [f32],
+    displayed: bool,
+) -> u32 fails { LayoutError } {
+    if !tree.is_live(root) { fail .StaleHandle }
+    let count: u32 = 0u32
+    let n = root.index
+    let done = false
+    while !done {
+        let ni = n.to_u64()
+        let base_i = count.to_u64() * 4u64
+        if base_i + 4u64 <= out.len() {
+            let r: [f32; 4] = if displayed && eng.displayed.active && ni < eng.displayed.rects.len() {
+                eng.displayed.rects[ni]
+            } else {
+                [eng.lays[ni].x, eng.lays[ni].y, eng.lays[ni].w, eng.lays[ni].h]
+            }
+            let sx: f32 = 0.0f32
+            let sy: f32 = 0.0f32
+            let np = tree.nodes[ni].parent
+            if count != 0u32 && np != NONE_IDX {
+                let (shx, shy) = shown_shift(eng, tree, scrolls, np, n)
+                sx = shx
+                sy = shy
+            }
+            if count == 0u32 {
+                out[base_i] = 0.0f32
+                out[base_i + 1u64] = 0.0f32
+                out[base_i + 2u64] = r[2]
+                out[base_i + 3u64] = r[3]
+            } else {
+                out[base_i] = r[0] - sx
+                out[base_i + 1u64] = r[1] - sy
+                out[base_i + 2u64] = r[2]
+                out[base_i + 3u64] = r[3]
+            }
+        }
+        count += 1u32
+        let first = tree.nodes[ni].first
+        if first != NONE_IDX {
+            n = first
+            continue
+        }
+        while true {
+            if n == root.index {
+                done = true
+                break
+            }
+            let nu = n.to_u64()
+            if tree.nodes[nu].next != NONE_IDX {
+                n = tree.nodes[nu].next
+                break
+            }
+            n = tree.nodes[nu].parent
+        }
+    }
+    count
+}
+
+pub fn read_rects(eng: LayoutEngine, tree: zrowui_core_tree.Tree, scrolls: [zrowui_core_ax.ScrollState], root: zrowui_core_wire.Handle, mut out: [f32]) -> u32 fails { LayoutError } {
+    read_rects_mode(eng, tree, scrolls, root, mut out, false)?
+}
+
+pub fn read_displayed_rects(eng: LayoutEngine, tree: zrowui_core_tree.Tree, scrolls: [zrowui_core_ax.ScrollState], root: zrowui_core_wire.Handle, mut out: [f32]) -> u32 fails { LayoutError } {
+    read_rects_mode(eng, tree, scrolls, root, mut out, true)?
+}
+
+/// How far `child` is drawn before its place in `parent`: by the scroll offset, less what holds it back when it sticks.
+pub fn shown_shift(eng: LayoutEngine, tree: zrowui_core_tree.Tree, scrolls: [zrowui_core_ax.ScrollState], parent: u32, child: u32) -> (f32, f32) {
+    let (x, y) = scroll_shift_of(eng, scrolls, parent, child)
+    let n = tree.nodes[child.to_u64()]
+    if !n.sticky_kid || n.paint_slot == NONE_IDX { return (x, y) }
+    let by = tree.paints[n.paint_slot.to_u64()].stuck
+    (x - by[0], y - by[1])
+}
+
+/// Content scroll offset shifting `child` inside `parent` (`(0, 0)` when not scrolled).
+@inline
+pub fn scroll_shift_of(eng: LayoutEngine, scrolls: [zrowui_core_ax.ScrollState], parent: u32, child: u32) -> (f32, f32) {
+    let pi = parent.to_u64()
+    if pi >= eng.scroll_slot_of.len() { return (0.0f32, 0.0f32) }
+    let slot = eng.scroll_slot_of[pi]
+    if slot == NONE_IDX || slot.to_u64() >= scrolls.len() { return (0.0f32, 0.0f32) }
+    let ss = scrolls[slot.to_u64()]
+    if ss.axes == 0u8 { return (0.0f32, 0.0f32) }
+    let cl = eng.lays[child.to_u64()].s
+    if cl.abs {
+        if cl.content {
+            return (ss.dx.to_f32(), (ss.dy + ss.base_y).to_f32())
+        }
+        return (0.0f32, 0.0f32)
+    }
+    ss.shift(child)
+}
+
+@inline
+pub fn node_scrolls_y(eng: LayoutEngine, scrolls: [zrowui_core_ax.ScrollState], idx: u32) -> bool {
+    let i = idx.to_u64()
+    if i >= eng.scroll_slot_of.len() { return false }
+    let slot = eng.scroll_slot_of[i]
+    if slot == NONE_IDX || slot.to_u64() >= scrolls.len() { return false }
+    (scrolls[slot.to_u64()].axes & zrowui_core_ax.SCROLL_AXIS_Y) != 0u8
+}

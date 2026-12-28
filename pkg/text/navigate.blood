@@ -1,0 +1,555 @@
+namespace zrowui_text
+
+// Caret navigation over TextBuffer: exact local-context UAX #29 grapheme neighbours (allocation-free,
+// batch-friendly) and bounded-window word motion/selection over one logical line.
+
+@repr(u8) @derive(Copy, Eq, Show)
+pub enum NavDirection {
+    Backward
+    Forward
+}
+
+/// Optional work counters passed explicitly by tests (no mutable global state).
+@derive(Copy, Eq, Default, Show)
+pub struct GraphemeCost {
+    pub steps: u64
+    pub lookups: u64
+}
+
+/// Logical line byte range `[start, end)` (excluding trailing '\n').
+@derive(Copy, Eq, Default, Show)
+pub struct LineSpan {
+    pub start: u32
+    pub end: u32
+}
+
+/// Byte offset range `[start, end)` returned by word_at.
+@derive(Copy, Eq, Default, Show)
+pub struct ByteRange {
+    pub start: u32
+    pub end: u32
+}
+
+/// Bytes of context requested on each side of a navigation window before doubling.
+pub const NAV_WIN_MIN: u32 = 4096
+
+/// Whether forward grapheme state after a code point with properties `p` is independent of prior text.
+priv fn resets_state(p: zrowui_unicode_tables.Props) -> bool {
+    let g = p.gcb()
+    g != .Ri && g != .Extend && g != .Zwj && p.incb() != .Extend
+}
+
+@derive(Copy, Eq)
+priv struct Anchor {
+    start: u32
+    end: u32
+}
+
+@derive(Copy)
+priv struct BackCursor {
+    at: u32
+    chunk_start: u32
+    chunk_end: u32
+    chunk_leaf: u32
+}
+
+priv fn back_prev(b: TextBuffer, mut c: BackCursor, mut cost: GraphemeCost) -> Decoded {
+    assert c.at > 0
+    if (c.at <= c.chunk_start) {
+        cost.lookups += 1
+        let ch = b.chunk_before(c.at)
+        let loc = tree_descend(b, .Bytes, c.at, .Left)
+        c.chunk_leaf = loc.leaf_id
+        c.chunk_start = loc.base.bytes
+        c.chunk_end = c.at
+        let _ = ch.len()
+    }
+    cost.steps += 1
+    let rel_end = (c.chunk_end - c.chunk_start).to_u64()
+    let d = decode_before(b.leaves[c.chunk_leaf.to_u64()].data[0..rel_end], rel_end)
+    c.chunk_end -= d.len.to_u32()
+    c.at -= d.len.to_u32()
+    d
+}
+
+priv fn anchor_before(b: TextBuffer, hi: u32, floor: u32, strict: bool, mut cost: GraphemeCost) -> Option<Anchor> {
+    let c = BackCursor { at: hi, chunk_start: hi, chunk_end: hi, chunk_leaf: NO_NODE }
+    if (strict && c.at > floor) {
+        let _ = back_prev(b, mut c, mut cost)
+    }
+    while (c.at > floor) {
+        let end = c.at
+        let d = back_prev(b, mut c, mut cost)
+        if (resets_state(unicode_props(d.cp))) {
+            return .Some(Anchor { start: c.at, end: end })
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Sweep {
+    stream: GraphemeStream
+    at: Pos
+    chunk_leaf: u32
+    chunk_off: u64
+    chunk_len: u64
+    exact_from: u32
+    has_last: bool
+    last: Pos
+}
+
+priv fn sweep_begin(b: TextBuffer, anchor: Option<Anchor>, mut cost: GraphemeCost) -> Sweep {
+    let start: u32 = match anchor {
+        .Some(a) => a.start
+        .None => 0
+    }
+    cost.lookups += 1
+    let at = (try b.pos_of_byte(start)).ok() ?? Pos { byte: 0, utf16: 0 }
+    let exact_from: u32 = match anchor {
+        .Some(a) => if (a.start == 0) { 0 } else { a.end }
+        .None => 0
+    }
+    Sweep {
+        stream: GraphemeStream.new()
+        at: at
+        chunk_leaf: NO_NODE
+        chunk_off: 0
+        chunk_len: 0
+        exact_from: exact_from
+        has_last: false
+        last: Pos { byte: 0, utf16: 0 }
+    }
+}
+
+priv fn sweep_step(b: TextBuffer, mut s: Sweep, mut cost: GraphemeCost) -> bool {
+    if (s.chunk_off >= s.chunk_len) {
+        cost.lookups += 1
+        let loc = tree_descend(b, .Bytes, s.at.byte, .Right)
+        s.chunk_leaf = loc.leaf_id
+        s.chunk_off = loc.k.to_u64()
+        s.chunk_len = b.leaves[loc.leaf_id.to_u64()].len.to_u64()
+    }
+    cost.steps += 1
+    let d = decode_utf8(b.leaves[s.chunk_leaf.to_u64()].data[s.chunk_off..s.chunk_len], 0)
+    let here = s.at
+    let boundary = s.stream.push(d.cp) && here.byte >= s.exact_from
+    s.chunk_off += d.len.to_u64()
+    s.at.byte += d.len.to_u32()
+    s.at.utf16 += if (d.cp > 0xFFFF) { 2u32 } else { 1u32 }
+    if (boundary) {
+        s.has_last = true
+        s.last = here
+    }
+    boundary
+}
+
+priv fn sweep_next_from(b: TextBuffer, mut s: Sweep, p: u32, inclusive: bool, mut cost: GraphemeCost) -> Pos {
+    let total = b.len8()
+    while (s.at.byte < total) {
+        if (sweep_step(b, mut s, mut cost) && s.has_last && (s.last.byte > p || (inclusive && s.last.byte == p))) {
+            return s.last
+        }
+    }
+    s.at
+}
+
+priv fn sweep_advance_to(b: TextBuffer, mut s: Sweep, p: u32, mut cost: GraphemeCost) {
+    while (s.at.byte < p) {
+        let _ = sweep_step(b, mut s, mut cost)
+    }
+}
+
+priv fn widen_sweep(b: TextBuffer, first: Sweep, target: u32, floor: u32, mut cost: GraphemeCost) -> Option<Sweep> {
+    let s = first
+    while (!s.has_last) {
+        let hi = s.exact_from
+        assert hi > floor
+        let covered = target - hi
+        let c = BackCursor { at: hi, chunk_start: hi, chunk_end: hi, chunk_leaf: NO_NODE }
+        let found: Option<Anchor> = .None
+        while (c.at > floor) {
+            let end = c.at
+            let d = back_prev(b, mut c, mut cost)
+            if (hi - end >= covered && resets_state(unicode_props(d.cp))) {
+                found = .Some(Anchor { start: c.at, end: end })
+                break
+            }
+        }
+        if (found.is_none() && floor > 0) {
+            return .None
+        }
+        s = sweep_begin(b, found, mut cost)
+        sweep_advance_to(b, mut s, hi, mut cost)
+    }
+    .Some(s)
+}
+
+priv fn prev_before(b: TextBuffer, target: u32, mut cost: GraphemeCost) -> Pos {
+    let s = sweep_begin(b, anchor_before(b, target, 0, true, mut cost), mut cost)
+    sweep_advance_to(b, mut s, target, mut cost)
+    let .Some(w) = widen_sweep(b, s, target, 0, mut cost) else {
+        return Pos { byte: 0, utf16: 0 }
+    }
+    w.last
+}
+
+/// Smallest grapheme cluster boundary strictly after `p` (with cost tracking).
+pub fn grapheme_next_pos_counted(b: TextBuffer, p: Pos, mut cost: GraphemeCost) -> Pos {
+    if (p.byte >= b.len8()) { return Pos { byte: b.len8(), utf16: b.len16() } }
+    let s = sweep_begin(b, anchor_before(b, p.byte, 0, false, mut cost), mut cost)
+    sweep_next_from(b, mut s, p.byte, false, mut cost)
+}
+
+/// Smallest grapheme cluster boundary at or after `p` (with cost tracking).
+pub fn grapheme_ceil_pos_counted(b: TextBuffer, p: Pos, mut cost: GraphemeCost) -> Pos {
+    if (p.byte == 0 || p.byte >= b.len8()) { return p }
+    let s = sweep_begin(b, anchor_before(b, p.byte, 0, false, mut cost), mut cost)
+    sweep_next_from(b, mut s, p.byte, true, mut cost)
+}
+
+/// Largest grapheme cluster boundary strictly before `p` (with cost tracking).
+pub fn grapheme_prev_pos_counted(b: TextBuffer, p: Pos, mut cost: GraphemeCost) -> Pos {
+    if (p.byte == 0) { return Pos { byte: 0, utf16: 0 } }
+    prev_before(b, p.byte, mut cost)
+}
+
+pub fn grapheme_next_pos(b: TextBuffer, p: Pos) -> Pos {
+    let cost = GraphemeCost { steps: 0, lookups: 0 }
+    grapheme_next_pos_counted(b, p, mut cost)
+}
+
+pub fn grapheme_ceil_pos(b: TextBuffer, p: Pos) -> Pos {
+    let cost = GraphemeCost { steps: 0, lookups: 0 }
+    grapheme_ceil_pos_counted(b, p, mut cost)
+}
+
+pub fn grapheme_prev_pos(b: TextBuffer, p: Pos) -> Pos {
+    let cost = GraphemeCost { steps: 0, lookups: 0 }
+    grapheme_prev_pos_counted(b, p, mut cost)
+}
+
+/// Sorted batch grapheme neighbours sharing one forward sweep (`mode`: 0 = prev, 1 = next, 2 = ceil).
+pub fn grapheme_batch_counted(b: TextBuffer, mode: u8, sorted: [Pos], mut out: [Pos], mut cost: GraphemeCost) {
+    assert out.len() >= sorted.len()
+    let has_sweep = false
+    let sweep = Sweep {
+        stream: GraphemeStream.new()
+        at: Pos { byte: 0, utf16: 0 }
+        chunk_leaf: NO_NODE
+        chunk_off: 0
+        chunk_len: 0
+        exact_from: 0
+        has_last: false
+        last: Pos { byte: 0, utf16: 0 }
+    }
+    let total = b.len8()
+    let prev_byte: u32 = 0
+    for i in 0u64..sorted.len() {
+        let p = sorted[i]
+        assert prev_byte <= p.byte
+        prev_byte = p.byte
+        if (mode == 1u8 || mode == 2u8) {
+            let inclusive = mode == 2u8
+            if (p.byte >= total || (inclusive && p.byte == 0)) {
+                out[i] = if (p.byte == 0) { p } else { Pos { byte: total, utf16: b.len16() } }
+                continue
+            }
+            if (has_sweep) {
+                if (sweep.has_last && (sweep.last.byte > p.byte || (inclusive && sweep.last.byte == p.byte))) {
+                    out[i] = sweep.last
+                    continue
+                }
+                if (sweep.at.byte <= p.byte) {
+                    if anchor_before(b, p.byte, sweep.at.byte, false, mut cost) is .Some(a) {
+                        sweep = sweep_begin(b, .Some(a), mut cost)
+                    }
+                }
+                out[i] = sweep_next_from(b, mut sweep, p.byte, inclusive, mut cost)
+            } else {
+                sweep = sweep_begin(b, anchor_before(b, p.byte, 0, false, mut cost), mut cost)
+                has_sweep = true
+                out[i] = sweep_next_from(b, mut sweep, p.byte, inclusive, mut cost)
+            }
+        } else {
+            if (p.byte == 0) {
+                out[i] = Pos { byte: 0, utf16: 0 }
+                continue
+            }
+            if (has_sweep) {
+                assert sweep.at.byte <= p.byte
+                if anchor_before(b, p.byte, sweep.at.byte, true, mut cost) is .Some(a) {
+                    let restart = sweep_begin(b, .Some(a), mut cost)
+                    sweep_advance_to(b, mut restart, p.byte, mut cost)
+                    if widen_sweep(b, restart, p.byte, sweep.at.byte, mut cost) is .Some(w) {
+                        sweep = w
+                    }
+                }
+                sweep_advance_to(b, mut sweep, p.byte, mut cost)
+            } else {
+                sweep = sweep_begin(b, anchor_before(b, p.byte, 0, true, mut cost), mut cost)
+                has_sweep = true
+                sweep_advance_to(b, mut sweep, p.byte, mut cost)
+                if (!sweep.has_last) {
+                    sweep.last = prev_before(b, sweep.exact_from, mut cost)
+                    sweep.has_last = true
+                }
+            }
+            out[i] = sweep.last
+        }
+    }
+}
+
+pub fn grapheme_neighbors(b: TextBuffer, dir: NavDirection, sorted: [Pos], mut out: [Pos]) {
+    let cost = GraphemeCost { steps: 0, lookups: 0 }
+    let mode: u8 = if (dir == .Backward) { 0u8 } else { 1u8 }
+    grapheme_batch_counted(b, mode, sorted, mut out, mut cost)
+}
+
+pub fn grapheme_ceilings(b: TextBuffer, sorted: [Pos], mut out: [Pos]) {
+    let cost = GraphemeCost { steps: 0, lookups: 0 }
+    grapheme_batch_counted(b, 2u8, sorted, mut out, mut cost)
+}
+
+/// Whole-text reference scan for differential tests.
+pub fn scan_grapheme_neighbor(b: TextBuffer, offset16: u32, forward: bool) -> Pos {
+    let stream = GraphemeStream.new()
+    let pos = Pos { byte: 0, utf16: 0 }
+    let prev = pos
+    let total = b.len8()
+    while (pos.byte < total) {
+        let ch = b.chunk_at(pos.byte)
+        let off: u64 = 0
+        while (off < ch.len()) {
+            let d = decode_utf8(ch, off)
+            if (stream.push(d.cp)) {
+                if (forward) {
+                    if (pos.utf16 > offset16) { return pos }
+                } else {
+                    if (pos.utf16 >= offset16) { return prev }
+                    prev = pos
+                }
+            }
+            off += d.len.to_u64()
+            pos.byte += d.len.to_u32()
+            pos.utf16 += if (d.cp > 0xFFFF) { 2u32 } else { 1u32 }
+        }
+    }
+    if (forward) { pos } else { prev }
+}
+
+/// Logical line byte range containing `pos8`.
+pub fn line_of_buf(b: TextBuffer, pos8: u32) -> LineSpan {
+    let n = b.line_of_byte(pos8)
+    let start = match b.line_start(n) {
+        .Some(p) => p.byte
+        .None => 0
+    }
+    LineSpan { start: start, end: b.line_end8(n) }
+}
+
+@derive(Copy)
+priv struct NavWindow {
+    base: u32
+    len: u32
+    cut_left: bool
+    cut_right: bool
+    from_copy: bool
+    slice_start: u64
+    slice_end: u64
+}
+
+priv fn is_safe_cut(t: [u8], i: u64, engine: bool) -> bool {
+    if (i < 4 || i >= t.len() || is_cont(t[i])) { return false }
+    let b = decode_utf8(t, i)
+    let a = decode_before(t, i)
+    let pb = unicode_props(b.cp)
+    let pa = unicode_props(a.cp)
+    let gb = pb.gcb()
+    if (gb != .Other && gb != .Control && gb != .Cr && gb != .Lf) { return false }
+    if (pb.incb() != .None) { return false }
+    let ga = pa.gcb()
+    if (ga == .Zwj || ga == .Prepend || (ga == .Cr && gb == .Lf)) { return false }
+    let wa = pa.wb()
+    let wb = pb.wb()
+    if (wa == .WsegSpace || wa == .Newline || wa == .Cr || wa == .Lf) {
+        if (wa == .Cr && wb == .Lf) { return false }
+        return wb != .WsegSpace && wb != .Extend && wb != .Format && wb != .Zwj
+    }
+    if (wa == .Other) {
+        return !engine && wb == .Other
+    }
+    false
+}
+
+priv fn load_window(b: TextBuffer, line: LineSpan, pos: u32, width: u32, engine: bool, mut copy: Vec<u8>) -> NavWindow {
+    if (line.end - line.start <= 2 * NAV_WIN_MIN) {
+        copy.clear()
+        b.append_range(mut copy, line.start, line.end)
+        return NavWindow {
+            base: line.start
+            len: line.end - line.start
+            cut_left: false
+            cut_right: false
+            from_copy: true
+            slice_start: 0
+            slice_end: (line.end - line.start).to_u64()
+        }
+    }
+    let w = if (width > NAV_WIN_MIN) { width } else { NAV_WIN_MIN }
+    while (true) {
+        let a = if (pos - line.start > w) { pos - w } else { line.start }
+        let e = if (line.end - pos > w) { pos + w } else { line.end }
+        copy.clear()
+        b.append_range(mut copy, a, e)
+        let t = copy.view_of()
+        let at = (pos - a).to_u64()
+        let half = (w / 2).to_u64()
+        let cut0: u64 = 0
+        if (a > line.start) {
+            let back = if (at < half) { at } else { half }
+            let i = at - back
+            while (i >= 4 && !is_safe_cut(t, i, engine)) {
+                i -= 1
+            }
+            if (i < 4) {
+                w *= 2
+                continue
+            }
+            cut0 = i
+        }
+        let cut1 = t.len()
+        if (e < line.end) {
+            let i = if (at + half < t.len() - 1) { at + half } else { t.len() - 1 }
+            while (i < t.len() && !is_safe_cut(t, i, engine)) {
+                i += 1
+            }
+            if (i >= t.len()) {
+                w *= 2
+                continue
+            }
+            cut1 = i
+        }
+        return NavWindow {
+            base: a + cut0.to_u32()
+            len: (cut1 - cut0).to_u32()
+            cut_left: a + cut0.to_u32() > line.start
+            cut_right: a + cut1.to_u32() < line.end
+            from_copy: true
+            slice_start: cut0
+            slice_end: cut1
+        }
+    }
+    NavWindow { base: 0, len: 0, cut_left: false, cut_right: false, from_copy: true, slice_start: 0, slice_end: 0 }
+}
+
+priv fn has_word_after(t: [u8], from: u64) -> bool {
+    let i = from
+    while (i < t.len()) {
+        let d = decode_utf8(t, i)
+        if (is_word_rune(d.cp)) { return true }
+        i += d.len.to_u64()
+    }
+    false
+}
+
+priv fn has_word_before(t: [u8], to: u64) -> bool {
+    let i = to
+    while (i > 0) {
+        let d = decode_before(t, i)
+        if (is_word_rune(d.cp)) { return true }
+        i -= d.len.to_u64()
+    }
+    false
+}
+
+/// Field editor's Left/Backspace grapheme step (treating "\r\n" as one step).
+pub fn nav_prev_grapheme(b: TextBuffer, pos: u32, mut copy: Vec<u8>) -> u32 {
+    if (pos == 0) { return 0 }
+    let l = line_of_buf(b, pos)
+    if (pos == l.start) {
+        return if (pos >= 2 && b.byte_at(pos - 2) == 0x0Du8) { pos - 2 } else { pos - 1 }
+    }
+    let w = load_window(b, l, pos, NAV_WIN_MIN, false, mut copy)
+    let seg = Segmenter.portable(copy.view_of()[w.slice_start..w.slice_end])
+    w.base + seg.prev_grapheme((pos - w.base).to_u64()).to_u32()
+}
+
+/// Field editor's Right/Delete grapheme step (treating "\r\n" as one step).
+pub fn nav_next_grapheme(b: TextBuffer, pos: u32, mut copy: Vec<u8>) -> u32 {
+    let total = b.len8()
+    if (pos >= total) { return total }
+    let l = line_of_buf(b, pos)
+    if (pos == l.end) { return pos + 1 }
+    let w = load_window(b, l, pos, NAV_WIN_MIN, false, mut copy)
+    let text = copy.view_of()[w.slice_start..w.slice_end]
+    let seg = Segmenter.portable(text)
+    let e = w.base + seg.next_grapheme((pos - w.base).to_u64()).to_u32()
+    if (e == l.end && l.end < total && text[text.len() - 1] == 0x0Du8 && e - 1 == pos) {
+        return e + 1
+    }
+    e
+}
+
+/// Option/Ctrl+Right word step (crosses line breaks; portable UAX #29).
+pub fn nav_word_right(b: TextBuffer, from: u32, mut copy: Vec<u8>) -> u32 {
+    let pos = from
+    let total = b.len8()
+    while (true) {
+        let l = line_of_buf(b, pos)
+        let w = load_window(b, l, pos, NAV_WIN_MIN, false, mut copy)
+        let text = copy.view_of()[w.slice_start..w.slice_end]
+        let rel = (pos - w.base).to_u64()
+        if (has_word_after(text, rel)) {
+            let seg = Segmenter.portable(text)
+            return w.base + seg.word_end(rel).to_u32()
+        }
+        if (w.cut_right) {
+            pos = w.base + w.len
+            continue
+        }
+        if (l.end >= total) { return total }
+        pos = l.end + 1
+    }
+    total
+}
+
+/// Option/Ctrl+Left word step (crosses line breaks; portable UAX #29).
+pub fn nav_word_left(b: TextBuffer, from: u32, mut copy: Vec<u8>) -> u32 {
+    let pos = from
+    while (true) {
+        let l = line_of_buf(b, pos)
+        let w = load_window(b, l, pos, NAV_WIN_MIN, false, mut copy)
+        let text = copy.view_of()[w.slice_start..w.slice_end]
+        let rel = (pos - w.base).to_u64()
+        if (has_word_before(text, rel)) {
+            let seg = Segmenter.portable(text)
+            return w.base + seg.word_start(rel).to_u32()
+        }
+        if (w.cut_left) {
+            pos = w.base
+            continue
+        }
+        if (l.start == 0) { return 0 }
+        pos = l.start - 1
+    }
+    0
+}
+
+/// Double-click word range around `pos`.
+pub fn nav_word_at(b: TextBuffer, pos: u32, mut copy: Vec<u8>) -> ByteRange {
+    let l = line_of_buf(b, pos)
+    let width = NAV_WIN_MIN
+    while (true) {
+        let w = load_window(b, l, pos, width, false, mut copy)
+        let text = copy.view_of()[w.slice_start..w.slice_end]
+        let seg = Segmenter.portable(text)
+        let r = seg.word_at((pos - w.base).to_u64())
+        if ((r.start == 0 && w.cut_left) || (r.end == text.len() && w.cut_right)) {
+            width *= 2
+            continue
+        }
+        return ByteRange { start: w.base + r.start.to_u32(), end: w.base + r.end.to_u32() }
+    }
+    ByteRange { start: pos, end: pos }
+}

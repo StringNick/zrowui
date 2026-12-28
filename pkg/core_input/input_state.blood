@@ -1,0 +1,1473 @@
+namespace zrowui_core_input
+
+// Central per-window input state machine types (`core/input.zig`).
+// Zero mutable globals, zero stored closures, zero `Vec<Option<Struct>>`.
+// Emits events into pure `InputEventQueue` (flushed to `zrowui_core_wire.Events` at the C boundary).
+
+pub const HOVER_CHAIN_CAP: u64 = 257u64
+pub const LIT_CAP: u64 = 772u64
+pub const WHEEL_HOVER_HOLD_NS: u64 = 100_000_000u64
+pub const PENDING_CAP: u64 = 256u64
+pub const HELD_KEYS_CAP: u64 = 16u64
+pub const MODAL_CAP: u64 = 16u64
+pub const PRESS_SPILL_CAP: u64 = 2u64 << 20u64
+pub const MAX_KEY_BYTES: u64 = 32u64
+pub const TOUCH_MAX_SLOTS: u64 = 8u64
+pub const PAN_MAX_SLOTS: u64 = 8u64
+pub const SPLIT_TAP_SLOP: f32 = 4.0f32
+
+@derive(Copy, Eq, Show)
+pub enum InputKind {
+    ButtonDown,
+    ButtonUp,
+    Move,
+    Exit,
+    KeyDown,
+    KeyUp,
+    Cancel,
+}
+
+@derive(Copy, Eq, Show)
+pub enum InputProvenance {
+    Unknown,
+    Scripted,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MoveKind {
+    Unknown,
+    Ordinary,
+    PrimaryDrag,
+    OtherDrag,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CancelScope {
+    Window,
+    PointerGesture,
+    PointerDevice,
+    PointerButton,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NativePointerKind {
+    Down,
+    Move,
+    Up,
+    Cancel,
+    Enter,
+    Leave,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NativeRoute {
+    Handled,
+    Forward,
+}
+
+@derive(Copy, Eq, Show)
+pub enum HeldKeyOwner {
+    Ordinary,
+    TextInteraction,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextKeyAdmission {
+    Admitted,
+    Repeat,
+    Ordinary,
+    Full,
+}
+
+@derive(Copy, Eq, Show)
+pub enum GestureKind {
+    Pinch,
+    Rotate,
+}
+
+/// One raw platform input record (borrowed key bytes copied into fixed 32B array).
+@derive(Copy, Show)
+pub struct RawInput {
+    pub kind: InputKind
+    pub provenance: InputProvenance
+    pub move_kind: MoveKind
+    pub cancel_scope: CancelScope
+    pub button: u32
+    pub x: f32
+    pub y: f32
+    pub modifiers: u32
+    pub timestamp_ns: u64
+    pub keycode: u32
+    pub code: u32
+    pub no_keycode: bool
+    pub repeat: bool
+    pub key_len: u8
+    pub key: [u8; 32]
+    pub click_count: u32
+    pub from_text_field: bool
+    pub pointer_type: u32
+    /// A finger on a button leaves the focus where it is, so that the keyboard stays up.
+    pub keeps_focus: bool = false
+}
+
+pub fn RawInput.pointer(kind: InputKind, x: f32, y: f32, button: u32, mods: u32, ts: u64) -> RawInput {
+    RawInput {
+        kind: kind,
+        provenance: .Unknown,
+        move_kind: .Unknown,
+        cancel_scope: .Window,
+        button: button,
+        x: x,
+        y: y,
+        modifiers: mods,
+        timestamp_ns: ts,
+        keycode: zrowui_core_wire.INPUT_KEY_NO_KEYCODE,
+        code: 0u32,
+        no_keycode: false,
+        repeat: false,
+        key_len: 0u8,
+        key: [0u8; 32],
+        click_count: 1u32,
+        from_text_field: false,
+        pointer_type: POINTER_TYPE_MOUSE,
+    }
+}
+
+pub fn RawInput.key_ev(kind: InputKind, name: str, keycode: u32, code: u32, mods: u32, repeat: bool, ts: u64) -> RawInput {
+    let key_buf: [u8; 32] = [0u8; 32]
+    let n = if name.len() < 32u64 { name.len() } else { 32u64 }
+    for i in 0u64..n {
+        key_buf[i] = name.byte(i)
+    }
+    RawInput {
+        kind: kind,
+        provenance: .Unknown,
+        move_kind: .Unknown,
+        cancel_scope: .Window,
+        button: 0u32,
+        x: 0.0f32,
+        y: 0.0f32,
+        modifiers: mods,
+        timestamp_ns: ts,
+        keycode: keycode,
+        code: code,
+        no_keycode: false,
+        repeat: repeat,
+        key_len: n.to_u8(),
+        key: key_buf,
+        click_count: 0u32,
+        from_text_field: false,
+        pointer_type: POINTER_TYPE_MOUSE,
+    }
+}
+
+pub fn RawInput.cancel_ev(scope: CancelScope, ts: u64) -> RawInput {
+    let r = RawInput.pointer(.Cancel, 0.0f32, 0.0f32, 0u32, 0u32, ts)
+    r.cancel_scope = scope
+    r
+}
+
+pub fn key_bytes_eq(buf: [u8; 32], len: u8, s: str) -> bool {
+    if len.to_u64() != s.len() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        if buf[i] != s.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_modifier_name(buf: [u8; 32], len: u8) -> bool {
+    key_bytes_eq(buf, len, "Shift")
+        || key_bytes_eq(buf, len, "Control")
+        || key_bytes_eq(buf, len, "Alt")
+        || key_bytes_eq(buf, len, "Meta")
+        || key_bytes_eq(buf, len, "Fn")
+}
+
+/// Only user moves (pointer, Tab, Shift+Tab) and resets advance `focus_gen`.
+pub fn is_user_focus_move(reason: u32) -> bool {
+    reason == zrowui_core_wire.FOCUS_REASON_POINTER
+        || reason == zrowui_core_wire.FOCUS_REASON_TAB
+        || reason == zrowui_core_wire.FOCUS_REASON_SHIFT_TAB
+        || reason == zrowui_core_wire.FOCUS_REASON_RESET
+}
+
+@derive(Copy, Eq, Show)
+pub struct LitEntry {
+    pub h: zrowui_core_wire.Handle
+    pub bits: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct HeldKey {
+    pub keycode: u32
+    pub code: u32
+    pub no_keycode: bool
+    pub len: u8
+    pub key: [u8; 32]
+    pub meta: bool
+    pub declined: bool
+    pub owner: HeldKeyOwner
+    pub cancelled: bool
+}
+
+pub fn HeldKey.empty() -> HeldKey {
+    HeldKey {
+        keycode: 0u32,
+        code: 0u32,
+        no_keycode: false,
+        len: 0u8,
+        key: [0u8; 32],
+        meta: false,
+        declined: false,
+        owner: .Ordinary,
+        cancelled: false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ModalScope {
+    pub modal: zrowui_core_wire.Handle
+    pub opener: zrowui_core_wire.Handle
+}
+
+/// Recorded defunctionalized native-attachment call (replaces C closure vtable inside core state).
+@derive(Copy, Eq, Show)
+pub enum NativeCallKind {
+    Pointer,
+    Focus,
+    Modifiers,
+}
+
+@derive(Copy, Show)
+pub struct NativeCall {
+    pub kind: NativeCallKind
+    pub target: zrowui_core_wire.Handle
+    pub pointer_kind: NativePointerKind
+    pub button: u32
+    pub buttons_held: u32
+    pub modifiers: u32
+    pub focused: bool
+    pub reason: u32
+    pub x: f32
+    pub y: f32
+    pub timestamp_ns: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct PendingQueueEntry {
+    pub event_type: u16
+    pub len: u8
+    pub bytes: [u8; 256]
+    pub is_gesture_end: bool
+    pub discarded: bool
+    pub start_seq: u64
+    pub has_receipt: bool
+    pub receipt: zrowui_core_tree.EchoReceipt
+}
+
+pub fn PendingQueueEntry.empty() -> PendingQueueEntry {
+    PendingQueueEntry {
+        event_type: 0u16,
+        len: 0u8,
+        bytes: [0u8; 256],
+        is_gesture_end: false,
+        discarded: false,
+        start_seq: 0u64,
+        has_receipt: false,
+        receipt: zrowui_core_tree.EchoReceipt.default(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct GestureTerminal {
+    pub ts: u64
+    pub mods: u32
+}
+
+@derive(Copy, Show)
+pub struct DragOutRequest {
+    pub node: zrowui_core_wire.Handle
+    pub root: zrowui_core_wire.Handle
+    pub press_x: f32
+    pub press_y: f32
+    pub cur_x: f32
+    pub cur_y: f32
+    pub operations: u32
+}
+
+@derive(Copy, Show)
+pub struct DragOutState {
+    pub armed: zrowui_core_wire.Handle
+    pub press_x: f32
+    pub press_y: f32
+    pub config: zrowui_core_tree.DragOutPropConfig
+    pub started: bool
+    pub has_request: bool
+    pub request: DragOutRequest
+}
+
+pub fn DragOutState.new() -> DragOutState {
+    DragOutState {
+        armed: zrowui_core_wire.Handle.null(),
+        press_x: 0.0f32,
+        press_y: 0.0f32,
+        config: zrowui_core_tree.DragOutPropConfig.default(),
+        started: false,
+        has_request: false,
+        request: DragOutRequest {
+            node: zrowui_core_wire.Handle.null(),
+            root: zrowui_core_wire.Handle.null(),
+            press_x: 0.0f32,
+            press_y: 0.0f32,
+            cur_x: 0.0f32,
+            cur_y: 0.0f32,
+            operations: 0u32,
+        },
+    }
+}
+
+@derive(Copy, Show)
+pub struct SplitCfg {
+    pub handle: u32
+    pub target: zrowui_core_wire.Handle
+    pub has_sibling: bool
+    pub sibling: zrowui_core_wire.Handle
+    pub min: f32
+    pub max: f32
+    pub sib_min: f32
+    pub sib_max: f32
+    pub snap: [f32; 4]
+    pub threshold: f32
+    pub step: f32
+    pub has_default: bool
+    pub default_size: f32
+    pub vertical: bool
+    pub collapse_at: f32
+    pub collapsed_size: f32
+}
+
+pub fn SplitCfg.empty(handle: u32) -> SplitCfg {
+    SplitCfg {
+        handle: handle,
+        target: zrowui_core_wire.Handle.null(),
+        has_sibling: false,
+        sibling: zrowui_core_wire.Handle.null(),
+        min: 0.0f32,
+        max: std.f32.INFINITY,
+        sib_min: 0.0f32,
+        sib_max: std.f32.INFINITY,
+        snap: [std.f32.INFINITY; 4],
+        threshold: 0.0f32,
+        step: zrowui_abi.INPUT_SPLIT_DEFAULT_STEP.to_f32(),
+        has_default: false,
+        default_size: 0.0f32,
+        vertical: false,
+        collapse_at: 0.0f32,
+        collapsed_size: 0.0f32,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SplitSolved {
+    pub size: f32
+    pub collapsed: bool
+}
+
+pub struct SplitState {
+    pub active: bool
+    pub owner_root: zrowui_core_wire.Handle
+    pub handle: zrowui_core_wire.Handle
+    pub cfg: SplitCfg
+    pub sign: f32
+    pub start_ptr: f32
+    pub start_size: f32
+    pub press_x: f32
+    pub press_y: f32
+    pub engaged: bool
+    pub has_total: bool
+    pub total: f32
+    pub last: SplitSolved
+    pub echoes: Vec<zrowui_core_tree.Echo>
+}
+
+pub fn SplitState.new() -> SplitState {
+    SplitState {
+        active: false,
+        owner_root: zrowui_core_wire.Handle.null(),
+        handle: zrowui_core_wire.Handle.null(),
+        cfg: SplitCfg.empty(0u32),
+        sign: 1.0f32,
+        start_ptr: 0.0f32,
+        start_size: 0.0f32,
+        press_x: 0.0f32,
+        press_y: 0.0f32,
+        engaged: false,
+        has_total: false,
+        total: 0.0f32,
+        last: SplitSolved { size: 0.0f32, collapsed: false },
+        echoes: [],
+    }
+}
+
+@derive(Copy, Show)
+pub struct PanArmSlot {
+    pub h: zrowui_core_wire.Handle
+    pub failed: bool
+    pub wheel_retry: bool
+}
+
+pub fn PanArmSlot.empty() -> PanArmSlot {
+    PanArmSlot { h: zrowui_core_wire.Handle.null(), failed: false, wheel_retry: false }
+}
+
+@derive(Copy, Show)
+pub struct PanSlot {
+    pub active: bool
+    pub from_wheel: bool
+    pub has_wheel_start_seq: bool
+    pub wheel_start_seq: u64
+    pub node: zrowui_core_wire.Handle
+    pub cfg: PanCfg
+    pub axes: u8
+    pub claim_at: [f32; 2]
+    pub last_pos: [f32; 2]
+    pub start: [f64; 2]
+    pub dim: [f64; 2]
+    pub shown: [f64; 2]
+    pub samples: [PanSample; 32]
+    pub nsamples: u64
+    pub has_pending_move: bool
+    pub pending_move: zrowui_core_wire.InputPan
+}
+
+pub fn PanSlot.empty() -> PanSlot {
+    PanSlot {
+        active: false,
+        from_wheel: false,
+        has_wheel_start_seq: false,
+        wheel_start_seq: 0u64,
+        node: zrowui_core_wire.Handle.null(),
+        cfg: PanCfg.empty(0u32),
+        axes: 0u8,
+        claim_at: [0.0f32, 0.0f32],
+        last_pos: [0.0f32, 0.0f32],
+        start: [0.0f64, 0.0f64],
+        dim: [0.0f64, 0.0f64],
+        shown: [0.0f64, 0.0f64],
+        samples: [PanSample { t: 0u64, x: 0.0f32, y: 0.0f32 }; 32],
+        nsamples: 0u64,
+        has_pending_move: false,
+        pending_move: zrowui_core_wire.InputPan.default(),
+    }
+}
+
+pub fn PanSlot.add_sample(mut s: PanSlot, t: u64, x: f32, y: f32) {
+    if s.nsamples > 0u64 {
+        let last = s.nsamples - 1u64
+        if t < s.samples[last].t {
+            return
+        }
+        if t == s.samples[last].t {
+            s.samples[last] = PanSample { t: t, x: x, y: y }
+            return
+        }
+    }
+    if s.nsamples == PAN_SAMPLES_CAP {
+        for i in 0u64..(PAN_SAMPLES_CAP - 1u64) {
+            s.samples[i] = s.samples[i + 1u64]
+        }
+        s.nsamples -= 1u64
+    }
+    s.samples[s.nsamples] = PanSample { t: t, x: x, y: y }
+    s.nsamples += 1u64
+}
+
+pub fn PanSlot.velocity(s: PanSlot) -> [f64; 2] {
+    pan_velocity_of(s.samples[0u64..s.nsamples])
+}
+
+@derive(Copy, Eq, Show)
+pub enum PanPhase {
+    Idle,
+    Armed,
+    Claimed,
+    Keys,
+}
+
+@derive(Copy, Eq, Show)
+pub enum WheelOwner {
+    None_,
+    Touch { id: u32 },
+    Platform { id: u64 },
+}
+
+pub struct PanInputState {
+    pub phase: PanPhase
+    pub armed: [PanArmSlot; 8]
+    pub narmed: u64
+    pub slots: [PanSlot; 8]
+    pub press: [f32; 2]
+    pub wheel_armed: [PanArmSlot; 8]
+    pub nwheel_armed: u64
+    pub wheel_travel: [f32; 2]
+    pub wheel_pos: [f32; 2]
+    pub wheel_claimed: bool
+    pub wheel_consuming_momentum: bool
+    pub wheel_owner: WheelOwner
+    pub key: u32
+    pub key_node: zrowui_core_wire.Handle
+    pub key_slot: PanSlot
+    pub key_dir: u64
+    pub has_retired_key: [bool; 4]
+    pub retired_keys: [u32; 4]
+}
+
+pub fn PanInputState.new() -> PanInputState {
+    PanInputState {
+        phase: .Idle,
+        armed: [PanArmSlot.empty(); 8],
+        narmed: 0u64,
+        slots: [PanSlot.empty(); 8],
+        press: [0.0f32, 0.0f32],
+        wheel_armed: [PanArmSlot.empty(); 8],
+        nwheel_armed: 0u64,
+        wheel_travel: [0.0f32, 0.0f32],
+        wheel_pos: [0.0f32, 0.0f32],
+        wheel_claimed: false,
+        wheel_consuming_momentum: false,
+        wheel_owner: .None_,
+        key: 0u32,
+        key_node: zrowui_core_wire.Handle.null(),
+        key_slot: PanSlot.empty(),
+        key_dir: 0u64,
+        has_retired_key: [false; 4],
+        retired_keys: [0u32; 4],
+    }
+}
+
+pub fn PanInputState.any_active_pointer(s: PanInputState) -> bool {
+    for i in 0u64..PAN_MAX_SLOTS {
+        if s.slots[i].active && !s.slots[i].from_wheel {
+            return true
+        }
+    }
+    false
+}
+
+pub fn PanInputState.any_active_wheel(s: PanInputState) -> bool {
+    for i in 0u64..PAN_MAX_SLOTS {
+        if s.slots[i].active && s.slots[i].from_wheel {
+            return true
+        }
+    }
+    false
+}
+
+pub struct SwipeState {
+    pub armed: [zrowui_core_wire.Handle; 8]
+    pub narmed: u64
+    pub start_x: f32
+    pub start_y: f32
+    pub samples: [PanSample; 32]
+    pub nsamples: u64
+    pub wheel_armed: [zrowui_core_wire.Handle; 8]
+    pub nwheel_armed: u64
+    pub wheel_dx: f32
+    pub wheel_dy: f32
+    pub wheel_x: f32
+    pub wheel_y: f32
+    pub wheel_samples: [PanSample; 32]
+    pub nwheel_samples: u64
+    pub wheel_consuming_momentum: bool
+}
+
+pub fn SwipeState.new() -> SwipeState {
+    SwipeState {
+        armed: [zrowui_core_wire.Handle.null(); 8],
+        narmed: 0u64,
+        start_x: 0.0f32,
+        start_y: 0.0f32,
+        samples: [PanSample { t: 0u64, x: 0.0f32, y: 0.0f32 }; 32],
+        nsamples: 0u64,
+        wheel_armed: [zrowui_core_wire.Handle.null(); 8],
+        nwheel_armed: 0u64,
+        wheel_dx: 0.0f32,
+        wheel_dy: 0.0f32,
+        wheel_x: 0.0f32,
+        wheel_y: 0.0f32,
+        wheel_samples: [PanSample { t: 0u64, x: 0.0f32, y: 0.0f32 }; 32],
+        nwheel_samples: 0u64,
+        wheel_consuming_momentum: false,
+    }
+}
+
+pub fn SwipeState.add_ptr(mut s: SwipeState, t: u64, x: f32, y: f32) {
+    if s.nsamples > 0u64 && t < s.samples[s.nsamples - 1u64].t {
+        return
+    }
+    if s.nsamples == PAN_SAMPLES_CAP {
+        for i in 0u64..(PAN_SAMPLES_CAP - 1u64) {
+            s.samples[i] = s.samples[i + 1u64]
+        }
+        s.nsamples -= 1u64
+    }
+    s.samples[s.nsamples] = PanSample { t: t, x: x, y: y }
+    s.nsamples += 1u64
+}
+
+pub fn SwipeState.pointer_lift_velocity(mut s: SwipeState, t: u64, x: f32, y: f32) -> [f64; 2] {
+    if s.narmed == 0u64 {
+        return [0.0f64, 0.0f64]
+    }
+    s.add_ptr(t, x, y)
+    pan_velocity_of(s.samples[0u64..s.nsamples])
+}
+
+pub fn SwipeState.add_wheel(mut s: SwipeState, t: u64, dx: f32, dy: f32) {
+    if s.nwheel_samples > 0u64 && t < s.wheel_samples[s.nwheel_samples - 1u64].t {
+        return
+    }
+    if s.nwheel_samples == PAN_SAMPLES_CAP {
+        for i in 0u64..(PAN_SAMPLES_CAP - 1u64) {
+            s.wheel_samples[i] = s.wheel_samples[i + 1u64]
+        }
+        s.nwheel_samples -= 1u64
+    }
+    s.wheel_samples[s.nwheel_samples] = PanSample { t: t, x: dx, y: dy }
+    s.nwheel_samples += 1u64
+}
+
+@derive(Copy, Show)
+pub struct TouchSlot {
+    pub active: bool
+    pub os_id: u64
+    pub stable_id: u32
+    pub target: zrowui_core_wire.Handle
+    pub listener: zrowui_core_wire.Handle
+    pub x: f32
+    pub y: f32
+    pub force: f32
+    pub radius_x: f32
+    pub radius_y: f32
+    pub indirect: bool
+}
+
+pub fn TouchSlot.empty() -> TouchSlot {
+    TouchSlot {
+        active: false,
+        os_id: 0u64,
+        stable_id: 0u32,
+        target: zrowui_core_wire.Handle.null(),
+        listener: zrowui_core_wire.Handle.null(),
+        x: 0.0f32,
+        y: 0.0f32,
+        force: 0.0f32,
+        radius_x: 0.0f32,
+        radius_y: 0.0f32,
+        indirect: false,
+    }
+}
+
+pub struct TouchState {
+    pub slots: [TouchSlot; 8]
+    pub next_id: u32
+    pub two_finger_active: bool
+    pub two_finger_ids: [u32; 2]
+    pub prev_dist: f32
+    pub prev_angle: f32
+    pub last_mx: f32
+    pub last_my: f32
+    pub synth_touch_id: u32
+    pub synth_modifiers: u32
+}
+
+pub fn TouchState.new() -> TouchState {
+    TouchState {
+        slots: [TouchSlot.empty(); 8],
+        next_id: 1u32,
+        two_finger_active: false,
+        two_finger_ids: [0u32, 0u32],
+        prev_dist: 0.0f32,
+        prev_angle: 0.0f32,
+        last_mx: 0.0f32,
+        last_my: 0.0f32,
+        synth_touch_id: 0u32,
+        synth_modifiers: 0u32,
+    }
+}
+
+pub fn TouchState.reset(mut s: TouchState) {
+    let nid = if s.next_id == 0u32 { 1u32 } else { s.next_id }
+    s = TouchState.new()
+    s.next_id = nid
+}
+
+pub fn TouchState.active_count(s: TouchState) -> u32 {
+    let n: u32 = 0u32
+    for i in 0u64..TOUCH_MAX_SLOTS {
+        if s.slots[i].active { n += 1u32 }
+    }
+    n
+}
+
+pub fn TouchState.find_os(s: TouchState, os_id: u64) -> Option<u64> {
+    for i in 0u64..TOUCH_MAX_SLOTS {
+        if s.slots[i].active && s.slots[i].os_id == os_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn TouchState.find_stable_idx(s: TouchState, stable_id: u32) -> Option<u64> {
+    if stable_id == 0u32 {
+        return .None
+    }
+    for i in 0u64..TOUCH_MAX_SLOTS {
+        if s.slots[i].active && s.slots[i].stable_id == stable_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn TouchState.alloc_slot(mut s: TouchState, os_id: u64) -> Option<u64> {
+    if s.find_os(os_id) is .Some(existing) {
+        return .Some(existing)
+    }
+    for i in 0u64..TOUCH_MAX_SLOTS {
+        if !s.slots[i].active {
+            let id = if s.next_id == 0u32 { 1u32 } else { s.next_id }
+            s.next_id = if id == std.u32.MAX { 1u32 } else { id + 1u32 }
+            let sl = TouchSlot.empty()
+            sl.active = true
+            sl.os_id = os_id
+            sl.stable_id = id
+            s.slots[i] = sl
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub struct TooltipReports {
+    pub has_pointer: bool
+    pub pointer: zrowui_core_wire.InputTextRunTooltip
+    pub has_focus: bool
+    pub focus: zrowui_core_wire.InputTextRunTooltip
+}
+
+pub fn TooltipReports.new() -> TooltipReports {
+    TooltipReports {
+        has_pointer: false,
+        pointer: zrowui_core_wire.InputTextRunTooltip.default(),
+        has_focus: false,
+        focus: zrowui_core_wire.InputTextRunTooltip.default(),
+    }
+}
+
+/// Active pan/zoom gesture state on `InputState` (reuses `zrowui_core_ax.PanZoomCfg` & `PanZoomView`).
+@derive(Copy, Eq, Show)
+pub enum PanZoomKind {
+    None_,
+    Drag,
+    Wheel,
+    Magnify,
+}
+
+@derive(Copy)
+pub struct PanZoomPendingItem {
+    pub viewport: zrowui_core_wire.Handle
+    pub reason: u32
+}
+
+@derive(Copy)
+pub struct PanZoomFollowItem {
+    pub viewport: zrowui_core_wire.Handle
+    pub seen_request: u32
+    pub following: bool
+    pub has_fitted: bool
+    pub fitted: zrowui_core_ax.PanZoomView
+}
+
+pub struct PanZoomGesture {
+    pub kind: PanZoomKind
+    pub owner_root: zrowui_core_wire.Handle
+    pub viewport: zrowui_core_wire.Handle
+    pub cfg: zrowui_core_ax.PanZoomCfg
+    pub start_view: zrowui_core_ax.PanZoomView
+    pub last: zrowui_core_ax.PanZoomView
+    pub start_local: [f32; 2]
+    pub zoom: bool
+    pub announced: bool
+    pub has_start_seq: bool
+    pub start_seq: u64
+    pub last_ns: u64
+}
+
+pub fn PanZoomGesture.idle() -> PanZoomGesture {
+    let nh = zrowui_core_wire.Handle.null()
+    PanZoomGesture {
+        kind: .None_,
+        owner_root: nh,
+        viewport: nh,
+        cfg: zrowui_core_ax.PanZoomCfg.default_for(0u32, nh),
+        start_view: zrowui_core_ax.PanZoomView.identity(),
+        last: zrowui_core_ax.PanZoomView.identity(),
+        start_local: [0.0f32, 0.0f32],
+        zoom: false,
+        announced: false,
+        has_start_seq: false,
+        start_seq: 0u64,
+        last_ns: 0u64,
+    }
+}
+
+pub struct PanZoomController {
+    pub gesture: PanZoomGesture
+    pub gesture_serial: u64
+    pub echoes: zrowui_core_ax.PanZoomEchoes
+    pub pending: Vec<PanZoomPendingItem>
+    pub follows: Vec<PanZoomFollowItem>
+    pub scan: bool
+}
+
+pub fn PanZoomController.new() -> PanZoomController {
+    PanZoomController {
+        gesture: PanZoomGesture.idle(),
+        gesture_serial: 0u64,
+        echoes: zrowui_core_ax.PanZoomEchoes.new(),
+        pending: [],
+        follows: [],
+        scan: false,
+    }
+}
+
+/// Canonical per-window input state machine (`core/input.zig` `Input`).
+pub struct InputState {
+    pub root: zrowui_core_wire.Handle
+    pub slot: u32
+    pub default_continuous: bool
+    pub reduced_motion: bool
+    pub now_ns: u64
+    pub is_virtual_clock: bool
+    pub has_native_adapter: bool
+    pub native_owners: Vec<zrowui_core_wire.Handle>
+    pub native_forward_next: bool
+    pub native_calls: Vec<NativeCall>
+    pub text_interaction: zrowui_core_text_doc.InteractionState
+    pub tooltip_reports: TooltipReports
+    pub stop: u32
+    pub hover: zrowui_core_wire.Handle
+    pub hover_chain: [zrowui_core_wire.Handle; 257]
+    pub hover_len: u32
+    pub deepest: zrowui_core_wire.Handle
+    pub modifiers: u32
+    pub drop_target: zrowui_core_wire.Handle
+    pub drop_kinds: u32
+    pub focus: zrowui_core_wire.Handle
+    pub application_keys: bool
+    pub focus_gen: u32
+    pub focus_request: zrowui_core_wire.Handle
+    pub focus_request_gen: u32
+    pub focus_request_clear: bool
+    pub focus_request_js: bool
+    pub focus_request_restore: bool
+    pub capture: zrowui_core_wire.Handle
+    pub capture_button: u32
+    pub bar_drag: zrowui_core_wire.Handle
+    pub capture_press_pending: bool
+    pub capture_pointer_type: u32
+    pub capture_buttons: u32
+    pub fwd_buttons: u32
+    pub fwd_target: zrowui_core_wire.Handle
+    pub retesting: bool
+    pub cover_x: f32
+    pub cover_y: f32
+    pub cover_over: bool
+    pub held: u32
+    pub button_devices: [u32; 32]
+    pub last_x: f32
+    pub last_y: f32
+    pub have_pos: bool
+    pub wheel_hold_until: u64
+    /// The scroller that a hand is moving under the pointer. What lies in it is not hovered until it rests: rows that pass by do not light up.
+    pub passing: zrowui_core_wire.Handle
+    pub stopped: bool
+    pub held_keys: [HeldKey; 16]
+    pub held_keys_len: u32
+    pub has_traversal_tab: bool
+    pub traversal_tab: u32
+    pub swallow: [u32; 16]
+    pub swallow_no_keycode: [bool; 16]
+    pub swallow_lens: [u8; 16]
+    pub swallow_keys: [[u8; 32]; 16]
+    pub swallow_len: u32
+    pub stats: zrowui_core_wire.InputStats
+    pub events: InputEventQueue
+    pub pending: Vec<PendingQueueEntry>
+    pub gesture_ends_reserved: u32
+    pub has_pan_zoom_serial: bool
+    pub pan_zoom_serial: u64
+    pub has_held_move: bool
+    pub held_move: [u8; 76]
+    pub bars_changed: bool
+    pub hover_device: u32
+    pub hover_fill_off: bool
+    pub lit: Vec<LitEntry>
+    pub lit_scratch: Vec<LitEntry>
+    pub press_node: zrowui_core_wire.Handle
+    pub split: SplitState
+    pub pan_zoom: PanZoomController
+    pub pan: PanInputState
+    pub touch: TouchState
+    pub pinch: PinchState
+    pub rotate: RotateState
+    pub has_gesture_key: [bool; 2]
+    pub gesture_keys: [u32; 2]
+    pub has_gesture_end: [bool; 2]
+    pub gesture_ends: [GestureTerminal; 2]
+    pub displaced_trackpad: [bool; 2]
+    pub swipe: SwipeState
+    pub double_press: PendingPress
+    pub capture_click_count: u32
+    pub drag_out: DragOutState
+    pub drag_out_available: bool
+    pub key_press: zrowui_core_wire.Handle
+    pub key_press_code: u32
+    pub focus_visible: bool
+    pub last_keyboard: bool
+    pub osc_count: u32
+    pub osc_x: f32
+    pub osc_y: f32
+    pub osc_hold: bool
+    pub scopes: [ModalScope; 16]
+    pub scope_len: u32
+    pub press_chain: PressChain
+    pub press_seq: u32
+    pub press_spills: u32
+    pub echo_serial: u64
+    pub has_motion_graph: bool
+    pub motion: zrowui_core_anim.MotionGraph
+    pub scroll_pins: Vec<ScrollPinPair>
+    pub state_changes: u32
+    pub state_oscillations: u32
+    /// Nodes the next Tab passes by, with what is in them. The host sets it before the key.
+    pub tab_skip: Vec<u32>
+    /// Generational sibling of `tab_skip` preventing ABA slot reuse (additive API).
+    pub tab_skip_handles: Vec<zrowui_core_wire.Handle>
+}
+
+pub fn empty_input_stats() -> zrowui_core_wire.InputStats {
+    let empty_diff = zrowui_core_wire.InputRoutingDiff.default()
+    let empty_trace = zrowui_core_wire.InputPointerTrace.default()
+    zrowui_core_wire.InputStats {
+        size: zrowui_abi.INPUT_INPUT_STATS_SIZE,
+        events_emitted: 0u32,
+        pending: 0u32,
+        dropped: 0u32,
+        ignored: 0u32,
+        no_target: 0u32,
+        state: 0u32,
+        hover_index: 0u32,
+        hover_generation: 0u32,
+        focus_index: 0u32,
+        focus_generation: 0u32,
+        capture_index: 0u32,
+        capture_generation: 0u32,
+        resets: 0u32,
+        routing_diag: 0u32,
+        routing_counts: [0u32; 5],
+        routing_ring_total: 0u32,
+        routing_ring: [empty_diff; 8],
+        hit_through_total: 0u32,
+        hit_through_ring: [empty_diff; 8],
+        pointer_trace_total: 0u32,
+        pointer_trace_ring: [empty_trace; 8],
+    }
+}
+
+pub fn InputState.new(root: zrowui_core_wire.Handle) -> InputState {
+    let nh = zrowui_core_wire.Handle.null()
+    InputState {
+        root: root,
+        slot: 0u32,
+        default_continuous: true,
+        reduced_motion: false,
+        now_ns: 0u64,
+        is_virtual_clock: true,
+        has_native_adapter: false,
+        native_owners: [],
+        native_forward_next: false,
+        native_calls: [],
+        text_interaction: zrowui_core_text_doc.InteractionState.new(),
+        tooltip_reports: TooltipReports.new(),
+        stop: INPUT_STOP_NONE,
+        hover: nh,
+        hover_chain: [nh; 257],
+        hover_len: 0u32,
+        deepest: nh,
+        modifiers: 0u32,
+        drop_target: nh,
+        drop_kinds: 0u32,
+        focus: nh,
+        application_keys: false,
+        focus_gen: 0u32,
+        focus_request: nh,
+        focus_request_gen: 0u32,
+        focus_request_clear: false,
+        focus_request_js: true,
+        focus_request_restore: false,
+        capture: nh,
+        capture_button: 0u32,
+        bar_drag: nh,
+        capture_press_pending: false,
+        capture_pointer_type: POINTER_TYPE_MOUSE,
+        capture_buttons: 0u32,
+        fwd_buttons: 0u32,
+        fwd_target: nh,
+        retesting: false,
+        cover_x: 0.0f32,
+        cover_y: 0.0f32,
+        cover_over: false,
+        held: 0u32,
+        button_devices: [POINTER_TYPE_MOUSE; 32],
+        last_x: 0.0f32,
+        last_y: 0.0f32,
+        have_pos: false,
+        wheel_hold_until: 0u64,
+        passing: nh,
+        stopped: false,
+        held_keys: [HeldKey.empty(); 16],
+        held_keys_len: 0u32,
+        has_traversal_tab: false,
+        traversal_tab: 0u32,
+        swallow: [0u32; 16],
+        swallow_no_keycode: [false; 16],
+        swallow_lens: [0u8; 16],
+        swallow_keys: [[0u8; 32]; 16],
+        swallow_len: 0u32,
+        stats: empty_input_stats(),
+        events: InputEventQueue.new(),
+        pending: [],
+        gesture_ends_reserved: 0u32,
+        has_pan_zoom_serial: false,
+        pan_zoom_serial: 0u64,
+        has_held_move: false,
+        held_move: [0u8; 76],
+        bars_changed: false,
+        hover_device: POINTER_TYPE_MOUSE,
+        hover_fill_off: false,
+        lit: [],
+        lit_scratch: [],
+        press_node: nh,
+        split: SplitState.new(),
+        pan_zoom: PanZoomController.new(),
+        pan: PanInputState.new(),
+        touch: TouchState.new(),
+        pinch: PinchState.new(),
+        rotate: RotateState.new(),
+        has_gesture_key: [false; 2],
+        gesture_keys: [0u32; 2],
+        has_gesture_end: [false; 2],
+        gesture_ends: [GestureTerminal { ts: 0u64, mods: 0u32 }; 2],
+        displaced_trackpad: [false; 2],
+        swipe: SwipeState.new(),
+        double_press: PendingPress.default(),
+        capture_click_count: 0u32,
+        drag_out: DragOutState.new(),
+        drag_out_available: false,
+        key_press: nh,
+        key_press_code: 0u32,
+        focus_visible: false,
+        last_keyboard: false,
+        osc_count: 0u32,
+        osc_x: 0.0f32,
+        osc_y: 0.0f32,
+        osc_hold: false,
+        scopes: [ModalScope { modal: nh, opener: nh }; 16],
+        scope_len: 0u32,
+        press_chain: PressChain.empty(),
+        press_seq: 0u32,
+        press_spills: 0u32,
+        echo_serial: 0u64,
+        has_motion_graph: false,
+        motion: zrowui_core_anim.motion_graph_new(),
+        scroll_pins: [],
+        state_changes: 0u32,
+        state_oscillations: 0u32,
+        tab_skip: [],
+        tab_skip_handles: [],
+    }
+}
+
+pub fn InputState.enable_motion(mut st: InputState) {
+    st.has_motion_graph = true
+}
+
+pub fn InputState.snapshot(st: InputState) -> zrowui_core_wire.InputStats {
+    let s = st.stats
+    s.pending = st.pending.len().to_u32()
+    s.routing_diag = 0u32
+    s.hover_index = st.hover.index
+    s.hover_generation = st.hover.generation
+    s.focus_index = st.focus.index
+    s.focus_generation = st.focus.generation
+    s.capture_index = st.capture.index
+    s.capture_generation = st.capture.generation
+    s.state = (if st.stopped { INPUT_STATE_STOPPED } else { 0u32 })
+        | (if st.capture.generation != 0u32 { INPUT_STATE_CAPTURED } else { 0u32 })
+    s
+}
+
+pub fn InputState.take_bars_changed(mut st: InputState) -> bool {
+    let c = st.bars_changed
+    st.bars_changed = false
+    c
+}
+
+pub fn InputState.has_pending(st: InputState) -> bool {
+    !st.pending.is_empty() || st.has_held_move || st.stopped
+}
+
+pub fn InputState.native_owns(st: InputState, h: zrowui_core_wire.Handle) -> bool {
+    if h.generation == 0u32 || !st.has_native_adapter {
+        return false
+    }
+    for i in 0u64..st.native_owners.len() {
+        if st.native_owners[i] == h {
+            return true
+        }
+    }
+    false
+}
+
+pub fn InputState.native_node(st: InputState, tree: zrowui_core_tree.Tree, idx: u32) -> bool {
+    st.native_owns(handle_of(tree, idx))
+}
+
+pub fn InputState.live_index(
+    st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    h: zrowui_core_wire.Handle,
+) -> Option<u32> {
+    if h.generation == 0u32 || !tree.is_live(h) {
+        return .None
+    }
+    let _ = st.root
+    if interactive(tree, win, h.index) { .Some(h.index) } else { .None }
+}
+
+pub fn InputState.ts_of(st: InputState, raw_ts: u64) -> u64 {
+    if raw_ts == 0u64 || st.is_virtual_clock { st.now_ns } else { raw_ts }
+}
+
+pub fn InputState.remember_pointer(mut st: InputState, x: f32, y: f32) {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+        return
+    }
+    st.last_x = x
+    st.last_y = y
+    st.have_pos = true
+}
+
+pub fn button_bit(button: u32) -> u32 {
+    if button < 32u32 { 1u32 << button } else { 0u32 }
+}
+
+pub fn handles_eq(a: zrowui_core_wire.Handle, b: zrowui_core_wire.Handle) -> bool {
+    a.index == b.index && a.generation == b.generation
+}
+
+// ---- State style synchronization & oscillation guard ----
+
+fn lit_add(mut want: Vec<LitEntry>, h: zrowui_core_wire.Handle, bits: u16, stated: bool) {
+    if !stated {
+        return
+    }
+    for i in 0u64..want.len() {
+        if want[i].h == h {
+            want[i].bits = want[i].bits | bits
+            return
+        }
+    }
+    if want.len() < LIT_CAP {
+        want.push(LitEntry { h: h, bits: bits })
+    }
+}
+
+fn lit_path(tree: zrowui_core_tree.Tree, root: zrowui_core_wire.Handle, from: u32, bits: u16, mut want: Vec<LitEntry>) {
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = from
+    let steps: u32 = 0u32
+    while c != none && steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        let node = tree.nodes[c.to_u64()]
+        if node.vis.has(.Stated) {
+            lit_add(mut want, zrowui_core_wire.Handle.new(c, node.generation), bits, true)
+        }
+        if c == root.index {
+            break
+        }
+        c = node.parent
+        steps += 1u32
+    }
+}
+
+fn lit_bits_of(list: [LitEntry], h: zrowui_core_wire.Handle) -> u16 {
+    for i in 0u64..list.len() {
+        if list[i].h == h {
+            return list[i].bits
+        }
+    }
+    0u16
+}
+
+fn oscillation_guard_buf(mut st: InputState, frame: bool) {
+    let moved = !st.have_pos || st.last_x != st.osc_x || st.last_y != st.osc_y
+    if moved || !frame {
+        if moved {
+            st.osc_hold = false
+            st.osc_count = 0u32
+        }
+        st.osc_x = st.last_x
+        st.osc_y = st.last_y
+        if !frame {
+            return
+        }
+    }
+    let hb = zrowui_core_tree.ST_HOVERED
+    let flipped = false
+    for i in 0u64..st.lit_scratch.len() {
+        let was = lit_bits_of(st.lit.view_of(), st.lit_scratch[i].h)
+        if ((st.lit_scratch[i].bits ^ was) & hb) != 0u16 {
+            flipped = true
+        }
+    }
+    for i in 0u64..st.lit.len() {
+        let old = st.lit[i]
+        if (old.bits & hb) == 0u16 {
+            continue
+        }
+        let still = false
+        for j in 0u64..st.lit_scratch.len() {
+            if st.lit_scratch[j].h == old.h && (st.lit_scratch[j].bits & hb) != 0u16 {
+                still = true
+                break
+            }
+        }
+        if !still {
+            flipped = true
+        }
+    }
+    if !st.osc_hold {
+        if !flipped {
+            st.osc_count = 0u32
+            return
+        }
+        st.osc_count += 1u32
+        if st.osc_count < zrowui_core_tree.STATE_OSC_FRAMES {
+            return
+        }
+        st.osc_hold = true
+        st.state_oscillations += 1u32
+    }
+    for i in 0u64..st.lit_scratch.len() {
+        let prev_h = lit_bits_of(st.lit.view_of(), st.lit_scratch[i].h) & hb
+        st.lit_scratch[i].bits = (st.lit_scratch[i].bits & (std.u16.MAX ^ hb)) | prev_h
+    }
+    for i in 0u64..st.lit.len() {
+        let old = st.lit[i]
+        if (old.bits & hb) != 0u16 {
+            lit_add(mut st.lit_scratch, old.h, hb, true)
+        }
+    }
+}
+
+fn oscillation_guard(mut st: InputState, mut want: Vec<LitEntry>, frame: bool) {
+    let moved = !st.have_pos || st.last_x != st.osc_x || st.last_y != st.osc_y
+    if moved || !frame {
+        if moved {
+            st.osc_hold = false
+            st.osc_count = 0u32
+        }
+        st.osc_x = st.last_x
+        st.osc_y = st.last_y
+        if !frame {
+            return
+        }
+    }
+    let hb = zrowui_core_tree.ST_HOVERED
+    let flipped = false
+    for i in 0u64..want.len() {
+        let was = lit_bits_of(st.lit.view_of(), want[i].h)
+        if ((want[i].bits ^ was) & hb) != 0u16 {
+            flipped = true
+        }
+    }
+    for i in 0u64..st.lit.len() {
+        let old = st.lit[i]
+        if (old.bits & hb) == 0u16 {
+            continue
+        }
+        let still = false
+        for j in 0u64..want.len() {
+            if want[j].h == old.h && (want[j].bits & hb) != 0u16 {
+                still = true
+                break
+            }
+        }
+        if !still {
+            flipped = true
+        }
+    }
+    if !st.osc_hold {
+        if !flipped {
+            st.osc_count = 0u32
+            return
+        }
+        st.osc_count += 1u32
+        if st.osc_count < zrowui_core_tree.STATE_OSC_FRAMES {
+            return
+        }
+        st.osc_hold = true
+        st.state_oscillations += 1u32
+    }
+    for i in 0u64..want.len() {
+        let prev_h = lit_bits_of(st.lit.view_of(), want[i].h) & hb
+        want[i].bits = (want[i].bits & (std.u16.MAX ^ hb)) | prev_h
+    }
+    for i in 0u64..st.lit.len() {
+        let old = st.lit[i]
+        if (old.bits & hb) != 0u16 {
+            lit_add(mut want, old.h, hb, true)
+        }
+    }
+}
+
+fn set_node_input_states(mut tree: zrowui_core_tree.Tree, h: zrowui_core_wire.Handle, bits: u16) -> bool {
+    if !tree.is_live(h) {
+        return false
+    }
+    let ps = tree.nodes[h.index.to_u64()].paint_slot
+    if ps == zrowui_core_wire.NONE_INDEX {
+        return false
+    }
+    let ss = tree.paints[ps.to_u64()].state_slot
+    if ss == zrowui_core_wire.NONE_INDEX || ss.to_u64() >= tree.node_states.len() {
+        return false
+    }
+    let st = tree.node_states[ss.to_u64()]
+    let mask = zrowui_core_tree.STATE_INPUT_MASK
+    let next = (st.native & (std.u16.MAX ^ mask)) | (bits & mask)
+    if next == st.native {
+        return false
+    }
+    tree.node_states[ss.to_u64()].native = next
+    true
+}
+
+/// Synchronizes hovered / pressed / focusWithin / focused / focusVisible / dragging input states.
+/// The scroller a hand is moving, when `idx` is it or lies in it.
+fn passing_over(st: InputState, tree: zrowui_core_tree.Tree, idx: u32) -> Option<u32> {
+    if !tree.is_live(st.passing) { return .None }
+    let c = idx
+    while c != zrowui_core_wire.NONE_INDEX {
+        if c == st.passing.index { return .Some(c) }
+        c = tree.nodes[c.to_u64()].parent
+    }
+    .None
+}
+
+pub fn sync_states(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    frame: bool,
+) -> bool {
+    if st.lit.is_empty() && tree.node_states.is_empty() {
+        return false
+    }
+    st.lit_scratch.clear()
+    if (st.held & 1u32) == 0u32 {
+        st.press_node = zrowui_core_wire.Handle.null()
+    }
+    if tree.is_live(st.root) && !tree.node_states.is_empty() {
+        if st.have_pos && !st.hover_fill_off {
+            if st.live_index(tree, win, st.deepest) is .Some(d) {
+                lit_path(tree, st.root, passing_over(st, tree, d) ?? d, zrowui_core_tree.ST_HOVERED, mut st.lit_scratch)
+            }
+        }
+        if st.live_index(tree, win, st.press_node) is .Some(pn) {
+            lit_path(tree, st.root, pn, zrowui_core_tree.ST_PRESSED, mut st.lit_scratch)
+        }
+        if st.key_press.generation != 0u32 {
+            if st.key_press == st.focus && st.live_index(tree, win, st.key_press).is_some() {
+                if key_press_lit(st, tree, win, st.root, st.key_press.index) is .Some(kp) {
+                    lit_path(tree, st.root, kp, zrowui_core_tree.ST_PRESSED, mut st.lit_scratch)
+                }
+            } else {
+                st.key_press = zrowui_core_wire.Handle.null()
+            }
+        }
+        if st.live_index(tree, win, st.focus) is .Some(f) {
+            lit_path(tree, st.root, f, zrowui_core_tree.ST_FOCUS_WITHIN, mut st.lit_scratch)
+            let fb = zrowui_core_tree.ST_FOCUSED | (if st.focus_visible { zrowui_core_tree.ST_FOCUS_VISIBLE } else { 0u16 })
+            lit_add(mut st.lit_scratch, handle_of(tree, f), fb, tree.nodes[f.to_u64()].vis.has(.Stated))
+        }
+        if st.owns_split() && st.split.engaged {
+            if st.live_index(tree, win, st.split.handle) is .Some(sh) {
+                lit_add(mut st.lit_scratch, st.split.handle, zrowui_core_tree.ST_DRAGGING, tree.nodes[sh.to_u64()].vis.has(.Stated))
+            }
+        }
+        if st.owns_pan_zoom() && st.pan_zoom.gesture.kind is .Drag {
+            if st.live_index(tree, win, st.pan_zoom.gesture.viewport) is .Some(vp) {
+                lit_add(mut st.lit_scratch, st.pan_zoom.gesture.viewport, zrowui_core_tree.ST_DRAGGING, tree.nodes[vp.to_u64()].vis.has(.Stated))
+            }
+        }
+        oscillation_guard_buf(mut st, frame)
+    }
+    let changed = false
+    for i in 0u64..st.lit.len() {
+        let old = st.lit[i]
+        let stays = false
+        for j in 0u64..st.lit_scratch.len() {
+            if st.lit_scratch[j].h == old.h {
+                stays = true
+                break
+            }
+        }
+        if !stays && set_node_input_states(mut tree, old.h, 0u16) {
+            changed = true
+        }
+    }
+    for i in 0u64..st.lit_scratch.len() {
+        if set_node_input_states(mut tree, st.lit_scratch[i].h, st.lit_scratch[i].bits) {
+            changed = true
+        }
+    }
+    let prev = move st.lit
+    let next = move st.lit_scratch
+    st.lit = move next
+    st.lit_scratch = move prev
+    if changed {
+        st.state_changes += 1u32
+        st.bars_changed = true
+    }
+    changed
+}
+
+pub fn InputState.owns_split(st: InputState) -> bool {
+    st.split.active && st.split.owner_root == st.root
+}
+
+pub fn InputState.owns_pan_zoom(st: InputState) -> bool {
+    st.has_pan_zoom_serial
+        && st.pan_zoom_serial == st.pan_zoom.gesture_serial
+        && !(st.pan_zoom.gesture.kind is .None_)
+        && st.pan_zoom.gesture.owner_root == st.root
+}

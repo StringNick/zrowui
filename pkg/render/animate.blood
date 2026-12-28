@@ -1,0 +1,290 @@
+// Transition seeding, stepping, and snapshot animation overlay (`render/animate.zig`).
+// Reuses `zrowui_core_anim.{AnimState, AnimVals, AnimFore, AnimClock, anim_state_new, anim_advance_groups, anim_snapshot_at}`.
+namespace zrowui_render
+
+pub fn anim_vals_of(
+    ctx: zrowui_core_tree.Context,
+    anim_store: RenderAnimStore,
+    idx: u32,
+) -> (zrowui_core_anim.AnimVals, zrowui_core_anim.AnimFore) {
+    let lay = ctx.tree.layout.box_of(idx)
+    let st = resolve_style(ctx, anim_store, idx)
+    let radii = zrowui_core_tree.style_radii_of(st, ctx.tree.nodes[idx.to_u64()].vis.has(.Rtl))
+    let sides = zrowui_core_tree.style_side_colors_of(st, ctx.tree.nodes[idx.to_u64()].vis.has(.Rtl))
+    let bg = if st.has_background { to_anim_color(st.background) } else { zrowui_core_anim.COLOR_CLEAR }
+    let vals = zrowui_core_anim.anim_vals_default()
+    vals.x = lay.x
+    vals.y = lay.y
+    vals.w = lay.w
+    vals.h = lay.h
+    vals.bg = bg
+    vals.border = [to_anim_color(sides[0]), to_anim_color(sides[1]), to_anim_color(sides[2]), to_anim_color(sides[3])]
+    vals.outline = to_anim_color(st.outline_color)
+    // An outline that is not there has no colour: one that comes in fades from nothing, not from the default black.
+    if !(st.outline_width > 0.0f32) { vals.outline.a = 0u8 }
+    vals.outline_w = st.outline_width
+    vals.text = to_anim_color(st.text_color)
+    // Fitted to half the box, as the painter does.
+    let cap = std.f32.min(lay.w, lay.h) / 2.0f32
+    vals.radius = [std.f32.min(radii[0], cap), std.f32.min(radii[1], cap), std.f32.min(radii[2], cap), std.f32.min(radii[3], cap)]
+    vals.shadow = if st.has_shadow { to_anim_color(st.shadow.color) } else { zrowui_core_anim.COLOR_CLEAR }
+    vals.shadow_geometry = if st.has_shadow { [st.shadow.dx, st.shadow.dy, st.shadow.blur, st.shadow.spread] } else { [0.0f32; 4] }
+    vals.opacity = st.opacity
+    vals.transform = st.transform
+    vals.trim_start = st.trim_start
+    vals.trim_length = st.trim_length
+    vals.blur = st.blur
+    let ps = ctx.tree.nodes[idx.to_u64()].paint_slot
+    if ps == zrowui_core_wire.NONE_INDEX { return (vals, zrowui_core_anim.AnimFore.default()) }
+    // The node's own foreground colours; inherited ones move with their owner's state.
+    let own = ctx.tree.paints[ps.to_u64()].style
+    let fore = zrowui_core_anim.AnimFore {
+        tint: if own.has_tint { .Some(to_anim_color(own.tint)) } else { .None },
+        deco: if own.has_deco_color { .Some(to_anim_color(own.deco_color)) } else { .None },
+        shadow: if own.has_text_shadow_color { .Some(to_anim_color(own.text_shadow_color)) } else { .None },
+    }
+    (vals, fore)
+}
+
+/// The frame count of one surface (`core/anim.zig` `Frames`). `id` 0 is the untimed layout's seed, which belongs to no surface.
+@derive(Copy, Eq, Show, Default)
+pub struct MotionFrames {
+    pub id: u32
+    pub epoch: u32
+}
+
+/// The motion state of `idx`, made (not ready) when it has none.
+fn ensure_anim_slot(mut ctx: zrowui_core_tree.Context, mut anim_store: RenderAnimStore, idx: u32) -> u64 {
+    let none = zrowui_core_wire.NONE_INDEX
+    let ps = ctx.tree.ensure_paint(idx).to_u64()
+    let cur = ctx.tree.paints[ps].anim_slot
+    if cur != none && cur.to_u64() < anim_store.anims.len() {
+        return cur.to_u64()
+    }
+    let slot = ctx.tree.anim_freed.pop() catch { NotFound => none }
+    if slot == none || slot.to_u64() >= anim_store.anims.len() {
+        slot = anim_store.anims.len().to_u32()
+        anim_store.anims.push(zrowui_core_anim.anim_state_new())
+        anim_store.anim_ready_flags.push(false)
+    } else {
+        anim_store.anims[slot.to_u64()] = zrowui_core_anim.anim_state_new()
+        anim_store.anim_ready_flags[slot.to_u64()] = false
+    }
+    ctx.tree.paints[ps].anim_slot = slot
+    if ctx.tree.paints[ps].reg_transition != none && ctx.tree.transitions_unseeded > 0u32 {
+        ctx.tree.transitions_unseeded -= 1u32
+    }
+    slot.to_u64()
+}
+
+/// Whether `idx` is in the tree a walk from `root` draws: no hidden node or nested window on the way (the root itself may be one).
+pub fn motion_under_root(tree: zrowui_core_tree.Tree, root: u32, idx: u32) -> bool {
+    let c = idx
+    for _d in 0u32..zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        if c == root { return true }
+        if c == zrowui_core_wire.NONE_INDEX || c.to_u64() >= tree.nodes.len() { return false }
+        if !(tree.nodes[c.to_u64()].state is .Live) || tree.nodes[c.to_u64()].out_of_tree() { return false }
+        c = tree.nodes[c.to_u64()].parent
+    }
+    false
+}
+
+/// Whether the children of `idx` run along the horizontal axis.
+pub fn lays_in_row(tree: zrowui_core_tree.Tree, idx: u32) -> bool {
+    let i = idx.to_u64()
+    if (tree.nodes[i].mask & 1u32) == 0u32 { return false }
+    let d = tree.nodes[i].props[0u64]
+    d == zrowui_core_tree.DIRECTION_ROW || d == zrowui_core_tree.DIRECTION_ROW_REVERSE
+}
+
+/// The enter `idx` starts this frame, if any: its layout made it new (the flag is consumed whatever the frame does), the frame is
+/// timed and no snap, and under reduced motion it fades. A seed (`frames.id` 0) leaves the flag for the first timed frame.
+fn enter_due(
+    mut ctx: zrowui_core_tree.Context,
+    idx: u32,
+    ps: u64,
+    frames: MotionFrames,
+    clk: zrowui_core_anim.AnimClock,
+) -> Option<zrowui_core_tree.EnterSpec> {
+    let i = idx.to_u64()
+    if frames.id == 0u32 || !ctx.tree.nodes[i].gfx.has(.Enter) { return .None }
+    ctx.tree.nodes[i].gfx.set(.Enter, false)
+    if clk.snap || clk.untimed || ctx.tree.nodes[i].parent == zrowui_core_wire.NONE_INDEX { return .None }
+    let .Some(sp) = zrowui_core_tree.enter_decode(ctx.tree.paints[ps].groups) else { return .None }
+    if clk.still && !sp.fades() { return .None }
+    .Some(sp)
+}
+
+/// Moves one transition node to the frame's time; returns whether it still moves. A node that missed a frame of this surface, was
+/// last stepped by another surface or changed its parent starts over: it shows its target at once.
+fn animate_visit(
+    mut ctx: zrowui_core_tree.Context,
+    mut anim_store: RenderAnimStore,
+    idx: u32,
+    clk: zrowui_core_anim.AnimClock,
+    frames: MotionFrames,
+) -> bool {
+    let i = idx.to_u64()
+    if ctx.tree.nodes[i].vis.has(.Posed) || ctx.tree.nodes[i].paint_slot == zrowui_core_wire.NONE_INDEX {
+        return false
+    }
+    // In a subtree the layout put off (`Cull`): its box says nothing, so it misses the frame.
+    if ctx.tree.nodes[i].cull.has(.Stale) { return false }
+    let ps = ctx.tree.nodes[i].paint_slot.to_u64()
+    if !ctx.tree.paints[ps].style.has_transition() { return false }
+    let parent = ctx.tree.nodes[i].parent
+    let slot = ensure_anim_slot(mut ctx, mut anim_store, idx)
+    let seen = anim_store.anims[slot].surface == frames.id && seen_last_frame(anim_store.anims[slot].epoch, frames.epoch)
+    let seeded = anim_store.anims[slot].surface == 0u32
+    if anim_store.anims[slot].parent != parent || (!seen && !seeded) {
+        anim_store.anims[slot].ready = false
+    }
+    anim_store.anims[slot].surface = frames.id
+    anim_store.anims[slot].epoch = frames.epoch
+    anim_store.anims[slot].parent = parent
+    let (cur, fore) = anim_vals_of(ctx, anim_store, idx)
+    let due = enter_due(mut ctx, idx, ps, frames, clk)
+    if due.is_none() && zrowui_core_anim.anim_at_rest_on(anim_store.anims[slot], cur, fore) {
+        anim_store.anim_ready_flags[slot] = true
+        return false
+    }
+    anim_store.motion_work += 1u64
+    if fore.tint.is_some() || fore.deco.is_some() || fore.shadow.is_some() {
+        zrowui_core_anim.anim_enable_tint(mut anim_store.anims[slot])
+        zrowui_core_anim.anim_mark_tint(mut anim_store.anims[slot])
+    }
+    let src = motion_source_of(ctx, ps)
+    if due is .Some(sp) {
+        if !anim_store.anims[slot].ready {
+            let _ = zrowui_core_anim.anim_advance_fore(mut anim_store.anims[slot], cur, fore, src.own, clk)
+        }
+        let pose = cur
+        if clk.still {
+            pose.opacity = sp.opacity
+        } else {
+            pose = zrowui_core_tree.enter_start(mut pose, sp, lays_in_row(ctx.tree, parent), ctx.tree.paints[ps].anchor_dir)
+        }
+        anim_store.anims[slot].shown = pose
+        anim_store.anims[slot].from = pose
+        anim_store.anims[slot].target = pose
+        anim_store.anims[slot].enter_groups = sp.playing(clk.still)
+    } else if anim_store.anims[slot].enter_groups != 0u16
+        && ctx.tree.paints[ps].groups.get(zrowui_core_tree.PROP_ENTER_LOOK).is_none()
+    {
+        anim_store.anims[slot].enter_groups = 0u16
+    }
+    src.enter_groups = anim_store.anims[slot].enter_groups
+    if src.enter_groups != 0u16 { src.enter = zrowui_core_tree.enter_timing(ctx.tree.paints[ps].groups) }
+    let moving = false
+    if src.uniform() {
+        moving = zrowui_core_anim.anim_advance_fore(mut anim_store.anims[slot], cur, fore, src.own, clk)
+    } else {
+        anim_store.anims[slot].held = motion_held_groups(ctx, src, anim_store.anims[slot].held)
+        moving = zrowui_core_anim.anim_advance_groups(
+            mut anim_store.anims[slot], cur, fore, motion_timings(ctx, src), true, clk,
+        )
+    }
+    let left = anim_store.anims[slot].enter_groups & anim_store.anims[slot].moving
+    anim_store.anims[slot].enter_groups = left
+    anim_store.anim_ready_flags[slot] = anim_store.anims[slot].ready
+    moving
+}
+
+@overflow(wrap)
+fn seen_last_frame(epoch: u32, now: u32) -> bool { epoch + 1u32 == now }
+
+/// Gives the transition nodes under `root` that have no motion state one at the current layout, owned by no surface, so a change
+/// drawn later animates from the laid-out value. Nodes with a state keep it.
+pub fn animate_seed(mut ctx: zrowui_core_tree.Context, mut anim_store: RenderAnimStore, root: zrowui_core_wire.Handle) {
+    if ctx.tree.transitions_unseeded == 0u32 || !ctx.tree.is_live(root) {
+        return
+    }
+    let clk = zrowui_core_anim.AnimClock { now_ns: 0u64, snap: true, still: false, untimed: true }
+    for ti in 0u64..ctx.tree.transition_nodes.len() {
+        let idx = ctx.tree.transition_nodes[ti]
+        let ps = ctx.tree.nodes[idx.to_u64()].paint_slot
+        if ps == zrowui_core_wire.NONE_INDEX || ctx.tree.paints[ps.to_u64()].anim_slot != zrowui_core_wire.NONE_INDEX {
+            continue
+        }
+        if !motion_under_root(ctx.tree, root.index, idx) { continue }
+        let _ = animate_visit(mut ctx, mut anim_store, idx, clk, MotionFrames.default())
+    }
+}
+
+/// What a motion step reads. The same again after a step that found every node at rest gives the same step.
+@derive(Copy, Eq, Show)
+pub struct MotionRest {
+    pub surface: u32
+    pub root: u32
+    pub root_generation: u32
+    pub changes: u64
+    pub structure: u64
+    pub shape: u64
+    pub dirty: u64
+    pub laid: u64
+}
+
+/// `.None` when something in the tree moves without leaving a trace in the stamp.
+fn motion_rest_of(tree: zrowui_core_tree.Tree, anim_store: RenderAnimStore, root: zrowui_core_wire.Handle, frames: MotionFrames, clk: zrowui_core_anim.AnimClock) -> Option<MotionRest> {
+    if anim_store.rest_off || frames.id == 0u32 || clk.snap || clk.untimed || tree.structural_stamp().is_none()
+        || tree.departures_active != 0u64 || !tree.leaves.is_empty() || anim_store.displayed_lay_active
+    { return .None }
+    .Some(MotionRest {
+        surface: frames.id, root: root.index, root_generation: root.generation,
+        changes: tree.change_base + tree.change_log.len(), structure: tree.structural_serial, shape: tree.shape_serial,
+        dirty: tree.layout_dirty_serial, laid: anim_store.laid,
+    })
+}
+
+/// Moves every transition node under `root` to the frame's time and returns whether any still moves. The cost is the number of
+/// transition nodes, whatever the size of the tree; `frames` counts the frames of this surface.
+@overflow(wrap)
+pub fn animate_step(
+    mut ctx: zrowui_core_tree.Context,
+    mut anim_store: RenderAnimStore,
+    root: zrowui_core_wire.Handle,
+    clk: zrowui_core_anim.AnimClock,
+    mut frames: MotionFrames,
+) -> bool {
+    if !ctx.tree.is_live(root) {
+        return false
+    }
+    let rest = motion_rest_of(ctx.tree, anim_store, root, frames, clk)
+    if rest.is_some() && rest == anim_store.rest {
+        // The frame is not counted, so every node was still seen in the last counted one.
+        anim_store.rest_steps += 1u64
+        return false
+    }
+    anim_store.rest = .None
+    let work = anim_store.motion_work
+    frames.epoch = frames.epoch + 1u32
+    let moving = false
+    for ti in 0u64..ctx.tree.transition_nodes.len() {
+        let idx = ctx.tree.transition_nodes[ti]
+        if !motion_under_root(ctx.tree, root.index, idx) { continue }
+        let on = animate_visit(mut ctx, mut anim_store, idx, clk, frames)
+        ctx.tree.anim_active_set(idx, on)
+        if on { moving = true }
+    }
+    if anim_store.motion_work == work { anim_store.rest = rest }
+    moving
+}
+
+pub fn animate_snapshot_at(
+    ctx: zrowui_core_tree.Context,
+    anim_store: RenderAnimStore,
+    idx: u32,
+    now_ns: u64,
+) -> zrowui_core_anim.AnimVals {
+    let (vals, _fore) = anim_vals_of(ctx, anim_store, idx)
+    let n = ctx.tree.nodes[idx.to_u64()]
+    if n.paint_slot == zrowui_core_wire.NONE_INDEX {
+        return vals
+    }
+    let slot = ctx.tree.paints[n.paint_slot.to_u64()].anim_slot
+    if !anim_store.anim_has(slot) {
+        return vals
+    }
+    let a = anim_store.anims[slot.to_u64()]
+    zrowui_core_anim.anim_snapshot_at(mut a, vals, now_ns)
+}

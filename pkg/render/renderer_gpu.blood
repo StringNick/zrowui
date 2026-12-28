@@ -1,0 +1,2364 @@
+// GPU lifecycle, atlas upload, BatchFrame -> FrameData bridge, and offscreen/present dispatch
+// supporting Metal (`zrowui_gpu_metal`), Direct3D 12 (`zrowui_gpu_d3d12`), and Vulkan (`zrowui_gpu_vulkan`).
+// Single clean dispatch path; keeps pixel buffers lexically alive across FFI.
+namespace zrowui_render
+
+@derive(Copy, Eq, Show)
+pub enum GpuBackendKind {
+    Auto,
+    Metal,
+    Vulkan,
+    D3D12,
+    WebGL2,
+}
+
+pub fn GpuBackendKind.parse(s: str) -> Option<GpuBackendKind> {
+    if s == "auto" { return .Some(.Auto) }
+    if s == "metal" { return .Some(.Metal) }
+    if s == "vulkan" { return .Some(.Vulkan) }
+    if s == "d3d12" { return .Some(.D3D12) }
+    if s == "webgl2" { return .Some(.WebGL2) }
+    .None
+}
+
+pub fn GpuBackendKind.name(k: GpuBackendKind) -> str {
+    match k {
+        .Auto => "auto",
+        .Metal => "metal",
+        .Vulkan => "vulkan",
+        .D3D12 => "d3d12",
+        .WebGL2 => "webgl2",
+    }
+}
+
+/// Selects Metal on macOS, Direct3D 12 on Windows, WebGL2 on WASM, and Vulkan on Linux/Android.
+pub fn GpuBackendKind.resolve_auto() -> GpuBackendKind {
+    match std.os.target() {
+        .MacOs => .Metal,
+        .Windows => .D3D12,
+        .Wasm => .WebGL2,
+        .Linux => .Vulkan,
+    }
+}
+
+pub fn GpuBackendKind.resolve(k: GpuBackendKind) -> GpuBackendKind {
+    match k {
+        .Auto => GpuBackendKind.resolve_auto(),
+        .Metal => .Metal,
+        .Vulkan => .Vulkan,
+        .D3D12 => .D3D12,
+        .WebGL2 => .WebGL2,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuPhase {
+    Idle
+    Preparing
+    Ready
+    Failed
+}
+
+pub struct GpuFrameScratch {
+    pub batches: Vec<zrowui_gpu_core.Batch>
+    pub images: Vec<zrowui_gpu_core.ImageRef>
+    pub effects: Vec<zrowui_gpu_core.Effect>
+    pub steps: Vec<zrowui_gpu_core.EffectStep>
+    pub shades: Vec<zrowui_gpu_core.Shade>
+    pub shades_c: Vec<zrowui_gpu_core.ShadeC>
+}
+
+pub fn GpuFrameScratch.new() -> GpuFrameScratch {
+    GpuFrameScratch {
+        batches: [],
+        images: [],
+        effects: [],
+        steps: [],
+        shades: [],
+        shades_c: [],
+    }
+}
+
+pub fn GpuFrameScratch.clear(mut s: GpuFrameScratch) {
+    s.batches.clear()
+    s.images.clear()
+    s.effects.clear()
+    s.steps.clear()
+    s.shades.clear()
+    s.shades_c.clear()
+}
+
+pub struct GpuState {
+    pub backend: GpuBackendKind
+    pub active_backend: GpuBackendKind
+    pub phase: GpuPhase
+    pub has_prep: bool
+    pub prep: Option<zrowui_gpu_metal.MetalPrep>
+    pub has_device: bool
+    pub device: Option<zrowui_gpu_metal.MetalDevice>
+    pub has_d3d12_prep: bool
+    pub d3d12_prep: Option<zrowui_gpu_d3d12.D3D12Prep>
+    pub has_d3d12_device: bool
+    pub d3d12_device: Option<zrowui_gpu_d3d12.D3D12Device>
+    pub has_vk_prep: bool
+    pub vk_prep: Option<zrowui_gpu_vulkan.Prep>
+    pub has_vk_device: bool
+    pub vk_device: Option<zrowui_gpu_vulkan.Device>
+    pub builtin_pipelines: Vec<u64>
+    pub builtin_loaded: Vec<bool>
+    pub d3d12_builtin_pipelines: Vec<u64>
+    pub d3d12_builtin_loaded: Vec<bool>
+    /// Shaders of the application (`GpuState.add_effect*`). Their slots follow those of the builtin ones.
+    pub own_effects: Vec<OwnEffect>
+    /// Why the last shader of the application did not compile, "" when all did.
+    pub effect_error: str
+    /// Bytes of pictures one frame may upload, and all of them may hold; 0 leaves what the device has. See `GpuState.take_whole_pictures`.
+    pub picture_bytes: u64
+    pub applied_picture_bytes: u64
+    pub scratch: GpuFrameScratch
+    pub vk_frame: zrowui_gpu_core.FrameData
+    pub seen_mask_version: u32
+    pub seen_mask_epoch: u32
+    pub seen_mask_reclaims: u32
+    pub seen_color_version: u32
+    pub seen_color_epoch: u32
+    pub seen_color_reclaims: u32
+    pub last_error: str
+    pub atlas_uploads: u64
+    pub frames_submitted: u64
+    pub last_encode_ns: u64
+    pub last_gpu_ns: u64
+}
+
+/// A fragment shader an application brings with it.
+@derive(Eq, Show)
+pub struct OwnEffect {
+    pub name: str
+    pub msl: str
+    pub hlsl: str
+    pub glsl: str
+}
+
+/// The texts of one shader, "" for a backend it is not written for.
+@derive(Eq, Show, Default)
+pub struct ShaderSources {
+    /// A Metal translation unit with one fragment function.
+    pub msl: str
+    /// HLSL SM 5.1, for Direct3D 12.
+    pub hlsl: str
+    /// A GLSL ES 3.00 fragment shader, for the browser (WebGL 2).
+    pub glsl: str
+}
+
+/// Registers the Metal shader `msl` as `name`; the same name again replaces it. It is compiled with the first frame that draws it, and
+/// `effect_error` says when that failed.
+pub fn GpuState.add_effect(mut g: GpuState, name: str, msl: str) {
+    g.add_effect_portable(name, msl, "")
+}
+
+/// Registers the HLSL SM 5.1 shader `hlsl` as `name` for Direct3D 12.
+pub fn GpuState.add_effect_hlsl(mut g: GpuState, name: str, hlsl: str) {
+    g.add_effect_portable(name, "", hlsl)
+}
+
+/// Registers both Metal (`msl`) and Direct3D 12 (`hlsl`) fragment sources under `name`.
+pub fn GpuState.add_effect_portable(mut g: GpuState, name: str, msl: str, hlsl: str) {
+    g.add_effect_sources(name, ShaderSources { msl: msl.clone(), hlsl: hlsl.clone(), glsl: "" })
+}
+
+/// Registers every text of `src` under `name`. A new text takes back what the compiler said about an older one.
+pub fn GpuState.add_effect_sources(mut g: GpuState, name: str, src: ShaderSources) {
+    for i in 0u64..g.own_effects.len() {
+        if g.own_effects[i].name == name {
+            if g.own_effects[i].msl == src.msl && g.own_effects[i].hlsl == src.hlsl && g.own_effects[i].glsl == src.glsl { return }
+            // The old one keeps its slot: a frame may still name it.
+            g.own_effects[i].name = ""
+        }
+    }
+    g.effect_error = ""
+    g.own_effects.push(OwnEffect { name: name.clone(), msl: src.msl.clone(), hlsl: src.hlsl.clone(), glsl: src.glsl.clone() })
+}
+
+/// Every picture of a frame is uploaded with it, `bytes` of them at most. A window spreads large ones over a few frames to stay smooth; a
+/// frame drawn for a file has no next one. Metal; the others upload what they have.
+pub fn GpuState.take_whole_pictures(mut g: GpuState, bytes: u64) { g.picture_bytes = bytes }
+
+pub fn GpuState.own_effect_index(g: GpuState, name: str) -> Option<u32> {
+    if name.is_empty() { return .None }
+    for i in 0u64..g.own_effects.len() {
+        if g.own_effects[i].name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+pub fn GpuState.new_with_backend(kind: GpuBackendKind) -> GpuState {
+    GpuState {
+        backend: kind,
+        active_backend: kind.resolve(),
+        phase: .Idle,
+        has_prep: false,
+        prep: .None,
+        has_device: false,
+        device: .None,
+        has_d3d12_prep: false,
+        d3d12_prep: .None,
+        has_d3d12_device: false,
+        d3d12_device: .None,
+        has_vk_prep: false,
+        vk_prep: .None,
+        has_vk_device: false,
+        vk_device: .None,
+        builtin_pipelines: [],
+        builtin_loaded: [],
+        d3d12_builtin_pipelines: [],
+        d3d12_builtin_loaded: [],
+        own_effects: [],
+        picture_bytes: 0u64,
+        applied_picture_bytes: 0u64,
+        effect_error: "",
+        scratch: GpuFrameScratch.new(),
+        vk_frame: zrowui_gpu_core.FrameData.empty(),
+        seen_mask_version: 0u32,
+        seen_mask_epoch: 0u32,
+        seen_mask_reclaims: 0u32,
+        seen_color_version: 0u32,
+        seen_color_epoch: 0u32,
+        seen_color_reclaims: 0u32,
+        last_error: "",
+        atlas_uploads: 0u64,
+        frames_submitted: 0u64,
+        last_encode_ns: 0u64,
+        last_gpu_ns: 0u64,
+    }
+}
+
+pub fn GpuState.new() -> GpuState {
+    GpuState.new_with_backend(.Auto)
+}
+
+pub fn GpuState.active_backend_name(g: GpuState) -> str {
+    g.active_backend.resolve().name()
+}
+
+pub fn GpuState.vulkan_available() -> bool needs { zrowui_gpu_vulkan.VkDlBridgeC } {
+    match zrowui_gpu_vulkan.open_default_loader() {
+        .Ok { loader } => {
+            zrowui_gpu_vulkan.close_loader(loader)
+            true
+        },
+        .Refused(_) => false,
+    }
+}
+
+pub fn GpuState.d3d12_available() -> bool needs { zrowui_gpu_d3d12.D3D12C } {
+    if std.os.target() is .Windows {
+        let dev: Option<zrowui_gpu_d3d12.D3D12Device> = try {
+            let d = zrowui_gpu_d3d12.D3D12Device.init(1u32, 1u32, 64u32)?
+            .Some(move d)
+        } catch {
+            _ => .None,
+        }
+        return match move dev {
+            .Some(d) => {
+                d.deinit()
+                true
+            },
+            .None => false,
+        }
+    }
+    false
+}
+
+pub fn GpuState.deinit(mut g: GpuState) needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_vulkan.VkDlBridgeC } {
+    if std.os.target() is .MacOs {
+        for i in 0u64..g.builtin_pipelines.len() {
+            let p = g.builtin_pipelines[i]
+            if p != 0u64 {
+                zrowui_gpu_metal.MetalC.effect_pipeline_release(p)
+            }
+        }
+    }
+    g.builtin_pipelines.clear()
+    g.builtin_loaded.clear()
+    if std.os.target() is .Windows {
+        for i in 0u64..g.d3d12_builtin_pipelines.len() {
+            let p = g.d3d12_builtin_pipelines[i]
+            if p != 0u64 {
+                zrowui_gpu_d3d12.effect_pipeline_release(p)
+            }
+        }
+    }
+    g.d3d12_builtin_pipelines.clear()
+    g.d3d12_builtin_loaded.clear()
+    match move std.mem.replace(mut g.device, .None) {
+        .Some(d) => {
+            if std.os.target() is .MacOs {
+                d.deinit()
+            }
+            g.has_device = false
+        }
+        .None => ()
+    }
+    match move std.mem.replace(mut g.prep, .None) {
+        .Some(p) => {
+            if std.os.target() is .MacOs {
+                p.deinit()
+            }
+            g.has_prep = false
+        }
+        .None => ()
+    }
+    match move std.mem.replace(mut g.d3d12_device, .None) {
+        .Some(dd) => {
+            if std.os.target() is .Windows {
+                dd.deinit()
+            }
+            g.has_d3d12_device = false
+        }
+        .None => ()
+    }
+    match move std.mem.replace(mut g.d3d12_prep, .None) {
+        .Some(dp) => {
+            if std.os.target() is .Windows {
+                dp.deinit()
+            }
+            g.has_d3d12_prep = false
+        }
+        .None => ()
+    }
+    match move std.mem.replace(mut g.vk_device, .None) {
+        .Some(vd) => {
+            if !(std.os.target() is .Wasm) {
+                vd.deinit_no_fs()
+            }
+            g.has_vk_device = false
+        }
+        .None => ()
+    }
+    match move std.mem.replace(mut g.vk_prep, .None) {
+        .Some(vp) => {
+            if !(std.os.target() is .Wasm) {
+                vp.deinit_no_fs()
+            }
+            g.has_vk_prep = false
+        }
+        .None => ()
+    }
+    g.phase = .Idle
+}
+
+pub fn GpuState.set_backend(
+    mut g: GpuState,
+    kind: GpuBackendKind,
+) needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_vulkan.VkDlBridgeC } {
+    let resolved = kind.resolve()
+    if resolved != g.active_backend {
+        g.deinit()
+        g.seen_mask_version = 0u32
+        g.seen_mask_epoch = 0u32
+        g.seen_mask_reclaims = 0u32
+        g.seen_color_version = 0u32
+        g.seen_color_epoch = 0u32
+        g.seen_color_reclaims = 0u32
+        g.last_error = ""
+    }
+    g.backend = kind
+    g.active_backend = resolved
+}
+
+pub fn GpuState.start_prep(
+    mut g: GpuState,
+    cache_dir: str,
+) needs {
+    zrowui_gpu_metal.MetalC,
+    zrowui_gpu_metal.MetalShadersC,
+    zrowui_gpu_d3d12.D3D12C,
+    zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC,
+    zrowui_gpu_vulkan.VkSpvC,
+    zrowui_ffi_shims.ThreadShimC,
+} fails { zrowui_gpu_core.GpuError } {
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                if g.has_prep || g.has_device {
+                    return
+                }
+                let p = zrowui_gpu_metal.MetalPrep.start(cache_dir)?
+                g.prep = .Some(move p)
+                g.has_prep = true
+                g.phase = .Preparing
+                return
+            }
+            g.phase = .Failed
+            fail .Unavailable
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                if g.has_d3d12_prep || g.has_d3d12_device {
+                    return
+                }
+                let p = zrowui_gpu_d3d12.D3D12Prep.start(cache_dir)?
+                g.d3d12_prep = .Some(move p)
+                g.has_d3d12_prep = true
+                g.phase = .Preparing
+                return
+            }
+            g.phase = .Failed
+            fail .Unavailable
+        },
+        .Vulkan => {
+            if g.has_vk_prep || g.has_vk_device {
+                return
+            }
+            let now = zrowui_ffi_shims.ThreadShimC.monotonic_ns()
+            let p = zrowui_gpu_vulkan.Prep.start(cache_dir, now)
+            p.step_no_fs(zrowui_gpu_vulkan.open_default_loader())
+            let st = p.poll()
+            if st != .Ready {
+                let info = p.info()
+                g.last_error = info.message
+                p.deinit_no_fs()
+                g.phase = .Failed
+                fail info.failure
+            }
+            g.vk_prep = .Some(move p)
+            g.has_vk_prep = true
+            g.phase = .Preparing
+        },
+        .WebGL2 => {
+            g.phase = .Ready
+        },
+    }
+}
+
+/// `start_prep` that also keeps on disk what the driver has compiled, so that the next start need not wait for it. Metal does this by itself;
+/// Vulkan writes files from here.
+pub fn GpuState.start_prep_kept(mut g: GpuState, cache_dir: str) needs {
+    zrowui_gpu_metal.MetalC,
+    zrowui_gpu_metal.MetalShadersC,
+    zrowui_gpu_d3d12.D3D12C,
+    zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC,
+    zrowui_gpu_vulkan.VkSpvC,
+    zrowui_ffi_shims.ThreadShimC,
+    std.sys.Fs,
+} fails { zrowui_gpu_core.GpuError } {
+    if g.active_backend.resolve() != .Vulkan || g.has_vk_prep || g.has_vk_device { return g.start_prep(cache_dir)? }
+    let p = zrowui_gpu_vulkan.Prep.start(cache_dir, zrowui_ffi_shims.ThreadShimC.monotonic_ns())
+    p.step(zrowui_gpu_vulkan.open_default_loader())
+    if p.poll() != .Ready {
+        let info = p.info()
+        g.last_error = info.message
+        p.deinit_no_fs()
+        g.phase = .Failed
+        fail info.failure
+    }
+    g.vk_prep = .Some(move p)
+    g.has_vk_prep = true
+    g.phase = .Preparing
+}
+
+/// Like `start_prep_kept`, but on macOS Metal defers opening the binary archive until specialized variants or `halve` run.
+pub fn GpuState.start_prep_fast(mut g: GpuState, cache_dir: str) needs {
+    zrowui_gpu_metal.MetalC,
+    zrowui_gpu_metal.MetalShadersC,
+    zrowui_gpu_d3d12.D3D12C,
+    zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC,
+    zrowui_gpu_vulkan.VkSpvC,
+    zrowui_ffi_shims.ThreadShimC,
+    std.sys.Fs,
+} fails { zrowui_gpu_core.GpuError } {
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                if g.has_prep || g.has_device {
+                    return
+                }
+                let p = zrowui_gpu_metal.MetalPrep.start_fast(cache_dir)?
+                g.prep = .Some(move p)
+                g.has_prep = true
+                g.phase = .Preparing
+                return
+            }
+            g.phase = .Failed
+            fail .Unavailable
+        },
+        _ => g.start_prep_kept(cache_dir)?,
+    }
+}
+
+pub fn GpuState.prepare(
+    mut g: GpuState,
+    cache_dir: str,
+) needs {
+    zrowui_gpu_metal.MetalC,
+    zrowui_gpu_metal.MetalShadersC,
+    zrowui_gpu_d3d12.D3D12C,
+    zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC,
+    zrowui_gpu_vulkan.VkSpvC,
+    zrowui_ffi_shims.ThreadShimC,
+} fails { zrowui_gpu_core.GpuError } {
+    g.start_prep(cache_dir)?
+}
+
+fn limit_pictures(d: zrowui_gpu_metal.MetalDevice, bytes: u64) needs { zrowui_gpu_metal.MetalC } {
+    if bytes == 0u64 { return }
+    if std.os.target() is .MacOs {
+        d.set_image_limits(bytes, 0u32)
+        d.set_image_frame_budget(bytes)
+    }
+}
+
+fn limit_d3d12_pictures(d: zrowui_gpu_d3d12.D3D12Device, bytes: u64) needs { zrowui_gpu_d3d12.D3D12C } {
+    if bytes == 0u64 { return }
+    if std.os.target() is .Windows {
+        d.set_image_limits(bytes, 0u32)
+        d.set_image_frame_budget(bytes)
+    }
+}
+
+pub fn GpuState.ensure_device(
+    mut g: GpuState,
+    w: u32,
+    h: u32,
+    max_instances: u32,
+) needs {
+    zrowui_gpu_metal.MetalC,
+    zrowui_gpu_metal.MetalShadersC,
+    zrowui_gpu_d3d12.D3D12C,
+    zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC,
+    zrowui_gpu_vulkan.VkSpvC,
+    zrowui_ffi_shims.ThreadShimC,
+} fails { zrowui_gpu_core.GpuError } {
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                if std.mem.replace(mut g.device, .None) is .Some(d) {
+                    if g.picture_bytes != g.applied_picture_bytes {
+                        limit_pictures(d, g.picture_bytes)
+                        g.applied_picture_bytes = g.picture_bytes
+                    }
+                    if d.main.w != w || d.main.h != h {
+                        let rc = try { d.main.resize_target(w, h)?; 0u32 } catch { _ => 1u32 }
+                        g.device = .Some(move d)
+                        if rc != 0u32 { fail .Resource }
+                    } else {
+                        g.device = .Some(move d)
+                    }
+                    return
+                }
+                if !g.has_prep {
+                    g.start_prep(zrowui_gpu_metal.default_pipeline_cache_dir())?
+                }
+                if std.mem.replace(mut g.prep, .None) is .Some(p) {
+                    let st = p.wait(120_000u32)
+                    if st != .Ready {
+                        let (_info, msg) = p.info()
+                        g.last_error = msg
+                        g.prep = .Some(move p)
+                        g.phase = .Failed
+                        fail .ShaderCompile
+                    }
+                    let dev = zrowui_gpu_metal.MetalDevice.init_with(p.raw_handle(), w, h, max_instances)?
+                    limit_pictures(dev, g.picture_bytes)
+                    g.applied_picture_bytes = g.picture_bytes
+                    g.prep = .Some(move p)
+                    g.device = .Some(move dev)
+                    g.has_device = true
+                    g.phase = .Ready
+                    g.seen_mask_version = 0u32
+                    g.seen_mask_epoch = 0u32
+                    g.seen_mask_reclaims = 0u32
+                    g.seen_color_version = 0u32
+                    g.seen_color_epoch = 0u32
+                    g.seen_color_reclaims = 0u32
+                    return
+                }
+                g.phase = .Failed
+                fail .NoDevice
+            }
+            g.phase = .Failed
+            fail .Unavailable
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                if std.mem.replace(mut g.d3d12_device, .None) is .Some(dd) {
+                    limit_d3d12_pictures(dd, g.picture_bytes)
+                    if dd.main.w != w || dd.main.h != h {
+                        let rc = try { dd.main.resize_target(w, h)?; 0u32 } catch { _ => 1u32 }
+                        g.d3d12_device = .Some(move dd)
+                        if rc != 0u32 { fail .Resource }
+                    } else {
+                        g.d3d12_device = .Some(move dd)
+                    }
+                    return
+                }
+                if !g.has_d3d12_prep {
+                    g.start_prep(zrowui_gpu_d3d12.default_pipeline_cache_dir())?
+                }
+                if std.mem.replace(mut g.d3d12_prep, .None) is .Some(dp) {
+                    let st = dp.wait(120_000u32)
+                    if st != .Ready {
+                        let (_info, msg) = dp.info()
+                        g.last_error = msg
+                        g.d3d12_prep = .Some(move dp)
+                        g.phase = .Failed
+                        fail .ShaderCompile
+                    }
+                    let dev = zrowui_gpu_d3d12.D3D12Device.init_with(dp.raw_handle(), w, h, max_instances)?
+                    limit_d3d12_pictures(dev, g.picture_bytes)
+                    g.d3d12_prep = .Some(move dp)
+                    g.d3d12_device = .Some(move dev)
+                    g.has_d3d12_device = true
+                    g.phase = .Ready
+                    g.seen_mask_version = 0u32
+                    g.seen_mask_epoch = 0u32
+                    g.seen_mask_reclaims = 0u32
+                    g.seen_color_version = 0u32
+                    g.seen_color_epoch = 0u32
+                    g.seen_color_reclaims = 0u32
+                    return
+                }
+                g.phase = .Failed
+                fail .NoDevice
+            }
+            g.phase = .Failed
+            fail .Unavailable
+        },
+        .Vulkan => {
+            if std.mem.replace(mut g.vk_device, .None) is .Some(vd) {
+                if vd.main.w != w || vd.main.h != h {
+                    let rc = try { vd.main.resize_target(mut vd.core, w, h)?; 0u32 } catch { _ => 1u32 }
+                    g.vk_device = .Some(move vd)
+                    if rc != 0u32 { fail .Resource }
+                } else {
+                    g.vk_device = .Some(move vd)
+                }
+                return
+            }
+            if !g.has_vk_prep {
+                g.start_prep("")?
+            }
+            if std.mem.replace(mut g.vk_prep, .None) is .Some(vp) {
+                let core = vp.take_no_fs() catch {
+                    e => {
+                        let info = vp.info()
+                        g.last_error = info.message
+                        vp.deinit_no_fs()
+                        g.has_vk_prep = false
+                        g.phase = .Failed
+                        fail e
+                    },
+                }
+                vp.deinit_no_fs()
+                g.has_vk_prep = false
+                let dev = zrowui_gpu_vulkan.Device.finish_no_fs(move core, w, h, max_instances) catch {
+                    e => {
+                        g.phase = .Failed
+                        fail e
+                    },
+                }
+                g.vk_device = .Some(move dev)
+                g.has_vk_device = true
+                g.phase = .Ready
+                g.seen_mask_version = 0u32
+                g.seen_mask_epoch = 0u32
+                g.seen_color_version = 0u32
+                g.seen_color_epoch = 0u32
+            } else {
+                g.phase = .Failed
+                fail .Unavailable
+            }
+        },
+        .WebGL2 => {
+            g.phase = .Ready
+        },
+    }
+}
+
+pub fn GpuState.sync_atlases(
+    mut g: GpuState,
+    mut atlases: GlyphAtlases,
+) needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_vulkan.VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let m_dirty = atlases.mask.dirty.is_some()
+    let m_changed = m_dirty || g.seen_mask_version != atlases.mask.version || g.seen_mask_epoch != atlases.mask.epoch
+    let c_dirty = atlases.color.dirty.is_some()
+    let c_changed = c_dirty || g.seen_color_version != atlases.color.version || g.seen_color_epoch != atlases.color.epoch
+
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                let .Some(d) = std.mem.replace(mut g.device, .None) else {
+                    fail .NoDevice
+                }
+                if m_changed && atlases.mask.pixels.len() > 0u64 {
+                    let mw = atlases.mask.opt.width.to_u32()
+                    let mh = atlases.mask.height.to_u32()
+                    let up_r: Result<(), zrowui_gpu_core.GpuError> = try {
+                        if g.seen_mask_epoch == atlases.mask.epoch && atlases.mask.dirty is .Some(rect) && rect.x1 > rect.x0 && rect.y1 > rect.y0 {
+                            let rep: i32 = if g.seen_mask_reclaims != atlases.mask.reclaims { 2i32 } else { 0i32 }
+                            d.update_atlas(
+                                false, mw, mh,
+                                rect.x0.to_u32(), rect.y0.to_u32(),
+                                (rect.x1 - rect.x0).to_u32(), (rect.y1 - rect.y0).to_u32(),
+                                rep, atlases.mask.pixels.view_of(),
+                            )?
+                        } else {
+                            d.update_atlas(false, mw, mh, 0u32, 0u32, mw, mh, 1i32, atlases.mask.pixels.view_of())?
+                        }
+                        .Ok(())
+                    } catch { e => .Err(e) }
+                    let _keep_m = atlases.mask.pixels.len()
+                    match up_r {
+                        .Ok(()) => {},
+                        .Err(e) => { g.device = .Some(move d); fail e },
+                    }
+                    let _ = atlases.mask.take_dirty()
+                    g.seen_mask_version = atlases.mask.version
+                    g.seen_mask_epoch = atlases.mask.epoch
+                    g.seen_mask_reclaims = atlases.mask.reclaims
+                    g.atlas_uploads += 1u64
+                }
+                if c_changed && atlases.color.pixels.len() > 0u64 {
+                    let cw = atlases.color.opt.width.to_u32()
+                    let ch = atlases.color.height.to_u32()
+                    let up_c: Result<(), zrowui_gpu_core.GpuError> = try {
+                        if g.seen_color_epoch == atlases.color.epoch && atlases.color.dirty is .Some(rect) && rect.x1 > rect.x0 && rect.y1 > rect.y0 {
+                            let rep: i32 = if g.seen_color_reclaims != atlases.color.reclaims { 2i32 } else { 0i32 }
+                            d.update_atlas(
+                                true, cw, ch,
+                                rect.x0.to_u32(), rect.y0.to_u32(),
+                                (rect.x1 - rect.x0).to_u32(), (rect.y1 - rect.y0).to_u32(),
+                                rep, atlases.color.pixels.view_of(),
+                            )?
+                        } else {
+                            d.update_atlas(true, cw, ch, 0u32, 0u32, cw, ch, 1i32, atlases.color.pixels.view_of())?
+                        }
+                        .Ok(())
+                    } catch { e => .Err(e) }
+                    let _keep_c = atlases.color.pixels.len()
+                    match up_c {
+                        .Ok(()) => {},
+                        .Err(e) => { g.device = .Some(move d); fail e },
+                    }
+                    let _ = atlases.color.take_dirty()
+                    g.seen_color_version = atlases.color.version
+                    g.seen_color_epoch = atlases.color.epoch
+                    g.seen_color_reclaims = atlases.color.reclaims
+                    g.atlas_uploads += 1u64
+                }
+                g.device = .Some(move d)
+                return
+            }
+            fail .Unavailable
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                let .Some(dd) = std.mem.replace(mut g.d3d12_device, .None) else {
+                    fail .NoDevice
+                }
+                if m_changed && atlases.mask.pixels.len() > 0u64 {
+                    let mw = atlases.mask.opt.width.to_u32()
+                    let mh = atlases.mask.height.to_u32()
+                    let up_r: Result<(), zrowui_gpu_core.GpuError> = try {
+                        dd.set_atlas(false, mw, mh, atlases.mask.pixels.view_of())?
+                        .Ok(())
+                    } catch { e => .Err(e) }
+                    let _keep_m = atlases.mask.pixels.len()
+                    match up_r {
+                        .Ok(()) => {},
+                        .Err(e) => { g.d3d12_device = .Some(move dd); fail e },
+                    }
+                    let _ = atlases.mask.take_dirty()
+                    g.seen_mask_version = atlases.mask.version
+                    g.seen_mask_epoch = atlases.mask.epoch
+                    g.atlas_uploads += 1u64
+                }
+                if c_changed && atlases.color.pixels.len() > 0u64 {
+                    let cw = atlases.color.opt.width.to_u32()
+                    let ch = atlases.color.height.to_u32()
+                    let up_c: Result<(), zrowui_gpu_core.GpuError> = try {
+                        dd.set_atlas(true, cw, ch, atlases.color.pixels.view_of())?
+                        .Ok(())
+                    } catch { e => .Err(e) }
+                    let _keep_c = atlases.color.pixels.len()
+                    match up_c {
+                        .Ok(()) => {},
+                        .Err(e) => { g.d3d12_device = .Some(move dd); fail e },
+                    }
+                    let _ = atlases.color.take_dirty()
+                    g.seen_color_version = atlases.color.version
+                    g.seen_color_epoch = atlases.color.epoch
+                    g.atlas_uploads += 1u64
+                }
+                g.d3d12_device = .Some(move dd)
+                return
+            }
+            fail .Unavailable
+        },
+        .Vulkan => {
+            let .Some(vd) = std.mem.replace(mut g.vk_device, .None) else {
+                fail .Unavailable
+            }
+            if m_changed && atlases.mask.pixels.len() > 0u64 {
+                let mw = atlases.mask.opt.width.to_u32()
+                let mh = atlases.mask.height.to_u32()
+                let up_m: Result<(), zrowui_gpu_core.GpuError> = try {
+                    vd.set_atlas(false, mw, mh, atlases.mask.pixels.view_of())?
+                    .Ok(())
+                } catch { e => .Err(e) }
+                let _keep_m = atlases.mask.pixels.len()
+                match up_m {
+                    .Ok(()) => {},
+                    .Err(e) => { g.vk_device = .Some(move vd); fail e },
+                }
+                let _ = atlases.mask.take_dirty()
+                g.seen_mask_version = atlases.mask.version
+                g.seen_mask_epoch = atlases.mask.epoch
+                g.atlas_uploads += 1u64
+            }
+            if c_changed && atlases.color.pixels.len() > 0u64 {
+                let cw = atlases.color.opt.width.to_u32()
+                let ch = atlases.color.height.to_u32()
+                let up_c: Result<(), zrowui_gpu_core.GpuError> = try {
+                    vd.set_atlas(true, cw, ch, atlases.color.pixels.view_of())?
+                    .Ok(())
+                } catch { e => .Err(e) }
+                let _keep_c = atlases.color.pixels.len()
+                match up_c {
+                    .Ok(()) => {},
+                    .Err(e) => { g.vk_device = .Some(move vd); fail e },
+                }
+                let _ = atlases.color.take_dirty()
+                g.seen_color_version = atlases.color.version
+                g.seen_color_epoch = atlases.color.epoch
+                g.atlas_uploads += 1u64
+            }
+            g.vk_device = .Some(move vd)
+        },
+        .WebGL2 => {},
+    }
+}
+
+pub struct GpuImagePayload {
+    pub key: u64
+    pub w: u32
+    pub h: u32
+    pub format: zrowui_gpu_core.ImageFormat
+    pub pixels: Vec<u8>
+    /// A picture that is on the GPU already (`IMAGE_LIVE`), 0 for one of bytes, and its number.
+    pub native: u64
+    pub number: u32
+}
+
+/// Where the picture of `key` is, in the words of `ImageRef`: its pixels, format and number.
+fn payload_source(
+    payloads: [GpuImagePayload],
+    vec_textures: zrowui_render_raster.VectorTextureStore,
+    r: zrowui_render_raster.ImageRef,
+) -> (u64, u32, u32) needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_vulkan.VkDlBridgeC } {
+    let format = zrowui_gpu_core.ImageFormat.to_u32(match r.format { .Rgba8 => .Rgba8, .R8 => .R8 })
+    if (r.key & zrowui_render_raster.VECTOR_KEY_BIT) == zrowui_render_raster.VECTOR_KEY_BIT {
+        if vec_textures.slot_of_image(r.key) is .Some(si) {
+            if si < vec_textures.slots.len() && vec_textures.slots[si].pixels.len() > 0u64 {
+                return (gpu_bytes_ptr(vec_textures.slots[si].pixels.view_of()), format, r.reserved)
+            }
+        }
+    }
+    for j in 0u64..payloads.len() {
+        if payloads[j].key != r.key { continue }
+        if payloads[j].native != 0u64 { return (payloads[j].native, zrowui_gpu_core.IMAGE_LIVE, payloads[j].number) }
+        if payloads[j].pixels.len() > 0u64 { return (gpu_bytes_ptr(payloads[j].pixels.view_of()), format, r.reserved) }
+    }
+    (0u64, format, r.reserved)
+}
+
+/// Releases any evicted/cleared `VectorTextureStore` tile textures from the GPU image cache.
+pub fn flush_freed_vec_textures(
+    g: GpuState,
+    mut vtex: zrowui_render_raster.VectorTextureStore,
+) needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C } {
+    if vtex.freed.is_empty() { return }
+    let buf: [u64; 64] = [0u64; 64]
+    while !vtex.freed.is_empty() {
+        let n = vtex.take_freed(mut buf)
+        if n == 0u64 { break }
+        for i in 0u64..n {
+            gpu_forget_image(g, buf[i])
+        }
+    }
+}
+
+fn gpu_bytes_ptr(buf: [u8]) -> u64 needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_vulkan.VkDlBridgeC } {
+    if std.os.target() is .MacOs {
+        return zrowui_gpu_metal.bytes_ptr(buf)
+    }
+    if std.os.target() is .Windows {
+        return zrowui_gpu_d3d12.bytes_ptr(buf)
+    }
+    if std.os.target() is .Wasm { return 0u64 }
+    zrowui_gpu_vulkan.VkDlBridgeC.bytes_ptr(buf)
+}
+
+fn gpu_u32_ptr(buf: [u32]) -> u64 needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C } {
+    if std.os.target() is .MacOs {
+        return zrowui_gpu_metal.MetalC.u32_ptr(buf)
+    }
+    if std.os.target() is .Windows {
+        return zrowui_gpu_d3d12.D3D12C.u32_ptr(buf)
+    }
+    0u64
+}
+
+pub fn fill_gpu_frame_into_vtex(
+    bf: zrowui_render_raster.BatchFrame,
+    image_payloads: [GpuImagePayload],
+    vec_textures: zrowui_render_raster.VectorTextureStore,
+    mut out: zrowui_gpu_core.FrameData,
+) needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_vulkan.VkDlBridgeC } {
+    out.wide = bf.wide
+    out.effect_pad = bf.effect_pad
+    out.refusal = match bf.fx_plan.refusal {
+        .None => zrowui_gpu_core.PLAN_REFUSAL_NONE,
+        .Malformed => zrowui_gpu_core.PLAN_REFUSAL_MALFORMED,
+        .Kernel => zrowui_gpu_core.PLAN_REFUSAL_KERNEL,
+        .Scratch => zrowui_gpu_core.PLAN_REFUSAL_SCRATCH,
+        .Samples => zrowui_gpu_core.PLAN_REFUSAL_SAMPLES,
+    }
+    out.instances.clear()
+    out.batches.clear()
+    out.images.clear()
+    out.effects.clear()
+    out.steps.clear()
+    out.shades.clear()
+    out.blocks.clear()
+
+    for i in 0u64..bf.instances.len() {
+        out.instances.push(bf.instances[i])
+    }
+    for i in 0u64..bf.batches.len() {
+        let b = bf.batches[i]
+        out.batches.push(zrowui_gpu_core.Batch {
+            first: b.first,
+            count: b.count,
+            x: b.x,
+            y: b.y,
+            w: b.w,
+            h: b.h,
+            pclass: b.class,
+            image: b.image,
+            levels: b.levels,
+        })
+    }
+    for i in 0u64..bf.images.len() {
+        let r = bf.images[i]
+        let (ptr, fmt, number) = payload_source(image_payloads, vec_textures, r)
+        out.images.push(zrowui_gpu_core.ImageRef {
+            key: r.key,
+            w: r.w,
+            h: r.h,
+            pixels: ptr,
+            format: fmt,
+            reserved: number,
+        })
+    }
+    for i in 0u64..bf.effects.len() {
+        let e = bf.effects[i]
+        out.effects.push(zrowui_gpu_core.Effect {
+            first: e.first,
+            end: e.end,
+            image: e.image,
+            kind: e.kind,
+            x: e.x,
+            y: e.y,
+            w: e.w,
+            h: e.h,
+            downsample: e.downsample,
+            radius: e.radius,
+            sigma: e.sigma,
+            tint: e.tint,
+            shade: e.shade,
+        })
+    }
+    for i in 0u64..bf.fx_plan.steps.len() {
+        let s = bf.fx_plan.steps[i]
+        let step_kind: u32 = match s.kind {
+            .Need => zrowui_gpu_core.STEP_NEED,
+            .Draw => zrowui_gpu_core.STEP_DRAW,
+            .Kernel => zrowui_gpu_core.STEP_KERNEL,
+            .Publish => zrowui_gpu_core.STEP_PUBLISH,
+            .Present => zrowui_gpu_core.STEP_PRESENT,
+            .Shade => zrowui_gpu_core.STEP_SHADE,
+        }
+        let step_op: u32 = match s.op {
+            .Down => zrowui_gpu_core.PASS_DOWN,
+            .Gaussian => zrowui_gpu_core.PASS_GAUSSIAN,
+        }
+        out.steps.push(zrowui_gpu_core.EffectStep {
+            kind: step_kind,
+            op: step_op,
+            target: s.target,
+            source: s.source,
+            first: s.first,
+            end: s.end,
+            image: s.image,
+            w: s.w,
+            h: s.h,
+            flag: s.flag,
+            args: s.args,
+        })
+    }
+    for i in 0u64..bf.shades.len() {
+        let sh = bf.shades[i]
+        out.shades.push(zrowui_gpu_core.Shade {
+            slot: sh.slot,
+            generation: sh.generation,
+            first: sh.first,
+            words: sh.words,
+            reach: sh.reach,
+            scale: sh.scale,
+            time: sh.time,
+            local: sh.local,
+            box_size: sh.box,
+            inputs: sh.inputs,
+            images: sh.images,
+        })
+    }
+    for i in 0u64..bf.blocks.len() {
+        out.blocks.push(bf.blocks[i])
+    }
+}
+
+pub fn fill_gpu_frame_into(
+    bf: zrowui_render_raster.BatchFrame,
+    image_payloads: [GpuImagePayload],
+    mut out: zrowui_gpu_core.FrameData,
+) needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_vulkan.VkDlBridgeC } {
+    let empty_vtex = zrowui_render_raster.vector_texture_store_new()
+    fill_gpu_frame_into_vtex(bf, image_payloads, empty_vtex, mut out)
+}
+
+pub fn build_gpu_frame(
+    bf: zrowui_render_raster.BatchFrame,
+    image_payloads: [GpuImagePayload],
+) -> zrowui_gpu_core.FrameData needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_vulkan.VkDlBridgeC } {
+    let out = zrowui_gpu_core.FrameData.empty()
+    fill_gpu_frame_into(bf, image_payloads, mut out)
+    out
+}
+
+fn refusal_code_of(r: zrowui_render_raster.EffectRefusal) -> u32 {
+    match r {
+        .None => zrowui_gpu_core.PLAN_REFUSAL_NONE,
+        .Malformed => zrowui_gpu_core.PLAN_REFUSAL_MALFORMED,
+        .Kernel => zrowui_gpu_core.PLAN_REFUSAL_KERNEL,
+        .Scratch => zrowui_gpu_core.PLAN_REFUSAL_SCRATCH,
+        .Samples => zrowui_gpu_core.PLAN_REFUSAL_SAMPLES,
+    }
+}
+
+/// Fills reusable `GpuFrameScratch` from `bf` without copying `bf.instances` (0 alloc steady-state).
+pub fn fill_gpu_frame_scratch(
+    bf: zrowui_render_raster.BatchFrame,
+    image_payloads: [GpuImagePayload],
+    include_vk_shades: bool,
+    mut sc: GpuFrameScratch,
+) -> u32 needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_vulkan.VkDlBridgeC } {
+    let empty_vtex = zrowui_render_raster.vector_texture_store_new()
+    fill_gpu_frame_scratch_vtex(bf, image_payloads, empty_vtex, include_vk_shades, mut sc)
+}
+
+/// Fills reusable `GpuFrameScratch` from `bf`, resolving both user `image_payloads` and overflow `vec_textures`.
+pub fn fill_gpu_frame_scratch_vtex(
+    bf: zrowui_render_raster.BatchFrame,
+    image_payloads: [GpuImagePayload],
+    vec_textures: zrowui_render_raster.VectorTextureStore,
+    include_vk_shades: bool,
+    mut sc: GpuFrameScratch,
+) -> u32 needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_vulkan.VkDlBridgeC } {
+    sc.clear()
+    let refusal = refusal_code_of(bf.fx_plan.refusal)
+    for i in 0u64..bf.batches.len() {
+        let b = bf.batches[i]
+        sc.batches.push(zrowui_gpu_core.Batch {
+            first: b.first,
+            count: b.count,
+            x: b.x,
+            y: b.y,
+            w: b.w,
+            h: b.h,
+            pclass: b.class,
+            image: b.image,
+            levels: b.levels,
+        })
+    }
+    for i in 0u64..bf.images.len() {
+        let r = bf.images[i]
+        let (ptr, fmt, number) = payload_source(image_payloads, vec_textures, r)
+        sc.images.push(zrowui_gpu_core.ImageRef {
+            key: r.key,
+            w: r.w,
+            h: r.h,
+            pixels: ptr,
+            format: fmt,
+            reserved: number,
+        })
+    }
+    if !bf.effects.is_empty() || !bf.shades.is_empty() {
+        for i in 0u64..bf.effects.len() {
+            let e = bf.effects[i]
+            sc.effects.push(zrowui_gpu_core.Effect {
+                first: e.first,
+                end: e.end,
+                image: e.image,
+                kind: e.kind,
+                x: e.x,
+                y: e.y,
+                w: e.w,
+                h: e.h,
+                downsample: e.downsample,
+                radius: e.radius,
+                sigma: e.sigma,
+                tint: e.tint,
+                shade: e.shade,
+            })
+        }
+        for i in 0u64..bf.fx_plan.steps.len() {
+            let s = bf.fx_plan.steps[i]
+            let step_kind: u32 = match s.kind {
+                .Need => zrowui_gpu_core.STEP_NEED,
+                .Draw => zrowui_gpu_core.STEP_DRAW,
+                .Kernel => zrowui_gpu_core.STEP_KERNEL,
+                .Publish => zrowui_gpu_core.STEP_PUBLISH,
+                .Present => zrowui_gpu_core.STEP_PRESENT,
+                .Shade => zrowui_gpu_core.STEP_SHADE,
+            }
+            let step_op: u32 = match s.op {
+                .Down => zrowui_gpu_core.PASS_DOWN,
+                .Gaussian => zrowui_gpu_core.PASS_GAUSSIAN,
+            }
+            sc.steps.push(zrowui_gpu_core.EffectStep {
+                kind: step_kind,
+                op: step_op,
+                target: s.target,
+                source: s.source,
+                first: s.first,
+                end: s.end,
+                image: s.image,
+                w: s.w,
+                h: s.h,
+                flag: s.flag,
+                args: s.args,
+            })
+        }
+        if !bf.shades.is_empty() {
+            let base_blocks = gpu_u32_ptr(bf.blocks.view_of())
+            for i in 0u64..bf.shades.len() {
+                let sh = bf.shades[i]
+                if include_vk_shades {
+                    sc.shades.push(zrowui_gpu_core.Shade {
+                        slot: sh.slot,
+                        generation: sh.generation,
+                        first: sh.first,
+                        words: sh.words,
+                        reach: sh.reach,
+                        scale: sh.scale,
+                        time: sh.time,
+                        local: sh.local,
+                        box_size: sh.box,
+                        inputs: sh.inputs,
+                        images: sh.images,
+                    })
+                } else {
+                    let block_ptr = if sh.words == 0u32 || base_blocks == 0u64 {
+                        0u64
+                    } else {
+                        base_blocks + sh.first.to_u64() * 4u64
+                    }
+                    sc.shades_c.push(zrowui_gpu_core.ShadeC {
+                        pipeline: 0u64,
+                        block: block_ptr,
+                        words: sh.words,
+                        scale: sh.scale,
+                        time: sh.time,
+                        local: sh.local,
+                        box_size: sh.box,
+                        images: sh.images,
+                    })
+                }
+            }
+        }
+    }
+    refusal
+}
+
+fn resolve_metal_shades(
+    dev_ctx: u64,
+    shades: [zrowui_render_raster.RenderShade],
+    mut shades_c: Vec<zrowui_gpu_core.ShadeC>,
+    mut cache: Vec<u64>,
+    mut loaded: Vec<bool>,
+    own: [OwnEffect],
+    mut effect_error: str,
+) needs { zrowui_gpu_metal.MetalC, zrowui_gpu_metal.MetalShadersC } {
+    if std.os.target() is .MacOs {
+        let n = std.num.min(shades.len(), shades_c.len())
+        let builtins = zrowui_gpu_metal.builtin_effect_count()
+        for i in 0u64..n {
+            let sh = shades[i]
+            if sh.generation != zrowui_core_anim.BUILTIN_EFFECT_GEN {
+                continue
+            }
+            let idx = sh.slot.to_u64()
+            while cache.len() <= idx {
+                cache.push(0u64)
+                loaded.push(false)
+            }
+            if !loaded[idx] {
+                loaded[idx] = true
+                if sh.slot >= builtins {
+                    let at = (sh.slot - builtins).to_u64()
+                    if at < own.len() {
+                        let (p, why) = zrowui_gpu_metal.effect_compile_source(dev_ctx, std.bytes.of_str(own[at].msl).view_of())
+                        cache[idx] = p
+                        if p == 0u64 { effect_error = "shader ${own[at].name}: $why" }
+                    }
+                    shades_c[i].pipeline = cache[idx]
+                    continue
+                }
+                let pipe = try {
+                    let (p, _res, _orig) = zrowui_gpu_metal.effect_load_builtin(dev_ctx, sh.slot)?
+                    p
+                } catch {
+                    _ => 0u64,
+                }
+                cache[idx] = pipe
+            }
+            shades_c[i].pipeline = cache[idx]
+        }
+    }
+}
+
+fn resolve_d3d12_shades(
+    dev_ctx: u64,
+    shades: [zrowui_render_raster.RenderShade],
+    mut shades_c: Vec<zrowui_gpu_core.ShadeC>,
+    mut cache: Vec<u64>,
+    mut loaded: Vec<bool>,
+    own: [OwnEffect],
+    mut effect_error: str,
+) needs { zrowui_gpu_d3d12.D3D12C, zrowui_gpu_d3d12.D3D12ShadersC } {
+    if std.os.target() is .Windows {
+        let n = std.num.min(shades.len(), shades_c.len())
+        let builtins = zrowui_gpu_d3d12.builtin_effect_count()
+        for i in 0u64..n {
+            let sh = shades[i]
+            if sh.generation != zrowui_core_anim.BUILTIN_EFFECT_GEN {
+                continue
+            }
+            let idx = sh.slot.to_u64()
+            while cache.len() <= idx {
+                cache.push(0u64)
+                loaded.push(false)
+            }
+            if !loaded[idx] {
+                loaded[idx] = true
+                if sh.slot >= builtins {
+                    let at = (sh.slot - builtins).to_u64()
+                    if at < own.len() {
+                        if own[at].hlsl.is_empty() {
+                            cache[idx] = 0u64
+                            effect_error = "shader ${own[at].name}: missing HLSL source"
+                        } else {
+                            let (p, why) = zrowui_gpu_d3d12.effect_compile_source(dev_ctx, std.bytes.of_str(own[at].hlsl).view_of(), "effect_main")
+                            cache[idx] = p
+                            if p == 0u64 { effect_error = "shader ${own[at].name}: $why" }
+                        }
+                    }
+                    shades_c[i].pipeline = cache[idx]
+                    continue
+                }
+                let (pipe, why) = zrowui_gpu_d3d12.effect_load_builtin(dev_ctx, sh.slot)
+                if pipe == 0u64 && !why.is_empty() {
+                    effect_error = "builtin shader ${sh.slot}: $why"
+                }
+                cache[idx] = pipe
+            }
+            shades_c[i].pipeline = cache[idx]
+        }
+    }
+}
+
+fn resolve_vulkan_shades(
+    mut c: zrowui_gpu_vulkan.Core, shades: [zrowui_gpu_core.Shade], own: [OwnEffect], mut effect_error: str,
+) needs { zrowui_gpu_vulkan.VkDlBridgeC, zrowui_gpu_vulkan.VkSpvC, zrowui_ffi_shims.ThreadShimC } {
+    let builtins = zrowui_gpu_core.BUILTIN_EFFECTS.len()
+    for sh in shades {
+        if sh.generation != zrowui_core_anim.BUILTIN_EFFECT_GEN { continue }
+        let slot = sh.slot.to_u64()
+        if slot >= builtins {
+            if slot - builtins < own.len() { effect_error = "shader ${own[slot - builtins].name}: Vulkan compiles no shader texts" }
+        } else if !c.builtin_effect(sh.slot) {
+            effect_error = "builtin shader ${zrowui_gpu_core.BUILTIN_EFFECTS[slot]}: the driver refused it"
+        }
+    }
+}
+
+pub fn submit_offscreen(
+    mut g: GpuState,
+    mut atlases: GlyphAtlases,
+    bf: zrowui_render_raster.BatchFrame,
+    image_payloads: [GpuImagePayload],
+    vec_textures: zrowui_render_raster.VectorTextureStore,
+    clear: zrowui_core_anim.Color,
+    w: u32,
+    h: u32,
+) -> zrowui_gpu_core.FrameTimes needs {
+    zrowui_gpu_metal.MetalC,
+    zrowui_gpu_metal.MetalShadersC,
+    zrowui_gpu_d3d12.D3D12C,
+    zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC,
+    zrowui_gpu_vulkan.VkSpvC,
+    zrowui_ffi_shims.ThreadShimC,
+} fails { zrowui_gpu_core.GpuError } {
+    let cap = std.num.max((bf.instances.len().to_u32() + 1024u32), 4096u32)
+    g.ensure_device(w, h, cap)?
+    g.sync_atlases(mut atlases)?
+    let gpu_clear = zrowui_gpu_core.Color.rgba(clear.r, clear.g, clear.b, clear.a)
+    let times = match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                if bf.wide { fail .Invalid }
+                let sc = std.mem.replace(mut g.scratch, GpuFrameScratch.new())
+                let refusal = fill_gpu_frame_scratch_vtex(bf, image_payloads, vec_textures, false, mut sc)
+                let has_fx = !sc.effects.is_empty() || !sc.shades_c.is_empty()
+                let .Some(d) = std.mem.replace(mut g.device, .None) else {
+                    g.scratch = move sc
+                    fail .NoDevice
+                }
+                if has_fx {
+                    resolve_metal_shades(d.ctx, bf.shades.view_of(), mut sc.shades_c, mut g.builtin_pipelines, mut g.builtin_loaded, g.own_effects.view_of(), mut g.effect_error)
+                    d.main.bind_effects(sc.effects.view_of(), bf.effect_pad, sc.steps.view_of(), refusal, sc.shades_c.view_of())
+                } else if d.main.had_effects {
+                    d.main.clear_effects()
+                }
+                let r: Result<zrowui_gpu_core.FrameTimes, zrowui_gpu_core.GpuError> = try {
+                    .Ok(d.main.render_batches_with(bf.instances.view_of(), sc.batches.view_of(), sc.images.view_of(), gpu_clear)?)
+                } catch { e => .Err(e) }
+                if has_fx {
+                    d.main.clear_effects()
+                }
+                // Keep image payloads lexically alive across `render_batches_with` FFI call.
+                let _keep_imgs: u64 = 0u64
+                for i in 0u64..image_payloads.len() {
+                    _keep_imgs += image_payloads[i].pixels.len()
+                }
+                let _keep_mask = atlases.mask.pixels.len()
+                let _keep_color = atlases.color.pixels.len()
+                let _keep_vtex = vec_textures.slots.len()
+                let _keep_blocks = bf.blocks.len()
+                g.scratch = move sc
+                g.device = .Some(move d)
+                match r {
+                    .Ok(t) => t,
+                    .Err(e) => fail e,
+                }
+            } else {
+                fail .Unavailable
+            }
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                let sc = std.mem.replace(mut g.scratch, GpuFrameScratch.new())
+                let refusal = fill_gpu_frame_scratch_vtex(bf, image_payloads, vec_textures, false, mut sc)
+                let has_fx = !sc.effects.is_empty() || !sc.shades_c.is_empty()
+                let .Some(dd) = std.mem.replace(mut g.d3d12_device, .None) else {
+                    g.scratch = move sc
+                    fail .NoDevice
+                }
+                if has_fx {
+                    resolve_d3d12_shades(dd.ctx, bf.shades.view_of(), mut sc.shades_c, mut g.d3d12_builtin_pipelines, mut g.d3d12_builtin_loaded, g.own_effects.view_of(), mut g.effect_error)
+                    dd.main.bind_effects(sc.effects.view_of(), bf.effect_pad, sc.steps.view_of(), refusal, sc.shades_c.view_of())
+                } else if dd.main.had_effects {
+                    dd.main.clear_effects()
+                }
+                let r: Result<zrowui_gpu_core.FrameTimes, zrowui_gpu_core.GpuError> = try {
+                    .Ok(dd.main.render_batches_with(bf.instances.view_of(), sc.batches.view_of(), sc.images.view_of(), gpu_clear)?)
+                } catch { e => .Err(e) }
+                if has_fx {
+                    dd.main.clear_effects()
+                }
+                let _keep_imgs: u64 = 0u64
+                for i in 0u64..image_payloads.len() {
+                    _keep_imgs += image_payloads[i].pixels.len()
+                }
+                let _keep_mask = atlases.mask.pixels.len()
+                let _keep_color = atlases.color.pixels.len()
+                let _keep_vtex = vec_textures.slots.len()
+                let _keep_blocks = bf.blocks.len()
+                g.scratch = move sc
+                g.d3d12_device = .Some(move dd)
+                match r {
+                    .Ok(t) => t,
+                    .Err(e) => fail e,
+                }
+            } else {
+                fail .Unavailable
+            }
+        },
+        .Vulkan => {
+            let frame = std.mem.replace(mut g.vk_frame, zrowui_gpu_core.FrameData.empty())
+            fill_gpu_frame_into_vtex(bf, image_payloads, vec_textures, mut frame)
+            let .Some(vd) = std.mem.replace(mut g.vk_device, .None) else {
+                g.vk_frame = move frame
+                fail .Unavailable
+            }
+            let r: Result<zrowui_gpu_core.FrameTimes, zrowui_gpu_core.GpuError> = try {
+                resolve_vulkan_shades(mut vd.core, frame.shades.view_of(), g.own_effects.view_of(), mut g.effect_error)
+                .Ok(vd.main.render_frame(mut vd.core, frame, gpu_clear)?)
+            } catch { e => .Err(e) }
+            let _keep_imgs: u64 = 0u64
+            for i in 0u64..image_payloads.len() {
+                _keep_imgs += image_payloads[i].pixels.len()
+            }
+            let _keep_mask = atlases.mask.pixels.len()
+            let _keep_color = atlases.color.pixels.len()
+            let _keep_vtex = vec_textures.slots.len()
+            g.vk_frame = move frame
+            g.vk_device = .Some(move vd)
+            match r {
+                .Ok(t) => t,
+                .Err(e) => fail e,
+            }
+        },
+        .WebGL2 => fail .Unavailable,
+    }
+    g.last_encode_ns = times.encode_ns
+    g.last_gpu_ns = times.gpu_ns
+    g.frames_submitted += 1u64
+    times
+}
+
+/// Fused single-submit render + GPU blit + BGRA->RGBA readback directly into `out_rgba` on Metal/D3D12.
+/// Zero `FrameData` allocation, zero `Instance` copy, zero intermediate `memcpy`.
+/// On Vulkan, fills reusable `scratch` and returns `(times, false)`.
+pub fn submit_and_read_offscreen_ptr(
+    mut g: GpuState,
+    mut atlases: GlyphAtlases,
+    bf: zrowui_render_raster.BatchFrame,
+    image_payloads: [GpuImagePayload],
+    vec_textures: zrowui_render_raster.VectorTextureStore,
+    clear: zrowui_core_anim.Color,
+    w: u32,
+    h: u32,
+    straight: bool,
+    out_rgba: std.ffi.MutPtr<u8>,
+    out_cap: u32,
+    mut scratch: Vec<u8>,
+) -> (zrowui_gpu_core.FrameTimes, bool) needs {
+    zrowui_gpu_metal.MetalC,
+    zrowui_gpu_metal.MetalShadersC,
+    zrowui_gpu_d3d12.D3D12C,
+    zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC,
+    zrowui_gpu_vulkan.VkSpvC,
+    zrowui_ffi_shims.ThreadShimC,
+} fails { zrowui_gpu_core.GpuError } {
+    let cap = std.num.max((bf.instances.len().to_u32() + 1024u32), 4096u32)
+    g.ensure_device(w, h, cap)?
+    g.sync_atlases(mut atlases)?
+    let gpu_clear = zrowui_gpu_core.Color.rgba(clear.r, clear.g, clear.b, clear.a)
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                if bf.wide { fail .Invalid }
+                let sc = std.mem.replace(mut g.scratch, GpuFrameScratch.new())
+                let refusal = fill_gpu_frame_scratch_vtex(bf, image_payloads, vec_textures, false, mut sc)
+                let has_fx = !sc.effects.is_empty() || !sc.shades_c.is_empty()
+                let .Some(d) = std.mem.replace(mut g.device, .None) else {
+                    g.scratch = move sc
+                    fail .NoDevice
+                }
+                if has_fx {
+                    resolve_metal_shades(d.ctx, bf.shades.view_of(), mut sc.shades_c, mut g.builtin_pipelines, mut g.builtin_loaded, g.own_effects.view_of(), mut g.effect_error)
+                    d.main.bind_effects(sc.effects.view_of(), bf.effect_pad, sc.steps.view_of(), refusal, sc.shades_c.view_of())
+                } else if d.main.had_effects {
+                    d.main.clear_effects()
+                }
+                let r: Result<zrowui_gpu_core.FrameTimes, zrowui_gpu_core.GpuError> = try {
+                    .Ok(d.main.render_batches_readback_ptr(
+                        bf.instances.view_of(),
+                        sc.batches.view_of(),
+                        sc.images.view_of(),
+                        gpu_clear,
+                        straight,
+                        out_rgba,
+                        out_cap,
+                    )?)
+                } catch { e => .Err(e) }
+                if has_fx {
+                    d.main.clear_effects()
+                }
+                let _keep_imgs: u64 = 0u64
+                for i in 0u64..image_payloads.len() {
+                    _keep_imgs += image_payloads[i].pixels.len()
+                }
+                let _keep_mask = atlases.mask.pixels.len()
+                let _keep_color = atlases.color.pixels.len()
+                let _keep_vtex = vec_textures.slots.len()
+                let _keep_blocks = bf.blocks.len()
+                g.scratch = move sc
+                g.device = .Some(move d)
+                let times = match r {
+                    .Ok(t) => t,
+                    .Err(e) => fail e,
+                }
+                g.last_encode_ns = times.encode_ns
+                g.last_gpu_ns = times.gpu_ns
+                g.frames_submitted += 1u64
+                return (times, true)
+            }
+            fail .Unavailable
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                let sc = std.mem.replace(mut g.scratch, GpuFrameScratch.new())
+                let refusal = fill_gpu_frame_scratch_vtex(bf, image_payloads, vec_textures, false, mut sc)
+                let has_fx = !sc.effects.is_empty() || !sc.shades_c.is_empty()
+                let .Some(dd) = std.mem.replace(mut g.d3d12_device, .None) else {
+                    g.scratch = move sc
+                    fail .NoDevice
+                }
+                if has_fx {
+                    resolve_d3d12_shades(dd.ctx, bf.shades.view_of(), mut sc.shades_c, mut g.d3d12_builtin_pipelines, mut g.d3d12_builtin_loaded, g.own_effects.view_of(), mut g.effect_error)
+                    dd.main.bind_effects(sc.effects.view_of(), bf.effect_pad, sc.steps.view_of(), refusal, sc.shades_c.view_of())
+                } else if dd.main.had_effects {
+                    dd.main.clear_effects()
+                }
+                let r: Result<zrowui_gpu_core.FrameTimes, zrowui_gpu_core.GpuError> = try {
+                    .Ok(dd.main.render_batches_readback_ptr(
+                        bf.instances.view_of(),
+                        sc.batches.view_of(),
+                        sc.images.view_of(),
+                        gpu_clear,
+                        straight,
+                        out_rgba,
+                        out_cap,
+                    )?)
+                } catch { e => .Err(e) }
+                if has_fx {
+                    dd.main.clear_effects()
+                }
+                let _keep_imgs: u64 = 0u64
+                for i in 0u64..image_payloads.len() {
+                    _keep_imgs += image_payloads[i].pixels.len()
+                }
+                let _keep_mask = atlases.mask.pixels.len()
+                let _keep_color = atlases.color.pixels.len()
+                let _keep_vtex = vec_textures.slots.len()
+                let _keep_blocks = bf.blocks.len()
+                g.scratch = move sc
+                g.d3d12_device = .Some(move dd)
+                let times = match r {
+                    .Ok(t) => t,
+                    .Err(e) => fail e,
+                }
+                g.last_encode_ns = times.encode_ns
+                g.last_gpu_ns = times.gpu_ns
+                g.frames_submitted += 1u64
+                return (times, true)
+            }
+            fail .Unavailable
+        },
+        .Vulkan => {
+            let frame = std.mem.replace(mut g.vk_frame, zrowui_gpu_core.FrameData.empty())
+            fill_gpu_frame_into_vtex(bf, image_payloads, vec_textures, mut frame)
+            let .Some(vd) = std.mem.replace(mut g.vk_device, .None) else {
+                g.vk_frame = move frame
+                fail .Unavailable
+            }
+            let r: Result<zrowui_gpu_core.FrameTimes, zrowui_gpu_core.GpuError> = try {
+                resolve_vulkan_shades(mut vd.core, frame.shades.view_of(), g.own_effects.view_of(), mut g.effect_error)
+                .Ok(vd.main.render_frame(mut vd.core, frame, gpu_clear)?)
+            } catch { e => .Err(e) }
+            let _keep_imgs: u64 = 0u64
+            for i in 0u64..image_payloads.len() {
+                _keep_imgs += image_payloads[i].pixels.len()
+            }
+            let _keep_mask = atlases.mask.pixels.len()
+            let _keep_color = atlases.color.pixels.len()
+            let _keep_vtex = vec_textures.slots.len()
+            g.vk_frame = move frame
+            g.vk_device = .Some(move vd)
+            let times = match r {
+                .Ok(t) => t,
+                .Err(e) => fail e,
+            }
+            g.last_encode_ns = times.encode_ns
+            g.last_gpu_ns = times.gpu_ns
+            g.frames_submitted += 1u64
+            let out_len = w.to_u64() * h.to_u64() * 4u64
+            let wrote_direct = read_offscreen_ptr(mut g, straight, out_rgba, out_len, out_cap, mut scratch) catch {
+                _ => fail .FrameFailed,
+            }
+            (times, wrote_direct)
+        },
+        .WebGL2 => fail .Unavailable,
+    }
+}
+
+/// Fused single-submit render + GPU blit + BGRA->RGBA readback into a Blood slice on Metal/D3D12.
+/// Zero `FrameData` allocation, zero `Instance` copy, zero intermediate `memcpy`.
+pub fn submit_and_read_offscreen(
+    mut g: GpuState,
+    mut atlases: GlyphAtlases,
+    bf: zrowui_render_raster.BatchFrame,
+    image_payloads: [GpuImagePayload],
+    vec_textures: zrowui_render_raster.VectorTextureStore,
+    clear: zrowui_core_anim.Color,
+    w: u32,
+    h: u32,
+    straight: bool,
+    mut out_rgba: [u8],
+) -> zrowui_gpu_core.FrameTimes needs {
+    zrowui_gpu_metal.MetalC,
+    zrowui_gpu_metal.MetalShadersC,
+    zrowui_gpu_d3d12.D3D12C,
+    zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC,
+    zrowui_gpu_vulkan.VkSpvC,
+    zrowui_ffi_shims.ThreadShimC,
+} fails { zrowui_gpu_core.GpuError } {
+    let cap = std.num.max((bf.instances.len().to_u32() + 1024u32), 4096u32)
+    g.ensure_device(w, h, cap)?
+    g.sync_atlases(mut atlases)?
+    let gpu_clear = zrowui_gpu_core.Color.rgba(clear.r, clear.g, clear.b, clear.a)
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                if bf.wide { fail .Invalid }
+                let sc = std.mem.replace(mut g.scratch, GpuFrameScratch.new())
+                let refusal = fill_gpu_frame_scratch_vtex(bf, image_payloads, vec_textures, false, mut sc)
+                let has_fx = !sc.effects.is_empty() || !sc.shades_c.is_empty()
+                let .Some(d) = std.mem.replace(mut g.device, .None) else {
+                    g.scratch = move sc
+                    fail .NoDevice
+                }
+                if has_fx {
+                    resolve_metal_shades(d.ctx, bf.shades.view_of(), mut sc.shades_c, mut g.builtin_pipelines, mut g.builtin_loaded, g.own_effects.view_of(), mut g.effect_error)
+                    d.main.bind_effects(sc.effects.view_of(), bf.effect_pad, sc.steps.view_of(), refusal, sc.shades_c.view_of())
+                } else if d.main.had_effects {
+                    d.main.clear_effects()
+                }
+                let r: Result<zrowui_gpu_core.FrameTimes, zrowui_gpu_core.GpuError> = try {
+                    .Ok(d.main.render_batches_readback(
+                        bf.instances.view_of(),
+                        sc.batches.view_of(),
+                        sc.images.view_of(),
+                        gpu_clear,
+                        straight,
+                        mut out_rgba,
+                    )?)
+                } catch { e => .Err(e) }
+                if has_fx {
+                    d.main.clear_effects()
+                }
+                let _keep_imgs: u64 = 0u64
+                for i in 0u64..image_payloads.len() {
+                    _keep_imgs += image_payloads[i].pixels.len()
+                }
+                let _keep_mask = atlases.mask.pixels.len()
+                let _keep_color = atlases.color.pixels.len()
+                let _keep_vtex = vec_textures.slots.len()
+                let _keep_blocks = bf.blocks.len()
+                g.scratch = move sc
+                g.device = .Some(move d)
+                let times = match r {
+                    .Ok(t) => t,
+                    .Err(e) => fail e,
+                }
+                g.last_encode_ns = times.encode_ns
+                g.last_gpu_ns = times.gpu_ns
+                g.frames_submitted += 1u64
+                return times
+            }
+            fail .Unavailable
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                let sc = std.mem.replace(mut g.scratch, GpuFrameScratch.new())
+                let refusal = fill_gpu_frame_scratch_vtex(bf, image_payloads, vec_textures, false, mut sc)
+                let has_fx = !sc.effects.is_empty() || !sc.shades_c.is_empty()
+                let .Some(dd) = std.mem.replace(mut g.d3d12_device, .None) else {
+                    g.scratch = move sc
+                    fail .NoDevice
+                }
+                if has_fx {
+                    resolve_d3d12_shades(dd.ctx, bf.shades.view_of(), mut sc.shades_c, mut g.d3d12_builtin_pipelines, mut g.d3d12_builtin_loaded, g.own_effects.view_of(), mut g.effect_error)
+                    dd.main.bind_effects(sc.effects.view_of(), bf.effect_pad, sc.steps.view_of(), refusal, sc.shades_c.view_of())
+                } else if dd.main.had_effects {
+                    dd.main.clear_effects()
+                }
+                let r: Result<zrowui_gpu_core.FrameTimes, zrowui_gpu_core.GpuError> = try {
+                    .Ok(dd.main.render_batches_readback(
+                        bf.instances.view_of(),
+                        sc.batches.view_of(),
+                        sc.images.view_of(),
+                        gpu_clear,
+                        straight,
+                        mut out_rgba,
+                    )?)
+                } catch { e => .Err(e) }
+                if has_fx {
+                    dd.main.clear_effects()
+                }
+                let _keep_imgs: u64 = 0u64
+                for i in 0u64..image_payloads.len() {
+                    _keep_imgs += image_payloads[i].pixels.len()
+                }
+                let _keep_mask = atlases.mask.pixels.len()
+                let _keep_color = atlases.color.pixels.len()
+                let _keep_vtex = vec_textures.slots.len()
+                let _keep_blocks = bf.blocks.len()
+                g.scratch = move sc
+                g.d3d12_device = .Some(move dd)
+                let times = match r {
+                    .Ok(t) => t,
+                    .Err(e) => fail e,
+                }
+                g.last_encode_ns = times.encode_ns
+                g.last_gpu_ns = times.gpu_ns
+                g.frames_submitted += 1u64
+                return times
+            }
+            fail .Unavailable
+        },
+        .Vulkan => {
+            let frame = std.mem.replace(mut g.vk_frame, zrowui_gpu_core.FrameData.empty())
+            fill_gpu_frame_into_vtex(bf, image_payloads, vec_textures, mut frame)
+            let .Some(vd) = std.mem.replace(mut g.vk_device, .None) else {
+                g.vk_frame = move frame
+                fail .Unavailable
+            }
+            let r: Result<zrowui_gpu_core.FrameTimes, zrowui_gpu_core.GpuError> = try {
+                resolve_vulkan_shades(mut vd.core, frame.shades.view_of(), g.own_effects.view_of(), mut g.effect_error)
+                .Ok(vd.main.render_frame(mut vd.core, frame, gpu_clear)?)
+            } catch { e => .Err(e) }
+            let _keep_imgs: u64 = 0u64
+            for i in 0u64..image_payloads.len() {
+                _keep_imgs += image_payloads[i].pixels.len()
+            }
+            let _keep_mask = atlases.mask.pixels.len()
+            let _keep_color = atlases.color.pixels.len()
+            let _keep_vtex = vec_textures.slots.len()
+            g.vk_frame = move frame
+            g.vk_device = .Some(move vd)
+            let times = match r {
+                .Ok(t) => t,
+                .Err(e) => fail e,
+            }
+            g.last_encode_ns = times.encode_ns
+            g.last_gpu_ns = times.gpu_ns
+            g.frames_submitted += 1u64
+            read_offscreen(mut g, straight, mut out_rgba) catch {
+                _ => fail .FrameFailed,
+            }
+            times
+        },
+        .WebGL2 => fail .Unavailable,
+    }
+}
+
+pub fn read_offscreen(
+    mut g: GpuState,
+    straight: bool,
+    mut out: [u8],
+) needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_vulkan.VkDlBridgeC } fails { zrowui_gpu_core.ReadError } {
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                let .Some(d) = std.mem.replace(mut g.device, .None) else {
+                    fail .Invalid
+                }
+                let r: Result<(), zrowui_gpu_core.ReadError> = try {
+                    if straight {
+                        d.main.read_rgba_straight(mut out)?
+                    } else {
+                        d.main.read_rgba(mut out)?
+                    }
+                    .Ok(())
+                } catch { e => .Err(e) }
+                g.device = .Some(move d)
+                match r {
+                    .Ok(()) => return,
+                    .Err(e) => fail e,
+                }
+            }
+            fail .Invalid
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                let .Some(dd) = std.mem.replace(mut g.d3d12_device, .None) else {
+                    fail .Invalid
+                }
+                let r: Result<(), zrowui_gpu_core.ReadError> = try {
+                    if straight {
+                        dd.main.read_rgba_straight(mut out)?
+                    } else {
+                        dd.main.read_rgba(mut out)?
+                    }
+                    .Ok(())
+                } catch { e => .Err(e) }
+                g.d3d12_device = .Some(move dd)
+                match r {
+                    .Ok(()) => return,
+                    .Err(e) => fail e,
+                }
+            }
+            fail .Invalid
+        },
+        .Vulkan => {
+            let .Some(vd) = std.mem.replace(mut g.vk_device, .None) else {
+                fail .Invalid
+            }
+            let r: Result<(), zrowui_gpu_core.ReadError> = try {
+                if straight {
+                    vd.main.read_rgba_straight(mut vd.core, mut out)?
+                } else {
+                    vd.main.read_rgba(mut vd.core, mut out)?
+                }
+                .Ok(())
+            } catch { e => .Err(e) }
+            g.vk_device = .Some(move vd)
+            match r {
+                .Ok(()) => {},
+                .Err(e) => fail e,
+            }
+        },
+        .WebGL2 => fail .Invalid,
+    }
+}
+
+/// Reads offscreen RGBA8 pixels directly into `out_rgba` on Metal/D3D12 (zero alloc, zero copy).
+/// On Vulkan, fills reusable `scratch` and returns `false` so the caller copies out cleanly.
+pub fn read_offscreen_ptr(
+    mut g: GpuState,
+    straight: bool,
+    out_rgba: std.ffi.MutPtr<u8>,
+    out_len: u64,
+    out_cap: u32,
+    mut scratch: Vec<u8>,
+) -> bool needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_vulkan.VkDlBridgeC } fails { zrowui_gpu_core.ReadError } {
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                let .Some(d) = std.mem.replace(mut g.device, .None) else {
+                    fail .Invalid
+                }
+                let r: Result<(), zrowui_gpu_core.ReadError> = try {
+                    d.main.read_rgba_ptr(out_rgba, out_cap, straight)?
+                    .Ok(())
+                } catch { e => .Err(e) }
+                g.device = .Some(move d)
+                match r {
+                    .Ok(()) => return true,
+                    .Err(e) => fail e,
+                }
+            }
+            fail .Invalid
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                let .Some(dd) = std.mem.replace(mut g.d3d12_device, .None) else {
+                    fail .Invalid
+                }
+                let r: Result<(), zrowui_gpu_core.ReadError> = try {
+                    dd.main.read_rgba_ptr(out_rgba, out_cap, straight)?
+                    .Ok(())
+                } catch { e => .Err(e) }
+                g.d3d12_device = .Some(move dd)
+                match r {
+                    .Ok(()) => return true,
+                    .Err(e) => fail e,
+                }
+            }
+            fail .Invalid
+        },
+        .Vulkan => {
+            let .Some(vd) = std.mem.replace(mut g.vk_device, .None) else {
+                fail .Invalid
+            }
+            while scratch.len() < out_len {
+                scratch.push(0u8)
+            }
+            let r: Result<(), zrowui_gpu_core.ReadError> = try {
+                if straight {
+                    vd.main.read_rgba_straight(mut vd.core, mut scratch.items.slice_mut(0u64, out_len))?
+                } else {
+                    vd.main.read_rgba(mut vd.core, mut scratch.items.slice_mut(0u64, out_len))?
+                }
+                .Ok(())
+            } catch { e => .Err(e) }
+            g.vk_device = .Some(move vd)
+            match r {
+                .Ok(()) => false,
+                .Err(e) => fail e,
+            }
+        },
+        .WebGL2 => fail .Invalid,
+    }
+}
+
+/// Presents `bf` to the bound native surface: a `CAMetalLayer` (Metal), an `HWND` swapchain (D3D12), or a window of Vulkan.
+/// When `mode == .Capture`, writes `w * h * 4` BGRA/RGBA pixels into `capture`.
+pub fn present_layer(
+    mut g: GpuState,
+    mut atlases: GlyphAtlases,
+    bf: zrowui_render_raster.BatchFrame,
+    image_payloads: [GpuImagePayload],
+    vec_textures: zrowui_render_raster.VectorTextureStore,
+    clear: zrowui_core_anim.Color,
+    w: u32,
+    h: u32,
+    mode: zrowui_gpu_core.PresentMode,
+    mut capture: [u8],
+) -> (zrowui_gpu_core.FrameTimes, u32, u32) needs {
+    zrowui_gpu_metal.MetalC,
+    zrowui_gpu_metal.MetalShadersC,
+    zrowui_gpu_d3d12.D3D12C,
+    zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC,
+    zrowui_gpu_vulkan.VkSpvC,
+    zrowui_ffi_shims.ThreadShimC,
+} fails { zrowui_gpu_core.GpuError } {
+    if g.active_backend.resolve() == .Vulkan { return present_vulkan(mut g, mut atlases, bf, image_payloads, vec_textures, clear, w, h, mode, mut capture)? }
+    let cap = std.num.max((bf.instances.len().to_u32() + 1024u32), 4096u32)
+    g.ensure_device(w, h, cap)?
+    g.sync_atlases(mut atlases)?
+    let gpu_clear = zrowui_gpu_core.Color.rgba(clear.r, clear.g, clear.b, clear.a)
+    let out_w: u32 = 0u32
+    let out_h: u32 = 0u32
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                let sc = std.mem.replace(mut g.scratch, GpuFrameScratch.new())
+                let refusal = fill_gpu_frame_scratch_vtex(bf, image_payloads, vec_textures, false, mut sc)
+                let has_fx = !sc.effects.is_empty() || !sc.shades_c.is_empty()
+                let .Some(d) = std.mem.replace(mut g.device, .None) else {
+                    g.scratch = move sc
+                    fail .NoDevice
+                }
+                if has_fx {
+                    resolve_metal_shades(d.ctx, bf.shades.view_of(), mut sc.shades_c, mut g.builtin_pipelines, mut g.builtin_loaded, g.own_effects.view_of(), mut g.effect_error)
+                    d.main.bind_effects(sc.effects.view_of(), bf.effect_pad, sc.steps.view_of(), refusal, sc.shades_c.view_of())
+                } else if d.main.had_effects {
+                    d.main.clear_effects()
+                }
+                let r: Result<u64, zrowui_gpu_core.GpuError> = try {
+                    let c = zrowui_gpu_core.clear_color_rgba(gpu_clear)
+                    let enc_ns: u64 = 0u64
+                    let no_err: [u8; 0] = []
+                    let err_len: u64 = 0u64
+                    let rc = zrowui_gpu_metal.MetalC.present(
+                        d.main.ptr,
+                        bf.instances.view_of(),
+                        sc.batches.view_of(),
+                        sc.images.view_of(),
+                        c[0u64],
+                        c[1u64],
+                        c[2u64],
+                        c[3u64],
+                        w,
+                        h,
+                        mode.to_u32(),
+                        mut capture,
+                        mut out_w,
+                        mut out_h,
+                        mut enc_ns,
+                        mut no_err,
+                        mut err_len,
+                    )
+                    if rc != 0i32 {
+                        fail zrowui_gpu_core.GpuError.from_mtl_status(rc)
+                    }
+                    .Ok(enc_ns)
+                } catch { e => .Err(e) }
+                if has_fx {
+                    d.main.clear_effects()
+                }
+                // Keep image payloads lexically alive across `present` FFI call.
+                let _keep_imgs: u64 = 0u64
+                for i in 0u64..image_payloads.len() {
+                    _keep_imgs += image_payloads[i].pixels.len()
+                }
+                let _keep_mask = atlases.mask.pixels.len()
+                let _keep_color = atlases.color.pixels.len()
+                let _keep_vtex = vec_textures.slots.len()
+                let _keep_blocks = bf.blocks.len()
+                let st = d.main.layer_stats()
+                g.scratch = move sc
+                g.device = .Some(move d)
+                let enc_ns = match r {
+                    .Ok(v) => v,
+                    .Err(e) => fail e,
+                }
+                g.last_encode_ns = enc_ns
+                g.last_gpu_ns = st.last_gpu_ns
+                g.frames_submitted += 1u64
+                return (zrowui_gpu_core.FrameTimes { encode_ns: enc_ns, gpu_ns: st.last_gpu_ns }, out_w, out_h)
+            }
+            fail .Unavailable
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                let sc = std.mem.replace(mut g.scratch, GpuFrameScratch.new())
+                let refusal = fill_gpu_frame_scratch_vtex(bf, image_payloads, vec_textures, false, mut sc)
+                let has_fx = !sc.effects.is_empty() || !sc.shades_c.is_empty()
+                let .Some(dd) = std.mem.replace(mut g.d3d12_device, .None) else {
+                    g.scratch = move sc
+                    fail .NoDevice
+                }
+                if has_fx {
+                    resolve_d3d12_shades(dd.ctx, bf.shades.view_of(), mut sc.shades_c, mut g.d3d12_builtin_pipelines, mut g.d3d12_builtin_loaded, g.own_effects.view_of(), mut g.effect_error)
+                    dd.main.bind_effects(sc.effects.view_of(), bf.effect_pad, sc.steps.view_of(), refusal, sc.shades_c.view_of())
+                } else if dd.main.had_effects {
+                    dd.main.clear_effects()
+                }
+                let r: Result<u64, zrowui_gpu_core.GpuError> = try {
+                    let c = zrowui_gpu_core.clear_color_rgba(gpu_clear)
+                    let enc_ns: u64 = 0u64
+                    let no_err: [u8; 0] = []
+                    let err_len: u64 = 0u64
+                    let rc = zrowui_gpu_d3d12.D3D12C.present(
+                        dd.main.ptr,
+                        bf.instances.view_of(),
+                        sc.batches.view_of(),
+                        sc.images.view_of(),
+                        c[0u64],
+                        c[1u64],
+                        c[2u64],
+                        c[3u64],
+                        w,
+                        h,
+                        mode.to_u32(),
+                        mut capture,
+                        mut out_w,
+                        mut out_h,
+                        mut enc_ns,
+                        mut no_err,
+                        mut err_len,
+                    )
+                    if rc != 0i32 {
+                        fail zrowui_gpu_core.GpuError.from_mtl_status(rc)
+                    }
+                    .Ok(enc_ns)
+                } catch { e => .Err(e) }
+                if has_fx {
+                    dd.main.clear_effects()
+                }
+                let _keep_imgs: u64 = 0u64
+                for i in 0u64..image_payloads.len() {
+                    _keep_imgs += image_payloads[i].pixels.len()
+                }
+                let _keep_mask = atlases.mask.pixels.len()
+                let _keep_color = atlases.color.pixels.len()
+                let _keep_vtex = vec_textures.slots.len()
+                let _keep_blocks = bf.blocks.len()
+                let st = dd.main.layer_stats()
+                g.scratch = move sc
+                g.d3d12_device = .Some(move dd)
+                let enc_ns = match r {
+                    .Ok(v) => v,
+                    .Err(e) => fail e,
+                }
+                g.last_encode_ns = enc_ns
+                g.last_gpu_ns = st.last_gpu_ns
+                g.frames_submitted += 1u64
+                return (zrowui_gpu_core.FrameTimes { encode_ns: enc_ns, gpu_ns: st.last_gpu_ns }, out_w, out_h)
+            }
+            fail .Unavailable
+        },
+        .Vulkan | .WebGL2 => fail .Unavailable,
+    }
+}
+
+pub fn gpu_bind_native(
+    mut g: GpuState,
+    native: u64,
+    opt: zrowui_gpu_core.BindOptions,
+) needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C } fails { zrowui_gpu_core.GpuError } {
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                let .Some(d) = std.mem.replace(mut g.device, .None) else { fail .NoDevice }
+                let r: Result<(), zrowui_gpu_core.GpuError> = try {
+                    d.main.bind_native(native, opt)?
+                    .Ok(())
+                } catch { e => .Err(e) }
+                g.device = .Some(move d)
+                match r { .Ok(()) => return, .Err(e) => fail e }
+            }
+            fail .Unavailable
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                let .Some(dd) = std.mem.replace(mut g.d3d12_device, .None) else { fail .NoDevice }
+                let r: Result<(), zrowui_gpu_core.GpuError> = try {
+                    dd.main.bind_native(native, opt)?
+                    .Ok(())
+                } catch { e => .Err(e) }
+                g.d3d12_device = .Some(move dd)
+                match r { .Ok(()) => return, .Err(e) => fail e }
+            }
+            fail .Unavailable
+        },
+        .Vulkan | .WebGL2 => fail .Unavailable,
+    }
+}
+
+pub fn gpu_unbind_native(mut g: GpuState) -> bool needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C } {
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                if std.mem.replace(mut g.device, .None) is .Some(d) {
+                    let ok = d.main.unbind_native()
+                    g.device = .Some(move d)
+                    return ok
+                }
+            }
+            true
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                if std.mem.replace(mut g.d3d12_device, .None) is .Some(dd) {
+                    let ok = dd.main.unbind_native()
+                    g.d3d12_device = .Some(move dd)
+                    return ok
+                }
+            }
+            true
+        },
+        .Vulkan | .WebGL2 => true,
+    }
+}
+
+pub fn gpu_set_wide(mut g: GpuState, on: bool) -> bool needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C } {
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                if std.mem.replace(mut g.device, .None) is .Some(d) {
+                    let ok = d.main.set_wide(on)
+                    g.device = .Some(move d)
+                    return ok
+                }
+            }
+            false
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                if std.mem.replace(mut g.d3d12_device, .None) is .Some(dd) {
+                    let ok = dd.main.set_wide(on)
+                    g.d3d12_device = .Some(move dd)
+                    return ok
+                }
+            }
+            false
+        },
+        .Vulkan | .WebGL2 => false,
+    }
+}
+
+pub fn gpu_set_transparent(mut g: GpuState, on: bool) needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C } {
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                if std.mem.replace(mut g.device, .None) is .Some(d) {
+                    d.main.set_transparent(on)
+                    g.device = .Some(move d)
+                }
+            }
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                if std.mem.replace(mut g.d3d12_device, .None) is .Some(dd) {
+                    dd.main.set_transparent(on)
+                    g.d3d12_device = .Some(move dd)
+                }
+            }
+        },
+        .Vulkan | .WebGL2 => {},
+    }
+}
+
+pub fn gpu_device_lost(g: GpuState) -> bool needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C } {
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                if g.device is .Some(d) { return d.device_lost() }
+            }
+            false
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                if g.d3d12_device is .Some(dd) { return dd.device_lost() }
+            }
+            false
+        },
+        .Vulkan | .WebGL2 => false,
+    }
+}
+
+pub fn gpu_surface_reset(mut g: GpuState) needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C } {
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                if std.mem.replace(mut g.device, .None) is .Some(d) {
+                    d.main.reset()
+                    g.device = .Some(move d)
+                }
+            }
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                if std.mem.replace(mut g.d3d12_device, .None) is .Some(dd) {
+                    dd.main.reset()
+                    g.d3d12_device = .Some(move dd)
+                }
+            }
+        },
+        .Vulkan | .WebGL2 => {},
+    }
+}
+
+pub fn gpu_forget_image(g: GpuState, key: u64) needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C } {
+    if key == 0u64 { return }
+    let keys: [u64; 1] = [key]
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                if g.device is .Some(d) {
+                    d.forget_images(keys)
+                }
+            }
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                if g.d3d12_device is .Some(dd) {
+                    dd.forget_images(keys)
+                }
+            }
+        },
+        .Vulkan | .WebGL2 => {},
+    }
+}
+
+pub fn gpu_retain_only_images(g: GpuState, keys: [u64]) needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C } {
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                if g.device is .Some(d) {
+                    d.retain_only_images(keys)
+                }
+            }
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                if g.d3d12_device is .Some(dd) {
+                    dd.retain_only_images(keys)
+                }
+            }
+        },
+        .Vulkan | .WebGL2 => {},
+    }
+}
+
+pub fn gpu_update_image(
+    mut g: GpuState,
+    key: u64,
+    w: u32,
+    h: u32,
+    format: zrowui_gpu_core.ImageFormat,
+    pixels: [u8],
+) -> bool needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C } {
+    if key == 0u64 { return false }
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                if g.device is .Some(d) {
+                    return d.update_image(key, w, h, format, pixels)
+                }
+            }
+            false
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                if g.d3d12_device is .Some(dd) {
+                    return dd.update_image(key, w, h, format, pixels)
+                }
+            }
+            false
+        },
+        .Vulkan => {
+            if std.mem.replace(mut g.vk_device, .None) is .Some(vd) {
+                let ok = vd.update_image(key, w, h, format, pixels)
+                g.vk_device = .Some(move vd)
+                return ok
+            }
+            false
+        },
+        .WebGL2 => false,
+    }
+}
+
+pub fn gpu_layer_stats(g: GpuState) -> zrowui_gpu_core.LayerStats needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C } {
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                if g.device is .Some(d) {
+                    return d.main.layer_stats()
+                }
+            }
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                if g.d3d12_device is .Some(dd) {
+                    return dd.main.layer_stats()
+                }
+            }
+        },
+        .Vulkan | .WebGL2 => {},
+    }
+    zrowui_gpu_core.LayerStats {
+        committed: 0u32,
+        completed: 0u32,
+        presented: 0u32,
+        gpu_errors: 0u32,
+        first_present_ns: 0u64,
+        last_gpu_ns: 0u64,
+        last_present_ns: 0u64,
+    }
+}
+
+/// State of the bound native surface for "does it still show my last frame" (`shown_state`); 0 when that is not known.
+pub fn gpu_shown_state(g: GpuState) -> u64 needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C } {
+    match g.active_backend.resolve() {
+        .Metal | .Auto => {
+            if std.os.target() is .MacOs {
+                if g.device is .Some(d) { return d.main.shown_state() }
+            }
+            0u64
+        },
+        .D3D12 => {
+            if std.os.target() is .Windows {
+                if g.d3d12_device is .Some(dd) { return dd.main.shown_state() }
+            }
+            0u64
+        },
+        .Vulkan | .WebGL2 => 0u64,
+    }
+}

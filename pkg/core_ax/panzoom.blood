@@ -1,0 +1,683 @@
+// Pan and zoom native canvas geometry, prop decoding/validation (`zrowui_abi.style_value_ok`),
+// and pure Worker echo reconciliation (`Echo`, no `core_tree` dependency).
+// Dropped dead unused `mode_known` constant from `panzoom.zig`.
+namespace zrowui_core_ax
+
+pub const PANZOOM_DEFAULT_MIN: f32 = 0.1f32
+pub const PANZOOM_DEFAULT_MAX: f32 = 10.0f32
+pub const PANZOOM_WHEEL_ZOOM_CLAMP: f32 = 400.0f32
+pub const PANZOOM_MAGNIFY_FLOOR: f32 = 0.05f32
+pub const ECHO_NO_PROP: u32 = 0xffff_ffffu32
+
+// ---- Pure echo reconciliation (`echo.zig`) ---------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct EchoReceipt {
+    pub target: zrowui_core_wire.Handle
+    pub id: u64
+}
+
+@overflow(wrap)
+fn stamp_diff_i32(stamp: u32, seq_lo: u32) -> i32 {
+    let diff = stamp - seq_lo
+    if diff >= 0x8000_0000u32 {
+        -(0u32 - diff).to_i32()
+    } else {
+        diff.to_i32()
+    }
+}
+
+/// Modulo-2^32 comparison: true iff non-zero `stamp` is at or after `seq`.
+pub fn stamp_at_or_after(stamp: u32, seq: u64) -> bool {
+    if stamp == 0u32 {
+        return false
+    }
+    stamp_diff_i32(stamp, (seq & 0xffff_ffffu64).to_u32()) >= 0i32
+}
+
+/// Causality-based echo guard for owner-thread writes (splitter, pan/zoom).
+@derive(Copy, Eq, Show)
+pub struct Echo {
+    pub target: zrowui_core_wire.Handle
+    pub ids: [u32; 2]
+    pub active: bool
+    pub waiting: bool
+    pub has_end_seq: bool
+    pub end_seq: u64
+    pub receipt_id: u64
+    pub writing: bool
+}
+
+pub fn Echo.new() -> Echo {
+    Echo {
+        target: zrowui_core_wire.Handle.null()
+        ids: [ECHO_NO_PROP, ECHO_NO_PROP]
+        active: false
+        waiting: false
+        has_end_seq: false
+        end_seq: 0u64
+        receipt_id: 0u64
+        writing: false
+    }
+}
+
+pub fn Echo.bind(mut e: Echo, target: zrowui_core_wire.Handle, ids: [u32; 2]) {
+    e.target = target
+    e.ids = ids
+}
+
+pub fn Echo.begin(mut e: Echo, target: zrowui_core_wire.Handle, ids: [u32; 2]) {
+    e.bind(target, ids)
+    e.active = true
+    e.waiting = false
+    e.has_end_seq = false
+    e.end_seq = 0u64
+    e.receipt_id = 0u64
+}
+
+pub fn Echo.ended(mut e: Echo) {
+    e.active = false
+    e.waiting = true
+    e.has_end_seq = false
+    e.end_seq = 0u64
+    e.receipt_id = 0u64
+}
+
+pub fn Echo.arm(mut e: Echo, target: zrowui_core_wire.Handle, ids: [u32; 2]) {
+    e.bind(target, ids)
+    if e.active {
+        return
+    }
+    e.waiting = true
+    e.has_end_seq = false
+    e.end_seq = 0u64
+    e.receipt_id = 0u64
+}
+
+pub fn Echo.receipt(mut e: Echo, id: u64) -> EchoReceipt {
+    e.receipt_id = id
+    EchoReceipt { target: e.target, id: id }
+}
+
+pub fn Echo.told(mut e: Echo, seq: u64) {
+    if e.active {
+        return
+    }
+    if e.waiting && !e.has_end_seq {
+        e.has_end_seq = true
+        e.end_seq = seq
+    }
+}
+
+pub fn Echo.finish_receipt(mut e: Echo, r: EchoReceipt, seq: Option<u64>) {
+    let same_target = e.target.index == r.target.index && e.target.generation == r.target.generation
+    if !e.waiting || e.active || e.has_end_seq || e.receipt_id != r.id || !same_target {
+        return
+    }
+    e.receipt_id = 0u64
+    match seq {
+        .Some(s) => e.told(s)
+        .None => e.waiting = false
+    }
+}
+
+pub fn Echo.pending(e: Echo) -> bool {
+    e.active || e.waiting
+}
+
+pub fn Echo.begin_txn(mut e: Echo, stamp: u32) {
+    if e.writing || !e.waiting {
+        return
+    }
+    if e.has_end_seq && stamp_at_or_after(stamp, e.end_seq) {
+        e.waiting = false
+        e.has_end_seq = false
+        e.end_seq = 0u64
+    }
+}
+
+pub fn Echo.drops(e: Echo, node: zrowui_core_wire.Handle, id: u32) -> bool {
+    if e.writing || !e.pending() {
+        return false
+    }
+    if node.index != e.target.index || node.generation != e.target.generation {
+        return false
+    }
+    e.ids[0] == id || e.ids[1] == id
+}
+
+// ---- Pan/Zoom types & validation -------------------------------------------------------------------
+
+pub fn panzoom_pack(lo: f32, hi: f32) -> u64 {
+    std.f32.to_bits(lo).to_u64() | (std.f32.to_bits(hi).to_u64() << 32u64)
+}
+
+fn pz_f32_lo(v: u64) -> f32 {
+    std.f32.from_bits((v & 0xffff_ffffu64).to_u32())
+}
+
+fn pz_f32_hi(v: u64) -> f32 {
+    std.f32.from_bits((v >> 32u64).to_u32())
+}
+
+fn pz_is_none(f: f32) -> bool {
+    std.f32.to_bits(f) == zrowui_abi.INPUT_SPLIT_NONE_BITS
+}
+
+pub fn panzoom_is_prop(id: u32) -> bool {
+    id == zrowui_abi.INPUT_PROP_PAN_ZOOM
+        || id == zrowui_abi.INPUT_PROP_PAN_ZOOM_LIMITS
+        || id == zrowui_abi.INPUT_PROP_PAN_ZOOM_MODE
+        || id == zrowui_abi.INPUT_PROP_PAN_ZOOM_HOME
+        || id == zrowui_abi.INPUT_PROP_PAN_ZOOM_BOUNDS
+        || id == zrowui_abi.INPUT_PROP_PAN_ZOOM_BOUNDS_SIZE
+        || id == zrowui_abi.INPUT_PROP_PAN_ZOOM_FIT
+        || id == zrowui_abi.INPUT_PROP_PAN_ZOOM_FIT_LIMITS
+        || id == zrowui_abi.INPUT_PROP_PAN_ZOOM_FIT_REQUEST
+        || id == zrowui_abi.INPUT_PROP_PAN_ZOOM_ALIGN
+}
+
+/// Validates pan/zoom prop values using generated `zrowui_abi.style_value_ok`.
+pub fn panzoom_valid_prop(id: u32, value: u64) -> bool {
+    panzoom_is_prop(id) && zrowui_abi.style_value_ok(id, value)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PanZoomWheelMode {
+    Off
+    Gated
+    Zoom
+    Pan
+}
+
+@derive(Copy, Eq, Show)
+pub enum PanZoomFit {
+    None
+    Contain
+    Cover
+    Width
+    Height
+}
+
+@derive(Copy, Show, Default)
+pub struct PanZoomView {
+    pub scale: f32
+    pub x: f32
+    pub y: f32
+}
+
+pub fn PanZoomView.identity() -> PanZoomView {
+    PanZoomView { scale: 1.0f32, x: 0.0f32, y: 0.0f32 }
+}
+
+pub fn PanZoomView.same(a: PanZoomView, b: PanZoomView) -> bool {
+    a.scale == b.scale && a.x == b.x && a.y == b.y
+}
+
+@derive(Copy, Show)
+pub struct PanZoomCfg {
+    pub viewport: u32
+    pub target: zrowui_core_wire.Handle
+    pub min: f32
+    pub max: f32
+    pub wheel: PanZoomWheelMode
+    pub gate: u32
+    pub pass_through: bool
+    pub zoom_inverted: bool
+    pub magnify: bool
+    pub has_drag: bool
+    pub drag: u32
+    pub keys: bool
+    pub reset: bool
+    pub report: bool
+    pub home: PanZoomView
+    pub has_bounds: bool
+    pub bounds: [f32; 4]
+    pub centre: bool
+    pub fit: PanZoomFit
+    pub fit_follow: bool
+    pub fit_padding: f32
+    pub fit_max: f32
+    pub min_rel: f32
+    pub fit_request: u32
+    pub align_x: u8
+    pub align_y: u8
+}
+
+pub fn PanZoomCfg.default_for(viewport: u32, target: zrowui_core_wire.Handle) -> PanZoomCfg {
+    PanZoomCfg {
+        viewport: viewport, target: target,
+        min: PANZOOM_DEFAULT_MIN, max: PANZOOM_DEFAULT_MAX,
+        wheel: .Off, gate: 0u32, pass_through: false, zoom_inverted: false,
+        magnify: false, has_drag: false, drag: 0u32, keys: false, reset: false, report: false,
+        home: PanZoomView.identity(), has_bounds: false, bounds: [0.0f32; 4],
+        centre: false, fit: .None, fit_follow: false, fit_padding: 0.0f32,
+        fit_max: std.f32.INFINITY, min_rel: 0.0f32, fit_request: 0u32,
+        align_x: 0u8, align_y: 0u8,
+    }
+}
+
+pub fn PanZoomCfg.hears_wheel(c: PanZoomCfg) -> bool {
+    c.wheel != .Off
+}
+
+@derive(Copy, Show, Default)
+pub struct PanZoomGeo {
+    pub ox: f32
+    pub oy: f32
+    pub wx: f32
+    pub wy: f32
+    pub vw: f32
+    pub vh: f32
+    pub cw: f32
+    pub ch: f32
+}
+
+/// Narrow prop snapshot for decoding `PanZoomCfg` without `core_tree`.
+pub struct PanZoomPropsInput {
+    pub limits: Option<u64>
+    pub mode: Option<u64>
+    pub home: Option<u64>
+    pub bounds: Option<u64>
+    pub bounds_size: Option<u64>
+    pub fit: Option<u64>
+    pub fit_limits: Option<u64>
+    pub fit_request: Option<u64>
+    pub align: Option<u64>
+}
+
+pub fn panzoom_decode_cfg(
+    viewport: u32,
+    target: zrowui_core_wire.Handle,
+    props: PanZoomPropsInput,
+    geo: PanZoomGeo,
+) -> PanZoomCfg {
+    let c = PanZoomCfg.default_for(viewport, target)
+    if props.limits is .Some(v) {
+        c.min = pz_f32_lo(v)
+        let hi = pz_f32_hi(v)
+        c.max = if pz_is_none(hi) { std.f32.INFINITY } else { hi }
+    }
+    let home_scale = 1.0f32
+    if props.mode is .Some(v) {
+        let flags = (v & 0xffff_ffffu64).to_u32()
+        c.gate = flags & 0xfu32
+        c.wheel = match (flags >> zrowui_abi.INPUT_PAN_ZOOM_WHEEL_SHIFT) & 3u32 {
+            1u32 => PanZoomWheelMode.Gated
+            2u32 => PanZoomWheelMode.Zoom
+            3u32 => PanZoomWheelMode.Pan
+            _ => PanZoomWheelMode.Off
+        }
+        c.pass_through = (flags & zrowui_abi.INPUT_PAN_ZOOM_MODE_PASS_THROUGH) != 0u32
+        c.zoom_inverted = (flags & zrowui_abi.INPUT_PAN_ZOOM_MODE_ZOOM_INVERTED) != 0u32
+        c.magnify = (flags & zrowui_abi.INPUT_PAN_ZOOM_MODE_MAGNIFY) != 0u32
+        let drag_raw = (flags >> zrowui_abi.INPUT_PAN_ZOOM_DRAG_SHIFT) & 3u32
+        if drag_raw == zrowui_abi.INPUT_PAN_ZOOM_DRAG_PRIMARY {
+            c.has_drag = true
+            c.drag = 0u32
+        } else if drag_raw == zrowui_abi.INPUT_PAN_ZOOM_DRAG_MIDDLE {
+            c.has_drag = true
+            c.drag = 2u32
+        } else if drag_raw == zrowui_abi.INPUT_PAN_ZOOM_DRAG_SECONDARY {
+            c.has_drag = true
+            c.drag = 1u32
+        }
+        c.keys = (flags & zrowui_abi.INPUT_PAN_ZOOM_MODE_KEYS) != 0u32
+        c.reset = (flags & zrowui_abi.INPUT_PAN_ZOOM_MODE_RESET) != 0u32
+        c.report = (flags & zrowui_abi.INPUT_PAN_ZOOM_MODE_REPORT) != 0u32
+        c.centre = (flags & zrowui_abi.INPUT_PAN_ZOOM_MODE_CENTRE) != 0u32
+        let hs = pz_f32_hi(v)
+        if hs > 0.0f32 {
+            home_scale = hs
+        }
+    }
+    c.home = PanZoomView { scale: std.f32.clamp(home_scale, c.min, c.max), x: 0.0f32, y: 0.0f32 }
+    if props.home is .Some(v) {
+        c.home.x = pz_f32_lo(v)
+        c.home.y = pz_f32_hi(v)
+    }
+    if props.bounds is .Some(b) {
+        if props.bounds_size is .Some(z) {
+            c.has_bounds = true
+            c.bounds = [pz_f32_lo(b), pz_f32_hi(b), pz_f32_lo(z), pz_f32_hi(z)]
+        }
+    }
+    if props.fit is .Some(v) {
+        let flags = (v & 0xffff_ffffu64).to_u32()
+        c.fit = match flags & zrowui_abi.INPUT_PAN_ZOOM_FIT_MASK {
+            1u32 => PanZoomFit.Contain
+            2u32 => PanZoomFit.Cover
+            3u32 => PanZoomFit.Width
+            4u32 => PanZoomFit.Height
+            _ => PanZoomFit.None
+        }
+        c.fit_follow = c.fit != .None && (flags & zrowui_abi.INPUT_PAN_ZOOM_FIT_FOLLOW) != 0u32
+        c.fit_padding = pz_f32_hi(v)
+    }
+    if props.fit_limits is .Some(v) {
+        let fm = pz_f32_lo(v)
+        c.fit_max = if pz_is_none(fm) { std.f32.INFINITY } else { fm }
+        c.min_rel = pz_f32_hi(v)
+    }
+    if props.fit_request is .Some(v) {
+        c.fit_request = (v & 0xffff_ffffu64).to_u32()
+    }
+    if props.align is .Some(v) {
+        c.align_x = (v & zrowui_abi.INPUT_PAN_ZOOM_ALIGN_MASK.to_u64()).to_u8()
+        c.align_y = ((v >> zrowui_abi.INPUT_PAN_ZOOM_ALIGN_Y_SHIFT.to_u64()) & zrowui_abi.INPUT_PAN_ZOOM_ALIGN_MASK.to_u64()).to_u8()
+    }
+    if c.fit != .None && c.min_rel > 0.0f32 {
+        if panzoom_fit_scale(c, geo) is .Some(fs) {
+            c.min = c.min_rel * fs
+            if c.max < c.min {
+                c.max = c.min
+            }
+            c.home.scale = std.f32.clamp(home_scale, c.min, c.max)
+        }
+    }
+    c
+}
+
+pub fn panzoom_flags_of(c: PanZoomCfg, v: PanZoomView) -> u32 {
+    (if v.scale <= c.min { zrowui_abi.INPUT_PAN_ZOOM_FLAG_AT_MIN } else { 0u32 })
+        | (if v.scale >= c.max { zrowui_abi.INPUT_PAN_ZOOM_FLAG_AT_MAX } else { 0u32 })
+}
+
+fn pz_axis_clamp(lo: f64, hi: f64, v: f64) -> f64 {
+    std.f64.clamp(v, std.f64.min(lo, hi), std.f64.max(lo, hi))
+}
+
+fn pz_aligned_low(al: u8, v: f64, size: f64, pad: f64) -> f64 {
+    if al.to_u32() == zrowui_abi.INPUT_PAN_ZOOM_ALIGN_START {
+        pad
+    } else if al.to_u32() == zrowui_abi.INPUT_PAN_ZOOM_ALIGN_END {
+        v - size - pad
+    } else {
+        (v - size) / 2.0f64
+    }
+}
+
+pub fn panzoom_rect_of(c: PanZoomCfg, g: PanZoomGeo) -> Option<[f32; 4]> {
+    if c.has_bounds {
+        return .Some(c.bounds)
+    }
+    if c.centre && g.cw > 0.0f32 && g.ch > 0.0f32 {
+        return .Some([0.0f32, 0.0f32, g.cw, g.ch])
+    }
+    .None
+}
+
+pub fn panzoom_constrain(c: PanZoomCfg, g: PanZoomGeo, v: PanZoomView) -> PanZoomView {
+    let .Some(b) = panzoom_rect_of(c, g) else { return v }
+    let s = v.scale.to_f64()
+    let low_x = g.ox.to_f64() + g.wx.to_f64() + v.x.to_f64() + s * (b[0].to_f64() - g.wx.to_f64())
+    let size_x = s * b[2].to_f64()
+    let want_x = if size_x >= g.vw.to_f64() {
+        pz_axis_clamp(g.vw.to_f64() - size_x, 0.0f64, low_x)
+    } else if c.centre {
+        pz_aligned_low(c.align_x, g.vw.to_f64(), size_x, c.fit_padding.to_f64())
+    } else {
+        pz_axis_clamp(0.0f64, g.vw.to_f64() - size_x, low_x)
+    }
+    let low_y = g.oy.to_f64() + g.wy.to_f64() + v.y.to_f64() + s * (b[1].to_f64() - g.wy.to_f64())
+    let size_y = s * b[3].to_f64()
+    let want_y = if size_y >= g.vh.to_f64() {
+        pz_axis_clamp(g.vh.to_f64() - size_y, 0.0f64, low_y)
+    } else if c.centre {
+        pz_aligned_low(c.align_y, g.vh.to_f64(), size_y, c.fit_padding.to_f64())
+    } else {
+        pz_axis_clamp(0.0f64, g.vh.to_f64() - size_y, low_y)
+    }
+    PanZoomView {
+        scale: v.scale
+        x: (v.x.to_f64() + (want_x - low_x)).to_f32()
+        y: (v.y.to_f64() + (want_y - low_y)).to_f32()
+    }
+}
+
+/// Zooms by `factor` anchored at viewport point `(px, py)`, keeping the content point beneath it fixed.
+pub fn panzoom_zoom_at(c: PanZoomCfg, g: PanZoomGeo, v: PanZoomView, px: f32, py: f32, factor: f32) -> PanZoomView {
+    if !(factor > 0.0f32) || !std.f32.is_finite(factor) || !(v.scale > 0.0f32) || !std.f32.is_finite(v.scale) {
+        return v
+    }
+    let s = v.scale.to_f64()
+    let s2 = std.f64.clamp(s * factor.to_f64(), c.min.to_f64(), c.max.to_f64())
+    let k = s2 / s
+    let ax = px.to_f64() - g.ox.to_f64() - g.wx.to_f64()
+    let ay = py.to_f64() - g.oy.to_f64() - g.wy.to_f64()
+    let out = PanZoomView {
+        scale: s2.to_f32()
+        x: (ax - k * (ax - v.x.to_f64())).to_f32()
+        y: (ay - k * (ay - v.y.to_f64())).to_f32()
+    }
+    panzoom_constrain(c, g, out)
+}
+
+pub fn panzoom_pan_by(c: PanZoomCfg, g: PanZoomGeo, v: PanZoomView, dx: f32, dy: f32) -> PanZoomView {
+    panzoom_constrain(c, g, PanZoomView { scale: v.scale, x: v.x + dx, y: v.y + dy })
+}
+
+pub fn panzoom_fit(c: PanZoomCfg, g: PanZoomGeo, v: PanZoomView) -> PanZoomView {
+    panzoom_constrain(c, g, PanZoomView { scale: std.f32.clamp(v.scale, c.min, c.max), x: v.x, y: v.y })
+}
+
+pub fn panzoom_fit_scale(c: PanZoomCfg, g: PanZoomGeo) -> Option<f32> {
+    if c.fit == .None {
+        return .None
+    }
+    let r = if c.has_bounds { c.bounds } else { [0.0f32, 0.0f32, g.cw, g.ch] }
+    let aw = g.vw.to_f64() - 2.0f64 * c.fit_padding.to_f64()
+    let ah = g.vh.to_f64() - 2.0f64 * c.fit_padding.to_f64()
+    if !(r[2] > 0.0f32) || !(r[3] > 0.0f32) || !(aw > 0.0f64) || !(ah > 0.0f64) {
+        return .None
+    }
+    let sx = aw / r[2].to_f64()
+    let sy = ah / r[3].to_f64()
+    let s = match c.fit {
+        .Contain => std.f64.min(sx, sy)
+        .Cover => std.f64.max(sx, sy)
+        .Width => sx
+        .Height => sy
+        .None => return .None
+    }
+    .Some(std.f64.min(s, c.fit_max.to_f64()).to_f32())
+}
+
+pub fn panzoom_fit_view(c: PanZoomCfg, g: PanZoomGeo) -> Option<PanZoomView> {
+    let .Some(fs) = panzoom_fit_scale(c, g) else { return .None }
+    let s = std.f32.clamp(fs, c.min, c.max).to_f64()
+    let r = if c.has_bounds { c.bounds } else { [0.0f32, 0.0f32, g.cw, g.ch] }
+    let pad = c.fit_padding.to_f64()
+    let size_x = s * r[2].to_f64()
+    let avail_x = g.vw.to_f64() - 2.0f64 * pad
+    let low_x = if c.fit == .Contain || c.fit == .Cover || size_x <= avail_x {
+        pz_aligned_low(c.align_x, g.vw.to_f64(), size_x, pad)
+    } else {
+        pad
+    }
+    let tx = (low_x - g.ox.to_f64() - g.wx.to_f64() - s * (r[0].to_f64() - g.wx.to_f64())).to_f32()
+    let size_y = s * r[3].to_f64()
+    let avail_y = g.vh.to_f64() - 2.0f64 * pad
+    let low_y = if c.fit == .Contain || c.fit == .Cover || size_y <= avail_y {
+        pz_aligned_low(c.align_y, g.vh.to_f64(), size_y, pad)
+    } else {
+        pad
+    }
+    let ty = (low_y - g.oy.to_f64() - g.wy.to_f64() - s * (r[1].to_f64() - g.wy.to_f64())).to_f32()
+    .Some(panzoom_constrain(c, g, PanZoomView { scale: s.to_f32(), x: tx, y: ty }))
+}
+
+pub fn panzoom_home_view(c: PanZoomCfg, g: PanZoomGeo) -> PanZoomView {
+    panzoom_fit_view(c, g) ?? panzoom_fit(c, g, c.home)
+}
+
+pub fn panzoom_wheel_factor(dy: f32, inverted: bool) -> f32 {
+    let rate = zrowui_abi.INPUT_PAN_ZOOM_WHEEL_RATE_MICRO.to_f64() / 1e6f64
+    let d = std.f32.clamp(dy, -PANZOOM_WHEEL_ZOOM_CLAMP, PANZOOM_WHEEL_ZOOM_CLAMP).to_f64()
+    std.f64.exp((if inverted { rate } else { -rate }) * d).to_f32()
+}
+
+pub fn panzoom_magnify_factor(magnification: f32) -> f32 {
+    std.f32.max(1.0f32 + magnification, PANZOOM_MAGNIFY_FLOOR)
+}
+
+pub fn panzoom_key_factor() -> f32 {
+    zrowui_abi.INPUT_PAN_ZOOM_KEY_FACTOR_MILLI.to_f32() / 1000.0f32
+}
+
+// ---- Echo table, pending reports, follow state -----------------------------------------------------
+
+@derive(Copy)
+pub struct PanZoomEchoEntry {
+    pub echo: Echo
+    pub viewport: zrowui_core_wire.Handle
+}
+
+pub struct PanZoomEchoes {
+    pub list: Vec<PanZoomEchoEntry>
+}
+
+pub fn PanZoomEchoes.new() -> PanZoomEchoes {
+    PanZoomEchoes { list: [] }
+}
+
+fn pz_handle_eq(a: zrowui_core_wire.Handle, b: zrowui_core_wire.Handle) -> bool {
+    a.index == b.index && a.generation == b.generation
+}
+
+pub fn PanZoomEchoes.find_index(s: PanZoomEchoes, target: zrowui_core_wire.Handle) -> Option<u64> {
+    for i in 0u64..s.list.len() {
+        if pz_handle_eq(s.list[i].echo.target, target) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn PanZoomEchoes.entry_for(
+    mut s: PanZoomEchoes,
+    target: zrowui_core_wire.Handle,
+    ids: [u32; 2],
+    viewport: zrowui_core_wire.Handle,
+) -> u64 {
+    if s.find_index(target) is .Some(i) {
+        s.list[i].viewport = viewport
+        return i
+    }
+    let e = Echo.new()
+    e.bind(target, ids)
+    let idx = s.list.len()
+    s.list.push(PanZoomEchoEntry { echo: e, viewport: viewport })
+    idx
+}
+
+pub fn PanZoomEchoes.begin_txn(mut s: PanZoomEchoes, stamp: u32) {
+    if stamp == 0u32 || s.list.len() == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < s.list.len() {
+        let ent = s.list[i]
+        ent.echo.begin_txn(stamp)
+        if !ent.echo.pending() {
+            let last = s.list.len() - 1u64
+            if i != last {
+                let moved = s.list.pop() catch { NotFound => break }
+                s.list[i] = moved
+            } else {
+                let _ = s.list.pop() catch { NotFound => break }
+            }
+        } else {
+            s.list[i] = ent
+            i += 1u64
+        }
+    }
+}
+
+pub fn PanZoomEchoes.drops(s: PanZoomEchoes, node: zrowui_core_wire.Handle, id: u32) -> bool {
+    for i in 0u64..s.list.len() {
+        if s.list[i].echo.drops(node, id) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn PanZoomEchoes.told(mut s: PanZoomEchoes, viewport: zrowui_core_wire.Handle, seq: u64) {
+    for i in 0u64..s.list.len() {
+        if pz_handle_eq(s.list[i].viewport, viewport) {
+            s.list[i].echo.told(seq)
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PanZoomPending {
+    pub viewport: zrowui_core_wire.Handle
+    pub reason: u32
+}
+
+@derive(Copy, Show)
+pub struct PanZoomFollow {
+    pub viewport: zrowui_core_wire.Handle
+    pub following: bool
+    pub has_fitted: bool
+    pub fitted: PanZoomView
+    pub seen_request: u32
+}
+
+pub struct PanZoomState {
+    pub echoes: PanZoomEchoes
+    pub pending: Vec<PanZoomPending>
+    pub follows: Vec<PanZoomFollow>
+    pub scan: bool
+}
+
+pub fn PanZoomState.new() -> PanZoomState {
+    PanZoomState { echoes: PanZoomEchoes.new(), pending: [], follows: [], scan: false }
+}
+
+pub fn PanZoomState.is_following(s: PanZoomState, viewport: zrowui_core_wire.Handle) -> bool {
+    for i in 0u64..s.follows.len() {
+        if pz_handle_eq(s.follows[i].viewport, viewport) {
+            return s.follows[i].following
+        }
+    }
+    false
+}
+
+pub fn PanZoomState.end_follow(mut s: PanZoomState, viewport: zrowui_core_wire.Handle) {
+    for i in 0u64..s.follows.len() {
+        if pz_handle_eq(s.follows[i].viewport, viewport) {
+            s.follows[i].following = false
+            return
+        }
+    }
+}
+
+pub fn PanZoomState.mark_pending(mut s: PanZoomState, viewport: zrowui_core_wire.Handle, reason: u32) {
+    for i in 0u64..s.pending.len() {
+        if pz_handle_eq(s.pending[i].viewport, viewport) {
+            s.pending[i].reason = reason
+            return
+        }
+    }
+    s.pending.push(PanZoomPending { viewport: viewport, reason: reason })
+}
+
+pub fn PanZoomState.clear_pending(mut s: PanZoomState, viewport: zrowui_core_wire.Handle) {
+    let i: u64 = 0u64
+    while i < s.pending.len() {
+        if pz_handle_eq(s.pending[i].viewport, viewport) {
+            let last = s.pending.len() - 1u64
+            if i != last {
+                let moved = s.pending.pop() catch { NotFound => break }
+                s.pending[i] = moved
+            } else {
+                let _ = s.pending.pop() catch { NotFound => break }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}

@@ -1,0 +1,504 @@
+namespace zrowui_pack
+
+// Runtime N-component update store (pure Blood, zero CLI deps — directly importable by desktop apps).
+// Handles verified resolution (SHA-256 + protocol_ver + exec bit + bundled fallback), atomic staging/activation,
+// and channel manifest diffing with restart policies.
+
+@derive(Copy, Eq, Show)
+pub enum RestartPolicy {
+    OnIdle
+    Immediate
+    UiSeamless
+}
+
+pub fn restart_policy_parse(s: str) -> RestartPolicy fails { PackError } {
+    if s == "on-idle" { .OnIdle }
+    else if s == "immediate" { .Immediate }
+    else if s == "ui-seamless" { .UiSeamless }
+    else { fail pack_err(.Validation, "unknown restart policy: $s") }
+}
+
+pub fn restart_policy_str(p: RestartPolicy) -> str {
+    match p {
+        .OnIdle => "on-idle"
+        .Immediate => "immediate"
+        .UiSeamless => "ui-seamless"
+    }
+}
+
+@derive(Eq, Show)
+pub struct ComponentDeltaRef {
+    pub from_build: u64
+    pub url: str
+    pub sha256: str
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct ComponentManifestEntry {
+    pub id: str
+    pub version: str
+    pub build: u64
+    pub sha256: str
+    pub binary_sha256: str
+    pub size: u64
+    pub protocol_ver: u32
+    pub restart: str
+    pub full_url: str
+    pub deltas: Vec<ComponentDeltaRef>
+}
+
+@derive(Eq, Show)
+pub struct ActiveComponentRecord {
+    pub id: str
+    pub version: str
+    pub build: u64
+    pub binary_name: str
+    pub binary_sha256: str
+    pub protocol_ver: u32
+    pub restart: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResolveSource {
+    Bundled
+    Installed
+}
+
+@derive(Eq, Show)
+pub struct ResolvedComponent {
+    pub path: str
+    pub build: u64
+    pub source: ResolveSource
+    pub fallback_reason: str
+}
+
+@derive(Eq, Show)
+pub struct ComponentDiffItem {
+    pub id: str
+    pub from_build: u64
+    pub to_build: u64
+    pub restart: RestartPolicy
+    pub entry: ComponentManifestEntry
+}
+
+pub struct ComponentStore {
+    pub data_root: str
+}
+
+pub fn component_store_new(data_root: str) -> ComponentStore {
+    ComponentStore { data_root: data_root.clone() }
+}
+
+pub fn component_dir(data_root: str, component_id: str) -> str {
+    std.path.join(std.path.join(data_root, "components"), component_id)
+}
+
+pub fn component_active_json_path(data_root: str, component_id: str) -> str {
+    std.path.join(component_dir(data_root, component_id), "active.json")
+}
+
+pub fn component_binary_path(data_root: str, component_id: str, build_num: u64, binary_name: str) -> str {
+    std.path.join(std.path.join(component_dir(data_root, component_id), "$build_num"), binary_name)
+}
+
+fn validate_component_segment(s: str, label: str) fails { PackError } {
+    if s.len() == 0u64 || s.contains("/") || s.contains("..") || s == "." {
+        fail pack_err(.Validation, "invalid $label: $s")
+    }
+}
+
+pub fn encode_active_record_json(rec: ActiveComponentRecord) -> str {
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("id", rec.id)
+    w.field_str("version", rec.version)
+    w.field_u64("build", rec.build)
+    w.field_str("binary_name", rec.binary_name)
+    w.field_str("binary_sha256", rec.binary_sha256)
+    w.field_u64("protocol_ver", rec.protocol_ver.to_u64())
+    w.field_str("restart", rec.restart)
+    w.end_object()
+    w.finish()
+}
+
+pub fn parse_active_record_json(text: str) -> ActiveComponentRecord fails { PackError } {
+    let raw = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(raw.view_of())
+    let kind = c.kind() catch { e => { fail pack_err(.Validation, "malformed active.json: ${e.format()}") } }
+    if kind != .Object { fail pack_err(.Validation, "active.json root must be an object") }
+
+    let id = c.str_or("id", "") catch { e => { fail pack_err(.Validation, "active.json id: ${e.format()}") } }
+    let version = c.str_or("version", "") catch { e => { fail pack_err(.Validation, "active.json version: ${e.format()}") } }
+    let build = c.u64_or("build", 0u64) catch { e => { fail pack_err(.Validation, "active.json build: ${e.format()}") } }
+    let binary_name = c.str_or("binary_name", "") catch { e => { fail pack_err(.Validation, "active.json binary_name: ${e.format()}") } }
+    let binary_sha256 = c.str_or("binary_sha256", "") catch { e => { fail pack_err(.Validation, "active.json binary_sha256: ${e.format()}") } }
+    let protocol_ver = (c.u64_or("protocol_ver", 0u64) catch { e => { fail pack_err(.Validation, "active.json protocol_ver: ${e.format()}") } }).to_u32()
+    let restart = c.str_or("restart", "on-idle") catch { e => { fail pack_err(.Validation, "active.json restart: ${e.format()}") } }
+
+    validate_component_segment(id, "component id")?
+    validate_component_segment(binary_name, "binary_name")?
+    if build == 0u64 { fail pack_err(.Validation, "active.json build must be > 0") }
+    if binary_sha256.len() != 64u64 { fail pack_err(.Validation, "active.json binary_sha256 must be 64 hex chars") }
+    let _ = restart_policy_parse(restart)?
+
+    ActiveComponentRecord {
+        id: id
+        version: version
+        build: build
+        binary_name: binary_name
+        binary_sha256: binary_sha256
+        protocol_ver: protocol_ver
+        restart: restart
+    }
+}
+
+/// Resolves the winning binary path for `component_id`.
+/// Returns the downloaded component update ONLY if:
+///   1. `<data_root>/components/<id>/active.json` exists and parses cleanly,
+///   2. `active.build > bundled_build`,
+///   3. `active.protocol_ver == supported_protocol_ver`,
+///   4. `<data_root>/components/<id>/<build>/<binary_name>` exists, is a regular executable file,
+///      and its SHA-256 matches `active.binary_sha256`.
+/// Otherwise falls back cleanly to `bundled_path` with a descriptive `fallback_reason`.
+fn make_bundled_fallback(bundled_path: str, bundled_build: u64, reason: str) -> ResolvedComponent {
+    ResolvedComponent {
+        path: bundled_path.clone()
+        build: bundled_build
+        source: .Bundled
+        fallback_reason: reason.clone()
+    }
+}
+
+fn is_executable_file(path: str, mode: u16) -> bool {
+    if std.os.target() is .Windows {
+        let lower = std.text.ascii_lower_str(path)
+        return std.text.ends_with(lower, ".exe")
+    }
+    (mode & 0o111u16) != 0u16
+}
+
+pub fn resolve_component(
+    data_root: str,
+    component_id: str,
+    bundled_path: str,
+    bundled_build: u64,
+    supported_protocol_ver: u32,
+) -> ResolvedComponent needs { std.sys.Fs } {
+    let _ = validate_component_segment(component_id, "component_id") catch {
+        e => { return make_bundled_fallback(bundled_path, bundled_build, e.message) }
+    }
+    let active_path = component_active_json_path(data_root, component_id)
+    let has_active = std.sys.Fs.exists(active_path) catch { _ => false }
+    if !has_active {
+        return make_bundled_fallback(bundled_path, bundled_build, "no active component update")
+    }
+    let active_text = std.sys.Fs.read_text(active_path) catch {
+        _ => { return make_bundled_fallback(bundled_path, bundled_build, "failed reading active.json") }
+    }
+    let rec = parse_active_record_json(active_text) catch {
+        e => { return make_bundled_fallback(bundled_path, bundled_build, e.message) }
+    }
+    if rec.id != component_id {
+        return make_bundled_fallback(bundled_path, bundled_build, "active.json id mismatch (${rec.id} != $component_id)")
+    }
+    if rec.build <= bundled_build {
+        return make_bundled_fallback(bundled_path, bundled_build, "bundled build ($bundled_build) is current or newer than installed (${rec.build})")
+    }
+    if rec.protocol_ver != supported_protocol_ver {
+        return make_bundled_fallback(bundled_path, bundled_build, "protocol_ver mismatch (installed=${rec.protocol_ver}, supported=$supported_protocol_ver)")
+    }
+    let bin_path = component_binary_path(data_root, component_id, rec.build, rec.binary_name)
+    let st = std.sys.Fs.lstat(bin_path) catch {
+        _ => { return make_bundled_fallback(bundled_path, bundled_build, "installed component binary missing at $bin_path") }
+    }
+    if st.kind != .File {
+        return make_bundled_fallback(bundled_path, bundled_build, "installed component path is not a regular file: $bin_path")
+    }
+    if !is_executable_file(bin_path, st.mode) {
+        return make_bundled_fallback(bundled_path, bundled_build, "installed component binary is not executable: $bin_path")
+    }
+    let actual_sha = sha256_file_hex(bin_path) catch {
+        _ => { return make_bundled_fallback(bundled_path, bundled_build, "failed hashing installed component binary") }
+    }
+    if actual_sha != rec.binary_sha256 {
+        return make_bundled_fallback(bundled_path, bundled_build, "sha256 mismatch (expected ${rec.binary_sha256}, got $actual_sha)")
+    }
+    ResolvedComponent {
+        path: bin_path
+        build: rec.build
+        source: .Installed
+        fallback_reason: ""
+    }
+}
+
+pub fn ComponentStore.resolve(
+    store: ComponentStore,
+    component_id: str,
+    bundled_path: str,
+    bundled_build: u64,
+    supported_protocol_ver: u32,
+) -> ResolvedComponent needs { std.sys.Fs } {
+    resolve_component(store.data_root, component_id, bundled_path, bundled_build, supported_protocol_ver)
+}
+
+/// Maximum components and per-component deltas parsed from a channel manifest.
+pub const CHANNEL_MAX_COMPONENTS: u64 = 128u64
+pub const CHANNEL_MAX_DELTAS: u64 = 32u64
+
+/// Verifies a standalone component binary's macOS code signature against `running` (refuses ad-hoc unless opted in).
+pub fn verify_component_codesign(bin_path: str, running: SignedAs, allow_adhoc: bool) needs { std.sys.Process } fails { PackError } {
+    if !allow_adhoc && running.is_adhoc {
+        fail pack_err(.Signing, "refusing ad-hoc component verification without explicit dev/test opt-in")
+    }
+    let _ = run_cmd_checked("/usr/bin/codesign", ["--verify", "--strict", bin_path.clone()], "")?
+    let out = run_cmd_checked("/usr/bin/codesign", ["-dvv", bin_path.clone()], "")?
+    let is_adhoc = false
+    let team = ""
+    let authority = ""
+    for line in out.stderr.split("\n") {
+        if line.starts_with("TeamIdentifier=") && line != "TeamIdentifier=not set" { team = line[15u64..line.len()].clone() }
+        if line.starts_with("Signature=adhoc") { is_adhoc = true }
+        if line.starts_with("Authority=") && authority.is_empty() { authority = line[10u64..line.len()].clone() }
+    }
+    if !allow_adhoc && is_adhoc {
+        fail pack_err(.Signing, "refusing ad-hoc signed component binary: $bin_path")
+    }
+    if team != running.team || authority != running.authority || is_adhoc != running.is_adhoc {
+        fail pack_err(.Signing, "component signature mismatch for $bin_path")
+    }
+    if !running.team.is_empty() {
+        let rule = "-R=anchor apple generic and certificate leaf[subject.OU] = \"${codesign_req_escape(running.team)}\""
+        let _ = run_cmd_checked("/usr/bin/codesign", ["--verify", "--strict", rule, bin_path.clone()], "")?
+    } else if !running.is_adhoc {
+        if running.authority.is_empty() {
+            fail pack_err(.Signing, "component signing identity is missing certificate authority CN")
+        }
+        let rule = "-R=certificate leaf[subject.CN] = \"${codesign_req_escape(running.authority)}\""
+        let _ = run_cmd_checked("/usr/bin/codesign", ["--verify", "--strict", rule, bin_path.clone()], "")?
+    }
+}
+
+/// Cross-platform Ed25519/minisign-verified component staging before writing bytes to disk.
+pub fn stage_component_install_signed(
+    data_root: str,
+    component_id: str,
+    build_num: u64,
+    binary_name: str,
+    binary_bytes: [u8],
+    expected_sha256: str,
+    trusted_key_b64: str,
+    minisig_text: str,
+) -> str needs { std.sys.Fs } fails { PackError } {
+    zrowui_update.verify_detached_minisign(
+        trusted_key_b64,
+        binary_bytes,
+        minisig_text,
+        .Some("zrowui-component:$component_id:$build_num"),
+    ) catch {
+        e => { fail pack_err(.Signing, "component $component_id signature verification failed: $e") }
+    }
+    stage_component_install(data_root, component_id, build_num, binary_name, binary_bytes, expected_sha256)?
+}
+
+/// Atomically stages and installs a verified component binary into `<data_root>/components/<id>/<build>/<binary_name>`.
+pub fn stage_component_install(
+    data_root: str,
+    component_id: str,
+    build_num: u64,
+    binary_name: str,
+    binary_bytes: [u8],
+    expected_sha256: str,
+) -> str needs { std.sys.Fs } fails { PackError } {
+    validate_component_segment(component_id, "component_id")?
+    validate_component_segment(binary_name, "binary_name")?
+    if build_num == 0u64 {
+        fail pack_err(.Validation, "build_num must be > 0")
+    }
+    let actual_sha = sha256_bytes_hex(binary_bytes)
+    if expected_sha256.len() != 64u64 || actual_sha != expected_sha256 {
+        fail pack_err(.Validation, "component $component_id sha256 mismatch (expected $expected_sha256, got $actual_sha)")
+    }
+
+    let c_dir = component_dir(data_root, component_id)
+    std.sys.Fs.make_dir_all(c_dir) catch { e => { fail io_err("mkdir $c_dir", e) } }
+
+    let stage_dir = std.path.join(c_dir, ".stage-$build_num")
+    let final_dir = std.path.join(c_dir, "$build_num")
+    let old_dir = std.path.join(c_dir, ".old-$build_num")
+
+    let stage_ex = std.sys.Fs.exists(stage_dir) catch { _ => false }
+    if stage_ex {
+        std.sys.Fs.remove_tree(stage_dir) catch { e => { fail io_err("remove $stage_dir", e) } }
+    }
+    std.sys.Fs.make_dir_all(stage_dir) catch { e => { fail io_err("mkdir $stage_dir", e) } }
+
+    let stage_bin = std.path.join(stage_dir, binary_name)
+    write_file_mode(stage_bin, binary_bytes, 0o755u32)?
+
+    let had_final = std.sys.Fs.exists(final_dir) catch { _ => false }
+    let old_ex = std.sys.Fs.exists(old_dir) catch { _ => false }
+    if old_ex {
+        std.sys.Fs.remove_tree(old_dir) catch { e => { fail io_err("remove $old_dir", e) } }
+    }
+    if had_final {
+        std.sys.Fs.rename(final_dir, old_dir) catch { e => { fail io_err("move aside $final_dir", e) } }
+    }
+    let ok = try {
+        std.sys.Fs.rename(stage_dir, final_dir)?
+        true
+    } catch {
+        e => {
+            if had_final {
+                std.sys.Fs.rename(old_dir, final_dir) catch { _ => {} }
+            }
+            std.sys.Fs.remove_tree(stage_dir) catch { _ => {} }
+            fail io_err("atomic install $final_dir", e)
+        }
+    }
+    if ok && had_final {
+        std.sys.Fs.remove_tree(old_dir) catch { _ => {} }
+    }
+
+    std.path.join(final_dir, binary_name)
+}
+
+/// Atomically activates a previously staged component by verifying its binary on disk and writing `active.json`.
+pub fn activate_component(data_root: str, rec: ActiveComponentRecord) needs { std.sys.Fs } fails { PackError } {
+    validate_component_segment(rec.id, "component id")?
+    validate_component_segment(rec.binary_name, "binary_name")?
+    let _ = restart_policy_parse(rec.restart)?
+    if rec.build == 0u64 {
+        fail pack_err(.Validation, "cannot activate build 0 for ${rec.id}")
+    }
+    let bin_path = component_binary_path(data_root, rec.id, rec.build, rec.binary_name)
+    let st = std.sys.Fs.lstat(bin_path) catch { e => { fail io_err("stat staged binary $bin_path", e) } }
+    if st.kind != .File || !is_executable_file(bin_path, st.mode) {
+        fail pack_err(.Validation, "staged component binary is not an executable regular file: $bin_path")
+    }
+    let actual_sha = sha256_file_hex(bin_path)?
+    if actual_sha != rec.binary_sha256 {
+        fail pack_err(.Validation, "staged component binary sha256 mismatch (expected ${rec.binary_sha256}, got $actual_sha)")
+    }
+    let active_path = component_active_json_path(data_root, rec.id)
+    let json = encode_active_record_json(rec)
+    std.sys.Fs.write_atomic(active_path, std.bytes.of_str(json).view_of()) catch {
+        e => { fail io_err("write_atomic $active_path", e) }
+    }
+}
+
+/// Parses the `"components": { "<id>": { ... } }` section of a unified channel `latest.json` (strictly requires `https://`).
+pub fn parse_channel_components(pointer_json: str) -> Vec<ComponentManifestEntry> fails { PackError } {
+    parse_channel_components_with(pointer_json, false)?
+}
+
+/// Like `parse_channel_components`, optionally permitting strict loopback `http://` URLs for local dev/test feeds.
+pub fn parse_channel_components_with(pointer_json: str, allow_loopback_http: bool) -> Vec<ComponentManifestEntry> fails { PackError } {
+    let raw = std.bytes.of_str(pointer_json)
+    let root = std.json.Cursor.new(raw.view_of())
+    let kind = root.kind() catch { e => { fail pack_err(.Validation, "invalid channel JSON: ${e.format()}") } }
+    if kind != .Object { fail pack_err(.Validation, "channel JSON root must be an object") }
+    let comp_opt = root.opt_field("components") catch { e => { fail pack_err(.Validation, "channel components: ${e.format()}") } }
+    let .Some(comp_obj) = comp_opt else { return [] }
+    let ck = comp_obj.kind() catch { e => { fail pack_err(.Validation, "channel components: ${e.format()}") } }
+    if ck != .Object { fail pack_err(.Validation, "channel components must be an object") }
+
+    let out: Vec<ComponentManifestEntry> = []
+    let cur = comp_obj
+    loop {
+        let next = cur.next_field() catch { e => { fail pack_err(.Validation, "channel components: ${e.format()}") } }
+        let .Some(f) = next else { break }
+        let id = f.key_str() catch { e => { fail pack_err(.Validation, "channel components key: ${e.format()}") } }
+        validate_component_segment(id, "component id")?
+        if out.len() >= CHANNEL_MAX_COMPONENTS {
+            fail pack_err(.Validation, "channel components exceeds maximum count of $CHANNEL_MAX_COMPONENTS")
+        }
+        let v = f.value
+        let version = v.str_or("version", "") catch { e => { fail pack_err(.Validation, "component $id version: ${e.format()}") } }
+        let build = v.u64_or("build", 0u64) catch { e => { fail pack_err(.Validation, "component $id build: ${e.format()}") } }
+        let sha256 = v.str_or("sha256", "") catch { e => { fail pack_err(.Validation, "component $id sha256: ${e.format()}") } }
+        let binary_sha256 = v.str_or("binary_sha256", sha256) catch { e => { fail pack_err(.Validation, "component $id binary_sha256: ${e.format()}") } }
+        let size = v.u64_or("size", 0u64) catch { e => { fail pack_err(.Validation, "component $id size: ${e.format()}") } }
+        let protocol_ver = (v.u64_or("protocol_ver", 1u64) catch { e => { fail pack_err(.Validation, "component $id protocol_ver: ${e.format()}") } }).to_u32()
+        let restart = v.str_or("restart", "on-idle") catch { e => { fail pack_err(.Validation, "component $id restart: ${e.format()}") } }
+        let full_url = v.str_or("full_url", "") catch { e => { fail pack_err(.Validation, "component $id full_url: ${e.format()}") } }
+        require_feed_url_if_set(full_url, "component $id full_url", allow_loopback_http)?
+
+        let deltas: Vec<ComponentDeltaRef> = []
+        let d_opt = v.opt_field("deltas") catch { e => { fail pack_err(.Validation, "component $id deltas: ${e.format()}") } }
+        if d_opt is .Some(d_arr) {
+            let dcur = d_arr
+            loop {
+                let dn = dcur.next_elem() catch { e => { fail pack_err(.Validation, "component $id deltas[]: ${e.format()}") } }
+                let .Some(de) = dn else { break }
+                if deltas.len() >= CHANNEL_MAX_DELTAS {
+                    fail pack_err(.Validation, "component $id deltas exceeds maximum count of $CHANNEL_MAX_DELTAS")
+                }
+                let fb = de.u64_or("from_build", 0u64) catch { e => { fail pack_err(.Validation, "delta from_build: ${e.format()}") } }
+                let durl = de.str_or("url", "") catch { e => { fail pack_err(.Validation, "delta url: ${e.format()}") } }
+                require_feed_url_if_set(durl, "component $id delta url", allow_loopback_http)?
+                let dsha = de.str_or("sha256", "") catch { e => { fail pack_err(.Validation, "delta sha256: ${e.format()}") } }
+                let dsz = de.u64_or("size", 0u64) catch { e => { fail pack_err(.Validation, "delta size: ${e.format()}") } }
+                deltas.push(ComponentDeltaRef { from_build: fb, url: durl, sha256: dsha, size: dsz })
+            }
+        }
+
+        out.push(ComponentManifestEntry {
+            id: id
+            version: version
+            build: build
+            sha256: sha256
+            binary_sha256: binary_sha256
+            size: size
+            protocol_ver: protocol_ver
+            restart: restart
+            full_url: full_url
+            deltas: move deltas
+        })
+    }
+    out
+}
+
+/// Computes which components changed between `current` and `remote`, carrying each component's `RestartPolicy`.
+pub fn diff_channel_components(
+    current: [ComponentManifestEntry],
+    remote: [ComponentManifestEntry],
+) -> Vec<ComponentDiffItem> fails { PackError } {
+    let out: Vec<ComponentDiffItem> = []
+    for i in 0u64..remote.len() {
+        let r = remote[i]
+        let policy = restart_policy_parse(r.restart)?
+        let found: Option<u64> = .None
+        for j in 0u64..current.len() {
+            if current[j].id == r.id {
+                found = .Some(j)
+                break
+            }
+        }
+        match found {
+            .None => {
+                out.push(ComponentDiffItem {
+                    id: r.id.clone()
+                    from_build: 0u64
+                    to_build: r.build
+                    restart: policy
+                    entry: r.clone()
+                })
+            }
+            .Some(idx) => {
+                let c = current[idx]
+                // Strict anti-downgrade: only strictly newer build numbers qualify as updates.
+                if r.build > c.build {
+                    out.push(ComponentDiffItem {
+                        id: r.id.clone()
+                        from_build: c.build
+                        to_build: r.build
+                        restart: policy
+                        entry: r.clone()
+                    })
+                }
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,381 @@
+namespace zrowui_ui
+
+@derive(Copy, Eq, Show)
+enum AuditMsg {
+    Click,
+    Dismiss,
+    Changed,
+    Key,
+}
+
+test "audit-security: TEXT_MODE_SECURE password never leaks plaintext via AX or semantics" {
+    provide { Headless, UiRuntimeC, zrowui_platform_macos.MacosC, zrowui_platform_windows.Win32C, std.sys.Host } {
+        let host = UiRuntimeC.macos_host_create()
+        defer UiRuntimeC.macos_host_destroy(host)
+        let sess = AppSession.new<AuditMsg>(AppConfig.default_with("ax-sec", 320u32, 160u32))?
+        defer sess.close()
+
+        let secret = "S3cr3t!Passw0rd"
+        let v = col<AuditMsg>(Style.new().size(320.0f32, 160.0f32), [
+            text_field<AuditMsg>("pw", secret, "Password", Style.new().size(220.0f32, 34.0f32)).with_secure(true),
+            text_field<AuditMsg>("pub", "public-note", "Note", Style.new().size(220.0f32, 34.0f32)),
+        ])
+        sess.mount(move v)
+        sess.layout_only_hb()?
+
+        // Verify semantics block on the secure field never stores plaintext.
+        for i in 0u64..sess.engine.sem_blocks.len() {
+            assert !sess.engine.sem_blocks[i].value.contains(secret)
+        }
+
+        // Verify sync_ax to C shim never exposes plaintext.
+        sess.sync_ax(host, 0u64)
+        let none: [u8; 0] = []
+        let n = UiRuntimeC.macos_host_test_call(host, 9u32, 0u32, 0u32, 0.0f32, 0.0f32, none)
+        assert n >= 2i32
+        let dump = native_text(host)
+        assert !dump.contains(secret)
+        assert dump.contains("public-note")
+
+        // Verify packed AX snapshot masks/omits password and tags AXSecureTextField.
+        sess.reconciler.extras.ax.active = false
+        let .Some(pack) = sess.ax_pack() else { assert false; return }
+        let raw_ax = std.text.from_utf8_lossy(pack.packed.view_of())
+        assert !raw_ax.contains(secret)
+        assert raw_ax.contains("AXSecureTextField")
+        assert raw_ax.contains("public-note")
+    }
+}
+
+test "audit-safety: zui_drop_perform rejects 32-bit overflowing item length without hanging" {
+    provide { UiRuntimeC } {
+        let host = UiRuntimeC.macos_host_create()
+        defer UiRuntimeC.macos_host_destroy(host)
+        UiRuntimeC.macos_host_take_drops(host, 1u32)
+        // Malformed item header: kind = 1 (file), length = 0xFFFFFFF8u (would wrap `at += 8 + head[1]` back to 0!).
+        let bad: [u8; 16] = [
+            1u8, 0u8, 0u8, 0u8,
+            0xF8u8, 0xFFu8, 0xFFu8, 0xFFu8,
+            0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8,
+        ]
+        let rc = UiRuntimeC.macos_host_test_call(host, 4u32, 1u32, 1u32, 10.0f32, 10.0f32, bad)
+        assert rc == 0i32
+    }
+}
+
+struct ModalToggleState {
+    open: bool
+    dismisses: u32
+}
+
+fn modal_toggle_view(s: ModalToggleState) -> View<AuditMsg> {
+    col<AuditMsg>(Style.new().size(300.0f32, 200.0f32), [
+        button<AuditMsg>("Open", Style.new().size(80.0f32, 32.0f32), .Click).with_id("open-btn"),
+        modal<AuditMsg>(
+            s.open,
+            Style.new().background_color(rgba(0u8, 0u8, 0u8, 128u8)),
+            Style.new().size(180.0f32, 100.0f32).background_color(rgb(30u8, 30u8, 36u8)),
+            [button<AuditMsg>("Inside", Style.new().size(80.0f32, 30.0f32), .Click).with_id("in-btn")],
+        ).on_dismiss(.Dismiss).with_key("dlg"),
+    ])
+}
+
+test "audit-bug: hidden modal(false).on_dismiss does not hijack top_layer, Escape, Back, or slot-reuse focus restore" {
+    provide { Headless, std.sys.Host } {
+        let sess = AppSession.new<AuditMsg>(AppConfig.default_with("modal-hidden", 300u32, 200u32))?
+        defer sess.close()
+
+        let st = ModalToggleState { open: false, dismisses: 0u32 }
+        sess.mount(modal_toggle_view(st))
+        sess.layout_only_hb()?
+
+        // Closed modal must NOT be top_layer, must NOT claim Back, must NOT report active modal layer.
+        assert top_layer<AuditMsg>(sess.reconciler, sess.engine) == zrowui_core_wire.NONE_INDEX
+        assert !sess.takes_back()
+        assert !sess.has_active_modal_layer()
+
+        // Focus opener button, then toggle modal false -> true (reusing the same slot!).
+        assert sess.run(.Focus { id: "open-btn" })
+        let opener_h = sess.engine.live_focus(sess.win)
+        assert opener_h.is_some()
+
+        st.open = true
+        sess.mount(modal_toggle_view(st))
+        sess.layout_only_hb()?
+        assert top_layer<AuditMsg>(sess.reconciler, sess.engine) != zrowui_core_wire.NONE_INDEX
+        assert sess.takes_back()
+        assert sess.has_active_modal_layer()
+
+        // Move focus inside modal, then close modal (true -> false) — focus restores to opener!
+        assert sess.run(.Focus { id: "in-btn" })
+        st.open = false
+        sess.mount(modal_toggle_view(st))
+        sess.layout_only_hb()?
+        assert top_layer<AuditMsg>(sess.reconciler, sess.engine) == zrowui_core_wire.NONE_INDEX
+        assert !sess.takes_back()
+        assert sess.engine.live_focus(sess.win) == opener_h
+    }
+}
+
+test "audit-bug: View.below with visual Style props filters safely instead of trapping" {
+    provide { Headless, std.sys.Host } {
+        let sess = AppSession.new<AuditMsg>(AppConfig.default_with("resp-safe", 300u32, 200u32))?
+        defer sess.close()
+        // Passing visual props (color, background_color, font_size) alongside layout props (height) must NOT trap.
+        let v = col<AuditMsg>(Style.new().size(300.0f32, 200.0f32), [
+            box_view<AuditMsg>(Style.new().height(40.0f32), [])
+                .with_id("box")
+                .below(350.0f32, Style.new().height(18.0f32).background_color(rgb(255u8, 0u8, 0u8)).font_size(12.0f32)),
+        ])
+        sess.mount(move v)
+        sess.layout_only_hb()?
+        let .Some(b) = sess.box_of_test_id("box") else { assert false; return }
+        assert b[3] == 18.0f32
+    }
+}
+
+test "audit-bug: Style.merge preserves StateOverride fields and transforms; Theme buttons have visible focus rings and char-based min width" {
+    let base = Style.new()
+        .hover_bg(rgb(10u8, 20u8, 30u8))
+        .translate(5.0f32, 10.0f32)
+        .rotate(15.0f32)
+    let over = Style.new()
+        .hover(StateOverride.empty().border(rgb(200u8, 200u8, 200u8)))
+        .scale(1.05f32)
+    let merged = Style.merge(base, over)
+    assert !merged.rare.is_empty()
+    assert merged.rare[0].states.hover.background == .Some(rgb(10u8, 20u8, 30u8))
+    assert merged.rare[0].states.hover.border_color == .Some(rgb(200u8, 200u8, 200u8))
+    assert merged.rare[0].translate == .Some(Vec2 { x: 5.0f32, y: 10.0f32 })
+    assert merged.rare[0].rotate == .Some(15.0f32)
+    assert merged.rare[0].scale == .Some(Vec2 { x: 1.05f32, y: 1.05f32 })
+
+    let th = Theme.dark()
+    for button in [primary_button<AuditMsg>(th, "Save", .Click), secondary_button<AuditMsg>(th, "Cancel", .Click),
+                   danger_button<AuditMsg>(th, "Delete", .Click), ghost_button<AuditMsg>(th, "More", .Click)] {
+        let base = button.nodes[0].style.clone()
+        let focused = resolve_visual_style(base.clone(), false, false, true, false)
+        let base_bw: Option<f32> = if base.rare.is_empty() { .None } else { base.rare[0].border_width }
+        let foc_bw: Option<f32> = if focused.rare.is_empty() { .None } else { focused.rare[0].border_width }
+        assert foc_bw == base_bw
+        if base_bw.is_some() {
+            assert !focused.rare.is_empty() && focused.rare[0].border_color == .Some(th.border_focus) && focused.rare[0].outline.is_none()
+        } else {
+            assert !focused.rare.is_empty()
+            let .Some(ring) = focused.rare[0].outline else { assert false; return }
+            assert ring.color == th.border_focus && ring.width == 2.0f32
+        }
+    }
+
+    // 9 Cyrillic letters (18 UTF-8 bytes) should match 9 ASCII chars ("SaveFile!"), not inflate 2x!
+    assert button_min_width("Сохранить", 64.0f32) == button_min_width("SaveFile!", 64.0f32)
+}
+
+priv fn make_anc_view(below: bool) -> View<AuditMsg> {
+    let at = if below { AnchoredPlacement.below() } else { AnchoredPlacement.above() }
+    col<AuditMsg>(Style.new().size(300.0f32, 200.0f32), [
+        box_view<AuditMsg>(Style.new().size(40.0f32, 20.0f32), []).with_id("anchor-t"),
+        box_view<AuditMsg>(Style.new().size(40.0f32, 20.0f32), [])
+            .with_id("pop")
+            .anchored_to("anchor-t", at),
+    ])
+}
+
+test "audit-perf-bug: reconciler tracks anchors in words, avoids sticky dirty, counts duplicate keys, avoids top:: collision, and bumps shape_serial on hover hit change" {
+    provide { Headless, std.sys.Host } {
+        let sess = AppSession.new<AuditMsg>(AppConfig.default_with("rec-audit", 300u32, 200u32))?
+        defer sess.close()
+
+        // 1. Two anonymous `.on_top()` overlays get distinct keys and both stay mounted.
+        let v_top = col<AuditMsg>(Style.new().size(300.0f32, 200.0f32), [
+            box_view<AuditMsg>(Style.new().size(20.0f32, 20.0f32), []).on_top(),
+            box_view<AuditMsg>(Style.new().size(20.0f32, 20.0f32), []).on_top(),
+        ])
+        sess.mount(move v_top)
+        assert sess.reconciler.stats.duplicate_keys == 0u64
+
+        // 2. Duplicate sibling keys are counted in stats.duplicate_keys.
+        let v_dup = col<AuditMsg>(Style.new().size(300.0f32, 200.0f32), [
+            box_view<AuditMsg>(Style.new().size(10.0f32, 10.0f32), []).with_key("dup"),
+            box_view<AuditMsg>(Style.new().size(10.0f32, 10.0f32), []).with_key("dup"),
+        ])
+        sess.mount(move v_dup)
+        assert sess.reconciler.stats.duplicate_keys == 1u64
+
+        // 3. Anchored overlay does not emit sticky style_patches on identical remounts, and switching side clears old margin word.
+        sess.mount(make_anc_view(true))
+        sess.mount(make_anc_view(true))
+        assert sess.reconciler.stats.style_patches == 0u64
+        sess.mount(make_anc_view(false))
+        let .Some(pop_slot) = sess.reconciler.find_slot_by_test_id("pop") else { assert false; return }
+        let pop_words = sess.reconciler.nodes[pop_slot.to_u64()].words.view_of()
+        let h_top = 0u64
+        let h_bot = 0u64
+        assert find_word(pop_words, zrowui_core_tree.PROP_MARGIN_TOP, mut h_top).is_none()
+        assert find_word(pop_words, zrowui_core_tree.PROP_MARGIN_BOTTOM, mut h_bot).is_some()
+
+        // 4. sync_interaction_styles bumps tree.shape_serial when hover alters a hit-test property (scale/opacity).
+        let v_hov = col<AuditMsg>(Style.new().size(300.0f32, 200.0f32), [
+            box_view<AuditMsg>(Style.new().size(80.0f32, 40.0f32).opacity(1.0f32), [])
+                .with_id("hov-box")
+                .when(.Hovered, Style.new().opacity(0.5f32).scale(1.1f32)),
+        ])
+        sess.mount(move v_hov)
+        sess.layout_only_hb()?
+        let serial_before = sess.engine.ctx.tree.shape_serial
+        let _ = sess.hover_test_id("hov-box")
+        assert sess.engine.ctx.tree.shape_serial > serial_before
+    }
+}
+
+test "audit-dx: Mod chord maps to primary modifier, UiEvent.empty is None, auto_handle preserves keys, ViewJsonDoc preserves style" {
+    let mod_k = Chord.parse("Mod+K")
+    assert mod_k.mods == desktop_primary_modifier()
+    assert mod_k.key == "K"
+    assert UiEvent.empty().kind == .None
+    assert !auto_handle(UiEvent.of(.KeyDown))
+    assert !auto_handle(UiEvent.of(.KeyUp))
+    assert auto_handle(UiEvent.of(.Click))
+    assert auto_handle(UiEvent.of(.Input))
+
+    // ViewJsonDoc preserves flex_dir == .None, col_gap, border, opacity, flex_grow, align_items.
+    let orig = box_view<AuditMsg>(
+        Style.new()
+            .padding_tblr(2.0f32, 4.0f32, 6.0f32, 8.0f32)
+            .row_gap(5.0f32)
+            .col_gap(9.0f32)
+            .border(2.0f32, rgb(100u8, 120u8, 140u8))
+            .opacity(0.75f32)
+            .flex_grow(2.0f32)
+            .align_items(.Center),
+        [],
+    )
+    let encoded = view_json_encode<AuditMsg>("test", orig)
+    let decoded = view_json_decode<AuditMsg>(encoded) catch { _ => { assert false; return } }
+    let s = decoded.nodes[0].style.clone()
+    assert s.get_flex_dir().is_none()
+    assert s.get_col_gap() == .Some(9.0f32) && s.get_row_gap() == .Some(5.0f32)
+    assert s.get_opacity() == .Some(0.75f32) && s.get_flex_grow() == .Some(2.0f32)
+    assert s.get_align_items() == .Some(.Center)
+    assert !s.rare.is_empty() && s.rare[0].padding == .Some(Edges.tblr(2.0f32, 4.0f32, 6.0f32, 8.0f32))
+}
+
+priv fn build_pinned_list(mut s: VirtualListState) -> View<AuditMsg> {
+    virtual_list_kept<AuditMsg>(
+        "vl",
+        Style.new().size(300.0f32, 120.0f32),
+        mut s,
+        |i| "row-$i",
+        |_i| 1u64,
+        |_i, k| box_view<AuditMsg>(Style.new().height(30.0f32), []).with_key(k),
+    )
+}
+
+test "audit-virtual: virtual_list_kept rebuilds pinned rows on in-flow <-> offscreen transitions and VirtualGridState syncs variable rows" {
+    provide { Headless, std.sys.Host } {
+        let sess = AppSession.new<AuditMsg>(AppConfig.default_with("vlist-audit", 300u32, 120u32))?
+        defer sess.close()
+
+        let st = VirtualListState.fixed(40u64, 30.0f32)
+        st.viewport = 120.0f32
+        st.pin_index(0u64)
+
+        // Frame 1: row-0 is in-flow ([0..6)).
+        sess.mount(build_pinned_list(mut st))
+        assert !st.mounted_pinned.contains("row-0")
+
+        // Frame 2: scroll far down so row-0 becomes offscreen pinned -> must NOT emit kept() in-flow; must mount as Position.Absolute!
+        st.scroll_offset = 600.0f64
+        let v2 = build_pinned_list(mut st)
+        assert st.mounted_pinned.contains("row-0")
+        let found_pinned_abs = false
+        for i in 0u64..v2.nodes.len() {
+            if v2.nodes[i].key == "row-0" {
+                assert !v2.nodes[i].keep
+                assert v2.nodes[i].style.get_position() == .Some(.Absolute)
+                found_pinned_abs = true
+            }
+        }
+        assert found_pinned_abs
+        sess.mount(move v2)
+
+        // Frame 3: scroll back to top so row-0 returns in-flow -> must rebuild without Position.Absolute!
+        st.scroll_offset = 0.0f64
+        let v3 = build_pinned_list(mut st)
+        assert !st.mounted_pinned.contains("row-0")
+        let found_inflow = false
+        for i in 0u64..v3.nodes.len() {
+            if v3.nodes[i].key == "row-0" {
+                assert !v3.nodes[i].keep
+                assert v3.nodes[i].style.get_position().is_none()
+                found_inflow = true
+            }
+        }
+        assert found_inflow
+
+        // Persistent VirtualGridState preserves variable row heights across virtual_grid_sync.
+        let gs = VirtualGridState.variable(12u64, 2u32, 40.0f32, 4.0f32, 4.0f32)
+        gs.viewport = 120.0f32
+        let gv = virtual_grid_view<AuditMsg>("vg", Style.new().size(300.0f32, 120.0f32), gs) { idx =>
+            box_view<AuditMsg>(Style.new().size(140.0f32, if idx < 2u64 { 72.0f32 } else { 40.0f32 }), [])
+        }
+        sess.mount(move gv)
+        sess.layout_only_hb()?
+        let changed = sess.virtual_grid_sync(mut gs, "vg")
+        assert changed
+        assert gs.grid.row_axis.size_of(0u64) == 72.0f32
+    }
+}
+
+test "audit-virtual: pre-layout seeded last_range.viewport renders frame 1 rows until layout measures viewport" {
+    let st = VirtualListState.variable(3u64, 40.0f32)
+    st.last_range.viewport = 600.0f32
+    let v = virtual_list_of<AuditMsg>("vl-seed", Style.new().flex_grow(1.0f32), st, |i| "s-$i") { i, _k =>
+        box_view<AuditMsg>(Style.new().height(40.0f32), []).with_test_id("seed-row-$i")
+    }
+    let found = false
+    for i in 0u64..v.nodes.len() {
+        if v.nodes[i].props.test_id == "seed-row-0" { found = true }
+    }
+    assert found
+    let vk = virtual_list_kept<AuditMsg>("vl-seed-k", Style.new().flex_grow(1.0f32), mut st, |i| "k-$i", |_i| 1u64) { i, _k =>
+        box_view<AuditMsg>(Style.new().height(40.0f32), []).with_test_id("seed-k-$i")
+    }
+    let found_k = false
+    for i in 0u64..vk.nodes.len() {
+        if vk.nodes[i].props.test_id == "seed-k-0" { found_k = true }
+    }
+    assert found_k
+}
+
+test "focus_border keeps an intrinsic button and its neighbour still and shows the ring only for keyboard focus" {
+    provide { Headless, std.sys.Host } {
+        let t = UiDriver.new<AuditMsg>(AppSession.new<AuditMsg>(AppConfig.default_with("focus", 160u32, 60u32))?)
+        defer t.close()
+        let chip = Style.new().padding(4.0f32).focus_border(rgb(255u8, 0u8, 0u8))
+        let cell = Style.new().size(40.0f32, 20.0f32)
+        t.sess.mount(row<AuditMsg>(Style.new().padding(10.0f32).align_items(.Start).background_color(rgb(0u8, 0u8, 0u8)), [
+            box_view<AuditMsg>(chip, [box_view<AuditMsg>(cell, [])]).with_test_id("chip").on_click(.Click),
+            box_view<AuditMsg>(cell, []).with_test_id("next").on_click(.Click),
+        ]))
+        t.frame()?
+        let before = t.box_of("chip")
+        let next = t.box_of("next")
+        t.click("chip")?
+        t.frame()?
+        assert t.focused_id() == "chip" && t.sess.pixel_at(9u32, 20u32).r == 0u8
+        assert t.box_of("chip") == before && t.box_of("next") == next
+        t.key("Tab")
+        t.frame()?
+        assert t.focused_id() == "next"
+        t.key("Shift+Tab")
+        t.frame()?
+        assert t.focused_id() == "chip" && t.sess.pixel_at(9u32, 20u32).r > 200u8
+        assert t.box_of("chip") == before && t.box_of("next") == next
+        t.key("Tab")
+        t.frame()?
+        assert t.sess.pixel_at(9u32, 20u32).r == 0u8
+        assert t.box_of("chip") == before && t.box_of("next") == next
+    }
+}

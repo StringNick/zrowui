@@ -1,0 +1,498 @@
+// Non-recursive read-only D4/D5 tree measurement and verification over a borrowed directory fd
+// (ports platform/posix/update_tree_walk.zig; reuses zrowui_update.{tree_digest, tree_exec_from_mode, path_check_*}).
+namespace zrowui_platform_posix
+
+pub const TREE_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64 * 1024u64
+pub const TREE_MAX_FILE_BYTES: u64 = 4u64 * 1024u64 * 1024u64 * 1024u64
+pub const TREE_MAX_ENTRIES: u64 = 65536u64
+pub const TREE_MAX_PATH_BYTES: u64 = 1024u64
+pub const TREE_MAX_TOTAL_PATH_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+pub enum WalkError {
+    OutOfMemory,
+    TreeTooLarge,
+    FileTooLarge,
+    TooManyEntries,
+    PathBytesTooLarge,
+    TooLong,
+    InvalidRoot,
+    UnsupportedObject,
+    HardLink,
+    FileSystem,
+    Changed,
+    UnpackedSizeMismatch,
+    TreeHashMismatch,
+    Malformed,
+}
+
+@derive(Copy, Eq, Show)
+pub enum WalkCleanupOp {
+    Close,
+    CloseDir,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WalkCleanupFailure {
+    pub op: WalkCleanupOp
+    pub sys_errno: i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct WalkReport {
+    pub cleanup_failures: u64
+    pub has_first: bool
+    pub first: WalkCleanupFailure
+}
+
+pub fn WalkReport.empty() -> WalkReport {
+    WalkReport {
+        cleanup_failures: 0u64,
+        has_first: false,
+        first: WalkCleanupFailure { op: .Close, sys_errno: 0i32 },
+    }
+}
+
+fn WalkReport.note(mut r: WalkReport, rc: i32, op: WalkCleanupOp) -> bool needs { PosixBridgeC } {
+    if rc == 0i32 {
+        return true
+    }
+    r.cleanup_failures += 1u64
+    if !r.has_first {
+        r.has_first = true
+        r.first = WalkCleanupFailure { op: op, sys_errno: PosixBridgeC.errno() }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub struct TreeMeasurement {
+    pub tree_sha256: [u8; 32]
+    pub unpacked_size: u64
+}
+
+pub struct TreeSnapshotItem {
+    pub entry: zrowui_update.TreeEntry
+    pub identity: PosixStat
+}
+
+pub struct TreeSnapshot {
+    pub items: Vec<TreeSnapshotItem>
+    pub entries: Vec<zrowui_update.TreeEntry>
+    pub root_identity: PosixStat
+    pub measurement: TreeMeasurement
+}
+
+fn walk_hash_file(
+    parent_fd: i32,
+    name: str,
+    before: PosixStat,
+    mut report: WalkReport,
+) -> (bool, u64, [u8; 32]) needs { PosixBridgeC } fails { WalkError } {
+    if before.nlink != 1u32 {
+        fail .HardLink
+    }
+    let exec = zrowui_update.tree_exec_from_mode(.File, before.mode & 0o7777u32) catch {
+        _ => fail .Malformed,
+    }
+    if before.size < 0i64 || before.size.to_u64() > TREE_MAX_FILE_BYTES {
+        fail .FileTooLarge
+    }
+    let size = before.size.to_u64()
+    let nb = std.bytes.of_str(name)
+    let fd = PosixBridgeC.openat_ro_file(parent_fd, nb.view_of(), 1i32, 1i32)
+    if fd < 0i32 {
+        fail .FileSystem
+    }
+    let closed = false
+    let res: Result<[u8; 32], WalkError> = try {
+        let opened_st = match fstat(fd) {
+            .Some(s) => s,
+            .None => fail .FileSystem,
+        }
+        if !stat_same(before, opened_st) {
+            fail .Changed
+        }
+        let _nb = PosixBridgeC.clear_nonblock(fd)
+        let hasher = std.crypto.Sha256.new()
+        let buf: [u8; 65536] = [0u8; 65536]
+        let rem = size
+        while rem > 0u64 {
+            let want = if rem < 65536u64 { rem } else { 65536u64 }
+            let n = PosixBridgeC.read(fd, mut buf[0u64..want])
+            if n < 0i64 {
+                if PosixBridgeC.is_eintr(PosixBridgeC.errno()) != 0i32 {
+                    continue
+                }
+                fail .FileSystem
+            }
+            if n == 0i64 {
+                fail .Changed
+            }
+            hasher.update(buf[0u64..n.to_u64()])
+            rem -= n.to_u64()
+        }
+        let extra: i64 = 0i64
+        loop {
+            extra = PosixBridgeC.read(fd, mut buf[0u64..1u64])
+            if extra < 0i64 && PosixBridgeC.is_eintr(PosixBridgeC.errno()) != 0i32 {
+                continue
+            }
+            break
+        }
+        if extra < 0i64 {
+            fail .FileSystem
+        }
+        if extra != 0i64 {
+            fail .Changed
+        }
+        let after_fd = match fstat(fd) {
+            .Some(s) => s,
+            .None => fail .FileSystem,
+        }
+        let after_at = match fstatat(parent_fd, name, true) {
+            .Some(s) => s,
+            .None => fail .FileSystem,
+        }
+        if !stat_same(before, after_fd) || !stat_same(before, after_at) {
+            fail .Changed
+        }
+        .Ok(hasher.finish())
+    } catch {
+        e => .Err(e),
+    }
+    closed = true
+    if !report.note(PosixBridgeC.close(fd), .Close) {
+        fail .FileSystem
+    }
+    let _c = closed
+    match res {
+        .Ok(digest) => (exec, size, digest),
+        .Err(e) => fail e,
+    }
+}
+
+fn walk_list_names(dir_fd: i32, prefix: str, mut report: WalkReport) -> Vec<str> needs { PosixBridgeC } fails { WalkError } {
+    let dup = PosixBridgeC.dup_readable_dir(dir_fd)
+    if dup < 0i32 {
+        fail .FileSystem
+    }
+    let dh = PosixBridgeC.dir_open(dup)
+    if dh == 0u64 {
+        let _ok = report.note(PosixBridgeC.close(dup), .Close)
+        fail .FileSystem
+    }
+    let out: Vec<str> = Vec.new()
+    let name_buf: [u8; 1024] = [0u8; 1024]
+    let fail_err: Option<WalkError> = .None
+    loop {
+        let nlen: u64 = 0u64
+        let dtype: u32 = 0u32
+        let rc = PosixBridgeC.dir_next(dh, mut name_buf[0u64..1024u64], mut nlen, mut dtype)
+        if rc == 0i32 {
+            break
+        }
+        if rc < 0i32 {
+            fail_err = .Some(.FileSystem)
+            break
+        }
+        if nlen == 0u64 || nlen > 1024u64 {
+            fail_err = .Some(.FileSystem)
+            break
+        }
+        let s = std.text.from_utf8_slice(name_buf[0u64..nlen]) catch {
+            std.Malformed { .. } => {
+                fail_err = .Some(.Malformed)
+                break
+            },
+        }
+        if s == "." || s == ".." {
+            continue
+        }
+        let full = if prefix.len() == 0u64 { s.clone() } else { "$prefix/$s" }
+        if full.len() > TREE_MAX_PATH_BYTES {
+            fail_err = .Some(.TooLong)
+            break
+        }
+        let ok_p = try {
+            zrowui_update.path_check_entry(full)?
+            true
+        } catch {
+            _ => false,
+        }
+        if !ok_p {
+            fail_err = .Some(.Malformed)
+            break
+        }
+        out.push(s)
+    }
+    if !report.note(PosixBridgeC.dir_close(dh), .CloseDir) {
+        fail .FileSystem
+    }
+    match fail_err {
+        .Some(e) => fail e,
+        .None => out,
+    }
+}
+
+struct WalkFrame {
+    dir_fd: i32
+    prefix: str
+    before: PosixStat
+    names: Vec<str>
+    next_idx: u64
+}
+
+/// Non-recursive snapshot walk of `root_fd` (borrowed). Reopens zero ancestors unnecessarily;
+/// keeps an explicit stack of open dir fds bounded by path depth.
+pub fn tree_walk_snapshot(
+    root_fd: i32,
+    size_cap: u64,
+    exact_size: bool,
+    mut report: WalkReport,
+) -> TreeSnapshot needs { PosixBridgeC } fails { WalkError } {
+    if root_fd < 0i32 {
+        fail .InvalidRoot
+    }
+    let root_st = match fstat(root_fd) {
+        .Some(s) => s,
+        .None => fail .InvalidRoot,
+    }
+    if PosixBridgeC.is_dir_mode(root_st.mode) == 0i32 {
+        fail .InvalidRoot
+    }
+    let dot_b = std.bytes.of_str(".")
+    let start_fd = PosixBridgeC.openat_ro_dir(root_fd, dot_b.view_of())
+    if start_fd < 0i32 {
+        fail .FileSystem
+    }
+    let root_names = walk_list_names(start_fd, "", mut report) catch {
+        e => {
+            let _ok = report.note(PosixBridgeC.close(start_fd), .Close)
+            fail e
+        },
+    }
+    let stack: Vec<WalkFrame> = Vec.new()
+    stack.push(WalkFrame { dir_fd: start_fd, prefix: "", before: root_st, names: root_names, next_idx: 0u64 })
+    let items: Vec<TreeSnapshotItem> = Vec.new()
+    let total_size: u64 = 0u64
+    let path_bytes: u64 = 0u64
+    let walk_err: Option<WalkError> = .None
+
+    while stack.len() > 0u64 {
+        let top_i = stack.len() - 1u64
+        if stack[top_i].next_idx >= stack[top_i].names.len() {
+            let fd = stack[top_i].dir_fd
+            let before = stack[top_i].before
+            let after_opt = fstat(fd)
+            let _ok = report.note(PosixBridgeC.close(fd), .Close)
+            let _p = stack.pop() catch { NotFound => WalkFrame { dir_fd: -1i32, prefix: "", before: root_st, names: Vec.new(), next_idx: 0u64 } }
+            match after_opt {
+                .Some(aft) => {
+                    if !stat_same(before, aft) {
+                        walk_err = .Some(.Changed)
+                        break
+                    }
+                },
+                .None => {
+                    walk_err = .Some(.FileSystem)
+                    break
+                },
+            }
+            continue
+        }
+        let ni = stack[top_i].next_idx
+        stack[top_i].next_idx = ni + 1u64
+        let leaf = stack[top_i].names[ni].clone()
+        let cur_fd = stack[top_i].dir_fd
+        let cur_prefix = stack[top_i].prefix.clone()
+        let rel = if cur_prefix.len() == 0u64 { leaf.clone() } else { "$cur_prefix/$leaf" }
+        if items.len() >= TREE_MAX_ENTRIES {
+            walk_err = .Some(.TooManyEntries)
+            break
+        }
+        if path_bytes + rel.len() > TREE_MAX_TOTAL_PATH_BYTES {
+            walk_err = .Some(.PathBytesTooLarge)
+            break
+        }
+        let st_opt = fstatat(cur_fd, leaf, true)
+        let st = match st_opt {
+            .Some(v) => v,
+            .None => {
+                walk_err = .Some(.FileSystem)
+                break
+            },
+        }
+        if PosixBridgeC.is_dir_mode(st.mode) != 0i32 {
+            let lb = std.bytes.of_str(leaf)
+            let child_fd = PosixBridgeC.openat_ro_dir(cur_fd, lb.view_of())
+            if child_fd < 0i32 {
+                walk_err = .Some(.FileSystem)
+                break
+            }
+            let c_st = fstat(child_fd)
+            match c_st {
+                .Some(cs) => {
+                    if !stat_same(st, cs) {
+                        let _ok = report.note(PosixBridgeC.close(child_fd), .Close)
+                        walk_err = .Some(.Changed)
+                        break
+                    }
+                },
+                .None => {
+                    let _ok = report.note(PosixBridgeC.close(child_fd), .Close)
+                    walk_err = .Some(.FileSystem)
+                    break
+                },
+            }
+            let child_names = walk_list_names(child_fd, rel, mut report) catch {
+                e => {
+                    let _ok = report.note(PosixBridgeC.close(child_fd), .Close)
+                    walk_err = .Some(e)
+                    break
+                },
+            }
+            items.push(TreeSnapshotItem {
+                entry: zrowui_update.TreeEntry { path: rel.clone(), body: .Dir },
+                identity: st,
+            })
+            path_bytes += rel.len()
+            stack.push(WalkFrame { dir_fd: child_fd, prefix: rel, before: st, names: child_names, next_idx: 0u64 })
+        } else if PosixBridgeC.is_reg_mode(st.mode) != 0i32 {
+            let (exec, fsz, digest) = walk_hash_file(cur_fd, leaf, st, mut report) catch {
+                e => {
+                    walk_err = .Some(e)
+                    break
+                },
+            }
+            if fsz > TREE_MAX_BYTES || total_size > TREE_MAX_BYTES - fsz {
+                walk_err = .Some(.TreeTooLarge)
+                break
+            }
+            total_size += fsz
+            if total_size > size_cap {
+                walk_err = .Some(if exact_size { WalkError.UnpackedSizeMismatch } else { WalkError.TreeTooLarge })
+                break
+            }
+            items.push(TreeSnapshotItem {
+                entry: zrowui_update.TreeEntry {
+                    path: rel.clone(),
+                    body: .File(zrowui_update.TreeFile { exec: exec, size: fsz, sha256: digest }),
+                },
+                identity: st,
+            })
+            path_bytes += rel.len()
+        } else if PosixBridgeC.is_lnk_mode(st.mode) != 0i32 {
+            let lb = std.bytes.of_str(leaf)
+            let lbuf: [u8; 1025] = [0u8; 1025]
+            let rc = PosixBridgeC.readlinkat(cur_fd, lb.view_of(), mut lbuf[0u64..1025u64])
+            if rc < 0i64 {
+                walk_err = .Some(.FileSystem)
+                break
+            }
+            let n = rc.to_u64()
+            if n > TREE_MAX_PATH_BYTES {
+                walk_err = .Some(.TooLong)
+                break
+            }
+            let tgt = std.text.from_utf8_slice(lbuf[0u64..n]) catch {
+                std.Malformed { .. } => {
+                    walk_err = .Some(.Malformed)
+                    break
+                },
+            }
+            let ok_l = try {
+                zrowui_update.path_check_link_target(tgt)?
+                true
+            } catch {
+                _ => false,
+            }
+            if !ok_l {
+                walk_err = .Some(.Malformed)
+                break
+            }
+            if n > TREE_MAX_BYTES || total_size > TREE_MAX_BYTES - n {
+                walk_err = .Some(.TreeTooLarge)
+                break
+            }
+            total_size += n
+            if total_size > size_cap {
+                walk_err = .Some(if exact_size { WalkError.UnpackedSizeMismatch } else { WalkError.TreeTooLarge })
+                break
+            }
+            items.push(TreeSnapshotItem {
+                entry: zrowui_update.TreeEntry { path: rel.clone(), body: .Symlink(tgt) },
+                identity: st,
+            })
+            path_bytes += rel.len()
+        } else {
+            walk_err = .Some(.UnsupportedObject)
+            break
+        }
+    }
+
+    while stack.len() > 0u64 {
+        let top = stack.len() - 1u64
+        let _ok = report.note(PosixBridgeC.close(stack[top].dir_fd), .Close)
+        let _p = stack.pop() catch { NotFound => WalkFrame { dir_fd: -1i32, prefix: "", before: root_st, names: Vec.new(), next_idx: 0u64 } }
+    }
+    match walk_err {
+        .Some(e) => fail e,
+        .None => {},
+    }
+    let root_after = match fstat(root_fd) {
+        .Some(s) => s,
+        .None => fail .FileSystem,
+    }
+    if !stat_same(root_st, root_after) {
+        fail .Changed
+    }
+    // Sort deterministically by UTF-8 path bytes.
+    items.sort_by { a, b =>
+        let ap = a.entry.path
+        let bp = b.entry.path
+        let lim = if ap.len() < bp.len() { ap.len() } else { bp.len() }
+        for i in 0u64..lim {
+            let ab = ap.byte(i)
+            let bb = bp.byte(i)
+            if ab < bb { return Ordering.Less }
+            if ab > bb { return Ordering.Greater }
+        }
+        if ap.len() < bp.len() { Ordering.Less } else if ap.len() > bp.len() { Ordering.Greater } else { Ordering.Equal }
+    }
+    let entries: Vec<zrowui_update.TreeEntry> = Vec.with_capacity(items.len())
+    for item in items {
+        entries.push(zrowui_update.tree_entry_clone(item.entry))
+    }
+    let digest = zrowui_update.tree_digest(entries.view_of()) catch {
+        _ => fail .Malformed,
+    }
+    TreeSnapshot {
+        items: items,
+        entries: entries,
+        root_identity: root_st,
+        measurement: TreeMeasurement { tree_sha256: digest, unpacked_size: total_size },
+    }
+}
+
+pub fn tree_walk_measure(root_fd: i32, size_cap: u64, mut report: WalkReport) -> TreeMeasurement needs { PosixBridgeC } fails { WalkError } {
+    let snap = tree_walk_snapshot(root_fd, size_cap, false, mut report)?
+    snap.measurement
+}
+
+pub fn tree_walk_verify(
+    root_fd: i32,
+    expected_tree: [u8; 32],
+    expected_size: u64,
+    mut report: WalkReport,
+) needs { PosixBridgeC } fails { WalkError } {
+    let snap = tree_walk_snapshot(root_fd, expected_size, true, mut report)?
+    if snap.measurement.unpacked_size != expected_size {
+        fail .UnpackedSizeMismatch
+    }
+    for i in 0u64..32u64 {
+        if snap.measurement.tree_sha256[i] != expected_tree[i] {
+            fail .TreeHashMismatch
+        }
+    }
+}

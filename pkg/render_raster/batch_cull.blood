@@ -1,0 +1,689 @@
+// Occlusion culling, opaque cores, and nine-patch corner splitting for batch.blood.
+namespace zrowui_render_raster
+
+pub const NO_SCISSOR: Scissor = Scissor { x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 }
+pub const MIN_OCCLUDER_AREA: f32 = 1024.0f32
+const OPAQUE_MIN: i64 = 16384i64
+const CULL_OCCLUDERS: u64 = 8u64
+const PIECE_COST: i64 = 16384i64
+const CURVED_WEIGHT: i64 = 6i64
+
+@inline
+fn visible_of(sc: Scissor, bounds: [f32; 4]) -> Scissor {
+    if sc.empty() { return NO_SCISSOR }
+    let fx0 = std.f32.floor(bounds[0] - 1.0f32)
+    let sx0 = sc.x0.to_f32()
+    let x0 = if fx0 > sx0 { fx0 } else { sx0 }
+    let fx1 = std.f32.ceil(bounds[0] + bounds[2] + 1.0f32)
+    let sx1 = sc.x1.to_f32()
+    let x1 = if fx1 < sx1 { fx1 } else { sx1 }
+    if !(x1 > x0) { return NO_SCISSOR }
+    let fy0 = std.f32.floor(bounds[1] - 1.0f32)
+    let sy0 = sc.y0.to_f32()
+    let y0 = if fy0 > sy0 { fy0 } else { sy0 }
+    let fy1 = std.f32.ceil(bounds[1] + bounds[3] + 1.0f32)
+    let sy1 = sc.y1.to_f32()
+    let y1 = if fy1 < sy1 { fy1 } else { sy1 }
+    if !(y1 > y0) { return NO_SCISSOR }
+    scissor_box(x0.to_i64(), y0.to_i64(), x1.to_i64(), y1.to_i64())
+}
+
+@inline
+fn scissor_contains(a: Scissor, b: Scissor) -> bool {
+    a.x0 <= b.x0 && a.y0 <= b.y0 && a.x1 >= b.x1 && a.y1 >= b.y1
+}
+
+fn shadow_support(op: RenderOp, fx: RenderFx) -> [f32; 4] {
+    let r = if fx.inset { fx.cast } else { op.rect }
+    let g = 2.0f32 * std.f32.max(op.blur, 0.0f32) + 1.0f32
+    [r[0] - g, r[1] - g, r[2] + 2.0f32 * g, r[3] + 2.0f32 * g]
+}
+
+fn glyphs_visible(glyphs: [PlacedGlyph], op: RenderOp, sc: Scissor, shift: [f32; 2]) -> Scissor {
+    let end = op.first.to_u64() + op.count.to_u64()
+    if sc.empty() || op.count == 0u32 || end > glyphs.len() { return NO_SCISSOR }
+    if rect_nonempty(op.rect) {
+        // Producers populate `op.rect` with the tight union of placed glyph rects, and `move_translations`
+        // already adds `shift` into `op.rect` when hoisting glyph translations.
+        return visible_of(sc, op.rect)
+    }
+    let x0 = std.f32.INFINITY
+    let y0 = std.f32.INFINITY
+    let x1 = std.f32.NEG_INFINITY
+    let y1 = std.f32.NEG_INFINITY
+    for gi in op.first.to_u64()..end {
+        let g = glyphs[gi]
+        let gx = g.x.to_f32() + shift[0]
+        let gy = g.y.to_f32() + shift[1]
+        x0 = std.f32.min(x0, gx)
+        y0 = std.f32.min(y0, gy)
+        x1 = std.f32.max(x1, (g.x.to_i64() + g.draw_w().to_i64()).to_f32() + shift[0])
+        y1 = std.f32.max(y1, (g.y.to_i64() + g.draw_h().to_i64()).to_f32() + shift[1])
+    }
+    visible_of(sc, [x0, y0, x1 - x0, y1 - y0])
+}
+
+fn abs_f32_c(v: f32) -> f32 { if v < 0.0f32 { -v } else { v } }
+
+pub fn shadow_core(r: [f32; 4], radii: [f32; 4]) -> Scissor {
+    let corner: f32 = 0.0f32
+    for i in 0u64..4u64 {
+        corner = std.f32.max(corner, abs_f32_c(radii[i]))
+    }
+    if any_negative(radii) {
+        corner *= 1.7f32
+    }
+    let m = corner + 2.0f32
+    scissor_box(
+        snap_out(std.f32.ceil(r[0] + m), 1e9f32)
+        snap_out(std.f32.ceil(r[1] + m), 1e9f32)
+        snap_out(std.f32.floor(r[0] + r[2] - m), 1e9f32)
+        snap_out(std.f32.floor(r[1] + r[3] - m), 1e9f32)
+    )
+}
+
+fn inner_radii_of(inner: [f32; 4], radii: [f32; 4], w: [f32; 4]) -> [f32; 4] {
+    let r = [
+        std.f32.max(abs_f32_c(radii[0]) - std.f32.max(w[0], w[3]), 0.0f32)
+        std.f32.max(abs_f32_c(radii[1]) - std.f32.max(w[0], w[1]), 0.0f32)
+        std.f32.max(abs_f32_c(radii[2]) - std.f32.max(w[2], w[1]), 0.0f32)
+        std.f32.max(abs_f32_c(radii[3]) - std.f32.max(w[2], w[3]), 0.0f32)
+    ]
+    let f = 1.0f32
+    if r[0] + r[1] > inner[2] && r[0] + r[1] > 0.0f32 { f = std.f32.min(f, inner[2] / (r[0] + r[1])) }
+    if r[3] + r[2] > inner[2] && r[3] + r[2] > 0.0f32 { f = std.f32.min(f, inner[2] / (r[3] + r[2])) }
+    if r[0] + r[3] > inner[3] && r[0] + r[3] > 0.0f32 { f = std.f32.min(f, inner[3] / (r[0] + r[3])) }
+    if r[1] + r[2] > inner[3] && r[1] + r[2] > 0.0f32 { f = std.f32.min(f, inner[3] / (r[1] + r[2])) }
+    let neg = any_negative(radii)
+    for i in 0u64..4u64 {
+        let v = std.f32.max(r[i] * f, 0.0f32)
+        r[i] = if neg { -v } else { v }
+    }
+    r
+}
+
+pub fn ring_core(r: [f32; 4], radii: [f32; 4], w: [f32; 4]) -> Scissor {
+    let inner = [r[0] + w[3], r[1] + w[0], r[2] - w[1] - w[3], r[3] - w[0] - w[2]]
+    if !(inner[2] > 0.0f32 && inner[3] > 0.0f32) {
+        return NO_SCISSOR
+    }
+    shadow_core(r, radii).intersect(shadow_core(inner, inner_radii_of(inner, radii, w)))
+}
+
+fn occluder_of(op: RenderOp, fx: RenderFx, cur: ClipLevel, shape_buf: [ClipShape]) -> Scissor {
+    if op.color.a != 255u8 || eff_opacity(op.opacity) != 1.0f32 || fx.paint != .Solid || fx.border_paint || cur.scissor.empty() {
+        return NO_SCISSOR
+    }
+    if !(op.rect[2] * op.rect[3] >= MIN_OCCLUDER_AREA) {
+        return NO_SCISSOR
+    }
+    let core = shadow_core(op.rect, signed_radii(op.radii, op.continuous))
+    let bw = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    if op.border.a != 0u8 {
+        bw = if fx.border_sides[0] > 0.0f32 || fx.border_sides[1] > 0.0f32 || fx.border_sides[2] > 0.0f32 || fx.border_sides[3] > 0.0f32 {
+            fx.border_sides
+        } else {
+            [op.border_w, op.border_w, op.border_w, op.border_w]
+        }
+    }
+    let widest = std.f32.max(std.f32.max(bw[0], bw[1]), std.f32.max(bw[2], bw[3]))
+    if widest > 0.0f32 {
+        let w = snap_out(std.f32.ceil(widest), 1e9f32)
+        core = scissor_box(core.x0 + w, core.y0 + w, core.x1 - w, core.y1 - w)
+    }
+    if !radii_rounded(op.radii) {
+        let sc = cur.scissor
+        let r = op.rect
+        if r[0] <= sc.x0.to_f32() && bw[3] == 0.0f32 { core.x0 = sc.x0 }
+        if r[1] <= sc.y0.to_f32() && bw[0] == 0.0f32 { core.y0 = sc.y0 }
+        if r[0] + r[2] >= sc.x1.to_f32() && bw[1] == 0.0f32 { core.x1 = sc.x1 }
+        if r[1] + r[3] >= sc.y1.to_f32() && bw[2] == 0.0f32 { core.y1 = sc.y1 }
+    }
+    let inner = scissor_box(
+        snap_out(std.f32.ceil(cur.rect[0]), 1e9f32)
+        snap_out(std.f32.ceil(cur.rect[1]), 1e9f32)
+        snap_out(std.f32.floor(cur.rect[0] + cur.rect[2]), 1e9f32)
+        snap_out(std.f32.floor(cur.rect[1] + cur.rect[3]), 1e9f32)
+    )
+    core = core.intersect(cur.scissor).intersect(inner)
+    if cur.rounded && !core.empty() {
+        if cur.shape_start >= cur.shape_len { return NO_SCISSOR }
+        for si in cur.shape_start..cur.shape_len {
+            let sh = shape_buf[si]
+            if !radii_rounded(sh.radii) { continue }
+            let rx0 = sh.rect[0]
+            let ry0 = sh.rect[1]
+            let rx1 = sh.rect[0] + sh.rect[2]
+            let ry1 = sh.rect[1] + sh.rect[3]
+            let k = if sh.continuous { 1.7f32 } else { 1.0f32 }
+            let m0 = if sh.radii[0] > 0.0f32 { k * sh.radii[0] + 2.0f32 } else { 0.0f32 }
+            let m1 = if sh.radii[1] > 0.0f32 { k * sh.radii[1] + 2.0f32 } else { 0.0f32 }
+            let m2 = if sh.radii[2] > 0.0f32 { k * sh.radii[2] + 2.0f32 } else { 0.0f32 }
+            let m3 = if sh.radii[3] > 0.0f32 { k * sh.radii[3] + 2.0f32 } else { 0.0f32 }
+            let cx0 = core.x0.to_f32()
+            let cy0 = core.y0.to_f32()
+            let cx1 = core.x1.to_f32()
+            let cy1 = core.y1.to_f32()
+            let hits = (m0 > 0.0f32 && cx0 < rx0 + m0 && cy0 < ry0 + m0)
+                || (m1 > 0.0f32 && cx1 > rx1 - m1 && cy0 < ry0 + m1)
+                || (m2 > 0.0f32 && cx1 > rx1 - m2 && cy1 > ry1 - m2)
+                || (m3 > 0.0f32 && cx0 < rx0 + m3 && cy1 > ry1 - m3)
+            if !hits { continue }
+            let v_safe = core.intersect(scissor_box(core.x0, snap_out(std.f32.ceil(ry0 + std.f32.max(m0, m1)), 1e9f32), core.x1, snap_out(std.f32.floor(ry1 - std.f32.max(m2, m3)), 1e9f32)))
+            let h_safe = core.intersect(scissor_box(snap_out(std.f32.ceil(rx0 + std.f32.max(m0, m3)), 1e9f32), core.y0, snap_out(std.f32.floor(rx1 - std.f32.max(m1, m2)), 1e9f32), core.y1))
+            core = if v_safe.area() >= h_safe.area() { v_safe } else { h_safe }
+            if core.empty() { return NO_SCISSOR }
+        }
+    }
+    core
+}
+
+fn effect_boundary_at(effects: [RenderEffect], k: u64) -> u64 {
+    let e = effects[k / 2u64]
+    if k % 2u64 == 0u64 { e.first.to_u64() } else { e.end.to_u64() }
+}
+
+/// An op of the list or bar that is drawn apart: it may move without the rest, so it hides nothing.
+@inline
+fn watched(out: BatchFrame, i: u64) -> bool {
+    (i >= out.watch_op_first && i < out.watch_op_end) || (i >= out.watch_bar_op_first && i < out.watch_bar_op_end)
+}
+
+fn plan_cull_backward(effs: [RenderEffect], glyphs: [PlacedGlyph], work_ops: [RenderOp], mut out: BatchFrame) {
+    let n = work_ops.len()
+    let occ: [Scissor; 8] = [NO_SCISSOR; 8]
+    let area: [i64; 8] = [0i64; 8]
+    let count: u64 = 0u64
+    // Bounding union of all active occluders in `occ[0..count]` for O(1) rejection when an op lies outside all occluders.
+    let ux0: i64 = 0i64
+    let uy0: i64 = 0i64
+    let ux1: i64 = 0i64
+    let uy1: i64 = 0i64
+    let ux0_f: f32 = 0.0f32
+    let uy0_f: f32 = 0.0f32
+    let ux1_f: f32 = 0.0f32
+    let uy1_f: f32 = 0.0f32
+    let canvas_occ: [Scissor; 8] = [NO_SCISSOR; 8]
+    let canvas_area: [i64; 8] = [0i64; 8]
+    let canvas_count: u64 = 0u64
+    let canvas_u: [i64; 4] = [0i64; 4]
+    let has_effs = !effs.is_empty()
+    let watch_on = out.watch_op_end > out.watch_op_first
+    let edge = 2u64 * effs.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if has_effs {
+            while edge > 0u64 && effect_boundary_at(effs, edge - 1u64) > i {
+                edge -= 1u64
+                let e = effs[edge / 2u64]
+                if !e.opens_source() || e.first == e.end {
+                    count = 0u64
+                } else if edge % 2u64 == 1u64 {
+                    canvas_occ = occ
+                    canvas_area = area
+                    canvas_count = count
+                    canvas_u = [ux0, uy0, ux1, uy1]
+                    count = 0u64
+                } else {
+                    occ = canvas_occ
+                    area = canvas_area
+                    count = canvas_count
+                    ux0 = canvas_u[0]; uy0 = canvas_u[1]; ux1 = canvas_u[2]; uy1 = canvas_u[3]
+                    ux0_f = ux0.to_f32(); uy0_f = uy0.to_f32(); ux1_f = ux1.to_f32(); uy1_f = uy1.to_f32()
+                }
+            }
+        }
+        let op = work_ops[i]
+        let pi = out.plan[i]
+        if count > 0u64 {
+            if op.kind == .Glyphs {
+                let sc = pi.vis
+                if sc.x1 > sc.x0 && sc.y1 > sc.y0 && op.count != 0u32 && (op.first.to_u64() + op.count.to_u64()) <= glyphs.len() {
+                    let r = op.rect
+                    if r[2] > 0.0f32 && r[3] > 0.0f32 {
+                        // Exact union-box reject before `visible_of`: if `r` extends outside `u` and `sc` also extends outside `u`,
+                        // `visible_of(sc, r)` cannot be contained in `u` (nor in any `occ[oi]`).
+                        let outside = (r[1] < uy0_f && sc.y0 < uy0)
+                            || (r[1] + r[3] > uy1_f && sc.y1 > uy1)
+                            || (r[0] < ux0_f && sc.x0 < ux0)
+                            || (r[0] + r[2] > ux1_f && sc.x1 > ux1)
+                        if !outside {
+                            let vis = visible_of(sc, r)
+                            if vis.x1 > vis.x0 && vis.y1 > vis.y0
+                                && vis.x0 >= ux0 && vis.y0 >= uy0 && vis.x1 <= ux1 && vis.y1 <= uy1
+                            {
+                                for oi in 0u64..count {
+                                    let o = occ[oi]
+                                    if o.x0 <= vis.x0 && o.y0 <= vis.y0 && o.x1 >= vis.x1 && o.y1 >= vis.y1 {
+                                        out.culled[i] = true
+                                        out.culled_ops += 1u32
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let vis = glyphs_visible(glyphs, op, sc, shift_of(out, i))
+                        if vis.x1 > vis.x0 && vis.y1 > vis.y0
+                            && vis.x0 >= ux0 && vis.y0 >= uy0 && vis.x1 <= ux1 && vis.y1 <= uy1
+                        {
+                            for oi in 0u64..count {
+                                let o = occ[oi]
+                                if o.x0 <= vis.x0 && o.y0 <= vis.y0 && o.x1 >= vis.x1 && o.y1 >= vis.y1 {
+                                    out.culled[i] = true
+                                    out.culled_ops += 1u32
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let vis = pi.vis
+                if vis.x1 > vis.x0 && vis.y1 > vis.y0
+                    && vis.x0 >= ux0 && vis.y0 >= uy0 && vis.x1 <= ux1 && vis.y1 <= uy1
+                {
+                    for oi in 0u64..count {
+                        let o = occ[oi]
+                        if o.x0 <= vis.x0 && o.y0 <= vis.y0 && o.x1 >= vis.x1 && o.y1 >= vis.y1 {
+                            out.culled[i] = true
+                            out.culled_ops += 1u32
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if pi.occ.x1 <= pi.occ.x0 || pi.occ.y1 <= pi.occ.y0 || (watch_on && watched(out, i)) { continue }
+        let a = (pi.occ.x1 - pi.occ.x0) * (pi.occ.y1 - pi.occ.y0)
+        if count < CULL_OCCLUDERS {
+            occ[count] = pi.occ
+            area[count] = a
+            if count == 0u64 {
+                ux0 = pi.occ.x0; uy0 = pi.occ.y0; ux1 = pi.occ.x1; uy1 = pi.occ.y1
+            } else {
+                if pi.occ.x0 < ux0 { ux0 = pi.occ.x0 }
+                if pi.occ.y0 < uy0 { uy0 = pi.occ.y0 }
+                if pi.occ.x1 > ux1 { ux1 = pi.occ.x1 }
+                if pi.occ.y1 > uy1 { uy1 = pi.occ.y1 }
+            }
+            ux0_f = ux0.to_f32(); uy0_f = uy0.to_f32(); ux1_f = ux1.to_f32(); uy1_f = uy1.to_f32()
+            count += 1u64
+        } else {
+            let small: u64 = 0u64
+            for k in 1u64..count {
+                if area[k] < area[small] { small = k }
+            }
+            if a > area[small] {
+                occ[small] = pi.occ
+                area[small] = a
+                ux0 = occ[0].x0; uy0 = occ[0].y0; ux1 = occ[0].x1; uy1 = occ[0].y1
+                for k in 1u64..count {
+                    if occ[k].x0 < ux0 { ux0 = occ[k].x0 }
+                    if occ[k].y0 < uy0 { uy0 = occ[k].y0 }
+                    if occ[k].x1 > ux1 { ux1 = occ[k].x1 }
+                    if occ[k].y1 > uy1 { uy1 = occ[k].y1 }
+                }
+                ux0_f = ux0.to_f32(); uy0_f = uy0.to_f32(); ux1_f = ux1.to_f32(); uy1_f = uy1.to_f32()
+            }
+        }
+    }
+}
+
+fn plan_cull_clipped(scene: BatchScene, work_ops: [RenderOp], mut out: BatchFrame, projected: bool) -> bool {
+    let effs = scene.op_list.effects.view_of()
+    let n = work_ops.len()
+    let fxs = scene.op_list.fx.view_of()
+    let glyphs = scene.op_list.glyphs.view_of()
+    let shape_buf: [ClipShape; 256] = [ClipShape { rect: [0.0f32; 4], radii: [0.0f32; 4], continuous: false }; 256]
+    out.scratch_clips.clear()
+    let cur = clip_level_root(scissor_box(0i64, 0i64, scene.w.to_i64(), scene.h.to_i64()))
+    let first_draw = n
+    let last_occ: u64 = 0u64
+    let watch_on = out.watch_op_end > out.watch_op_first
+    for i in 0u64..n {
+        let proj = projected && out.proj[i]
+        let op = work_ops[i]
+        match op.kind {
+            .PushClip => {
+                if out.scratch_clips.len() == MAX_CLIP_DEPTH { return false }
+                out.scratch_clips.push(cur)
+                if !proj { cur = clip_level_push(cur, op, mut shape_buf, true) }
+            }
+            .PopClip => {
+                let prev = out.scratch_clips.pop() catch { NotFound { .. } => return false }
+                cur = prev
+            }
+            .Fill => {
+                if first_draw == n { first_draw = i }
+                if !proj {
+                    let o = occluder_of(op, fx_of(op, fxs), cur, shape_buf)
+                    out.plan[i].occ = o
+                    if !o.empty() && !(watch_on && watched(out, i)) { last_occ = i }
+                }
+            }
+            .Shadow | .Glyphs | .Image => {
+                if first_draw == n { first_draw = i }
+            }
+        }
+    }
+    if last_occ <= first_draw { return true }
+    out.scratch_clips.clear()
+    cur = clip_level_root(scissor_box(0i64, 0i64, scene.w.to_i64(), scene.h.to_i64()))
+    for i in 0u64..n {
+        let proj = projected && out.proj[i]
+        let op = work_ops[i]
+        match op.kind {
+            .PushClip => {
+                out.scratch_clips.push(cur)
+                if !proj { cur = clip_level_push(cur, op, mut shape_buf, true) }
+            }
+            .PopClip => {
+                cur = out.scratch_clips.pop() catch { NotFound { .. } => return false }
+            }
+            .Fill => {
+                if !proj && rect_nonempty(op.rect) { out.plan[i].vis = visible_of(cur.scissor, op.rect) }
+            }
+            .Shadow => {
+                if !proj {
+                    let fx = fx_of(op, fxs)
+                    if rect_nonempty(op.rect) || (fx.inset && rect_nonempty(fx.cast)) {
+                        out.plan[i].vis = visible_of(cur.scissor, shadow_support(op, fx))
+                    }
+                }
+            }
+            .Glyphs => {
+                if !proj { out.plan[i].vis = cur.scissor }
+            }
+            .Image => {
+                if !proj && rect_nonempty(op.rect) { out.plan[i].vis = visible_of(cur.scissor, op.rect) }
+            }
+        }
+    }
+    plan_cull_backward(effs, glyphs, work_ops, mut out)
+    true
+}
+
+pub fn plan_cull(scene: BatchScene, work_ops: [RenderOp], mut out: BatchFrame, projected: bool) -> bool {
+    out.culled_ops = 0u32
+    let effs = scene.op_list.effects.view_of()
+    let last: u32 = 0u32
+    for i in 0u64..effs.len() {
+        let e = effs[i]
+        if e.first < last || e.end < e.first { return false }
+        last = e.end
+    }
+    let n = work_ops.len()
+    if n < 2u64 { return false }
+    if n > out.plan_cap {
+        let cap = ((n + n / 8u64 + 63u64) / 64u64) * 64u64
+        out.plan = Vec.with_capacity(cap)
+        out.culled = Vec.with_capacity(cap)
+        out.plan_cap = cap
+    } else {
+        out.plan.clear()
+        out.culled.clear()
+    }
+    // Single-pass unclipped fast path: avoids zero-initializing the 9 KB `shape_buf` stack array,
+    // writes `out.plan` once without pre-zeroing, and fuses plain occluder + visibility computation.
+    let fxs = scene.op_list.fx.view_of()
+    let glyphs = scene.op_list.glyphs.view_of()
+    let root_sc = scissor_box(0i64, 0i64, scene.w.to_i64(), scene.h.to_i64())
+    let root_nonempty = !root_sc.empty()
+    let root_clip = root_sc.intersect(scissor_box(-1000000i64, -1000000i64, 1000000i64, 1000000i64))
+    let rx0 = root_sc.x0.to_f32()
+    let ry0 = root_sc.y0.to_f32()
+    let rx1 = root_sc.x1.to_f32()
+    let ry1 = root_sc.y1.to_f32()
+    let root_cur = clip_level_root(root_sc)
+    let empty_shapes: [ClipShape; 0] = []
+    let last_occ: u64 = 0u64
+    let watch_on = out.watch_op_end > out.watch_op_first
+    for i in 0u64..n {
+        let op = work_ops[i]
+        let proj = projected && out.proj[i]
+        let info = CullInfo { vis: NO_SCISSOR, occ: NO_SCISSOR }
+        match op.kind {
+            .PushClip => {
+                for j in 0u64..i { out.plan[j] = CullInfo { vis: NO_SCISSOR, occ: NO_SCISSOR } }
+                for _j in i..n {
+                    out.plan.push(CullInfo { vis: NO_SCISSOR, occ: NO_SCISSOR })
+                    out.culled.push(false)
+                }
+                return plan_cull_clipped(scene, work_ops, mut out, projected)
+            }
+            .PopClip => { return false }
+            .Fill => {
+                if !proj {
+                    let r = op.rect
+                    let o = if op.color.a == 255u8 && (op.opacity == 0.0f32 || op.opacity == 1.0f32)
+                        && op.fx == 0u32 && op.border.a == 0u8
+                        && op.radii[0] == 0.0f32 && op.radii[1] == 0.0f32 && op.radii[2] == 0.0f32 && op.radii[3] == 0.0f32
+                    {
+                        if root_nonempty && r[2] * r[3] >= MIN_OCCLUDER_AREA {
+                            let cx0 = if r[0] <= rx0 { root_sc.x0 } else { snap_out(std.f32.ceil(r[0] + 2.0f32), 1e9f32) }
+                            let cy0 = if r[1] <= ry0 { root_sc.y0 } else { snap_out(std.f32.ceil(r[1] + 2.0f32), 1e9f32) }
+                            let cx1 = if r[0] + r[2] >= rx1 { root_sc.x1 } else { snap_out(std.f32.floor(r[0] + r[2] - 2.0f32), 1e9f32) }
+                            let cy1 = if r[1] + r[3] >= ry1 { root_sc.y1 } else { snap_out(std.f32.floor(r[1] + r[3] - 2.0f32), 1e9f32) }
+                            let ix0 = if cx0 > root_clip.x0 { cx0 } else { root_clip.x0 }
+                            let iy0 = if cy0 > root_clip.y0 { cy0 } else { root_clip.y0 }
+                            let ix1 = if cx1 < root_clip.x1 { cx1 } else { root_clip.x1 }
+                            let iy1 = if cy1 < root_clip.y1 { cy1 } else { root_clip.y1 }
+                            scissor_box(ix0, iy0, ix1, iy1)
+                        } else {
+                            NO_SCISSOR
+                        }
+                    } else {
+                        occluder_of(op, fx_of(op, fxs), root_cur, empty_shapes)
+                    }
+                    let v = if r[2] > 0.0f32 && r[3] > 0.0f32 { visible_of(root_sc, r) } else { NO_SCISSOR }
+                    info = CullInfo { vis: v, occ: o }
+                    if o.x1 > o.x0 && o.y1 > o.y0 && !(watch_on && watched(out, i)) { last_occ = i }
+                }
+            }
+            .Shadow => {
+                if !proj {
+                    let fx = fx_of(op, fxs)
+                    if rect_nonempty(op.rect) || (fx.inset && rect_nonempty(fx.cast)) {
+                        info.vis = visible_of(root_sc, shadow_support(op, fx))
+                    }
+                }
+            }
+            .Glyphs => {
+                if !proj { info.vis = root_sc }
+            }
+            .Image => {
+                if !proj && rect_nonempty(op.rect) { info.vis = visible_of(root_sc, op.rect) }
+            }
+        }
+        out.plan.push(info)
+        out.culled.push(false)
+    }
+    // Without clips every op draws: an occluder at 0 has nothing under it.
+    if last_occ == 0u64 { return true }
+    plan_cull_backward(effs, glyphs, work_ops, mut out)
+    true
+}
+
+fn corner_extent_pair(rr: [f32; 4], i: u64, j: u64) -> f32 {
+    CONT_EXTENT * std.f32.max(abs_f32_c(rr[i]), abs_f32_c(rr[j])) + 1.0f32
+}
+
+fn corner_lines(r: [f32; 4], radii: [f32; 4], rx: f32, ry: f32) -> Scissor {
+    scissor_box(
+        snap_out(std.f32.ceil(r[0] + corner_extent_pair(radii, 0u64, 3u64) + rx), 1e9f32)
+        snap_out(std.f32.ceil(r[1] + corner_extent_pair(radii, 0u64, 1u64) + ry), 1e9f32)
+        snap_out(std.f32.floor(r[0] + r[2] - corner_extent_pair(radii, 1u64, 2u64) - rx), 1e9f32)
+        snap_out(std.f32.floor(r[1] + r[3] - corner_extent_pair(radii, 2u64, 3u64) - ry), 1e9f32)
+    )
+}
+
+fn grown_scissor(r: [f32; 4], e: f32) -> Scissor {
+    scissor_box(
+        snap_out(std.f32.floor(r[0] - e), 1e9f32)
+        snap_out(std.f32.floor(r[1] - e), 1e9f32)
+        snap_out(std.f32.ceil(r[0] + r[2] + e), 1e9f32)
+        snap_out(std.f32.ceil(r[1] + r[3] + e), 1e9f32)
+    )
+}
+
+@derive(Copy, Show)
+struct CornerSplit {
+    free: Scissor
+    quad: Scissor
+    weight: i64
+}
+
+fn corners_of(rows: [zrowui_vulkan_gen.Instance]) -> Option<CornerSplit> {
+    let base = rows[0]
+    let is_shadow = base.kind == zrowui_vulkan_gen.KIND_SHADOW.to_f32()
+    let has_ext = (base.clip & zrowui_vulkan_gen.EXT_FLAG) != 0u32
+    if !any_negative(base.radii) && !(is_shadow && has_ext && any_negative(rows[1].radii)) {
+        return .None
+    }
+    if !is_shadow {
+        return .Some(CornerSplit { free: corner_lines(base.rect, base.radii, 0.0f32, 0.0f32), quad: grown_scissor(base.rect, 1.0f32), weight: 1i64 })
+    }
+    let sigma = base.extra
+    let corner = std.f32.max(
+        std.f32.max(abs_f32_c(base.radii[0]), abs_f32_c(base.radii[1]))
+        std.f32.max(abs_f32_c(base.radii[2]), abs_f32_c(base.radii[3]))
+    )
+    let free = corner_lines(base.rect, [corner, corner, corner, corner], 9.0f32 * sigma, 3.0f32 * sigma)
+    if has_ext && rect_nonempty(rows[1].rect) {
+        free = free.intersect(corner_lines(rows[1].rect, rows[1].radii, 0.0f32, 0.0f32))
+    }
+    .Some(CornerSplit { free: free, quad: grown_scissor(base.rect, 3.0f32 * sigma + 1.0f32), weight: CURVED_WEIGHT })
+}
+
+fn worth_splitting(core: Scissor, quad: Scissor) -> bool {
+    let a = core.intersect(quad).area()
+    a >= 4096i64 && 4i64 * a >= quad.area()
+}
+
+fn draw_cut(mut out: BatchFrame, mut run: BatchRun, cur: ClipLevel, shape_buf: [ClipShape], sc: Scissor, opaque_core: bool, unclipped: zrowui_vulkan_gen.Instance, mut rows: [zrowui_vulkan_gen.Instance]) {
+    let o_flag = if opaque_core { zrowui_vulkan_gen.CLASS_OPAQUE } else { 0u32 }
+    rows[0] = with_clip_in(unclipped, cur, shape_buf, sc)
+    let second = if rows.len() > 1u64 { rows[1].radii } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+    let cls = class_of(rows[0], second, cur) | o_flag
+    let .Some(cn) = corners_of(rows) else {
+        batch_emit(mut out, mut run, sc, cls, rows, PicRef { img_ref: 0u32, levels: 0u32 })
+        return
+    }
+    let f = cn.free
+    let reg = sc.intersect(cn.quad)
+    if f.y0 > f.y1 { f.y0 = f.y1 }
+    let top = scissor_box(reg.x0, reg.y0, reg.x1, f.y0).intersect(reg)
+    let mid = scissor_box(reg.x0, f.y0, reg.x1, f.y1).intersect(reg)
+    let bottom = scissor_box(reg.x0, f.y1, reg.x1, reg.y1).intersect(reg)
+    let pieces: [Scissor; 7] = [NO_SCISSOR; 7]
+    let twin: [bool; 7] = [false; 7]
+    let n: u64 = 0u64
+    let saved = mid.area()
+    let between: [Scissor; 2] = [NO_SCISSOR, NO_SCISSOR]
+    let bands = [top, bottom]
+    for bi in 0u64..2u64 {
+        let band = bands[bi]
+        let c = scissor_box(f.x0, band.y0, f.x1, band.y1).intersect(band)
+        let left = scissor_box(band.x0, band.y0, c.x0, band.y1)
+        let right = scissor_box(c.x1, band.y0, band.x1, band.y1)
+        let end_draws = std.num.min(1i64, left.area()) + std.num.min(1i64, right.area())
+        if c.empty() || c.area() * cn.weight <= PIECE_COST * end_draws {
+            if !band.empty() {
+                pieces[n] = band
+                twin[n] = false
+                n += 1u64
+            }
+            continue
+        }
+        if !left.empty() { pieces[n] = left; twin[n] = false; n += 1u64 }
+        if !right.empty() { pieces[n] = right; twin[n] = false; n += 1u64 }
+        between[bi] = c
+        saved += c.area() * cn.weight
+    }
+    if !mid.empty() { pieces[n] = mid; twin[n] = true; n += 1u64 }
+    if !between[0].empty() { pieces[n] = between[0]; twin[n] = true; n += 1u64 }
+    if !between[1].empty() { pieces[n] = between[1]; twin[n] = true; n += 1u64 }
+    if n == 0u64 || saved <= PIECE_COST * (n - 1u64).to_i64() {
+        batch_emit(mut out, mut run, sc, cls, rows, PicRef { img_ref: 0u32, levels: 0u32 })
+        return
+    }
+    let sq_unclipped = unclipped
+    sq_unclipped.radii = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let is_shadow_ext = rows.len() > 1u64 && rows[0].kind == zrowui_vulkan_gen.KIND_SHADOW.to_f32()
+    for pi in 0u64..n {
+        run.has_open = false
+        let s = pieces[pi]
+        if twin[pi] {
+            rows[0] = with_clip_in(sq_unclipped, cur, shape_buf, s)
+            if is_shadow_ext { rows[1].radii = [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+            let tcls = class_of(rows[0], [0.0f32, 0.0f32, 0.0f32, 0.0f32], cur) | o_flag
+            batch_emit(mut out, mut run, s, tcls, rows, PicRef { img_ref: 0u32, levels: 0u32 })
+        } else {
+            rows[0] = with_clip_in(unclipped, cur, shape_buf, s)
+            if is_shadow_ext { rows[1].radii = second }
+            let pcls = class_of(rows[0], second, cur) | o_flag
+            batch_emit(mut out, mut run, s, pcls, rows, PicRef { img_ref: 0u32, levels: 0u32 })
+        }
+    }
+    if is_shadow_ext { rows[1].radii = second }
+    run.has_open = false
+}
+
+fn draw_around(mut out: BatchFrame, mut run: BatchRun, cur: ClipLevel, shape_buf: [ClipShape], whole: Scissor, c: Scissor, unclipped: zrowui_vulkan_gen.Instance, mut rows: [zrowui_vulkan_gen.Instance]) {
+    if whole.empty() { return }
+    let hole = c.intersect(whole)
+    let strips = [
+        scissor_box(whole.x0, whole.y0, whole.x1, hole.y0)
+        scissor_box(whole.x0, hole.y1, whole.x1, whole.y1)
+        scissor_box(whole.x0, hole.y0, hole.x0, hole.y1)
+        scissor_box(hole.x1, hole.y0, whole.x1, hole.y1)
+    ]
+    for si in 0u64..4u64 {
+        let st = strips[si]
+        if st.empty() { continue }
+        run.has_open = false
+        draw_cut(mut out, mut run, cur, shape_buf, st, false, unclipped, mut rows)
+    }
+    run.has_open = false
+}
+
+pub fn draw_rows(mut out: BatchFrame, mut run: BatchRun, cur: ClipLevel, shape_buf: [ClipShape], occ: Scissor, mut rows: [zrowui_vulkan_gen.Instance]) {
+    let unclipped = rows[0]
+    rows[0] = with_clip_in(rows[0], cur, shape_buf, cur.scissor)
+    let base = rows[0]
+    let has_ext = (base.clip & zrowui_vulkan_gen.EXT_FLAG) != 0u32
+    if base.kind == zrowui_vulkan_gen.KIND_FILL.to_f32() && !occ.empty() && !cur.scissor.empty() {
+        let quad = grown_scissor(base.rect, 1.0f32).intersect(cur.scissor)
+        let a = occ.area()
+        if a >= OPAQUE_MIN && 2i64 * a >= quad.area() {
+            draw_cut(mut out, mut run, cur, shape_buf, occ, true, unclipped, mut rows)
+            run.has_open = false
+            draw_around(mut out, mut run, cur, shape_buf, quad, occ, unclipped, mut rows)
+            return
+        }
+    }
+    let has_core = false
+    let core = NO_SCISSOR
+    let quad = NO_SCISSOR
+    if base.kind == zrowui_vulkan_gen.KIND_SHADOW.to_f32() {
+        if has_ext && rows[1].extra == 0.0f32 && rect_nonempty(rows[1].rect) {
+            core = shadow_core(rows[1].rect, rows[1].radii)
+            quad = grown_scissor(base.rect, 3.0f32 * base.extra + 1.0f32).intersect(cur.scissor)
+            has_core = true
+        }
+    } else if base.color[3] == 0.0f32 && base.border != 0u32 && (!has_ext || (rows[1].extra == 0.0f32 && (rows[1].border & 2u32) == 0u32)) {
+        let w = if has_ext { rows[1].rect } else { [base.extra, base.extra, base.extra, base.extra] }
+        if w[0] > 0.0f32 || w[1] > 0.0f32 || w[2] > 0.0f32 || w[3] > 0.0f32 {
+            core = ring_core(base.rect, base.radii, w)
+            quad = grown_scissor(base.rect, 1.0f32).intersect(cur.scissor)
+            has_core = true
+        }
+    }
+    if has_core && !cur.scissor.empty() && worth_splitting(core, quad) {
+        draw_around(mut out, mut run, cur, shape_buf, quad, core, unclipped, mut rows)
+        return
+    }
+    draw_cut(mut out, mut run, cur, shape_buf, cur.scissor, false, unclipped, mut rows)
+}

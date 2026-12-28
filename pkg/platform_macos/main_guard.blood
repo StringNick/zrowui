@@ -1,0 +1,213 @@
+// Keeping the main thread free: a guard that names what holds it (`main_guard.c`), and the call a worker makes when it has an answer.
+//
+// The main thread draws and takes input, so nothing on it may wait: no `Process.run`, no file of unknown size, no network, no lock that a worker
+// holds while it works. The `needs` of a function says which of these it can do. Such work belongs in a `zrowui_lane.Lane`.
+namespace zrowui_platform_macos
+
+/// What a lane wakes this app with: `provide { zrowui_platform_macos.LoopWakeLive } { ... }` around the workers.
+pub layer LoopWakeLive: zrowui_lane.LoopWake needs { LoopWakeC } {
+    fn wake() {
+        if std.os.target() is .MacOs {
+            let _ = LoopWakeC.wake()
+        }
+    }
+}
+
+/// The Trash for a worker: moving a big folder there may take long.
+pub shareable extern service TrashC {
+    @target(os: "macos")
+    fn trash_move(path: [u8], mut out: [u8], mut out_len: u64) -> i32 = "zmb_os_trash_move"
+}
+
+/// As `os_trash_move`, from any thread.
+pub fn trash_move(path: str) -> Result<str, zrowui_core_wire.Status> needs { TrashC } {
+    if std.os.target() is .MacOs {
+        let buf = alloc_zero_bytes(4096u64)
+        let out_len: u64 = 0u64
+        let rc = TrashC.trash_move(std.bytes.of_str(path), mut buf.items.slice_mut(0u64, 4096u64), mut out_len)
+        if rc != 0i32 { return .Err(zos_map_status(rc)) }
+        return .Ok(std.text.from_utf8_lossy(buf[0u64..std.num.min(out_len, 4096u64)]))
+    }
+    .Err(zrowui_core_wire.STATUS_UNAVAILABLE)
+}
+
+/// Wakes the main loop out of `loop_pump_step`, from any thread. Shareable, so a task may have it where it may not have `MacosC`.
+pub shareable extern service LoopWakeC {
+    @target(os: "macos")
+    fn wake() -> i32 = "zmb_loop_wake"
+}
+
+/// Thread-safe Keychain access for background `zrowui_lane` workers.
+pub shareable extern service KeychainMacC {
+    @target(os: "macos")
+    fn keychain_get(service: [u8], account: [u8], mut out: [u8], mut out_len: u64) -> i32 = "zmb_os_keychain_get"
+    @target(os: "macos")
+    fn keychain_set(service: [u8], account: [u8], label: [u8], secret: [u8], accessible: u32) -> i32 = "zmb_os_keychain_set"
+    @target(os: "macos")
+    fn keychain_delete(service: [u8], account: [u8]) -> i32 = "zmb_os_keychain_delete"
+}
+
+priv fn zero_secret_bytes(mut buf: Vec<u8>) {
+    let n = buf.len()
+    if n > 0u64 {
+        let s = buf.items.slice_mut(0u64, n)
+        std.mem.volatile_zero(mut s)
+    }
+}
+
+pub fn keychain_get_bg(service: str, account: str, max_bytes: u64) -> Result<Vec<u8>, zrowui_core_wire.Status> needs { KeychainMacC } {
+    if std.os.target() is .MacOs {
+        let cap = if max_bytes == 0u64 { 65536u64 } else { max_bytes }
+        let buf = alloc_zero_bytes(cap)
+        let out_len: u64 = 0u64
+        let rc = KeychainMacC.keychain_get(
+            std.bytes.of_str(service),
+            std.bytes.of_str(account),
+            mut buf.items.slice_mut(0u64, cap),
+            mut out_len,
+        )
+        if rc != 0i32 {
+            zero_secret_bytes(mut buf)
+            return .Err(zos_map_status(rc))
+        }
+        let n = std.num.min(out_len, cap)
+        let res: Vec<u8> = Vec.with_capacity(n)
+        for i in 0u64..n { res.push(buf[i]) }
+        zero_secret_bytes(mut buf)
+        return .Ok(move res)
+    }
+    .Err(zrowui_core_wire.STATUS_UNAVAILABLE)
+}
+
+pub fn keychain_set_bg(service: str, account: str, label: str, secret: [u8], accessible: u32) -> zrowui_core_wire.Status needs { KeychainMacC } {
+    if std.os.target() is .MacOs {
+        let rc = KeychainMacC.keychain_set(
+            std.bytes.of_str(service),
+            std.bytes.of_str(account),
+            std.bytes.of_str(label),
+            secret,
+            accessible,
+        )
+        return zos_map_status(rc)
+    }
+    zrowui_core_wire.STATUS_UNAVAILABLE
+}
+
+pub fn keychain_delete_bg(service: str, account: str) -> zrowui_core_wire.Status needs { KeychainMacC } {
+    if std.os.target() is .MacOs {
+        let rc = KeychainMacC.keychain_delete(std.bytes.of_str(service), std.bytes.of_str(account))
+        return zos_map_status(rc)
+    }
+    zrowui_core_wire.STATUS_UNAVAILABLE
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct GuardReport {
+    /// Times the main thread was held for longer than the threshold.
+    pub stalls: u32
+    /// The longest turn so far, also when it was shorter than that.
+    pub longest_ms: u32
+}
+
+/// Watches the main thread from another one. When a turn of the loop takes longer than the threshold it notes the stack the main thread has at
+/// that moment, while it is still stuck. One per process, together with `StallWatch`. Meant to stay on in a shipped app: it costs two clock reads a
+/// turn, and its thread sleeps while the app waits for the person.
+pub linear struct MainGuard { priv on: bool, priv taken: u32 }
+
+/// One time the main thread was held.
+@derive(Eq, Show)
+pub struct Stall {
+    pub ms: u32
+    /// The functions it was in, innermost first. Names of code only.
+    pub frames: Vec<str>
+}
+
+/// One line for a log: when, how long, and the functions, innermost first. `zrowui stalls --log <file>` sums such lines up.
+pub fn Stall.line(s: Stall, at_ms: u64) -> str {
+    let at = std.time.format_rfc3339(std.time.Timestamp { ns: at_ms.to_i64() * 1_000_000 })
+    "$at  ${s.ms} ms  ${std.text.join(s.frames[0u64..std.num.min(s.frames.len(), 16u64)].to_vec(), " < ")}"
+}
+
+@derive(Copy, Eq, Show)
+pub enum GuardError {
+    NotMainThread,
+    AlreadyRunning,
+    Failed,
+}
+
+/// On the main thread, after `loop_pump_begin`. Returns the exact reason when the guard cannot start
+/// (including `AlreadyRunning` when `StallWatch` or another `MainGuard` already owns the global slot).
+pub fn MainGuard.try_start(threshold_ms: u32, say: bool) -> Result<MainGuard, GuardError> needs { MacosC } {
+    if std.os.target() is .MacOs {
+        let rc = MacosC.guard_start(threshold_ms, if say { 1u32 } else { 0u32 })
+        return match rc {
+            0i32 => .Ok(MainGuard { on: true, taken: 0u32 }),
+            -1i32 => .Err(.NotMainThread),
+            -2i32 => .Err(.AlreadyRunning),
+            _ => .Err(.Failed),
+        }
+    }
+    .Err(.Failed)
+}
+
+/// On the main thread, after `loop_pump_begin`. `say`: also writes to stderr.
+pub fn MainGuard.start(threshold_ms: u32, say: bool) -> MainGuard needs { MacosC } {
+    match MainGuard.try_start(threshold_ms, say) {
+        .Ok(g) => g,
+        .Err(_) => MainGuard { on: false, taken: 0u32 },
+    }
+}
+
+/// As the environment asks: `ZROWUI_STALL=stderr` turns it on, `ZROWUI_STALL_MS` is the threshold.
+pub fn MainGuard.from_config(cfg: StallConfig) -> MainGuard needs { MacosC } {
+    if cfg.stderr_enabled { MainGuard.start(cfg.threshold_ms, true) } else { MainGuard { on: false, taken: 0u32 } }
+}
+
+pub fn MainGuard.is_on(g: MainGuard) -> bool { g.on }
+
+pub fn MainGuard.report(g: MainGuard) -> GuardReport needs { MacosC } {
+    if !g.on { return GuardReport.default() }
+    if std.os.target() is .MacOs {
+        let stalls: u32 = 0u32
+        let longest: u32 = 0u32
+        MacosC.guard_seen(mut stalls, mut longest)
+        return GuardReport { stalls: stalls, longest_ms: longest }
+    }
+    GuardReport.default()
+}
+
+/// The last stall that is over, once. For the log of the app: ask at each turn, it reads two numbers when there was none.
+pub fn MainGuard.take(mut g: MainGuard) -> Option<Stall> needs { MacosC } {
+    if std.os.target() is .MacOs {
+        let seen = g.report().stalls
+        if seen == g.taken { return .None }
+        let ms = MacosC.guard_last_ms()
+        if ms == 0u32 { return .None }
+        g.taken = seen
+        let frames: Vec<str> = []
+        let lines = g.last_stall().lines()
+        for i in 1u64..lines.len() { frames.push(lines[i].trim().clone()) }
+        return .Some(Stall { ms: ms, frames: frames })
+    }
+    .None
+}
+
+/// The last stall in words: how long it had been when it was seen, and the functions, innermost first. Empty when there was none.
+pub fn MainGuard.last_stall(g: MainGuard) -> str needs { MacosC } {
+    if !g.on { return "" }
+    if std.os.target() is .MacOs {
+        let buf: Vec<u8> = std.Vec.zeroed_u8(4096u64)
+        let n = MacosC.guard_last(mut buf.items.slice_mut(0u64, 4096u64))
+        return std.text.from_utf8_lossy(buf[0u64..n])
+    }
+    ""
+}
+
+pub fn MainGuard.stop(move g: MainGuard) needs { MacosC } {
+    let MainGuard { on, taken: _ } = move g
+    if on {
+        if std.os.target() is .MacOs {
+            let _ = MacosC.guard_stop()
+        }
+    }
+}

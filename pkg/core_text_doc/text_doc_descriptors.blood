@@ -1,0 +1,651 @@
+namespace zrowui_core_text_doc
+
+// Resumable semantic validation, structural copy, orchestrator, and detached descriptor preparation.
+// Consolidates text_descriptor_validation.zig, text_descriptor_copy.zig,
+// text_descriptor_orchestrator.zig, and text_descriptor_prepare.zig.
+
+// ---- text_descriptor_validation ----
+
+@derive(Copy, Eq, Show)
+pub enum DescValPhase {
+    Count
+    Id
+    Text
+    Separator
+    ObjectCount
+    TextCharge
+    SeparatorCharge
+    Object
+    Alternative
+    AlternativeCharge
+    NextSegment
+    Done
+    Invalid
+    Limit
+}
+
+@derive(Copy, Eq, Show)
+pub enum DescValStatus {
+    Progress
+    Done
+    Invalid
+    Limit
+}
+
+pub struct DescriptorValidator {
+    pub has_duplicate: bool
+    pub duplicate: u64
+    pub segment: u64
+    pub object: u64
+    pub ids: u64
+    pub bytes: u64
+    pub objects: u64
+    pub has_previous: bool
+    pub previous: u64
+    pub offset: u64
+    pub pending: [u8; 4]
+    pub pending_len: u8
+    pub sequence_len: u8
+    pub phase: DescValPhase
+}
+
+pub fn DescriptorValidator.init_with_duplicate(duplicate: Option<u64>) -> DescriptorValidator {
+    let has_dup = duplicate.is_some()
+    let dup = duplicate ?? 0u64
+    DescriptorValidator {
+        has_duplicate: has_dup
+        duplicate: dup
+        segment: 0u64
+        object: 0u64
+        ids: 0u64
+        bytes: 0u64
+        objects: 0u64
+        has_previous: false
+        previous: 0u64
+        offset: 0u64
+        pending: [0u8; 4]
+        pending_len: 0u8
+        sequence_len: 0u8
+        phase: .Count
+    }
+}
+
+pub fn DescriptorValidator.init() -> DescriptorValidator {
+    DescriptorValidator.init_with_duplicate(.None)
+}
+
+priv fn val_charge(mut total: u64, n: u64) -> bool {
+    if n > DOC_MAX_BYTES - total { return false }
+    total += n
+    true
+}
+
+priv fn val_utf8_step(mut v: DescriptorValidator, input: [u8], next: DescValPhase) {
+    if v.offset == input.len() {
+        if v.pending_len != 0u8 {
+            v.phase = .Invalid
+        } else {
+            v.offset = 0u64
+            v.phase = next
+        }
+        return
+    }
+    let byte = input[v.offset]
+    v.offset += 1u64
+    if v.pending_len == 0u8 {
+        let sl = utf8_seq_len(byte)
+        if sl == 0u8 {
+            v.phase = .Invalid
+            return
+        }
+        v.sequence_len = sl
+    }
+    v.pending[v.pending_len.to_u64()] = byte
+    v.pending_len += 1u8
+    if v.pending_len == v.sequence_len {
+        let n = v.pending_len.to_u64()
+        let decoded = utf8_decode_strict(v.pending[0u64..n])
+        if decoded.is_none() {
+            v.phase = .Invalid
+            return
+        }
+        v.pending_len = 0u8
+    }
+}
+
+pub fn DescriptorValidator.advance(
+    mut v: DescriptorValidator,
+    segments: [DocSegmentDesc],
+    objects: [DocObjectDesc],
+    payload: [u8],
+    budget: u64,
+) -> DescValStatus {
+    let rem = budget
+    while rem > 0u64 {
+        rem -= 1u64
+        match v.phase {
+            .Done => { return .Done }
+            .Invalid => { return .Invalid }
+            .Limit => { return .Limit }
+            .Count => {
+                v.phase = if segments.len() > DOC_MAX_COUNT { .Limit } else { .Id }
+            }
+            .Id => {
+                if v.segment == segments.len() {
+                    v.phase = .Done
+                    continue
+                }
+                let id_sp = segments[v.segment].id
+                if !val_charge(mut v.ids, id_sp.len.to_u64()) {
+                    v.phase = .Limit
+                } else if id_sp.len == 0u32 || (v.has_duplicate && v.segment == v.duplicate) {
+                    v.phase = .Invalid
+                } else {
+                    v.phase = .Text
+                }
+            }
+            .Text => {
+                let seg = segments[v.segment]
+                val_utf8_step(mut v, seg.text.slice_of(payload), .Separator)
+            }
+            .Separator => {
+                let seg = segments[v.segment]
+                val_utf8_step(mut v, seg.separator_after.slice_of(payload), .ObjectCount)
+            }
+            .ObjectCount => {
+                let n = segments[v.segment].obj_count.to_u64()
+                if n > DOC_MAX_COUNT - v.objects {
+                    v.phase = .Limit
+                } else {
+                    v.objects += n
+                    v.phase = .TextCharge
+                }
+            }
+            .TextCharge => {
+                if !val_charge(mut v.bytes, segments[v.segment].text.len.to_u64()) {
+                    v.phase = .Limit
+                } else {
+                    v.phase = .SeparatorCharge
+                }
+            }
+            .SeparatorCharge => {
+                if !val_charge(mut v.bytes, segments[v.segment].separator_after.len.to_u64()) {
+                    v.phase = .Limit
+                } else {
+                    v.phase = .Object
+                }
+            }
+            .Object => {
+                let seg = segments[v.segment]
+                if v.object == seg.obj_count.to_u64() {
+                    v.phase = .NextSegment
+                    continue
+                }
+                let obj = objects[seg.obj_first.to_u64() + v.object]
+                let ob = obj.byte.to_u64()
+                let txt = seg.text.slice_of(payload)
+                if (v.has_previous && ob <= v.previous)
+                    || ob > txt.len()
+                    || txt.len() - ob < 3u64
+                    || txt[ob] != 0xEFu8
+                    || txt[ob + 1u64] != 0xBFu8
+                    || txt[ob + 2u64] != 0xBCu8
+                {
+                    v.phase = .Invalid
+                } else {
+                    v.phase = .Alternative
+                }
+            }
+            .Alternative => {
+                let seg = segments[v.segment]
+                let obj = objects[seg.obj_first.to_u64() + v.object]
+                val_utf8_step(mut v, obj.alternative.slice_of(payload), .AlternativeCharge)
+            }
+            .AlternativeCharge => {
+                let seg = segments[v.segment]
+                let obj = objects[seg.obj_first.to_u64() + v.object]
+                if !val_charge(mut v.bytes, obj.alternative.len.to_u64()) {
+                    v.phase = .Limit
+                } else {
+                    v.has_previous = true
+                    v.previous = obj.byte.to_u64()
+                    v.object += 1u64
+                    v.phase = .Object
+                }
+            }
+            .NextSegment => {
+                v.segment += 1u64
+                v.object = 0u64
+                v.has_previous = false
+                v.previous = 0u64
+                v.phase = .Id
+            }
+        }
+    }
+    match v.phase {
+        .Done => .Done
+        .Invalid => .Invalid
+        .Limit => .Limit
+        _ => .Progress
+    }
+}
+
+// ---- text_descriptor_copy ----
+
+@derive(Copy, Eq, Show)
+pub enum DescCopyPhase {
+    Segment
+    Id
+    Text
+    Separator
+    Object
+    Alternative
+    Bytes
+    ObjectWrite
+    SegmentWrite
+    Done
+    Scratch
+}
+
+@derive(Copy, Eq, Show)
+pub enum DescCopyStatus {
+    Progress
+    Done
+    Scratch
+}
+
+pub struct DescriptorCopy {
+    pub segment_index: u64
+    pub object_index: u64
+    pub objects_used: u64
+    pub payload_used: u64
+    pub object_start: u64
+    pub field_start: u64
+    pub offset: u64
+    pub src_seg: DocSegmentDesc
+    pub src_obj: DocObjectDesc
+    pub out_seg: DocSegmentDesc
+    pub field: ByteSpan
+    pub phase: DescCopyPhase
+    pub next: DescCopyPhase
+}
+
+pub fn DescriptorCopy.init() -> DescriptorCopy {
+    DescriptorCopy {
+        segment_index: 0u64
+        object_index: 0u64
+        objects_used: 0u64
+        payload_used: 0u64
+        object_start: 0u64
+        field_start: 0u64
+        offset: 0u64
+        src_seg: DocSegmentDesc.default()
+        src_obj: DocObjectDesc.default()
+        out_seg: DocSegmentDesc.default()
+        field: ByteSpan.empty()
+        phase: .Segment
+        next: .Segment
+    }
+}
+
+priv fn copy_begin_field(mut c: DescriptorCopy, field: ByteSpan, next: DescCopyPhase) {
+    c.field = field
+    c.field_start = c.payload_used
+    c.offset = 0u64
+    c.next = next
+    c.phase = .Bytes
+}
+
+pub fn DescriptorCopy.advance(
+    mut c: DescriptorCopy,
+    in_segments: [DocSegmentDesc],
+    in_objects: [DocObjectDesc],
+    in_payload: [u8],
+    mut out_segments: Vec<DocSegmentDesc>,
+    mut out_objects: Vec<DocObjectDesc>,
+    mut out_payload: Vec<u8>,
+    budget: u64,
+) -> DescCopyStatus {
+    let rem = budget
+    while rem > 0u64 {
+        rem -= 1u64
+        match c.phase {
+            .Done | .Scratch => { break }
+            .Segment => {
+                if c.segment_index == in_segments.len() {
+                    c.phase = .Done
+                } else {
+                    c.src_seg = in_segments[c.segment_index]
+                    c.object_index = 0u64
+                    c.object_start = c.objects_used
+                    c.phase = .Id
+                }
+            }
+            .Id => { copy_begin_field(mut c, c.src_seg.id, .Text) }
+            .Text => { copy_begin_field(mut c, c.src_seg.text, .Separator) }
+            .Separator => { copy_begin_field(mut c, c.src_seg.separator_after, .Object) }
+            .Object => {
+                if c.object_index == c.src_seg.obj_count.to_u64() {
+                    c.phase = .SegmentWrite
+                } else {
+                    c.src_obj = in_objects[c.src_seg.obj_first.to_u64() + c.object_index]
+                    c.phase = .Alternative
+                }
+            }
+            .Alternative => { copy_begin_field(mut c, c.src_obj.alternative, .ObjectWrite) }
+            .Bytes => {
+                let flen = c.field.len.to_u64()
+                if c.offset == flen {
+                    let sp = ByteSpan { off: c.field_start.to_u32(), len: flen.to_u32() }
+                    match c.next {
+                        .Text => { c.out_seg.id = sp }
+                        .Separator => { c.out_seg.text = sp }
+                        .Object => { c.out_seg.separator_after = sp }
+                        .ObjectWrite => { c.src_obj.alternative = sp }
+                        _ => {}
+                    }
+                    c.phase = c.next
+                } else {
+                    out_payload.push(in_payload[c.field.off.to_u64() + c.offset])
+                    c.payload_used += 1u64
+                    c.offset += 1u64
+                }
+            }
+            .ObjectWrite => {
+                out_objects.push(c.src_obj)
+                c.objects_used += 1u64
+                c.object_index += 1u64
+                c.phase = .Object
+            }
+            .SegmentWrite => {
+                c.out_seg.obj_first = c.object_start.to_u32()
+                c.out_seg.obj_count = (c.objects_used - c.object_start).to_u32()
+                out_segments.push(c.out_seg)
+                c.segment_index += 1u64
+                c.phase = .Segment
+            }
+        }
+    }
+    match c.phase {
+        .Done => .Done
+        .Scratch => .Scratch
+        _ => .Progress
+    }
+}
+
+// ---- text_descriptor_orchestrator ----
+
+@derive(Copy, Eq, Show)
+pub enum OrchPhase {
+    Collect
+    Sort
+    Validate
+    Done
+    Invalid
+    Limit
+}
+
+pub struct DescriptorOrchestrator {
+    pub sort: IdSort
+    pub sort_count: u64
+    pub validator: DescriptorValidator
+    pub index: u64
+    pub id_bytes: u64
+    pub phase: OrchPhase
+}
+
+pub fn DescriptorOrchestrator.init(
+    seg_count: u64,
+    id_cap: u64,
+    a_cap: u64,
+    b_cap: u64,
+) -> DescriptorOrchestrator fails { DocError } {
+    if seg_count > DOC_MAX_COUNT {
+        return DescriptorOrchestrator {
+            sort: IdSort.init_raw(0u64, 0u64, 0u64) catch { _ => IdSort.empty() }
+            sort_count: 0u64
+            validator: DescriptorValidator.init()
+            index: 0u64
+            id_bytes: 0u64
+            phase: .Limit
+        }
+    }
+    if id_cap < seg_count || a_cap < seg_count || b_cap < seg_count {
+        fail .Invalid
+    }
+    let sort = IdSort.init_raw(seg_count, a_cap, b_cap)?
+    DescriptorOrchestrator {
+        sort: sort
+        sort_count: seg_count
+        validator: DescriptorValidator.init()
+        index: 0u64
+        id_bytes: 0u64
+        phase: .Collect
+    }
+}
+
+pub fn DescriptorOrchestrator.advance(
+    mut o: DescriptorOrchestrator,
+    segments: [DocSegmentDesc],
+    objects: [DocObjectDesc],
+    payload: [u8],
+    mut id_scratch: [ByteSpan],
+    mut a_scratch: [u32],
+    mut b_scratch: [u32],
+    budget: u64,
+) -> DescValStatus {
+    let rem = budget
+    while rem > 0u64 {
+        rem -= 1u64
+        match o.phase {
+            .Collect => {
+                if o.index == segments.len()
+                    || segments[o.index].id.len.to_u64() > DOC_MAX_BYTES - o.id_bytes
+                {
+                    o.sort_count = o.index
+                    o.sort.count = o.index
+                    o.phase = .Sort
+                } else {
+                    let sp = segments[o.index].id
+                    id_scratch[o.index] = sp
+                    o.id_bytes += sp.len.to_u64()
+                    o.index += 1u64
+                }
+            }
+            .Sort => {
+                let _ = o.sort.step(
+                    id_scratch[0u64..o.sort_count],
+                    payload,
+                    mut a_scratch,
+                    mut b_scratch,
+                    1u64,
+                )
+                if o.sort.outcome == .Success {
+                    o.validator = DescriptorValidator.init_with_duplicate(o.sort.duplicate_ordinal())
+                    o.phase = .Validate
+                }
+            }
+            .Validate => {
+                match o.validator.advance(segments, objects, payload, 1u64) {
+                    .Progress => {}
+                    .Done => { o.phase = .Done }
+                    .Invalid => { o.phase = .Invalid }
+                    .Limit => { o.phase = .Limit }
+                }
+            }
+            .Done => { return .Done }
+            .Invalid => { return .Invalid }
+            .Limit => { return .Limit }
+        }
+    }
+    match o.phase {
+        .Done => .Done
+        .Invalid => .Invalid
+        .Limit => .Limit
+        _ => .Progress
+    }
+}
+
+// ---- text_descriptor_prepare ----
+
+@derive(Copy, Eq, Show)
+pub enum DescPrepPhase {
+    Validate
+    Copy
+    SidecarCheck
+    OrdinalRead
+    OrdinalWrite
+    IdRead
+    IdWrite
+    Done
+    Invalid
+    Limit
+    Scratch
+}
+
+@derive(Copy, Eq, Show)
+pub enum DescPrepStatus {
+    Progress
+    Done
+    Invalid
+    Limit
+    Scratch
+}
+
+pub struct DescriptorPrepare {
+    pub validation: DescriptorOrchestrator
+    pub copy: DescriptorCopy
+    pub index: u64
+    pub ordinal: u32
+    pub id: ByteSpan
+    pub phase: DescPrepPhase
+}
+
+pub fn DescriptorPrepare.init(
+    in_seg_count: u64,
+    tid_cap: u64,
+    a_cap: u64,
+    b_cap: u64,
+) -> DescriptorPrepare {
+    let validation = DescriptorOrchestrator.init(in_seg_count, tid_cap, a_cap, b_cap) catch {
+        _ => {
+            return DescriptorPrepare {
+                validation: DescriptorOrchestrator {
+                    sort: IdSort.empty()
+                    sort_count: 0u64
+                    validator: DescriptorValidator.init()
+                    index: 0u64
+                    id_bytes: 0u64
+                    phase: .Invalid
+                }
+                copy: DescriptorCopy.init()
+                index: 0u64
+                ordinal: 0u32
+                id: ByteSpan.empty()
+                phase: .Scratch
+            }
+        }
+    }
+    DescriptorPrepare {
+        validation: validation
+        copy: DescriptorCopy.init()
+        index: 0u64
+        ordinal: 0u32
+        id: ByteSpan.empty()
+        phase: if in_seg_count > DOC_MAX_COUNT { .Limit } else { .Validate }
+    }
+}
+
+pub fn DescriptorPrepare.status(p: DescriptorPrepare) -> DescPrepStatus {
+    match p.phase {
+        .Done => .Done
+        .Invalid => .Invalid
+        .Limit => .Limit
+        .Scratch => .Scratch
+        _ => .Progress
+    }
+}
+
+pub fn DescriptorPrepare.advance(
+    mut p: DescriptorPrepare,
+    in_segments: [DocSegmentDesc],
+    in_objects: [DocObjectDesc],
+    in_payload: [u8],
+    mut tid_scratch: [ByteSpan],
+    mut a_scratch: [u32],
+    mut b_scratch: [u32],
+    mut out_segments: Vec<DocSegmentDesc>,
+    mut out_objects: Vec<DocObjectDesc>,
+    mut out_payload: Vec<u8>,
+    mut out_ids: Vec<ByteSpan>,
+    mut out_ordinals: Vec<u32>,
+    budget: u64,
+) -> DescPrepStatus {
+    let rem = budget
+    while rem > 0u64 {
+        rem -= 1u64
+        match p.phase {
+            .Validate => {
+                match p.validation.advance(
+                    in_segments,
+                    in_objects,
+                    in_payload,
+                    mut tid_scratch,
+                    mut a_scratch,
+                    mut b_scratch,
+                    1u64,
+                ) {
+                    .Progress => {}
+                    .Done => { p.phase = .Copy }
+                    .Invalid => { p.phase = .Invalid }
+                    .Limit => { p.phase = .Limit }
+                }
+            }
+            .Copy => {
+                match p.copy.advance(
+                    in_segments,
+                    in_objects,
+                    in_payload,
+                    mut out_segments,
+                    mut out_objects,
+                    mut out_payload,
+                    1u64,
+                ) {
+                    .Progress => {}
+                    .Done => { p.phase = .SidecarCheck }
+                    .Scratch => { p.phase = .Scratch }
+                }
+            }
+            .SidecarCheck => {
+                if p.index == in_segments.len() {
+                    p.phase = .Done
+                } else {
+                    p.phase = .OrdinalRead
+                }
+            }
+            .OrdinalRead => {
+                p.ordinal = if p.validation.sort.source_a {
+                    a_scratch[p.index]
+                } else {
+                    b_scratch[p.index]
+                }
+                p.phase = .OrdinalWrite
+            }
+            .OrdinalWrite => {
+                out_ordinals.push(p.ordinal)
+                p.phase = .IdRead
+            }
+            .IdRead => {
+                p.id = out_segments[p.index].id
+                p.phase = .IdWrite
+            }
+            .IdWrite => {
+                out_ids.push(p.id)
+                p.index += 1u64
+                p.phase = .SidecarCheck
+            }
+            _ => { break }
+        }
+    }
+    p.status()
+}

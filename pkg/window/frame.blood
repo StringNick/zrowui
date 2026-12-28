@@ -1,0 +1,429 @@
+namespace zrowui_window
+
+// Frame pixel conversion (SIMD `std.simd.u8x16.swizzle` BGRA<->RGBA), capture state,
+// frame failure policy, metrics recording, and perf ledger shaping
+// (`packages/native/src/window/frame.zig`).
+
+const BGRA_SWAP_MASK: [u8; 16] = [
+    2u8, 1u8, 0u8, 3u8,
+    6u8, 5u8, 4u8, 7u8,
+    10u8, 9u8, 8u8, 11u8,
+    14u8, 13u8, 12u8, 15u8,
+]
+
+/// Swaps the blue and red bytes of every 4-byte pixel (`dst = bgra_to_rgba(src)`) using
+/// Blood `std.simd.u8x16.swizzle` (single NEON `TBL` / SSSE3 `PSHUFB` per 4 pixels),
+/// with a scalar tail for the final 0..3 pixels. Zero heap allocations.
+pub fn bgra_to_rgba(mut dst: [u8], src: [u8]) {
+    assert dst.len() == src.len()
+    assert (src.len() & 3u64) == 0u64
+    let mask = std.simd.u8x16.from_array(BGRA_SWAP_MASK)
+    let n = src.len()
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v = std.simd.u8x16.load(src, i)
+        let swapped = std.simd.u8x16.swizzle(v, mask)
+        std.simd.u8x16.store(swapped, mut dst, i)
+        i += 16u64
+    }
+    while i < n {
+        dst[i] = src[i + 2u64]
+        dst[i + 1u64] = src[i + 1u64]
+        dst[i + 2u64] = src[i]
+        dst[i + 3u64] = src[i + 3u64]
+        i += 4u64
+    }
+}
+
+/// Symmetric inverse (`RGBA` -> `BGRA` is the same involution).
+pub fn rgba_to_bgra(mut dst: [u8], src: [u8]) {
+    bgra_to_rgba(mut dst, src)
+}
+
+/// Scalar reference implementation for differential verification in `frame_swizzle_tests.blood`.
+pub fn bgra_to_rgba_scalar(mut dst: [u8], src: [u8]) {
+    assert dst.len() == src.len()
+    assert (src.len() & 3u64) == 0u64
+    let i: u64 = 0u64
+    while i < src.len() {
+        dst[i] = src[i + 2u64]
+        dst[i + 1u64] = src[i + 1u64]
+        dst[i + 2u64] = src[i]
+        dst[i + 3u64] = src[i + 3u64]
+        i += 4u64
+    }
+}
+
+/// Where a frame failed (matches `Window.FailStage`).
+@derive(Copy, Eq, Show)
+pub enum FailStage {
+    GpuInit,
+    FramePrep,
+    Layout,
+    Paint,
+    Validate,
+    Atlas,
+    Capture,
+    Present,
+}
+
+pub fn FailStage.name(s: FailStage) -> str {
+    match s {
+        .GpuInit => "gpu_init",
+        .FramePrep => "frame_prep",
+        .Layout => "layout",
+        .Paint => "paint",
+        .Validate => "validate",
+        .Atlas => "atlas",
+        .Capture => "capture",
+        .Present => "present",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameErr {
+    Busy,
+    Limit,
+    OutOfMemory,
+    StaleHandle,
+    InvalidGeometry,
+    Render,
+}
+
+/// Maps a frame error to its ABI `Status` word (`window/frame.zig` `frameStatus`).
+pub fn frame_status(err: FrameErr) -> u32 {
+    let status: zrowui_core_wire.Status = match err {
+        .Limit => zrowui_core_wire.STATUS_LIMIT,
+        .OutOfMemory => zrowui_core_wire.STATUS_NO_MEMORY,
+        .StaleHandle => zrowui_core_wire.STATUS_STALE_HANDLE,
+        .InvalidGeometry => zrowui_core_wire.STATUS_MALFORMED,
+        .Busy => zrowui_core_wire.STATUS_BUSY,
+        .Render => zrowui_core_wire.STATUS_RENDER_FAILED,
+    }
+    status.raw.to_u32()
+}
+
+pub fn frame_cause_of(err: FrameErr, stage: FailStage) -> zrowui_core_wire.FrameCause {
+    match err {
+        .OutOfMemory => .NoMemory,
+        .StaleHandle => .StaleHandle,
+        .InvalidGeometry => .DrawableEmpty,
+        .Limit => .None,
+        .Busy | .Render => match stage {
+            .GpuInit => .GpuUnavailable,
+            .Atlas => .AtlasSync,
+            .Present => .Present,
+            _ => .RenderOther,
+        },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FailDisposition {
+    pub status: u32
+    pub transient: bool
+    pub retry_dirty: bool
+    pub conclude_capture: bool
+    pub mark_failing: bool
+    pub report_laid_out: bool
+    pub cause: zrowui_core_wire.FrameCause
+}
+
+pub fn fail_frame_policy(err: FrameErr, stage: FailStage, laid_out: bool, frame_capturing: bool) -> FailDisposition {
+    let transient = err is .OutOfMemory
+    FailDisposition {
+        status: frame_status(err),
+        transient: transient,
+        retry_dirty: transient,
+        conclude_capture: frame_capturing && !transient,
+        mark_failing: !transient,
+        report_laid_out: laid_out,
+        cause: frame_cause_of(err, stage),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameHealth {
+    Skipped,
+    Retry,
+}
+
+/// Capture state and pixel buffers for a window (straight RGBA + inspector-masked copy).
+@derive(Copy, Eq, Show)
+pub enum SecretStage {
+    Off,
+    Valid,
+    Invalid,
+}
+
+pub struct CaptureState {
+    pub enabled: bool
+    pub capture_next: bool
+    pub capture_always: bool
+    pub capture_film: bool
+    pub capture_requested: bool
+    pub capture_opaque_vibrancy: bool
+    pub frame_opaque_vibrancy: bool
+    pub frame_capturing: bool
+    pub capture_keep_ns: u64
+    pub capture_done: u64
+    pub pixels_w: u32
+    pub pixels_h: u32
+    pub pixels: Vec<u8>
+    pub inspect_ready: bool
+    pub inspect_refused: bool
+    pub inspect_vibrancy: bool
+    pub inspect_opaque_vibrancy: bool
+    pub inspect_w: u32
+    pub inspect_h: u32
+    pub inspect_scale_milli: u32
+    pub inspect_frame: u64
+    pub inspect_pixels: Vec<u8>
+}
+
+pub fn CaptureState.new(enabled: bool, always: bool) -> CaptureState {
+    CaptureState {
+        enabled: enabled,
+        capture_next: always,
+        capture_always: always,
+        capture_film: false,
+        capture_requested: false,
+        capture_opaque_vibrancy: false,
+        frame_opaque_vibrancy: false,
+        frame_capturing: false,
+        capture_keep_ns: 0u64,
+        capture_done: 0u64,
+        pixels_w: 0u32,
+        pixels_h: 0u32,
+        pixels: [],
+        inspect_ready: false,
+        inspect_refused: false,
+        inspect_vibrancy: false,
+        inspect_opaque_vibrancy: false,
+        inspect_w: 0u32,
+        inspect_h: 0u32,
+        inspect_scale_milli: 1000u32,
+        inspect_frame: 0u64,
+        inspect_pixels: [],
+    }
+}
+
+pub fn CaptureState.begin_overrides(mut c: CaptureState, mode: PresentMode) -> bool {
+    let opq = (mode is .Capture) && c.capture_opaque_vibrancy
+    c.frame_opaque_vibrancy = opq
+    opq
+}
+
+pub fn CaptureState.end_overrides(mut c: CaptureState) {
+    c.frame_opaque_vibrancy = false
+}
+
+@overflow(wrap)
+pub fn CaptureState.conclude(mut c: CaptureState) {
+    c.capture_requested = false
+    c.capture_opaque_vibrancy = false
+    c.capture_next = c.capture_always || c.capture_film
+    c.capture_done += 1u64
+}
+
+pub fn CaptureState.invalidate_inspector(mut c: CaptureState) {
+    c.inspect_ready = false
+    c.inspect_refused = false
+    c.inspect_vibrancy = false
+    c.inspect_opaque_vibrancy = false
+    c.inspect_pixels.clear()
+    c.inspect_w = 0u32
+    c.inspect_h = 0u32
+}
+
+pub fn checked_rgba_bytes(w: u32, h: u32) -> Option<u64> {
+    if w == 0u32 || h == 0u32 {
+        return .None
+    }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    if wu > std.u64.MAX / hu {
+        return .None
+    }
+    let px = wu * hu
+    if px > std.u64.MAX / 4u64 {
+        return .None
+    }
+    .Some(px * 4u64)
+}
+
+/// Converts captured BGRA bytes into straight RGBA (SIMD `std.simd.u8x16`) and stores the
+/// optional inspector record with secret rects blackened (0, 0, 0, 255).
+pub fn CaptureState.keep_pixels(
+    mut c: CaptureState,
+    src_bgra: [u8],
+    pw: u32,
+    ph: u32,
+    scale_milli: u32,
+    frame_seq: u64,
+    stage: SecretStage,
+    effect_vibrancy: bool,
+    secret_rects: [[u32; 4]],
+) {
+    c.inspect_ready = false
+    c.inspect_refused = false
+    c.inspect_vibrancy = effect_vibrancy
+    c.inspect_opaque_vibrancy = c.frame_opaque_vibrancy
+    let .Some(n) = checked_rgba_bytes(pw, ph) else {
+        c.pixels_w = 0u32
+        c.pixels_h = 0u32
+        c.inspect_w = 0u32
+        c.inspect_h = 0u32
+        return
+    }
+    if src_bgra.len() < n {
+        c.pixels_w = 0u32
+        c.pixels_h = 0u32
+        c.inspect_w = 0u32
+        c.inspect_h = 0u32
+        return
+    }
+    if c.pixels.len() != n {
+        c.pixels = std.Vec.zeroed_u8(n)
+    }
+    bgra_to_rgba(mut c.pixels.slice_mut(0u64, n), src_bgra[0u64..n])
+    c.pixels_w = pw
+    c.pixels_h = ph
+    if stage is .Off {
+        c.inspect_w = 0u32
+        c.inspect_h = 0u32
+        return
+    }
+    if stage is .Invalid {
+        c.inspect_refused = true
+        c.inspect_pixels.clear()
+        c.inspect_w = 0u32
+        c.inspect_h = 0u32
+        return
+    }
+    if c.inspect_pixels.len() != n {
+        c.inspect_pixels = std.Vec.zeroed_u8(n)
+    }
+    for i in 0u64..n {
+        c.inspect_pixels[i] = c.pixels[i]
+    }
+    blacken_rects(mut c.inspect_pixels.slice_mut(0u64, n), pw, ph, secret_rects)
+    c.inspect_w = pw
+    c.inspect_h = ph
+    c.inspect_scale_milli = if scale_milli == 0u32 { 1000u32 } else { scale_milli }
+    c.inspect_frame = frame_seq
+    c.inspect_ready = true
+}
+
+/// Zero-alloc redaction helper blackening `(x, y, w, h)` pixel rectangles (opaque black).
+pub fn blacken_rects(mut rgba: [u8], pw: u32, ph: u32, rects: [[u32; 4]]) {
+    let w_u64 = pw.to_u64()
+    let h_u64 = ph.to_u64()
+    for r in 0u64..rects.len() {
+        let rx = rects[r][0].to_u64()
+        let ry = rects[r][1].to_u64()
+        let rw = rects[r][2].to_u64()
+        let rh = rects[r][3].to_u64()
+        let x0 = std.num.min(rx, w_u64)
+        let y0 = std.num.min(ry, h_u64)
+        let x1 = std.num.min(sat_add_u64(rx, rw), w_u64)
+        let y1 = std.num.min(sat_add_u64(ry, rh), h_u64)
+        for y in y0..y1 {
+            let row = y * w_u64 * 4u64
+            for x in x0..x1 {
+                let off = row + x * 4u64
+                rgba[off] = 0u8
+                rgba[off + 1u64] = 0u8
+                rgba[off + 2u64] = 0u8
+                rgba[off + 3u64] = 255u8
+            }
+        }
+    }
+}
+
+/// Window frame statistics matching `wire.WindowStats` counters.
+@derive(Copy, Eq, Show, Default)
+pub struct WindowFrameStats {
+    pub state: u32
+    pub ticks: u64
+    pub frames_drawn: u64
+    pub frames_busy: u64
+    pub frame_failures: u64
+    pub last_failure: u32
+    pub live_frames: u64
+    pub resizes: u64
+    pub close_requests: u64
+    pub state_events: u64
+    pub dirty_requests: u64
+    pub link_unpauses: u64
+    pub width_px: u32
+    pub height_px: u32
+    pub scale_milli: u32
+    pub last_layout_us: u32
+    pub last_paint_us: u32
+    pub last_encode_us: u32
+    pub atlas_full_uploads: u64
+    pub atlas_region_uploads: u64
+    pub font_resets: u64
+    pub pending: u32
+    pub created_ns_lo: u32
+    pub created_ns_hi: u32
+}
+
+/// Tracks whether a committed frame degraded content (deferred images/raster/canvas/text/attachments).
+@derive(Copy, Eq, Show, Default)
+pub struct DegradedTracker {
+    pub canvas_seen: u64
+}
+
+@overflow(wrap)
+pub fn DegradedTracker.take(
+    mut d: DegradedTracker,
+    canvas_total: u64,
+    images_deferred: bool,
+    raster_deferred: bool,
+    attachment_refused: bool,
+) -> bool {
+    let grew = canvas_total != d.canvas_seen
+    d.canvas_seen = canvas_total
+    grew || images_deferred || raster_deferred || attachment_refused
+}
+
+/// Window frame timing helper computing `FrameSample` for `zrowui_core_wire.FrameRing`.
+pub fn build_frame_sample(
+    start_ns: u64,
+    commit_ns: u64,
+    encode_ns: u64,
+    apply_ns: u64,
+    applied_seq: u64,
+    layout_us: u32,
+    paint_us: u32,
+    target_ns: u64,
+    laid_out: bool,
+    degraded: bool,
+) -> zrowui_core_wire.FrameSample {
+    let f_laid: u32 = if laid_out { zrowui_core_wire.FRAME_FLAG_LAID_OUT } else { 0u32 }
+    let f_tick: u32 = if target_ns != 0u64 { zrowui_core_wire.FRAME_FLAG_TICK } else { 0u32 }
+    let f_deg: u32 = if degraded { zrowui_core_wire.FRAME_FLAG_DEGRADED } else { 0u32 }
+    zrowui_core_wire.FrameSample {
+        seq: 0u32,
+        flags: f_laid | f_tick | f_deg,
+        input_mask: 0u32,
+        late_us: 0u32,
+        missed_vsyncs: 0u32,
+        cpu_us: sat_u32(sat_sub_u64(commit_ns, start_ns) / 1000u64),
+        apply_us: sat_u32(apply_ns / 1000u64),
+        layout_us: if laid_out { layout_us } else { 0u32 },
+        paint_us: if laid_out { paint_us } else { 0u32 },
+        encode_us: sat_u32(encode_ns / 1000u64),
+        present_us: 0u32,
+        interval_us: 0u32,
+        input_us: [0u32; 4],
+        applied_seq: applied_seq,
+        start_ns: start_ns,
+        commit_ns: commit_ns,
+        presented_ns: 0u64,
+        target_ns: target_ns,
+        input_ns: [0u64; 4],
+    }
+}

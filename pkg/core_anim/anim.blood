@@ -1,0 +1,1027 @@
+// Declarative transitions (A0, ABI 14; docs/CONTRACT.md "Transitions").
+// Clean Blood port: tagged `Curve` enum (no unsafe union aliasing), explicit `Timing` helpers
+// (no comptime duck-typing), and `fx_shadows_eq` comparing live slots only.
+namespace zrowui_core_anim
+
+pub const ANIM_DELAY_SHIFT: u64 = 48u64
+pub const ANIM_DELAY_MAX_MS: u16 = 65535u16
+
+pub const ANIM_PROP_POSITION: u16 = 1u16
+pub const ANIM_PROP_SIZE: u16 = 2u16
+pub const ANIM_PROP_BACKGROUND: u16 = 4u16
+pub const ANIM_PROP_BORDER: u16 = 8u16
+pub const ANIM_PROP_TEXT: u16 = 16u16
+pub const ANIM_PROP_SHADOW: u16 = 32u16
+pub const ANIM_PROP_OPACITY: u16 = 64u16
+pub const ANIM_PROP_TRANSFORM: u16 = 128u16
+pub const ANIM_MASK_BITS: u32 = 16u32
+pub const ANIM_PROP_SHADOWS: u16 = 256u16
+pub const ANIM_PROP_BACKGROUND_PAINT: u16 = 512u16
+pub const ANIM_PROP_RADIUS: u16 = 1024u16
+pub const ANIM_PROP_HIDDEN: u16 = 2048u16
+pub const ANIM_PROP_TRIM: u16 = 4096u16
+pub const ANIM_PROP_FILTER: u16 = 8192u16
+pub const ANIM_PROPS_ALL: u16 = 16383u16
+pub const ANIM_MAX_TRANSITION_CLAUSES: u32 = 16u32
+pub const ANIM_SPRING_MASK: u16 = 255u16 | 1024u16 | 2048u16 | 4096u16 | 8192u16
+pub const ANIM_LEAVE_STILL_GROUPS: u16 = 64u16 | 4u16 | 8u16 | 16u16 | 32u16
+
+pub const ANIM_RADIUS_GROUP: u64 = 10u64
+pub const ANIM_HIDDEN_GROUP: u64 = 11u64
+pub const ANIM_TRIM_GROUP: u64 = 12u64
+pub const ANIM_BLUR_GROUP: u64 = 13u64
+pub const ANIM_GROUPS: u64 = 14u64
+pub const ANIM_SCALARS: u64 = 16u64
+
+pub const PHYSICAL_DEFAULT_K: f32 = 100.0f32
+pub const PHYSICAL_DEFAULT_C: f32 = 10.0f32
+pub const PHYSICAL_DEFAULT_M: f32 = 1.0f32
+
+/// Decoded physical spring parameters and optional initial velocity.
+@derive(Copy, Show)
+pub struct PhysicalSpring {
+    pub spring: SpringParams
+    pub velocity: Option<f64>
+}
+
+pub fn physical_of(kc: Option<u64>, mv: Option<u64>) -> PhysicalSpring {
+    let k = match kc {
+        .Some(w) => std.f32.from_bits((w & 0xffffffffu64).to_u32())
+        .None => PHYSICAL_DEFAULT_K
+    }
+    let c = match kc {
+        .Some(w) => std.f32.from_bits(((w >> 32u64) & 0xffffffffu64).to_u32())
+        .None => PHYSICAL_DEFAULT_C
+    }
+    let m = match mv {
+        .Some(w) => std.f32.from_bits((w & 0xffffffffu64).to_u32())
+        .None => PHYSICAL_DEFAULT_M
+    }
+    let vel: Option<f64> = match mv {
+        .Some(w) => {
+            let hi = ((w >> 32u64) & 0xffffffffu64).to_u32()
+            if hi == SPRING_NO_VELOCITY_BITS { .None } else { .Some(std.f32.from_bits(hi).to_f64()) }
+        }
+        .None => .None
+    }
+    let sp = try {
+        spring_physical(m.to_f64(), k.to_f64(), c.to_f64())?
+    } catch {
+        _ => SpringParams { m: 1.0f64, k: 100.0f64, c: 10.0f64, eps: 0.001f64 }
+    }
+    PhysicalSpring { spring: sp, velocity: vel }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AnimSpringOptions {
+    pub duration_ns: u64
+    pub bounce: f64
+}
+
+pub fn anim_preset_spring(e: Easing) -> SpringParams {
+    match e {
+        .SpringGentle => gentle_spring()
+        .SpringSmooth => smooth_spring()
+        .SpringSnappy => snappy_spring()
+        .SpringBouncy => bouncy_spring()
+        _ => smooth_spring()
+    }
+}
+
+pub fn anim_preset_spring_options(e: Easing) -> Option<AnimSpringOptions> {
+    match e {
+        .SpringGentle => .Some(AnimSpringOptions { duration_ns: 650u64 * NS_PER_MS, bounce: 0.0f64 })
+        .SpringSmooth => .Some(AnimSpringOptions { duration_ns: 500u64 * NS_PER_MS, bounce: 0.0f64 })
+        .SpringSnappy => .Some(AnimSpringOptions { duration_ns: 500u64 * NS_PER_MS, bounce: 0.15f64 })
+        .SpringBouncy => .Some(AnimSpringOptions { duration_ns: 500u64 * NS_PER_MS, bounce: 0.3f64 })
+        _ => .None
+    }
+}
+
+pub fn anim_match_mask(g: u64) -> u16 {
+    let bit = (1u32 << g.to_u32()).to_u16()
+    if g == ANIM_RADIUS_GROUP { bit | ANIM_PROP_SIZE } else { bit }
+}
+
+/// Decoded transition property word (prop 76).
+@derive(Copy, Eq, Show, Default)
+pub struct AnimSpec {
+    pub duration_ms: u16 = 0u16
+    pub easing: Easing = .Linear
+    pub props: u16 = 0u16
+    pub delay_ms: u16 = 0u16
+}
+
+pub fn anim_spec_is_set(s: AnimSpec) -> bool {
+    s.props != 0u16
+}
+
+pub fn anim_spec_names(s: AnimSpec, g: u64) -> bool {
+    (s.props & anim_match_mask(g)) != 0u16
+}
+
+pub fn anim_spec_moves(s: AnimSpec, g: u64) -> bool {
+    s.duration_ms != 0u16 && anim_spec_names(s, g)
+}
+
+pub fn anim_validate(v: u64) -> bool {
+    zrowui_abi.transition_word(v)
+}
+
+pub fn anim_encode(s: AnimSpec) -> u64 {
+    s.duration_ms.to_u64()
+        | (easing_to_u8(s.easing).to_u64() << 16u64)
+        | (s.props.to_u64() << 24u64)
+        | (s.delay_ms.to_u64() << ANIM_DELAY_SHIFT)
+}
+
+pub fn anim_decode(v: u64) -> AnimSpec {
+    let e = match easing_from_u8(((v >> 16u64) & 0xffu64).to_u8()) {
+        .Some(x) => x
+        .None => Easing.Linear
+    }
+    AnimSpec {
+        duration_ms: (v & 0xffffu64).to_u16()
+        easing: e
+        props: ((v >> 24u64) & 0xffffu64).to_u16()
+        delay_ms: ((v >> ANIM_DELAY_SHIFT) & 0xffffu64).to_u16()
+    }
+}
+
+/// Captured timing parameters for a single group's target change.
+@derive(Copy, Show)
+pub struct AnimTiming {
+    pub spec: AnimSpec
+    pub curve: Curve
+    pub block_held: bool
+    pub block_velocity: Option<f64>
+}
+
+pub fn anim_timing_default(spec: AnimSpec) -> AnimTiming {
+    AnimTiming {
+        spec: spec
+        curve: .Spring(anim_preset_spring(spec.easing))
+        block_held: false
+        block_velocity: .None
+    }
+}
+
+pub fn anim_timing_with_spring(spec: AnimSpec, spring: SpringParams, velocity: Option<f64>, block_held: bool) -> AnimTiming {
+    AnimTiming {
+        spec: spec
+        curve: .Spring(spring)
+        block_held: block_held
+        block_velocity: velocity
+    }
+}
+
+pub fn anim_timing_with_bezier(spec: AnimSpec, bezier: Bezier4, block_held: bool) -> AnimTiming {
+    AnimTiming {
+        spec: spec
+        curve: .Bezier(bezier)
+        block_held: block_held
+        block_velocity: .None
+    }
+}
+
+/// Foreground extra colors (vector tint, text decoration, text shadow).
+@derive(Copy, Eq, Show, Default)
+pub struct AnimFore {
+    pub tint: Option<Color> = .None
+    pub deco: Option<Color> = .None
+    pub shadow: Option<Color> = .None
+}
+
+fn anim_fore_any(f: AnimFore) -> bool {
+    f.tint.is_some() || f.deco.is_some() || f.shadow.is_some()
+}
+
+/// Hot presence & dirty flags for foreground extra colors.
+@derive(Copy, Eq, Show, Default)
+pub struct TintFlags {
+    pub on: bool = false
+    pub dirty: bool = false
+    pub deco_on: bool = false
+    pub shadow_on: bool = false
+}
+
+fn tint_flags_any_on(f: TintFlags) -> bool {
+    f.on || f.deco_on || f.shadow_on
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct TintCold {
+    pub target: Color = COLOR_CLEAR
+    pub from: Color = COLOR_CLEAR
+    pub shown: Color = COLOR_CLEAR
+    pub from_on: bool = false
+    pub deco_from_on: bool = false
+    pub deco_target: Color = COLOR_CLEAR
+    pub deco_from: Color = COLOR_CLEAR
+    pub deco_shown: Color = COLOR_CLEAR
+    pub shadow_from_on: bool = false
+    pub shadow_target: Color = COLOR_CLEAR
+    pub shadow_from: Color = COLOR_CLEAR
+    pub shadow_shown: Color = COLOR_CLEAR
+}
+
+/// Animated paint/geometry values of a node.
+@derive(Copy, Show)
+pub struct AnimVals {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub w: f32 = 0.0f32
+    pub h: f32 = 0.0f32
+    pub radius: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub bg: Color = COLOR_CLEAR
+    pub border: [Color; 4] = [COLOR_CLEAR, COLOR_CLEAR, COLOR_CLEAR, COLOR_CLEAR]
+    pub outline: Color = COLOR_CLEAR
+    pub outline_w: f32 = 0.0f32
+    pub text: Color = COLOR_CLEAR
+    pub shadow: Color = COLOR_CLEAR
+    pub shadow_geometry: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub opacity: f32 = 1.0f32
+    pub transform: TransformValues = TransformValues {
+        translate: [0.0f32, 0.0f32]
+        scale: [1.0f32, 1.0f32]
+        rotate: 0.0f32
+        origin: [0.5f32, 0.5f32]
+        rotate3d: [0.0f32, 0.0f32]
+        perspective: 0.0f32
+        origin_units: 0u32
+        skew: [0.0f32, 0.0f32]
+        origin_z: 0.0f32
+        list: 0u64
+    }
+    pub trim_start: f32 = 0.0f32
+    pub trim_length: f32 = 1.0f32
+    pub blur: f32 = 0.0f32
+}
+
+pub fn anim_vals_default() -> AnimVals {
+    AnimVals {
+        x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32
+        radius: [0.0f32; 4]
+        bg: COLOR_CLEAR
+        border: [COLOR_CLEAR; 4]
+        outline: COLOR_CLEAR
+        outline_w: 0.0f32
+        text: COLOR_CLEAR
+        shadow: COLOR_CLEAR
+        shadow_geometry: [0.0f32; 4]
+        opacity: 1.0f32
+        transform: TransformValues {
+            translate: [0.0f32, 0.0f32], scale: [1.0f32, 1.0f32], rotate: 0.0f32
+            origin: [0.5f32, 0.5f32], rotate3d: [0.0f32, 0.0f32], perspective: 0.0f32
+            origin_units: 0u32, skew: [0.0f32, 0.0f32], origin_z: 0.0f32, list: 0u64
+        }
+        trim_start: 0.0f32, trim_length: 1.0f32, blur: 0.0f32
+    }
+}
+
+@derive(Copy, Show, Default)
+pub struct AnimDiscrete {
+    pub ready: bool = false
+    pub shown: FxValues = FxValues {
+        shadows: .None, gradient: .None, effect: .None
+        program: .None, filter: .None, backdrop_frosted: .None, backdrop_program: .None
+    }
+    pub target: FxValues = FxValues {
+        shadows: .None, gradient: .None, effect: .None
+        program: .None, filter: .None, backdrop_frosted: .None, backdrop_program: .None
+    }
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct AnimClock {
+    pub now_ns: u64 = 0u64
+    pub snap: bool = false
+    pub still: bool = false
+    pub untimed: bool = false
+}
+
+/// Per-node motion state (zero raw pointers, safe tagged `Curve`).
+@derive(Copy, Show)
+pub struct AnimState {
+    pub ready: bool
+    pub tint_flags: TintFlags
+    pub moving: u16
+    pub enter_groups: u16
+    pub held: u16
+    pub surface: u32
+    pub epoch: u32
+    pub parent: u32
+    pub discrete: Option<AnimDiscrete>
+    pub target: AnimVals
+    pub from: AnimVals
+    pub shown: AnimVals
+    pub start_ns: [u64; 14]
+    pub dur_ns: [u64; 14]
+    pub easing: [Easing; 14]
+    pub curve: [Curve; 14]
+    pub spring_from: [f64; 16]
+    pub spring_velocity: [f64; 16]
+    pub tint: Option<TintCold>
+}
+
+pub fn anim_state_new() -> AnimState {
+    let z = anim_vals_default()
+    AnimState {
+        ready: false
+        tint_flags: TintFlags { on: false, dirty: false, deco_on: false, shadow_on: false }
+        moving: 0u16
+        enter_groups: 0u16
+        held: 0u16
+        surface: 0u32
+        epoch: 0u32
+        parent: 0u32
+        discrete: .None
+        target: z
+        from: z
+        shown: z
+        start_ns: [0u64; 14]
+        dur_ns: [0u64; 14]
+        easing: [.Linear; 14]
+        curve: [curve_default(); 14]
+        spring_from: [0.0f64; 16]
+        spring_velocity: [0.0f64; 16]
+        tint: .None
+    }
+}
+
+pub fn anim_mark_tint(mut s: AnimState) {
+    s.tint_flags.dirty = true
+}
+
+pub fn anim_enable_tint(mut s: AnimState) {
+    if s.tint.is_none() {
+        s.tint = .Some(TintCold {
+            target: COLOR_CLEAR, from: COLOR_CLEAR, shown: COLOR_CLEAR, from_on: false
+            deco_from_on: false, deco_target: COLOR_CLEAR, deco_from: COLOR_CLEAR, deco_shown: COLOR_CLEAR
+            shadow_from_on: false, shadow_target: COLOR_CLEAR, shadow_from: COLOR_CLEAR, shadow_shown: COLOR_CLEAR
+        })
+    }
+}
+
+pub fn anim_shown_deco(s: AnimState) -> Option<Color> {
+    if !s.tint_flags.deco_on { return .None }
+    match s.tint { .Some(t) => .Some(t.deco_shown), .None => .None }
+}
+
+pub fn anim_shown_text_shadow(s: AnimState) -> Option<Color> {
+    if !s.tint_flags.shadow_on { return .None }
+    match s.tint { .Some(t) => .Some(t.shadow_shown), .None => .None }
+}
+
+fn anim_same_group(g: u64, a: AnimVals, b: AnimVals) -> bool {
+    match g {
+        0u64 => f32_eq_or_nan(a.x, b.x) && f32_eq_or_nan(a.y, b.y)
+        1u64 => f32_eq_or_nan(a.w, b.w) && f32_eq_or_nan(a.h, b.h)
+        2u64 => a.bg == b.bg
+        3u64 => a.border[0] == b.border[0] && a.border[1] == b.border[1] && a.border[2] == b.border[2] && a.border[3] == b.border[3] && a.outline == b.outline && f32_eq_or_nan(a.outline_w, b.outline_w)
+        4u64 => a.text == b.text
+        5u64 => a.shadow == b.shadow && a.shadow_geometry[0] == b.shadow_geometry[0] && a.shadow_geometry[1] == b.shadow_geometry[1] && a.shadow_geometry[2] == b.shadow_geometry[2] && a.shadow_geometry[3] == b.shadow_geometry[3]
+        6u64 => f32_eq_or_nan(a.opacity, b.opacity)
+        7u64 => transform_values_same(a.transform, b.transform)
+        10u64 => f32_eq_or_nan(a.radius[0], b.radius[0]) && f32_eq_or_nan(a.radius[1], b.radius[1]) && f32_eq_or_nan(a.radius[2], b.radius[2]) && f32_eq_or_nan(a.radius[3], b.radius[3])
+        12u64 => f32_eq_or_nan(a.trim_start, b.trim_start) && f32_eq_or_nan(a.trim_length, b.trim_length)
+        13u64 => f32_eq_or_nan(a.blur, b.blur)
+        _ => true
+    }
+}
+
+fn anim_put_group(g: u64, mut dst: AnimVals, src: AnimVals) {
+    match g {
+        0u64 => { dst.x = src.x; dst.y = src.y }
+        1u64 => { dst.w = src.w; dst.h = src.h }
+        2u64 => dst.bg = src.bg
+        3u64 => { dst.border = src.border; dst.outline = src.outline; dst.outline_w = src.outline_w }
+        4u64 => dst.text = src.text
+        5u64 => { dst.shadow = src.shadow; dst.shadow_geometry = src.shadow_geometry }
+        6u64 => dst.opacity = src.opacity
+        7u64 => dst.transform = src.transform
+        10u64 => dst.radius = src.radius
+        12u64 => { dst.trim_start = src.trim_start; dst.trim_length = src.trim_length }
+        13u64 => dst.blur = src.blur
+        _ => {}
+    }
+}
+
+fn anim_finite_target(g: u64, v: AnimVals) -> bool {
+    match g {
+        0u64 => std.f32.is_finite(v.x) && std.f32.is_finite(v.y)
+        1u64 => std.f32.is_finite(v.w) && std.f32.is_finite(v.h)
+        3u64 => std.f32.is_finite(v.outline_w)
+        5u64 => std.f32.is_finite(v.shadow_geometry[0]) && std.f32.is_finite(v.shadow_geometry[1]) && std.f32.is_finite(v.shadow_geometry[2]) && std.f32.is_finite(v.shadow_geometry[3])
+        6u64 => std.f32.is_finite(v.opacity)
+        10u64 => std.f32.is_finite(v.radius[0]) && std.f32.is_finite(v.radius[1]) && std.f32.is_finite(v.radius[2]) && std.f32.is_finite(v.radius[3])
+        12u64 => std.f32.is_finite(v.trim_start) && std.f32.is_finite(v.trim_length)
+        13u64 => std.f32.is_finite(v.blur)
+        _ => true
+    }
+}
+
+fn anim_finite_shown(g: u64, v: AnimVals) -> bool {
+    if g == 7u64 { transform_values_finite(v.transform) } else { anim_finite_target(g, v) }
+}
+
+fn anim_lerp(a: f32, b: f32, k: f32) -> f32 {
+    a + (b - a) * k
+}
+
+fn anim_mix_into(g: u64, mut dst: AnimVals, from: AnimVals, to: AnimVals, k: f32) {
+    match g {
+        0u64 => { dst.x = anim_lerp(from.x, to.x, k); dst.y = anim_lerp(from.y, to.y, k) }
+        1u64 => { dst.w = clamp_non_neg_finite_f32(anim_lerp(from.w, to.w, k)); dst.h = clamp_non_neg_finite_f32(anim_lerp(from.h, to.h, k)) }
+        2u64 => dst.bg = mix_color(from.bg, to.bg, k)
+        3u64 => {
+            dst.border = [
+                mix_color(from.border[0], to.border[0], k)
+                mix_color(from.border[1], to.border[1], k)
+                mix_color(from.border[2], to.border[2], k)
+                mix_color(from.border[3], to.border[3], k)
+            ]
+            dst.outline = mix_color(from.outline, to.outline, k)
+            let ow = anim_lerp(from.outline_w, to.outline_w, k)
+            dst.outline_w = if ow > 0.0f32 { ow } else { 0.0f32 }
+        }
+        4u64 => dst.text = mix_color(from.text, to.text, k)
+        5u64 => {
+            dst.shadow = mix_color(from.shadow, to.shadow, k)
+            if from.shadow.a == 0u8 {
+                dst.shadow_geometry = to.shadow_geometry
+            } else if to.shadow.a == 0u8 {
+                dst.shadow_geometry = from.shadow_geometry
+            } else {
+                dst.shadow_geometry = [
+                    anim_lerp(from.shadow_geometry[0], to.shadow_geometry[0], k)
+                    anim_lerp(from.shadow_geometry[1], to.shadow_geometry[1], k)
+                    clamp_non_neg_finite_f32(anim_lerp(from.shadow_geometry[2], to.shadow_geometry[2], k))
+                    anim_lerp(from.shadow_geometry[3], to.shadow_geometry[3], k)
+                ]
+            }
+        }
+        6u64 => dst.opacity = anim_lerp(from.opacity, to.opacity, k)
+        7u64 => dst.transform = transform_values_mix(from.transform, to.transform, k)
+        10u64 => {
+            dst.radius = [
+                clamp_non_neg_finite_f32(anim_lerp(from.radius[0], to.radius[0], k))
+                clamp_non_neg_finite_f32(anim_lerp(from.radius[1], to.radius[1], k))
+                clamp_non_neg_finite_f32(anim_lerp(from.radius[2], to.radius[2], k))
+                clamp_non_neg_finite_f32(anim_lerp(from.radius[3], to.radius[3], k))
+            ]
+        }
+        12u64 => {
+            dst.trim_start = anim_lerp(from.trim_start, to.trim_start, k)
+            dst.trim_length = anim_lerp(from.trim_length, to.trim_length, k)
+        }
+        13u64 => dst.blur = clamp_blur_finite_f32(anim_lerp(from.blur, to.blur, k))
+        _ => {}
+    }
+}
+
+fn anim_tint_put_target(mut s: AnimState, f: AnimFore) {
+    s.tint_flags.on = f.tint.is_some()
+    s.tint_flags.deco_on = f.deco.is_some()
+    s.tint_flags.shadow_on = f.shadow.is_some()
+    s.tint_flags.dirty = false
+    if s.tint is .Some(t) {
+        let tc = t
+        if f.tint is .Some(c) { tc.target = c }
+        if f.deco is .Some(c) { tc.deco_target = c }
+        if f.shadow is .Some(c) { tc.shadow_target = c }
+        s.tint = .Some(tc)
+    }
+}
+
+fn anim_tint_snap(mut s: AnimState, f: AnimFore) {
+    anim_tint_put_target(mut s, f)
+    if s.tint is .Some(t) {
+        let tc = t
+        if f.tint is .Some(c) { tc.shown = c }
+        if f.deco is .Some(c) { tc.deco_shown = c }
+        if f.shadow is .Some(c) { tc.shadow_shown = c }
+        s.tint = .Some(tc)
+    }
+}
+
+fn anim_tint_same(mut s: AnimState, f: AnimFore) -> bool {
+    if f.tint.is_some() != s.tint_flags.on || f.deco.is_some() != s.tint_flags.deco_on || f.shadow.is_some() != s.tint_flags.shadow_on {
+        return false
+    }
+    if !anim_fore_any(f) { return true }
+    if !s.tint_flags.dirty { return true }
+    s.tint_flags.dirty = false
+    let .Some(t) = s.tint else { return true }
+    if f.tint is .Some(c) { if t.target != c { return false } }
+    if f.deco is .Some(c) { if t.deco_target != c { return false } }
+    if f.shadow is .Some(c) { if t.shadow_target != c { return false } }
+    true
+}
+
+fn anim_tint_settle(mut s: AnimState) {
+    if !tint_flags_any_on(s.tint_flags) { return }
+    if s.tint is .Some(t) {
+        let tc = t
+        if s.tint_flags.on { tc.shown = tc.target }
+        if s.tint_flags.deco_on { tc.deco_shown = tc.deco_target }
+        if s.tint_flags.shadow_on { tc.shadow_shown = tc.shadow_target }
+        s.tint = .Some(tc)
+    }
+}
+
+fn anim_tint_retarget(mut s: AnimState, f: AnimFore) {
+    if !tint_flags_any_on(s.tint_flags) && !anim_fore_any(f) { return }
+    if s.tint is .Some(t) {
+        let tc = t
+        tc.from = tc.shown
+        tc.from_on = s.tint_flags.on
+        tc.deco_from = tc.deco_shown
+        tc.deco_from_on = s.tint_flags.deco_on
+        tc.shadow_from = tc.shadow_shown
+        tc.shadow_from_on = s.tint_flags.shadow_on
+        s.tint = .Some(tc)
+    }
+    anim_tint_put_target(mut s, f)
+}
+
+fn anim_tint_mix(mut s: AnimState, k: f32) {
+    if !tint_flags_any_on(s.tint_flags) { return }
+    if s.tint is .Some(t) {
+        let tc = t
+        if s.tint_flags.on {
+            tc.shown = if tc.from_on { mix_color(tc.from, tc.target, k) } else if k >= 0.5f32 { tc.target } else { tc.shown }
+        }
+        if s.tint_flags.deco_on {
+            tc.deco_shown = if tc.deco_from_on { mix_color(tc.deco_from, tc.deco_target, k) } else if k >= 0.5f32 { tc.deco_target } else { tc.deco_shown }
+        }
+        if s.tint_flags.shadow_on {
+            tc.shadow_shown = if tc.shadow_from_on { mix_color(tc.shadow_from, tc.shadow_target, k) } else if k >= 0.5f32 { tc.shadow_target } else { tc.shadow_shown }
+        }
+        s.tint = .Some(tc)
+    }
+}
+
+fn anim_is_progress_group(g: u64) -> bool { g >= 2u64 && g <= 6u64 }
+fn anim_is_scalar_group(g: u64) -> bool { g == 0u64 || g == 1u64 || g == 7u64 || g == 10u64 || g == 12u64 || g == 13u64 }
+
+fn anim_slot_group(i: u64) -> u64 {
+    if i < 2u64 { 0u64 } else if i < 4u64 { 1u64 } else if i < 8u64 { 10u64 } else if i < 13u64 { 7u64 } else if i < 15u64 { 12u64 } else { 13u64 }
+}
+
+pub fn anim_scalar_of(v: AnimVals, i: u64) -> f64 {
+    match i {
+        0u64 => v.x.to_f64()
+        1u64 => v.y.to_f64()
+        2u64 => v.w.to_f64()
+        3u64 => v.h.to_f64()
+        4u64 => v.radius[0].to_f64()
+        5u64 => v.radius[1].to_f64()
+        6u64 => v.radius[2].to_f64()
+        7u64 => v.radius[3].to_f64()
+        8u64 => v.transform.translate[0].to_f64()
+        9u64 => v.transform.translate[1].to_f64()
+        10u64 => v.transform.scale[0].to_f64()
+        11u64 => v.transform.scale[1].to_f64()
+        12u64 => v.transform.rotate.to_f64()
+        13u64 => v.trim_start.to_f64()
+        14u64 => v.trim_length.to_f64()
+        _ => v.blur.to_f64()
+    }
+}
+
+fn anim_set_scalar(mut v: AnimVals, i: u64, val: f64) {
+    let f = val.to_f32()
+    match i {
+        0u64 => v.x = f
+        1u64 => v.y = f
+        2u64 => v.w = clamp_non_neg_finite_f32(f)
+        3u64 => v.h = clamp_non_neg_finite_f32(f)
+        4u64 => v.radius[0] = clamp_non_neg_finite_f32(f)
+        5u64 => v.radius[1] = clamp_non_neg_finite_f32(f)
+        6u64 => v.radius[2] = clamp_non_neg_finite_f32(f)
+        7u64 => v.radius[3] = clamp_non_neg_finite_f32(f)
+        8u64 => v.transform.translate[0] = f
+        9u64 => v.transform.translate[1] = f
+        10u64 => v.transform.scale[0] = f
+        11u64 => v.transform.scale[1] = f
+        12u64 => v.transform.rotate = f
+        13u64 => v.trim_start = f
+        14u64 => v.trim_length = f
+        _ => v.blur = clamp_blur_finite_f32(f)
+    }
+}
+
+fn anim_group_spring(c: Curve) -> SpringParams {
+    match c { .Spring(p) => p, .Bezier(_) => smooth_spring() }
+}
+
+fn anim_spring_sample(s: AnimState, i: u64, now: u64) -> (f64, f64, bool) {
+    let g = anim_slot_group(i)
+    let p = anim_group_spring(s.curve[g])
+    let target = anim_scalar_of(s.target, i)
+    let dt = sat_sub_u64(now, s.start_ns[g]).to_f64() / NS_PER_S_F64
+    let (vx, vv) = solve_spring(s.spring_from[i] - target, s.spring_velocity[i], p.m, p.k, p.c, dt)
+    let ax = if vx < 0.0f64 { -vx } else { vx }
+    let av = if vv < 0.0f64 { -vv } else { vv }
+    let rest = ax <= p.eps && av <= p.eps * std.f64.sqrt(p.k / p.m)
+    if rest { (target, 0.0f64, true) } else { (target + vx, vv, false) }
+}
+
+fn anim_curve_slope(s: AnimState, g: u64, t: f64) -> f64 {
+    match s.easing[g] {
+        .Linear => 1.0f64
+        .EaseOut => 3.0f64 * (1.0f64 - t) * (1.0f64 - t)
+        .EaseInOut => if t < 0.5f64 { 12.0f64 * t * t } else { 3.0f64 * (2.0f64 - 2.0f64 * t) * (2.0f64 - 2.0f64 * t) }
+        .EaseIn => 3.0f64 * t * t
+        .CubicBezier => {
+            let h = 1e-3f64
+            let lo = if t - h > 0.0f64 { t - h } else { 0.0f64 }
+            let hi = if t + h < 1.0f64 { t + h } else { 1.0f64 }
+            let de = (curve_progress(.CubicBezier, s.curve[g], hi.to_f32()) - curve_progress(.CubicBezier, s.curve[g], lo.to_f32())).to_f64()
+            de / (hi - lo)
+        }
+        _ => 1.0f64
+    }
+}
+
+fn anim_handoff_sample(s: AnimState, i: u64, now: u64) -> (f64, f64) {
+    let g = anim_slot_group(i)
+    let bit = (1u32 << g.to_u32()).to_u16()
+    if (s.moving & bit) == 0u16 {
+        return (anim_scalar_of(s.shown, i), 0.0f64)
+    }
+    if now < s.start_ns[g] {
+        return (anim_scalar_of(s.from, i), 0.0f64)
+    }
+    if easing_is_spring(s.easing[g]) {
+        let (v, vel, _) = anim_spring_sample(s, i, now)
+        return (v, vel)
+    }
+    let dur = s.dur_ns[g]
+    let elapsed = sat_sub_u64(now, s.start_ns[g])
+    if elapsed >= dur {
+        return (anim_scalar_of(s.target, i), 0.0f64)
+    }
+    let t64 = elapsed.to_f64() / dur.to_f64()
+    let from = anim_scalar_of(s.from, i)
+    let to = anim_scalar_of(s.target, i)
+    let k = curve_progress(s.easing[g], s.curve[g], t64.to_f32()).to_f64()
+    (from + (to - from) * k, (to - from) * anim_curve_slope(s, g, t64) * NS_PER_S_F64 / dur.to_f64())
+}
+
+fn anim_retarget_group(mut s: AnimState, g: u64, cur: AnimVals, fore: AnimFore, tm: AnimTiming, now: u64) {
+    let spec = tm.spec
+    if anim_is_scalar_group(g) && (easing_is_spring(spec.easing) || easing_is_spring(s.easing[g])) {
+        for i in 0u64..ANIM_SCALARS {
+            if anim_slot_group(i) == g {
+                let (hv, hvel) = anim_handoff_sample(s, i, now)
+                s.spring_from[i] = hv
+                s.spring_velocity[i] = hvel
+                anim_set_scalar(mut s.shown, i, hv)
+                if tm.block_velocity is .Some(v0) {
+                    s.spring_velocity[i] = v0
+                }
+            }
+        }
+    }
+    anim_put_group(g, mut s.from, s.shown)
+    anim_put_group(g, mut s.target, cur)
+    if g == 4u64 {
+        anim_tint_retarget(mut s, fore)
+    }
+    s.start_ns[g] = sat_add_u64(now, spec.delay_ms.to_u64() * NS_PER_MS)
+    s.dur_ns[g] = spec.duration_ms.to_u64() * NS_PER_MS
+    s.easing[g] = spec.easing
+    if easing_is_spring(spec.easing) || spec.easing == .CubicBezier {
+        s.curve[g] = tm.curve
+    }
+}
+
+fn anim_step_group(mut s: AnimState, g: u64, now: u64) -> bool {
+    if now < s.start_ns[g] {
+        return true
+    }
+    if easing_is_spring(s.easing[g]) {
+        if anim_is_scalar_group(g) {
+            let rest = true
+            for i in 0u64..ANIM_SCALARS {
+                if anim_slot_group(i) == g {
+                    let (val, _, r) = anim_spring_sample(s, i, now)
+                    anim_set_scalar(mut s.shown, i, val)
+                    rest = rest && r
+                }
+            }
+            if g == 7u64 {
+                let p = anim_group_spring(s.curve[g])
+                let dt = sat_sub_u64(now, s.start_ns[g]).to_f64() / NS_PER_S_F64
+                let (xx, xv) = solve_spring(-1.0f64, 0.0f64, p.m, p.k, p.c, dt)
+                let ax = if xx < 0.0f64 { -xx } else { xx }
+                let av = if xv < 0.0f64 { -xv } else { xv }
+                let aux_rest = ax <= p.eps && av <= p.eps * std.f64.sqrt(p.k / p.m)
+                let saved_t = s.shown.transform.translate
+                let saved_s = s.shown.transform.scale
+                let saved_r = s.shown.transform.rotate
+                let mixed = if aux_rest {
+                    s.target.transform
+                } else {
+                    transform_values_mix(s.from.transform, s.target.transform, (1.0f64 + xx).to_f32())
+                }
+                mixed.translate = saved_t
+                mixed.scale = saved_s
+                mixed.rotate = saved_r
+                s.shown.transform = mixed
+                rest = rest && aux_rest
+            }
+            if rest {
+                anim_put_group(g, mut s.shown, s.target)
+            }
+            return !rest
+        }
+        let p = anim_group_spring(s.curve[g])
+        let dt = sat_sub_u64(now, s.start_ns[g]).to_f64() / NS_PER_S_F64
+        let (xx, xv) = solve_spring(-1.0f64, 0.0f64, p.m, p.k, p.c, dt)
+        let ax = if xx < 0.0f64 { -xx } else { xx }
+        let av = if xv < 0.0f64 { -xv } else { xv }
+        if ax <= p.eps && av <= p.eps * std.f64.sqrt(p.k / p.m) {
+            anim_put_group(g, mut s.shown, s.target)
+            if g == 4u64 { anim_tint_settle(mut s) }
+            return false
+        }
+        let k = std.num.clamp((1.0f64 + xx).to_f32(), 0.0f32, 1.0f32)
+        anim_mix_into(g, mut s.shown, s.from, s.target, k)
+        if g == 4u64 { anim_tint_mix(mut s, k) }
+        return true
+    }
+    let elapsed = sat_sub_u64(now, s.start_ns[g])
+    if elapsed >= s.dur_ns[g] {
+        anim_put_group(g, mut s.shown, s.target)
+        if g == 4u64 { anim_tint_settle(mut s) }
+        return false
+    }
+    let t = (elapsed.to_f64() / s.dur_ns[g].to_f64()).to_f32()
+    let k = curve_progress(s.easing[g], s.curve[g], t)
+    let kc = if anim_is_progress_group(g) { std.num.clamp(k, 0.0f32, 1.0f32) } else { k }
+    anim_mix_into(g, mut s.shown, s.from, s.target, kc)
+    if g == 4u64 { anim_tint_mix(mut s, kc) }
+    true
+}
+
+fn anim_step_finite(mut s: AnimState, g: u64, now: u64) -> bool {
+    let more = anim_step_group(mut s, g, now)
+    if anim_finite_shown(g, s.shown) {
+        return more
+    }
+    anim_put_group(g, mut s.shown, s.target)
+    false
+}
+
+/// Rigidly translates an in-flight position transition by `(dx, dy)` without retargeting.
+pub fn anim_translate(mut s: AnimState, dx: f32, dy: f32) {
+    s.shown.x += dx
+    s.shown.y += dy
+    s.from.x += dx
+    s.from.y += dy
+    s.target.x += dx
+    s.target.y += dy
+    s.spring_from[0] += dx.to_f64()
+    s.spring_from[1] += dy.to_f64()
+}
+
+pub fn anim_clear_blur(mut s: AnimState) {
+    s.target.blur = 0.0f32
+    s.shown.blur = 0.0f32
+    s.from.blur = 0.0f32
+    s.moving = s.moving & (0xffffu16 ^ ANIM_PROP_FILTER)
+    s.held = s.held & (0xffffu16 ^ ANIM_PROP_FILTER)
+}
+
+/// Advances all continuous groups with explicit per-group timings (`per_group` = state-block mode).
+pub fn anim_advance_groups(mut s: AnimState, cur: AnimVals, fore: AnimFore, timings: [AnimTiming; 14], per_group: bool, clk: AnimClock) -> bool {
+    if !s.ready {
+        let prev_surface = s.surface
+        let prev_epoch = s.epoch
+        let prev_parent = s.parent
+        let prev_discrete = s.discrete
+        let prev_tint = s.tint
+        s = anim_state_new()
+        s.ready = true
+        s.surface = prev_surface
+        s.epoch = prev_epoch
+        s.parent = prev_parent
+        s.discrete = prev_discrete
+        s.tint = prev_tint
+        s.target = cur
+        s.from = cur
+        s.shown = cur
+        anim_tint_snap(mut s, fore)
+        if s.tint is .Some(t) {
+            let tc = t
+            tc.from = tc.shown
+            tc.from_on = s.tint_flags.on
+            tc.deco_from = tc.deco_shown
+            tc.deco_from_on = s.tint_flags.deco_on
+            tc.shadow_from = tc.shadow_shown
+            tc.shadow_from_on = s.tint_flags.shadow_on
+            s.tint = .Some(tc)
+        }
+        return false
+    }
+    let groups: [u64; 11] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 10u64, 12u64, 13u64]
+    let moving = s.moving
+    let held = if per_group { s.held & moving } else { 0u16 }
+    for idx in 0u64..11u64 {
+        let g = groups[idx]
+        let bit = (1u32 << g.to_u32()).to_u16()
+        let tm = timings[g]
+        let runs = anim_spec_moves(tm.spec, g)
+        let spatial_reduced = clk.still && (g < 2u64 || g == 7u64 || g == ANIM_RADIUS_GROUP || g == ANIM_TRIM_GROUP)
+        let on = !clk.snap && (runs || (per_group && (held & bit) != 0u16)) && !spatial_reduced && anim_finite_target(g, cur)
+        let snap = !on
+        if on {
+            if g == 5u64 && clk.still {
+                s.from.shadow_geometry = cur.shadow_geometry
+                s.target.shadow_geometry = cur.shadow_geometry
+                s.shown.shadow_geometry = cur.shadow_geometry
+                if s.from.shadow == s.target.shadow {
+                    moving = moving & (0xffffu16 ^ bit)
+                }
+            }
+            let diff = !anim_same_group(g, s.target, cur) || (g == 4u64 && !anim_tint_same(mut s, fore))
+            if diff {
+                if per_group && !runs {
+                    snap = true
+                } else {
+                    anim_retarget_group(mut s, g, cur, fore, tm, clk.now_ns)
+                    moving = moving | bit
+                    if per_group {
+                        held = if tm.block_held { held | bit } else { held & (0xffffu16 ^ bit) }
+                    }
+                }
+            }
+            if !snap && (moving & bit) != 0u16 && !anim_step_finite(mut s, g, clk.now_ns) {
+                moving = moving & (0xffffu16 ^ bit)
+            }
+        }
+        if snap {
+            anim_put_group(g, mut s.target, cur)
+            anim_put_group(g, mut s.shown, cur)
+            if g == 4u64 {
+                anim_tint_snap(mut s, fore)
+            }
+            moving = moving & (0xffffu16 ^ bit)
+        }
+    }
+    s.moving = moving
+    s.held = if per_group { held & moving } else { 0u16 }
+    moving != 0u16
+}
+
+pub fn anim_advance_fore(mut s: AnimState, cur: AnimVals, fore: AnimFore, tm: AnimTiming, clk: AnimClock) -> bool {
+    let timings: [AnimTiming; 14] = [tm; 14]
+    anim_advance_groups(mut s, cur, fore, timings, false, clk)
+}
+
+/// Captures analytical pose at `now`, snaps `shown`/`from`/`target` to it, and clears moving/enter/held bits.
+pub fn anim_snapshot_at(mut s: AnimState, cur: AnimVals, now: u64) -> AnimVals {
+    if !s.ready {
+        s.ready = true
+        s.moving = 0u16
+        s.enter_groups = 0u16
+        s.held = 0u16
+        s.shown = cur
+        s.from = cur
+        s.target = cur
+        return cur
+    }
+    let start = s.shown
+    if (s.moving & ANIM_PROP_TRANSFORM) != 0u16 && now >= s.start_ns[7] {
+        if easing_is_spring(s.easing[7]) {
+            let p = anim_group_spring(s.curve[7])
+            let dt = sat_sub_u64(now, s.start_ns[7]).to_f64() / NS_PER_S_F64
+            let (xx, xv) = solve_spring(-1.0f64, 0.0f64, p.m, p.k, p.c, dt)
+            let ax = if xx < 0.0f64 { -xx } else { xx }
+            let av = if xv < 0.0f64 { -xv } else { xv }
+            start.transform = if ax <= p.eps && av <= p.eps * std.f64.sqrt(p.k / p.m) {
+                s.target.transform
+            } else {
+                transform_values_mix(s.from.transform, s.target.transform, (1.0f64 + xx).to_f32())
+            }
+        } else {
+            let elapsed = sat_sub_u64(now, s.start_ns[7])
+            let k = if elapsed >= s.dur_ns[7] {
+                1.0f32
+            } else {
+                curve_progress(s.easing[7], s.curve[7], (elapsed.to_f64() / s.dur_ns[7].to_f64()).to_f32())
+            }
+            start.transform = transform_values_mix(s.from.transform, s.target.transform, k)
+        }
+    }
+    for i in 0u64..ANIM_SCALARS {
+        let (val, _) = anim_handoff_sample(s, i, now)
+        anim_set_scalar(mut start, i, val)
+    }
+    for g in 2u64..7u64 {
+        let bit = (1u32 << g.to_u32()).to_u16()
+        if (s.moving & bit) != 0u16 {
+            if now < s.start_ns[g] {
+                anim_put_group(g, mut start, s.from)
+            } else if easing_is_spring(s.easing[g]) {
+                let p = anim_group_spring(s.curve[g])
+                let dt = sat_sub_u64(now, s.start_ns[g]).to_f64() / NS_PER_S_F64
+                let (xx, xv) = solve_spring(-1.0f64, 0.0f64, p.m, p.k, p.c, dt)
+                let ax = if xx < 0.0f64 { -xx } else { xx }
+                let av = if xv < 0.0f64 { -xv } else { xv }
+                if ax <= p.eps && av <= p.eps * std.f64.sqrt(p.k / p.m) {
+                    anim_put_group(g, mut start, s.target)
+                    if g == 4u64 { anim_tint_settle(mut s) }
+                } else {
+                    let k = std.num.clamp((1.0f64 + xx).to_f32(), 0.0f32, 1.0f32)
+                    anim_mix_into(g, mut start, s.from, s.target, k)
+                    if g == 4u64 { anim_tint_mix(mut s, k) }
+                }
+            } else {
+                let elapsed = sat_sub_u64(now, s.start_ns[g])
+                if elapsed >= s.dur_ns[g] {
+                    anim_put_group(g, mut start, s.target)
+                    if g == 4u64 { anim_tint_settle(mut s) }
+                } else {
+                    let t = (elapsed.to_f64() / s.dur_ns[g].to_f64()).to_f32()
+                    let kc = std.num.clamp(curve_progress(s.easing[g], s.curve[g], t), 0.0f32, 1.0f32)
+                    anim_mix_into(g, mut start, s.from, s.target, kc)
+                    if g == 4u64 { anim_tint_mix(mut s, kc) }
+                }
+            }
+        }
+    }
+    let groups: [u64; 11] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 10u64, 12u64, 13u64]
+    for idx in 0u64..11u64 {
+        let g = groups[idx]
+        if !anim_finite_shown(g, start) {
+            anim_put_group(g, mut start, s.target)
+        }
+    }
+    s.moving = 0u16
+    s.enter_groups = 0u16
+    s.held = 0u16
+    s.shown = start
+    s.from = start
+    s.target = start
+    start
+}
+
+fn opt_shadows_eq(a: Option<FxShadows>, b: Option<FxShadows>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(sa) => match b { .Some(sb) => fx_shadows_eq(sa, sb), .None => false }
+    }
+}
+
+fn opt_gradient_eq(a: Option<FxGradient>, b: Option<FxGradient>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(ga) => match b { .Some(gb) => ga == gb, .None => false }
+    }
+}
+
+/// Step-end transitions for discrete shadow lists and gradients.
+pub fn anim_advance_discrete_pair(mut s: AnimState, cur: FxValues, shadows_spec: AnimSpec, gradient_spec: AnimSpec, clk: AnimClock) {
+    let .Some(d) = s.discrete else { return }
+    let disc = d
+    let bit_sh = ANIM_PROP_SHADOWS
+    if !disc.ready || clk.snap || clk.still || !anim_spec_moves(shadows_spec, 8u64) {
+        disc.shown.shadows = cur.shadows
+        disc.target.shadows = cur.shadows
+        s.moving = s.moving & (0xffffu16 ^ bit_sh)
+    } else {
+        if !opt_shadows_eq(disc.target.shadows, cur.shadows) {
+            disc.target.shadows = cur.shadows
+            s.start_ns[8] = sat_add_u64(clk.now_ns, shadows_spec.delay_ms.to_u64() * NS_PER_MS)
+            s.dur_ns[8] = shadows_spec.duration_ms.to_u64() * NS_PER_MS
+            s.moving = s.moving | bit_sh
+        }
+        if (s.moving & bit_sh) != 0u16 && sat_sub_u64(clk.now_ns, s.start_ns[8]) >= s.dur_ns[8] {
+            disc.shown.shadows = disc.target.shadows
+            s.moving = s.moving & (0xffffu16 ^ bit_sh)
+        }
+    }
+    let bit_gr = ANIM_PROP_BACKGROUND_PAINT
+    if !disc.ready || clk.snap || clk.still || !anim_spec_moves(gradient_spec, 9u64) {
+        disc.shown.gradient = cur.gradient
+        disc.target.gradient = cur.gradient
+        s.moving = s.moving & (0xffffu16 ^ bit_gr)
+    } else {
+        if !opt_gradient_eq(disc.target.gradient, cur.gradient) {
+            disc.target.gradient = cur.gradient
+            s.start_ns[9] = sat_add_u64(clk.now_ns, gradient_spec.delay_ms.to_u64() * NS_PER_MS)
+            s.dur_ns[9] = gradient_spec.duration_ms.to_u64() * NS_PER_MS
+            s.moving = s.moving | bit_gr
+        }
+        if (s.moving & bit_gr) != 0u16 && sat_sub_u64(clk.now_ns, s.start_ns[9]) >= s.dur_ns[9] {
+            disc.shown.gradient = disc.target.gradient
+            s.moving = s.moving & (0xffffu16 ^ bit_gr)
+        }
+    }
+    disc.ready = true
+    s.discrete = .Some(disc)
+}

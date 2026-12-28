@@ -1,0 +1,532 @@
+// Fingers. The engine knows a pointer, a wheel and a pinch; this turns fingers into those, so that every view works under a finger as it is written:
+// a tap clicks, a finger that moves inside a scroll area scrolls it and throws it, two fingers pinch, a finger that rests selects a word, opens the
+// context menu or lifts what can be dragged. No view asks whether it is touched or clicked.
+//
+// The machine is plain state with a clock of its own events: `take_touch` for what a finger does, `touch_turn` once a turn for what time does.
+namespace zrowui_ui
+
+/// A finger that moved less has not moved.
+const TOUCH_SLOP_PT: f32 = 8.0f32
+/// In a scroll area a press shows only after so long: a finger that scrolls lights nothing up on its way.
+const TOUCH_PRESS_NS: u64 = 80_000_000u64
+const TOUCH_HOLD_NS: u64 = 500_000_000u64
+const TOUCH_AGAIN_NS: u64 = 350_000_000u64
+const TOUCH_AGAIN_PT: f32 = 24.0f32
+/// How much of its speed a thrown list keeps after a millisecond, as `UIScrollView.DecelerationRate.normal`.
+const THROW_KEEPS: f64 = 0.998f64
+/// Points in a second. A slower finger does not throw, a slower list stands still.
+const THROW_MIN: f32 = 60.0f32
+const THROW_STOP: f32 = 12.0f32
+const THROW_MAX: f32 = 8000.0f32
+/// This fast a sheet is thrown off however little it was pulled.
+const THROW_OFF: f32 = 700.0f32
+/// The speed is that of the last moment before the finger left.
+const THROW_WINDOW_NS: u64 = 80_000_000u64
+/// A finger that lay still for longer has stopped the list.
+const THROW_REST_NS: u64 = 60_000_000u64
+/// A list that was thrown against its end is still after so long: the time of the bounce.
+const THROW_END_NS: u64 = 120_000_000u64
+
+@derive(Copy, Eq, Show)
+pub enum TouchKind { Down, Move, Up, Cancel }
+
+pub fn TouchKind.of_word(w: u32) -> TouchKind { match w { 0u32 => .Down, 1u32 => .Move, 2u32 => .Up, _ => .Cancel } }
+
+@derive(Copy, Eq, Show)
+enum TouchMode {
+    Idle,
+    /// Down, and nothing told to the views yet.
+    Waiting,
+    /// The views have the press.
+    Pressed,
+    Scrolling,
+    /// It selects text from the word it rested on.
+    Selecting,
+    /// It holds an end of the selection.
+    Handle,
+    Pinching,
+    /// It pulls a sheet down.
+    Carrying,
+    /// What it was for is done; the rest of its way means nothing.
+    Spent,
+}
+
+@derive(Copy)
+struct TouchSpot { x: f32, y: f32, ns: u64 }
+
+@derive(Copy)
+struct Finger { id: u32, x: f32, y: f32 }
+
+pub struct Touch {
+    mode: TouchMode
+    fingers: Vec<Finger>
+    /// Where and when the first one came down.
+    from: TouchSpot
+    /// Its way, the newest last.
+    way: Vec<TouchSpot>
+    taps: u32
+    last_tap: TouchSpot
+    /// A scroll area is around it that goes sideways, up and down.
+    scrolls: [bool; 2]
+    /// The innermost one of them, which a throw moves.
+    area: Option<zrowui_core_wire.Handle>
+    /// The press is for text, and only an ended tap or a rest is one: a finger that scrolls does not bring up the keyboard.
+    text: bool
+    /// What is under it follows the finger itself: a slider, a handle.
+    grabs: bool
+    /// The sheet around it that can be pulled down, when no list between them can still go up.
+    pulls: Option<zrowui_core_wire.Handle>
+    carry: Carry
+    knobs: Knobs
+    /// It is a button or the like, which does not take the focus away from a field.
+    control: bool
+    rested: bool
+    thrown: Option<[f32; 2]>
+    thrown_ns: u64
+    /// Since when the thrown list stands at its end, 0 for not.
+    end_ns: u64
+    /// The throw has not told the engine that it began.
+    fresh: bool
+    /// Between the two fingers of a pinch.
+    apart: f32
+    /// Something was selected by touch: the menu with Copy and Paste belongs there. The loop takes it.
+    menu: bool
+    /// The finger felt something: the word it selected, the menu it opened.
+    felt: bool
+}
+
+pub fn Touch.new() -> Touch {
+    let none = TouchSpot { x: 0.0f32, y: 0.0f32, ns: 0u64 }
+    Touch {
+        mode: .Idle, fingers: [], from: none, way: [], taps: 0u32, last_tap: none, scrolls: [false, false], area: .None, text: false, grabs: false, pulls: .None, carry: Carry.none(), knobs: Knobs.new(), control: false, rested: false,
+        thrown: .None, thrown_ns: 0u64, end_ns: 0u64, fresh: false, apart: 0.0f32, menu: false, felt: false,
+    }
+}
+
+/// A list runs on after the finger left it.
+pub fn Touch.is_thrown(t: Touch) -> bool { t.thrown.is_some() }
+
+fn far(ax: f32, ay: f32, bx: f32, by: f32, reach: f32) -> bool {
+    let dx = ax - bx
+    let dy = ay - by
+    dx * dx + dy * dy > reach * reach
+}
+
+fn point_at(kind: zrowui_engine.HostInputKind, at: TouchSpot, clicks: u32) -> zrowui_engine.HostInput {
+    let p = zrowui_engine.HostInput.pointer(kind, at.x, at.y, 0u32, 0u32, at.ns)
+    p.click_count = clicks
+    p
+}
+
+/// The smallest thing a finger hits for sure.
+const TOUCH_TARGET_PT: f32 = 44.0f32
+
+/// A finger beside a small button means the button. Only where it would hit nothing that can be clicked.
+fn aim<Msg>(mut t: Touch, mut s: AppSession<Msg>) {
+    let hit = s.engine.hit_test_point(s.win, t.from.x, t.from.y) ?? zrowui_core_wire.NONE_INDEX
+    let c = slot_of_hit<Msg>(s.reconciler, s.engine, hit)
+    while c != zrowui_core_wire.NONE_INDEX {
+        let n = s.reconciler.nodes[c.to_u64()]
+        if any_handler<Msg>(n.handlers, .Click) || any_handler<Msg>(n.handlers, .PointerDown) || takes_text<Msg>(n) { return }
+        c = n.parent
+    }
+    let best = TOUCH_TARGET_PT
+    let to: Option<(f32, f32)> = .None
+    for i in 0u64..s.reconciler.nodes.len() {
+        let n = s.reconciler.nodes[i]
+        if !any_handler<Msg>(n.handlers, .Click) || n.disabled || !s.engine.ctx.tree.is_live(n.handle) { continue }
+        let .Some(b) = s.engine.window_rect(n.handle) else { continue }
+        let around: [f32; 2] = [std.f32.max((TOUCH_TARGET_PT - b.w) / 2.0f32, 0.0f32), std.f32.max((TOUCH_TARGET_PT - b.h) / 2.0f32, 0.0f32)]
+        if b.w <= 2.0f32 || b.h <= 2.0f32 || t.from.x < b.x - around[0] || t.from.x > b.x + b.w + around[0] || t.from.y < b.y - around[1] || t.from.y > b.y + b.h + around[1] { continue }
+        let x = std.f32.clamp(t.from.x, b.x + 1.0f32, b.x + b.w - 1.0f32)
+        let y = std.f32.clamp(t.from.y, b.y + 1.0f32, b.y + b.h - 1.0f32)
+        let away = std.f32.max(std.f32.abs(t.from.x - x), std.f32.abs(t.from.y - y))
+        if away >= best { continue }
+        // It may be scrolled away or covered.
+        let there = slot_of_hit<Msg>(s.reconciler, s.engine, s.engine.hit_test_point(s.win, x, y) ?? zrowui_core_wire.NONE_INDEX)
+        if !slot_within<Msg>(s.reconciler, there, i.to_u32()) { continue }
+        best = away
+        to = .Some((x, y))
+    }
+    if to is .Some(p) { t.from.x = p.0; t.from.y = p.1 }
+}
+
+/// What is under the finger decides what it can do.
+fn look_under<Msg>(mut t: Touch, mut s: AppSession<Msg>) {
+    t.scrolls = [false, false]
+    t.area = .None
+    t.text = false
+    t.grabs = false
+    t.control = false
+    t.pulls = .None
+    let at_start = true
+    let hit = s.engine.hit_test_point(s.win, t.from.x, t.from.y) ?? zrowui_core_wire.NONE_INDEX
+    let c = hit
+    while c != zrowui_core_wire.NONE_INDEX {
+        let h = zrowui_core_wire.Handle.new(c, s.engine.ctx.tree.nodes[c.to_u64()].generation)
+        if s.engine.scroll_info(h) is .Some(i) {
+            if t.area.is_none() && (i.max_x > 0.5f64 || i.max_y > 0.5f64) { t.area = .Some(h) }
+            if i.max_x > 0.5f64 { t.scrolls[0] = true }
+            if i.max_y > 0.5f64 && i.y > 0.5f64 && t.pulls.is_none() { at_start = false }
+            if i.max_y > 0.5f64 || s.engine.pulls_to_refresh(h) { t.scrolls[1] = true }
+        }
+        if s.engine.pump.zoom.find(h).is_some() { t.scrolls = [true, true] }
+        if at_start && t.pulls.is_none() {
+            let own = slot_of_live<Msg>(s.reconciler, h)
+            if own != zrowui_core_wire.NONE_INDEX && s.reconciler.extras.acts.by_slot.get_view(own) is .Some(b) && b.pulls { t.pulls = .Some(h) }
+        }
+        c = s.engine.ctx.tree.nodes[c.to_u64()].parent
+    }
+    let slot = slot_of_hit<Msg>(s.reconciler, s.engine, hit)
+    if slot == zrowui_core_wire.NONE_INDEX { return }
+    if scope_around<Msg>(s.reconciler, slot) != zrowui_core_wire.NONE_INDEX { t.text = true }
+    let first = true
+    while slot != zrowui_core_wire.NONE_INDEX {
+        let i = slot.to_u64()
+        if takes_text<Msg>(s.reconciler.nodes[i]) { t.text = true }
+        if any_handler<Msg>(s.reconciler.nodes[i].handlers, .PointerMove) && any_handler<Msg>(s.reconciler.nodes[i].handlers, .PointerDown) { t.grabs = true }
+        // A button on a selectable text is a button.
+        if any_handler<Msg>(s.reconciler.nodes[i].handlers, .Click) { t.control = !takes_text<Msg>(s.reconciler.nodes[i]) }
+        if first && any_handler<Msg>(s.reconciler.nodes[i].handlers, .Click) { t.text = t.text && takes_text<Msg>(s.reconciler.nodes[i]); return }
+        if t.grabs || t.text && takes_text<Msg>(s.reconciler.nodes[i]) { return }
+        first = false
+        slot = s.reconciler.nodes[i].parent
+    }
+}
+
+fn give_press<Msg>(mut t: Touch, mut s: AppSession<Msg>) needs { zrowui_ffi_shims.ThreadShimC } {
+    if t.mode != .Waiting { return }
+    t.mode = .Pressed
+    s.feed(point_at(.PointerMove, t.from, 0u32))
+    let down = point_at(.PointerDown, t.from, t.taps)
+    down.keeps_focus = t.control
+    s.feed(down)
+}
+
+/// The views hear that the press came to nothing, and that no pointer is over them.
+fn in_field<Msg>(r: Reconciler<Msg>, slot: u32) -> bool {
+    let at = slot
+    while at != zrowui_core_wire.NONE_INDEX {
+        if takes_text<Msg>(r.nodes[at.to_u64()]) { return true }
+        at = r.nodes[at.to_u64()].parent
+    }
+    false
+}
+
+fn take_press_back<Msg>(mut t: Touch, mut s: AppSession<Msg>, at: TouchSpot) needs { zrowui_ffi_shims.ThreadShimC } {
+    if t.mode != .Pressed { return }
+    s.feed(point_at(.PointerCancel, at, 0u32))
+    s.feed(point_at(.PointerExit, at, 0u32))
+}
+
+fn roll<Msg>(mut s: AppSession<Msg>, at: TouchSpot, by: [f32; 2], ns: u64, phase: u32, momentum: u32) needs { zrowui_ffi_shims.ThreadShimC } {
+    let w = zrowui_engine.HostInput.wheel(at.x, at.y, by[0], by[1], ns)
+    w.phase = phase
+    w.momentum = momentum
+    w.touch = true
+    s.feed(w)
+    s.engine.renderer.needs_frame = true
+}
+
+/// The finger came down on the list that runs. Beside it a tap is a tap.
+fn on_thrown<Msg>(t: Touch, mut s: AppSession<Msg>, x: f32, y: f32) -> bool {
+    let .Some(area) = t.area else { return true }
+    let c = s.engine.hit_test_point(s.win, x, y) ?? zrowui_core_wire.NONE_INDEX
+    while c != zrowui_core_wire.NONE_INDEX {
+        if c == area.index { return true }
+        c = s.engine.ctx.tree.nodes[c.to_u64()].parent
+    }
+    false
+}
+
+/// The list stands at the end it runs to.
+fn at_its_end<Msg>(t: Touch, s: AppSession<Msg>, v: [f32; 2]) -> bool {
+    let .Some(area) = t.area else { return false }
+    let .Some(i) = s.engine.scroll_info(area) else { return true }
+    let x = v[0] == 0.0f32 || v[0] > 0.0f32 && i.x >= i.max_x - 0.5f64 || v[0] < 0.0f32 && i.x <= 0.5f64
+    let y = v[1] == 0.0f32 || v[1] > 0.0f32 && i.y >= i.max_y - 0.5f64 || v[1] < 0.0f32 && i.y <= 0.5f64
+    x && y
+}
+
+/// Stops a list that runs on.
+fn catch_throw<Msg>(mut t: Touch, mut s: AppSession<Msg>, ns: u64) -> bool needs { zrowui_ffi_shims.ThreadShimC } {
+    if t.thrown.is_none() { return false }
+    t.thrown = .None
+    if !t.fresh { roll<Msg>(mut s, t.from, [0.0f32, 0.0f32], ns, 0u32, zrowui_core_ax.WHEEL_PHASE_ENDED) }
+    true
+}
+
+fn start_scroll<Msg>(mut t: Touch, mut s: AppSession<Msg>, now: TouchSpot) needs { zrowui_ffi_shims.ThreadShimC } {
+    take_press_back<Msg>(mut t, mut s, now)
+    // The keyboard's work in the field is not over because the page moves.
+    s.reconciler.extras.acts.drag.armed = false
+    t.mode = .Scrolling
+    t.taps = 0u32
+    let (dx, dy) = (now.x - t.from.x, now.y - t.from.y)
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    // The way up to the slop is not made up for: the content starts where the finger is.
+    let k = if len > 0.0f32 { std.f32.max(len - TOUCH_SLOP_PT, 0.0f32) / len } else { 0.0f32 }
+    let by: [f32; 2] = [if t.scrolls[0] { -dx * k } else { 0.0f32 }, if t.scrolls[1] { -dy * k } else { 0.0f32 }]
+    // An area that goes both ways follows a finger that clearly goes one way on that one.
+    if std.f32.abs(dx) > 2.0f32 * std.f32.abs(dy) { by[1] = 0.0f32 } else if std.f32.abs(dy) > 2.0f32 * std.f32.abs(dx) { by[0] = 0.0f32 }
+    roll<Msg>(mut s, t.from, by, now.ns, zrowui_core_ax.WHEEL_PHASE_BEGAN, 0u32)
+}
+
+fn speed_of_way(t: Touch, ns: u64) -> [f32; 2] {
+    let n = t.way.len()
+    if n < 2u64 { return [0.0f32, 0.0f32] }
+    let b = t.way[n - 1u64]
+    if ns > b.ns + THROW_REST_NS { return [0.0f32, 0.0f32] }
+    let i = n - 1u64
+    while i > 0u64 && t.way[i - 1u64].ns <= b.ns && b.ns - t.way[i - 1u64].ns <= THROW_WINDOW_NS { i -= 1u64 }
+    let a = t.way[i]
+    if b.ns <= a.ns { return [0.0f32, 0.0f32] }
+    let secs = (b.ns - a.ns).to_f32() / 1_000_000_000.0f32
+    [std.f32.clamp((b.x - a.x) / secs, -THROW_MAX, THROW_MAX), std.f32.clamp((b.y - a.y) / secs, -THROW_MAX, THROW_MAX)]
+}
+
+fn between(t: Touch) -> (TouchSpot, f32) {
+    let (a, b) = (t.fingers[0], t.fingers[1])
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    (TouchSpot { x: (a.x + b.x) / 2.0f32, y: (a.y + b.y) / 2.0f32, ns: 0u64 }, std.f32.max(std.f32.sqrt(dx * dx + dy * dy), 1.0f32))
+}
+
+fn pinch<Msg>(mut t: Touch, mut s: AppSession<Msg>, ns: u64, phase: u32) needs { zrowui_ffi_shims.ThreadShimC } {
+    let (mid, apart) = if t.fingers.len() >= 2u64 { between(t) } else { (t.from, t.apart) }
+    let by = apart / t.apart - 1.0f32
+    let moved: [f32; 2] = [t.from.x - mid.x, t.from.y - mid.y]
+    t.apart = apart
+    t.from.x = mid.x
+    t.from.y = mid.y
+    s.feed(zrowui_engine.HostInput.pinch(mid.x, mid.y, by, phase, ns))
+    if phase == zrowui_core_ax.WHEEL_PHASE_CHANGED { roll<Msg>(mut s, mid, moved, ns, 0u32, 0u32) }
+    s.engine.renderer.needs_frame = true
+}
+
+/// One thing a finger did. What it means for the app comes out of `next_delivery`.
+pub fn AppSession.take_touch<Msg>(mut s: AppSession<Msg>, mut t: Touch, kind: TouchKind, id: u32, x: f32, y: f32, ns: u64) needs { zrowui_ffi_shims.ThreadShimC } {
+    let at = TouchSpot { x: x, y: y, ns: ns }
+    let known: Option<u64> = .None
+    for i in 0u64..t.fingers.len() { if t.fingers[i].id == id { known = .Some(i) } }
+    match kind {
+        .Down => {
+            if known.is_some() { return }
+            t.fingers.push(Finger { id: id, x: x, y: y })
+            if t.fingers.len() == 2u64 && t.mode != .Selecting && t.mode != .Spent && !s.engine.pump.zoom.areas.is_empty() {
+                take_press_back<Msg>(mut t, mut s, at)
+                if t.mode == .Scrolling { roll<Msg>(mut s, t.from, [0.0f32, 0.0f32], ns, zrowui_core_ax.WHEEL_PHASE_ENDED, 0u32) }
+                t.mode = .Pinching
+                let (mid, apart) = between(t)
+                t.from = TouchSpot { x: mid.x, y: mid.y, ns: ns }
+                t.apart = apart
+                pinch<Msg>(mut t, mut s, ns, zrowui_core_ax.WHEEL_PHASE_BEGAN)
+                return
+            }
+            if t.fingers.len() > 1u64 { return }
+            let on_it = t.thrown.is_some() && on_thrown<Msg>(t, mut s, x, y)
+            let caught = catch_throw<Msg>(mut t, mut s, ns) && on_it
+            let again = !caught && t.taps > 0u32 && ns - std.num.min(t.last_tap.ns, ns) < TOUCH_AGAIN_NS && !far(x, y, t.last_tap.x, t.last_tap.y, TOUCH_AGAIN_PT)
+            t.taps = if again { t.taps + 1u32 } else { 1u32 }
+            t.from = at
+            t.way = [at]
+            t.rested = false
+            if !caught && t.knobs.held_at(x, y) is .Some((held, other)) {
+                t.mode = .Handle
+                let (near, far_end) = (middle(held), middle(other))
+                t.knobs.grip = [x - near[0], y - near[1]]
+                let fixed = TouchSpot { x: far_end[0], y: far_end[1], ns: ns }
+                let down = point_at(.PointerDown, fixed, 1u32)
+                down.keeps_focus = true
+                s.feed(point_at(.PointerMove, fixed, 0u32))
+                s.feed(down)
+                s.feed(point_at(.PointerMove, TouchSpot { x: near[0], y: near[1], ns: ns }, 0u32))
+                return
+            }
+            t.mode = .Waiting
+            aim<Msg>(mut t, mut s)
+            look_under<Msg>(mut t, mut s)
+            // A finger on a list that runs stops it, and does nothing else.
+            if caught { t.mode = .Scrolling; roll<Msg>(mut s, at, [0.0f32, 0.0f32], ns, zrowui_core_ax.WHEEL_PHASE_BEGAN, 0u32); return }
+            if !t.text && !t.scrolls[0] && !t.scrolls[1] || t.grabs { give_press<Msg>(mut t, mut s) }
+        },
+        .Move => {
+            let .Some(i) = known else { return }
+            t.fingers[i].x = x
+            t.fingers[i].y = y
+            if t.mode == .Pinching { if t.fingers.len() >= 2u64 && i < 2u64 { pinch<Msg>(mut t, mut s, ns, zrowui_core_ax.WHEEL_PHASE_CHANGED) }; return }
+            if i != 0u64 { return }
+            let was = t.way[t.way.len() - 1u64]
+            t.way.push(at)
+            if t.way.len() > 32u64 { let _ = try t.way.remove(0u64) }
+            match t.mode {
+                .Waiting | .Pressed => {
+                    let moved = far(x, y, t.way[0].x, t.way[0].y, TOUCH_SLOP_PT)
+                    if !moved { return }
+                    let sideways = std.f32.abs(x - t.way[0].x) > std.f32.abs(y - t.way[0].y)
+                    let goes = if sideways { t.scrolls[0] } else { t.scrolls[1] }
+                    if !sideways && y > t.way[0].y && !t.grabs && !t.rested && t.pulls is .Some(sheet) {
+                        take_press_back<Msg>(mut t, mut s, at)
+                        t.carry = start_carry<Msg>(mut s, .Pull, sheet)
+                        t.from = at
+                        t.mode = .Carrying
+                        return
+                    }
+                    if goes && !t.grabs && !t.rested { start_scroll<Msg>(mut t, mut s, at); return }
+                    // Text is selected by a finger that rests, not by one that goes over it.
+                    if t.text && !t.grabs && !t.rested { take_press_back<Msg>(mut t, mut s, at); t.mode = .Spent; return }
+                    give_press<Msg>(mut t, mut s)
+                    s.feed(point_at(.PointerMove, at, 0u32))
+                },
+                .Scrolling => {
+                    let by: [f32; 2] = [if t.scrolls[0] { was.x - x } else { 0.0f32 }, if t.scrolls[1] { was.y - y } else { 0.0f32 }]
+                    roll<Msg>(mut s, t.from, by, ns, zrowui_core_ax.WHEEL_PHASE_CHANGED, 0u32)
+                },
+                .Selecting => s.feed(point_at(.PointerMove, at, 0u32)),
+                .Handle => s.feed(point_at(.PointerMove, TouchSpot { x: x - t.knobs.grip[0], y: y - t.knobs.grip[1], ns: ns }, 0u32)),
+                .Carrying => t.carry.move_to<Msg>(mut s, y - t.from.y),
+                _ => {},
+            }
+        },
+        .Up | .Cancel => {
+            let .Some(i) = known else { return }
+            let _ = try t.fingers.remove(i)
+            if t.mode == .Pinching {
+                if t.fingers.len() < 2u64 { pinch<Msg>(mut t, mut s, ns, zrowui_core_ax.WHEEL_PHASE_ENDED); t.mode = .Spent }
+                if t.fingers.is_empty() { t.mode = .Idle }
+                return
+            }
+            if i != 0u64 { return }
+            match t.mode {
+                .Waiting | .Pressed => {
+                    if kind == .Cancel { take_press_back<Msg>(mut t, mut s, at) } else {
+                        give_press<Msg>(mut t, mut s)
+                        // The finger may have come down beside what it means, and rolls a little.
+                        let on = if far(x, y, t.way[0].x, t.way[0].y, TOUCH_SLOP_PT) { at } else { TouchSpot { x: t.from.x, y: t.from.y, ns: ns } }
+                        s.feed(point_at(.PointerUp, on, t.taps))
+                        s.feed(point_at(.PointerExit, at, 0u32))
+                        t.last_tap = at
+                        if t.text && t.taps > 1u32 { t.menu = true; show_knobs<Msg>(mut t, mut s) }
+                    }
+                },
+                .Scrolling => {
+                    let v = if kind == .Cancel { [0.0f32, 0.0f32] } else { speed_of_way(t, ns) }
+                    if !t.scrolls[0] { v[0] = 0.0f32 }
+                    if !t.scrolls[1] { v[1] = 0.0f32 }
+                    if std.f32.abs(v[0]) > 2.0f32 * std.f32.abs(v[1]) { v[1] = 0.0f32 } else if std.f32.abs(v[1]) > 2.0f32 * std.f32.abs(v[0]) { v[0] = 0.0f32 }
+                    roll<Msg>(mut s, t.from, [0.0f32, 0.0f32], ns, zrowui_core_ax.WHEEL_PHASE_ENDED, 0u32)
+                    if v[0] * v[0] + v[1] * v[1] > THROW_MIN * THROW_MIN {
+                        t.thrown = .Some([-v[0], -v[1]])
+                        t.thrown_ns = ns
+                        t.end_ns = 0u64
+                        t.fresh = true
+                    }
+                },
+                .Carrying => {
+                    let v = speed_of_way(t, ns)
+                    let off = kind == .Up && (v[1] > THROW_OFF || v[1] > -THROW_OFF / 2.0f32 && t.carry.at > t.carry.size[1] / 3.0f32)
+                    t.carry.let_go<Msg>(mut s, off, ns)
+                },
+                .Handle => {
+                    s.feed(point_at(.PointerUp, TouchSpot { x: x - t.knobs.grip[0], y: y - t.knobs.grip[1], ns: ns }, 1u32))
+                    s.feed(point_at(.PointerExit, at, 0u32))
+                    t.menu = kind == .Up
+                    s.engine.renderer.needs_frame = true
+                },
+                .Selecting => {
+                    show_knobs<Msg>(mut t, mut s)
+                    s.feed(point_at(.PointerUp, at, 2u32))
+                    s.feed(point_at(.PointerExit, at, 0u32))
+                    t.menu = kind == .Up
+                    s.engine.renderer.needs_frame = true
+                },
+                _ => {},
+            }
+            t.mode = if t.fingers.is_empty() { .Idle } else { .Spent }
+        },
+    }
+}
+
+/// What a finger that rests is for: the context menu of the view, a word of a text, or a hold of what can be dragged.
+fn rest_finger<Msg>(mut t: Touch, mut s: AppSession<Msg>, ns: u64) needs { zrowui_ffi_shims.ThreadShimC } {
+    t.rested = true
+    let at = TouchSpot { x: t.from.x, y: t.from.y, ns: ns }
+    let hit = s.engine.hit_test_point(s.win, at.x, at.y) ?? zrowui_core_wire.NONE_INDEX
+    let slot = slot_of_hit<Msg>(s.reconciler, s.engine, hit)
+    let c = slot
+    while c != zrowui_core_wire.NONE_INDEX {
+        if any_handler<Msg>(s.reconciler.nodes[c.to_u64()].handlers, .ContextMenu) {
+            take_press_back<Msg>(mut t, mut s, at)
+            s.feed(point_at(.PointerMove, at, 0u32))
+            let down = point_at(.PointerDown, at, 1u32)
+            down.button = 1u32
+            s.feed(down)
+            let up = point_at(.PointerUp, at, 1u32)
+            up.button = 1u32
+            s.feed(up)
+            s.feed(point_at(.PointerExit, at, 0u32))
+            t.mode = .Spent
+            t.felt = true
+            return
+        }
+        c = s.reconciler.nodes[c.to_u64()].parent
+    }
+    if t.text {
+        // A word: what a double click of the pointer takes.
+        s.feed(point_at(.PointerMove, at, 0u32))
+        let down = point_at(.PointerDown, at, 2u32)
+        // Over a text that is no field the keyboard stays, or all would move away under the finger.
+        down.keeps_focus = slot == zrowui_core_wire.NONE_INDEX || !in_field<Msg>(s.reconciler, slot)
+        s.feed(down)
+        t.mode = .Selecting
+        t.felt = true
+        return
+    }
+    give_press<Msg>(mut t, mut s)
+    if s.reconciler.extras.acts.drag.armed { t.felt = true }
+}
+
+/// What the time does: a press that shows, a finger that rests, a list that runs on. Once a turn; it asks for the frames it needs.
+pub fn AppSession.touch_turn<Msg>(mut s: AppSession<Msg>, mut t: Touch, now: u64) needs { zrowui_ffi_shims.ThreadShimC } {
+    if t.mode == .Waiting && !t.text && now >= t.from.ns + TOUCH_PRESS_NS { give_press<Msg>(mut t, mut s) }
+    if (t.mode == .Waiting || t.mode == .Pressed) && !t.rested && !t.grabs && now >= t.from.ns + TOUCH_HOLD_NS { rest_finger<Msg>(mut t, mut s, now) }
+    t.carry.look<Msg>(mut s, now)
+    let .Some(v) = t.thrown else { return }
+    if now <= t.thrown_ns { return }
+    let ms = std.f64.min((now - t.thrown_ns).to_f64() / 1_000_000.0f64, 100.0f64)
+    let keeps = std.f64.pow(THROW_KEEPS, ms)
+    // The way under an exponential: what is lost of the speed, over the rate it is lost with.
+    let way = (1.0f64 - keeps) / (0.0f64 - std.f64.ln(THROW_KEEPS)) / 1000.0f64
+    let by: [f32; 2] = [(v[0].to_f64() * way).to_f32(), (v[1].to_f64() * way).to_f32()]
+    let left: [f32; 2] = [(v[0].to_f64() * keeps).to_f32(), (v[1].to_f64() * keeps).to_f32()]
+    t.end_ns = if !at_its_end<Msg>(t, s, v) { 0u64 } else if t.end_ns == 0u64 { now } else { t.end_ns }
+    let ends = std.f32.abs(left[0]) < THROW_STOP && std.f32.abs(left[1]) < THROW_STOP || t.end_ns != 0u64 && now >= t.end_ns + THROW_END_NS
+    roll<Msg>(mut s, t.from, by, now, 0u32, if t.fresh { zrowui_core_ax.WHEEL_PHASE_BEGAN } else if ends { zrowui_core_ax.WHEEL_PHASE_ENDED } else { zrowui_core_ax.WHEEL_PHASE_CHANGED })
+    t.fresh = false
+    t.thrown_ns = now
+    t.thrown = if ends { .None } else { .Some(left) }
+}
+
+/// When `touch_turn` has something to do next, `.None`: when a finger moves.
+pub fn Touch.next_wake_ns(t: Touch) -> Option<u64> {
+    if t.thrown.is_some() { return .Some(t.thrown_ns + 1u64) }
+    if t.carry.left_ns != 0u64 { return .Some(t.carry.left_ns + KEPT_NS) }
+    if t.mode == .Waiting && !t.text { return .Some(t.from.ns + TOUCH_PRESS_NS) }
+    if (t.mode == .Waiting || t.mode == .Pressed) && !t.rested && !t.grabs { return .Some(t.from.ns + TOUCH_HOLD_NS) }
+    .None
+}
+
+/// Moves the list around `h` by nearly a page, for a reader of the screen that has no fingers on it.
+fn AppSession.page<Msg>(mut s: AppSession<Msg>, h: zrowui_core_wire.Handle, down: bool) {
+    let at: Option<zrowui_core_wire.Handle> = .Some(h)
+    while at is .Some(here) && s.engine.ctx.tree.is_live(here) {
+        if s.engine.scroll_info(here) is .Some(info) && info.max_y > 0.5f64 {
+            let step = info.view_h.to_f64() * 0.85f64
+            let y = if down { std.num.min(info.y + step, info.max_y) } else { std.num.max(info.y - step, 0.0f64) }
+            let _ = s.engine.scroll_set_offset(here, info.x, y)
+            s.engine.renderer.needs_frame = true
+            return
+        }
+        let up = s.engine.ctx.tree.nodes[here.index.to_u64()].parent
+        at = if up == zrowui_core_wire.NONE_INDEX { .None } else { .Some(zrowui_core_wire.Handle.new(up, s.engine.ctx.tree.nodes[up.to_u64()].generation)) }
+    }
+}

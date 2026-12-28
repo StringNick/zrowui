@@ -1,0 +1,579 @@
+namespace zrowui_text
+
+// B+tree text buffer core types, constants, node storage, and summary helpers.
+// Matches Zig BufferType(1024, 16): CHUNK_MAX = 1024, FANOUT = 16, MAX_HEIGHT = 16.
+// Inner nodes use 4x 64-byte SoA inclusive prefix-sum arrays (p_bytes, p_utf16, p_lines, children)
+// so descent touches only the searched key's 64-byte slice and reads base in O(1).
+// Leaves carry lazy UTF-16 marks (`marks_valid`) and TextBuffer keeps a `TreeFinger` leaf cache.
+
+pub const DEFAULT_CHUNK_MAX: u32 = 1024
+pub const DEFAULT_FANOUT: u32 = 16
+pub const MAX_HEIGHT: u64 = 16
+pub const RELINK_HEIGHT: u32 = 10
+pub const MARK_STEP: u64 = 64
+pub const MARK_COUNT: u64 = 17
+pub const NO_NODE: u32 = 0xFFFF_FFFF
+pub const MAX_BUFFER_BYTES: u32 = (1 << 31) - 1
+
+/// Errors returned by text buffer operations and batch preparation.
+@derive(Copy, Eq, Show)
+pub enum TextError {
+    TextRange
+    BadUtf8
+    TextTooLarge
+    StaleVersion
+    VersionExhausted
+    InvalidPrepared
+    TemporaryLimit
+    Corrupt
+}
+
+/// Monoid summary of a text span.
+@derive(Copy, Eq, Default, Show)
+pub struct Summary {
+    pub bytes: u32
+    pub utf16: u32
+    pub lines: u32
+}
+
+@inline
+pub fn Summary.zero() -> Summary {
+    Summary { bytes: 0, utf16: 0, lines: 0 }
+}
+
+@inline
+@overflow(wrap)
+pub fn Summary.add(a: Summary, b: Summary) -> Summary {
+    Summary { bytes: a.bytes + b.bytes, utf16: a.utf16 + b.utf16, lines: a.lines + b.lines }
+}
+
+@inline
+@overflow(wrap)
+pub fn Summary.sub(a: Summary, b: Summary) -> Summary {
+    Summary { bytes: a.bytes - b.bytes, utf16: a.utf16 - b.utf16, lines: a.lines - b.lines }
+}
+
+/// Position in both UTF-8 bytes and UTF-16 code units.
+@derive(Copy, Eq, Default, Show)
+pub struct Pos {
+    pub byte: u32
+    pub utf16: u32
+}
+
+/// Committed edit record matching zrowui `text_change`.
+@derive(Copy, Eq, Default, Show)
+pub struct Delta {
+    pub version: u64
+    pub start16: u32
+    pub old16: u32
+    pub new16: u32
+    pub start8: u32
+    pub old8: u32
+    pub new8: u32
+}
+
+/// One edit intent against a prepared base version (UTF-16 offsets, sorted, non-overlapping).
+@derive(Copy)
+pub struct TextChange {
+    pub start16: u32
+    pub end16: u32
+    pub text: [u8]
+}
+
+/// Base/candidate geometry of one retained batch change.
+@derive(Copy, Eq, Default, Show)
+pub struct ChangeGeometry {
+    pub start16: u32
+    pub old16: u32
+    pub new16: u32
+    pub start8: u32
+    pub old8: u32
+    pub new8: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct PrepareLimits {
+    pub max_changes: u32
+    pub max_insert_bytes: u32
+}
+
+@derive(Copy, Eq, Default, Show)
+pub struct PreparedInfo {
+    pub before_version: u64
+    pub after_version: u64
+    pub before: Summary
+    pub after: Summary
+    pub supplied_count: u32
+    pub retained_count: u32
+    pub changed: bool
+}
+
+/// Caller-owned temporary memory budget for `prepare_changes`.
+@derive(Copy, Eq, Default, Show)
+pub struct PreparationBudget {
+    pub limit: u64
+    pub used: u64
+    pub peak: u64
+}
+
+pub fn PreparationBudget.new(limit: u64) -> PreparationBudget {
+    PreparationBudget { limit: limit, used: 0, peak: 0 }
+}
+
+pub fn PreparationBudget.reserve(mut b: PreparationBudget, bytes: u64) fails { TextError } {
+    if (b.used > b.limit || bytes > b.limit - b.used) {
+        fail .TemporaryLimit
+    }
+    b.used += bytes
+    if (b.used > b.peak) { b.peak = b.used }
+}
+
+pub fn PreparationBudget.release(mut b: PreparationBudget, bytes: u64) {
+    assert bytes <= b.used
+    b.used -= bytes
+}
+
+/// Summarizes valid UTF-8 bytes using SIMD u8x16 counters.
+@inline
+pub fn summarize_bytes(s: [u8]) -> Summary {
+    Summary {
+        bytes: s.len().to_u32()
+        utf16: utf16_units(s)
+        lines: count_newlines(s)
+    }
+}
+
+/// Validates UTF-8 and summarizes in a single SIMD u8x16 pass.
+@inline
+pub fn summarize_validated(s: [u8]) -> Option<Summary> {
+    let .Some(c) = utf8_valid_counts(s) else { return .None }
+    .Some(Summary {
+        bytes: s.len().to_u32()
+        utf16: c.utf16
+        lines: c.lines
+    })
+}
+
+/// Leaf node storing up to 1024 bytes of valid whole-code-point UTF-8 plus lazy 64B UTF-16 prefix marks.
+@derive(Copy)
+pub struct Leaf {
+    pub data: [u8; 1024]
+    pub len: u32
+    pub marks_valid: bool
+    pub marks: [u16; 17]
+}
+
+pub fn Leaf.empty() -> Leaf {
+    Leaf {
+        data: [0u8; 1024]
+        len: 0
+        marks_valid: true
+        marks: [0u16; 17]
+    }
+}
+
+/// Rebuilds UTF-16 prefix marks starting at 64-byte block `start_block` (`>= 1`).
+/// Callers guarantee bytes strictly before `(start_block - 1) * 64` and `marks[0..start_block]` are valid.
+@overflow(wrap)
+pub fn refresh_leaf_marks_from(mut leaf: Leaf, start_block: u64, sum: Summary) {
+    leaf.marks[0] = 0
+    leaf.marks_valid = true
+    let len = leaf.len.to_u64()
+    if (sum.bytes == sum.utf16 || len < 2 * MARK_STEP) {
+        return
+    }
+    let mask_c0 = std.simd.u8x16.splat(0xC0u8)
+    let val_80 = std.simd.u8x16.splat(0x80u8)
+    let val_f0 = std.simd.u8x16.splat(0xF0u8)
+    let ones = std.simd.u8x16.splat(1u8)
+    let zero32 = std.simd.u32x4.splat(0u32)
+    let i: u64 = if (start_block < 1) { 1 } else { start_block }
+    let prev = leaf.marks[i - 1]
+    while (i * MARK_STEP <= len) {
+        let from = (i - 1) * MARK_STEP
+        prev += utf16_units_64_with(leaf.data, from, mask_c0, val_80, val_f0, ones, zero32).to_u16()
+        leaf.marks[i] = prev
+        i += 1
+    }
+}
+
+/// Rebuilds UTF-16 prefix marks at 64-byte boundaries (skipped for short or ASCII leaves).
+@overflow(wrap)
+pub fn refresh_leaf_marks(mut leaf: Leaf, sum: Summary) {
+    refresh_leaf_marks_from(mut leaf, 1, sum)
+}
+
+/// SoA inner B+tree node with 4x 64-byte contiguous inclusive prefix-sum arrays.
+@derive(Copy)
+pub struct Inner {
+    pub p_bytes: [u32; 16]
+    pub p_utf16: [u32; 16]
+    pub p_lines: [u32; 16]
+    pub children: [u32; 16]
+    pub n: u32
+}
+
+pub fn Inner.empty() -> Inner {
+    Inner {
+        p_bytes: [0u32; 16]
+        p_utf16: [0u32; 16]
+        p_lines: [0u32; 16]
+        children: [NO_NODE; 16]
+        n: 0
+    }
+}
+
+/// Cached root-to-leaf path for the most recently edited leaf (0 tree descents on repeated nearby edits).
+/// Also caches the last resolved `(last_byte, last_utf16)` offset inside that leaf for O(1) cursor follow-ups.
+@derive(Copy)
+pub struct TreeFinger {
+    pub valid: bool
+    pub leaf_id: u32
+    pub path_len: u8
+    pub last_byte: u16
+    pub last_utf16: u16
+    pub end_byte: u16
+    pub end_utf16: u16
+    pub path_nodes: [u32; 16]
+    pub path_slots: [u8; 16]
+    pub base: Summary
+    pub sum: Summary
+}
+
+@inline
+pub fn TreeFinger.empty() -> TreeFinger {
+    TreeFinger {
+        valid: false
+        leaf_id: NO_NODE
+        path_len: 0
+        last_byte: 0
+        last_utf16: 0
+        end_byte: 0
+        end_utf16: 0
+        path_nodes: [NO_NODE; 16]
+        path_slots: [0u8; 16]
+        base: Summary.zero()
+        sum: Summary.zero()
+    }
+}
+
+@repr(u8) @derive(Copy, Eq)
+pub enum KeyKind {
+    Bytes
+    Utf16
+    Lines
+}
+
+@repr(u8) @derive(Copy, Eq)
+pub enum DescendRule {
+    Left
+    Right
+}
+
+@derive(Copy)
+pub struct TreePath {
+    pub nodes: [u32; 16]
+    pub idxs: [u32; 16]
+    pub n: u32
+}
+
+@inline
+pub fn TreePath.empty() -> TreePath {
+    TreePath {
+        nodes: [NO_NODE; 16]
+        idxs: [0; 16]
+        n: 0
+    }
+}
+
+@derive(Copy)
+pub struct TreeLoc {
+    pub leaf_id: u32
+    pub sum: Summary
+    pub base: Summary
+    pub k: u32
+}
+
+@inline
+pub fn summary_field(s: Summary, key: KeyKind) -> u32 {
+    match key {
+        .Bytes => s.bytes
+        .Utf16 => s.utf16
+        .Lines => s.lines
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn inner_child_sum(b: TextBuffer, nid: u64, idx: u64) -> Summary {
+    if (idx == 0) {
+        Summary {
+            bytes: b.inners[nid].p_bytes[0]
+            utf16: b.inners[nid].p_utf16[0]
+            lines: b.inners[nid].p_lines[0]
+        }
+    } else {
+        Summary {
+            bytes: b.inners[nid].p_bytes[idx] - b.inners[nid].p_bytes[idx - 1]
+            utf16: b.inners[nid].p_utf16[idx] - b.inners[nid].p_utf16[idx - 1]
+            lines: b.inners[nid].p_lines[idx] - b.inners[nid].p_lines[idx - 1]
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn inner_child_base(b: TextBuffer, nid: u64, idx: u64) -> Summary {
+    if (idx == 0) {
+        Summary.zero()
+    } else {
+        Summary {
+            bytes: b.inners[nid].p_bytes[idx - 1]
+            utf16: b.inners[nid].p_utf16[idx - 1]
+            lines: b.inners[nid].p_lines[idx - 1]
+        }
+    }
+}
+
+/// Arena-indexed B+tree text buffer (zero raw pointers, zero RC, immutable reads).
+pub struct TextBuffer {
+    pub leaves: Vec<Leaf>
+    pub inners: Vec<Inner>
+    pub free_leaves: Vec<u32>
+    pub free_inners: Vec<u32>
+    pub root: u32
+    pub height: u32
+    pub total: Summary
+    pub version: u64
+    pub max_bytes: u32
+    pub leaf_count: u32
+    pub chunk_max: u32
+    pub fanout: u32
+    pub finger: TreeFinger
+}
+
+pub fn TextBuffer.new(max_bytes: u32) -> TextBuffer {
+    TextBuffer.new_with_shape(max_bytes, DEFAULT_CHUNK_MAX, DEFAULT_FANOUT)
+}
+
+pub fn TextBuffer.new_with_shape(max_bytes: u32, chunk_max: u32, fanout: u32) -> TextBuffer {
+    assert max_bytes <= MAX_BUFFER_BYTES
+    assert chunk_max >= 16 && chunk_max <= DEFAULT_CHUNK_MAX
+    assert fanout >= 8 && fanout <= DEFAULT_FANOUT
+    let leaves: Vec<Leaf> = [Leaf.empty()]
+    TextBuffer {
+        leaves: leaves
+        inners: []
+        free_leaves: []
+        free_inners: []
+        root: 0
+        height: 0
+        total: Summary.zero()
+        version: 0
+        max_bytes: max_bytes
+        leaf_count: 1
+        chunk_max: chunk_max
+        fanout: fanout
+        finger: TreeFinger.empty()
+    }
+}
+
+pub fn TextBuffer.from_bytes(max_bytes: u32, text: [u8]) -> TextBuffer fails { TextError } {
+    let b = TextBuffer.new(max_bytes)
+    if (text.len() > 0) {
+        let _ = b.replace_all(text)?
+    }
+    b.version = 0
+    b
+}
+
+pub fn TextBuffer.from_bytes_with_shape(max_bytes: u32, chunk_max: u32, fanout: u32, text: [u8]) -> TextBuffer fails { TextError } {
+    let b = TextBuffer.new_with_shape(max_bytes, chunk_max, fanout)
+    if (text.len() > 0) {
+        let _ = b.replace_all(text)?
+    }
+    b.version = 0
+    b
+}
+
+pub fn TextBuffer.from_valid(max_bytes: u32, text: ValidSpan) -> TextBuffer fails { TextError } {
+    let b = TextBuffer.new(max_bytes)
+    if (text.bytes.len() > 0) {
+        let _ = b.replace_bytes_valid(0, 0, text)?
+    }
+    b.version = 0
+    b
+}
+
+@inline
+pub fn TextBuffer.len8(b: TextBuffer) -> u32 { b.total.bytes }
+@inline
+pub fn TextBuffer.len16(b: TextBuffer) -> u32 { b.total.utf16 }
+@inline
+pub fn TextBuffer.line_count(b: TextBuffer) -> u32 { b.total.lines + 1 }
+
+@inline
+pub fn finger_set_cursor(mut b: TextBuffer, leaf_id: u32, path: TreePath, base: Summary, sum: Summary, last_byte: u16, last_utf16: u16, end_byte: u16, end_utf16: u16) {
+    let pn = path.n.to_u64()
+    b.finger.valid = true
+    b.finger.leaf_id = leaf_id
+    b.finger.path_len = path.n.to_u8()
+    b.finger.last_byte = last_byte
+    b.finger.last_utf16 = last_utf16
+    b.finger.end_byte = end_byte
+    b.finger.end_utf16 = end_utf16
+    b.finger.base = base
+    b.finger.sum = sum
+    let i: u64 = 0
+    while (i < pn) {
+        b.finger.path_nodes[i] = path.nodes[i]
+        b.finger.path_slots[i] = path.idxs[i].to_u8()
+        i += 1
+    }
+}
+
+@inline
+pub fn finger_set(mut b: TextBuffer, leaf_id: u32, path: TreePath, base: Summary, sum: Summary) {
+    finger_set_cursor(mut b, leaf_id, path, base, sum, 0, 0, 0, 0)
+}
+
+pub fn alloc_leaf(mut b: TextBuffer) -> u32 {
+    if (b.free_leaves.len() > 0) {
+        let idx = b.free_leaves.len() - 1
+        let id = b.free_leaves[idx]
+        b.free_leaves.truncate(idx)
+        let idu = id.to_u64()
+        b.leaves[idu].len = 0
+        b.leaves[idu].marks_valid = true
+        b.leaves[idu].marks[0] = 0
+        return id
+    }
+    let id = b.leaves.len().to_u32()
+    b.leaves.push(Leaf.empty())
+    id
+}
+
+pub fn alloc_leaf_value(mut b: TextBuffer, leaf: Leaf) -> u32 {
+    if (b.free_leaves.len() > 0) {
+        let idx = b.free_leaves.len() - 1
+        let id = b.free_leaves[idx]
+        b.free_leaves.truncate(idx)
+        b.leaves[id.to_u64()] = leaf
+        return id
+    }
+    let id = b.leaves.len().to_u32()
+    b.leaves.push(leaf)
+    id
+}
+
+pub fn release_leaf(mut b: TextBuffer, id: u32) {
+    let idu = id.to_u64()
+    b.leaves[idu].len = 0
+    b.leaves[idu].marks_valid = true
+    b.free_leaves.push(id)
+}
+
+pub fn alloc_inner(mut b: TextBuffer) -> u32 {
+    if (b.free_inners.len() > 0) {
+        let idx = b.free_inners.len() - 1
+        let id = b.free_inners[idx]
+        b.free_inners.truncate(idx)
+        b.inners[id.to_u64()] = Inner.empty()
+        return id
+    }
+    let id = b.inners.len().to_u32()
+    b.inners.push(Inner.empty())
+    id
+}
+
+pub fn release_inner(mut b: TextBuffer, id: u32) {
+    b.inners[id.to_u64()].n = 0
+    b.free_inners.push(id)
+}
+
+/// Vectorized 16-byte slice copy into a leaf buffer at `dst_off` with fast scalar path for short writes.
+@inline
+@overflow(wrap)
+pub fn copy_into_leaf(mut leaf: Leaf, dst_off: u64, src: [u8]) {
+    let n = src.len()
+    if (n == 1) {
+        leaf.data[dst_off] = src[0]
+        return
+    }
+    if (n < 16) {
+        let i: u64 = 0
+        while (i < n) {
+            leaf.data[dst_off + i] = src[i]
+            i += 1
+        }
+        return
+    }
+    let i: u64 = 0
+    while (i + 16 <= n) {
+        let v = std.simd.u8x16.load_slice(src, i)
+        std.simd.u8x16.store_slice(v, mut leaf.data, dst_off + i)
+        i += 16
+    }
+    while (i < n) {
+        leaf.data[dst_off + i] = src[i]
+        i += 1
+    }
+}
+
+/// Overlap-safe vectorized 64-byte/16-byte memmove within a single leaf buffer.
+/// Loads all 4 vectors into registers before storing so arbitrary overlaps remain exact.
+@inline
+@overflow(wrap)
+pub fn memmove_leaf(mut leaf: Leaf, dst_off: u64, src_off: u64, count: u64) {
+    if (count == 0 || dst_off == src_off) { return }
+    if (dst_off < src_off) {
+        let i: u64 = 0
+        while (i + 64 <= count) {
+            let g0 = std.simd.u8x16.load_slice(leaf.data, src_off + i)
+            let g1 = std.simd.u8x16.load_slice(leaf.data, src_off + i + 16)
+            let g2 = std.simd.u8x16.load_slice(leaf.data, src_off + i + 32)
+            let g3 = std.simd.u8x16.load_slice(leaf.data, src_off + i + 48)
+            std.simd.u8x16.store_slice(g0, mut leaf.data, dst_off + i)
+            std.simd.u8x16.store_slice(g1, mut leaf.data, dst_off + i + 16)
+            std.simd.u8x16.store_slice(g2, mut leaf.data, dst_off + i + 32)
+            std.simd.u8x16.store_slice(g3, mut leaf.data, dst_off + i + 48)
+            i += 64
+        }
+        while (i + 16 <= count) {
+            let v = std.simd.u8x16.load_slice(leaf.data, src_off + i)
+            std.simd.u8x16.store_slice(v, mut leaf.data, dst_off + i)
+            i += 16
+        }
+        while (i < count) {
+            leaf.data[dst_off + i] = leaf.data[src_off + i]
+            i += 1
+        }
+    } else {
+        let rem = count
+        while (rem >= 64) {
+            rem -= 64
+            let g0 = std.simd.u8x16.load_slice(leaf.data, src_off + rem)
+            let g1 = std.simd.u8x16.load_slice(leaf.data, src_off + rem + 16)
+            let g2 = std.simd.u8x16.load_slice(leaf.data, src_off + rem + 32)
+            let g3 = std.simd.u8x16.load_slice(leaf.data, src_off + rem + 48)
+            std.simd.u8x16.store_slice(g0, mut leaf.data, dst_off + rem)
+            std.simd.u8x16.store_slice(g1, mut leaf.data, dst_off + rem + 16)
+            std.simd.u8x16.store_slice(g2, mut leaf.data, dst_off + rem + 32)
+            std.simd.u8x16.store_slice(g3, mut leaf.data, dst_off + rem + 48)
+        }
+        while (rem >= 16) {
+            rem -= 16
+            let v = std.simd.u8x16.load_slice(leaf.data, src_off + rem)
+            std.simd.u8x16.store_slice(v, mut leaf.data, dst_off + rem)
+        }
+        while (rem > 0) {
+            rem -= 1
+            leaf.data[dst_off + rem] = leaf.data[src_off + rem]
+        }
+    }
+}
+
+@inline
+pub fn summary_eq(a: Summary, b: Summary) -> bool {
+    a.bytes == b.bytes && a.utf16 == b.utf16 && a.lines == b.lines
+}

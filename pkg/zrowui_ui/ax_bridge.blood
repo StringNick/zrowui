@@ -1,0 +1,382 @@
+namespace zrowui_ui
+
+// Live NSAccessibility / VoiceOver bridge for Pure-Blood `AppSession`:
+//   - Walks the live laid-out tree pre-order (parents before children)
+//   - Maps semantic blocks, text fields, focusable/clickable widgets, and text leaves
+//     to macOS NSAccessibility roles, labels, values, frames, and stable element IDs
+//   - Publishes the snapshot to `ui_host_shim.c` (`zui_macos_host_set_ax_tree`)
+//   - Notifies AppKit (`win_ax_changed`) on layout or focus changes
+//   - Exposes `ax_announce` / `ax_changed` cleanly for `zrowui_ui` hosts (`app/zrow3`).
+
+const ZW_AX_FOCUSED: u32 = 1u32
+const ZW_AX_FOCUSABLE: u32 = 2u32
+const ZW_AX_ENABLED: u32 = 8u32
+const ZW_AX_SELECTED: u32 = 16u32
+const ZW_AX_NO_RANGE: u32 = 0xFFFF_FFFFu32
+
+/// Posts a VoiceOver / UIA screen-reader live announcement on window `win_id` (0 = key/main window).
+pub fn ax_announce(win_id: u64, text: str, assertive: bool) -> i32 needs { zrowui_platform_macos.MacosC, zrowui_platform_windows.Win32C } {
+    if std.os.target() is .MacOs {
+        return zrowui_platform_macos.win_ax_announce(win_id, text, assertive)
+    } else if std.os.target() is .Windows {
+        return zrowui_platform_windows.win_ax_announce(win_id, text, assertive)
+    }
+    -2i32
+}
+
+/// Notifies AppKit / UIA accessibility clients that the window's AX tree layout or focused node changed.
+pub fn ax_changed(win_id: u64, layout: bool, focus_index: u32, focus_gen: u32) needs { zrowui_platform_macos.MacosC, zrowui_platform_windows.Win32C } {
+    if std.os.target() is .MacOs {
+        zrowui_platform_macos.win_ax_changed(win_id, layout, focus_index, focus_gen)
+    } else if std.os.target() is .Windows {
+        zrowui_platform_windows.win_ax_changed(win_id, layout, focus_index, focus_gen)
+    }
+}
+
+priv fn ax_put_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn ax_put_i32(mut out: Vec<u8>, v: i32) {
+    ax_put_u32(mut out, v.to_u32())
+}
+
+priv fn ax_put_f32(mut out: Vec<u8>, v: f32) {
+    ax_put_u32(mut out, v.to_bits())
+}
+
+priv fn ax_put_f64(mut out: Vec<u8>, v: f64) {
+    let bits = v.to_bits()
+    ax_put_u32(mut out, (bits & 0xFFFF_FFFFu64).to_u32())
+    ax_put_u32(mut out, ((bits >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn ax_put_str(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s)
+    ax_put_u32(mut out, b.len().to_u32())
+    for i in 0u64..b.len() { out.push(b[i]) }
+}
+
+/// Collects fallback visible text under `node_idx` when an interactive widget has no explicit `ax_label`.
+priv fn collect_descendant_text(tree: zrowui_core_tree.Tree, root_idx: u32) -> str {
+    let out = ""
+    let n = tree.nodes.len()
+    let stack: Vec<u32> = [root_idx]
+    let steps: u64 = 0u64
+    while !stack.is_empty() && steps < 256u64 {
+        steps += 1u64
+        let cur = stack.pop() catch { NotFound => break }
+        let ci = cur.to_u64()
+        if ci >= n { continue }
+        let node = tree.nodes[ci]
+        if !(node.state is .Live) || node.gfx.has(.Hidden) || node.vis.blocked() { continue }
+        if node.text_len > 0u32 {
+            let h = zrowui_core_wire.Handle.new(cur, node.generation)
+            let t = tree.text_str(h) catch { _ => "" }
+            if !t.is_empty() {
+                if !out.is_empty() { out.push(" ") }
+                out.push(t)
+                if out.len() >= 256u64 { break }
+            }
+        }
+        let child = node.last
+        let csteps: u64 = 0u64
+        while child != zrowui_core_wire.NONE_INDEX && child.to_u64() < n && csteps < 256u64 {
+            stack.push(child)
+            child = tree.nodes[child.to_u64()].prev
+            csteps += 1u64
+        }
+    }
+    out
+}
+
+priv fn slot_is_clickable<Msg>(r: Reconciler<Msg>, h: zrowui_core_wire.Handle) -> bool {
+    let slot = slot_of<Msg>(r, h)
+    if slot == zrowui_core_wire.NONE_INDEX { return false }
+    let i = slot.to_u64()
+    if i >= r.nodes.len() || !r.nodes[i].alive { return false }
+    any_handler<Msg>(r.nodes[i].handlers, .Click) || any_handler<Msg>(r.nodes[i].handlers, .PointerDown)
+}
+
+priv fn slot_is_disabled<Msg>(r: Reconciler<Msg>, h: zrowui_core_wire.Handle) -> bool {
+    let slot = slot_of<Msg>(r, h)
+    if slot == zrowui_core_wire.NONE_INDEX { return false }
+    let i = slot.to_u64()
+    if i >= r.nodes.len() || !r.nodes[i].alive { return false }
+    r.nodes[i].disabled
+}
+
+priv fn slot_is_secure<Msg>(r: Reconciler<Msg>, h: zrowui_core_wire.Handle) -> bool {
+    let slot = slot_of<Msg>(r, h)
+    if slot == zrowui_core_wire.NONE_INDEX { return false }
+    let i = slot.to_u64()
+    if i >= r.nodes.len() || !r.nodes[i].alive { return false }
+    if r.nodes[i].secure { return true }
+    let p = r.nodes[i].parent
+    p != zrowui_core_wire.NONE_INDEX && p.to_u64() < r.nodes.len() && r.nodes[p.to_u64()].alive && r.nodes[p.to_u64()].secure
+}
+
+/// The accessible tree as the hosts take it: a u32 count, then 80 bytes and the strings of each node, parents first (`ui_host_shim.c` has the
+/// layout). `dropped` are the elements that are gone since the last one.
+pub struct AxPack {
+    pub packed: Vec<u8>
+    pub dropped: Vec<u32>
+    pub layout_changed: bool
+    pub focus_changed: bool
+    pub focus_index: u32
+    pub focus_generation: u32
+}
+
+/// Walks the live laid-out tree and publishes its NSAccessibility snapshot to `ui_host_shim.c`.
+/// Automatically notifies AppKit / UIA (`win_ax_changed`) when `win_id != 0` and layout or focus changed.
+pub fn AppSession.sync_ax<Msg>(mut s: AppSession<Msg>, host: u64, win_id: u64) needs {
+    UiRuntimeC,
+    zrowui_platform_macos.MacosC,
+    zrowui_platform_windows.Win32C,
+} {
+    if host == 0u64 { return }
+    let .Some(p) = s.ax_pack() else { return }
+    UiRuntimeC.macos_host_set_ax_tree(host, p.packed.view_of(), p.dropped.view_of())
+    if win_id != 0u64 {
+        ax_changed(
+            win_id,
+            p.layout_changed,
+            if p.focus_changed { p.focus_index } else { 0u32 },
+            if p.focus_changed { p.focus_generation } else { 0u32 },
+        )
+    }
+}
+
+/// The accessible tree when it is another one than the last time, else `.None`.
+pub fn AppSession.ax_pack<Msg>(mut s: AppSession<Msg>) -> Option<AxPack> {
+    let tree = s.engine.ctx.tree
+    let n_nodes = tree.nodes.len()
+    if s.win.index.to_u64() >= n_nodes { return .None }
+
+    let focus_h = s.engine.live_focus(s.win)
+    let focus_idx = if focus_h is .Some(fh) { fh.index } else { 0u32 }
+    let focus_gen = if focus_h is .Some(fh) { fh.generation } else { 0u32 }
+
+    s.reconciler.extras.ax.cache.begin()
+
+    // Packed buffer: reserve 4 bytes for u32 count, filled at the end.
+    let packed: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    let emitted: u32 = 0u32
+
+    // Iterative pre-order walk carrying (node_index, parent_ax_element_id).
+    let stack_node: Vec<u32> = []
+    let stack_parent: Vec<u32> = []
+    let root_node = tree.nodes[s.win.index.to_u64()]
+    let rc_child = root_node.last
+    if s.reconciler.extras.ax_layer_only {
+        let layer = top_layer<Msg>(s.reconciler, s.engine)
+        if layer != zrowui_core_wire.NONE_INDEX && s.reconciler.nodes[layer.to_u64()].focus_trap {
+            stack_node.push(s.reconciler.nodes[layer.to_u64()].handle.index)
+            stack_parent.push(0u32)
+            rc_child = zrowui_core_wire.NONE_INDEX
+        }
+    }
+    let rsteps: u64 = 0u64
+    while rc_child != zrowui_core_wire.NONE_INDEX && rc_child.to_u64() < n_nodes && rsteps <= n_nodes {
+        stack_node.push(rc_child)
+        stack_parent.push(0u32)
+        rc_child = tree.nodes[rc_child.to_u64()].prev
+        rsteps += 1u64
+    }
+
+    let walk_steps: u64 = 0u64
+    let max_walk = n_nodes * 2u64 + 16u64
+    while !stack_node.is_empty() && walk_steps < max_walk {
+        walk_steps += 1u64
+        let ni = stack_node.pop() catch { NotFound => break }
+        let parent_elem = stack_parent.pop() catch { NotFound => 0u32 }
+        let idx = ni.to_u64()
+        if idx >= n_nodes { continue }
+        let node = tree.nodes[idx]
+        if !(node.state is .Live) || node.gfx.has(.Hidden) || node.vis.blocked() { continue }
+
+        let h = zrowui_core_wire.Handle.new(ni, node.generation)
+        let has_sem = node.sem_slot != zrowui_core_wire.NONE_INDEX && node.sem_slot.to_u64() < s.engine.sem_blocks.len()
+        let field_opt = s.engine.field_of(h)
+        let is_field = field_opt.is_some()
+        let is_focusable = (tree.prop(h, zrowui_core_tree.PROP_FOCUSABLE) catch { _ => 0u64 }) != 0u64
+        let is_clickable = slot_is_clickable<Msg>(s.reconciler, h)
+        let is_text_leaf = node.text_len > 0u32 && node.first == zrowui_core_wire.NONE_INDEX
+
+        // Skip pure layout containers with no semantics, interactivity, field, or text.
+        let include = has_sem || is_field || is_focusable || is_clickable || is_text_leaf
+        let next_parent = parent_elem
+
+        if include {
+            let elem_id = s.reconciler.extras.ax.cache.touch(ni, node.generation)
+            next_parent = elem_id
+
+            let role_str = "AXGroup"
+            let subrole_str = ""
+            let label_str = ""
+            let value_str = ""
+            let value_kind: u32 = 0u32
+            let number_val: f64 = 0.0f64
+            let expanded: u32 = 0u32
+            let sel_loc: u32 = ZW_AX_NO_RANGE
+            let sel_len: u32 = 0u32
+            let disabled = slot_is_disabled<Msg>(s.reconciler, h)
+            let selected = false
+
+            if has_sem {
+                let blk = s.engine.sem_blocks[node.sem_slot.to_u64()]
+                let entry = zrowui_core_ax.AxEntry.default()
+                entry.role = blk.role.to_u32()
+                entry.level = blk.level.to_u32()
+                entry.states = blk.states
+                if is_field { entry.flags = zrowui_core_ax.AX_FLAG_TEXT_FIELD }
+                let desc = zrowui_core_ax.ax_describe(entry, blk.label.clone(), blk.value.clone())
+                role_str = desc.role.clone()
+                subrole_str = desc.subrole.clone()
+                label_str = desc.label.clone()
+                value_str = desc.value.clone()
+                value_kind = match desc.value_kind {
+                    .None => 0u32,
+                    .String => 1u32,
+                    .Number => 2u32,
+                }
+                number_val = desc.number
+                expanded = match desc.expanded {
+                    .None => 0u32,
+                    .Collapsed => 1u32,
+                    .Expanded => 2u32,
+                }
+                if !desc.enabled { disabled = true }
+                selected = desc.selected
+                if blk.role == 0u16 && is_clickable {
+                    role_str = "AXButton"
+                }
+            } else if is_field {
+                role_str = "AXTextField"
+            } else if is_clickable {
+                role_str = "AXButton"
+            } else if is_text_leaf {
+                role_str = "AXStaticText"
+            }
+
+            let is_secure = slot_is_secure<Msg>(s.reconciler, h)
+            if field_opt is .Some(fi) {
+                let f = s.engine.fields[fi]
+                if (f.mode & zrowui_core_text_doc.TEXT_MODE_SECURE) != 0u32 { is_secure = true }
+                if is_secure {
+                    role_str = "AXTextField"
+                    subrole_str = "AXSecureTextField"
+                    value_str = ""
+                    value_kind = 0u32
+                    sel_loc = ZW_AX_NO_RANGE
+                    sel_len = 0u32
+                } else {
+                    if f.kind == .Multi {
+                        role_str = "AXTextArea"
+                    } else if role_str == "AXGroup" {
+                        role_str = "AXTextField"
+                    }
+                    value_str = text_of(f)
+                    value_kind = 1u32
+                    let (sa, sf) = f.ed.selection16()
+                    let lo = if sa < sf { sa } else { sf }
+                    let hi = if sa < sf { sf } else { sa }
+                    sel_loc = lo
+                    sel_len = hi - lo
+                }
+                if f.disabled() { disabled = true }
+            } else if is_secure {
+                role_str = "AXTextField"
+                subrole_str = "AXSecureTextField"
+                value_str = ""
+                value_kind = 0u32
+                sel_loc = ZW_AX_NO_RANGE
+                sel_len = 0u32
+            } else if is_text_leaf {
+                let t = tree.text_str(h) catch { _ => "" }
+                if label_str.is_empty() { label_str = t.clone() }
+                if value_str.is_empty() {
+                    value_str = t
+                    value_kind = 1u32
+                }
+            } else if label_str.is_empty() && (is_clickable || is_focusable) {
+                label_str = collect_descendant_text(tree, ni)
+            }
+
+            let is_focused = focus_h == .Some(h)
+            let flags: u32 = 0u32
+            if is_focused { flags = flags | ZW_AX_FOCUSED }
+            if is_focusable || is_field { flags = flags | ZW_AX_FOCUSABLE }
+            if !disabled { flags = flags | ZW_AX_ENABLED }
+            if selected { flags = flags | ZW_AX_SELECTED }
+
+            let rect = s.engine.window_rect(h) ?? zrowui_core_wire.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+
+            // Fixed 80-byte node header (must match `zui_macos_host_set_ax_tree` in ui_host_shim.c).
+            ax_put_u32(mut packed, ni)
+            ax_put_u32(mut packed, node.generation)
+            ax_put_u32(mut packed, elem_id)
+            ax_put_u32(mut packed, parent_elem)
+            ax_put_u32(mut packed, value_kind)
+            ax_put_u32(mut packed, flags)
+            ax_put_u32(mut packed, expanded)
+            ax_put_f64(mut packed, number_val)
+            ax_put_f32(mut packed, rect.x)
+            ax_put_f32(mut packed, rect.y)
+            ax_put_f32(mut packed, rect.w)
+            ax_put_f32(mut packed, rect.h)
+            ax_put_u32(mut packed, sel_loc)
+            ax_put_u32(mut packed, sel_len)
+            ax_put_i32(mut packed, -1i32) // index
+            ax_put_i32(mut packed, -1i32) // row
+            ax_put_i32(mut packed, -1i32) // col
+            ax_put_u32(mut packed, 0u32)  // row_count
+            ax_put_u32(mut packed, 0u32)  // col_count
+            ax_put_str(mut packed, role_str)
+            ax_put_str(mut packed, subrole_str)
+            ax_put_str(mut packed, label_str)
+            ax_put_str(mut packed, value_str)
+            ax_put_u32(mut packed, 0u32)  // linked_count
+            emitted += 1u32
+        }
+
+        // Push children in reverse sibling order so `first` pops next (pre-order).
+        let child = node.last
+        let csteps: u64 = 0u64
+        while child != zrowui_core_wire.NONE_INDEX && child.to_u64() < n_nodes && csteps <= n_nodes {
+            stack_node.push(child)
+            stack_parent.push(next_parent)
+            child = tree.nodes[child.to_u64()].prev
+            csteps += 1u64
+        }
+    }
+
+    // Write emitted count into header bytes 0..4.
+    packed[0u64] = (emitted & 0xFFu32).to_u8()
+    packed[1u64] = ((emitted >> 8u32) & 0xFFu32).to_u8()
+    packed[2u64] = ((emitted >> 16u32) & 0xFFu32).to_u8()
+    packed[3u64] = ((emitted >> 24u32) & 0xFFu32).to_u8()
+
+    let dropped: Vec<u32> = []
+    s.reconciler.extras.ax.cache.sweep(mut dropped)
+
+    let new_hash = zrowui_window.ax_hash_record(0u64, packed.view_of())
+    let prev_hash = s.reconciler.extras.ax.hash
+    let prev_fi = s.reconciler.extras.ax.focus_index
+    let prev_fg = s.reconciler.extras.ax.focus_gen
+    let tree_changed = new_hash != prev_hash || !dropped.is_empty()
+    let focus_changed = focus_idx != prev_fi || focus_gen != prev_fg
+
+    if !tree_changed && !focus_changed && s.reconciler.extras.ax.active { return .None }
+    s.reconciler.extras.ax.active = true
+    s.reconciler.extras.ax.hash = new_hash
+    s.reconciler.extras.ax.focus_index = focus_idx
+    s.reconciler.extras.ax.focus_gen = focus_gen
+    .Some(AxPack {
+        packed: move packed, dropped: move dropped, layout_changed: tree_changed, focus_changed: focus_changed,
+        focus_index: focus_idx, focus_generation: focus_gen,
+    })
+}

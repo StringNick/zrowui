@@ -1,0 +1,116 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct EffectBuiltins
+{
+    float2 zr_size;
+    float zr_scale;
+    float zr_time;
+    float2 zr_origin;
+    float2 zr_target;
+    float4 zr_layer;
+};
+
+struct effect_blend_color_out
+{
+    float4 zr_color [[color(0)]];
+};
+
+struct effect_blend_color_in
+{
+    float2 zr_local [[user(locn0)]];
+};
+
+static inline __attribute__((always_inline))
+float4 zr_content_at(thread const float2& p, constant EffectBuiltins& _43, texture2d<float> zr_content, sampler zr_contentSmplr)
+{
+    return zr_content.sample(zr_contentSmplr, ((p - _43.zr_layer.xy) / _43.zr_layer.zw));
+}
+
+static inline __attribute__((always_inline))
+float4 zr_backdrop_at(thread const float2& p, texture2d<float> zr_backdrop, sampler zr_backdropSmplr, constant EffectBuiltins& _43)
+{
+    return zr_backdrop.sample(zr_backdropSmplr, ((_43.zr_origin + ((p - _43.zr_layer.xy) * _43.zr_scale)) / _43.zr_target));
+}
+
+static inline __attribute__((always_inline))
+float lum(thread const float3& c)
+{
+    return dot(c, float3(0.300000011920928955078125, 0.589999973773956298828125, 0.10999999940395355224609375));
+}
+
+static inline __attribute__((always_inline))
+float3 clip_color(thread float3& c)
+{
+    float3 param = c;
+    float l = lum(param);
+    float n = fast::min(c.x, fast::min(c.y, c.z));
+    float x = fast::max(c.x, fast::max(c.y, c.z));
+    if (n < 0.0)
+    {
+        c = float3(l) + (((c - float3(l)) * l) / float3(l - n));
+    }
+    if (x > 1.0)
+    {
+        c = float3(l) + (((c - float3(l)) * (1.0 - l)) / float3(x - l));
+    }
+    return c;
+}
+
+static inline __attribute__((always_inline))
+float3 set_lum(thread const float3& c, thread const float& l)
+{
+    float3 param = c;
+    float3 param_1 = c + float3(l - lum(param));
+    float3 _169 = clip_color(param_1);
+    return _169;
+}
+
+static inline __attribute__((always_inline))
+float4 effect(thread const float2& p, texture2d<float> zr_backdrop, sampler zr_backdropSmplr, constant EffectBuiltins& _43, texture2d<float> zr_content, sampler zr_contentSmplr)
+{
+    float2 param = p;
+    float4 s = zr_content_at(param, _43, zr_content, zr_contentSmplr);
+    float2 param_1 = p;
+    float4 b = zr_backdrop_at(param_1, zr_backdrop, zr_backdropSmplr, _43);
+    float as = s.w;
+    float ab = b.w;
+    float3 _191;
+    if (as > 0.0)
+    {
+        _191 = s.xyz / float3(as);
+    }
+    else
+    {
+        _191 = float3(0.0);
+    }
+    float3 cs = _191;
+    float3 _205;
+    if (ab > 0.0)
+    {
+        _205 = b.xyz / float3(ab);
+    }
+    else
+    {
+        _205 = float3(0.0);
+    }
+    float3 cb = _205;
+    float3 param_2 = cb;
+    float3 param_3 = cs;
+    float param_4 = lum(param_2);
+    float3 mixed = set_lum(param_3, param_4);
+    return float4(((cs * (1.0 - ab)) + (mixed * ab)) * as, as);
+}
+
+fragment effect_blend_color_out effect_blend_color(effect_blend_color_in in [[stage_in]], constant EffectBuiltins& _43 [[buffer(0)]], texture2d<float> zr_backdrop [[texture(0)]], texture2d<float> zr_content [[texture(1)]], sampler zr_backdropSmplr [[sampler(0)]], sampler zr_contentSmplr [[sampler(1)]])
+{
+    effect_blend_color_out out = {};
+    float2 param = in.zr_local;
+    out.zr_color = effect(param, zr_backdrop, zr_backdropSmplr, _43, zr_content, zr_contentSmplr);
+    return out;
+}
+

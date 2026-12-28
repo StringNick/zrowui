@@ -1,0 +1,52 @@
+This guide takes a finished macOS app to other people's computers and keeps it up to date there. One command builds the package, signs it and uploads it. The app then finds new versions by itself.
+
+`zrowui release` packs for macOS only. For Windows there is `zrowui pack --platform windows`.
+
+## Try it first
+
+```sh
+zrowui release --config zrowui.pack.json --channel canary --ad-hoc --out ./try
+```
+
+`--ad-hoc` needs no certificate and uploads nothing. You get a folder with everything a real release has.
+
+The command shows each step and how long it took. While it waits for Apple, it prints a reminder every 30 seconds. It also shows archive sizes, why a delta was skipped and which file is uploading. Use `--verbose` for more detail or `--quiet` for errors only. Progress goes to standard error, so you can still save the JSON result with `> result.json`.
+
+## A real release
+
+```sh
+zrowui release --config zrowui.pack.json --channel stable --notes notes.md --dmg --notarize --upload
+```
+
+For this you need a Developer ID certificate from Apple and a place for the files. The command first checks that it has all it needs, and says what is missing before it builds anything.
+
+| Set this | For |
+| --- | --- |
+| `SIGN_IDENTITY` | your certificate |
+| `NOTARY_KEYCHAIN_PROFILE` | the check by Apple, without which macOS warns people |
+| `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | the upload |
+
+## What lands on the server
+
+- The **disk image**, for people who install the app for the first time. Its address stays the same, so you can link to it.
+- `latest.json`, which tells an installed app what the newest version is.
+- **Deltas**. A delta has only what changed since the release before, so an update is small.
+- `changelog.json` with your notes for each version.
+
+The tool keeps the last release beside the config to work out the next delta. So make all releases of a channel on the same machine.
+
+## An app that updates itself
+
+You fetch the files, and `zrowui_pack` does the rest. This function makes the new version ready beside the old one:
+
+```blood app/guide_examples/update.blood#prepare
+```
+
+It takes the deltas if there is a way from the installed version, and the whole archive if not. `check_staged` refuses an app that somebody else signed. Run it [beside the interface](/docs/guide/zrowui-lane/), because it takes a while.
+
+When the person agrees to a restart, call `exchange_apps` as the last thing before the program ends, and start it again.
+
+## If something is off
+
+- **A new release is not offered.** Its build number is not higher than the installed one.
+- **The update cannot be installed.** The app runs from the disk image. Ask the person to move it to Applications.

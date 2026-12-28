@@ -1,0 +1,1214 @@
+// Scroll physics & motion state (reusing `zrowui_core_anim`).
+// Reuses `SpringParams`, `spring_from_duration`, `spring_physical`, `smooth_spring`, `go_exp`,
+// and `solve_spring` directly from `zrowui_core_anim`.
+namespace zrowui_core_ax
+
+pub const SCROLL_NOTCH_DIP: f32 = 40.0f32
+pub const SCROLL_WHEEL_GLIDE_NS: i64 = 150_000_000i64
+pub const SCROLL_SMOOTH_NS: i64 = 500_000_000i64
+pub const SCROLL_LINE_DIP: f32 = 40.0f32
+pub const SCROLL_FAR_DIP: f32 = 1e9f32
+pub const SCROLL_TRACK_PAGE_SHARE: f64 = 0.9f64
+pub const SCROLL_LIST_OVERSCAN: u32 = 2u32
+pub const SCROLL_LIST_MAX_ROWS: u32 = 4096u32
+pub const SCROLL_LIST_SEARCH: u32 = 1000u32
+
+pub const SCROLL_AXIS_X: u8 = 1u8
+pub const SCROLL_AXIS_Y: u8 = 2u8
+
+pub const SCROLL_END_SNAP: f64 = 1e-6f64
+pub const SCROLL_FAR_VIEWS: f64 = 3.0f64
+pub const SCROLL_FAR_LANDING_VIEWS: f64 = 1.0f64
+pub const SCROLL_FAR_WAIT_NS: i64 = 1_000_000_000i64
+
+pub const SCROLL_BAR_DEFAULT_WIDTH: f32 = 4.0f32
+/// Between a bar and the edge of its box.
+pub const SCROLL_BAR_EDGE: f32 = 2.0f32
+/// The strip along the edge that takes the pointer for a thin bar.
+pub const SCROLL_BAR_TRACK: f32 = 12.0f32
+pub const SCROLL_BAR_MIN_LEN: f32 = 24.0f32
+pub const SCROLL_BAR_TRACK_PAD: f32 = 2.0f32
+
+pub const MOMENTUM_RATE: f64 = 0.998f64
+pub const MOMENTUM_MIN_START: f64 = 50.0f64
+pub const MOMENTUM_STOP_SPEED: f64 = 10.0f64
+pub const MOMENTUM_MAX_SPEED: f64 = 8000.0f64
+
+const NS_PER_S_I64_SM: i64 = 1_000_000_000i64
+const NS_PER_S_F64_SM: f64 = 1e9f64
+
+/// `tau_ns = -1e6 / ln(0.998)` (~499.50 ms in ns).
+pub fn momentum_tau_ns() -> f64 {
+    -1e6f64 / std.f64.ln(MOMENTUM_RATE)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScrollMotionError {
+    BadSpring
+    NotFinite
+}
+
+fn ns_to_sec_i64(d: i64) -> f64 {
+    let sec = d / NS_PER_S_I64_SM
+    let nsec = d % NS_PER_S_I64_SM
+    sec.to_f64() + nsec.to_f64() / NS_PER_S_F64_SM
+}
+
+fn canon_zero(v: f64) -> f64 {
+    if v == 0.0f64 { 0.0f64 } else { v }
+}
+
+/// FMA-exact zrowui cubic ease-out (`fma(-(u*u), u, 1)`), preserving last-bit parity with `scroll_math.zig`.
+pub fn ease_out_fma(t: f32) -> f32 {
+    let u = 1.0f32 - t
+    std.f32.fma(-(u * u), u, 1.0f32)
+}
+
+pub fn spring_from_duration(duration_ns: i64, bounce: f64) -> zrowui_core_anim.SpringParams fails { ScrollMotionError } {
+    try { zrowui_core_anim.spring_from_duration(duration_ns, bounce)? } catch { _ => fail .BadSpring }
+}
+
+pub fn spring_physical(m: f64, k: f64, c: f64) -> zrowui_core_anim.SpringParams fails { ScrollMotionError } {
+    try { zrowui_core_anim.spring_physical(m, k, c)? } catch { _ => fail .BadSpring }
+}
+
+// ---- Range, clamp, reveal --------------------------------------------------------------------------
+
+@derive(Copy, Show, Default)
+pub struct ScrollOffset {
+    pub x: f64
+    pub y: f64
+}
+
+pub fn ScrollOffset.new(x: f64, y: f64) -> ScrollOffset {
+    ScrollOffset { x: x, y: y }
+}
+
+@derive(Copy, Show, Default)
+pub struct ScrollInset {
+    pub lead_x: f64
+    pub trail_x: f64
+    pub lead_y: f64
+    pub trail_y: f64
+}
+
+@derive(Copy, Show, Default)
+pub struct AxisRange {
+    pub min: f64
+    pub max: f64
+}
+
+@derive(Copy, Show, Default)
+pub struct ScrollRange {
+    pub x: AxisRange
+    pub y: AxisRange
+}
+
+@derive(Copy, Show, Default)
+pub struct ScrollView {
+    pub w: f32
+    pub h: f32
+    pub content_w: f64
+    pub content_h: f64
+    pub axes: u8
+    pub rtl: bool
+    pub inset: ScrollInset
+}
+
+/// Single authoritative offset range calculation (`min = -lead`, `max = max(min, content + trail - view)`).
+pub fn scroll_range(v: ScrollView) -> ScrollRange {
+    let x_scrolls = (v.axes & SCROLL_AXIS_X) != 0u8
+    let y_scrolls = (v.axes & SCROLL_AXIS_Y) != 0u8
+    let x_min = if x_scrolls { -v.inset.lead_x } else { 0.0f64 }
+    let y_min = if y_scrolls { -v.inset.lead_y } else { 0.0f64 }
+    ScrollRange {
+        x: AxisRange {
+            min: canon_zero(x_min)
+            max: if x_scrolls { canon_zero(std.f64.max(x_min, v.content_w + v.inset.trail_x - v.w.to_f64())) } else { 0.0f64 }
+        }
+        y: AxisRange {
+            min: canon_zero(y_min)
+            max: if y_scrolls { canon_zero(std.f64.max(y_min, v.content_h + v.inset.trail_y - v.h.to_f64())) } else { 0.0f64 }
+        }
+    }
+}
+
+pub fn max_scroll(v: ScrollView) -> ScrollOffset {
+    let r = scroll_range(v)
+    ScrollOffset { x: r.x.max, y: r.y.max }
+}
+
+/// Clamps `off` into `[lo, hi]`; NaN maps to 0 before clamping.
+pub fn clamp_range(off: f64, lo: f64, hi: f64) -> f64 {
+    let o = if std.f64.is_nan(off) { 0.0f64 } else { off }
+    canon_zero(std.f64.max(lo, std.f64.min(o, hi)))
+}
+
+/// Minimum-movement offset showing `[pos, pos + size)` inside viewport `[lo, hi)`.
+pub fn scroll_nearest(off: f64, pos: f64, size: f32, lo: f32, hi: f32) -> f64 {
+    let start = pos - off
+    let end = pos + size.to_f64() - off
+    if start < lo.to_f64() {
+        return off - (lo.to_f64() - start)
+    }
+    if end > hi.to_f64() {
+        return off + std.f64.min(end - hi.to_f64(), start - lo.to_f64())
+    }
+    off
+}
+
+@derive(Copy, Show, Default)
+pub struct ScrollBox {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+@derive(Copy, Show)
+pub struct RevealLevel {
+    pub absolute: bool
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub border: [f32; 4]
+    pub inset: [f32; 4]
+    pub content_w: f64
+    pub content_h: f64
+    pub scroll_base: f64
+    pub axes: u8
+    pub rtl: bool
+    pub scroll_x: f64
+    pub scroll_y: f64
+    pub has_range: bool
+    pub range_view: ScrollView
+}
+
+fn reveal_level_view(l: RevealLevel) -> ScrollView {
+    if l.has_range {
+        ScrollView {
+            w: l.w
+            h: l.h
+            content_w: l.range_view.content_w
+            content_h: l.range_view.content_h
+            axes: l.axes
+            rtl: l.rtl
+            inset: l.range_view.inset
+        }
+    } else {
+        ScrollView {
+            w: l.w
+            h: l.h
+            content_w: l.content_w
+            content_h: l.content_h
+            axes: l.axes
+            rtl: l.rtl
+            inset: ScrollInset.default()
+        }
+    }
+}
+
+/// Scrolls ancestor `levels` (innermost first) minimally to reveal `box`. Returns box origin in outermost parent.
+pub fn scroll_reveal(bx: ScrollBox, absolute: bool, mut levels: [RevealLevel]) -> (f32, f32) {
+    let x = bx.x
+    let y = bx.y
+    let child_abs = absolute
+    for i in 0u64..levels.len() {
+        let p = levels[i]
+        if p.axes != 0u8 && !child_abs {
+            let m = scroll_range(reveal_level_view(p))
+            let cx = x.to_f64()
+            let cy = y.to_f64() + p.scroll_base
+            let rtl = (p.axes & SCROLL_AXIS_X) != 0u8 && p.rtl
+            let left = if rtl { m.x.max - p.scroll_x } else { p.scroll_x }
+            let sx = clamp_range(
+                scroll_nearest(left, cx, bx.w, p.border[3] + p.inset[3], p.w - p.border[1] - p.inset[1]),
+                m.x.min,
+                m.x.max,
+            )
+            if rtl {
+                sx = m.x.max - sx
+            }
+            let sy = clamp_range(
+                scroll_nearest(p.scroll_y, cy, bx.h, p.border[0] + p.inset[0], p.h - p.border[2] - p.inset[2]),
+                m.y.min,
+                m.y.max,
+            )
+            if sx != p.scroll_x || sy != p.scroll_y {
+                p.scroll_x = sx
+                p.scroll_y = sy
+                levels[i] = p
+            }
+            let scroll_left = if rtl { m.x.max - p.scroll_x } else { p.scroll_x }
+            x = (cx - scroll_left).to_f32()
+            y = (cy - p.scroll_y).to_f32()
+        }
+        x += p.x
+        y += p.y
+        child_abs = p.absolute
+    }
+    (x, y)
+}
+
+// ---- Wheel, deltas, keys ---------------------------------------------------------------------------
+
+pub fn scroll_by(v: ScrollView, off: ScrollOffset, dx_in: f32, dy: f32) -> Option<ScrollOffset> {
+    let dx = if v.rtl { -dx_in } else { dx_in }
+    let r = scroll_range(v)
+    let x = off.x
+    let y = off.y
+    if dy != 0.0f32 && (v.axes & SCROLL_AXIS_Y) != 0u8 {
+        y = clamp_range(y + dy.to_f64(), r.y.min, r.y.max)
+    }
+    if dx != 0.0f32 && (v.axes & SCROLL_AXIS_X) != 0u8 {
+        x = clamp_range(x + dx.to_f64(), r.x.min, r.x.max)
+    }
+    if x == off.x && y == off.y {
+        .None
+    } else {
+        .Some(ScrollOffset { x: x, y: y })
+    }
+}
+
+pub fn wheel_moves(v: ScrollView, off: ScrollOffset, ahead_x: f64, ahead_y: f64, dx_in: f32, dy: f32) -> bool {
+    let dx = if v.rtl { -dx_in } else { dx_in }
+    let ax = if v.rtl { -ahead_x } else { ahead_x }
+    let both = ScrollView {
+        w: v.w, h: v.h, content_w: v.content_w, content_h: v.content_h,
+        axes: SCROLL_AXIS_X | SCROLL_AXIS_Y, rtl: false, inset: v.inset,
+    }
+    let m = scroll_range(both)
+    if dy != 0.0f32 && (v.axes & SCROLL_AXIS_Y) != 0u8 {
+        let at = clamp_range(off.y + ahead_y, m.y.min, m.y.max)
+        if clamp_range(at + dy.to_f64(), m.y.min, m.y.max) != at {
+            return true
+        }
+    }
+    if dx != 0.0f32 && (v.axes & SCROLL_AXIS_X) != 0u8 {
+        let at = clamp_range(off.x + ax, m.x.min, m.x.max)
+        if clamp_range(at + dx.to_f64(), m.x.min, m.x.max) != at {
+            return true
+        }
+    }
+    false
+}
+
+pub fn scroll_sideways(dx: f32, dy: f32, shift: bool) -> (f32, f32) {
+    if shift && dx == 0.0f32 { (dy, 0.0f32) } else { (dx, dy) }
+}
+
+pub fn clear_length(view: f32, lead: f64, trail: f64) -> f32 {
+    let c = view - (lead + trail).to_f32()
+    if c > 0.0f32 { c } else { view }
+}
+
+pub fn page_size(h: f32) -> f32 {
+    std.f32.max(h - SCROLL_LINE_DIP, h / 2.0f32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScrollKey {
+    LineDown
+    LineUp
+    LineRight
+    LineLeft
+    PageDown
+    PageUp
+    ToStart
+    ToEnd
+}
+
+pub fn scroll_key_from_u32(v: u32) -> Option<ScrollKey> {
+    match v {
+        0u32 => .Some(.LineDown)
+        1u32 => .Some(.LineUp)
+        2u32 => .Some(.LineRight)
+        3u32 => .Some(.LineLeft)
+        4u32 => .Some(.PageDown)
+        5u32 => .Some(.PageUp)
+        6u32 => .Some(.ToStart)
+        7u32 => .Some(.ToEnd)
+        _ => .None
+    }
+}
+
+pub fn scroll_key_delta(key: ScrollKey, view_h: f32) -> (f32, f32) {
+    match key {
+        .LineDown => (0.0f32, SCROLL_LINE_DIP)
+        .LineUp => (0.0f32, -SCROLL_LINE_DIP)
+        .LineRight => (SCROLL_LINE_DIP, 0.0f32)
+        .LineLeft => (-SCROLL_LINE_DIP, 0.0f32)
+        .PageDown => (0.0f32, page_size(view_h))
+        .PageUp => (0.0f32, -page_size(view_h))
+        .ToStart => (0.0f32, -SCROLL_FAR_DIP)
+        .ToEnd => (0.0f32, SCROLL_FAR_DIP)
+    }
+}
+
+pub fn track_page(off: f64, view: f32, lo: f64, hi: f64, forward: bool) -> f64 {
+    let v = view.to_f64()
+    if forward {
+        std.f64.min(hi, off + v * SCROLL_TRACK_PAGE_SHARE)
+    } else {
+        std.f64.max(lo, off - v * SCROLL_TRACK_PAGE_SHARE)
+    }
+}
+
+// ---- Scroll bars geometry --------------------------------------------------------------------------
+
+pub fn scroll_bar_width(w: f32) -> f32 {
+    if w > 0.0f32 { w } else { SCROLL_BAR_DEFAULT_WIDTH }
+}
+
+@derive(Copy, Show, Default)
+pub struct ScrollRect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+pub fn ScrollRect.contains(r: ScrollRect, px: f32, py: f32) -> bool {
+    px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h
+}
+
+@derive(Copy, Show, Default)
+pub struct ScrollBarsGeom {
+    pub vertical: bool
+    pub horizontal: bool
+    pub v: ScrollRect
+    pub h: ScrollRect
+    pub v_track: ScrollRect
+    pub h_track: ScrollRect
+}
+
+@derive(Copy, Show, Default)
+pub struct ScrollThumb {
+    pub pos: f32
+    pub len: f32
+}
+
+pub fn scroll_thumb(pos: f32, track: f32, view: f32, content: f32, offset: f32) -> ScrollThumb {
+    let inner = std.f32.max(track - 2.0f32 * SCROLL_BAR_TRACK_PAD, 0.0f32)
+    if !(content > 0.0f32) || !(inner > 0.0f32) {
+        return ScrollThumb { pos: pos + SCROLL_BAR_TRACK_PAD, len: 0.0f32 }
+    }
+    let thumb = std.f32.min(std.f32.max(inner * view / content, SCROLL_BAR_MIN_LEN), inner)
+    let travel = std.f32.max(inner - thumb, 0.0f32)
+    let at = 0.0f32
+    if content > view {
+        let off = if !std.f32.is_finite(offset) { 0.0f32 } else { offset }
+        at = std.f32.max(0.0f32, std.f32.min(travel * off / (content - view), travel))
+    }
+    ScrollThumb { pos: pos + SCROLL_BAR_TRACK_PAD + at, len: thumb }
+}
+
+pub fn scroll_bars_geom(
+    bx: ScrollRect, inset: [f32; 4], w: f32, h: f32, x: f32, y: f32, axes: u8, width: f32, edge: f32, rtl: bool,
+) -> ScrollBarsGeom {
+    let g = ScrollBarsGeom.default()
+    g.vertical = (axes & SCROLL_AXIS_Y) != 0u8 && h > bx.h + 0.5f32
+    g.horizontal = (axes & SCROLL_AXIS_X) != 0u8 && w > bx.w + 0.5f32
+    let corner = if g.vertical && g.horizontal { width + edge } else { 0.0f32 }
+    let strip = std.f32.max(width + 2.0f32 * edge, SCROLL_BAR_TRACK)
+    // Match `decode_hit_slop_points` and `ScrollState.inset_edges` order: [top, left, bottom, right].
+    let top = inset[0]
+    let left = inset[1]
+    let bottom = inset[2]
+    let right = inset[3]
+    if g.vertical {
+        let track = std.f32.max(bx.h - top - bottom - corner, 0.0f32)
+        g.v_track = ScrollRect { x: bx.x + bx.w - right - strip, y: bx.y + top, w: strip, h: track }
+        let t = scroll_thumb(bx.y + top, track, bx.h, h, y)
+        g.v = ScrollRect { x: bx.x + bx.w - right - width - edge, y: t.pos, w: width, h: t.len }
+        if rtl {
+            g.v_track.x = bx.x + left
+            g.v.x = bx.x + left + edge
+        }
+    }
+    if g.horizontal {
+        let track = std.f32.max(bx.w - left - right - corner, 0.0f32)
+        g.h_track = ScrollRect { x: bx.x + left, y: bx.y + bx.h - bottom - strip, w: track, h: strip }
+        let t = scroll_thumb(bx.x + left, track, bx.w, w, x)
+        g.h = ScrollRect { x: t.pos, y: bx.y + bx.h - bottom - width - edge, w: t.len, h: width }
+        if rtl {
+            g.h_track.x += corner
+            g.h.x = g.h_track.x + g.h_track.w - (t.pos - (bx.x + left)) - t.len
+        }
+    }
+    g
+}
+
+pub fn scroll_bar_radius(bar: ScrollRect) -> f32 {
+    std.f32.min(bar.w, bar.h) / 2.0f32
+}
+
+pub fn scroll_drag_to(from: f64, moved: f32, travel: f32, reach: f64, now: f64) -> f64 {
+    if !(reach > 0.0f64) || !(now > 0.0f64) {
+        return 0.0f64
+    }
+    let share = if travel > 0.0f32 { moved.to_f64() / travel.to_f64() } else { 0.0f64 }
+    let along = from / reach + share
+    std.f64.max(0.0f64, std.f64.min(along, 1.0f64)) * now
+}
+
+pub fn scroll_rescale(off: f64, now: f64, then: f64) -> f64 {
+    if !(now > 0.0f64) { 0.0f64 } else { off / now * then }
+}
+
+/// Sticky section header y-placement (zrowui `pinHeader`), returning `.None` if unchanged.
+pub fn pin_y(header_y: f64, top: f64, size: f64, next_header_y: Option<f64>) -> Option<f64> {
+    let y = std.f64.max(header_y, top)
+    if next_header_y is .Some(ny) {
+        y = std.f64.min(y, ny - size)
+    }
+    if y == header_y { .None } else { .Some(y) }
+}
+
+// ---- Motion channels (delegates spring solver to `zrowui_core_anim`) ------------------------------
+
+@derive(Copy, Show)
+pub struct ScrollAnim {
+    pub duration_ns: i64
+    pub spring: zrowui_core_anim.SpringParams
+    pub velocity: f32
+}
+
+pub fn ScrollAnim.wheel() -> ScrollAnim {
+    ScrollAnim { duration_ns: SCROLL_WHEEL_GLIDE_NS, spring: zrowui_core_anim.smooth_spring(), velocity: 0.0f32 }
+}
+
+pub fn ScrollAnim.smooth() -> ScrollAnim {
+    ScrollAnim { duration_ns: 0i64, spring: zrowui_core_anim.smooth_spring(), velocity: 0.0f32 }
+}
+
+@derive(Copy, Show)
+pub struct ScrollChannel {
+    pub value: f64
+    pub velocity: f64
+    pub target: f64
+    pub at: i64
+    pub moving: bool
+    pub spring: zrowui_core_anim.SpringParams
+    pub curve: bool
+    pub from: f64
+    pub start: i64
+    pub duration_ns: i64
+}
+
+pub fn ScrollChannel.zero() -> ScrollChannel {
+    ScrollChannel {
+        value: 0.0f64, velocity: 0.0f64, target: 0.0f64, at: 0i64, moving: false,
+        spring: zrowui_core_anim.SpringParams { m: 1.0f64, k: 1.0f64, c: 1.0f64, eps: 0.001f64 },
+        curve: false, from: 0.0f64, start: 0i64, duration_ns: 0i64,
+    }
+}
+
+pub fn ScrollChannel.rest(v: f64, now: i64) -> ScrollChannel {
+    let ch = ScrollChannel.zero()
+    ch.value = v
+    ch.target = v
+    ch.at = now
+    ch
+}
+
+pub fn ScrollChannel.retarget(mut ch: ScrollChannel, target: f64, a: ScrollAnim) {
+    if !std.f64.is_finite(target) {
+        ch.velocity = 0.0f64
+        ch.moving = false
+        return
+    }
+    ch.target = target
+    ch.moving = true
+    if a.duration_ns > 0i64 {
+        ch.curve = true
+        ch.from = ch.value
+        ch.start = ch.at
+        ch.duration_ns = a.duration_ns
+        return
+    }
+    ch.curve = false
+    ch.spring = a.spring
+    if a.velocity != 0.0f32 && std.f32.is_finite(a.velocity) {
+        ch.velocity = a.velocity.to_f64()
+    }
+}
+
+@overflow(wrap)
+fn wrap_sub_i64(a: i64, b: i64) -> i64 {
+    a - b
+}
+
+pub fn ScrollChannel.step(mut ch: ScrollChannel, now: i64) {
+    let dt = ns_to_sec_i64(wrap_sub_i64(now, ch.at))
+    if dt <= 0.0f64 {
+        ch.at = now
+        return
+    }
+    ch.at = now
+    if !ch.moving {
+        ch.velocity = 0.0f64
+        return
+    }
+    if !std.f64.is_finite(ch.value) || !std.f64.is_finite(ch.target) || !std.f64.is_finite(ch.velocity) {
+        ch.value = if std.f64.is_finite(ch.target) { ch.target } else { 0.0f64 }
+        ch.velocity = 0.0f64
+        ch.moving = false
+        return
+    }
+    if ch.curve {
+        let d = ns_to_sec_i64(ch.duration_ns)
+        if !(d > 0.0f64) || !std.f64.is_finite(d) {
+            ch.value = ch.target
+            ch.velocity = 0.0f64
+            ch.moving = false
+            return
+        }
+        let t = ns_to_sec_i64(wrap_sub_i64(now, ch.start)) / d
+        if !std.f64.is_finite(t) || t >= 1.0f64 {
+            ch.value = ch.target
+            ch.velocity = 0.0f64
+            ch.moving = false
+            return
+        }
+        if t < 0.0f64 {
+            t = 0.0f64
+        }
+        let span = ch.target - ch.from
+        ch.value = std.f64.fma(span, ease_out_fma(t.to_f32()).to_f64(), ch.from)
+        let h = 1e-3f64
+        let lo = std.f64.max(t - h, 0.0f64)
+        let hi = std.f64.min(t + h, 1.0f64)
+        let de = ease_out_fma(hi.to_f32()).to_f64() - ease_out_fma(lo.to_f32()).to_f64()
+        ch.velocity = span * de / (hi - lo) / d
+        if !std.f64.is_finite(ch.value) || !std.f64.is_finite(ch.velocity) {
+            ch.value = ch.target
+            ch.velocity = 0.0f64
+            ch.moving = false
+        }
+        return
+    }
+    let (sx, sv) = zrowui_core_anim.solve_spring(
+        ch.value - ch.target, ch.velocity, ch.spring.m, ch.spring.k, ch.spring.c, dt,
+    )
+    if !std.f64.is_finite(sx) || !std.f64.is_finite(sv) {
+        ch.value = ch.target
+        ch.velocity = 0.0f64
+        ch.moving = false
+        return
+    }
+    ch.value = ch.target + sx
+    ch.velocity = sv
+    if std.f64.abs(sx) <= ch.spring.eps
+        && std.f64.abs(sv) <= ch.spring.eps * std.f64.sqrt(ch.spring.k / ch.spring.m)
+    {
+        ch.value = ch.target
+        ch.velocity = 0.0f64
+        ch.moving = false
+    }
+}
+
+pub fn ScrollChannel.head_for(mut ch: ScrollChannel, to: f64, a: ScrollAnim, now: i64) {
+    ch.step(now)
+    if to == ch.target && (ch.moving || ch.value == to) {
+        return
+    }
+    ch.retarget(to, a)
+}
+
+// ---- Far jumps, glides, Motion ---------------------------------------------------------------------
+
+pub fn far_landing(cur: f64, target: f64, extent: f64, lo: f64, hi: f64) -> Option<f64> {
+    if !(extent > 0.0f64) || !std.f64.is_finite(target) || !std.f64.is_finite(cur) {
+        return .None
+    }
+    let t = clamp_range(target, lo, hi)
+    let d = t - cur
+    if std.f64.abs(d) <= SCROLL_FAR_VIEWS * extent {
+        return .None
+    }
+    let sign = if d > 0.0f64 { 1.0f64 } else { -1.0f64 }
+    .Some(clamp_range(t - sign * SCROLL_FAR_LANDING_VIEWS * extent, lo, hi))
+}
+
+@derive(Copy, Show)
+pub struct FarJump {
+    pub has_land_x: bool
+    pub land_x: f64
+    pub has_land_y: bool
+    pub land_y: f64
+    pub to_x: f32
+    pub to_y: f32
+    pub anim: ScrollAnim
+    pub since: i64
+    pub has_row: bool
+    pub row: u32
+    pub row_inset: f64
+    pub cause: u8
+}
+
+@derive(Copy, Show)
+pub struct WheelGlide {
+    pub x: ScrollChannel
+    pub y: ScrollChannel
+    pub done_x: f64
+    pub done_y: f64
+    pub applied_x: f64
+    pub applied_y: f64
+}
+
+@derive(Copy, Show)
+pub struct ToGlide {
+    pub x: ScrollChannel
+    pub y: ScrollChannel
+    pub to_x: f64
+    pub to_y: f64
+    pub anim: ScrollAnim
+    pub moved: bool
+    pub headed_x: f64
+    pub headed_y: f64
+    pub placed: bool
+    pub vel_x: f32
+    pub vel_y: f32
+    pub last_app_x: f32
+    pub last_app_y: f32
+    pub stepped_x: f64
+    pub stepped_y: f64
+    pub has_stepped: bool
+}
+
+pub struct ScrollMotion {
+    pub x: f64
+    pub y: f64
+    pub app_x: f32
+    pub app_y: f32
+    pub min_x: f32
+    pub min_y: f32
+    pub max_x: f32
+    pub max_y: f32
+    pub min_x_f64: f64
+    pub min_y_f64: f64
+    pub max_x_f64: f64
+    pub max_y_f64: f64
+    pub wheel: Option<WheelGlide>
+    pub to: Option<ToGlide>
+    pub far: Option<FarJump>
+    pub moved_in_frame: bool
+    pub glides_closed: u32
+}
+
+pub fn ScrollMotion.new() -> ScrollMotion {
+    ScrollMotion {
+        x: 0.0f64, y: 0.0f64, app_x: 0.0f32, app_y: 0.0f32,
+        min_x: 0.0f32, min_y: 0.0f32, max_x: 0.0f32, max_y: 0.0f32,
+        min_x_f64: 0.0f64, min_y_f64: 0.0f64, max_x_f64: 0.0f64, max_y_f64: 0.0f64,
+        wheel: .None, to: .None, far: .None,
+        moved_in_frame: false, glides_closed: 0u32,
+    }
+}
+
+pub fn ScrollMotion.offset(m: ScrollMotion) -> ScrollOffset {
+    ScrollOffset { x: m.x, y: m.y }
+}
+
+pub fn ScrollMotion.wheel_moving(m: ScrollMotion) -> bool {
+    if m.wheel is .Some(g) { g.x.moving || g.y.moving } else { false }
+}
+
+pub fn ScrollMotion.to_moving(m: ScrollMotion) -> bool {
+    if m.to is .Some(g) { g.x.moving || g.y.moving } else { false }
+}
+
+pub fn ScrollMotion.gliding(m: ScrollMotion) -> bool {
+    m.wheel_moving() || m.to_moving()
+}
+
+pub fn ScrollMotion.animating(m: ScrollMotion) -> bool {
+    m.moved_in_frame || m.gliding()
+}
+
+pub fn ScrollMotion.glide_target_y(m: ScrollMotion, v: ScrollView) -> Option<f64> {
+    let r = scroll_range(v).y
+    if m.to is .Some(g) {
+        return .Some(clamp_range(g.to_y, r.min, r.max))
+    }
+    if m.wheel is .Some(g) {
+        if g.y.moving {
+            return .Some(clamp_range(m.y + (g.y.target - g.done_y), r.min, r.max))
+        }
+    }
+    .None
+}
+
+pub fn ScrollMotion.move_to(mut m: ScrollMotion, o: ScrollOffset) {
+    m.x = o.x
+    m.y = o.y
+    m.app_x = o.x.to_f32()
+    m.app_y = o.y.to_f32()
+}
+
+pub fn ScrollMotion.set_offset(mut m: ScrollMotion, o: ScrollOffset) {
+    m.wheel = .None
+    m.to = .None
+    m.far = .None
+    m.move_to(o)
+}
+
+pub fn ScrollMotion.layout_offset(mut m: ScrollMotion, y: f64) {
+    let d = y - m.y
+    if m.to is .Some(g0) {
+        let g = g0
+        if g.placed && d != 0.0f64 && std.f64.is_finite(d) {
+            g.y.value += d
+            if g.y.curve {
+                let elapsed = wrap_sub_i64(g.y.at, g.y.start)
+                g.y.from = g.y.value
+                g.y.start = g.y.at
+                g.y.duration_ns = if g.y.duration_ns - elapsed > 1i64 { g.y.duration_ns - elapsed } else { 1i64 }
+            }
+            m.to = .Some(g)
+        }
+    }
+    m.y = y
+    m.app_y = y.to_f32()
+}
+
+fn motion_wheel_ahead(m: ScrollMotion) -> (f64, f64) {
+    if m.wheel is .Some(g) {
+        (g.x.target - g.done_x, g.y.target - g.done_y)
+    } else {
+        (0.0f64, 0.0f64)
+    }
+}
+
+pub fn ScrollMotion.takes(m: ScrollMotion, v: ScrollView, dx: f32, dy: f32, precise: bool, reduce_motion: bool) -> bool {
+    if !precise && !reduce_motion {
+        let (ax, ay) = motion_wheel_ahead(m)
+        wheel_moves(v, m.offset(), ax, ay, dx, dy)
+    } else {
+        scroll_by(v, m.offset(), dx, dy).is_some()
+    }
+}
+
+fn motion_wheel_notch(mut m: ScrollMotion, now: i64, dx: f32, dy: f32) {
+    let g = match m.wheel {
+        .Some(wg) => wg
+        .None => WheelGlide {
+            x: ScrollChannel.rest(0.0f64, now), y: ScrollChannel.rest(0.0f64, now),
+            done_x: 0.0f64, done_y: 0.0f64, applied_x: 0.0f64, applied_y: 0.0f64,
+        }
+    }
+    m.to = .None
+    m.far = .None
+    g.x.step(now)
+    g.y.step(now)
+    if dx != 0.0f32 {
+        g.x.retarget(g.x.target + dx.to_f64(), ScrollAnim.wheel())
+    }
+    if dy != 0.0f32 {
+        g.y.retarget(g.y.target + dy.to_f64(), ScrollAnim.wheel())
+    }
+    m.wheel = .Some(g)
+}
+
+pub fn ScrollMotion.scroll_event(mut m: ScrollMotion, now: i64, v: ScrollView, dx: f32, dy: f32, precise: bool, reduce_motion: bool) -> bool {
+    if !precise && !reduce_motion {
+        let (ax, ay) = motion_wheel_ahead(m)
+        if !wheel_moves(v, m.offset(), ax, ay, dx, dy) {
+            return false
+        }
+        motion_wheel_notch(mut m, now, dx, dy)
+        return true
+    }
+    m.wheel = .None
+    if scroll_by(v, m.offset(), dx, dy) is .Some(o) {
+        m.far = .None
+        m.to = .None
+        m.move_to(o)
+        return true
+    }
+    false
+}
+
+pub fn ScrollMotion.scroll_to(mut m: ScrollMotion, x: f32, y: f32, anim: ScrollAnim) fails { ScrollMotionError } {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+        fail .NotFinite
+    }
+    if m.to is .Some(g0) {
+        let g = g0
+        g.to_x = x.to_f64()
+        g.to_y = y.to_f64()
+        g.anim = anim
+        g.moved = true
+        m.to = .Some(g)
+    } else {
+        m.to = .Some(ToGlide {
+            x: ScrollChannel.zero(), y: ScrollChannel.zero(),
+            to_x: x.to_f64(), to_y: y.to_f64(), anim: anim, moved: true,
+            headed_x: 0.0f64, headed_y: 0.0f64, placed: false, vel_x: 0.0f32, vel_y: 0.0f32,
+            last_app_x: 0.0f32, last_app_y: 0.0f32, stepped_x: 0.0f64, stepped_y: 0.0f64, has_stepped: false,
+        })
+    }
+}
+
+pub fn ScrollMotion.glide_to(mut m: ScrollMotion, x: f32, y: f32, anim: ScrollAnim, vx: f32, vy: f32) fails { ScrollMotionError } {
+    m.scroll_to(x, y, anim)?
+    m.wheel = .None
+    m.far = .None
+    if m.to is .Some(g0) {
+        let g = g0
+        g.vel_x = vx
+        g.vel_y = vy
+        m.to = .Some(g)
+    }
+}
+
+pub fn ScrollMotion.set_from_app(mut m: ScrollMotion, x: f32, y: f32) {
+    m.app_x = x
+    m.app_y = y
+}
+
+fn snap_end(off: f64, lo: f64, hi: f64) -> f64 {
+    let c = clamp_range(off, lo, hi)
+    if hi - c < SCROLL_END_SNAP {
+        return hi
+    }
+    if c - lo < SCROLL_END_SNAP {
+        return lo
+    }
+    c
+}
+
+fn motion_finish_glide(mut m: ScrollMotion, v: ScrollView, g: WheelGlide) {
+    let r = scroll_range(v)
+    let o = m.offset()
+    if (v.axes & SCROLL_AXIS_X) != 0u8 {
+        let want = if v.rtl { -g.done_x } else { g.done_x }
+        o.x = snap_end(o.x + (want - g.applied_x), r.x.min, r.x.max)
+    }
+    if (v.axes & SCROLL_AXIS_Y) != 0u8 {
+        o.y = snap_end(o.y + (g.done_y - g.applied_y), r.y.min, r.y.max)
+    }
+    if o.x != m.x || o.y != m.y {
+        m.move_to(o)
+        m.glides_closed += 1u32
+    }
+}
+
+fn motion_glide_wheel(mut m: ScrollMotion, now: i64, v: ScrollView) {
+    let .Some(g) = m.wheel else { return }
+    if m.app_x != m.x.to_f32() || m.app_y != m.y.to_f32() || m.to.is_some() {
+        m.wheel = .None
+        return
+    }
+    g.x.step(now)
+    g.y.step(now)
+    let dx = g.x.value - g.done_x
+    let dy = g.y.value - g.done_y
+    g.done_x = g.x.value
+    g.done_y = g.y.value
+    let moved = false
+    let before = m.offset()
+    if scroll_by(v, before, dx.to_f32(), dy.to_f32()) is .Some(o) {
+        m.to = .None
+        m.move_to(o)
+        g.applied_x += o.x - before.x
+        g.applied_y += o.y - before.y
+        moved = true
+    }
+    if !g.x.moving && !g.y.moving {
+        if moved || (dx == 0.0f64 && dy == 0.0f64) {
+            motion_finish_glide(mut m, v, g)
+        }
+        m.wheel = .None
+    } else if !moved && (dx != 0.0f64 || dy != 0.0f64) {
+        m.wheel = .None
+    } else {
+        m.wheel = .Some(g)
+    }
+}
+
+fn motion_glide_to_step(mut m: ScrollMotion, now: i64, reduce_motion: bool) -> (bool, f64, f64) {
+    let .Some(g) = m.to else { return (false, m.x, m.y) }
+    if !g.placed {
+        g.x = ScrollChannel.rest(m.x, now)
+        g.y = ScrollChannel.rest(m.y, now)
+        g.placed = true
+        g.moved = true
+    }
+    let to_x = clamp_range(g.to_x, m.min_x_f64, m.max_x_f64)
+    let to_y = clamp_range(g.to_y, m.min_y_f64, m.max_y_f64)
+    if g.moved || to_x != g.headed_x || to_y != g.headed_y {
+        g.moved = false
+        if reduce_motion {
+            g.x = ScrollChannel.rest(to_x, now)
+            g.y = ScrollChannel.rest(to_y, now)
+        } else {
+            let ax = g.anim
+            let ay = g.anim
+            if g.vel_x != 0.0f32 { ax.velocity = g.vel_x }
+            if g.vel_y != 0.0f32 { ay.velocity = g.vel_y }
+            g.x.head_for(to_x, ax, now)
+            g.y.head_for(to_y, ay, now)
+        }
+        g.headed_x = to_x
+        g.headed_y = to_y
+        g.vel_x = 0.0f32
+        g.vel_y = 0.0f32
+    }
+    g.x.step(now)
+    g.y.step(now)
+    let sx = g.x.value
+    let sy = g.y.value
+    m.app_x = sx.to_f32()
+    m.app_y = sy.to_f32()
+    g.last_app_x = m.app_x
+    g.last_app_y = m.app_y
+    g.stepped_x = sx
+    g.stepped_y = sy
+    g.has_stepped = true
+    if !g.x.moving && !g.y.moving {
+        m.to = .None
+    } else {
+        m.to = .Some(g)
+    }
+    (true, sx, sy)
+}
+
+/// One frame step (`glide_wheel`, `clamp_range`, `glide_to`, `adopt`). Zero heap allocations.
+pub fn ScrollMotion.frame(mut m: ScrollMotion, now: i64, v: ScrollView, reduce_motion: bool) {
+    motion_glide_wheel(mut m, now, v)
+    let x0 = m.x
+    let y0 = m.y
+    let r = scroll_range(v)
+    m.min_x_f64 = r.x.min
+    m.min_y_f64 = r.y.min
+    m.max_x_f64 = r.x.max
+    m.max_y_f64 = r.y.max
+    m.min_x = r.x.min.to_f32()
+    m.min_y = r.y.min.to_f32()
+    m.max_x = r.x.max.to_f32()
+    m.max_y = r.y.max.to_f32()
+    let prev_app_x = m.app_x
+    let prev_app_y = m.app_y
+    let ext_override_x = prev_app_x != m.x.to_f32()
+    let ext_override_y = prev_app_y != m.y.to_f32()
+    if m.to.is_some() {
+        let (stepped, sx, sy) = motion_glide_to_step(mut m, now, reduce_motion)
+        if stepped {
+            m.wheel = .None
+            if ext_override_x {
+                m.x = prev_app_x.to_f64()
+            } else {
+                m.x = sx
+            }
+            if ext_override_y {
+                m.y = prev_app_y.to_f64()
+            } else {
+                m.y = sy
+            }
+        }
+    } else {
+        let ax = m.x.to_f32()
+        let ay = m.y.to_f32()
+        if m.app_x != ax || m.app_y != ay {
+            m.wheel = .None
+            if m.app_x != ax { m.x = m.app_x.to_f64() }
+            if m.app_y != ay { m.y = m.app_y.to_f64() }
+        }
+    }
+    let cx = clamp_range(m.x, r.x.min, r.x.max)
+    let cy = clamp_range(m.y, r.y.min, r.y.max)
+    if cx != m.x || cy != m.y {
+        m.move_to(ScrollOffset { x: cx, y: cy })
+    }
+    m.moved_in_frame = m.x != x0 || m.y != y0
+}
+
+// ---- Window momentum (Wayland / no-OS-momentum deceleration) ---------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ScrollPhase {
+    None
+    MayBegin
+    Began
+    Changed
+    Stationary
+    Ended
+    Cancelled
+}
+
+@derive(Copy, Show)
+pub struct MomentumStep {
+    pub dx: f32
+    pub dy: f32
+    pub phase: ScrollPhase
+}
+
+@derive(Copy, Show, Default)
+pub struct Momentum {
+    pub vx: f64
+    pub vy: f64
+    pub start_ns: i64
+    pub done_x: f64
+    pub done_y: f64
+    pub live: bool
+    pub first: bool
+}
+
+pub fn Momentum.new() -> Momentum {
+    Momentum { vx: 0.0f64, vy: 0.0f64, start_ns: 0i64, done_x: 0.0f64, done_y: 0.0f64, live: false, first: true }
+}
+
+pub fn Momentum.stop(mut m: Momentum) {
+    m.vx = 0.0f64
+    m.vy = 0.0f64
+    m.start_ns = 0i64
+    m.done_x = 0.0f64
+    m.done_y = 0.0f64
+    m.live = false
+    m.first = true
+}
+
+pub fn Momentum.start(mut m: Momentum, now: i64, vx: f64, vy: f64) -> bool {
+    m.stop()
+    if !std.f64.is_finite(vx) || !std.f64.is_finite(vy) {
+        return false
+    }
+    if std.f64.max(std.f64.abs(vx), std.f64.abs(vy)) < MOMENTUM_MIN_START {
+        return false
+    }
+    m.vx = std.f64.clamp(vx, -MOMENTUM_MAX_SPEED, MOMENTUM_MAX_SPEED)
+    m.vy = std.f64.clamp(vy, -MOMENTUM_MAX_SPEED, MOMENTUM_MAX_SPEED)
+    m.start_ns = now
+    m.live = true
+    m.first = true
+    true
+}
+
+fn momentum_decay(dt: f64) -> f64 {
+    zrowui_core_anim.go_exp(-dt / momentum_tau_ns())
+}
+
+pub fn Momentum.travelled(m: Momentum, now: i64) -> (f64, f64) {
+    let dt = (if now > m.start_ns { now - m.start_ns } else { 0i64 }).to_f64()
+    let k = momentum_tau_ns() / NS_PER_S_F64_SM * (1.0f64 - momentum_decay(dt))
+    (m.vx * k, m.vy * k)
+}
+
+pub fn Momentum.speed(m: Momentum, now: i64) -> f64 {
+    let dt = (if now > m.start_ns { now - m.start_ns } else { 0i64 }).to_f64()
+    std.f64.max(std.f64.abs(m.vx), std.f64.abs(m.vy)) * momentum_decay(dt)
+}
+
+pub fn Momentum.step(mut m: Momentum, now: i64) -> Option<MomentumStep> {
+    if !m.live {
+        return .None
+    }
+    if m.speed(now) < MOMENTUM_STOP_SPEED {
+        m.stop()
+        return .Some(MomentumStep { dx: 0.0f32, dy: 0.0f32, phase: .Ended })
+    }
+    let (tx, ty) = m.travelled(now)
+    let dx = tx - m.done_x
+    let dy = ty - m.done_y
+    m.done_x = tx
+    m.done_y = ty
+    let phase = if m.first { ScrollPhase.Began } else { ScrollPhase.Changed }
+    m.first = false
+    .Some(MomentumStep { dx: dx.to_f32(), dy: dy.to_f32(), phase: phase })
+}
+
+// ---- Gesture latching ------------------------------------------------------------------------------
+
+@derive(Copy, Show, Default)
+pub struct LatchCandidate {
+    pub id: u32
+    pub can_move: bool
+    pub can_stretch: bool
+}
+
+@derive(Copy, Show, Default)
+pub struct ScrollLatch {
+    pub has_id: bool
+    pub id: u32
+    pub gen: u32
+    pub held: bool
+    pub waiting: bool
+}
+
+pub fn ScrollLatch.new() -> ScrollLatch {
+    ScrollLatch { has_id: false, id: 0u32, gen: 0u32, held: false, waiting: false }
+}
+
+pub fn ScrollLatch.reset(mut l: ScrollLatch) {
+    l.has_id = false
+    l.id = 0u32
+    l.gen = 0u32
+    l.held = false
+    l.waiting = false
+}
+
+pub fn ScrollLatch.held_id(l: ScrollLatch) -> Option<u32> {
+    if l.has_id { .Some(l.id) } else { .None }
+}
+
+fn latch_first_movable(chain: [LatchCandidate]) -> Option<u32> {
+    for i in 0u64..chain.len() {
+        if chain[i].can_move {
+            return .Some(chain[i].id)
+        }
+    }
+    .None
+}
+
+fn latch_first_taker(chain: [LatchCandidate]) -> Option<u32> {
+    if latch_first_movable(chain) is .Some(id) {
+        return .Some(id)
+    }
+    for i in 0u64..chain.len() {
+        if chain[i].can_stretch {
+            return .Some(chain[i].id)
+        }
+    }
+    .None
+}
+
+pub fn ScrollLatch.route(mut l: ScrollLatch, phase: ScrollPhase, momentum: ScrollPhase, dx: f32, dy: f32, chain: [LatchCandidate]) -> Option<u32> {
+    let in_gesture = phase != .None || momentum != .None
+    if !in_gesture {
+        l.reset()
+        return latch_first_movable(chain)
+    }
+    if phase == .Cancelled || momentum == .Cancelled {
+        l.reset()
+        return .None
+    }
+    if phase == .Began || phase == .MayBegin {
+        l.reset()
+        l.held = true
+        l.waiting = true
+    } else if !l.held {
+        l.held = true
+        l.waiting = true
+    }
+    if l.waiting && (dx != 0.0f32 || dy != 0.0f32) {
+        match latch_first_taker(chain) {
+            .Some(id) => {
+                l.has_id = true
+                l.id = id
+            }
+            .None => {
+                l.has_id = false
+                l.id = 0u32
+            }
+        }
+        l.waiting = false
+    }
+    let target = l.held_id()
+    if momentum == .Ended {
+        l.reset()
+    }
+    target
+}

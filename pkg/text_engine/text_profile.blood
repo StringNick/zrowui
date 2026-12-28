@@ -1,0 +1,338 @@
+// Saved analysis of one text at one style: answers "how big is it at this width" without the
+// shaping engine. `measure` runs the breaker the painter runs, so both agree on every line.
+namespace zrowui_text_engine
+
+/// Vertical metrics of the first face in device pixels, rounded when font padding is set.
+@derive(Copy)
+pub struct LineBase {
+    pub ascent: f32
+    pub descent: f32
+    pub leading: f32
+    pub top: f32
+    pub bottom: f32
+    pub cap: f32
+    pub xh: f32
+    pub padding: FontPadding
+}
+
+fn te_line_base(mut e: PortableEngine, size: f32, para: ParagraphOpts) -> LineBase needs { HbC } fails { EngineError } {
+    let pf_id = e.styles[0].faces[0]
+    e.ensure_face(pf_id)?
+    let .Some(pface) = e.faces.get_view(pf_id) else { fail .BadFont }
+    let k = size / pface.upem
+    let a0 = pface.metrics.ascent * k
+    let d0 = pface.metrics.descent * k
+    let l0 = pface.metrics.leading * k
+    let cap = if pface.metrics.cap_height > 0.0 { pface.metrics.cap_height * k } else { a0 }
+    let xh = if pface.metrics.x_height > 0.0 { pface.metrics.x_height * k } else { a0 * 0.5 }
+    let top = pface.metrics.y_max * k
+    let bottom = -pface.metrics.y_min * k
+    let padding = if para.box_trim == .None { para.font_padding } else { FontPadding.Auto }
+    if padding != .Auto {
+        a0 = -(-a0 + 0.5).floor()
+        d0 = (d0 + 0.5).floor()
+        l0 = (l0 + 0.5).floor()
+    }
+    LineBase { ascent: a0, descent: d0, leading: l0, top, bottom, cap, xh, padding }
+}
+
+/// Baseline and height of one line whose faces reach `line_a` above and `line_d` below it.
+fn te_line_extent(
+    b: LineBase, fixed: f32, line_a: f32, line_d: f32, over: f32, under: f32, first: bool, last: bool,
+) -> (f32, f32) {
+    let la = line_a
+    let ld = line_d
+    if b.padding != .Auto {
+        la = -(-la + 0.5).floor()
+        ld = (ld + 0.5).floor()
+    }
+    let asc = std.num.max(b.ascent, la)
+    let desc = std.num.max(b.descent, ld)
+    let base = if fixed > 0.0 { fixed } else { b.ascent + b.descent + std.num.max(b.leading, 0.0) }
+    let box_h = std.num.max(base, asc + desc)
+    let box_a = (box_h - asc - desc) * 0.5 + asc
+    if b.padding != .Auto {
+        if first {
+            let a_edge = std.num.max(la, if b.padding == .Include { over.ceil() } else { 0.0 })
+            box_h += a_edge - box_a
+            box_a = a_edge
+        }
+        if last {
+            box_h = box_a + std.num.max(ld, if b.padding == .Include { under.ceil() } else { 0.0 })
+        }
+    }
+    (box_a, box_h)
+}
+
+/// Reach of one face at one run style, in device pixels.
+@derive(Copy)
+struct FaceReach {
+    pub key: u32
+    pub ascent: f32
+    pub descent: f32
+    pub top: f32
+    pub bottom: f32
+}
+
+@derive(Copy)
+struct FaceRun {
+    pub start: u32
+    pub end: u32
+    pub face: u32
+}
+
+const NO_FACE: u32 = 0xFFFF_FFFF
+
+pub struct TextProfile {
+    cps: Vec<u32>
+    cp_x: Vec<f32>
+    lb: Vec<Break>
+    gstart: Vec<bool>
+    icons: Vec<bool>
+    tabs: Vec<u32>
+    tab_interval: f32
+    faces: Vec<FaceReach>
+    runs: Vec<FaceRun>
+    base: LineBase
+    opts: ShapeOpts
+    line_height: f32
+    /// Width of the ellipsis glyph, or 0 when the text is not truncated.
+    token_w: f32
+    rich: bool
+    /// Where lines may end, to look the end of a line up instead of walking to it. `None` where the walk decides more than by widths.
+    ends: Option<LineEnds>
+}
+
+impl BreakSource for TextProfile {
+    @inline fn src_count(e: TextProfile) -> u32 { e.cps.len().to_u32() }
+    @inline fn src_cp(e: TextProfile, i: u32) -> u32 { e.cps[i.to_u64()] }
+    @inline fn src_x(e: TextProfile, i: u32) -> f32 { e.cp_x[i.to_u64()] }
+    @inline fn src_break(e: TextProfile, i: u32) -> Break { e.lb[i.to_u64()] }
+    @inline fn src_grapheme(e: TextProfile, i: u32) -> bool { e.gstart[i.to_u64()] }
+    @inline fn src_icon(e: TextProfile, i: u32) -> bool { i.to_u64() < e.icons.len() && e.icons[i.to_u64()] }
+    @inline fn src_tabs(e: TextProfile) -> [u32] { e.tabs.view_of() }
+    @inline fn src_tab_interval(e: TextProfile) -> f32 { e.tab_interval }
+    @inline fn src_break_spaces(e: TextProfile) -> bool { e.opts.paragraph.break_spaces }
+}
+
+/// Shapes `s` once and saves what line breaking needs. `opts.max_lines` caps the lines `measure`
+/// counts; `opts.max_width` is ignored. Set `ellipsis` to also learn the ellipsis width.
+pub fn PortableEngine.profile(
+    mut e: PortableEngine, s: str, font: Font, opts: ShapeOpts, ellipsis: bool,
+) -> TextProfile needs { HbC } fails { EngineError } {
+    if std.os.target() is .Wasm {
+        return wasm_profile(mut e, s, font, opts, ellipsis)?
+    }
+    check_font(font)?
+    e.analyze(s, font, opts)?
+    e.para = opts.paragraph
+    let tab_interval = if e.tabs.len() != 0 { te_tab_interval(mut e, font, opts.paragraph.tab_size)? } else { 0.0 }
+    let base = te_line_base(mut e, font.size, opts.paragraph)?
+    let faces: Vec<FaceReach> = []
+    let runs: Vec<FaceRun> = Vec.with_capacity(e.runs.len())
+    let fixed = font.line_height > 0.0
+    for ri in 0u64..e.runs.len() {
+        let r = e.runs[ri]
+        if e.styles[r.style.to_u64()].inline_width >= 0.0 { continue }
+        let key = (r.style.to_u32() << 8) | r.face.to_u32()
+        let slot = NO_FACE
+        for fi in 0u64..faces.len() {
+            if faces[fi].key == key { slot = fi.to_u32() }
+        }
+        if slot == NO_FACE {
+            let fid = e.styles[r.style.to_u64()].faces[r.face.to_u64()]
+            e.ensure_face(fid)?
+            let .Some(f) = e.faces.get_view(fid) else { fail .BadFont }
+            let k = e.styles[r.style.to_u64()].size / f.upem
+            let up = if fixed { 0.0 } else { e.styles[r.style.to_u64()].shift }
+            slot = faces.len().to_u32()
+            faces.push(FaceReach {
+                key,
+                ascent: f.metrics.ascent * k + up,
+                descent: f.metrics.descent * k - up,
+                top: f.metrics.y_max * k + up,
+                bottom: -f.metrics.y_min * k - up,
+            })
+        }
+        runs.push(FaceRun { start: r.start, end: r.end, face: slot })
+    }
+    let icons: Vec<bool> = []
+    if e.rich {
+        for i in 0u64..e.cps.len() { icons.push(e.styles[e.cp_style[i].to_u64()].icon_prefix) }
+    }
+    let token_w: f32 = if ellipsis { e.shape_token(font, false)?.1 } else { 0.0 }
+    let kept = opts.clone()
+    kept.ellipsis = false
+    kept.runs = []
+    TextProfile {
+        cps: e.cps.clone(),
+        cp_x: e.cp_x.clone(),
+        lb: e.lb.clone(),
+        gstart: e.gstart.clone(),
+        icons,
+        tabs: e.tabs.clone(),
+        tab_interval,
+        faces,
+        runs,
+        base,
+        opts: kept,
+        line_height: font.line_height,
+        token_w,
+        rich: e.rich,
+        ends: LineEnds.of(e),
+    }
+}
+
+/// `[width, height, first_baseline, last_baseline]` in device pixels inside `avail_w` device
+/// pixels: infinity is the natural size, 0 is the narrowest the text can be, otherwise wrapped.
+pub fn TextProfile.measure(p: TextProfile, avail_w: f32) -> [f32; 4] {
+    if avail_w.is_finite() && avail_w <= 0.0 {
+        return profile_min_content(p)
+    }
+    let boxed = avail_w.is_finite()
+    profile_lines(p, p.opts, boxed, if boxed { avail_w } else { 0.0 })
+}
+
+/// Natural size of a line that ends in an ellipsis as soon as it does not fit.
+pub fn TextProfile.measure_truncated_min(p: TextProfile) -> [f32; 4] {
+    let full = p.measure(std.f32.INFINITY)
+    if full[0] <= p.token_w { return full }
+    [p.token_w, full[1], full[2], full[3]]
+}
+
+fn profile_lines(p: TextProfile, opts: ShapeOpts, boxed: bool, box_w: f32) -> [f32; 4] {
+    let spans: Vec<LineSpan> = []
+    match p.ends {
+        .Some(ends) if boxed && !opts.min_content => ends.break_lines(p, mut spans, opts, box_w),
+        _ => te_break_lines(p, mut spans, opts, boxed, box_w),
+    }
+    let trims = opts.paragraph.box_trim != .None
+    let lines: Vec<TextLine> = []
+    let top: f32 = 0.0
+    let width: f32 = 0.0
+    let first_bl: f32 = std.f32.NAN
+    let last_bl: f32 = std.f32.NAN
+    let run_i: u64 = 0
+    for li in 0u64..spans.len() {
+        let sp = spans[li]
+        let line_a = p.base.ascent
+        let line_d = p.base.descent
+        let over = p.base.top
+        let under = p.base.bottom
+        while run_i < p.runs.len() && p.runs[run_i].end <= sp.a { run_i += 1 }
+        let ri = run_i
+        while ri < p.runs.len() && p.runs[ri].start < sp.ce {
+            let f = p.faces[p.runs[ri].face.to_u64()]
+            line_a = std.num.max(line_a, f.ascent)
+            line_d = std.num.max(line_d, f.descent)
+            over = std.num.max(over, f.top)
+            under = std.num.max(under, f.bottom)
+            ri += 1
+        }
+        let (box_a, box_h) = te_line_extent(p.base, p.line_height, line_a, line_d, over, under, li == 0, li + 1 == spans.len())
+        let limit = te_line_limit(opts, box_w, sp.soft_start)
+        let w = te_width_of(p, sp.a, sp.ce)
+        if opts.paragraph.justify && boxed && sp.ce < sp.block_e && limit > w { w = limit }
+        let x: f32 = if sp.soft_start { 0.0 } else { opts.paragraph.indent }
+        width = std.num.max(width, x + w)
+        if li == 0 { first_bl = top + box_a }
+        last_bl = top + box_a
+        if trims {
+            lines.push(TextLine {
+                first: 0, count: 0, top, baseline: top + box_a, width: w, height: box_h,
+                ink: Ink.zero(), x, rtl: false, fitted_ellipsis: false,
+            })
+        }
+        top += box_h
+    }
+    if trims && lines.len() != 0 {
+        let n = lines.len()
+        top -= te_trim_lines(mut lines.items.slice_mut(0, n), opts.paragraph, p.base.ascent, p.base.descent, p.base.cap, p.base.xh)
+        first_bl = lines[0].baseline
+        last_bl = lines[n - 1].baseline
+        top = std.num.max(top, 0.0)
+    }
+    [width, top, first_bl, last_bl]
+}
+
+fn profile_is_gap(cp: u32) -> bool {
+    cp == 0x20 || cp == 0x09 || cp == 0x0D || cp == 0x0A
+}
+
+/// The widest piece a line cannot break inside: a word, one ideograph, or a grapheme when any two may part.
+fn profile_min_content(p: TextProfile) -> [f32; 4] {
+    let one = p.opts.clone()
+    one.max_lines = 1
+    let line = profile_lines(p, one, false, 0.0)
+    let indent = std.num.max(p.opts.paragraph.indent, 0.0)
+    let by_grapheme = p.opts.paragraph.word_break == .BreakAll || p.opts.paragraph.overflow_wrap == .Anywhere
+    let n = p.cps.len().to_u32()
+    let widest: f32 = 0.0
+    let fresh = true
+    let i: u32 = 0
+    while i < n {
+        let cp = BreakSource.src_cp(p, i)
+        if profile_is_gap(cp) {
+            if cp == 0x0A { fresh = true }
+            i += 1
+            continue
+        }
+        let j = i + 1
+        if by_grapheme {
+            j = te_break_after(p, i, n)
+        } else {
+            while j < n && !profile_is_gap(BreakSource.src_cp(p, j)) && (BreakSource.src_break(p, j) != .Allowed || te_after_icon(p, j)) { j += 1 }
+        }
+        let w = BreakSource.src_x(p, j) - BreakSource.src_x(p, i)
+        widest = std.num.max(widest, w + (if fresh { indent } else { 0.0 }))
+        fresh = false
+        i = j
+    }
+    [widest, line[1], line[2], line[2]]
+}
+
+/// True when the width of a wrapped line is the box, not the text.
+pub fn TextProfile.justifies(p: TextProfile) -> bool {
+    p.opts.paragraph.justify
+}
+
+pub fn TextProfile.clone_profile(p: TextProfile) -> TextProfile {
+    let ends_copy: Option<LineEnds> = match p.ends {
+        .Some(e) => .Some(e.clone_ends()),
+        .None => .None,
+    }
+    TextProfile {
+        cps: p.cps.clone(),
+        cp_x: p.cp_x.clone(),
+        lb: p.lb.clone(),
+        gstart: p.gstart.clone(),
+        icons: p.icons.clone(),
+        tabs: p.tabs.clone(),
+        tab_interval: p.tab_interval,
+        faces: p.faces.clone(),
+        runs: p.runs.clone(),
+        base: p.base,
+        opts: p.opts.clone(),
+        line_height: p.line_height,
+        token_w: p.token_w,
+        rich: p.rich,
+        ends: move ends_copy,
+    }
+}
+
+pub fn TextProfile.byte_size(p: TextProfile) -> u64 {
+    let ends_bytes = match p.ends {
+        .Some(e) => e.byte_size(),
+        .None => 0u64,
+    }
+    p.cps.len() * 4u64
+        + p.cp_x.len() * 4u64
+        + p.lb.len()
+        + p.gstart.len()
+        + p.icons.len()
+        + p.tabs.len() * 4u64
+        + p.faces.len() * 20u64
+        + p.runs.len() * 12u64
+        + ends_bytes
+        + 256u64
+}

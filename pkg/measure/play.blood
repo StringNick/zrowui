@@ -1,0 +1,750 @@
+// Plays one scenario of a subject on a clock of its own and measures every frame of it, part by part, in the order the window does it:
+// input and `update`, building the views, mounting them, layout, drawing.
+namespace zrowui_measure
+
+pub shareable extern service ProcessCountersC {
+    fn instructions() -> u64 = "zrowui_measure_instructions"
+    /// Bytes of memory, what Activity Monitor shows, and the most it ever was.
+    fn footprint() -> u64 = "zrowui_measure_footprint"
+    fn footprint_peak() -> u64 = "zrowui_measure_footprint_peak"
+    /// How hot the device is: -1 not known, 0 as usual, 1 warm, 2 so hot that it slows down, 3 worse.
+    fn heat() -> i32 = "zrowui_measure_heat"
+    /// ns that a fixed piece of work takes: more of them than before means a processor that was slowed down.
+    fn yardstick() -> u64 = "zrowui_measure_yardstick"
+    /// ns since the process was started, 0 when not known.
+    fn age() -> u64 = "zrowui_measure_age"
+    fn machine(mut out: [u8]) -> u32 = "zrowui_measure_machine"
+}
+
+/// What one part of one frame took. `instr`: thousands of instructions of the process, `allocs`: heap allocations of the main thread.
+@derive(Copy, Eq, Show, Default)
+pub struct Cost {
+    pub ns: u64
+    pub instr: u64
+    pub allocs: u64
+}
+
+pub fn Cost.and(a: Cost, b: Cost) -> Cost { Cost { ns: a.ns + b.ns, instr: a.instr + b.instr, allocs: a.allocs + b.allocs } }
+
+@derive(Copy)
+struct Mark { ns: u64, instr: u64, allocs: u64 }
+
+fn Mark.now() -> Mark needs { ProcessCountersC, zrowui_ffi_shims.ThreadShimC } {
+    let instr = ProcessCountersC.instructions()
+    Mark { ns: zrowui_ffi_shims.monotonic_ns(), instr: instr, allocs: std.perf.heap_allocs() }
+}
+
+/// What was spent since `m`; `m` begins again.
+fn Mark.lap(mut m: Mark) -> Cost needs { ProcessCountersC, zrowui_ffi_shims.ThreadShimC } {
+    let ns = zrowui_ffi_shims.monotonic_ns()
+    let instr = ProcessCountersC.instructions()
+    let c = Cost { ns: ns - m.ns, instr: less(instr, m.instr) / 1000u64, allocs: less(std.perf.heap_allocs(), m.allocs) }
+    m = Mark.now()
+    c
+}
+
+fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0u64 } }
+
+/// The parts of a frame, in their order.
+pub const PARTS: [str; 5] = ["input", "view", "mount", "layout", "draw"]
+
+/// One tick of the display.
+@derive(Copy, Eq, Show)
+pub struct Tick {
+    /// Index into `Scenario.steps`, the number of steps for the rest that ends every scenario.
+    pub step: u64
+    pub drawn: bool
+    /// The views were built.
+    pub built: bool
+    /// They were built and nothing in them differed.
+    pub built_for_nothing: bool
+    /// The frame gave the picture that was there.
+    pub same: bool
+    pub parts: [Cost; 5]
+    pub gpu_ns: u64
+    /// Nodes laid out, texts shaped.
+    pub laid: u64
+    pub shaped: u64
+    pub instances: u64
+}
+
+pub fn Tick.empty() -> Tick {
+    Tick {
+        step: 0u64, drawn: false, built: false, built_for_nothing: false, same: false, parts: [Cost.default(); 5], gpu_ns: 0u64, laid: 0u64, shaped: 0u64, instances: 0u64,
+    }
+}
+
+/// Everything the main thread did for it.
+pub fn Tick.all(t: Tick) -> Cost {
+    let c = Cost.default()
+    for i in 0u64..5u64 {
+        c.ns += t.parts[i].ns
+        c.instr += t.parts[i].instr
+        c.allocs += t.parts[i].allocs
+    }
+    c
+}
+
+pub struct Played {
+    /// The first frame of the component, with all its views new.
+    pub first: Tick
+    pub ticks: Vec<Tick>
+    pub nodes: u64
+    pub memory: Memory
+    pub bad_layout: Option<u32>
+    pub sync_stuck: bool
+    pub rests: bool
+    /// Who still asks for frames, when it never rests.
+    pub awake: str
+    pub motion: Motion
+    /// With `PlayOptions.kept`: what was built for nothing, and what was out of date.
+    pub kept: Vec<Happened>
+    /// Actionable diagnostics collected during play (stale views, identity/anchor/focus issues, invariants, contracts).
+    pub diags: Vec<Diag> = []
+    pub pictures: Vec<zrowui_ai_harness.FilmFrame>
+}
+
+@derive(Eq, Show)
+pub struct PlayOptions {
+    /// Frames a second.
+    pub hz: u32
+    /// Pixels a point.
+    pub scale: f32
+    /// Collect where things are. It costs time, so not in a round that is measured.
+    pub motion: bool
+    /// After each build, build a reference view and compare read-only (never mutates the live session). What comes by itself comes one after the other, before the steps.
+    pub kept: bool
+    /// Skip GPU frames and readback: run layout, sync, kept and sanity checks only.
+    pub layout_only: bool
+    /// Pictures of about this many ticks, evenly spread over `of_ticks`.
+    pub pictures: u64
+    pub of_ticks: u64
+    /// Folder with the fonts of the system, where the engine does not find them by itself: a phone.
+    pub font_dir: str
+    /// When true with `kept`, never calls `look(state, true)` mid-scenario; compares once at the end so state cache resets cannot mask multi-step bugs.
+    pub kept_unprobed: bool = false
+    /// Run identity, anchor, and focus continuity diagnostics during play (automatically enabled when `kept == true`).
+    pub check_identity: bool = false
+    /// Run interaction lifecycle invariant checks during play (automatically enabled when `kept == true` or `check_identity == true`).
+    pub check_invariants: bool = false
+    /// Diagnostic suppression rules.
+    pub suppress: Vec<DiagSuppress> = []
+}
+
+@derive(Eq, Show)
+pub enum PlayError {
+    /// No GPU, no fonts.
+    NoSession
+    /// Which step could not be done, and why.
+    Step { at: u64, id: str, why: zrowui_ui.DriverError }
+    Frame
+}
+
+pub fn PlayError.say(e: PlayError) -> str {
+    match e {
+        .NoSession => "no session: the GPU or the fonts are missing",
+        .Frame => "a frame could not be drawn",
+        .Step { at, id, why } => {
+            let what = match why {
+                .NotFound => "is not mounted", .NotVisible => "is out of sight", .Covered => "is covered by something else", .Layout => "could not be laid out",
+                .Frame => "could not be drawn", .NeverSettles => "never settles",
+            }
+            "step ${at + 1u64}: \"$id\" $what"
+        }
+    }
+}
+
+/// What the hand does in one tick.
+enum Act<Msg> {
+    None
+    Send(Msg)
+    Input(zrowui_engine.HostInput)
+    Key(str)
+    Type(str)
+    Focus(str)
+    Size { width: u32, height: u32 }
+    /// The source with this number speaks, for the time `n`.
+    Tell { source: u64, n: u64 }
+    /// As many ticks as it takes.
+    Rest
+}
+
+/// The longest wait for something to come to rest.
+const REST_MOST_MS: u64 = 3_000u64
+const ENDLESS_MS: u64 = 300u64
+priv const LETTER_MS: u64 = 40u64
+
+priv enum Stage {
+    /// The first frame of the component.
+    Open
+    /// It comes to rest, unmeasured.
+    Settle
+    /// What comes by itself, one after the other: only to look at what is kept.
+    Tell
+    Play
+}
+
+priv linear struct Player<State, Msg> {
+    t: zrowui_ui.UiDriver<Msg>
+    /// One. It lies in a list because `play` takes this struct apart.
+    state: Vec<State>
+    clock_ns: u64
+    tick_ns: u64
+    /// The app moved something by its own clock in the last tick.
+    changed: bool
+    /// Thousands of instructions of handing a picture that is there to the GPU and reading it back.
+    readback: u64
+    start_bytes: u64
+    /// Of what comes by itself: the source, and how often it has spoken.
+    beside: Vec<(Beside<State>, u64)>
+    /// Ticks since the first step without those of a rest.
+    since: u64
+    stage: Stage
+    /// The step being played and what the hand has still to do of it.
+    step: u64
+    /// The source that spoke last, before the steps.
+    source: u64
+    acts: Vec<Act<Msg>>
+    act: u64
+    /// How many ticks a rest may take, and how many are left of the one that runs.
+    rest_most: u64
+    resting: Option<u64>
+    options: PlayOptions
+    out: Played
+}
+
+/// What the next tick begins with. `.Rest` is a tick in which nobody does anything and whatever comes by itself waits. `.None` when it is all played.
+priv fn Player.next<State: std.Storable, Msg: std.Clone>(mut p: Player<State, Msg>, scenario: Scenario<Msg>) -> Option<Act<Msg>> needs {
+    zrowui_text_engine.HbC, zrowui_gpu_metal.MetalC, zrowui_gpu_metal.MetalShadersC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_d3d12.D3D12ShadersC, zrowui_gpu_vulkan.VkDlBridgeC, zrowui_gpu_vulkan.VkSpvC,
+    zrowui_ffi_shims.ThreadShimC, ProcessCountersC,
+} fails { PlayError } {
+    if p.stage is .Open {
+        p.stage = .Settle
+        p.resting = .Some(p.rest_most)
+        return .Some(.Rest)
+    }
+    loop {
+        if p.resting is .Some(left) {
+            p.out.rests = !p.moves()
+            if !p.out.rests && left == 0u64 { p.out.awake = awake_by<Msg>(p.t.sess, p.changed) }
+            if !p.out.rests && left > 0u64 {
+                p.resting = .Some(left - 1u64)
+                return .Some(.Rest)
+            }
+            p.resting = .None
+        }
+        if p.act < p.acts.len() {
+            p.act += 1u64
+            let act = p.acts[p.act - 1u64].clone()
+            if !(act is .Rest) { return .Some(move act) }
+            p.resting = .Some(p.rest_most)
+            continue
+        }
+        match p.stage {
+            .Settle => {
+                p.begin()?
+                if p.options.kept && !p.beside.is_empty() {
+                    p.stage = .Tell
+                    p.act = 0u64
+                    p.acts = []
+                    for i in 0u64..p.beside.len() { for n in 0u64..3u64 { p.acts.push(.Tell { source: i, n: n }); p.acts.push(.Rest) } }
+                    continue
+                }
+            }
+            .Tell => p.stage = .Play,
+            _ => p.step += 1u64,
+        }
+        if p.step > scenario.steps.len() { return .None }
+        // The last step is a rest.
+        p.act = 0u64
+        p.acts = if p.step < scenario.steps.len() { p.acts_of(p.step, scenario.steps[p.step])? } else { [.Rest] }
+    }
+}
+
+/// The component is there and rests: from here on it is measured.
+priv fn Player.begin<State: std.Storable, Msg>(mut p: Player<State, Msg>) needs {
+    zrowui_text_engine.HbC, zrowui_gpu_metal.MetalC, zrowui_gpu_metal.MetalShadersC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_d3d12.D3D12ShadersC, zrowui_gpu_vulkan.VkDlBridgeC, zrowui_gpu_vulkan.VkSpvC,
+    zrowui_ffi_shims.ThreadShimC, ProcessCountersC,
+} fails { PlayError } {
+    if p.options.layout_only {
+        p.readback = 0u64
+    } else {
+        // The same picture again: what is left is the way to the GPU and back.
+        for i in 0u32..4u32 {
+            let m = Mark.now()
+            let _ = p.t.sess.step_frame() catch { _ => fail .Frame }
+            let c = m.lap()
+            if i == 0u32 || c.instr < p.readback { p.readback = c.instr }
+        }
+    }
+    p.start_bytes = ProcessCountersC.footprint()
+    p.out.first = p.out.ticks[0]
+    p.out.ticks = []
+    p.stage = .Play
+}
+
+/// Where things are and the picture, when they are asked for.
+priv fn Player.keep<State: std.Storable, Msg>(mut p: Player<State, Msg>, k: Tick) {
+    if p.stage is .Play {
+        if p.options.motion { p.out.motion.look_at<Msg>(p.t.sess) }
+        if p.options.pictures > 0u64 && p.options.of_ticks > 0u64 {
+            let n = p.out.ticks.len()
+            let want = p.out.pictures.len() * std.num.max(p.options.of_ticks - 1u64, 1u64) / std.num.max(p.options.pictures - 1u64, 1u64)
+            if n >= want && p.out.pictures.len() < p.options.pictures {
+                p.out.pictures.push(zrowui_ai_harness.FilmFrame {
+                    index: n.to_u32(), t_ms: n * p.tick_ns / 1_000_000u64, w: p.t.sess.config.width, h: p.t.sess.config.height, rgba: p.t.sess.last_rgba.clone(),
+                })
+            }
+        }
+    }
+    p.out.ticks.push(k)
+}
+
+priv fn Player.shaped<State: std.Storable, Msg>(p: Player<State, Msg>) -> u64 {
+    if p.t.sess.engine.text_ctx is .Some(tc) { tc.shapes.stats.misses + tc.shapes.stats.rich_misses } else { 0u64 }
+}
+
+/// Frames so far that gave the picture that was there.
+priv fn Player.same<State: std.Storable, Msg>(p: Player<State, Msg>) -> u64 { p.t.sess.engine.renderer.counters.kept_frames + p.t.sess.engine.renderer.counters.kept_batches }
+
+/// A scroll bar that fades asks for frames of its own. The app is not to blame for those that look the same.
+priv fn Player.bars_run<State: std.Storable, Msg>(p: Player<State, Msg>) -> bool {
+    for i in 0u64..p.t.sess.engine.scrolls.len() {
+        if p.t.sess.engine.scrolls[i].bar.running() { return true }
+    }
+    false
+}
+
+priv fn Player.ticks_of<State: std.Storable, Msg>(p: Player<State, Msg>, ms: u64) -> u64 { std.num.max((ms * 1_000_000u64 + p.tick_ns / 2u64) / p.tick_ns, 1u64) }
+
+priv fn Player.moves<State: std.Storable, Msg>(p: Player<State, Msg>) -> bool {
+    p.changed || p.t.sess.engine.renderer.wants_another_frame() || p.t.sess.reconciler.has_pending(p.t.sess.engine)
+}
+
+/// The middle of the visible part of a node.
+priv fn Player.point<State: std.Storable, Msg>(mut p: Player<State, Msg>, step: u64, id: str) -> [f32; 2] needs { zrowui_text_engine.HbC } fails { PlayError } {
+    p.t.point_of(id) catch { why => fail .Step { at: step, id: id.clone(), why: why } }
+}
+
+fn at_point(kind: zrowui_engine.HostInputKind, x: f32, y: f32, clicks: u32) -> zrowui_engine.HostInput {
+    let ev = zrowui_engine.HostInput.pointer(kind, x, y, 0u32, 0u32, 0u64)
+    ev.click_count = clicks
+    ev
+}
+
+fn wheel(at: [f32; 2], dx: f32, dy: f32, phase: u32) -> zrowui_engine.HostInput {
+    let ev = zrowui_engine.HostInput.wheel(at[0], at[1], dx, dy, 0u64)
+    ev.phase = phase
+    ev
+}
+
+/// Finds an unoccupied or non-interactive window point in points for neutral hover/click steps.
+pub fn find_neutral_point<Msg>(mut sess: zrowui_ui.AppSession<Msg>) -> Option<[f32; 2]> {
+    let eff = if sess.config.scale > 0.0f32 { sess.config.scale } else { 1.0f32 }
+    let w = sess.config.width.to_f32() / eff
+    let h = sess.config.height.to_f32() / eff
+    if w < 4.0f32 || h < 4.0f32 { return .None }
+    let probes: [[f32; 2]; 12] = [
+        [w - 2.0f32, h - 2.0f32], [2.0f32, h - 2.0f32], [w - 2.0f32, 2.0f32], [2.0f32, 2.0f32],
+        [w * 0.5f32, h - 2.0f32], [w - 2.0f32, h * 0.5f32], [w * 0.5f32, 2.0f32], [2.0f32, h * 0.5f32],
+        [w * 0.9f32, h * 0.9f32], [w * 0.1f32, h * 0.9f32], [w * 0.9f32, h * 0.1f32], [w * 0.5f32, h * 0.5f32],
+    ]
+    for i in 0u64..probes.len() {
+        let pt = probes[i]
+        let hit = sess.engine.hit_test_scoped(sess.win, pt[0], pt[1])
+        let .Some(eidx) = hit else { return .Some(pt) }
+        if !is_interactive_engine_node<Msg>(sess, eidx) { return .Some(pt) }
+    }
+    .None
+}
+
+priv fn is_interactive_engine_node<Msg>(sess: zrowui_ui.AppSession<Msg>, engine_idx: u32) -> bool {
+    let cur = engine_idx
+    let guard = 0u32
+    while cur != zrowui_core_wire.NONE_INDEX && cur.to_u64() < sess.engine.ctx.tree.nodes.len() && guard < 128u32 {
+        for i in 0u64..sess.reconciler.nodes.len() {
+            let n = sess.reconciler.nodes[i]
+            if n.alive && n.handle.index == cur {
+                if n.clickable || n.kind == .Button || n.kind == .TextInput || n.input_id != 0u32
+                    || (n.handlers.any { h => h.on == .Click || h.on == .DoubleClick || h.on == .PointerDown || h.on == .Hover || h.on == .HoverEnd })
+                {
+                    return true
+                }
+                break
+            }
+        }
+        cur = sess.engine.ctx.tree.nodes[cur.to_u64()].parent
+        guard += 1u32
+    }
+    false
+}
+
+/// A step as what the hand does tick by tick. Where things are is asked once, before it begins.
+priv fn Player.acts_of<State: std.Storable, Msg: std.Clone>(mut p: Player<State, Msg>, at: u64, step: Step<Msg>) -> Vec<Act<Msg>> needs { zrowui_text_engine.HbC } fails { PlayError } {
+    let out: Vec<Act<Msg>> = []
+    match step {
+        .Send(msg) => out.push(.Send(msg.clone())),
+        .Hover(id) => { let q = p.point(at, id)?; out.push(.Input(at_point(.PointerMove, q[0], q[1], 0u32))) },
+        .HoverAt { x, y } => out.push(.Input(at_point(.PointerMove, x, y, 0u32))),
+        .HoverNeutral => {
+            if find_neutral_point<Msg>(mut p.t.sess) is .Some(pt) {
+                out.push(.Input(at_point(.PointerMove, pt[0], pt[1], 0u32)))
+            } else {
+                out.push(.Input(zrowui_engine.HostInput.new(.PointerExit)))
+            }
+        }
+        .PointerLeave => out.push(.Input(zrowui_engine.HostInput.new(.PointerExit))),
+        .PointerCancel => out.push(.Input(zrowui_engine.HostInput.new(.PointerCancel))),
+        .PressDown(id) => {
+            let q = p.point(at, id)?
+            out.push(.Input(at_point(.PointerMove, q[0], q[1], 0u32)))
+            out.push(.Input(at_point(.PointerDown, q[0], q[1], 1u32)))
+        }
+        .PressUpAt { x, y } => {
+            out.push(.Input(at_point(.PointerMove, x, y, 0u32)))
+            out.push(.Input(at_point(.PointerUp, x, y, 1u32)))
+        }
+        .Click(id) | .DoubleClick(id) => {
+            let q = p.point(at, id)?
+            out.push(.Input(at_point(.PointerMove, q[0], q[1], 0u32)))
+            let times = if step is .DoubleClick(_) { 2u32 } else { 1u32 }
+            for i in 1u32..times + 1u32 {
+                out.push(.Input(at_point(.PointerDown, q[0], q[1], i)))
+                out.push(.Input(at_point(.PointerUp, q[0], q[1], i)))
+            }
+        }
+        .ClickAt { x, y } => {
+            out.push(.Input(at_point(.PointerMove, x, y, 0u32)))
+            out.push(.Input(at_point(.PointerDown, x, y, 1u32)))
+            out.push(.Input(at_point(.PointerUp, x, y, 1u32)))
+        }
+        .Scroll { over, dx, dy, ms } => {
+            let q = p.point(at, over)?
+            let n = p.ticks_of(ms.to_u64())
+            for i in 0u64..n {
+                let phase = if i == 0u64 { zrowui_core_ax.WHEEL_PHASE_BEGAN } else { zrowui_core_ax.WHEEL_PHASE_CHANGED }
+                out.push(.Input(wheel(q, dx / n.to_f32(), dy / n.to_f32(), phase)))
+            }
+            out.push(.Input(wheel(q, 0.0f32, 0.0f32, zrowui_core_ax.WHEEL_PHASE_ENDED)))
+        }
+        .Drag { from, to, ms } => {
+            let a = p.point(at, from)?
+            let b = p.point(at, to)?
+            out.push(.Input(at_point(.PointerMove, a[0], a[1], 0u32)))
+            out.push(.Input(at_point(.PointerDown, a[0], a[1], 1u32)))
+            let n = p.ticks_of(ms.to_u64())
+            for i in 1u64..n + 1u64 {
+                let k = i.to_f32() / n.to_f32()
+                out.push(.Input(at_point(.PointerMove, a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, 0u32)))
+            }
+            out.push(.Input(at_point(.PointerUp, b[0], b[1], 1u32)))
+        }
+        .Key(chord) => out.push(.Key(chord.clone())),
+        .Type(text) => {
+            let i = 0u64
+            while i < text.len() {
+                let len = std.text.decode_char(text, i).len
+                out.push(.Type("${text[i..i + len]}"))
+                for _ in 1u64..p.ticks_of(LETTER_MS) { out.push(.None) }
+                i += len
+            }
+        }
+        .Focus(id) => out.push(.Focus(id.clone())),
+        .Resize { width, height, ms } => {
+            let (w0, h0) = (p.t.sess.config.width.to_f32(), p.t.sess.config.height.to_f32())
+            let (w1, h1) = (width.to_f32() * p.options.scale, height.to_f32() * p.options.scale)
+            let n = p.ticks_of(ms.to_u64())
+            for i in 1u64..n + 1u64 {
+                let k = i.to_f32() / n.to_f32()
+                out.push(.Size { width: (w0 + (w1 - w0) * k).to_u32(), height: (h0 + (h1 - h0) * k).to_u32() })
+            }
+        }
+        .Beside { index, n } => out.push(.Tell { source: index, n: n }),
+        .Wait(ms) => { for _ in 0u64..p.ticks_of(ms.to_u64()) { out.push(.None) } },
+        .Rest => out.push(.Rest),
+    }
+    out
+}
+
+fn settle_styles<Msg>(mut sess: zrowui_ui.AppSession<Msg>) { let _ = sess.reconciler.sync_interaction_styles(mut sess.engine) }
+
+fn bad_layout_node<Msg>(sess: zrowui_ui.AppSession<Msg>) -> Option<u32> {
+    let n = std.num.min(sess.engine.ctx.tree.nodes.len(), sess.engine.ctx.tree.layout.boxes.len())
+    for i in 0u64..n {
+        if !(sess.engine.ctx.tree.nodes[i].state is .Live) || sess.engine.ctx.tree.nodes[i].gfx.has(.Hidden) { continue }
+        let x = sess.engine.ctx.tree.layout.boxes[i].x
+        let y = sess.engine.ctx.tree.layout.boxes[i].y
+        let w = sess.engine.ctx.tree.layout.boxes[i].w
+        let h = sess.engine.ctx.tree.layout.boxes[i].h
+        if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(w) || !std.f32.is_finite(h) || w < 0.0f32 || h < 0.0f32 {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+fn note_rebuilt_states<Msg>(sess: zrowui_ui.AppSession<Msg>, kept_slots: Set<u32>, mut rebuilt_state: Map<u32, u16>) {
+    for i in 0u64..sess.reconciler.nodes.len() {
+        let s = i.to_u32()
+        // What lies under a kept node was not built either: a list that did not change is kept whole, with its rows.
+        if !sess.reconciler.nodes[i].alive || nearest_kept_slot<Msg>(sess, kept_slots, s).is_some() { continue }
+        let bits = zrowui_ui.slot_live_state_word<Msg>(sess.reconciler, sess.engine, s)
+        rebuilt_state.insert(s, bits)
+    }
+}
+
+fn kept_slot_set<Msg>(sess: zrowui_ui.AppSession<Msg>) -> Set<u32> {
+    let ks: Set<u32> = Set.new()
+    for i in 0u64..sess.reconciler.kept_slots.len() { let _ = ks.insert(sess.reconciler.kept_slots[i]) }
+    ks
+}
+
+/// Plays `scenario` once on data of `count`. The functions are those of `Bench.run_app`. The whole tick is in here, because Blood does not hand
+/// functions on together with a player whose state may hold some.
+pub fn play<State: std.Storable, Msg: std.Clone + std.Storable>(
+    s: Subject<State>, look: (mut State, bool) -> zrowui_ui.View<Msg>, take: (mut zrowui_ui.AppSession<Msg>, mut State, move Happens<Msg>) -> bool,
+    sync: (mut zrowui_ui.AppSession<Msg>, mut State) -> bool, count: u64, scenario: Scenario<Msg>, o: PlayOptions,
+) -> Played needs {
+    zrowui_ffi_shims.EventRingC, zrowui_ffi_shims.ThreadShimC, zrowui_text_engine.HbC, zrowui_gpu_metal.MetalC, zrowui_gpu_metal.MetalShadersC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_d3d12.D3D12ShadersC,
+    zrowui_gpu_vulkan.VkDlBridgeC, zrowui_gpu_vulkan.VkSpvC, std.sys.Fs, ProcessCountersC,
+} fails { PlayError } {
+    let cfg = zrowui_ui.AppConfig.default_with(s.name, (s.width.to_f32() * o.scale).to_u32(), (s.height.to_f32() * o.scale).to_u32())
+    cfg.scale = o.scale
+    cfg.clear_color = s.ground
+    cfg.font_dir = o.font_dir.clone()
+    let sess = zrowui_ui.AppSession.new<Msg>(cfg) catch { _ => fail .NoSession }
+    let make = s.make
+    let tick_ns = 1_000_000_000u64 / std.num.max(o.hz, 1u32).to_u64()
+    let suppress: Vec<DiagSuppress> = [r.clone() for r in o.suppress]
+    for r in scenario.suppress { suppress.push(r.clone()) }
+    let check_id = o.check_identity || o.kept
+    let check_inv = o.check_invariants || check_id
+    let audited_initial = false
+    let baselines_captured = false
+    let return_baselines: Vec<ReturnBaseline> = []
+    let hover_tracker = HoverStyleTracker.new()
+    let rebuilt_state: Map<u32, u16> = Map.new()
+    let last_kept_slots: Set<u32> = Set.new()
+    let p: Player<State, Msg> = Player {
+        t: zrowui_ui.UiDriver.new<Msg>(move sess), state: [make(count)], clock_ns: 1_000_000_000u64, tick_ns: tick_ns, changed: false, readback: 0u64, start_bytes: 0u64,
+        beside: [(Beside { name: b.name.clone(), every_ms: b.every_ms, tell: b.tell }, 0u64) for b in s.beside], since: 0u64, stage: .Open, step: 0u64, source: 0u64, acts: [], act: 0u64,
+        rest_most: (if scenario.endless { ENDLESS_MS } else { REST_MOST_MS }) * 1_000_000u64 / tick_ns, resting: .None, options: o.clone(),
+        out: Played {
+            first: Tick.empty(), ticks: [], nodes: 0u64, memory: Memory.default(), bad_layout: .None, sync_stuck: false,
+            rests: true, awake: "", motion: Motion.new(s.width.to_f32(), s.height.to_f32()), kept: [], diags: [], pictures: [],
+        },
+    }
+    let failed: Option<PlayError> = try {
+        while p.next(scenario)? is .Some(act) {
+            if !baselines_captured && !(p.stage is .Open | .Settle) {
+                baselines_captured = true
+                if !scenario.returns.is_empty() {
+                    settle_styles<Msg>(mut p.t.sess)
+                    return_baselines = snapshot_return_baselines<Msg>(p.t.sess, scenario.returns.view_of())
+                }
+            }
+            p.clock_ns += p.tick_ns
+            let k = Tick.empty()
+            k.step = p.step
+            let dirty = p.t.sess.frame_count == 0u64
+            // A tick with nothing in it has no input part.
+            let busy = !(act is .None | .Rest)
+            let speaks = p.stage is .Play && !p.options.kept && !(act is .Rest)
+            let m = Mark.now()
+            p.t.now_ns = std.num.max(p.t.now_ns, p.clock_ns - p.tick_ns)
+            let events: Vec<zrowui_engine.HostInput> = []
+            let explicit_focus = false
+            match move act {
+                .None | .Rest => {},
+                .Send(msg) => { let _ = take(mut p.t.sess, mut p.state[0], .Message(move msg)); dirty = true },
+                .Input(ev) => events.push(move ev),
+                .Key(chord) => { for ev in zrowui_ui.chord_inputs(chord, 0u64) { events.push(ev.clone()) } },
+                .Type(text) => { for ev in zrowui_ui.text_inputs(text, 0u64) { events.push(ev.clone()) } },
+                .Tell { source, n } => if source < p.beside.len() { p.source = source; let tell = p.beside[source].0.tell; tell(mut p.state[0], n); dirty = true },
+                .Focus(id) => {
+                    explicit_focus = true
+                    if check_id && !(p.stage is .Open | .Settle) {
+                        let fds = filter_diags(audit_focus_target<Msg>(p.t.sess, id, step_name(scenario, p.step)).view_of(), suppress.view_of())
+                        for d in fds { p.out.diags.push(d.clone()) }
+                    }
+                    let _ = p.t.sess.run(.Focus { id: id.clone() })
+                },
+                .Size { width, height } => { p.t.sess.config.width = width; p.t.sess.config.height = height; dirty = true },
+            }
+            for i in 0u64..events.len() {
+                p.t.now_ns += 1_000u64
+                let ev = events[i].clone()
+                ev.ts_ns = p.t.now_ns
+                if events[i].kind is .Wheel { p.t.sess.engine.renderer.needs_frame = true }
+                if take(mut p.t.sess, mut p.state[0], .Input(move ev)) { dirty = true }
+            }
+            if speaks {
+                p.since += p.tick_ns
+                for i in 0u64..p.beside.len() {
+                    if p.beside[i].0.every_ms == 0u32 { continue }
+                    let n = p.beside[i].1
+                    let every = p.beside[i].0.every_ms.to_u64() * 1_000_000u64
+                    if p.since < n * every + every * (i * 618u64 % 1000u64) / 1000u64 { continue }
+                    let tell = p.beside[i].0.tell
+                    tell(mut p.state[0], n)
+                    p.beside[i].1 = n + 1u64
+                    dirty = true
+                }
+            }
+            p.changed = take(mut p.t.sess, mut p.state[0], .Turn(p.clock_ns / 1_000_000u64))
+            if p.changed { dirty = true }
+            let heard = m.lap()
+            if busy || dirty { k.parts[0] = heard }
+            p.clock_ns = std.num.max(p.clock_ns, p.t.now_ns)
+            p.t.now_ns = p.clock_ns
+            let draws = dirty || p.t.sess.engine.renderer.wants_another_frame()
+            let (laid, shaped, same) = (p.t.sess.engine.layout.stats.laid, p.shaped(), p.same())
+            let built_this_tick = false
+            // What the layout shows the app, how far a list is scrolled, may need other views in this same frame.
+            for pass in 0u32..5u32 {
+                if dirty {
+                    built_this_tick = true
+                    let looks = p.options.kept && !(p.stage is .Open | .Settle)
+                    let before: Vec<Option<Face>> = if looks { faces<Msg>(p.t.sess) } else { [] }
+                    let focus_before: Option<FocusSnap> = if check_id && !(p.stage is .Open | .Settle) { .Some(snapshot_focus<Msg>(p.t.sess)) } else { .None }
+                    let v = look(mut p.state[0], false)
+                    k.parts[1] = k.parts[1].and(m.lap())
+                    p.t.sess.mount(move v)
+                    let st = p.t.sess.reconciler.stats
+                    let idle = st.created + st.updated + st.removed + st.moved + st.style_patches + st.text_patches == 0u64
+                    k.built_for_nothing = idle && (!k.built || k.built_for_nothing)
+                    k.built = true
+                    k.parts[2] = k.parts[2].and(m.lap())
+                    let ks = kept_slot_set<Msg>(p.t.sess)
+                    if p.options.kept {
+                        note_rebuilt_states<Msg>(p.t.sess, ks, mut rebuilt_state)
+                        last_kept_slots = ks.clone()
+                    }
+                    if looks {
+                        let what = if p.stage is .Tell { p.beside[p.source].0.name.clone() } else { step_name(scenario, p.step) }
+                        settle_styles<Msg>(mut p.t.sess)
+                        let after = faces<Msg>(p.t.sess)
+                        if p.out.kept.is_empty() || p.out.kept[p.out.kept.len() - 1u64].what != what { p.out.kept.push(Happened.of(what)) }
+                        let at = p.out.kept.len() - 1u64
+                        p.out.kept[at].see_build<Msg>(p.t.sess, before, after)
+                        // Read-only reference comparison: NEVER mounts `ref_view` into live `p.t.sess`.
+                        if !p.options.kept_unprobed {
+                            let rv = look(mut p.state[0], true)
+                            let rdiags = filter_diags(compare_ref_view<Msg>(p.t.sess, move rv, ks, rebuilt_state, what, true).view_of(), suppress.view_of())
+                            record_ref_diags(mut p.out.kept[at], rdiags.view_of())
+                            for d in rdiags { p.out.diags.push(d.clone()) }
+                        }
+                    }
+                    if st.kept_missing > 0u64 {
+                        let whole = look(mut p.state[0], true)
+                        k.parts[1] = k.parts[1].and(m.lap())
+                        p.t.sess.mount(move whole)
+                        k.parts[2] = k.parts[2].and(m.lap())
+                    }
+                    if focus_before is .Some(fb) {
+                        let what = if p.stage is .Tell { p.beside[p.source].0.name.clone() } else { step_name(scenario, p.step) }
+                        let fds = filter_diags(check_focus_after_rebuild<Msg>(p.t.sess, fb, explicit_focus, what).view_of(), suppress.view_of())
+                        for d in fds { p.out.diags.push(d.clone()) }
+                    }
+                }
+                if !draws { break }
+                if pass == 0u32 { p.t.sess.engine.set_frame_time(p.t.now_ns) }
+                settle_styles<Msg>(mut p.t.sess)
+                p.t.sess.layout_only_hb() catch { _ => fail .Frame }
+                k.parts[3] = k.parts[3].and(m.lap())
+                if p.out.bad_layout.is_none() {
+                    p.out.bad_layout = bad_layout_node<Msg>(p.t.sess)
+                    m = Mark.now()
+                }
+                dirty = sync(mut p.t.sess, mut p.state[0])
+                k.parts[0] = k.parts[0].and(m.lap())
+                if !dirty { break }
+            }
+            // Catch missed rebuilds even when `dirty == false` on interactive ticks.
+            if !built_this_tick && busy && p.options.kept && !p.options.kept_unprobed && !(p.stage is .Open | .Settle) {
+                let what = if p.stage is .Tell { p.beside[p.source].0.name.clone() } else { step_name(scenario, p.step) }
+                settle_styles<Msg>(mut p.t.sess)
+                let rv = look(mut p.state[0], true)
+                let rdiags = filter_diags(compare_ref_view<Msg>(p.t.sess, move rv, last_kept_slots, rebuilt_state, what, false).view_of(), suppress.view_of())
+                if !rdiags.is_empty() {
+                    if p.out.kept.is_empty() || p.out.kept[p.out.kept.len() - 1u64].what != what { p.out.kept.push(Happened.of(what)) }
+                    let at = p.out.kept.len() - 1u64
+                    record_ref_diags(mut p.out.kept[at], rdiags.view_of())
+                    for d in rdiags { p.out.diags.push(d.clone()) }
+                }
+            }
+            if check_id && !(p.stage is .Open | .Settle) && (built_this_tick || busy || !audited_initial) {
+                audited_initial = true
+                let what = if p.stage is .Tell { p.beside[p.source].0.name.clone() } else { step_name(scenario, p.step) }
+                let ids = filter_diags(audit_identity<Msg>(p.t.sess, what).view_of(), suppress.view_of())
+                for d in ids { p.out.diags.push(d.clone()) }
+            }
+            if check_id && !(p.stage is .Open | .Settle) && (built_this_tick || busy) {
+                let what = if p.stage is .Tell { p.beside[p.source].0.name.clone() } else { step_name(scenario, p.step) }
+                let hds = filter_diags(hover_tracker.observe<Msg>(p.t.sess, what).view_of(), suppress.view_of())
+                for d in hds { p.out.diags.push(d.clone()) }
+            }
+            if check_inv && !(p.stage is .Open | .Settle) && (built_this_tick || busy) {
+                let what = if p.stage is .Tell { p.beside[p.source].0.name.clone() } else { step_name(scenario, p.step) }
+                let is_settled = !p.moves()
+                let invs = filter_diags(check_interaction_invariants<Msg>(mut p.t.sess, is_settled, what).view_of(), suppress.view_of())
+                for d in invs { p.out.diags.push(d.clone()) }
+            }
+            if draws && dirty { p.out.sync_stuck = true }
+            if draws {
+                k.drawn = true
+                if p.options.layout_only {
+                    p.t.sess.frame_count += 1u64
+                    p.t.sess.engine.renderer.needs_frame = false
+                } else {
+                    let r = p.t.sess.step_frame_laid_out(true) catch { _ => fail .Frame }
+                    let c = m.lap()
+                    k.parts[3].ns += r.layout_ns
+                    k.parts[4] = Cost { ns: p.t.sess.engine.renderer.counters.last_paint_ns + r.encode_ns, instr: less(c.instr, p.readback), allocs: c.allocs }
+                    k.gpu_ns = r.gpu_ns
+                    k.same = p.same() > same && !p.bars_run()
+                    k.instances = p.t.sess.engine.renderer.counters.last_instances
+                }
+                k.laid = p.t.sess.engine.layout.stats.laid - laid
+                k.shaped = p.shaped() - shaped
+            }
+            p.keep(k)
+        }
+        if !return_baselines.is_empty() {
+            settle_styles<Msg>(mut p.t.sess)
+            let cdiags = filter_diags(verify_return_baselines<Msg>(p.t.sess, return_baselines.view_of(), scenario.name).view_of(), suppress.view_of())
+            for d in cdiags { p.out.diags.push(d.clone()) }
+        }
+        // Final unprobed reference check (catches multi-step cache bugs without any intermediate `look(state, true)` call).
+        if p.options.kept && p.options.kept_unprobed {
+            settle_styles<Msg>(mut p.t.sess)
+            let what = "end of ${scenario.name} (unprobed)"
+            let rv = look(mut p.state[0], true)
+            let rdiags = filter_diags(compare_ref_view<Msg>(p.t.sess, move rv, last_kept_slots, rebuilt_state, what, true).view_of(), suppress.view_of())
+            if !rdiags.is_empty() {
+                p.out.kept.push(Happened.of(what))
+                let at = p.out.kept.len() - 1u64
+                record_ref_diags(mut p.out.kept[at], rdiags.view_of())
+                for d in rdiags { p.out.diags.push(d.clone()) }
+            }
+        }
+        .None
+    } catch { e => .Some(e) }
+    p.out.diags = group_diags(p.out.diags.view_of(), 8u64)
+    p.out.nodes = p.t.sess.reconciler.live_count()
+    p.out.memory = Memory {
+        live_nodes: p.out.nodes,
+        view_slots: p.t.sess.reconciler.nodes.len(),
+        tree_nodes: p.t.sess.engine.ctx.tree.nodes.len(),
+        start_bytes: p.start_bytes,
+        end_bytes: ProcessCountersC.footprint(),
+        peak_bytes: ProcessCountersC.footprint_peak(),
+    }
+    let Player {
+        t, state: _s, clock_ns: _c, tick_ns: _t, changed: _h, readback: _r, start_bytes: _u, beside: _b, since: _e, stage: _g, step: _p, source: _q, acts: _a, act: _i, rest_most: _m, resting: _l,
+        options: _o, out,
+    } = move p
+    t.close()
+    if failed is .Some(e) { fail e.clone() }
+    out
+}

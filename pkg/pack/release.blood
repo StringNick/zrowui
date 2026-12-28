@@ -1,0 +1,1732 @@
+namespace zrowui_pack
+
+// Full & N-component independent release orchestrator:
+//   - Full release (no `--component`):
+//       1. Signed (+ optional notarized & stapled) `.app`
+//       2. Canonical `.tar.zst` full archive via `zrowui_update` (`tar_plan_new` + `full_encode`) + `.sha256`
+//       3. Binary `.delta.zst` patches against up to `updates.deltas` prior local artifacts
+//       4. Optional signed (+ optional notarized & stapled) custom Retina `.dmg`
+//       5. Per-component signed `.tar.zst` + `.delta.zst` for every changed component in `cfg.components`
+//          (unchanged component hashes are skipped cleanly!)
+//   - Component-only release (`--component <id>` repeatable, or `--component all`):
+//       Builds, signs, archives, deltas, and uploads ONLY the selected component(s) without touching `.app` or `.dmg`,
+//       updating only those entries in the unified channel pointer `latest.json` while preserving `"app"` & untouched components.
+//   - Full `--dry-run` mode returning a structured JSON plan.
+
+pub const CACHE_IMMUTABLE: str = "public, max-age=31536000, immutable"
+pub const CACHE_MUTABLE: str = "no-cache, max-age=0"
+
+pub struct ReleaseOptions {
+    pub channel: str
+    pub profile: str
+    pub build_num: u64
+    pub out_dir: str
+    pub notarize: bool
+    pub upload: bool
+    pub make_dmg: bool
+    pub run_build: bool
+    pub explicit_identity: str
+    pub ad_hoc: bool
+    pub dry_run: bool
+    pub target: str
+    pub components: Vec<str>
+    /// What is new, in plain text, for the people who get the release.
+    pub notes: str = ""
+    /// In place of the version of the config.
+    pub version: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PlannedUpload {
+    pub local_path: str
+    pub remote_key: str
+    pub url: str
+    pub content_type: str
+    pub cache_control: str
+    pub uploaded: bool
+}
+
+@derive(Eq, Show)
+pub struct ProducedDelta {
+    pub from_build: u64
+    pub from_tree_hex: str
+    pub file_path: str
+    pub sha256: str
+    pub size: u64
+    pub unpacked_size: u64
+}
+
+@derive(Eq, Show)
+pub struct ProducedComponentRelease {
+    pub id: str
+    pub build: u64
+    pub version: str
+    pub binary_path: str
+    pub binary_sha256: str
+    pub archive_path: str
+    pub archive_sha256: str
+    pub archive_size: u64
+    pub protocol_ver: u32
+    pub restart: str
+    pub full_url: str
+    pub deltas: Vec<ProducedDelta>
+    pub skipped_unchanged: bool
+}
+
+pub struct ReleaseResult {
+    pub app_id: str
+    pub channel: str
+    pub target: str
+    pub version: str
+    pub build_num: u64
+    pub signing: SigningMode
+    pub component_only: bool
+    pub app_path: str
+    pub full_archive_path: str
+    pub full_sha256: str
+    pub full_size: u64
+    pub tree_sha256: str
+    pub unpacked_size: u64
+    pub deltas: Vec<ProducedDelta>
+    pub components: Vec<ProducedComponentRelease>
+    pub dmg_path: str
+    pub dmg_sha256: str
+    pub dmg_size: u64
+    pub release_json_path: str
+    pub release_json_sha256: str
+    pub release_json_size: u64
+    pub pointer_json_path: str
+    pub uploads: Vec<PlannedUpload>
+    pub steps: Vec<str>
+    pub dry_run: bool
+}
+
+// --- Bundle tree scanner & TarFileProvider ---
+
+struct ScannedBundle {
+    entries: Vec<zrowui_update.TreeEntry>
+    contents: Vec<Vec<u8>>
+}
+
+struct VecTarProvider {
+    entries: Vec<zrowui_update.TreeEntry>
+    contents: Vec<Vec<u8>>
+    cur_idx: Option<u64>
+    cur_off: u64
+}
+
+impl zrowui_update.TarFileProvider for VecTarProvider {
+    fn open(mut p: VecTarProvider, path: str) fails { zrowui_update.TarWriteError } {
+        for i in 0u64..p.entries.len() {
+            if p.entries[i].path == path {
+                p.cur_idx = .Some(i)
+                p.cur_off = 0u64
+                return
+            }
+        }
+        fail .ProviderOpenFailed
+    }
+    fn read(mut p: VecTarProvider, mut dst: [u8]) -> u64 fails { zrowui_update.TarWriteError } {
+        let .Some(idx) = p.cur_idx else { fail .ProviderReadFailed }
+        let src = p.contents[idx].view_of()
+        if p.cur_off >= src.len() { return 0u64 }
+        let avail = src.len() - p.cur_off
+        let n = std.num.min(avail, dst.len())
+        for k in 0u64..n {
+            dst[k] = src[p.cur_off + k]
+        }
+        p.cur_off += n
+        n
+    }
+    fn close(mut p: VecTarProvider) fails { zrowui_update.TarWriteError } {
+        p.cur_idx = .None
+        p.cur_off = 0u64
+    }
+}
+
+fn scan_dir_recursive(
+    root: str,
+    rel_prefix: str,
+    mut entries: Vec<zrowui_update.TreeEntry>,
+    mut contents: Vec<Vec<u8>>,
+) needs { std.sys.Fs } fails { PackError } {
+    let dir_path = if rel_prefix.len() == 0u64 { root.clone() } else { std.path.join(root, rel_prefix) }
+    let list = std.sys.Fs.list(dir_path) catch { e => { fail io_err("list $dir_path", e) } }
+    let names: Vec<str> = Vec.with_capacity(list.len())
+    for i in 0u64..list.len() {
+        let name = list[i].name
+        if name == ".DS_Store" { continue }
+        names.push(name.clone())
+    }
+    names.sort_by { a, b => zrowui_update.str_cmp(a, b) }
+
+    for i in 0u64..names.len() {
+        let name = names[i]
+        let rel = if rel_prefix.len() == 0u64 { name.clone() } else { "$rel_prefix/$name" }
+        let full = std.path.join(root, rel)
+        let st = std.sys.Fs.lstat(full) catch { e => { fail io_err("lstat $full", e) } }
+        match st.kind {
+            .Dir => {
+                entries.push(zrowui_update.TreeEntry { path: rel.clone(), body: .Dir })
+                contents.push([])
+                scan_dir_recursive(root, rel, mut entries, mut contents)?
+            }
+            .File => {
+                let bytes = std.sys.Fs.read(full) catch { e => { fail io_err("read $full", e) } }
+                let exec = (st.mode & 0o111u16) != 0u16
+                let sha = std.crypto.sha256(bytes.view_of())
+                let sz = bytes.len()
+                entries.push(zrowui_update.TreeEntry {
+                    path: rel.clone()
+                    body: .File(zrowui_update.TreeFile { exec: exec, size: sz, sha256: sha })
+                })
+                contents.push(move bytes)
+            }
+            .Symlink => {
+                let target = std.sys.Fs.read_link(full) catch { e => { fail io_err("read_link $full", e) } }
+                entries.push(zrowui_update.TreeEntry { path: rel.clone(), body: .Symlink(target) })
+                contents.push([])
+            }
+            .Other => {
+                fail pack_err(.Update, "unsupported file type inside bundle: $full")
+            }
+        }
+    }
+}
+
+fn scan_bundle_tree(app_path: str) -> ScannedBundle needs { std.sys.Fs } fails { PackError } {
+    let entries: Vec<zrowui_update.TreeEntry> = []
+    let contents: Vec<Vec<u8>> = []
+    scan_dir_recursive(app_path, "", mut entries, mut contents)?
+
+    let idxs: Vec<u64> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() { idxs.push(i) }
+    idxs.sort_by { a, b => zrowui_update.str_cmp(entries[a].path, entries[b].path) }
+
+    let sorted_e: Vec<zrowui_update.TreeEntry> = Vec.with_capacity(entries.len())
+    let sorted_c: Vec<Vec<u8>> = Vec.with_capacity(contents.len())
+    for i in 0u64..idxs.len() {
+        let k = idxs[i]
+        sorted_e.push(zrowui_update.tree_entry_clone(entries[k]))
+        sorted_c.push(contents[k].clone())
+    }
+    ScannedBundle { entries: move sorted_e, contents: move sorted_c }
+}
+
+fn scan_single_file_tree(leaf_name: str, file_path: str) -> ScannedBundle needs { std.sys.Fs } fails { PackError } {
+    let bytes = std.sys.Fs.read(file_path) catch { e => { fail io_err("read $file_path", e) } }
+    let st = std.sys.Fs.lstat(file_path) catch { e => { fail io_err("lstat $file_path", e) } }
+    let exec = (st.mode & 0o111u16) != 0u16
+    let sha = std.crypto.sha256(bytes.view_of())
+    let sz = bytes.len()
+    let entries: Vec<zrowui_update.TreeEntry> = [
+        zrowui_update.TreeEntry {
+            path: leaf_name.clone()
+            body: .File(zrowui_update.TreeFile { exec: exec, size: sz, sha256: sha })
+        }
+    ]
+    let contents: Vec<Vec<u8>> = [move bytes]
+    ScannedBundle { entries: move entries, contents: move contents }
+}
+
+// --- Local prior artifact caches (`.zrowui-pack/artifacts/<channel>/...`) ---
+
+struct CachedBuild {
+    build: u64
+    tree_sha256: str
+    release_sha256: str
+    release_size: u64
+    app_dir: str
+}
+
+struct CachedComponentBuild {
+    build: u64
+    version: str
+    source_sha256: str
+    binary_sha256: str
+    archive_sha256: str
+    archive_size: u64
+    protocol_ver: u32
+    restart: str
+    full_url: str
+    bin_path: str
+    signing_mode: str
+    notarized: bool
+    entitlements_sha256: str
+    sign_as_app: bool
+    uploaded: bool
+}
+
+fn cache_channel_dir(base_dir: str, channel: str) -> str {
+    let root = if base_dir.len() > 0u64 && base_dir != "." {
+        std.path.join(base_dir, ".zrowui-pack")
+    } else {
+        ".zrowui-pack"
+    }
+    std.path.join(std.path.join(root, "artifacts"), channel)
+}
+
+fn cache_component_dir(base_dir: str, channel: str, comp_id: str) -> str {
+    std.path.join(std.path.join(cache_channel_dir(base_dir, channel), "components"), comp_id)
+}
+
+fn load_cached_builds(cache_dir: str) -> Vec<CachedBuild> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(cache_dir) catch { _ => false }
+    if !exists { return [] }
+    let items = std.sys.Fs.list(cache_dir) catch { _ => { return [] } }
+    let out: Vec<CachedBuild> = []
+    for i in 0u64..items.len() {
+        if items[i].kind != .Dir { continue }
+        let name = items[i].name
+        if !name.starts_with("build-") { continue }
+        let dir = std.path.join(cache_dir, name)
+        let meta_path = std.path.join(dir, "meta.json")
+        let app_dir = std.path.join(dir, "app")
+        let has_meta = std.sys.Fs.exists(meta_path) catch { _ => false }
+        let has_app = std.sys.Fs.exists(app_dir) catch { _ => false }
+        if !has_meta || !has_app { continue }
+        let text = std.sys.Fs.read_text(meta_path) catch { _ => { continue } }
+        let raw = std.bytes.of_str(text)
+        let c = std.json.Cursor.new(raw.view_of())
+        let b_num = c.u64_or("build", 0u64) catch { _ => 0u64 }
+        let tree_hex = c.str_or("tree_sha256", "") catch { _ => "" }
+        let rel_sha = c.str_or("release_sha256", "") catch { _ => "" }
+        let rel_sz = c.u64_or("release_size", 0u64) catch { _ => 0u64 }
+        if b_num > 0u64 && tree_hex.len() == 64u64 {
+            out.push(CachedBuild {
+                build: b_num
+                tree_sha256: tree_hex
+                release_sha256: rel_sha
+                release_size: rel_sz
+                app_dir: app_dir
+            })
+        }
+    }
+    out.sort_by { a, b =>
+        if a.build > b.build { .Less } else if a.build < b.build { .Greater } else { .Equal }
+    }
+    out
+}
+
+fn save_cached_build(
+    cache_dir: str,
+    build_num: u64,
+    tree_sha256: str,
+    release_sha256: str,
+    release_size: u64,
+    app_path: str,
+) needs { std.sys.Fs } fails { PackError } {
+    let dir = std.path.join(cache_dir, "build-$build_num")
+    let app_dst = std.path.join(dir, "app")
+    let existed = std.sys.Fs.exists(dir) catch { _ => false }
+    if existed {
+        std.sys.Fs.remove_tree(dir) catch { e => { fail io_err("remove $dir", e) } }
+    }
+    std.sys.Fs.make_dir_all(dir) catch { e => { fail io_err("mkdir $dir", e) } }
+    copy_tree(app_path, app_dst)?
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("build", build_num)
+    w.field_str("tree_sha256", tree_sha256)
+    w.field_str("release_sha256", release_sha256)
+    w.field_u64("release_size", release_size)
+    w.end_object()
+    let meta_json = w.finish()
+    let meta_path = std.path.join(dir, "meta.json")
+    write_file_mode(meta_path, std.bytes.of_str(meta_json).view_of(), 0o644u32)?
+}
+
+fn load_cached_component_builds(comp_cache_dir: str, comp_id: str) -> Vec<CachedComponentBuild> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(comp_cache_dir) catch { _ => false }
+    if !exists { return [] }
+    let items = std.sys.Fs.list(comp_cache_dir) catch { _ => { return [] } }
+    let out: Vec<CachedComponentBuild> = []
+    for i in 0u64..items.len() {
+        if items[i].kind != .Dir { continue }
+        let name = items[i].name
+        if !name.starts_with("build-") { continue }
+        let dir = std.path.join(comp_cache_dir, name)
+        let meta_path = std.path.join(dir, "meta.json")
+        let bin_path = std.path.join(dir, comp_id)
+        let has_meta = std.sys.Fs.exists(meta_path) catch { _ => false }
+        let has_bin = std.sys.Fs.exists(bin_path) catch { _ => false }
+        if !has_meta || !has_bin { continue }
+        let text = std.sys.Fs.read_text(meta_path) catch { _ => { continue } }
+        let raw = std.bytes.of_str(text)
+        let c = std.json.Cursor.new(raw.view_of())
+        let b_num = c.u64_or("build", 0u64) catch { _ => 0u64 }
+        let ver = c.str_or("version", "") catch { _ => "" }
+        let src_sha = c.str_or("source_sha256", "") catch { _ => "" }
+        let bin_sha = c.str_or("binary_sha256", "") catch { _ => "" }
+        let arc_sha = c.str_or("archive_sha256", "") catch { _ => "" }
+        let arc_sz = c.u64_or("archive_size", 0u64) catch { _ => 0u64 }
+        let pver = (c.u64_or("protocol_ver", 1u64) catch { _ => 1u64 }).to_u32()
+        let restart = c.str_or("restart", "on-idle") catch { _ => "on-idle" }
+        let full_url = c.str_or("full_url", "") catch { _ => "" }
+        let smode = c.str_or("signing_mode", "") catch { _ => "" }
+        let notarized = c.bool_or("notarized", false) catch { _ => false }
+        let ent_sha = c.str_or("entitlements_sha256", "") catch { _ => "" }
+        let sign_as_app = c.bool_or("sign_as_app", false) catch { _ => false }
+        let uploaded = c.bool_or("uploaded", false) catch { _ => false }
+        if b_num > 0u64 && bin_sha.len() == 64u64 {
+            out.push(CachedComponentBuild {
+                build: b_num
+                version: ver
+                source_sha256: src_sha
+                binary_sha256: bin_sha
+                archive_sha256: arc_sha
+                archive_size: arc_sz
+                protocol_ver: pver
+                restart: restart
+                full_url: full_url
+                bin_path: bin_path
+                signing_mode: smode
+                notarized: notarized
+                entitlements_sha256: ent_sha
+                sign_as_app: sign_as_app
+                uploaded: uploaded
+            })
+        }
+    }
+    out.sort_by { a, b =>
+        if a.build > b.build { .Less } else if a.build < b.build { .Greater } else { .Equal }
+    }
+    out
+}
+
+fn save_cached_component_build(
+    comp_cache_dir: str,
+    comp_id: str,
+    build_num: u64,
+    version: str,
+    source_sha256: str,
+    binary_sha256: str,
+    archive_sha256: str,
+    archive_size: u64,
+    protocol_ver: u32,
+    restart: str,
+    full_url: str,
+    signed_bin_path: str,
+    signing_mode: str,
+    notarized: bool,
+    entitlements_sha256: str,
+    sign_as_app: bool,
+    uploaded: bool,
+) needs { std.sys.Fs } fails { PackError } {
+    let dir = std.path.join(comp_cache_dir, "build-$build_num")
+    let bin_dst = std.path.join(dir, comp_id)
+    let existed = std.sys.Fs.exists(dir) catch { _ => false }
+    if existed {
+        std.sys.Fs.remove_tree(dir) catch { e => { fail io_err("remove $dir", e) } }
+    }
+    std.sys.Fs.make_dir_all(dir) catch { e => { fail io_err("mkdir $dir", e) } }
+    copy_file_mode(signed_bin_path, bin_dst, true)?
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("build", build_num)
+    w.field_str("version", version)
+    w.field_str("source_sha256", source_sha256)
+    w.field_str("binary_sha256", binary_sha256)
+    w.field_str("archive_sha256", archive_sha256)
+    w.field_u64("archive_size", archive_size)
+    w.field_u64("protocol_ver", protocol_ver.to_u64())
+    w.field_str("restart", restart)
+    w.field_str("full_url", full_url)
+    w.field_str("signing_mode", signing_mode)
+    w.field_bool("notarized", notarized)
+    w.field_str("entitlements_sha256", entitlements_sha256)
+    w.field_bool("sign_as_app", sign_as_app)
+    w.field_bool("uploaded", uploaded)
+    w.end_object()
+    let meta_json = w.finish()
+    let meta_path = std.path.join(dir, "meta.json")
+    write_file_mode(meta_path, std.bytes.of_str(meta_json).view_of(), 0o644u32)?
+}
+
+fn load_prior_app_summary(cache_dir: str, allow_loopback_http: bool) -> Option<AppPointerSummary> needs { std.sys.Fs } {
+    let p = std.path.join(cache_dir, "latest-state.json")
+    let ex = std.sys.Fs.exists(p) catch { _ => false }
+    if !ex { return .None }
+    let text = std.sys.Fs.read_text(p) catch { _ => { return .None } }
+    parse_channel_app_with(text, allow_loopback_http) catch { _ => .None }
+}
+
+fn load_prior_channel_components(cache_dir: str, allow_loopback_http: bool) -> Vec<ComponentManifestEntry> needs { std.sys.Fs } {
+    let p = std.path.join(cache_dir, "latest-state.json")
+    let ex = std.sys.Fs.exists(p) catch { _ => false }
+    if !ex { return [] }
+    let text = std.sys.Fs.read_text(p) catch { _ => { return [] } }
+    parse_channel_components_with(text, allow_loopback_http) catch { _ => [] }
+}
+
+// --- Helpers for valid names, minOs, JSON descriptors & S3 keys ---
+
+/// The disk image has one name in a channel, so that a link to it always gives the newest.
+pub fn installer_file_name(name: str) -> str {
+    let raw = std.bytes.of_str(name)
+    let out = std.bytes.Bytes.with_capacity(name.len() + 32u64)
+    let last_dash = false
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        let ok = (c >= 0x41u8 && c <= 0x5au8) ||
+                 (c >= 0x61u8 && c <= 0x7au8) ||
+                 (c >= 0x30u8 && c <= 0x39u8) ||
+                 c == 0x2du8 || c == 0x5fu8 || c == 0x2eu8
+        if ok {
+            out.push_byte(c)
+            last_dash = false
+        } else if !last_dash && out.len() > 0u64 {
+            out.push_byte(0x2du8)
+            last_dash = true
+        }
+    }
+    let stem = out.to_str() catch { std.Malformed => "App" }
+    if stem.len() == 0u64 { stem = "App" }
+    "$stem.dmg"
+}
+
+fn format_min_os(target: str, min_macos: str) -> str {
+    if min_macos.starts_with("macos>=") { return min_macos.clone() }
+    if target.ends_with("-macos") {
+        let v = if min_macos.len() > 0u64 { min_macos } else { "14.0" }
+        "macos>=$v"
+    } else {
+        min_macos.clone()
+    }
+}
+
+fn join_remote_key(prefix: str, rest: str) -> str {
+    let p = prefix.trim()
+    while p.starts_with("/") { p = p[1u64..p.len()].clone() }
+    while p.ends_with("/") { p = p[0u64..(p.len() - 1u64)].clone() }
+    let r = rest.trim()
+    while r.starts_with("/") { r = r[1u64..r.len()].clone() }
+    if p.len() == 0u64 { r } else { "$p/$r" }
+}
+
+fn public_url_for_key(cfg: PackConfig, key: str) -> str {
+    if cfg.updates.url.len() > 0u64 {
+        let u = cfg.updates.url.trim()
+        while u.ends_with("/") { u = u[0u64..(u.len() - 1u64)].clone() }
+        "$u/$key"
+    } else if cfg.remote.endpoint.len() > 0u64 && cfg.remote.bucket.len() > 0u64 {
+        let ep = cfg.remote.endpoint.trim()
+        while ep.ends_with("/") { ep = ep[0u64..(ep.len() - 1u64)].clone() }
+        "$ep/${cfg.remote.bucket}/$key"
+    } else {
+        "/$key"
+    }
+}
+
+/// Builds a strict `zrowui_update` schema-1 release descriptor JSON string.
+pub fn build_release_descriptor_json(
+    app_id: str,
+    target: str,
+    build_num: u64,
+    version: str,
+    min_macos: str,
+    full_sha256: str,
+    full_size: u64,
+    tree_sha256: str,
+    unpacked_size: u64,
+    deltas: [ProducedDelta],
+    dmg_file_name: str,
+    dmg_sha256: str,
+    dmg_size: u64,
+    team_id: Option<str>,
+) -> str {
+    let w = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_u64("schema", 1u64)
+    w.field_str("type", "release")
+    w.field_str("appId", app_id)
+    w.field_str("target", target)
+    w.field_str("build", "$build_num")
+    w.field_str("version", version)
+    w.field_str("minOs", format_min_os(target, min_macos))
+
+    w.key("full")
+    w.begin_object()
+    w.field_str("sha256", full_sha256)
+    w.field_str("size", "$full_size")
+    w.field_str("tree", tree_sha256)
+    w.field_str("unpackedSize", "$unpacked_size")
+    w.end_object()
+
+    w.key("deltas")
+    w.begin_array()
+    for i in 0u64..deltas.len() {
+        let d = deltas[i]
+        w.begin_object()
+        w.field_str("fromBuild", "${d.from_build}")
+        w.field_str("fromTree", d.from_tree_hex)
+        w.field_str("sha256", d.sha256)
+        w.field_str("size", "${d.size}")
+        w.field_str("unpackedSize", "${d.unpacked_size}")
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("installers")
+    w.begin_array()
+    if dmg_file_name.len() > 0u64 && dmg_sha256.len() == 64u64 && dmg_size > 0u64 {
+        w.begin_object()
+        w.field_str("kind", "dmg")
+        w.field_str("sha256", dmg_sha256)
+        w.field_str("size", "$dmg_size")
+        w.field_str("fileName", dmg_file_name)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("notes")
+    w.begin_object()
+    w.end_object()
+
+    if team_id is .Some(tid) {
+        if zrowui_update.is_valid_team(tid) && zrowui_update.is_valid_app_id(app_id) {
+            w.key("signing")
+            w.begin_object()
+            w.field_str("teamId", tid)
+            w.field_str("identifier", app_id)
+            w.end_object()
+        }
+    }
+
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a strict `zrowui_update` schema-2 channel pointer JSON string.
+pub fn build_channel_pointer_json(
+    app_id: str,
+    channel: str,
+    target: str,
+    issued_at_rfc3339: str,
+    build_num: u64,
+    release_sha256: str,
+    release_size: u64,
+    history: [(u64, str, u64)],
+) -> str {
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_u64("schema", 2u64)
+    w.field_str("type", "channel")
+    w.field_str("appId", app_id)
+    w.field_str("channel", channel)
+    w.field_str("target", target)
+    w.field_str("issuedAt", issued_at_rfc3339)
+
+    w.key("release")
+    w.begin_object()
+    w.field_str("build", "$build_num")
+    w.field_str("sha256", release_sha256)
+    w.field_str("size", "$release_size")
+    w.end_object()
+
+    w.field_u64("rolloutBps", 10_000u64)
+    w.field_bool("critical", false)
+
+    w.key("history")
+    w.begin_array()
+    let limit = std.num.min(history.len(), 32u64)
+    for i in 0u64..limit {
+        let h = history[i]
+        w.begin_object()
+        w.field_str("build", "${h.0}")
+        w.field_str("sha256", h.1)
+        w.field_str("size", "${h.2}")
+        w.end_object()
+    }
+    w.end_array()
+
+    w.end_object()
+    w.finish()
+}
+
+/// Builds the unified channel manifest JSON (`latest.json`) with `"app": { ... }` and `"components": { "<id>": { ... } }`.
+/// Wraps a channel `latest.json` payload inside a `zrowui-signed/1` minisign envelope for verified distribution.
+pub fn sign_channel_manifest_envelope(pointer_json: str, secret_key_file: [u8], password: [u8]) -> str fails { PackError } {
+    let payload = std.bytes.of_str(pointer_json)
+    let sig_bytes = zrowui_update.minisign_sign(secret_key_file, password, payload.view_of(), "zrowui-manifest-v1") catch {
+        e => { fail pack_err(.Signing, "failed signing channel manifest: $e") }
+    }
+    let sig_text = std.text.from_utf8_slice(sig_bytes.view_of()) catch {
+        std.Malformed => { fail pack_err(.Signing, "invalid UTF-8 in minisign signature") }
+    }
+    let w = std.json.Writer.with_capacity(pointer_json.len() * 2u64 + 600u64)
+    w.begin_object()
+    w.field_str("format", "zrowui-signed/1")
+    w.field_str("payload", std.enc.base64_str(payload.view_of(), .Standard))
+    w.field_str("minisig", sig_text)
+    w.end_object()
+    w.finish()
+}
+
+/// Verifies a `zrowui-signed/1` channel manifest envelope against a trusted minisign public key.
+pub fn verify_channel_manifest_envelope(envelope_json: str, trusted_key_b64: str) -> str fails { PackError } {
+    let tk = zrowui_update.trusted_key_from_base64(trusted_key_b64.trim()) catch {
+        e => { fail pack_err(.Signing, "invalid trusted key: $e") }
+    }
+    let payload = zrowui_update.verify_envelope(envelope_json, .Manifest, tk) catch {
+        e => { fail pack_err(.Signing, "channel manifest signature verification failed: $e") }
+    }
+    std.text.from_utf8_slice(payload.view_of()) catch {
+        std.Malformed => { fail pack_err(.Validation, "channel manifest payload is not valid UTF-8") }
+    }
+}
+
+pub fn build_unified_channel_json(
+    app_id: str,
+    channel: str,
+    target: str,
+    issued_at_rfc3339: str,
+    app_summary: Option<AppPointerSummary>,
+    components: [ComponentManifestEntry],
+) -> str {
+    let w = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_u64("schema", 3u64)
+    w.field_str("type", "channel")
+    w.field_str("appId", app_id)
+    w.field_str("channel", channel)
+    w.field_str("target", target)
+    w.field_str("issuedAt", issued_at_rfc3339)
+
+    if app_summary is .Some(a) {
+        w.key("app")
+        write_app_summary(mut w, a)
+    }
+
+    w.key("components")
+    w.begin_object()
+    for i in 0u64..components.len() {
+        let c = components[i]
+        w.key(c.id)
+        w.begin_object()
+        w.field_str("version", c.version)
+        w.field_u64("build", c.build)
+        w.field_str("sha256", c.sha256)
+        w.field_str("binary_sha256", c.binary_sha256)
+        w.field_u64("size", c.size)
+        w.field_u64("protocol_ver", c.protocol_ver.to_u64())
+        w.field_str("restart", c.restart)
+        w.field_str("full_url", c.full_url)
+        w.key("deltas")
+        w.begin_array()
+        for j in 0u64..c.deltas.len() {
+            let d = c.deltas[j]
+            w.begin_object()
+            w.field_u64("from_build", d.from_build)
+            w.field_str("url", d.url)
+            w.field_str("sha256", d.sha256)
+            w.field_u64("size", d.size)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_object()
+
+    w.end_object()
+    w.finish()
+}
+
+fn upsert_component_entry(mut list: Vec<ComponentManifestEntry>, move entry: ComponentManifestEntry) {
+    for i in 0u64..list.len() {
+        if list[i].id == entry.id {
+            list[i] = move entry
+            return
+        }
+    }
+    list.push(move entry)
+}
+
+fn select_components(cfg: PackConfig, requested: [str]) -> (bool, Vec<ComponentSpec>) fails { PackError } {
+    if requested.len() == 0u64 {
+        // Full app + all configured components
+        return (false, cfg.components.clone())
+    }
+    // Check if `"all"` is requested
+    for i in 0u64..requested.len() {
+        if requested[i] == "all" {
+            if cfg.components.len() == 0u64 {
+                fail pack_err(.Config, "--component all specified, but config defines no components")
+            }
+            return (true, cfg.components.clone())
+        }
+    }
+    let out: Vec<ComponentSpec> = []
+    for i in 0u64..requested.len() {
+        let want = requested[i]
+        let found: Option<u64> = .None
+        for j in 0u64..cfg.components.len() {
+            if cfg.components[j].id == want {
+                found = .Some(j)
+                break
+            }
+        }
+        let .Some(idx) = found else {
+            fail pack_err(.Config, "unknown component id: $want")
+        }
+        let dup = false
+        for k in 0u64..out.len() {
+            if out[k].id == want { dup = true; break }
+        }
+        if !dup {
+            out.push(cfg.components[idx].clone())
+        }
+    }
+    (true, out)
+}
+
+pub fn release_result_to_json(r: ReleaseResult) -> str {
+    let w = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("dry_run", r.dry_run)
+    w.field_bool("component_only", r.component_only)
+    w.field_str("app_id", r.app_id)
+    w.field_str("channel", r.channel)
+    w.field_str("target", r.target)
+    w.field_str("version", r.version)
+    w.field_u64("build", r.build_num)
+    w.field_str("signing", signing_mode_label(r.signing))
+    w.field_str("app_path", r.app_path)
+    w.field_str("full_archive_path", r.full_archive_path)
+    w.field_str("full_sha256", r.full_sha256)
+    w.field_u64("full_size", r.full_size)
+    w.field_str("tree_sha256", r.tree_sha256)
+    w.field_u64("unpacked_size", r.unpacked_size)
+    w.field_str("dmg_path", r.dmg_path)
+    w.field_str("dmg_sha256", r.dmg_sha256)
+    w.field_u64("dmg_size", r.dmg_size)
+    w.field_str("release_json_path", r.release_json_path)
+    w.field_str("pointer_json_path", r.pointer_json_path)
+
+    w.key("deltas")
+    w.begin_array()
+    for i in 0u64..r.deltas.len() {
+        let d = r.deltas[i]
+        w.begin_object()
+        w.field_u64("from_build", d.from_build)
+        w.field_str("file_path", d.file_path)
+        w.field_str("sha256", d.sha256)
+        w.field_u64("size", d.size)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("components")
+    w.begin_array()
+    for i in 0u64..r.components.len() {
+        let c = r.components[i]
+        w.begin_object()
+        w.field_str("id", c.id)
+        w.field_u64("build", c.build)
+        w.field_str("version", c.version)
+        w.field_str("binary_path", c.binary_path)
+        w.field_str("binary_sha256", c.binary_sha256)
+        w.field_str("archive_path", c.archive_path)
+        w.field_str("archive_sha256", c.archive_sha256)
+        w.field_u64("archive_size", c.archive_size)
+        w.field_u64("protocol_ver", c.protocol_ver.to_u64())
+        w.field_str("restart", c.restart)
+        w.field_str("full_url", c.full_url)
+        w.field_bool("skipped_unchanged", c.skipped_unchanged)
+        w.key("deltas")
+        w.begin_array()
+        for j in 0u64..c.deltas.len() {
+            let d = c.deltas[j]
+            w.begin_object()
+            w.field_u64("from_build", d.from_build)
+            w.field_str("file_path", d.file_path)
+            w.field_str("sha256", d.sha256)
+            w.field_u64("size", d.size)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("uploads")
+    w.begin_array()
+    for i in 0u64..r.uploads.len() {
+        let u = r.uploads[i]
+        w.begin_object()
+        w.field_str("local_path", u.local_path)
+        w.field_str("remote_key", u.remote_key)
+        w.field_str("url", u.url)
+        w.field_str("content_type", u.content_type)
+        w.field_str("cache_control", u.cache_control)
+        w.field_bool("uploaded", u.uploaded)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("steps")
+    w.begin_array()
+    for i in 0u64..r.steps.len() {
+        w.str(r.steps[i])
+    }
+    w.end_array()
+
+    w.end_object()
+    w.finish()
+}
+
+/// Report only release milestones, never credentials, command lines or child output.
+pub enum ReleaseProgress { Stage(str), Info(str), Detail(str) }
+
+pub fn run_release(
+    raw_cfg: PackConfig,
+    opts: ReleaseOptions,
+) -> ReleaseResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { PackError } {
+    run_release_with_progress(raw_cfg, opts) { move _event => () }?
+}
+
+pub fn run_release_with_progress(
+    raw_cfg: PackConfig,
+    opts: ReleaseOptions,
+    report: (move ReleaseProgress) -> (),
+) -> ReleaseResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { PackError } {
+    report(.Stage("Checking release settings"))
+    let profile_name = if opts.profile.len() > 0u64 { opts.profile.clone() } else { opts.channel.clone() }
+    let has_matching_profile = false
+    for i in 0u64..raw_cfg.profiles.len() {
+        if raw_cfg.profiles[i].key == profile_name {
+            has_matching_profile = true
+            break
+        }
+    }
+    let cfg = if opts.profile.len() > 0u64 || has_matching_profile {
+        resolve_profile(raw_cfg, profile_name)?
+    } else {
+        raw_cfg.clone()
+    }
+    cfg.remote = cfg.remote.or_env()
+    if !opts.version.trim().is_empty() { cfg.version = opts.version.trim() }
+    // What is missing for the last steps is said before the long ones.
+    if !opts.dry_run {
+        if opts.upload {
+            let _ = s3_creds_from_env()?
+            if !cfg.remote.has_place() { fail pack_err(.Upload, "no place to upload to: set remote.endpoint and remote.bucket in the config, or R2_ENDPOINT and R2_BUCKET") }
+        }
+        if opts.notarize { let _ = notary_auth_args(notary_creds_from_env())? }
+    }
+
+    let sel = select_components(cfg, opts.components.view_of())?
+    let component_only = sel.0
+    let target_components = sel.1
+
+    let channel = if opts.channel.len() > 0u64 { opts.channel.clone() } else { cfg.channel.clone() }
+    let target = if opts.target.len() > 0u64 { opts.target.clone() } else { "aarch64-macos" }
+    let out_dir = if opts.out_dir.len() > 0u64 { opts.out_dir.clone() } else { "dist" }
+
+    let cache_dir = cache_channel_dir(cfg.base_dir, channel)
+    let prior_builds = load_cached_builds(cache_dir)
+
+    let build_num: u64 = if opts.build_num > 0u64 {
+        opts.build_num
+    } else if !component_only && prior_builds.len() > 0u64 {
+        prior_builds[0u64].build + 1u64
+    } else if component_only && target_components.len() > 0u64 {
+        let max_cb: u64 = 0u64
+        for i in 0u64..target_components.len() {
+            let cdir = cache_component_dir(cfg.base_dir, channel, target_components[i].id)
+            let cprev = load_cached_component_builds(cdir, target_components[i].id)
+            if cprev.len() > 0u64 && cprev[0u64].build > max_cb {
+                max_cb = cprev[0u64].build
+            }
+        }
+        max_cb + 1u64
+    } else {
+        1u64
+    }
+
+    report(.Info("$channel ${cfg.version}, build $build_num"))
+    report(.Detail("Target: $target, DMG: ${opts.make_dmg}, run build: ${opts.run_build}"))
+    let env_id = env_signing_identity()
+    let signing = resolve_signing(cfg.signing_mode, opts.explicit_identity, opts.ad_hoc, cfg.local_cert, env_id)?
+
+    let app_name = "${cfg.name}.app"
+    let app_path = if component_only { "" } else { std.path.join(out_dir, app_name) }
+    let full_name = "${cfg.app}-${build_num}-full.tar.zst"
+    let full_path = if component_only { "" } else { std.path.join(out_dir, full_name) }
+    let full_sha_path = if component_only { "" } else { "$full_path.sha256" }
+    let dmg_file_name = if !component_only && opts.make_dmg {
+        installer_file_name(cfg.name)
+    } else {
+        ""
+    }
+    let dmg_path = if !component_only && opts.make_dmg { std.path.join(out_dir, dmg_file_name) } else { "" }
+    let release_json_name = "release-$build_num.json"
+    let release_json_path = if component_only { "" } else { std.path.join(out_dir, release_json_name) }
+    let pointer_json_path = std.path.join(out_dir, "latest.json")
+
+    let steps: Vec<str> = []
+    if opts.run_build && cfg.build.len() > 0u64 {
+        steps.push("build (${cfg.build.len()} commands)")
+    }
+    if !component_only {
+        steps.push("assemble & sign $app_path [${signing_mode_label(signing)}]")
+        if opts.notarize {
+            steps.push("notarize & staple $app_path")
+        }
+        steps.push("encode canonical full archive $full_path (zrowui_update.full_encode)")
+        let delta_cap = std.num.min(cfg.updates.deltas.to_u64(), prior_builds.len())
+        if delta_cap > 0u64 {
+            steps.push("encode up to $delta_cap app binary deltas via zrowui_update.delta_encode")
+        }
+        if opts.make_dmg {
+            steps.push("build & sign Retina DMG $dmg_path")
+            if opts.notarize {
+                steps.push("notarize & staple $dmg_path")
+            }
+        }
+    }
+    for i in 0u64..target_components.len() {
+        let cs = target_components[i]
+        steps.push("component '${cs.id}': sign, archive & delta (protocol_ver=${cs.protocol_ver}, restart=${cs.restart})")
+    }
+    if component_only {
+        steps.push("update unified $pointer_json_path (preserving app & untouched components)")
+    } else {
+        steps.push("write $release_json_path & $pointer_json_path")
+    }
+
+    let rel_base = "${cfg.app}/releases/$build_num"
+    let ch_base = "${cfg.app}/$channel"
+
+    report(.Detail("Build commands: ${cfg.build.len()}, notarize: ${opts.notarize}, upload: ${opts.upload}"))
+    if opts.dry_run {
+        let planned_uploads: Vec<PlannedUpload> = []
+        let planned_comps: Vec<ProducedComponentRelease> = []
+        for i in 0u64..target_components.len() {
+            let cs = target_components[i]
+            let c_out_dir = std.path.join(std.path.join(out_dir, "components"), cs.id)
+            let c_bin = std.path.join(c_out_dir, cs.id)
+            let c_arc_name = "${cs.id}-${build_num}-full.tar.zst"
+            let c_arc = std.path.join(c_out_dir, c_arc_name)
+            let c_key = join_remote_key(cfg.remote.prefix, "${cfg.app}/components/${cs.id}/$build_num/$c_arc_name")
+            let c_url = public_url_for_key(cfg, c_key)
+            planned_comps.push(ProducedComponentRelease {
+                id: cs.id.clone()
+                build: build_num
+                version: cfg.version.clone()
+                binary_path: c_bin
+                binary_sha256: ""
+                archive_path: c_arc.clone()
+                archive_sha256: ""
+                archive_size: 0u64
+                protocol_ver: cs.protocol_ver
+                restart: cs.restart.clone()
+                full_url: c_url.clone()
+                deltas: []
+                skipped_unchanged: false
+            })
+            if opts.upload {
+                planned_uploads.push(PlannedUpload {
+                    local_path: c_arc
+                    remote_key: c_key
+                    url: c_url
+                    content_type: "application/zstd"
+                    cache_control: CACHE_IMMUTABLE
+                    uploaded: false
+                })
+            }
+        }
+        if opts.upload {
+            if !component_only {
+                let k_full = join_remote_key(cfg.remote.prefix, "$rel_base/$full_name")
+                planned_uploads.push(PlannedUpload {
+                    local_path: full_path.clone()
+                    remote_key: k_full.clone()
+                    url: public_url_for_key(cfg, k_full)
+                    content_type: "application/zstd"
+                    cache_control: CACHE_IMMUTABLE
+                    uploaded: false
+                })
+                let k_sha = join_remote_key(cfg.remote.prefix, "$rel_base/$full_name.sha256")
+                planned_uploads.push(PlannedUpload {
+                    local_path: full_sha_path.clone()
+                    remote_key: k_sha.clone()
+                    url: public_url_for_key(cfg, k_sha)
+                    content_type: "text/plain; charset=utf-8"
+                    cache_control: CACHE_IMMUTABLE
+                    uploaded: false
+                })
+                if opts.make_dmg {
+                    let k_alias = join_remote_key(cfg.remote.prefix, "$ch_base/$dmg_file_name")
+                    planned_uploads.push(PlannedUpload {
+                        local_path: dmg_path.clone()
+                        remote_key: k_alias.clone()
+                        url: public_url_for_key(cfg, k_alias)
+                        content_type: "application/x-apple-diskimage"
+                        cache_control: CACHE_MUTABLE
+                        uploaded: false
+                    })
+                }
+                let k_rel = join_remote_key(cfg.remote.prefix, "$rel_base/$release_json_name")
+                planned_uploads.push(PlannedUpload {
+                    local_path: release_json_path.clone()
+                    remote_key: k_rel.clone()
+                    url: public_url_for_key(cfg, k_rel)
+                    content_type: "application/json"
+                    cache_control: CACHE_IMMUTABLE
+                    uploaded: false
+                })
+            }
+            let k_ptr = join_remote_key(cfg.remote.prefix, "$ch_base/latest.json")
+            planned_uploads.push(PlannedUpload {
+                local_path: pointer_json_path.clone()
+                remote_key: k_ptr.clone()
+                url: public_url_for_key(cfg, k_ptr)
+                content_type: "application/json"
+                cache_control: CACHE_MUTABLE
+                uploaded: false
+            })
+            steps.push("upload ${planned_uploads.len()} artifacts to ${cfg.remote.endpoint}/${cfg.remote.bucket}")
+        }
+        return ReleaseResult {
+            app_id: cfg.app.clone()
+            channel: channel
+            target: target
+            version: cfg.version.clone()
+            build_num: build_num
+            signing: signing
+            component_only: component_only
+            app_path: app_path
+            full_archive_path: full_path
+            full_sha256: ""
+            full_size: 0u64
+            tree_sha256: ""
+            unpacked_size: 0u64
+            deltas: []
+            components: move planned_comps
+            dmg_path: dmg_path
+            dmg_sha256: ""
+            dmg_size: 0u64
+            release_json_path: release_json_path
+            release_json_sha256: ""
+            release_json_size: 0u64
+            pointer_json_path: pointer_json_path
+            uploads: move planned_uploads
+            steps: move steps
+            dry_run: true
+        }
+    }
+
+    // --- Live execution ---
+    std.sys.Fs.make_dir_all(out_dir) catch { e => { fail io_err("mkdir $out_dir", e) } }
+    std.sys.Fs.make_dir_all(cache_dir) catch { e => { fail io_err("mkdir $cache_dir", e) } }
+
+    let notary_creds = if opts.notarize {
+        let c = notary_creds_from_env()
+        let _ = notary_auth_args(c)?
+        c
+    } else {
+        NotaryCreds { keychain_profile: "", apple_id: "", team_id: "", password: "" }
+    }
+
+    let ent_path = if cfg.entitlements.len() > 0u64 {
+        let p = resolve_config_path(cfg.base_dir, cfg.entitlements)
+        let ex = std.sys.Fs.exists(p) catch { e => { fail io_err("exists $p", e) } }
+        if !ex { fail pack_err(.Bundle, "entitlements file not found: $p") }
+        p
+    } else {
+        ""
+    }
+
+    let ent_sha = if ent_path.len() > 0u64 { sha256_file_hex(ent_path)? } else { "" }
+    report(.Detail("${prior_builds.len()} cached app builds, ${target_components.len()} selected components"))
+    let signing_label = signing_mode_label(signing)
+
+    if opts.notes.len() > NOTE_MAX_BYTES { fail pack_err(.Validation, "release notes are longer than $NOTE_MAX_BYTES bytes") }
+
+    if opts.run_build {
+        build_with_progress(cfg, report)?
+    }
+
+    let full_sha_hex = ""
+    let full_size: u64 = 0u64
+    let tree_sha_hex = ""
+    let unpacked_size: u64 = 0u64
+    let produced_deltas: Vec<ProducedDelta> = []
+    let dmg_sha = ""
+    let dmg_size: u64 = 0u64
+    let rel_sha = ""
+    let rel_size: u64 = 0u64
+    let allow_loopback = is_loopback_http_url(cfg.updates.url.trim())
+    let app_summary_opt: Option<AppPointerSummary> = load_prior_app_summary(cache_dir, allow_loopback)
+    let upload_queue: Vec<(str, str, str, str)> = []
+
+    if !component_only {
+        // 1. Assemble & sign .app (build already executed above if run_build)
+        report(.Stage("Assembling and signing the app"))
+        let built = assemble_bundle(cfg, out_dir, "$build_num", channel, signing, false, false)?
+
+        // 2. Optional notarization & stapling of .app
+        if opts.notarize {
+            notarize_and_staple_app_report(built.app_path, notary_creds, report)?
+        }
+
+        // 3. Scan bundle tree & produce full `.tar.zst` via `zrowui_update`
+        report(.Stage("Encoding the full app archive"))
+        let target_tree = scan_bundle_tree(built.app_path)?
+        let plan = zrowui_update.tar_plan_new(
+            target_tree.entries.view_of(),
+            zrowui_update.TarWriteConfig {
+                source_date_epoch: 0u64
+                max_tar_bytes: zrowui_update.CLIENT_MAX_ARTIFACT_BYTES
+                max_plan_bytes: 64u64 * 1024u64 * 1024u64
+            },
+        ) catch { e => { fail pack_err(.Update, "tar_plan_new failed: $e") } }
+
+        let provider = VecTarProvider {
+            entries: move target_tree.entries
+            contents: move target_tree.contents
+            cur_idx: .None
+            cur_off: 0u64
+        }
+        let enc_out = zrowui_update.full_encode(
+            mut plan,
+            mut provider,
+            zrowui_update.FullEncodeConfig {
+                encoder_memory_bytes: zrowui_update.CLIENT_MAX_MEMORY_BYTES
+                max_compressed_bytes: zrowui_update.CLIENT_MAX_ARTIFACT_BYTES
+            },
+        ) catch { e => { fail pack_err(.Update, "full_encode failed: $e") } }
+        let target_entries = move provider.entries
+        let target_contents = move provider.contents
+
+        let full_summary = enc_out.0
+        let full_bytes = enc_out.1
+        full_sha_hex = std.enc.hex_32(full_summary.compressed_sha256)
+        full_size = full_summary.compressed_size
+        tree_sha_hex = std.enc.hex_32(full_summary.tree_sha256)
+        unpacked_size = full_summary.unpacked_size
+
+        write_file_mode(full_path, full_bytes.view_of(), 0o644u32)?
+        let full_sha_line = "$full_sha_hex  $full_name\n"
+        write_file_mode(full_sha_path, std.bytes.of_str(full_sha_line).view_of(), 0o644u32)?
+
+        report(.Info("App archive: $full_size bytes"))
+        report(.Detail("Unpacked: $unpacked_size bytes, ${target_entries.len()} entries"))
+        // 4. Encode binary `.delta.zst` patches against up to `updates.deltas` prior local app builds
+        let max_deltas = cfg.updates.deltas.to_u64()
+        let delta_count: u64 = 0u64
+        for i in 0u64..prior_builds.len() {
+            if delta_count >= max_deltas { break }
+            let prev = prior_builds[i]
+            if prev.build >= build_num { continue }
+            report(.Stage("Encoding app delta ${prev.build} -> $build_num"))
+            let base_tree = scan_bundle_tree(prev.app_dir) catch {
+                e => {
+                    report(.Info("Delta skipped: could not read cached files"))
+                    steps.push("delta ${prev.build}->${build_num} skipped (scan failed): ${e.message}")
+                    continue
+                }
+            }
+            let d_res = zrowui_update.delta_encode(
+                base_tree.entries.view_of(),
+                base_tree.contents.view_of(),
+                target_entries.view_of(),
+                target_contents.view_of(),
+                zrowui_update.DeltaEncodeConfig {
+                    from_build: prev.build
+                    to_build: build_num
+                    max_memory_bytes: zrowui_update.CLIENT_MAX_MEMORY_BYTES
+                    max_work_bytes: zrowui_update.CLIENT_MAX_WORK_BYTES
+                    max_output_bytes: full_size
+                    window_log: 20u8
+                },
+            ) catch {
+                e => {
+                    report(.Info("Delta skipped: encoding failed"))
+                    steps.push("delta ${prev.build}->${build_num} skipped: $e")
+                    continue
+                }
+            }
+            let keep_delta = d_res.bytes.len() > 0u64 && d_res.bytes.len() * 2u64 < full_size
+            if !keep_delta {
+                report(.Info("Skipping delta (${d_res.bytes.len()} bytes): must be nonempty and smaller than half the archive size"))
+                continue
+            }
+            report(.Info("Delta: ${d_res.bytes.len()} bytes"))
+            let d_name = "${cfg.app}-${prev.build}-to-${build_num}.delta.zst"
+            let d_path = std.path.join(out_dir, d_name)
+            write_file_mode(d_path, d_res.bytes.view_of(), 0o644u32)?
+            let d_sha = std.enc.hex_32(d_res.sha256)
+            let from_tree_hex = std.enc.hex_32(d_res.edge.from_tree)
+            produced_deltas.push(ProducedDelta {
+                from_build: prev.build
+                from_tree_hex: from_tree_hex
+                file_path: d_path.clone()
+                sha256: d_sha
+                size: d_res.bytes.len()
+                unpacked_size: d_res.unpacked_size
+            })
+            upload_queue.push((d_path, join_remote_key(cfg.remote.prefix, "$rel_base/$d_name"), "application/zstd", CACHE_IMMUTABLE))
+            delta_count += 1u64
+        }
+
+        if max_deltas > 0u64 && !prior_builds.any(|b: CachedBuild| b.build < build_num) {
+            report(.Info("No older app build cached; publishing a full archive only"))
+        }
+
+        // 5. Optional Retina DMG (+ optional notarization & stapling)
+        if opts.make_dmg {
+            report(.Stage("Building and signing the DMG"))
+            let dr = create_dmg(
+                cfg,
+                DmgOptions {
+                    app_path: built.app_path.clone()
+                    out_dmg: dmg_path.clone()
+                    signing: signing.clone()
+                    dry_run: false
+                },
+            )?
+            if opts.notarize {
+                notarize_and_staple_dmg_report(dr.dmg_path, notary_creds, report)?
+                let pair = sha256_file_stream(dr.dmg_path)?
+                dmg_sha = std.enc.hex_32(pair.0)
+                dmg_size = pair.1
+            } else {
+                dmg_sha = dr.sha256
+                dmg_size = dr.size
+            }
+            report(.Info("DMG: $dmg_size bytes"))
+        }
+
+        report(.Stage("Writing release metadata and caching the app"))
+        // 6. Write release descriptor JSON
+        let team_id: Option<str> = match signing {
+            .DeveloperId(id) => extract_team_id(id)
+            _ => .None
+        }
+        let rel_json = build_release_descriptor_json(
+            cfg.app,
+            target,
+            build_num,
+            cfg.version,
+            cfg.min_macos,
+            full_sha_hex,
+            full_size,
+            tree_sha_hex,
+            unpacked_size,
+            produced_deltas.view_of(),
+            dmg_file_name,
+            dmg_sha,
+            dmg_size,
+            team_id,
+        )
+        let rel_bytes = std.bytes.of_str(rel_json)
+        rel_sha = sha256_bytes_hex(rel_bytes.view_of())
+        rel_size = rel_bytes.len()
+        write_file_mode(release_json_path, rel_bytes.view_of(), 0o644u32)?
+
+        save_cached_build(cache_dir, build_num, tree_sha_hex, rel_sha, rel_size, built.app_path)?
+
+        let k_full = join_remote_key(cfg.remote.prefix, "$rel_base/$full_name")
+        let k_sha = join_remote_key(cfg.remote.prefix, "$rel_base/$full_name.sha256")
+        let k_rel = join_remote_key(cfg.remote.prefix, "$rel_base/$release_json_name")
+        upload_queue.push((full_path.clone(), k_full.clone(), "application/zstd", CACHE_IMMUTABLE))
+        upload_queue.push((full_sha_path.clone(), k_sha, "text/plain; charset=utf-8", CACHE_IMMUTABLE))
+        let dmg_url = if opts.make_dmg {
+            public_url_for_key(cfg, join_remote_key(cfg.remote.prefix, "$ch_base/$dmg_file_name"))
+        } else {
+            ""
+        }
+        upload_queue.push((release_json_path.clone(), k_rel.clone(), "application/json", CACHE_IMMUTABLE))
+
+        let prior_chain: Vec<DeltaLink> = match app_summary_opt { .Some(p) => p.chain.clone(), .None => [] }
+        // The builds are tried from the newest, so the first delta is the one from the release before.
+        let newest: Option<DeltaLink> = if produced_deltas.is_empty() { .None } else {
+            let d = produced_deltas[0]
+            let d_name = "${cfg.app}-${d.from_build}-to-${build_num}.delta.zst"
+            .Some(DeltaLink {
+                from_build: d.from_build
+                to_build: build_num
+                from_tree: d.from_tree_hex.clone()
+                to_tree: tree_sha_hex.clone()
+                url: public_url_for_key(cfg, join_remote_key(cfg.remote.prefix, "$rel_base/$d_name"))
+                sha256: d.sha256.clone()
+                size: d.size
+                unpacked_size: d.unpacked_size
+            })
+        }
+        // Kept beside the caches of the builds. One that cannot be read stops the release: publishing would drop the history.
+        let log_path = std.path.join(cache_dir, "changelog.json")
+        let has_log = std.sys.Fs.exists(log_path) catch { e => { fail io_err("exists $log_path", e) } }
+        let log = Changelog {}
+        if has_log {
+            let kept = std.sys.Fs.read_text(log_path) catch { _ => { fail pack_err(.Io, "read $log_path") } }
+            log = parse_changelog(kept)?
+        }
+        if !opts.notes.trim().is_empty() {
+            log = log.with(ReleaseNote { build: build_num, version: cfg.version.clone(), issued_at: format_rfc3339_utc_secs(std.time.wall_ns() / 1_000_000_000i64), text: opts.notes.trim() })
+        }
+        let log_bytes = std.bytes.of_str(std.json.encode(log))
+        write_file_mode(log_path, log_bytes.view_of(), 0o644u32)?
+        let log_out = std.path.join(out_dir, "changelog.json")
+        write_file_mode(log_out, log_bytes.view_of(), 0o644u32)?
+        let k_log = join_remote_key(cfg.remote.prefix, "$ch_base/changelog.json")
+        upload_queue.push((log_out, k_log.clone(), "application/json", CACHE_MUTABLE))
+
+        app_summary_opt = .Some(AppPointerSummary {
+            tree_sha256: tree_sha_hex.clone()
+            unpacked_size: unpacked_size
+            chain: chain_with(newest, prior_chain.view_of(), chain_max(cfg.updates.keep))
+            changelog_url: public_url_for_key(cfg, k_log)
+            version: cfg.version.clone()
+            build: build_num
+            sha256: full_sha_hex.clone()
+            size: full_size
+            full_url: public_url_for_key(cfg, k_full)
+            release_url: public_url_for_key(cfg, k_rel)
+            dmg_url: dmg_url
+        })
+    }
+
+    // --- 7. Per-component independent build, sign, archive & delta ---
+    // One that is no longer in the config is not offered any more.
+    let channel_comp_entries: Vec<ComponentManifestEntry> = []
+    for e in load_prior_channel_components(cache_dir, allow_loopback) { if cfg.components.any(|c: ComponentSpec| c.id == e.id) { channel_comp_entries.push(e.clone()) } }
+    let produced_components: Vec<ProducedComponentRelease> = []
+    let max_deltas = cfg.updates.deltas.to_u64()
+
+    for i in 0u64..target_components.len() {
+        let cs = target_components[i]
+        let src_path = resolve_config_path(cfg.base_dir, cs.src)
+        let src_exists = std.sys.Fs.exists(src_path) catch { e => { fail io_err("exists $src_path", e) } }
+        if !src_exists {
+            if cs.required {
+                fail pack_err(.Bundle, "required component '${cs.id}' binary not found: $src_path")
+            }
+            continue
+        }
+
+        report(.Stage("Checking component ${cs.id}"))
+        let source_sha = sha256_file_hex(src_path)?
+        let comp_cache = cache_component_dir(cfg.base_dir, channel, cs.id)
+        let prior_comp_builds = load_cached_component_builds(comp_cache, cs.id)
+
+        // Skip unchanged components only when signing mode, notarization, entitlements, and upload status match.
+        if prior_comp_builds.len() > 0u64 {
+            let latest_prev = prior_comp_builds[0u64]
+            let upload_ok = !opts.upload || latest_prev.uploaded
+            if latest_prev.source_sha256 == source_sha &&
+               latest_prev.protocol_ver == cs.protocol_ver &&
+               latest_prev.restart == cs.restart &&
+               latest_prev.signing_mode == signing_label &&
+               latest_prev.notarized == opts.notarize &&
+               latest_prev.entitlements_sha256 == ent_sha &&
+               latest_prev.sign_as_app == cs.sign_as_app &&
+               upload_ok {
+                produced_components.push(ProducedComponentRelease {
+                    id: cs.id.clone()
+                    build: latest_prev.build
+                    version: latest_prev.version.clone()
+                    binary_path: latest_prev.bin_path.clone()
+                    binary_sha256: latest_prev.binary_sha256.clone()
+                    archive_path: ""
+                    archive_sha256: latest_prev.archive_sha256.clone()
+                    archive_size: latest_prev.archive_size
+                    protocol_ver: latest_prev.protocol_ver
+                    restart: latest_prev.restart.clone()
+                    full_url: latest_prev.full_url.clone()
+                    deltas: []
+                    skipped_unchanged: true
+                })
+                report(.Info("Unchanged; skipping ${cs.id}"))
+                steps.push("component '${cs.id}': skipped (unchanged at build ${latest_prev.build})")
+                continue
+            }
+        }
+
+        let comp_build: u64 = if opts.build_num > 0u64 {
+            opts.build_num
+        } else if prior_comp_builds.len() > 0u64 {
+            std.num.max(build_num, prior_comp_builds[0u64].build + 1u64)
+        } else {
+            build_num
+        }
+
+        let c_out_dir = std.path.join(std.path.join(out_dir, "components"), cs.id)
+        std.sys.Fs.make_dir_all(c_out_dir) catch { e => { fail io_err("mkdir $c_out_dir", e) } }
+        let signed_bin = std.path.join(c_out_dir, cs.id)
+        report(.Stage("Signing component ${cs.id}"))
+        copy_file_mode(src_path, signed_bin, true)?
+        let c_ent = resolve_helper_entitlements(cfg.base_dir, cs.entitlements, ent_path)?
+        sign_standalone_binary(signed_bin, if cs.sign_as_app { cfg.app } else { "" }, signing, c_ent)?
+        if opts.notarize {
+            notarize_standalone_binary_report(signed_bin, notary_creds, report)?
+        }
+        report(.Stage("Archiving component ${cs.id}"))
+        let binary_sha = sha256_file_hex(signed_bin)?
+
+        // Canonical 1-file `.tar.zst` via zrowui_update
+        let c_tree = scan_single_file_tree(cs.id, signed_bin)?
+        let c_plan = zrowui_update.tar_plan_new(
+            c_tree.entries.view_of(),
+            zrowui_update.TarWriteConfig {
+                source_date_epoch: 0u64
+                max_tar_bytes: zrowui_update.CLIENT_MAX_ARTIFACT_BYTES
+                max_plan_bytes: 16u64 * 1024u64 * 1024u64
+            },
+        ) catch { e => { fail pack_err(.Update, "component ${cs.id} tar_plan_new failed: $e") } }
+        let c_prov = VecTarProvider {
+            entries: move c_tree.entries
+            contents: move c_tree.contents
+            cur_idx: .None
+            cur_off: 0u64
+        }
+        let c_enc = zrowui_update.full_encode(
+            mut c_plan,
+            mut c_prov,
+            zrowui_update.FullEncodeConfig {
+                encoder_memory_bytes: zrowui_update.CLIENT_MAX_MEMORY_BYTES
+                max_compressed_bytes: zrowui_update.CLIENT_MAX_ARTIFACT_BYTES
+            },
+        ) catch { e => { fail pack_err(.Update, "component ${cs.id} full_encode failed: $e") } }
+        let c_entries = move c_prov.entries
+        let c_contents = move c_prov.contents
+
+        let c_arc_name = "${cs.id}-${comp_build}-full.tar.zst"
+        let c_arc_path = std.path.join(c_out_dir, c_arc_name)
+        write_file_mode(c_arc_path, c_enc.1.view_of(), 0o644u32)?
+        let c_arc_sha = std.enc.hex_32(c_enc.0.compressed_sha256)
+        let c_arc_size = c_enc.0.compressed_size
+        report(.Info("${cs.id} archive: $c_arc_size bytes"))
+        let c_sha_path = "$c_arc_path.sha256"
+        let c_sha_line = "$c_arc_sha  $c_arc_name\n"
+        write_file_mode(c_sha_path, std.bytes.of_str(c_sha_line).view_of(), 0o644u32)?
+
+        let comp_remote_base = "${cfg.app}/components/${cs.id}/$comp_build"
+        let k_c_full = join_remote_key(cfg.remote.prefix, "$comp_remote_base/$c_arc_name")
+        let c_full_url = public_url_for_key(cfg, k_c_full)
+        upload_queue.push((c_arc_path.clone(), k_c_full, "application/zstd", CACHE_IMMUTABLE))
+        upload_queue.push((c_sha_path, join_remote_key(cfg.remote.prefix, "$comp_remote_base/$c_arc_name.sha256"), "text/plain; charset=utf-8", CACHE_IMMUTABLE))
+
+        // Per-component binary deltas via zrowui_update.delta_encode
+        let comp_deltas: Vec<ProducedDelta> = []
+        let manifest_deltas: Vec<ComponentDeltaRef> = []
+        let dc: u64 = 0u64
+        for p_idx in 0u64..prior_comp_builds.len() {
+            if dc >= max_deltas { break }
+            let prev = prior_comp_builds[p_idx]
+            if prev.build >= comp_build { continue }
+            report(.Stage("Encoding ${cs.id} delta ${prev.build} -> $comp_build"))
+            let base_tree = scan_single_file_tree(cs.id, prev.bin_path) catch {
+                e => {
+                    report(.Info("Delta skipped: could not read cached files"))
+                    steps.push("component '${cs.id}' delta ${prev.build}->${comp_build} skipped (scan failed): ${e.message}")
+                    continue
+                }
+            }
+            let d_res = zrowui_update.delta_encode(
+                base_tree.entries.view_of(),
+                base_tree.contents.view_of(),
+                c_entries.view_of(),
+                c_contents.view_of(),
+                zrowui_update.DeltaEncodeConfig {
+                    from_build: prev.build
+                    to_build: comp_build
+                    max_memory_bytes: zrowui_update.CLIENT_MAX_MEMORY_BYTES
+                    max_work_bytes: zrowui_update.CLIENT_MAX_WORK_BYTES
+                    max_output_bytes: c_arc_size
+                    window_log: 20u8
+                },
+            ) catch {
+                e => {
+                    report(.Info("Delta skipped: encoding failed"))
+                    steps.push("component '${cs.id}' delta ${prev.build}->${comp_build} skipped: $e")
+                    continue
+                }
+            }
+            let keep_delta = d_res.bytes.len() > 0u64 && d_res.bytes.len() < c_arc_size
+            if !keep_delta {
+                report(.Info("Skipping delta (${d_res.bytes.len()} bytes): must be nonempty and smaller than the archive size"))
+                continue
+            }
+            report(.Info("Delta: ${d_res.bytes.len()} bytes"))
+            let d_name = "${cs.id}-${prev.build}-to-${comp_build}.delta.zst"
+            let d_path = std.path.join(c_out_dir, d_name)
+            write_file_mode(d_path, d_res.bytes.view_of(), 0o644u32)?
+            let d_sha = std.enc.hex_32(d_res.sha256)
+            let d_key = join_remote_key(cfg.remote.prefix, "$comp_remote_base/$d_name")
+            let d_url = public_url_for_key(cfg, d_key)
+            upload_queue.push((d_path.clone(), d_key, "application/zstd", CACHE_IMMUTABLE))
+            comp_deltas.push(ProducedDelta {
+                from_build: prev.build
+                from_tree_hex: std.enc.hex_32(d_res.edge.from_tree)
+                file_path: d_path
+                sha256: d_sha.clone()
+                size: d_res.bytes.len()
+                unpacked_size: d_res.unpacked_size
+            })
+            manifest_deltas.push(ComponentDeltaRef {
+                from_build: prev.build
+                url: d_url
+                sha256: d_sha
+                size: d_res.bytes.len()
+            })
+            dc += 1u64
+        }
+
+        save_cached_component_build(
+            comp_cache,
+            cs.id,
+            comp_build,
+            cfg.version,
+            source_sha,
+            binary_sha,
+            c_arc_sha,
+            c_arc_size,
+            cs.protocol_ver,
+            cs.restart,
+            c_full_url,
+            signed_bin,
+            signing_label,
+            opts.notarize,
+            ent_sha,
+            cs.sign_as_app,
+            false,
+        )?
+
+        upsert_component_entry(
+            mut channel_comp_entries,
+            move ComponentManifestEntry {
+                id: cs.id.clone()
+                version: cfg.version.clone()
+                build: comp_build
+                sha256: c_arc_sha.clone()
+                binary_sha256: binary_sha.clone()
+                size: c_arc_size
+                protocol_ver: cs.protocol_ver
+                restart: cs.restart.clone()
+                full_url: c_full_url.clone()
+                deltas: move manifest_deltas
+            },
+        )
+
+        produced_components.push(ProducedComponentRelease {
+            id: cs.id.clone()
+            build: comp_build
+            version: cfg.version.clone()
+            binary_path: signed_bin
+            binary_sha256: binary_sha
+            archive_path: c_arc_path
+            archive_sha256: c_arc_sha
+            archive_size: c_arc_size
+            protocol_ver: cs.protocol_ver
+            restart: cs.restart.clone()
+            full_url: c_full_url
+            deltas: move comp_deltas
+            skipped_unchanged: false
+        })
+    }
+
+    // --- 8. Write channel pointer `latest.json` (and persist state in cache) ---
+    let now_secs = std.time.wall_ns() / 1_000_000_000i64
+    let issued_at = format_rfc3339_utc_secs(now_secs)
+    report(.Stage("Writing the channel manifest"))
+    let unified_json = build_unified_channel_json(
+        cfg.app,
+        channel,
+        target,
+        issued_at,
+        app_summary_opt,
+        channel_comp_entries.view_of(),
+    )
+    write_file_mode(pointer_json_path, std.bytes.of_str(unified_json).view_of(), 0o644u32)?
+    let state_path = std.path.join(cache_dir, "latest-state.json")
+    write_file_mode(state_path, std.bytes.of_str(unified_json).view_of(), 0o644u32)?
+
+    // Only the builds a delta is made from are of use here.
+    let of_use = max_deltas + 1u64
+    prune_cached(load_cached_builds(cache_dir).map(|b: CachedBuild| path_dirname(b.app_dir)), of_use)
+    for cs in target_components { prune_cached(load_cached_component_builds(cache_component_dir(cfg.base_dir, channel, cs.id), cs.id).map(|b: CachedComponentBuild| path_dirname(b.bin_path)), of_use) }
+
+    // --- 9. Optional S3/R2 upload (immutable artifacts first, mutable pointers LAST) ---
+    let uploads: Vec<PlannedUpload> = []
+    if opts.upload {
+        let s3_creds = s3_creds_from_env()?
+        if !component_only && opts.make_dmg {
+            upload_queue.push((dmg_path.clone(), join_remote_key(cfg.remote.prefix, "$ch_base/$dmg_file_name"), "application/x-apple-diskimage", CACHE_MUTABLE))
+        }
+        upload_queue.push((pointer_json_path.clone(), join_remote_key(cfg.remote.prefix, "$ch_base/latest.json"), "application/json", CACHE_MUTABLE))
+
+        let record = std.path.join(cache_dir, "published.json")
+        let keys: Vec<str> = []
+        for item in upload_queue { if item.3 == CACHE_IMMUTABLE { keys.push(item.1.clone()) } }
+        let published = read_published(record)?
+        for k in keys { if !published.contains(k) { published.push(k.clone()) } }
+        write_published(record, published)?
+
+        report(.Detail("Uploading ${upload_queue.len()} files; latest.json goes last"))
+        for i in 0u64..upload_queue.len() {
+            let item = upload_queue[i]
+            report(.Stage("Uploading ${i + 1u64}/${upload_queue.len()}: ${path_basename(item.0)}"))
+            let ur = s3_upload_file(cfg.remote, item.1, item.0, item.2, item.3, s3_creds, false)?
+            uploads.push(PlannedUpload {
+                local_path: item.0.clone()
+                remote_key: ur.key
+                url: ur.url
+                content_type: item.2.clone()
+                cache_control: item.3.clone()
+                uploaded: ur.uploaded
+            })
+        }
+        steps.push("uploaded ${uploads.len()} artifacts to ${cfg.remote.endpoint}/${cfg.remote.bucket}")
+        // Mark newly built components as uploaded only after all uploads succeed.
+        for pc in produced_components {
+            if pc.skipped_unchanged { continue }
+            let comp_cache = cache_component_dir(cfg.base_dir, channel, pc.id)
+            let meta_path = std.path.join(std.path.join(comp_cache, "build-${pc.build}"), "meta.json")
+            let text = std.sys.Fs.read_text(meta_path) catch { _ => { continue } }
+            let updated = text.replace("\"uploaded\":false", "\"uploaded\":true")
+            write_file_mode(meta_path, std.bytes.of_str(updated).view_of(), 0o644u32) catch { _ => {} }
+        }
+        if cfg.updates.keep > 0u32 {
+            let pointer = std.sys.Fs.read_text(pointer_json_path) catch { _ => { fail pack_err(.Io, "read $pointer_json_path") } }
+            report(.Stage("Removing obsolete releases"))
+            let (gone, failed) = prune_remote(cfg.remote, s3_creds, record, keys, pointer)?
+            report(.Info("Removed $gone files; $failed deferred"))
+            if gone > 0u64 { steps.push("deleted $gone files of older releases") }
+            if failed > 0u64 { steps.push("$failed old files could not be deleted, the next release tries again") }
+        }
+    }
+
+    ReleaseResult {
+        app_id: cfg.app.clone()
+        channel: channel
+        target: target
+        version: cfg.version.clone()
+        build_num: build_num
+        signing: signing
+        component_only: component_only
+        app_path: app_path
+        full_archive_path: full_path
+        full_sha256: full_sha_hex
+        full_size: full_size
+        tree_sha256: tree_sha_hex
+        unpacked_size: unpacked_size
+        deltas: move produced_deltas
+        components: move produced_components
+        dmg_path: dmg_path
+        dmg_sha256: dmg_sha
+        dmg_size: dmg_size
+        release_json_path: release_json_path
+        release_json_sha256: rel_sha
+        release_json_size: rel_size
+        pointer_json_path: pointer_json_path
+        uploads: move uploads
+        steps: move steps
+        dry_run: false
+    }
+}

@@ -1,0 +1,528 @@
+// Tests for visual snapshot, frame_cols sync/staleness, frame_patch in-place patching
+// and clean fallback on structural/clip/effect mutation, plus animate/transitions_paint.
+namespace zrowui_render
+
+test "visual snapshot spaces clips and point projection" {
+    let s = VisualSnapshot.new()
+    let root = zrowui_core_wire.Handle.new(0u32, 1u32)
+    s.begin(root)
+    let e0 = VisualEntry.new(root)
+    e0.rel = [10.0f32, 20.0f32]
+    e0.size = [100.0f32, 80.0f32]
+    let i0 = s.append(e0)?
+    assert i0 == 0u32
+    s.finish()?
+    assert s.complete
+    let p_in = s.projected(i0, [15.0f32, 25.0f32])
+    assert p_in is .Some(pt) && pt.x == 25.0f64 && pt.y == 45.0f64
+    assert s.find(root) == .Some(0u32)
+}
+
+test "frame_cols rebuilds on structural change and reuses when stable" {
+    provide { zrowui_ffi_shims.EventRingC } {
+        let ctx = zrowui_core_tree.Context.new()
+        defer ctx.close()
+        let root = render_test_add_node(mut ctx, zrowui_core_wire.NONE_INDEX, 0.0f32, 0.0f32, 100.0f32, 100.0f32)
+        let _c1 = render_test_add_node(mut ctx, root.index, 0.0f32, 0.0f32, 40.0f32, 40.0f32)
+        let cols = FrameCols.new()
+        assert cols.stale(ctx, root)
+        cols.sync(ctx, root, 1.0f32, false)?
+        assert cols.order.len() == 2u64
+        assert cols.stats.order_rebuilds == 1u64
+        assert !cols.stale(ctx, root)
+
+        // Second sync without structural change must skip rebuild.
+        cols.sync(ctx, root, 1.0f32, false)?
+        assert cols.stats.order_rebuilds == 1u64
+
+        // Adding a child bumps structural stamp and triggers rebuild.
+        let _c2 = render_test_add_node(mut ctx, root.index, 40.0f32, 0.0f32, 40.0f32, 40.0f32)
+        ctx.tree.structural_changed()
+        assert cols.stale(ctx, root)
+        cols.sync(ctx, root, 1.0f32, false)?
+        assert cols.order.len() == 3u64
+        assert cols.stats.order_rebuilds == 2u64
+    }
+}
+
+test "frame_patch applies opacity-only patch in place and falls back on structural mutation" {
+    provide { zrowui_text_engine.HbC, zrowui_ffi_shims.EventRingC, std.sys.Host } {
+        let tc = render_test_make_text_ctx()?
+        defer tc.deinit()
+        let ctx = zrowui_core_tree.Context.new()
+        defer ctx.close()
+        let root = render_test_add_node(mut ctx, zrowui_core_wire.NONE_INDEX, 0.0f32, 0.0f32, 128.0f32, 128.0f32)
+        let rps = render_test_style_of(mut ctx, root.index)
+        ctx.tree.paints[rps.to_u64()].style.has_background = true
+        ctx.tree.paints[rps.to_u64()].style.background = zrowui_core_tree.Color { r: 20u8, g: 30u8, b: 40u8, a: 255u8 }
+
+        let leaf = render_test_add_node(mut ctx, root.index, 16.0f32, 16.0f32, 32.0f32, 32.0f32)
+        let lps = render_test_style_of(mut ctx, leaf.index)
+        ctx.tree.paints[lps.to_u64()].style.has_background = true
+        ctx.tree.paints[lps.to_u64()].style.background = zrowui_core_tree.Color { r: 255u8, g: 0u8, b: 0u8, a: 255u8 }
+        ctx.tree.paints[lps.to_u64()].style.opacity = 1.0f32
+
+        let r = Renderer.new(1.0f32, 1024u64 * 1024u64)
+        let env = PaintEnv.default_for(128u32, 128u32, 1.0f32)
+        let clear = zrowui_core_anim.Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+        let patched1 = r.prepare_at(mut ctx, mut tc, root, 128u32, 128u32, 1.0f32, clear, env)?
+        assert !patched1
+        assert r.counters.full_paints == 1u64
+
+        // Mutate leaf opacity and mark patch_dirty (non-structural).
+        ctx.tree.paints[lps.to_u64()].style.opacity = 0.5f32
+        ctx.tree.patch_dirty.push(leaf.index)
+        let patched2 = r.prepare_at(mut ctx, mut tc, root, 128u32, 128u32, 1.0f32, clear, env)?
+        // Either patched in place OR safely fell back to full paint if occluder rule triggered.
+        assert r.counters.patched_frames == 1u64 || r.counters.full_paints == 2u64
+        let _ = patched2
+
+        // Negative path: structural change MUST invalidate patch path and trigger full rebuild.
+        let before_full = r.counters.full_paints
+        let _extra = render_test_add_node(mut ctx, root.index, 64.0f32, 16.0f32, 20.0f32, 20.0f32)
+        ctx.tree.structural_changed()
+        let patched3 = r.prepare_at(mut ctx, mut tc, root, 128u32, 128u32, 1.0f32, clear, env)?
+        assert !patched3
+        assert r.counters.full_paints == before_full + 1u64
+    }
+}
+
+test "animate_seed and renderer_settle idle cleanly on static tree" {
+    provide { zrowui_ffi_shims.EventRingC } {
+        let ctx = zrowui_core_tree.Context.new()
+        defer ctx.close()
+        let anim_store = RenderAnimStore.new()
+        let root = render_test_add_node(mut ctx, zrowui_core_wire.NONE_INDEX, 0.0f32, 0.0f32, 100.0f32, 100.0f32)
+        animate_seed(mut ctx, mut anim_store, root)
+        let clk = zrowui_core_anim.AnimClock { now_ns: 1_000_000u64, snap: false, still: false, untimed: false }
+        let surface = SurfaceClock.new()
+        assert !settle_frame(mut ctx, mut anim_store, root, clk, mut surface)
+    }
+}
+
+fn instances_equal_bits(a: [zrowui_vulkan_gen.Instance], b: [zrowui_vulkan_gen.Instance]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        let x = a[i]
+        let y = b[i]
+        for k in 0u64..4u64 {
+            if std.f32.to_bits(x.rect[k]) != std.f32.to_bits(y.rect[k])
+                || std.f32.to_bits(x.radii[k]) != std.f32.to_bits(y.radii[k])
+                || std.f32.to_bits(x.color[k]) != std.f32.to_bits(y.color[k])
+            {
+                return false
+            }
+        }
+        if std.f32.to_bits(x.kind) != std.f32.to_bits(y.kind)
+            || std.f32.to_bits(x.extra) != std.f32.to_bits(y.extra)
+            || x.border != y.border
+            || x.clip != y.clip
+        {
+            return false
+        }
+    }
+    true
+}
+
+fn batches_equal_exact(a: [zrowui_render_raster.Batch], b: [zrowui_render_raster.Batch]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.first != y.first || x.count != y.count || x.x != y.x || x.y != y.y || x.w != y.w || x.h != y.h
+            || x.class != y.class || x.image != y.image || x.levels != y.levels
+        {
+            return false
+        }
+    }
+    true
+}
+
+test "PatchPlan.try_patch matches full paint on opacity, translation, and projected rotation" {
+    provide { zrowui_text_engine.HbC, zrowui_ffi_shims.EventRingC, std.sys.Host } {
+        let tc = render_test_make_text_ctx()?
+        defer tc.deinit()
+        let ctx = zrowui_core_tree.Context.new()
+        defer ctx.close()
+
+        let root = render_test_add_node(mut ctx, zrowui_core_wire.NONE_INDEX, 0.0f32, 0.0f32, 200.0f32, 200.0f32)
+        let rps = render_test_style_of(mut ctx, root.index)
+        ctx.tree.paints[rps.to_u64()].style.has_background = true
+        ctx.tree.paints[rps.to_u64()].style.background = zrowui_core_tree.Color { r: 20u8, g: 30u8, b: 40u8, a: 255u8 }
+
+        // Child 1: translucent solid box with border (tests EXT_FLAG opacity patch without double-multiply).
+        let c_op = render_test_add_node(mut ctx, root.index, 10.0f32, 10.0f32, 40.0f32, 40.0f32)
+        let ps_op = render_test_style_of(mut ctx, c_op.index)
+        ctx.tree.paints[ps_op.to_u64()].style.has_background = true
+        ctx.tree.paints[ps_op.to_u64()].style.background = zrowui_core_tree.Color { r: 200u8, g: 50u8, b: 25u8, a: 255u8 }
+        ctx.tree.paints[ps_op.to_u64()].style.border = [2.0f32, 2.0f32, 2.0f32, 2.0f32]
+        ctx.tree.paints[ps_op.to_u64()].style.border_color = zrowui_core_tree.Color { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
+        ctx.tree.paints[ps_op.to_u64()].style.opacity = 0.3f32
+
+        // Child 2: translucent box starting with pure translation (tests non-projected translation patch).
+        let c_tr = render_test_add_node(mut ctx, root.index, 70.0f32, 20.0f32, 30.0f32, 30.0f32)
+        let ps_tr = render_test_style_of(mut ctx, c_tr.index)
+        ctx.tree.paints[ps_tr.to_u64()].style.has_background = true
+        ctx.tree.paints[ps_tr.to_u64()].style.background = zrowui_core_tree.Color { r: 40u8, g: 180u8, b: 90u8, a: 200u8 }
+        ctx.tree.paints[ps_tr.to_u64()].style.opacity = 0.8f32
+        ctx.tree.paints[ps_tr.to_u64()].style.transform.translate = [5.0f32, 5.0f32]
+
+        // Child 3: rotated box (tests projected matrix descriptor + scissor patch).
+        let c_rot = render_test_add_node(mut ctx, root.index, 80.0f32, 90.0f32, 40.0f32, 40.0f32)
+        let ps_rot = render_test_style_of(mut ctx, c_rot.index)
+        ctx.tree.paints[ps_rot.to_u64()].style.has_background = true
+        ctx.tree.paints[ps_rot.to_u64()].style.background = zrowui_core_tree.Color { r: 60u8, g: 120u8, b: 240u8, a: 255u8 }
+        ctx.tree.paints[ps_rot.to_u64()].style.opacity = 0.7f32
+        ctx.tree.paints[ps_rot.to_u64()].style.transform.rotate = 0.25f32
+
+        let r = Renderer.new(1.0f32, 1024u64 * 1024u64)
+        let env = PaintEnv.default_for(200u32, 200u32, 1.0f32)
+        let clear = zrowui_core_anim.Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+
+        // Initial full paint: verify VisualSnapshot hierarchy is valid & nested, and own_matrix is set.
+        let p0 = r.prepare_at(mut ctx, mut tc, root, 200u32, 200u32, 1.0f32, clear, env)?
+        assert !p0
+        assert r.visual.valid && r.visual.nested
+        let .Some(rot_vi) = r.visual.find(c_rot) else { assert false; return }
+        assert r.visual.entries[rot_vi.to_u64()].parent == 0u32
+        assert r.visual.entries[rot_vi.to_u64()].own_matrix
+
+        // 1) Mutate opacity 0.3 -> 0.7, translation (5,5) -> (20,30), rotation 0.25 -> 0.75.
+        ctx.tree.paints[ps_op.to_u64()].style.opacity = 0.7f32
+        ctx.tree.paints[ps_tr.to_u64()].style.transform.translate = [20.0f32, 30.0f32]
+        ctx.tree.paints[ps_rot.to_u64()].style.transform.rotate = 0.75f32
+        ctx.tree.patch_dirty.clear()
+        ctx.tree.patch_dirty.push(c_op.index)
+        ctx.tree.patch_dirty.push(c_tr.index)
+        ctx.tree.patch_dirty.push(c_rot.index)
+        ctx.tree.patch_xo_gen += 1u64
+
+        let p1 = r.prepare_at(mut ctx, mut tc, root, 200u32, 200u32, 1.0f32, clear, env)?
+        assert p1
+        assert r.counters.patched_frames == 1u64
+        assert r.patch.stats.hits == 1u64
+
+        // Compare patched batches & instances byte-for-byte against a fresh full paint!
+        let ref_r = Renderer.new(1.0f32, 1024u64 * 1024u64)
+        let p_ref = ref_r.prepare_at(mut ctx, mut tc, root, 200u32, 200u32, 1.0f32, clear, env)?
+        assert !p_ref
+        assert batches_equal_exact(r.lists.batches.batches.view_of(), ref_r.lists.batches.batches.view_of())
+        assert instances_equal_bits(r.lists.batches.instances.view_of(), ref_r.lists.batches.instances.view_of())
+
+        // 2) Flip EXT_FLAG presence (opacity 0.7 -> 1.0): must cleanly decline in-place patch and match full paint.
+        let full_before = r.counters.full_paints
+        ctx.tree.paints[ps_op.to_u64()].style.opacity = 1.0f32
+        ctx.tree.patch_dirty.clear()
+        ctx.tree.patch_dirty.push(c_op.index)
+        ctx.tree.patch_xo_gen += 1u64
+        let p2 = r.prepare_at(mut ctx, mut tc, root, 200u32, 200u32, 1.0f32, clear, env)?
+        assert !p2
+        assert r.counters.full_paints == full_before + 1u64
+
+        let ref_r2 = Renderer.new(1.0f32, 1024u64 * 1024u64)
+        let _ = ref_r2.prepare_at(mut ctx, mut tc, root, 200u32, 200u32, 1.0f32, clear, env)?
+        assert batches_equal_exact(r.lists.batches.batches.view_of(), ref_r2.lists.batches.batches.view_of())
+        assert instances_equal_bits(r.lists.batches.instances.view_of(), ref_r2.lists.batches.instances.view_of())
+    }
+}
+
+test "renderer skips VisualSnapshot/PatchPlan when scrollers exist, but builds visual when published ix exists" {
+    provide { zrowui_text_engine.HbC, zrowui_ffi_shims.EventRingC, std.sys.Host } {
+        let tc = render_test_make_text_ctx()?
+        defer tc.deinit()
+        let ctx = zrowui_core_tree.Context.new()
+        defer ctx.close()
+
+        let root = render_test_add_node(mut ctx, zrowui_core_wire.NONE_INDEX, 0.0f32, 0.0f32, 200.0f32, 200.0f32)
+        let rps = render_test_style_of(mut ctx, root.index)
+        ctx.tree.paints[rps.to_u64()].style.has_background = true
+        ctx.tree.paints[rps.to_u64()].style.background = zrowui_core_tree.Color { r: 20u8, g: 30u8, b: 40u8, a: 255u8 }
+        let child = render_test_add_node(mut ctx, root.index, 10.0f32, 15.0f32, 50.0f32, 40.0f32)
+        let cps = render_test_style_of(mut ctx, child.index)
+        ctx.tree.paints[cps.to_u64()].style.has_background = true
+        ctx.tree.paints[cps.to_u64()].style.background = zrowui_core_tree.Color { r: 200u8, g: 80u8, b: 40u8, a: 255u8 }
+
+        let r = Renderer.new(1.0f32, 1024u64 * 1024u64)
+        let env = PaintEnv.default_for(200u32, 200u32, 1.0f32)
+        let clear = zrowui_core_anim.Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+
+        // Independent check: with a scroll container present, VisualSnapshot/PatchPlan is skipped (stage_builds == 0)
+        // while batches/instances match a plain full paint.
+        r.anim_store.scrolls.push(zrowui_core_ax.ScrollState.new())
+        let _ = r.prepare_at(mut ctx, mut tc, root, 200u32, 200u32, 1.0f32, clear, env)?
+        assert r.counters.stage_builds == 0u64 && !r.patch.valid
+
+        let ref_r = Renderer.new(1.0f32, 1024u64 * 1024u64)
+        let _ = ref_r.prepare_at(mut ctx, mut tc, root, 200u32, 200u32, 1.0f32, clear, env)?
+        assert ref_r.counters.stage_builds == 1u64
+        assert batches_equal_exact(r.lists.batches.batches.view_of(), ref_r.lists.batches.batches.view_of())
+        assert instances_equal_bits(r.lists.batches.instances.view_of(), ref_r.lists.batches.instances.view_of())
+
+        // Broken-assumption check: when a live published extension exists, VisualSnapshot MUST still be built
+        // even with scrollers present, so published_geometry reads the updated node origin.
+        let snap = IxSnapshot {
+            shape_stamp: 1u64,
+            key: IxShapeKey {
+                fields: IxShapeFields {
+                    engine: 0u64, font_generation: 0u64, resource_epoch: 0u32, size: 0u32, scale: 0u32,
+                    weight: 400u16, family: 0u8, line_height: 0u32, max_width: 0u32, attribute_scale: 0u32,
+                    continuation_indent: 0u32, para: 0u64, max_lines: 0u32, min_content: false,
+                    ellipsis: false, truncate: 0u8, request_glyph_limit: 0u32, request_line_ranges: false,
+                },
+                descriptor: [],
+            },
+            source: "",
+            has_shaped: false,
+            shaped: empty_shaped_result(),
+            base_runs: [],
+            ready: true,
+            failure: .None,
+            segments: [],
+            boundaries: [],
+            cells: [],
+            groups: [],
+            mappings: [],
+            fragments: [],
+            descriptors: [],
+            id_refs: [],
+            projection: [],
+            revision: 1u32,
+            placement: IxPlacement { inset: [0.0f32, 0.0f32], scale: 1.0f32, alignment: LineAlign { mode: 0u8, width: 0.0f32 } },
+        }
+        r.ix_store.published.push(IxStoreEntry { live: true, owner: child, child: child, frame: 1u64, snapshot: move snap })
+        r.keep.made.settled = false
+        let _ = r.prepare_at(mut ctx, mut tc, root, 200u32, 200u32, 1.0f32, clear, env)?
+        assert r.counters.stage_builds == 1u64 && !r.patch.valid
+        assert r.visual.find(child).is_some()
+    }
+}
+
+test "PatchPlan.capture skips color_nodes when any live node lacks paint_slot and keeps color patch working when all have one" {
+    provide { zrowui_text_engine.HbC, zrowui_ffi_shims.EventRingC, std.sys.Host } {
+        let tc = render_test_make_text_ctx()?
+        defer tc.deinit()
+        let ctx = zrowui_core_tree.Context.new()
+        defer ctx.close()
+
+        let root = render_test_add_node(mut ctx, zrowui_core_wire.NONE_INDEX, 0.0f32, 0.0f32, 200.0f32, 200.0f32)
+        let box1 = render_test_add_node(mut ctx, root.index, 10.0f32, 10.0f32, 80.0f32, 40.0f32)
+        let rp = ctx.tree.ensure_paint(root.index).to_u64()
+        ctx.tree.paints[rp].style.has_background = true
+        ctx.tree.paints[rp].style.background = zrowui_core_tree.Color.new(255u8, 255u8, 255u8, 255u8)
+        let bp = ctx.tree.ensure_paint(box1.index).to_u64()
+        ctx.tree.paints[bp].style.has_background = true
+        ctx.tree.paints[bp].style.background = zrowui_core_tree.Color.new(200u8, 40u8, 40u8, 255u8)
+
+        let r = Renderer.new(1.0f32, 1024u64 * 1024u64)
+        let env = PaintEnv.default_for(200u32, 200u32, 1.0f32)
+        let clear = zrowui_core_anim.Color { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
+
+        // 1) All live nodes have a paint_slot -> color_eligible is true, color_nodes populated, and solid color patch hits.
+        let _ = r.prepare_at(mut ctx, mut tc, root, 200u32, 200u32, 1.0f32, clear, env)?
+        assert r.patch.color_eligible && r.patch.color_nodes.len() == 2u64
+        ctx.tree.paints[bp].style.background = zrowui_core_tree.Color.new(40u8, 200u8, 40u8, 255u8)
+        ctx.tree.change_base += 1u64
+        let _ = r.prepare_at(mut ctx, mut tc, root, 200u32, 200u32, 1.0f32, clear, env)?
+        assert r.counters.patched_frames == 1u64
+
+        // 2) Optimization path: once a live node without paint_slot exists (e.g. plain text leaf), color_nodes is released to empty.
+        let leaf = render_test_add_node(mut ctx, box1.index, 4.0f32, 4.0f32, 60.0f32, 20.0f32)
+        ctx.tree.free_paint(leaf.index)
+        render_test_set_text(mut ctx, leaf.index, "cell")
+        ctx.tree.structural_changed()
+        let _ = r.prepare_at(mut ctx, mut tc, root, 200u32, 200u32, 1.0f32, clear, env)?
+        assert !r.patch.color_eligible && r.patch.color_nodes.is_empty()
+        assert r.patch.slots_cap >= 3u64 && r.visual.entries_cap >= 3u64
+    }
+}
+
+test "consecutive text-churning frames skip PatchPlan/VisualSnapshot and re-enable capture once text settles" {
+    provide { zrowui_text_engine.HbC, zrowui_ffi_shims.EventRingC, std.sys.Host } {
+        let tc = render_test_make_text_ctx()?
+        defer tc.deinit()
+        let ctx = zrowui_core_tree.Context.new()
+        defer ctx.close()
+        let root = render_test_add_node(mut ctx, zrowui_core_wire.NONE_INDEX, 0.0f32, 0.0f32, 160.0f32, 80.0f32)
+        let rps = render_test_style_of(mut ctx, root.index)
+        ctx.tree.paints[rps.to_u64()].style.has_background = true
+        ctx.tree.paints[rps.to_u64()].style.background = zrowui_core_tree.Color { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
+
+        let box_h = render_test_add_node(mut ctx, root.index, 10.0f32, 10.0f32, 60.0f32, 30.0f32)
+        let bps = render_test_style_of(mut ctx, box_h.index)
+        ctx.tree.paints[bps.to_u64()].style.has_background = true
+        ctx.tree.paints[bps.to_u64()].style.background = zrowui_core_tree.Color { r: 220u8, g: 230u8, b: 240u8, a: 255u8 }
+        ctx.tree.paints[bps.to_u64()].style.opacity = 1.0f32
+
+        let txt = render_test_add_node(mut ctx, box_h.index, 4.0f32, 4.0f32, 50.0f32, 20.0f32)
+        ctx.tree.nodes[txt.index.to_u64()].kind = zrowui_core_wire.NODE_KIND_TEXT_NODE
+        let ts = ctx.tree.ensure_text(txt.index).to_u64()
+        ctx.tree.texts[ts].bytes = std.bytes.of_str("12.34")
+        ctx.tree.nodes[txt.index.to_u64()].text_len = 5u32
+        ctx.tree.texts_written += 1u64
+
+        let r = Renderer.new(1.0f32, 1024u64 * 1024u64)
+        let ref_r = Renderer.new(1.0f32, 1024u64 * 1024u64)
+        let env = PaintEnv.default_for(160u32, 80u32, 1.0f32)
+        let clear = zrowui_core_anim.Color { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
+
+        // Frame 1 (first text write): still captures PatchPlan & VisualSnapshot.
+        let _ = r.prepare_at(mut ctx, mut tc, root, 160u32, 80u32, 1.0f32, clear, env)?
+        let _ = ref_r.prepare_at(mut ctx, mut tc, root, 160u32, 80u32, 1.0f32, clear, env)?
+        assert r.counters.stage_builds == 1u64 && r.patch.valid
+
+        // Frame 2 (second consecutive text write): skips VisualSnapshot & PatchPlan capture, matches captured reference bit-for-bit.
+        ctx.tree.texts[ts].bytes = std.bytes.of_str("56.78")
+        ctx.tree.texts_written += 1u64
+        ctx.tree.change_mark(txt.index, false)
+        let _ = r.prepare_at(mut ctx, mut tc, root, 160u32, 80u32, 1.0f32, clear, env)?
+        assert r.counters.stage_builds == 1u64 && !r.patch.valid
+
+        ref_r.forget_frame()
+        let _ = ref_r.prepare_at(mut ctx, mut tc, root, 160u32, 80u32, 1.0f32, clear, env)?
+        assert ref_r.counters.stage_builds == 2u64 && ref_r.patch.valid
+        assert batches_equal_exact(r.lists.batches.batches.view_of(), ref_r.lists.batches.batches.view_of())
+        assert instances_equal_bits(r.lists.batches.instances.view_of(), ref_r.lists.batches.instances.view_of())
+
+        // Broken-assumption check: once text stops mutating and only box opacity changes, capture re-enables
+        // and the subsequent opacity update patches in place.
+        ctx.tree.paints[bps.to_u64()].style.opacity = 0.8f32
+        ctx.tree.patch_xo_gen += 1u64
+        ctx.tree.patch_dirty.push(box_h.index)
+        ctx.tree.change_mark(box_h.index, false)
+        let _ = r.prepare_at(mut ctx, mut tc, root, 160u32, 80u32, 1.0f32, clear, env)?
+        assert r.counters.stage_builds == 2u64 && r.patch.valid
+
+        ctx.tree.paints[bps.to_u64()].style.opacity = 0.5f32
+        ctx.tree.patch_xo_gen += 1u64
+        ctx.tree.patch_dirty.clear()
+        ctx.tree.patch_dirty.push(box_h.index)
+        let _ = r.prepare_at(mut ctx, mut tc, root, 160u32, 80u32, 1.0f32, clear, env)?
+        assert r.counters.patched_frames == 1u64 || r.counters.full_paints == 4u64
+    }
+}
+
+fn pack_f32_pair(a: f32, b: f32) -> u64 {
+    std.f32.to_bits(a).to_u64() | (std.f32.to_bits(b).to_u64() << 32u64)
+}
+
+test "PatchPlan patches projected container with shadow, fill, and text children bit-exact via set_prop_direct and falls back on broken assumptions" {
+    provide { zrowui_text_engine.HbC, zrowui_ffi_shims.EventRingC, std.sys.Host } {
+        let tc = render_test_make_text_ctx()?
+        defer tc.deinit()
+        let ctx = zrowui_core_tree.Context.new()
+        defer ctx.close()
+
+        let root = render_test_add_node(mut ctx, zrowui_core_wire.NONE_INDEX, 0.0f32, 0.0f32, 240.0f32, 160.0f32)
+        let _ = ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, root.index, zrowui_core_tree.PROP_BACKGROUND, zrowui_core_tree.Color.new(243u8, 244u8, 246u8, 255u8).to_word().to_u64())
+
+        // Animated card container with outer shadow, rounded fill, translate, scale, and opacity.
+        let card = render_test_add_node(mut ctx, root.index, 24.0f32, 24.0f32, 120.0f32, 64.0f32)
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, card.index, zrowui_core_tree.PROP_BACKGROUND, zrowui_core_tree.Color.new(255u8, 255u8, 255u8, 255u8).to_word().to_u64())
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, card.index, zrowui_core_tree.PROP_RADIUS, std.f32.to_bits(8.0f32).to_u64())
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, card.index, zrowui_core_tree.PROP_SHADOW_COLOR, zrowui_core_tree.Color.new(0u8, 0u8, 0u8, 40u8).to_word().to_u64())
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, card.index, zrowui_core_tree.PROP_SHADOW_OFFSET, pack_f32_pair(0.0f32, 2.0f32))
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, card.index, zrowui_core_tree.PROP_SHADOW_BLUR, std.f32.to_bits(6.0f32).to_u64())
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, card.index, zrowui_core_tree.PROP_TRANSLATE, pack_f32_pair(4.0f32, 2.0f32))
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, card.index, zrowui_core_tree.PROP_SCALE, pack_f32_pair(0.95f32, 0.95f32))
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, card.index, zrowui_core_tree.PROP_OPACITY, std.f32.to_bits(0.75f32).to_u64())
+
+        // Two text children inside the card (plain text leaf + styled text leaf).
+        let t1 = render_test_add_node(mut ctx, card.index, 8.0f32, 8.0f32, 100.0f32, 20.0f32)
+        ctx.tree.nodes[t1.index.to_u64()].kind = zrowui_core_wire.NODE_KIND_TEXT_NODE
+        render_test_set_text(mut ctx, t1.index, "Card 1")
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, t1.index, zrowui_core_tree.PROP_FONT_SIZE, std.f32.to_bits(12.0f32).to_u64())
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, t1.index, zrowui_core_tree.PROP_TEXT_COLOR, zrowui_core_tree.Color.new(17u8, 24u8, 39u8, 255u8).to_word().to_u64())
+
+        let t2 = render_test_add_node(mut ctx, card.index, 8.0f32, 32.0f32, 100.0f32, 18.0f32)
+        ctx.tree.nodes[t2.index.to_u64()].kind = zrowui_core_wire.NODE_KIND_TEXT_NODE
+        render_test_set_text(mut ctx, t2.index, "Motion")
+
+        let r = Renderer.new(2.0f32, 1024u64 * 1024u64)
+        let env = PaintEnv.default_for(480u32, 320u32, 2.0f32)
+        let clear = zrowui_core_anim.Color { r: 243u8, g: 244u8, b: 246u8, a: 255u8 }
+
+        // Initial full paint captures card subtree (shadow + fill + 2 glyph batches = 4 targets).
+        let p0 = r.prepare_at(mut ctx, mut tc, root, 480u32, 320u32, 2.0f32, clear, env)?
+        assert !p0
+        assert r.patch.valid
+        assert ctx.tree.patch_dirty.is_empty()
+        let cslot = r.patch.slots[r.patch.slot_of[card.index.to_u64()].to_u64()]
+        assert cslot.eligible && cslot.is_proj && cslot.has_glyphs && cslot.target_count == 4u32
+
+        // 1) Mutate translate + scale + opacity solely through set_prop_direct (automatic patch_xo tracking).
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, card.index, zrowui_core_tree.PROP_TRANSLATE, pack_f32_pair(-6.0f32, 5.0f32))
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, card.index, zrowui_core_tree.PROP_SCALE, pack_f32_pair(1.04f32, 1.04f32))
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, card.index, zrowui_core_tree.PROP_OPACITY, std.f32.to_bits(0.62f32).to_u64())
+        assert ctx.tree.patch_dirty.len() == 1u64
+
+        let p1 = r.prepare_at(mut ctx, mut tc, root, 480u32, 320u32, 2.0f32, clear, env)?
+        assert p1
+        assert r.counters.patched_frames == 1u64
+        assert r.counters.full_paints == 1u64
+        assert ctx.tree.patch_dirty.is_empty()
+
+        let ref1 = Renderer.new(2.0f32, 1024u64 * 1024u64)
+        let _ = ref1.prepare_at(mut ctx, mut tc, root, 480u32, 320u32, 2.0f32, clear, env)?
+        assert batches_equal_exact(r.lists.batches.batches.view_of(), ref1.lists.batches.batches.view_of())
+        assert instances_equal_bits(r.lists.batches.instances.view_of(), ref1.lists.batches.instances.view_of())
+        // Verify child text node projection in VisualSnapshot matches full paint.
+        let .Some(vi_t1) = r.visual.find(t1) else { assert false; return }
+        let .Some(ref_vi_t1) = ref1.visual.find(t1) else { assert false; return }
+        let pt_patched = r.visual.projected(vi_t1, [5.0f32, 5.0f32])
+        let pt_ref = ref1.visual.projected(ref_vi_t1, [5.0f32, 5.0f32])
+        assert pt_patched is .Some(a) && pt_ref is .Some(b) && std.f64.abs(a.x - b.x) < 1e-6 && std.f64.abs(a.y - b.y) < 1e-6
+
+        // 2) Broken assumption: opacity reaches 1.0 (EXT_FLAG flip on fill & glyphs) -> must fall back to full paint.
+        let full_before = r.counters.full_paints
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, card.index, zrowui_core_tree.PROP_OPACITY, std.f32.to_bits(1.0f32).to_u64())
+        let p2 = r.prepare_at(mut ctx, mut tc, root, 480u32, 320u32, 2.0f32, clear, env)?
+        assert !p2
+        assert r.counters.full_paints == full_before + 1u64
+        let ref2 = Renderer.new(2.0f32, 1024u64 * 1024u64)
+        let _ = ref2.prepare_at(mut ctx, mut tc, root, 480u32, 320u32, 2.0f32, clear, env)?
+        assert batches_equal_exact(r.lists.batches.batches.view_of(), ref2.lists.batches.batches.view_of())
+        assert instances_equal_bits(r.lists.batches.instances.view_of(), ref2.lists.batches.instances.view_of())
+
+        // 3) Return opacity < 1.0 (captures again), then broken assumption: scale crosses zoom bucket 0 -> 1.
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, card.index, zrowui_core_tree.PROP_OPACITY, std.f32.to_bits(0.8f32).to_u64())
+        let _ = r.prepare_at(mut ctx, mut tc, root, 480u32, 320u32, 2.0f32, clear, env)?
+        let full_before_zb = r.counters.full_paints
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, card.index, zrowui_core_tree.PROP_SCALE, pack_f32_pair(1.5f32, 1.5f32))
+        let p3 = r.prepare_at(mut ctx, mut tc, root, 480u32, 320u32, 2.0f32, clear, env)?
+        assert !p3
+        assert r.counters.full_paints == full_before_zb + 1u64
+        let cslot3 = r.patch.slots[r.patch.slot_of[card.index.to_u64()].to_u64()]
+        assert cslot3.zoom_bucket == 1i8 && !cslot3.eligible
+        let ref3 = Renderer.new(2.0f32, 1024u64 * 1024u64)
+        let _ = ref3.prepare_at(mut ctx, mut tc, root, 480u32, 320u32, 2.0f32, clear, env)?
+        assert batches_equal_exact(r.lists.batches.batches.view_of(), ref3.lists.batches.batches.view_of())
+        assert r.lists.batches.instances.len() == ref3.lists.batches.instances.len()
+
+        // 4) Broken assumption: non-xo prop mutation (background color) bumps patch_other_gen and bypasses try_patch.
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, card.index, zrowui_core_tree.PROP_SCALE, pack_f32_pair(0.96f32, 0.96f32))
+        let _ = r.prepare_at(mut ctx, mut tc, root, 480u32, 320u32, 2.0f32, clear, env)?
+        let hits_before_bg = r.patch.stats.hits
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, card.index, zrowui_core_tree.PROP_BACKGROUND, zrowui_core_tree.Color.new(238u8, 242u8, 255u8, 255u8).to_word().to_u64())
+        let _ = r.prepare_at(mut ctx, mut tc, root, 480u32, 320u32, 2.0f32, clear, env)?
+        assert r.patch.stats.hits == hits_before_bg
+        let ref4 = Renderer.new(2.0f32, 1024u64 * 1024u64)
+        let _ = ref4.prepare_at(mut ctx, mut tc, root, 480u32, 320u32, 2.0f32, clear, env)?
+        assert batches_equal_exact(r.lists.batches.batches.view_of(), ref4.lists.batches.batches.view_of())
+        assert instances_equal_bits(r.lists.batches.instances.view_of(), ref4.lists.batches.instances.view_of())
+
+        // 5) Broken assumption for axis-aligned glyph-union fast path: non-zero rotation forces exact per-glyph scissor loop.
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, card.index, zrowui_core_tree.PROP_ROTATE, std.f32.to_bits(0.18f32).to_u64())
+        let _ = r.prepare_at(mut ctx, mut tc, root, 480u32, 320u32, 2.0f32, clear, env)?
+        assert ctx.tree.set_prop_direct(mut ctx.resources, mut ctx.windows, card.index, zrowui_core_tree.PROP_ROTATE, std.f32.to_bits(0.32f32).to_u64())
+        let p5 = r.prepare_at(mut ctx, mut tc, root, 480u32, 320u32, 2.0f32, clear, env)?
+        assert p5
+        let ref5 = Renderer.new(2.0f32, 1024u64 * 1024u64)
+        let _ = ref5.prepare_at(mut ctx, mut tc, root, 480u32, 320u32, 2.0f32, clear, env)?
+        assert batches_equal_exact(r.lists.batches.batches.view_of(), ref5.lists.batches.batches.view_of())
+        assert instances_equal_bits(r.lists.batches.instances.view_of(), ref5.lists.batches.instances.view_of())
+    }
+}

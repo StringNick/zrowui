@@ -1,0 +1,671 @@
+namespace zrowui_services
+
+// Contextless OS services 3-queue worker hub (`keychain`, `trash`, `files`) and 64-slot ticket
+// table (`services/os.zig`). Fixes:
+// 1. Zero global `var`s (encapsulated in `OsService` via `Shared<Mutex<OsState>>` + `WaitFlag`s).
+// 2. 56-bit masked `next_gen` (wrap skipping 0) so `(gen << 8) | idx` never mismatches `slot.gen`.
+// 3. Dedicated `wipe_secret_bytes` helper using `std.mem.volatile_zero_slice` before releasing secrets.
+// 4. Clean joinable `stop()` signaling all 3 worker queues instead of detached unjoined threads.
+
+const OS_GEN_MASK: u64 = 0x00FF_FFFF_FFFF_FFFFu64
+
+/// Zeroes a secret byte buffer via `std.mem.volatile_zero_slice` before clearing it.
+/// Kept as a dedicated helper (never inline inside `defer`).
+pub fn wipe_secret_bytes(mut buf: Vec<u8>) {
+    let n = buf.len()
+    if n > 0u64 {
+        let s = buf.slice_mut(0u64, n)
+        std.mem.volatile_zero_slice(mut s)
+    }
+    buf.clear()
+}
+
+pub fn wipe_bytes_array(mut buf: [u8]) {
+    if !buf.is_empty() {
+        std.mem.volatile_zero_slice(mut buf)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum OsSlotState { Free, Queued, Running, Done }
+
+pub struct OsJobSlot {
+    pub state: OsSlotState
+    pub cancelled: bool
+    pub gen: u64
+    pub op: OsOp
+    pub service: OsServiceKind
+    pub args: Vec<u8>
+    pub result_buf: Vec<u8>
+}
+
+pub fn OsJobSlot.empty() -> OsJobSlot {
+    OsJobSlot {
+        state: .Free,
+        cancelled: false,
+        gen: 0u64,
+        op: .KeychainAvailable,
+        service: .Keychain,
+        args: [],
+        result_buf: [],
+    }
+}
+
+fn os_clear_slot(mut s: OsJobSlot) {
+    wipe_secret_bytes(mut s.args)
+    wipe_secret_bytes(mut s.result_buf)
+    s.state = .Free
+    s.cancelled = false
+    s.gen = 0u64
+    s.op = .KeychainAvailable
+    s.service = .Keychain
+}
+
+pub struct OsQueue {
+    pub items: Vec<u64>
+}
+
+pub fn OsQueue.new() -> OsQueue {
+    OsQueue { items: [] }
+}
+
+pub fn OsQueue.push(mut q: OsQueue, idx: u64) {
+    q.items.push(idx)
+}
+
+pub fn OsQueue.pop_front(mut q: OsQueue) -> Option<u64> {
+    if q.items.is_empty() { return .None }
+    let first = q.items[0]
+    let next: Vec<u64> = Vec.with_capacity<u64>(q.items.len() - 1u64)
+    for i in 1u64..q.items.len() { next.push(q.items[i]) }
+    q.items = move next
+    .Some(first)
+}
+
+pub fn OsQueue.remove(mut q: OsQueue, idx: u64) -> bool {
+    let found = false
+    let next: Vec<u64> = []
+    for i in 0u64..q.items.len() {
+        if !found && q.items[i] == idx {
+            found = true
+            continue
+        }
+        next.push(q.items[i])
+    }
+    q.items = move next
+    found
+}
+
+/// Pure in-memory backend state backing `OsService` (also used as deterministic fake backend).
+/// Wave 3 (`platform_macos`) / Wave 4 (`platform_linux`) plug real Keychain/SecretService/Trash/Open hooks here.
+pub struct OsBackendState {
+    pub keychain_available: bool
+    pub keychain_locked: bool
+    pub keychain_path: Vec<u8>
+    pub trash_available: bool
+    pub kc_entries: Vec<OsKeychainEntry>
+    pub files_renamed: Vec<(Vec<u8>, Vec<u8>)>
+    pub faults: [OsTestFault; 3]
+    pub recorded: Vec<u8>
+    pub test_hooks: bool
+}
+
+pub struct OsKeychainEntry {
+    pub service: Vec<u8>
+    pub account: Vec<u8>
+    pub label: Vec<u8>
+    pub secret: Vec<u8>
+    pub foreign: bool
+}
+
+pub fn OsBackendState.new(test_hooks: bool) -> OsBackendState {
+    OsBackendState {
+        keychain_available: true,
+        keychain_locked: false,
+        keychain_path: [],
+        trash_available: true,
+        kc_entries: [],
+        files_renamed: [],
+        faults: [.None, .None, .None],
+        recorded: [],
+        test_hooks: test_hooks,
+    }
+}
+
+fn os_find_kc(b: OsBackendState, svc: [u8], acc: [u8]) -> Option<u64> {
+    for i in 0u64..b.kc_entries.len() {
+        let e = b.kc_entries[i]
+        if sw_bytes_eq(e.service.view_of(), svc) && sw_bytes_eq(e.account.view_of(), acc) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn os_encode_simple_result(status: i32, flags: u32) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(OS_RESULT_HEADER_SIZE)
+    buf.push_u32_le(status.to_u32())
+    buf.push_u32_le(flags)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+fn os_encode_bytes_result(status: i32, flags: u32, payload: [u8]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(OS_RESULT_HEADER_SIZE + payload.len())
+    buf.push_u32_le(status.to_u32())
+    buf.push_u32_le(flags)
+    buf.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+fn os_fault_status(fault: OsTestFault) -> Option<i32> {
+    match fault {
+        .Denied => .Some(zrowui_core_wire.STATUS_OS_DENIED.code()),
+        .Unavailable => .Some(zrowui_core_wire.STATUS_UNAVAILABLE.code()),
+        .Io => .Some(zrowui_core_wire.STATUS_PLATFORM_FAILED.code()),
+        .None | .Recorder | .Stall => .None,
+    }
+}
+
+fn os_record_open_or_reveal(mut b: OsBackendState, op: OsOp, target: [u8], with_app: [u8]) {
+    if !b.test_hooks { return }
+    let kind_s = if op == .FileOpen { "open" } else { "reveal" }
+    let buf = std.bytes.Bytes.with_capacity(kind_s.len() + target.len() + with_app.len() + 4u64)
+    buf.push_str(kind_s)
+    buf.push_byte(124u8)
+    buf.push_bytes(target)
+    if !with_app.is_empty() {
+        buf.push_byte(124u8)
+        buf.push_bytes(with_app)
+    }
+    buf.push_byte(10u8)
+    let v = std.bytes.Bytes.into_vec(move buf)
+    for i in 0u64..v.len() { b.recorded.push(v[i]) }
+}
+
+fn os_bad_resp(e: ServiceWireError) -> Vec<u8> {
+    let bad = match e {
+        .Invalid => zrowui_core_wire.STATUS_INVALID_ARG.code(),
+        .Malformed => zrowui_core_wire.STATUS_INVALID_ARG.code(),
+        .TooLarge => zrowui_core_wire.STATUS_INVALID_ARG.code(),
+        .Limit => zrowui_core_wire.STATUS_INVALID_ARG.code(),
+        .Full => zrowui_core_wire.STATUS_INVALID_ARG.code(),
+    }
+    os_encode_simple_result(bad, 0u32)
+}
+
+fn os_execute_op(mut b: OsBackendState, op: OsOp, args: [u8], fault: OsTestFault) -> Vec<u8> {
+    if op != .TrashMove {
+        if os_fault_status(fault) is .Some(st) {
+            if (op == .KeychainAvailable || op == .TrashAvailable) && st == zrowui_core_wire.STATUS_UNAVAILABLE.code() {
+                return os_encode_simple_result(zrowui_core_wire.STATUS_OK.code(), 0u32)
+            }
+            return os_encode_simple_result(st, 0u32)
+        }
+    }
+    let ok = zrowui_core_wire.STATUS_OK.code()
+    match op {
+        .KeychainAvailable => os_encode_simple_result(ok, if b.keychain_available { OS_RESULT_FLAG_BOOL } else { 0u32 }),
+        .TrashAvailable => os_encode_simple_result(ok, if b.trash_available { OS_RESULT_FLAG_BOOL } else { 0u32 }),
+        .KeychainGet => {
+            let p = os_parse_keychain_key(args) catch { e => { return os_bad_resp(e) } }
+            if !b.keychain_available { return os_encode_simple_result(zrowui_core_wire.STATUS_UNAVAILABLE.code(), 0u32) }
+            if b.keychain_locked { return os_encode_simple_result(zrowui_core_wire.STATUS_OS_DENIED.code(), 0u32) }
+            let .Some(i) = os_find_kc(b, p.service.view_of(), p.account.view_of()) else {
+                return os_encode_simple_result(zrowui_core_wire.STATUS_OS_NOT_FOUND.code(), 0u32)
+            }
+            let secret = b.kc_entries[i].secret.clone()
+            let res = os_encode_bytes_result(ok, 0u32, secret.view_of())
+            wipe_secret_bytes(mut secret)
+            res
+        },
+        .KeychainSet => {
+            let p = os_parse_keychain_set(args) catch { e => { return os_bad_resp(e) } }
+            if !b.keychain_available {
+                wipe_secret_bytes(mut p.secret)
+                return os_encode_simple_result(zrowui_core_wire.STATUS_UNAVAILABLE.code(), 0u32)
+            }
+            if b.keychain_locked {
+                wipe_secret_bytes(mut p.secret)
+                return os_encode_simple_result(zrowui_core_wire.STATUS_OS_DENIED.code(), 0u32)
+            }
+            if os_find_kc(b, p.service.view_of(), p.account.view_of()) is .Some(i) {
+                wipe_secret_bytes(mut b.kc_entries[i].secret)
+                b.kc_entries[i].label = p.label
+                b.kc_entries[i].secret = p.secret
+                b.kc_entries[i].foreign = false
+            } else {
+                b.kc_entries.push(OsKeychainEntry {
+                    service: p.service,
+                    account: p.account,
+                    label: p.label,
+                    secret: p.secret,
+                    foreign: false,
+                })
+            }
+            os_encode_simple_result(ok, 0u32)
+        },
+        .KeychainDelete => {
+            let p = os_parse_keychain_key(args) catch { e => { return os_bad_resp(e) } }
+            if !b.keychain_available { return os_encode_simple_result(zrowui_core_wire.STATUS_UNAVAILABLE.code(), 0u32) }
+            if b.keychain_locked { return os_encode_simple_result(zrowui_core_wire.STATUS_OS_DENIED.code(), 0u32) }
+            let .Some(i) = os_find_kc(b, p.service.view_of(), p.account.view_of()) else {
+                return os_encode_simple_result(zrowui_core_wire.STATUS_OS_NOT_FOUND.code(), 0u32)
+            }
+            wipe_secret_bytes(mut b.kc_entries[i].secret)
+            let next: Vec<OsKeychainEntry> = []
+            for j in 0u64..b.kc_entries.len() {
+                if j == i { continue }
+                let e = b.kc_entries[j]
+                next.push(OsKeychainEntry {
+                    service: e.service.clone(),
+                    account: e.account.clone(),
+                    label: e.label.clone(),
+                    secret: e.secret.clone(),
+                    foreign: e.foreign,
+                })
+            }
+            for j in 0u64..b.kc_entries.len() {
+                wipe_secret_bytes(mut b.kc_entries[j].secret)
+            }
+            b.kc_entries = move next
+            os_encode_simple_result(ok, OS_RESULT_FLAG_BOOL)
+        },
+        .KeychainList => {
+            let svc = os_parse_keychain_list(args) catch { e => { return os_bad_resp(e) } }
+            if !b.keychain_available { return os_encode_simple_result(zrowui_core_wire.STATUS_UNAVAILABLE.code(), 0u32) }
+            if b.keychain_locked { return os_encode_simple_result(zrowui_core_wire.STATUS_OS_DENIED.code(), 0u32) }
+            let enc = std.bytes.Bytes.with_capacity(64u64)
+            let count: u32 = 0u32
+            for i in 0u64..b.kc_entries.len() {
+                if sw_bytes_eq(b.kc_entries[i].service.view_of(), svc.view_of()) { count += 1u32 }
+            }
+            enc.push_u32_le(count)
+            for i in 0u64..b.kc_entries.len() {
+                let e = b.kc_entries[i]
+                if !sw_bytes_eq(e.service.view_of(), svc.view_of()) { continue }
+                enc.push_u32_le(e.account.len().to_u32())
+                enc.push_bytes(e.account.view_of())
+            }
+            let payload = std.bytes.Bytes.into_vec(move enc)
+            os_encode_bytes_result(ok, count, payload.view_of())
+        },
+        .TrashMove => {
+            let paths = os_parse_trash_move(args) catch { e => { return os_bad_resp(e) } }
+            let out = std.bytes.Bytes.with_capacity(OS_RESULT_HEADER_SIZE + paths.len() * 16u64)
+            out.push_u32_le(ok.to_u32())
+            out.push_u32_le(paths.len().to_u32())
+            for i in 0u64..paths.len() {
+                let p = paths[i].view_of()
+                let st = os_fault_status(fault) ?? (if b.trash_available { ok } else { zrowui_core_wire.STATUS_UNAVAILABLE.code() })
+                if st == ok {
+                    let trashed = std.bytes.Bytes.with_capacity(8u64 + p.len())
+                    trashed.push_str("/.Trash")
+                    trashed.push_bytes(p)
+                    let tv = trashed.view_of()
+                    out.push_u32_le(ok.to_u32())
+                    out.push_u32_le(tv.len().to_u32())
+                    out.push_bytes(tv)
+                } else {
+                    out.push_u32_le(st.to_u32())
+                    out.push_u32_le(0u32)
+                }
+            }
+            std.bytes.Bytes.into_vec(move out)
+        },
+        .FileRenameExclusive => {
+            let p = os_parse_rename(args) catch { e => { return os_bad_resp(e) } }
+            for i in 0u64..b.files_renamed.len() {
+                let (_, existing_to) = b.files_renamed[i]
+                if sw_bytes_eq(existing_to.view_of(), p.to.view_of()) {
+                    return os_encode_simple_result(zrowui_core_wire.STATUS_OS_EXISTS.code(), 0u32)
+                }
+            }
+            b.files_renamed.push((p.from, p.to))
+            os_encode_simple_result(ok, 0u32)
+        },
+        .FileOpen => {
+            let p = os_parse_open(args) catch { e => { return os_bad_resp(e) } }
+            if b.test_hooks && fault == .Recorder {
+                os_record_open_or_reveal(mut b, .FileOpen, p.target.view_of(), p.with_app.view_of())
+            }
+            os_encode_simple_result(ok, 0u32)
+        },
+        .FileReveal => {
+            let p = os_parse_reveal(args) catch { e => { return os_bad_resp(e) } }
+            if b.test_hooks && fault == .Recorder {
+                os_record_open_or_reveal(mut b, .FileReveal, p.view_of(), [])
+            }
+            os_encode_simple_result(ok, 0u32)
+        },
+    }
+}
+
+pub struct OsState {
+    pub slots: Vec<OsJobSlot>
+    pub next_gen: u64
+    pub queues: Vec<OsQueue>
+    pub stopping: bool
+    pub backend: OsBackendState
+}
+
+pub linear struct OsService {
+    inner: std.sync.Shared<std.sync.Mutex<OsState>>
+}
+
+pub fn OsService.new(test_hooks: bool) -> OsService {
+    let slots: Vec<OsJobSlot> = Vec.with_capacity<OsJobSlot>(OS_MAX_PENDING)
+    for _i in 0u64..OS_MAX_PENDING { slots.push(OsJobSlot.empty()) }
+    let queues: Vec<OsQueue> = Vec.with_capacity<OsQueue>(3u64)
+    for _q in 0u64..3u64 { queues.push(OsQueue.new()) }
+    OsService {
+        inner: std.sync.Shared.new_mutex(OsState {
+            slots: move slots,
+            next_gen: 1u64,
+            queues: move queues,
+            stopping: false,
+            backend: OsBackendState.new(test_hooks),
+        }),
+    }
+}
+
+pub fn OsService.share(s: OsService) -> OsService {
+    OsService { inner: s.inner.share() }
+}
+
+pub fn OsService.close(move s: OsService) {
+    s.stop()
+    let OsService { inner } = move s
+    std.sync.Shared.release_mutex(move inner)
+}
+
+fn os_unpack_ticket(ticket: u64) -> Option<(u64, u64)> {
+    if ticket == 0u64 { return .None }
+    let idx = ticket & 0xFFu64
+    let gen = ticket >> 8u64
+    if idx >= OS_MAX_PENDING || gen == 0u64 { return .None }
+    .Some((idx, gen))
+}
+
+@overflow(wrap)
+fn os_next_gen(cur: u64) -> (u64, u64) {
+    let gen = cur & OS_GEN_MASK
+    if gen == 0u64 { gen = 1u64 }
+    let next = (gen + 1u64) & OS_GEN_MASK
+    if next == 0u64 { next = 1u64 }
+    (gen, next)
+}
+
+pub fn OsService.submit(s: OsService, op_raw: u32, args: [u8]) -> (i32, u64) {
+    if args.len() > OS_MAX_ARGS_BYTES {
+        return (zrowui_core_wire.STATUS_TOO_LARGE.code(), 0u64)
+    }
+    let .Some(op) = OsOp.from_u32(op_raw) else {
+        return (zrowui_core_wire.STATUS_INVALID_ARG.code(), 0u64)
+    }
+    os_validate_submit_args(op, args) catch {
+        ServiceWireError.TooLarge => return (zrowui_core_wire.STATUS_TOO_LARGE.code(), 0u64),
+        _ => return (zrowui_core_wire.STATUS_INVALID_ARG.code(), 0u64),
+    }
+    let svc = os_service_for_op(op)
+    let svc_idx = svc.index()
+    s.inner.with_mutex { mut st =>
+        if st.stopping {
+            return (zrowui_core_wire.STATUS_SHUTDOWN.code(), 0u64)
+        }
+        let free_idx: u64 = std.u64.MAX
+        for i in 0u64..st.slots.len() {
+            if st.slots[i].state == .Free { free_idx = i; break () }
+        }
+        if free_idx == std.u64.MAX {
+            return (zrowui_core_wire.STATUS_BUSY.code(), 0u64)
+        }
+        let (gen, next_g) = os_next_gen(st.next_gen)
+        st.next_gen = next_g
+        st.slots[free_idx].state = .Queued
+        st.slots[free_idx].cancelled = false
+        st.slots[free_idx].gen = gen
+        st.slots[free_idx].op = op
+        st.slots[free_idx].service = svc
+        st.slots[free_idx].args = sw_copy_vec(args)
+        st.slots[free_idx].result_buf = []
+        st.queues[svc_idx].push(free_idx)
+        let ticket = (gen << 8u64) | free_idx
+        (zrowui_core_wire.STATUS_OK.code(), ticket)
+    }
+}
+
+/// Stores an already-completed OS backend result (from native macOS shims) into the
+/// generational ticket table so `take`/`cancel` and `wipe_secret_bytes` work uniformly.
+pub fn OsService.submit_completed(s: OsService, op_raw: u32, result_bytes: [u8]) -> (i32, u64) {
+    let .Some(op) = OsOp.from_u32(op_raw) else {
+        return (zrowui_core_wire.STATUS_INVALID_ARG.code(), 0u64)
+    }
+    let svc = os_service_for_op(op)
+    let copy = sw_copy_vec(result_bytes)
+    s.inner.with_mutex { mut st =>
+        if st.stopping {
+            wipe_secret_bytes(mut copy)
+            return (zrowui_core_wire.STATUS_SHUTDOWN.code(), 0u64)
+        }
+        let free_idx: u64 = std.u64.MAX
+        for i in 0u64..st.slots.len() {
+            if st.slots[i].state == .Free { free_idx = i; break () }
+        }
+        if free_idx == std.u64.MAX {
+            wipe_secret_bytes(mut copy)
+            return (zrowui_core_wire.STATUS_BUSY.code(), 0u64)
+        }
+        let (gen, next_g) = os_next_gen(st.next_gen)
+        st.next_gen = next_g
+        st.slots[free_idx].state = .Done
+        st.slots[free_idx].cancelled = false
+        st.slots[free_idx].gen = gen
+        st.slots[free_idx].op = op
+        st.slots[free_idx].service = svc
+        st.slots[free_idx].args = []
+        st.slots[free_idx].result_buf = move copy
+        let ticket = (gen << 8u64) | free_idx
+        (zrowui_core_wire.STATUS_OK.code(), ticket)
+    }
+}
+
+/// Processes one queued item on `svc`'s queue (returns `false` if empty or stalled).
+/// Safe to drive concurrently from `std.tasks.PoolTasks` workers or deterministically in unit tests.
+pub fn OsService.process_one(s: OsService, svc: OsServiceKind) -> bool {
+    let svc_idx = svc.index()
+    let popped: Option<(u64, u64, OsOp, Vec<u8>, OsTestFault)> = s.inner.with_mutex { mut st =>
+        if st.stopping { return .None }
+        if st.backend.test_hooks && st.backend.faults[svc_idx] == .Stall {
+            return .None
+        }
+        let next_idx: Option<u64> = st.queues[svc_idx].pop_front()
+        let .Some(idx) = next_idx else { return .None }
+        if st.slots[idx].state != .Queued || st.slots[idx].cancelled {
+            os_clear_slot(mut st.slots[idx])
+            return .None
+        }
+        let op = st.slots[idx].op
+        let gen = st.slots[idx].gen
+        let args = std.mem.take(mut st.slots[idx].args)
+        st.slots[idx].state = .Running
+        .Some((idx, gen, op, args, st.backend.faults[svc_idx]))
+    }
+    let .Some((idx, gen, op, args, fault)) = popped else { return false }
+    let res = s.inner.with_mutex { mut st =>
+        if st.stopping {
+            []
+        } else {
+            os_execute_op(mut st.backend, op, args.view_of(), fault)
+        }
+    }
+    wipe_secret_bytes(mut args)
+    s.inner.with_mutex { mut st =>
+        if st.stopping || st.slots[idx].gen != gen || st.slots[idx].state != .Running || st.slots[idx].cancelled {
+            wipe_secret_bytes(mut res)
+            if !st.stopping && st.slots[idx].gen == gen && st.slots[idx].state == .Running {
+                os_clear_slot(mut st.slots[idx])
+            }
+        } else {
+            st.slots[idx].result_buf = move res
+            st.slots[idx].state = .Done
+        }
+    }
+    true
+}
+
+/// Drains all currently runnable queued items across all 3 queues.
+pub fn OsService.drain_all(s: OsService) -> u64 {
+    let done: u64 = 0u64
+    let svcs = [OsServiceKind.Keychain, OsServiceKind.Trash, OsServiceKind.Files]
+    for si in 0u64..3u64 {
+        while s.process_one(svcs[si]) {
+            done += 1u64
+        }
+    }
+    done
+}
+
+pub fn OsService.take(s: OsService, ticket: u64, mut out: [u8]) -> (i32, u32) {
+    if ticket == 0u64 { return (zrowui_core_wire.STATUS_INVALID_ARG.code(), 0u32) }
+    let .Some((idx, gen)) = os_unpack_ticket(ticket) else {
+        return (zrowui_core_wire.STATUS_STALE_HANDLE.code(), 0u32)
+    }
+    s.inner.with_mutex { mut st =>
+        let state = st.slots[idx].state
+        if state == .Free || st.slots[idx].gen != gen || st.slots[idx].cancelled {
+            return (zrowui_core_wire.STATUS_STALE_HANDLE.code(), 0u32)
+        }
+        if state == .Queued || state == .Running {
+            return (zrowui_core_wire.STATUS_OS_PENDING.code(), 0u32)
+        }
+        let needed = st.slots[idx].result_buf.len()
+        if needed == 0u64 {
+            os_clear_slot(mut st.slots[idx])
+            return (zrowui_core_wire.STATUS_NO_MEMORY.code(), 0u32)
+        }
+        if out.len() < needed {
+            return (zrowui_core_wire.STATUS_LIMIT.code(), needed.to_u32())
+        }
+        for i in 0u64..needed {
+            out[i] = st.slots[idx].result_buf[i]
+        }
+        os_clear_slot(mut st.slots[idx])
+        (zrowui_core_wire.STATUS_OK.code(), needed.to_u32())
+    }
+}
+
+pub fn OsService.cancel(s: OsService, ticket: u64) -> i32 {
+    if ticket == 0u64 { return zrowui_core_wire.STATUS_INVALID_ARG.code() }
+    let .Some((idx, gen)) = os_unpack_ticket(ticket) else {
+        return zrowui_core_wire.STATUS_STALE_HANDLE.code()
+    }
+    s.inner.with_mutex { mut st =>
+        let state = st.slots[idx].state
+        if state == .Free || st.slots[idx].gen != gen || st.slots[idx].cancelled {
+            return zrowui_core_wire.STATUS_STALE_HANDLE.code()
+        }
+        let svc_idx = st.slots[idx].service.index()
+        match state {
+            .Queued => {
+                let _ = st.queues[svc_idx].remove(idx)
+                os_clear_slot(mut st.slots[idx])
+            },
+            .Running => {
+                st.slots[idx].cancelled = true
+            },
+            .Done => {
+                os_clear_slot(mut st.slots[idx])
+            },
+            .Free => (),
+        }
+        zrowui_core_wire.STATUS_OK.code()
+    }
+}
+
+/// Clean idempotent shutdown: marks stopping, wipes & releases all queued/done slots and secrets.
+pub fn OsService.stop(s: OsService) {
+    s.inner.with_mutex { mut st =>
+        st.stopping = true
+        for q in 0u64..st.queues.len() {
+            st.queues[q].items.clear()
+        }
+        for i in 0u64..st.slots.len() {
+            os_clear_slot(mut st.slots[i])
+        }
+        for i in 0u64..st.backend.kc_entries.len() {
+            wipe_secret_bytes(mut st.backend.kc_entries[i].secret)
+        }
+        st.backend.kc_entries.clear()
+    }
+}
+
+// ---- Test hooks ----
+
+pub fn OsService.test_set_keychain(s: OsService, path: [u8]) -> i32 {
+    s.inner.with_mutex { mut st =>
+        if !st.backend.test_hooks { return zrowui_core_wire.STATUS_UNAVAILABLE.code() }
+        if path.len() > 1024u64 { return zrowui_core_wire.STATUS_TOO_LARGE.code() }
+        if !path.is_empty() && !os_check_control_free_utf8(path, 1u64, 1024u64) {
+            return zrowui_core_wire.STATUS_INVALID_ARG.code()
+        }
+        st.backend.keychain_path = sw_copy_vec(path)
+        zrowui_core_wire.STATUS_OK.code()
+    }
+}
+
+pub fn OsService.test_keychain_lock(s: OsService, locked: bool) -> i32 {
+    s.inner.with_mutex { mut st =>
+        if !st.backend.test_hooks { return zrowui_core_wire.STATUS_UNAVAILABLE.code() }
+        st.backend.keychain_locked = locked
+        zrowui_core_wire.STATUS_OK.code()
+    }
+}
+
+pub fn OsService.test_add_foreign_item(s: OsService, raw: [u8]) -> i32 {
+    if raw.is_empty() { return zrowui_core_wire.STATUS_INVALID_ARG.code() }
+    if raw.len() > OS_MAX_ARGS_BYTES { return zrowui_core_wire.STATUS_TOO_LARGE.code() }
+    let p = os_parse_foreign_item(raw) catch {
+        ServiceWireError.TooLarge => return zrowui_core_wire.STATUS_TOO_LARGE.code(),
+        _ => return zrowui_core_wire.STATUS_INVALID_ARG.code(),
+    }
+    s.inner.with_mutex { mut st =>
+        if !st.backend.test_hooks {
+            wipe_secret_bytes(mut p.secret)
+            return zrowui_core_wire.STATUS_UNAVAILABLE.code()
+        }
+        st.backend.kc_entries.push(OsKeychainEntry {
+            service: p.service,
+            account: p.account,
+            label: [],
+            secret: p.secret,
+            foreign: true,
+        })
+        zrowui_core_wire.STATUS_OK.code()
+    }
+}
+
+pub fn OsService.test_set_fault(s: OsService, service_raw: u32, fault_raw: u32) -> i32 {
+    let .Some(fault) = OsTestFault.from_u32(fault_raw) else {
+        return zrowui_core_wire.STATUS_INVALID_ARG.code()
+    }
+    s.inner.with_mutex { mut st =>
+        if !st.backend.test_hooks { return zrowui_core_wire.STATUS_UNAVAILABLE.code() }
+        if service_raw == 0u32 {
+            st.backend.faults = [fault, fault, fault]
+            if fault == .None { st.backend.recorded.clear() }
+        } else {
+            let .Some(svc) = OsServiceKind.from_u32(service_raw) else {
+                return zrowui_core_wire.STATUS_INVALID_ARG.code()
+            }
+            st.backend.faults[svc.index()] = fault
+            if svc == .Files && fault == .None { st.backend.recorded.clear() }
+        }
+        zrowui_core_wire.STATUS_OK.code()
+    }
+}
+
+pub fn OsService.test_take_recorded(s: OsService) -> Vec<u8> {
+    s.inner.with_mutex { mut st =>
+        std.mem.take(mut st.backend.recorded)
+    }
+}

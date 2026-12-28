@@ -1,0 +1,302 @@
+namespace zrowui_pack
+
+// An app that updates itself. The files of the new release are made in memory, from the installed app and the deltas on the way or from the whole
+// archive, and checked there. Only then are they written beside the app, their signature compared with the one of the app that runs, and the two
+// folders exchanged in one step. The app loads the files itself; nothing here goes to the network.
+
+/// The files of an app.
+pub struct AppFiles {
+    entries: Vec<zrowui_update.TreeEntry>
+    contents: Vec<Vec<u8>>
+}
+
+/// Who signed an app, and as what.
+@derive(Eq, Show)
+pub struct SignedAs {
+    pub identifier: str
+    /// Of the Apple developer. Empty when it is signed ad hoc or with a certificate of one's own.
+    pub team: str
+    /// `true` when the bundle has an ad-hoc signature (`Signature=adhoc`, no certificate authority).
+    pub is_adhoc: bool = false
+    /// Leaf signing certificate common name (`Authority=...`), distinguishing `LocalCert` from `AdHoc`.
+    pub authority: str = ""
+    /// Installed `CFBundleVersion` (0 when absent/non-numeric), used for anti-downgrade verification.
+    pub installed_build: u64 = 0u64
+}
+
+pub fn AppFiles.read(app_path: str) -> AppFiles needs { std.sys.Fs } fails { PackError } {
+    let t = scan_bundle_tree(app_path)?
+    AppFiles { entries: move t.entries, contents: move t.contents }
+}
+
+pub fn AppFiles.tree_sha256(f: AppFiles) -> str fails { PackError } {
+    std.enc.hex_32(zrowui_update.tree_digest(f.entries.view_of()) catch { e => { fail pack_err(.Update, "the files of the app: $e") } })
+}
+
+/// The files one release later. `delta` is what `link.url` gave.
+pub fn AppFiles.after(move f: AppFiles, link: DeltaLink, delta: [u8]) -> AppFiles fails { PackError } {
+    let edge = zrowui_update.DeltaEdge { from_build: link.from_build, to_build: link.to_build, from_tree: digest_of(link.from_tree)?, to_tree: digest_of(link.to_tree)? }
+    let sha = digest_of(link.sha256)?
+    let replay = zrowui_update.delta_replay_new(zrowui_update.DeltaReplayConfig {
+        edge: edge
+        artifact_sha256: sha
+        artifact_size: link.size
+        unpacked_size: link.unpacked_size
+        max_memory_bytes: zrowui_update.CLIENT_MAX_MEMORY_BYTES
+        max_work_bytes: zrowui_update.CLIENT_MAX_WORK_BYTES
+    }) catch { e => { fail pack_err(.Update, "delta to build ${link.to_build}: $e") } }
+    let base = FilesBase { files: move f }
+    let out = FilesSink {}
+    zrowui_update.delta_replay_run(mut replay, delta, mut base, mut out) catch { e => { fail pack_err(.Update, "delta to build ${link.to_build}: $e") } }
+    (move out).done()
+}
+
+/// The files of a whole archive, what `a.full_url` gave.
+pub fn AppFiles.of_archive(a: AppPointerSummary, archive: [u8]) -> AppFiles fails { PackError } {
+    let sha = digest_of(a.sha256)?
+    let tree = digest_of(a.tree_sha256)?
+    let v = zrowui_update.full_verifier_new(zrowui_update.FullStreamConfig {
+        compressed_sha256: sha
+        compressed_size: a.size
+        tree_sha256: tree
+        unpacked_size: a.unpacked_size
+        max_tar_bytes: zrowui_update.CLIENT_MAX_ARTIFACT_BYTES
+    }) catch { e => { fail pack_err(.Update, "archive of build ${a.build}: $e") } }
+    let out = FilesSink {}
+    zrowui_update.full_verifier_feed_with(mut v, archive, mut out) catch { e => { fail pack_err(.Update, "archive of build ${a.build}: $e") } }
+    zrowui_update.full_verifier_finish_with(mut v, mut out) catch { e => { fail pack_err(.Update, "archive of build ${a.build}: $e") } }
+    (move out).done()
+}
+
+fn has_dotdot_segment(path: str) -> bool {
+    for seg in path.split("/") {
+        if seg == ".." { return true }
+    }
+    false
+}
+
+/// Writes the files to a new folder. One that is there from an update that was cut short is removed first.
+pub fn AppFiles.write(f: AppFiles, app_path: str) needs { std.sys.Fs } fails { PackError } {
+    if app_path.is_empty() || has_dotdot_segment(app_path) {
+        fail pack_err(.Validation, "unsafe staging path: $app_path")
+    }
+    let parent = path_dirname(app_path)
+    if !parent.is_empty() {
+        let p_st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(parent)?) } catch { _ => .None }
+        if p_st is .Some(st) && st.kind == .Symlink {
+            fail pack_err(.Validation, "refusing to stage update under symlink parent: $parent")
+        }
+    }
+    let existing: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(app_path)?) } catch { _ => .None }
+    if existing is .Some(st) {
+        if st.kind == .Symlink {
+            fail pack_err(.Validation, "refusing to stage update over symlink: $app_path")
+        }
+        std.sys.Fs.remove_tree(app_path) catch { e => { fail io_err("remove $app_path", e) } }
+    }
+    std.sys.Fs.make_dir_all(app_path) catch { e => { fail io_err("mkdir $app_path", e) } }
+    for i in 0u64..f.entries.len() {
+        let e = f.entries[i]
+        let path = std.path.join(app_path, e.path)
+        match e.body {
+            .Dir => { std.sys.Fs.make_dir_all(path) catch { x => { fail io_err("mkdir $path", x) } } }
+            .File(file) => { write_file_mode(path, f.contents[i].view_of(), if file.exec { 0o755u32 } else { 0o644u32 })? }
+            .Symlink(target) => { std.sys.Fs.symlink(target, path) catch { x => { fail io_err("symlink $path", x) } } }
+        }
+    }
+}
+
+/// Where the next version of an app waits: beside it, since only folders of one disk can be exchanged.
+pub fn staged_path(app_path: str) -> str { std.path.join(path_dirname(app_path), ".${path_basename(app_path)}.update") }
+
+/// The programs in `Contents/Helpers` that differ between two apps, by name. One that is in only one of them counts too.
+pub fn changed_helpers(installed: str, staged: str) -> Vec<str> needs { std.sys.Fs } fails { PackError } {
+    let old = helpers_of(installed)?
+    let fresh = helpers_of(staged)?
+    let out: Vec<str> = []
+    for h in fresh { if !old.contains(h) { out.push(h.0.clone()) } }
+    for h in old { if !fresh.any({ x => x.0 == h.0 }) { out.push(h.0.clone()) } }
+    out
+}
+
+fn helpers_of(app_path: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { PackError } {
+    let dir = std.path.join(app_path, "Contents/Helpers")
+    let has = std.sys.Fs.exists(dir) catch { e => { fail io_err("exists $dir", e) } }
+    if !has { return [] }
+    let list = std.sys.Fs.list(dir) catch { e => { fail io_err("list $dir", e) } }
+    let out: Vec<(str, str)> = []
+    for f in list { if f.kind == .File { out.push((f.name.clone(), sha256_file_hex(std.path.join(dir, f.name))?)) } }
+    out
+}
+
+fn codesign_req_escape(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+/// Who signed the app. Fails when the signature does not hold for every file.
+pub fn signed_as(app_path: str) -> SignedAs needs { std.sys.Process } fails { PackError } {
+    verify_codesign_strict(app_path)?
+    let args: Vec<str> = ["-dvv", app_path.clone()]
+    let out = run_cmd_checked("/usr/bin/codesign", args.view_of(), "")?
+    let who = SignedAs { identifier: "", team: "", is_adhoc: false, authority: "", installed_build: 0u64 }
+    for line in out.stderr.split("\n") {
+        if line.starts_with("Identifier=") { who.identifier = line[11u64..line.len()].clone() }
+        if line.starts_with("TeamIdentifier=") && line != "TeamIdentifier=not set" { who.team = line[15u64..line.len()].clone() }
+        if line.starts_with("Signature=adhoc") { who.is_adhoc = true }
+        if line.starts_with("Authority=") && who.authority.is_empty() { who.authority = line[10u64..line.len()].clone() }
+    }
+    let plist = std.path.join(app_path, "Contents/Info.plist")
+    let pl_res = run_cmd("/usr/bin/plutil", ["-extract", "CFBundleVersion", "raw", "-o", "-", plist], "") catch {
+        _ => CmdResult { exit_code: 1i32, stdout: "", stderr: "" }
+    }
+    if pl_res.exit_code == 0i32 {
+        who.installed_build = std.num.parse_u64(pl_res.stdout.trim()) ?? 0u64
+    }
+    who
+}
+
+fn check_staged_inner(staged: str, running: SignedAs, installed_build: u64, build: u64, allow_adhoc: bool) needs { std.sys.Fs, std.sys.Process } fails { PackError } {
+    if staged.is_empty() || has_dotdot_segment(staged) {
+        fail pack_err(.Validation, "unsafe staged path: $staged")
+    }
+    let st = std.sys.Fs.lstat(staged) catch { e => { fail io_err("lstat $staged", e) } }
+    if st.kind != .Dir {
+        fail pack_err(.Validation, "staged update must be a real directory (refusing symlink or non-directory): $staged")
+    }
+    if !allow_adhoc && running.is_adhoc {
+        fail pack_err(.Signing, "refusing self-update for ad-hoc signed app without explicit dev/test opt-in")
+    }
+    if installed_build > 0u64 && build <= installed_build {
+        fail pack_err(.Validation, "refusing downgrade or same-build update: offered build $build <= installed build $installed_build")
+    }
+    let who = signed_as(staged)?
+    if !allow_adhoc && who.is_adhoc {
+        fail pack_err(.Signing, "refusing ad-hoc signed update without explicit dev/test opt-in")
+    }
+    if who.identifier != running.identifier || who.team != running.team || who.authority != running.authority || who.is_adhoc != running.is_adhoc {
+        fail pack_err(.Signing, "the update is signed as ${who.identifier} (${who.team}, ${who.authority}, adhoc=${who.is_adhoc}), not as ${running.identifier} (${running.team}, ${running.authority}, adhoc=${running.is_adhoc})")
+    }
+    if !running.team.is_empty() {
+        let rule = "-R=anchor apple generic and identifier \"${codesign_req_escape(running.identifier)}\" and certificate leaf[subject.OU] = \"${codesign_req_escape(running.team)}\""
+        let args: Vec<str> = ["--verify", "--deep", "--strict", rule, staged.clone()]
+        let _ = run_cmd_checked("/usr/bin/codesign", args.view_of(), "")?
+    } else if !running.is_adhoc {
+        if running.authority.is_empty() {
+            fail pack_err(.Signing, "non-ad-hoc signing identity is missing certificate authority CN")
+        }
+        let rule = "-R=identifier \"${codesign_req_escape(running.identifier)}\" and certificate leaf[subject.CN] = \"${codesign_req_escape(running.authority)}\""
+        let args: Vec<str> = ["--verify", "--deep", "--strict", rule, staged.clone()]
+        let _ = run_cmd_checked("/usr/bin/codesign", args.view_of(), "")?
+    }
+    let plist = std.path.join(staged, "Contents/Info.plist")
+    let args: Vec<str> = ["-extract", "CFBundleVersion", "raw", "-o", "-", plist]
+    let has = run_cmd_checked("/usr/bin/plutil", args.view_of(), "")?.stdout.trim()
+    if has != "$build" { fail pack_err(.Validation, "the update is build $has, not $build") }
+}
+
+/// Refuses a staged app that is ad-hoc signed, not signed by the same Developer ID / LocalCert authority
+/// and identifier as `running`, is not strictly newer than `running.installed_build`, or is not `build`.
+pub fn check_staged(staged: str, running: SignedAs, build: u64) needs { std.sys.Fs, std.sys.Process } fails { PackError } {
+    check_staged_inner(staged, running, running.installed_build, build, false)?
+}
+
+/// Strict upgrade check with explicit `installed_build` anti-downgrade floor.
+pub fn check_staged_upgrade(staged: str, running: SignedAs, installed_build: u64, build: u64) needs { std.sys.Fs, std.sys.Process } fails { PackError } {
+    check_staged_inner(staged, running, installed_build, build, false)?
+}
+
+/// Explicit dev/test check allowing ad-hoc signatures (still checks identifier and exact build).
+pub fn check_staged_dev(staged: str, running: SignedAs, build: u64) needs { std.sys.Fs, std.sys.Process } fails { PackError } {
+    check_staged_inner(staged, running, 0u64, build, true)?
+}
+
+/// Puts the staged app in the place of the installed one, in one step. The old one is at the staged path after it, for the new one to remove when it has started.
+/// Rejects symlinks, non-directories, path traversal, and mismatched or symlinked target parent directories before swapping.
+pub fn exchange_apps(installed: str, staged: str) needs { std.sys.Fs } fails { PackError } {
+    if installed.is_empty() || staged.is_empty() || installed == staged {
+        fail pack_err(.Validation, "invalid exchange paths: installed='$installed' staged='$staged'")
+    }
+    if has_dotdot_segment(installed) || has_dotdot_segment(staged) {
+        fail pack_err(.Validation, "refusing exchange with path traversal: installed='$installed' staged='$staged'")
+    }
+    let inst_parent = path_dirname(installed)
+    let staged_parent = path_dirname(staged)
+    if inst_parent.is_empty() || inst_parent != staged_parent {
+        fail pack_err(.Validation, "staged app must share parent directory with installed app: '$staged_parent' != '$inst_parent'")
+    }
+    let p_st = std.sys.Fs.lstat(inst_parent) catch { e => { fail io_err("lstat $inst_parent", e) } }
+    if p_st.kind != .Dir {
+        fail pack_err(.Validation, "target parent directory is not a real directory: $inst_parent")
+    }
+    let st_staged = std.sys.Fs.lstat(staged) catch { e => { fail io_err("lstat $staged", e) } }
+    if st_staged.kind != .Dir {
+        fail pack_err(.Validation, "refusing to exchange non-directory or symlink staged path: $staged")
+    }
+    let st_inst = std.sys.Fs.lstat(installed) catch { e => { fail io_err("lstat $installed", e) } }
+    if st_inst.kind != .Dir {
+        fail pack_err(.Validation, "refusing to exchange non-directory or symlink installed path: $installed")
+    }
+    std.sys.Fs.exchange(installed, staged) catch { e => { fail io_err("exchange $installed", e) } }
+}
+
+fn digest_of(hex: str) -> [u8; 32] fails { PackError } {
+    zrowui_update.parse_digest_hex(hex) catch { _ => { fail pack_err(.Validation, "not a digest: $hex") } }
+}
+
+struct FilesBase { files: AppFiles }
+
+impl zrowui_update.DeltaBaseProvider for FilesBase {
+    fn read(mut b: FilesBase, path: str, mut dst: [u8]) -> zrowui_update.DeltaBaseResult fails { zrowui_update.DeltaReplayError } {
+        let lo: u64 = 0u64
+        let hi: u64 = b.files.entries.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let mp = b.files.entries[mid].path
+            if mp == path {
+                let src = b.files.contents[mid].view_of()
+                let n = std.num.min(src.len(), dst.len())
+                for k in 0u64..n { dst[k] = src[k] }
+                return zrowui_update.DeltaBaseResult { bytes_read: n, eof: n == src.len() }
+            }
+            if mp < path {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        fail .BaseReadFailed
+    }
+}
+
+/// Collects what an archive or a delta has.
+struct FilesSink {
+    starts: Vec<zrowui_update.TarEntryStart> = []
+    contents: Vec<Vec<u8>> = []
+}
+
+impl zrowui_update.TarSink for FilesSink {
+    fn begin(mut s: FilesSink, entry: zrowui_update.TarEntryStart) fails { zrowui_update.TarError } {
+        let body: zrowui_update.TarEntryBody = match entry.body { .Dir => .Dir, .File(exec, size) => .File(exec, size), .Symlink(to) => .Symlink(to.clone()) }
+        s.starts.push(zrowui_update.TarEntryStart { path: entry.path.clone(), body: body })
+        s.contents.push([])
+    }
+    fn data(mut s: FilesSink, bytes: [u8]) fails { zrowui_update.TarError } {
+        if s.contents.is_empty() { fail .SinkFailed }
+        let last = s.contents.len() - 1u64
+        zrowui_update.append_bytes(mut s.contents[last], bytes)
+    }
+    fn end(mut _s: FilesSink) fails { zrowui_update.TarError } {}
+}
+
+fn FilesSink.done(move s: FilesSink) -> AppFiles {
+    let entries: Vec<zrowui_update.TreeEntry> = Vec.with_capacity(s.starts.len())
+    for i in 0u64..s.starts.len() {
+        let body: zrowui_update.TreeBody = match s.starts[i].body {
+            .Dir => .Dir
+            .Symlink(to) => .Symlink(to.clone())
+            .File(exec, size) => .File(zrowui_update.TreeFile { exec: exec, size: size, sha256: std.crypto.sha256(s.contents[i].view_of()) })
+        }
+        entries.push(zrowui_update.TreeEntry { path: s.starts[i].path.clone(), body: body })
+    }
+    AppFiles { entries: move entries, contents: move s.contents }
+}

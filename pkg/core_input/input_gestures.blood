@@ -1,0 +1,837 @@
+namespace zrowui_core_input
+
+// Splitter & PanZoom native pointer/key/wheel/magnify gestures (`core/input_gestures.zig` top half).
+// Reuses `zrowui_core_tree.split_solve_bounds`, `SPLIT_NONE_BITS`, `zrowui_core_ax.PanZoom*`.
+
+const LENGTH_PX_TAG: u64 = 1u64
+
+fn split_is_none(f: f32) -> bool {
+    std.f32.to_bits(f) == zrowui_core_tree.SPLIT_NONE_BITS
+}
+
+fn split_pack_px(size: f32) -> u64 {
+    (LENGTH_PX_TAG << 32u64) | std.f32.to_bits(size).to_u64()
+}
+
+pub fn split_config_of(tree: zrowui_core_tree.Tree, idx: u32) -> Option<SplitCfg> {
+    if idx.to_u64() >= tree.nodes.len() {
+        return .None
+    }
+    let .Some(t) = node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_SPLIT) else { return .None }
+    let gen = (t >> 32u64).to_u32()
+    if gen == 0u32 {
+        return .None
+    }
+    let target = zrowui_core_wire.Handle.new((t & 0xFFFF_FFFFu64).to_u32(), gen)
+    if !tree.is_live(target) || target.index == idx {
+        return .None
+    }
+    let c = SplitCfg.empty(idx)
+    c.target = target
+    if node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_SPLIT_SIBLING) is .Some(s) {
+        let sg = (s >> 32u64).to_u32()
+        if sg != 0u32 {
+            let sib = zrowui_core_wire.Handle.new((s & 0xFFFF_FFFFu64).to_u32(), sg)
+            if tree.is_live(sib) && sib.index != target.index {
+                c.has_sibling = true
+                c.sibling = sib
+            }
+        }
+    }
+    if node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_SPLIT_LIMITS) is .Some(v) {
+        c.min = pan_f32_lo(v)
+        let hi = pan_f32_hi(v)
+        c.max = if split_is_none(hi) { std.f32.INFINITY } else { hi }
+    }
+    if node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_SPLIT_SIBLING_LIMITS) is .Some(v) {
+        c.sib_min = pan_f32_lo(v)
+        let hi = pan_f32_hi(v)
+        c.sib_max = if split_is_none(hi) { std.f32.INFINITY } else { hi }
+    }
+    let k: u64 = 0u64
+    let snap_ids: [u32; 2] = [zrowui_abi.INPUT_PROP_SPLIT_SNAP_A, zrowui_abi.INPUT_PROP_SPLIT_SNAP_B]
+    for si in 0u64..2u64 {
+        if node_prop_get(tree, idx, snap_ids[si]) is .Some(v) {
+            let p0 = pan_f32_lo(v)
+            let p1 = pan_f32_hi(v)
+            if !split_is_none(p0) && k < 4u64 { c.snap[k] = p0; k += 1u64 }
+            if !split_is_none(p1) && k < 4u64 { c.snap[k] = p1; k += 1u64 }
+        }
+    }
+    if node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_SPLIT_OPTIONS) is .Some(v) {
+        c.threshold = pan_f32_lo(v)
+        let st = pan_f32_hi(v)
+        if st > 0.0f32 { c.step = st }
+    }
+    if node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_SPLIT_MODE) is .Some(v) {
+        let flags = (v >> 32u64).to_u32()
+        c.vertical = (flags & zrowui_core_tree.SPLIT_MODE_VERTICAL) != 0u32
+        if (flags & zrowui_core_tree.SPLIT_MODE_HAS_DEFAULT) != 0u32 {
+            c.has_default = true
+            c.default_size = pan_f32_lo(v)
+        }
+    }
+    if node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_SPLIT_COLLAPSE) is .Some(v) {
+        c.collapse_at = pan_f32_lo(v)
+        c.collapsed_size = pan_f32_hi(v)
+    }
+    .Some(c)
+}
+
+pub fn split_solve(c: SplitCfg, b: zrowui_core_tree.SplitBounds, raw: f32) -> SplitSolved {
+    if c.collapse_at > 0.0f32 && raw < c.collapse_at {
+        return SplitSolved { size: c.collapsed_size, collapsed: true }
+    }
+    let v = std.num.clamp(raw, b.lo, b.hi)
+    if c.threshold > 0.0f32 {
+        let best = c.threshold
+        let picked = false
+        let pick_v = v
+        for i in 0u64..4u64 {
+            let p = c.snap[i]
+            if !std.f32.is_finite(p) || p < b.lo || p > b.hi { continue }
+            let d = abs_f32(p - v)
+            if d <= best {
+                best = d
+                pick_v = p
+                picked = true
+            }
+        }
+        if picked { v = pick_v }
+    }
+    SplitSolved { size: v, collapsed: false }
+}
+
+pub fn split_open_size(c: SplitCfg, b: zrowui_core_tree.SplitBounds) -> f32 {
+    let want = if c.has_default { c.default_size } else { std.f32.max(c.min, c.collapse_at) }
+    std.num.clamp(want, b.lo, b.hi)
+}
+
+pub fn split_within_tap(s: SplitState, x: f32, y: f32) -> bool {
+    let dx = x - s.press_x
+    let dy = y - s.press_y
+    dx * dx + dy * dy <= SPLIT_TAP_SLOP * SPLIT_TAP_SLOP
+}
+
+pub fn split_cursor(st: InputState) -> Option<u8> {
+    if !st.owns_split() || !st.split.engaged {
+        return .None
+    }
+    .Some(if st.split.cfg.vertical { 8u8 } else { 7u8 })
+}
+
+fn split_bound_id(c: SplitCfg) -> u32 {
+    if c.vertical { zrowui_core_tree.PROP_HEIGHT } else { zrowui_core_tree.PROP_WIDTH }
+}
+
+fn split_collapsed_at(c: SplitCfg, size: f32) -> bool {
+    c.collapse_at > 0.0f32 && abs_f32(size - c.collapsed_size) < 0.5f32
+}
+
+pub fn gesture_target_live(
+    st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    owner: zrowui_core_wire.Handle,
+) -> bool {
+    if !tree.is_live(owner) || !tree.is_live(st.root) {
+        return false
+    }
+    in_tree(tree, win, owner.index) && inert_within(tree, owner.index).is_none()
+}
+
+pub fn split_config_live(
+    st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    cfg: SplitCfg,
+) -> bool {
+    if !gesture_target_live(st, tree, win, handle_of(tree, cfg.handle)) { return false }
+    if !gesture_target_live(st, tree, win, cfg.target) { return false }
+    if cfg.has_sibling && !gesture_target_live(st, tree, win, cfg.sibling) { return false }
+    true
+}
+
+pub fn split_targets_live(
+    st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+) -> bool {
+    if !gesture_target_live(st, tree, win, st.split.handle) { return false }
+    let .Some(cfg) = split_config_of(tree, st.split.handle.index) else { return false }
+    cfg.target == st.split.cfg.target
+        && cfg.has_sibling == st.split.cfg.has_sibling
+        && (!cfg.has_sibling || cfg.sibling == st.split.cfg.sibling)
+        && cfg.vertical == st.split.cfg.vertical
+        && split_config_live(st, tree, win, cfg)
+}
+
+fn split_current_size(tree: zrowui_core_tree.Tree, win: zrowui_core_tree.PublishedWindow, c: SplitCfg) -> Option<f32> {
+    let id = split_bound_id(c)
+    let n = tree.nodes[c.target.index.to_u64()]
+    if (n.mask & (1u32 << id)) != 0u32 && (n.props[id.to_u64()] >> 32u64) == LENGTH_PX_TAG {
+        return .Some(pan_f32_lo(n.props[id.to_u64()]))
+    }
+    let .Some(r) = rect_of(tree, win, c.target.index) else { return .None }
+    .Some(if c.vertical { r.h } else { r.w })
+}
+
+fn split_total_of(tree: zrowui_core_tree.Tree, win: zrowui_core_tree.PublishedWindow, c: SplitCfg, target_size: f32) -> Option<f32> {
+    if !c.has_sibling { return .None }
+    let .Some(r) = rect_of(tree, win, c.sibling.index) else { return .None }
+    .Some(target_size + (if c.vertical { r.h } else { r.w }))
+}
+
+fn split_sign_of(tree: zrowui_core_tree.Tree, win: zrowui_core_tree.PublishedWindow, c: SplitCfg) -> f32 {
+    let .Some(h) = rect_of(tree, win, c.handle) else { return 1.0f32 }
+    let .Some(t) = rect_of(tree, win, c.target.index) else { return 1.0f32 }
+    let hc = if c.vertical { h.y + h.h * 0.5f32 } else { h.x + h.w * 0.5f32 }
+    let tc = if c.vertical { t.y + t.h * 0.5f32 } else { t.x + t.w * 0.5f32 }
+    if hc >= tc { 1.0f32 } else { -1.0f32 }
+}
+
+fn split_write_size(mut tree: zrowui_core_tree.Tree, c: SplitCfg, size: f32) -> bool {
+    if !tree.is_live(c.target) {
+        return false
+    }
+    let id = split_bound_id(c)
+    let ti = c.target.index.to_u64()
+    tree.nodes[ti].props[id.to_u64()] = split_pack_px(size)
+    tree.nodes[ti].mask = tree.nodes[ti].mask | (1u32 << id)
+    if c.vertical {
+        tree.layout.boxes[ti].h = size
+    } else {
+        tree.layout.boxes[ti].w = size
+    }
+    tree.shape_serial = tree.shape_serial + 1u64
+    tree.change_mark(c.target.index, true)
+    true
+}
+
+fn split_event_emit(
+    mut st: InputState,
+    target: zrowui_core_wire.Handle,
+    phase: u32,
+    reason: u32,
+    s: SplitSolved,
+    ts: u64,
+    closing: bool,
+) {
+    let p = zrowui_core_wire.InputSplit {
+        target_index: target.index,
+        target_generation: target.generation,
+        phase: phase,
+        reason: reason,
+        size: s.size,
+        flags: if s.collapsed { zrowui_abi.INPUT_SPLIT_FLAG_COLLAPSED } else { 0u32 },
+        timestamp_lo: (ts & 0xFFFF_FFFFu64).to_u32(),
+        timestamp_hi: (ts >> 32u64).to_u32(),
+    }
+    let bytes = encode_split_buf(p)
+    let _ = emit_with_echo(mut st, EVT_SPLIT, bytes[0u64..32u64], .None, closing)
+}
+
+pub fn split_reset(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    cfg: SplitCfg,
+    cur: f32,
+    total: Option<f32>,
+    ts: u64,
+) {
+    if !split_config_live(st, tree, win, cfg) { return }
+    let b = zrowui_core_tree.split_solve_bounds(cfg.min, cfg.max, cfg.sib_min, cfg.sib_max, cfg.has_sibling, total)
+    let next = if split_collapsed_at(cfg, cur) {
+        SplitSolved { size: split_open_size(cfg, b), collapsed: false }
+    } else if cfg.has_default && std.num.clamp(cfg.default_size, b.lo, b.hi) != cur {
+        SplitSolved { size: std.num.clamp(cfg.default_size, b.lo, b.hi), collapsed: false }
+    } else if cfg.collapse_at > 0.0f32 {
+        SplitSolved { size: cfg.collapsed_size, collapsed: true }
+    } else {
+        SplitSolved { size: cur, collapsed: false }
+    }
+    if next.size == cur { return }
+    if !split_write_size(mut tree, cfg, next.size) { return }
+    split_event_emit(mut st, handle_of(tree, cfg.handle), zrowui_abi.INPUT_SPLIT_PHASE_CHANGE, zrowui_abi.INPUT_SPLIT_REASON_RESET, next, ts, false)
+}
+
+pub fn split_start(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    cfg: SplitCfg,
+    raw: RawInput,
+) -> bool {
+    if st.split.active && !st.owns_split() { return false }
+    if !split_config_live(st, tree, win, cfg) { return false }
+    let .Some(cur) = split_current_size(tree, win, cfg) else { return false }
+    if st.split.active {
+        split_finish(mut st, zrowui_abi.INPUT_SPLIT_REASON_CANCEL, raw.timestamp_ns, false)
+    }
+    if nearest(tree, root, cfg.handle, .Focusable) is .Some(f) {
+        set_focus(mut st, tree, win, root, .Some(f), zrowui_core_wire.FOCUS_REASON_POINTER, raw.timestamp_ns)
+    }
+    let total = split_total_of(tree, win, cfg, cur)
+    let hnd = handle_of(tree, cfg.handle)
+    if raw.click_count >= 2u32 {
+        split_reset(mut st, mut tree, win, cfg, cur, total, raw.timestamp_ns)
+        return true
+    }
+    st.split.active = true
+    st.split.owner_root = root
+    st.split.handle = hnd
+    st.split.cfg = cfg
+    st.split.sign = split_sign_of(tree, win, cfg)
+    st.split.press_x = raw.x
+    st.split.press_y = raw.y
+    st.split.start_ptr = if cfg.vertical { raw.y } else { raw.x }
+    st.split.start_size = cur
+    st.split.engaged = false
+    st.split.has_total = total.is_some()
+    st.split.total = total ?? 0.0f32
+    st.split.last = SplitSolved { size: cur, collapsed: split_collapsed_at(cfg, cur) }
+    true
+}
+
+pub fn split_press(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    deepest: Option<u32>,
+    raw: RawInput,
+) -> bool {
+    let .Some(c0) = deepest else { return false }
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = c0
+    let steps: u32 = 0u32
+    while c != root.index && c != none && steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        if split_config_of(tree, c) is .Some(cfg) {
+            return split_start(mut st, mut tree, win, root, cfg, raw)
+        }
+        c = tree.nodes[c.to_u64()].parent
+        steps += 1u32
+    }
+    false
+}
+
+pub fn split_move(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    raw: RawInput,
+) {
+    if !split_targets_live(st, tree, win) {
+        split_finish(mut st, zrowui_abi.INPUT_SPLIT_REASON_CANCEL, raw.timestamp_ns, false)
+        return
+    }
+    if !st.split.engaged {
+        if split_within_tap(st.split, raw.x, raw.y) { return }
+        st.split.engaged = true
+        split_event_emit(mut st, st.split.handle, zrowui_abi.INPUT_SPLIT_PHASE_START, zrowui_abi.INPUT_SPLIT_REASON_POINTER, st.split.last, raw.timestamp_ns, false)
+    }
+    let p = if st.split.cfg.vertical { raw.y } else { raw.x }
+    let tot_opt: Option<f32> = if st.split.has_total { .Some(st.split.total) } else { .None }
+    let b = zrowui_core_tree.split_solve_bounds(
+        st.split.cfg.min, st.split.cfg.max, st.split.cfg.sib_min, st.split.cfg.sib_max, st.split.cfg.has_sibling, tot_opt,
+    )
+    let solved = split_solve(st.split.cfg, b, st.split.start_size + st.split.sign * (p - st.split.start_ptr))
+    if solved.size == st.split.last.size && solved.collapsed == st.split.last.collapsed { return }
+    if !split_write_size(mut tree, st.split.cfg, solved.size) {
+        split_finish(mut st, zrowui_abi.INPUT_SPLIT_REASON_CANCEL, raw.timestamp_ns, false)
+        return
+    }
+    st.split.last = solved
+}
+
+pub fn split_finish(mut st: InputState, reason: u32, ts: u64, closing: bool) {
+    if !st.owns_split() { return }
+    st.split.active = false
+    if !st.split.engaged { return }
+    split_event_emit(mut st, st.split.handle, zrowui_abi.INPUT_SPLIT_PHASE_END, reason, st.split.last, ts, closing)
+}
+
+pub fn split_key(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    raw: RawInput,
+) -> bool {
+    let any_mod = zrowui_core_wire.INPUT_MOD_SHIFT | zrowui_core_wire.INPUT_MOD_CONTROL | zrowui_core_wire.INPUT_MOD_ALT | zrowui_core_wire.INPUT_MOD_META
+    if (raw.modifiers & any_mod) != 0u32 { return false }
+    let .Some(f) = st.live_index(tree, win, st.focus) else { return false }
+    let .Some(cfg) = split_config_of(tree, f) else { return false }
+    if !split_config_live(st, tree, win, cfg) { return false }
+    let kind: u8 = if key_bytes_eq(raw.key, raw.key_len, "Home") {
+        2u8
+    } else if key_bytes_eq(raw.key, raw.key_len, "End") {
+        3u8
+    } else if key_bytes_eq(raw.key, raw.key_len, if cfg.vertical { "ArrowUp" } else { "ArrowLeft" }) {
+        0u8
+    } else if key_bytes_eq(raw.key, raw.key_len, if cfg.vertical { "ArrowDown" } else { "ArrowRight" }) {
+        1u8
+    } else {
+        return false
+    }
+    mark_released(mut st, raw.keycode)
+    if st.split.active { return true }
+    let .Some(cur) = split_current_size(tree, win, cfg) else { return true }
+    let total = split_total_of(tree, win, cfg, cur)
+    let b = zrowui_core_tree.split_solve_bounds(cfg.min, cfg.max, cfg.sib_min, cfg.sib_max, cfg.has_sibling, total)
+    let collapsed = split_collapsed_at(cfg, cur)
+    cfg.threshold = 0.0f32
+    let next = if kind == 2u8 {
+        SplitSolved { size: b.lo, collapsed: false }
+    } else if kind == 3u8 {
+        if std.f32.is_finite(b.hi) {
+            SplitSolved { size: b.hi, collapsed: false }
+        } else {
+            return true
+        }
+    } else {
+        let dir = if kind == 1u8 { 1.0f32 } else { -1.0f32 }
+        let delta = dir * split_sign_of(tree, win, cfg) * cfg.step
+        if collapsed {
+            if delta > 0.0f32 {
+                SplitSolved { size: split_open_size(cfg, b), collapsed: false }
+            } else {
+                SplitSolved { size: cur, collapsed: true }
+            }
+        } else {
+            let want = cur + delta
+            if cfg.collapse_at > 0.0f32 && delta < 0.0f32 && want < std.f32.max(b.lo, cfg.collapse_at) {
+                SplitSolved { size: cfg.collapsed_size, collapsed: true }
+            } else {
+                split_solve(cfg, b, want)
+            }
+        }
+    }
+    if next.size == cur { return true }
+    if !split_write_size(mut tree, cfg, next.size) { return true }
+    split_event_emit(mut st, handle_of(tree, cfg.handle), zrowui_abi.INPUT_SPLIT_PHASE_CHANGE, zrowui_abi.INPUT_SPLIT_REASON_KEY, next, raw.timestamp_ns, false)
+    true
+}
+
+// ---- PanZoom controller (over `zrowui_core_ax.panzoom_*`) ----
+
+pub fn pan_zoom_config_of(tree: zrowui_core_tree.Tree, idx: u32) -> Option<zrowui_core_ax.PanZoomCfg> {
+    let .Some(target_w) = node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_PAN_ZOOM) else { return .None }
+    let tgen = (target_w >> 32u64).to_u32()
+    if tgen == 0u32 { return .None }
+    let target = zrowui_core_wire.Handle.new((target_w & 0xFFFF_FFFFu64).to_u32(), tgen)
+    if !tree.is_live(target) { return .None }
+    let inp = zrowui_core_ax.PanZoomPropsInput {
+        limits: node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_PAN_ZOOM_LIMITS),
+        mode: node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_PAN_ZOOM_MODE),
+        home: node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_PAN_ZOOM_HOME),
+        bounds: node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_PAN_ZOOM_BOUNDS),
+        bounds_size: node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_PAN_ZOOM_BOUNDS_SIZE),
+        fit: node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_PAN_ZOOM_FIT),
+        fit_limits: node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_PAN_ZOOM_FIT_LIMITS),
+        fit_request: node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_PAN_ZOOM_FIT_REQUEST),
+        align: node_prop_get(tree, idx, zrowui_abi.INPUT_PROP_PAN_ZOOM_ALIGN),
+    }
+    let vp = tree.layout.boxes[idx.to_u64()]
+    let ct = tree.layout.boxes[target.index.to_u64()]
+    let geo = zrowui_core_ax.PanZoomGeo { ox: vp.x, oy: vp.y, wx: 0.0f32, wy: 0.0f32, vw: vp.w, vh: vp.h, cw: ct.w, ch: ct.h }
+    .Some(zrowui_core_ax.panzoom_decode_cfg(idx, target, inp, geo))
+}
+
+fn pz_view_of(tree: zrowui_core_tree.Tree, cfg: zrowui_core_ax.PanZoomCfg) -> zrowui_core_ax.PanZoomView {
+    if !tree.is_live(cfg.target) {
+        return zrowui_core_ax.PanZoomView.identity()
+    }
+    let ps = tree.nodes[cfg.target.index.to_u64()].paint_slot
+    if ps == zrowui_core_wire.NONE_INDEX {
+        return zrowui_core_ax.PanZoomView.identity()
+    }
+    let tr = tree.paints[ps.to_u64()].style.transform
+    zrowui_core_ax.PanZoomView { scale: tr.scale[0], x: tr.translate[0], y: tr.translate[1] }
+}
+
+fn pz_geo_of(tree: zrowui_core_tree.Tree, cfg: zrowui_core_ax.PanZoomCfg) -> zrowui_core_ax.PanZoomGeo {
+    let vp = tree.layout.boxes[cfg.viewport.to_u64()]
+    let ct = tree.layout.boxes[cfg.target.index.to_u64()]
+    zrowui_core_ax.PanZoomGeo { ox: vp.x, oy: vp.y, wx: 0.0f32, wy: 0.0f32, vw: vp.w, vh: vp.h, cw: ct.w, ch: ct.h }
+}
+
+fn pz_linked_content(tree: zrowui_core_tree.Tree, vp_idx: u32, target: zrowui_core_wire.Handle) -> bool {
+    if !tree.is_live(target) { return false }
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = target.index
+    let steps: u32 = 0u32
+    while c != none && steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        if c == vp_idx { return true }
+        c = tree.nodes[c.to_u64()].parent
+        steps += 1u32
+    }
+    false
+}
+
+pub fn pan_zoom_targets_live(
+    st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+) -> bool {
+    let g = st.pan_zoom.gesture
+    gesture_target_live(st, tree, win, g.viewport)
+        && gesture_target_live(st, tree, win, g.cfg.target)
+        && pz_linked_content(tree, g.viewport.index, g.cfg.target)
+}
+
+fn pz_write_view(mut tree: zrowui_core_tree.Tree, cfg: zrowui_core_ax.PanZoomCfg, next: zrowui_core_ax.PanZoomView) -> bool {
+    if !tree.is_live(cfg.target) { return false }
+    let slot = tree.ensure_paint(cfg.target.index)
+    tree.paints[slot.to_u64()].style.transform.scale = [next.scale, next.scale]
+    tree.paints[slot.to_u64()].style.transform.translate = [next.x, next.y]
+    tree.shape_serial = tree.shape_serial + 1u64
+    tree.change_mark(cfg.target.index, false)
+    true
+}
+
+fn pz_payload(viewport: zrowui_core_wire.Handle, cfg: zrowui_core_ax.PanZoomCfg, phase: u32, reason: u32, v: zrowui_core_ax.PanZoomView, ts: u64) -> zrowui_core_wire.InputPanZoom {
+    zrowui_core_wire.InputPanZoom {
+        target_index: viewport.index,
+        target_generation: viewport.generation,
+        phase: phase,
+        reason: reason,
+        scale: v.scale,
+        x: v.x,
+        y: v.y,
+        flags: zrowui_core_ax.panzoom_flags_of(cfg, v),
+        timestamp_lo: (ts & 0xFFFF_FFFFu64).to_u32(),
+        timestamp_hi: (ts >> 32u64).to_u32(),
+    }
+}
+
+pub fn pan_zoom_begin(mut st: InputState, tree: zrowui_core_tree.Tree, cfg: zrowui_core_ax.PanZoomCfg, kind: PanZoomKind, ts: u64) {
+    if !(st.pan_zoom.gesture.kind is .None_) {
+        if !st.owns_pan_zoom() { return }
+        pan_zoom_end(mut st, tree, zrowui_abi.INPUT_PAN_ZOOM_REASON_CANCEL, ts, false)
+    }
+    let view = pz_view_of(tree, cfg)
+    st.pan_zoom.gesture_serial += 1u64
+    st.has_pan_zoom_serial = true
+    st.pan_zoom_serial = st.pan_zoom.gesture_serial
+    let g = PanZoomGesture.idle()
+    g.kind = kind
+    g.owner_root = st.root
+    g.viewport = handle_of(tree, cfg.viewport)
+    g.cfg = cfg
+    g.start_view = view
+    g.last = view
+    g.last_ns = st.now_ns
+    st.pan_zoom.gesture = g
+}
+
+pub fn pan_zoom_end(mut st: InputState, tree: zrowui_core_tree.Tree, reason: u32, ts: u64, closing: bool) {
+    if !st.owns_pan_zoom() { return }
+    let g = st.pan_zoom.gesture
+    st.pan_zoom.gesture = PanZoomGesture.idle()
+    st.has_pan_zoom_serial = false
+    if !g.announced { return }
+    st.bars_changed = true
+    let live = pz_linked_content(tree, g.viewport.index, g.cfg.target)
+    let view = if live { pz_view_of(tree, g.cfg) } else { g.last }
+    if g.has_start_seq {
+        let r = if live { reason } else { zrowui_abi.INPUT_PAN_ZOOM_REASON_CANCEL }
+        let p = pz_payload(g.viewport, g.cfg, zrowui_abi.INPUT_PAN_ZOOM_PHASE_END, r, view, ts)
+        let bytes = encode_pan_zoom_buf(p)
+        emit_gesture_end(mut st, g.start_seq, EVT_PAN_ZOOM, bytes[0u64..40u64], closing)
+    }
+}
+
+pub fn pan_zoom_step_gesture(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    next: zrowui_core_ax.PanZoomView,
+    reason: u32,
+    ts: u64,
+) {
+    if !st.owns_pan_zoom() { return }
+    if !pan_zoom_targets_live(st, tree, win) {
+        pan_zoom_end(mut st, tree, zrowui_abi.INPUT_PAN_ZOOM_REASON_CANCEL, ts, false)
+        return
+    }
+    let cfg = st.pan_zoom.gesture.cfg
+    let cur = pz_view_of(tree, cfg)
+    if cur.same(next) { return }
+    if !st.pan_zoom.gesture.announced {
+        if cfg.report {
+            let p = pz_payload(st.pan_zoom.gesture.viewport, cfg, zrowui_abi.INPUT_PAN_ZOOM_PHASE_START, reason, cur, ts)
+            let bytes = encode_pan_zoom_buf(p)
+            let .Some(seq) = emit_gesture_start(mut st, EVT_PAN_ZOOM, bytes[0u64..40u64]) else { return }
+            st.pan_zoom.gesture.has_start_seq = true
+            st.pan_zoom.gesture.start_seq = seq
+        }
+        if !pz_write_view(mut tree, cfg, next) { return }
+        st.pan_zoom.gesture.announced = true
+        st.pan_zoom.gesture.last = next
+    } else {
+        if !pz_write_view(mut tree, cfg, next) { return }
+        st.pan_zoom.gesture.last = next
+    }
+    if st.pan_zoom.gesture.has_start_seq {
+        let p = pz_payload(st.pan_zoom.gesture.viewport, cfg, zrowui_abi.INPUT_PAN_ZOOM_PHASE_CHANGE, reason, next, ts)
+        let bytes = encode_pan_zoom_buf(p)
+        let _ = emit_critical_accepted(mut st, EVT_PAN_ZOOM, bytes[0u64..40u64])
+    }
+}
+
+pub fn pan_zoom_step(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    cfg: zrowui_core_ax.PanZoomCfg,
+    next: zrowui_core_ax.PanZoomView,
+    reason: u32,
+    ts: u64,
+) {
+    if st.pan_zoom.gesture.kind is .Wheel {
+        pan_zoom_end(mut st, tree, zrowui_abi.INPUT_PAN_ZOOM_REASON_WHEEL, ts, false)
+    }
+    if !(st.pan_zoom.gesture.kind is .None_) { return }
+    let vh = handle_of(tree, cfg.viewport)
+    if !gesture_target_live(st, tree, win, vh) || !pz_linked_content(tree, cfg.viewport, cfg.target) { return }
+    if pz_view_of(tree, cfg).same(next) { return }
+    if !pz_write_view(mut tree, cfg, next) { return }
+    if cfg.report {
+        let p = pz_payload(vh, cfg, zrowui_abi.INPUT_PAN_ZOOM_PHASE_CHANGE, reason, next, ts)
+        let bytes = encode_pan_zoom_buf(p)
+        let _ = emit_critical_accepted(mut st, EVT_PAN_ZOOM, bytes[0u64..40u64])
+    }
+}
+
+pub fn pan_zoom_press(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    deepest: Option<u32>,
+    raw: RawInput,
+) -> bool {
+    let .Some(c0) = deepest else { return false }
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = c0
+    let steps: u32 = 0u32
+    while c != root.index && c != none && steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        if pan_zoom_config_of(tree, c) is .Some(cfg) {
+            return pan_zoom_start(mut st, mut tree, win, root, cfg, raw)
+        }
+        if has_flag(tree, c, .Gesture) || has_flag(tree, c, .Focusable) {
+            return false
+        }
+        c = tree.nodes[c.to_u64()].parent
+        steps += 1u32
+    }
+    false
+}
+
+pub fn pan_zoom_start(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    cfg: zrowui_core_ax.PanZoomCfg,
+    raw: RawInput,
+) -> bool {
+    let drags = cfg.has_drag && cfg.drag == raw.button
+    let resets = cfg.reset && raw.button == 0u32 && raw.click_count >= 2u32
+    if !drags && !resets { return false }
+    if !(st.pan_zoom.gesture.kind is .None_) && !st.owns_pan_zoom() { return false }
+    let vh = handle_of(tree, cfg.viewport)
+    if !gesture_target_live(st, tree, win, vh) || !pz_linked_content(tree, cfg.viewport, cfg.target) { return false }
+    let .Some(local) = local_point_with_snap(tree, win, root, cfg.viewport, raw.x, raw.y, .None) else { return false }
+    if nearest(tree, root, cfg.viewport, .Focusable) is .Some(f) {
+        set_focus(mut st, tree, win, root, .Some(f), zrowui_core_wire.FOCUS_REASON_POINTER, raw.timestamp_ns)
+    }
+    if resets {
+        let home = zrowui_core_ax.panzoom_home_view(cfg, pz_geo_of(tree, cfg))
+        pan_zoom_step(mut st, mut tree, win, cfg, home, zrowui_abi.INPUT_PAN_ZOOM_REASON_RESET, raw.timestamp_ns)
+        return true
+    }
+    pan_zoom_begin(mut st, tree, cfg, .Drag, raw.timestamp_ns)
+    st.pan_zoom.gesture.start_local = local
+    true
+}
+
+pub fn pan_zoom_move(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    raw: RawInput,
+) {
+    if !pan_zoom_targets_live(st, tree, win) {
+        pan_zoom_end(mut st, tree, zrowui_abi.INPUT_PAN_ZOOM_REASON_CANCEL, raw.timestamp_ns, false)
+        return
+    }
+    let cfg = st.pan_zoom.gesture.cfg
+    let .Some(local) = local_point_with_snap(tree, win, root, cfg.viewport, raw.x, raw.y, .None) else { return }
+    let anchor = st.pan_zoom.gesture.start_view
+    anchor.scale = pz_view_of(tree, cfg).scale
+    let next = zrowui_core_ax.panzoom_pan_by(
+        cfg, pz_geo_of(tree, cfg), anchor,
+        local[0] - st.pan_zoom.gesture.start_local[0],
+        local[1] - st.pan_zoom.gesture.start_local[1],
+    )
+    pan_zoom_step_gesture(mut st, mut tree, win, next, zrowui_abi.INPUT_PAN_ZOOM_REASON_POINTER, raw.timestamp_ns)
+}
+
+pub fn pan_zoom_key(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    raw: RawInput,
+) -> bool {
+    let non_shift = zrowui_core_wire.INPUT_MOD_CONTROL | zrowui_core_wire.INPUT_MOD_ALT | zrowui_core_wire.INPUT_MOD_META
+    if (raw.modifiers & non_shift) != 0u32 { return false }
+    let .Some(f) = st.live_index(tree, win, st.focus) else { return false }
+    let .Some(cfg) = pan_zoom_config_of(tree, f) else { return false }
+    if !cfg.keys { return false }
+    let kind: u8 = if key_bytes_eq(raw.key, raw.key_len, "+") || key_bytes_eq(raw.key, raw.key_len, "=") {
+        1u8
+    } else if key_bytes_eq(raw.key, raw.key_len, "-") || key_bytes_eq(raw.key, raw.key_len, "_") {
+        2u8
+    } else if key_bytes_eq(raw.key, raw.key_len, "0") {
+        3u8
+    } else {
+        return false
+    }
+    let _ = root
+    mark_released(mut st, raw.keycode)
+    let cur = pz_view_of(tree, cfg)
+    let geo = pz_geo_of(tree, cfg)
+    let kf = zrowui_core_ax.panzoom_key_factor()
+    let next = if kind == 1u8 {
+        zrowui_core_ax.panzoom_zoom_at(cfg, geo, cur, geo.vw * 0.5f32, geo.vh * 0.5f32, kf)
+    } else if kind == 2u8 {
+        zrowui_core_ax.panzoom_zoom_at(cfg, geo, cur, geo.vw * 0.5f32, geo.vh * 0.5f32, 1.0f32 / kf)
+    } else {
+        zrowui_core_ax.panzoom_home_view(cfg, geo)
+    }
+    pan_zoom_step(mut st, mut tree, win, cfg, next, zrowui_abi.INPUT_PAN_ZOOM_REASON_KEY, raw.timestamp_ns)
+    true
+}
+
+pub fn pan_zoom_wheel(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    cfg: zrowui_core_ax.PanZoomCfg,
+    local: [f32; 2],
+    dx: f32,
+    dy: f32,
+    mods: u32,
+    phase: u32,
+    momentum: u32,
+) {
+    let ts = st.now_ns
+    let vh = handle_of(tree, cfg.viewport)
+    if phase == 1u32 { return }
+    let legacy = phase == 0u32 && momentum == 0u32
+    let running = st.owns_pan_zoom() && (st.pan_zoom.gesture.kind is .Wheel) && st.pan_zoom.gesture.viewport == vh
+    if running && !pan_zoom_targets_live(st, tree, win) {
+        pan_zoom_end(mut st, tree, zrowui_abi.INPUT_PAN_ZOOM_REASON_CANCEL, ts, false)
+        return
+    }
+    if !gesture_target_live(st, tree, win, vh) || !pz_linked_content(tree, cfg.viewport, cfg.target) { return }
+    if running && phase == 2u32 {
+        pan_zoom_end(mut st, tree, zrowui_abi.INPUT_PAN_ZOOM_REASON_WHEEL, ts, false)
+        running = false
+    }
+    let moves = dx != 0.0f32 || dy != 0.0f32
+    let zoom_now = match cfg.wheel {
+        .Gated => (mods & cfg.gate) != 0u32,
+        .Zoom => true,
+        .Pan | .Off => false,
+    }
+    if !running {
+        if !(st.pan_zoom.gesture.kind is .None_) || !moves { return }
+        pan_zoom_begin(mut st, tree, cfg, .Wheel, ts)
+        st.pan_zoom.gesture.zoom = zoom_now
+    } else if legacy {
+        st.pan_zoom.gesture.zoom = zoom_now
+    }
+    st.pan_zoom.gesture.last_ns = ts
+    if moves {
+        let cur = pz_view_of(tree, cfg)
+        let geo = pz_geo_of(tree, cfg)
+        let next = if st.pan_zoom.gesture.zoom {
+            zrowui_core_ax.panzoom_zoom_at(cfg, geo, cur, local[0], local[1], zrowui_core_ax.panzoom_wheel_factor(dy, cfg.zoom_inverted))
+        } else {
+            zrowui_core_ax.panzoom_pan_by(cfg, geo, cur, dx, dy)
+        }
+        pan_zoom_step_gesture(mut st, mut tree, win, next, zrowui_abi.INPUT_PAN_ZOOM_REASON_WHEEL, ts)
+    }
+    if momentum == 5u32 || momentum == 6u32 || phase == 6u32 {
+        let r = if phase == 6u32 || momentum == 6u32 { zrowui_abi.INPUT_PAN_ZOOM_REASON_CANCEL } else { zrowui_abi.INPUT_PAN_ZOOM_REASON_WHEEL }
+        pan_zoom_end(mut st, tree, r, ts, false)
+    }
+}
+
+pub fn pan_zoom_magnify(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    cfg: zrowui_core_ax.PanZoomCfg,
+    local: [f32; 2],
+    magnification: f32,
+    phase: u32,
+    ts: u64,
+) {
+    let vh = handle_of(tree, cfg.viewport)
+    let running = st.owns_pan_zoom() && (st.pan_zoom.gesture.kind is .Magnify) && st.pan_zoom.gesture.viewport == vh
+    if running && !pan_zoom_targets_live(st, tree, win) {
+        pan_zoom_end(mut st, tree, zrowui_abi.INPUT_PAN_ZOOM_REASON_CANCEL, ts, false)
+        return
+    }
+    if !gesture_target_live(st, tree, win, vh) || !pz_linked_content(tree, cfg.viewport, cfg.target) { return }
+    let cur = pz_view_of(tree, cfg)
+    let geo = pz_geo_of(tree, cfg)
+    let next = zrowui_core_ax.panzoom_zoom_at(cfg, geo, cur, local[0], local[1], zrowui_core_ax.panzoom_magnify_factor(magnification))
+    if phase == 0u32 || phase == 1u32 || phase == 4u32 {
+        pan_zoom_step(mut st, mut tree, win, cfg, next, zrowui_abi.INPUT_PAN_ZOOM_REASON_MAGNIFY, ts)
+        return
+    }
+    if phase == 5u32 || phase == 6u32 {
+        if running {
+            if phase == 5u32 {
+                pan_zoom_step_gesture(mut st, mut tree, win, next, zrowui_abi.INPUT_PAN_ZOOM_REASON_MAGNIFY, ts)
+            }
+            let r = if phase == 6u32 { zrowui_abi.INPUT_PAN_ZOOM_REASON_CANCEL } else { zrowui_abi.INPUT_PAN_ZOOM_REASON_MAGNIFY }
+            pan_zoom_end(mut st, tree, r, ts, false)
+        }
+        return
+    }
+    if !running {
+        if !(st.pan_zoom.gesture.kind is .None_) { return }
+        pan_zoom_begin(mut st, tree, cfg, .Magnify, ts)
+    }
+    pan_zoom_step_gesture(mut st, mut tree, win, next, zrowui_abi.INPUT_PAN_ZOOM_REASON_MAGNIFY, ts)
+}
+
+pub fn pan_zoom_report(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+) -> bool {
+    let owed = false
+    if st.owns_pan_zoom() && !pan_zoom_targets_live(st, tree, win) {
+        pan_zoom_end(mut st, tree, zrowui_abi.INPUT_PAN_ZOOM_REASON_CANCEL, st.now_ns, false)
+    }
+    if st.owns_pan_zoom() && (st.pan_zoom.gesture.kind is .Wheel) {
+        let idle_ns = zrowui_abi.INPUT_PAN_ZOOM_IDLE_MS.to_u64() * 1_000_000u64
+        if st.now_ns >= st.pan_zoom.gesture.last_ns && st.now_ns - st.pan_zoom.gesture.last_ns >= idle_ns {
+            pan_zoom_end(mut st, tree, zrowui_abi.INPUT_PAN_ZOOM_REASON_WHEEL, st.now_ns, false)
+        } else {
+            owed = true
+        }
+    }
+    owed
+}

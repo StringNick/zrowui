@@ -1,0 +1,283 @@
+// Retained paint columns per window (`render/frame_cols.zig`).
+// Keeps pre-order, subtree ends, depths, resolved hot flags, extents, live motion nodes,
+// and culled-child prefix/suffix indexes.
+namespace zrowui_render
+
+pub const COLS_NONE: u32 = zrowui_core_wire.NONE_INDEX
+pub const KID_INDEX_MIN: u64 = 16u64
+
+@derive(Copy, Show)
+pub struct HotNode {
+    pub valid: bool = false
+    pub live: bool = false
+    pub was_moving: bool = false
+    pub static_transform: bool = false
+    pub owner_like: bool = false
+    pub tick: u32 = 0u32
+}
+
+@derive(Copy, Show)
+pub struct KidEntry {
+    pub child: u32
+    pub far: [f32; 2]
+    pub near: [f32; 2]
+    pub pm: [f32; 2]
+    pub sm: [f32; 2]
+    pub exc: bool
+    pub next_exc: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct KidSlot {
+    pub start: u32
+    pub len: u32
+    pub pins: [u32; 5]
+    pub first_exc: u32
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct ColsStats {
+    pub hot_resolves: u64 = 0u64
+    pub order_rebuilds: u64 = 0u64
+    pub kid_builds: u64 = 0u64
+    pub kid_updates: u64 = 0u64
+}
+
+pub struct FrameCols {
+    pub root: u32
+    pub root_generation: u32
+    pub complete: bool
+    pub has_serial: bool
+    pub serial: u64
+    pub shape: u64
+    pub nodes_len: u64
+    pub default_font_size: f32
+    pub order: Vec<u32>
+    pub end: Vec<u32>
+    pub depth: Vec<u16>
+    pub pos: Vec<u32>
+    pub hot: Vec<HotNode>
+    pub ext: Vec<[f32; 4]>
+    pub live: Vec<u32>
+    pub tick: u32
+    pub ext_all: bool
+    pub stage_all: bool
+    pub kid_slots: Vec<KidSlot>
+    pub kid_of: Vec<u32>
+    pub kid_at: Vec<u32>
+    pub kids: Vec<KidEntry>
+    pub layout_runs: u64
+    pub scale: f32
+    pub animated: bool
+    pub effects_zero: bool
+    pub stats: ColsStats
+}
+
+pub fn FrameCols.new() -> FrameCols {
+    FrameCols {
+        root: COLS_NONE,
+        root_generation: 0u32,
+        complete: false,
+        has_serial: false,
+        serial: 0u64,
+        shape: 0u64,
+        nodes_len: 0u64,
+        default_font_size: 0.0f32,
+        order: [],
+        end: [],
+        depth: [],
+        pos: [],
+        hot: [],
+        ext: [],
+        live: [],
+        tick: 0u32,
+        ext_all: true,
+        stage_all: true,
+        kid_slots: [],
+        kid_of: [],
+        kid_at: [],
+        kids: [],
+        layout_runs: 0u64,
+        scale: 0.0f32,
+        animated: false,
+        effects_zero: false,
+        stats: ColsStats.default(),
+    }
+}
+
+pub fn FrameCols.stale(c: FrameCols, ctx: zrowui_core_tree.Context, root: zrowui_core_wire.Handle) -> bool {
+    let .Some(stamp) = ctx.tree.structural_stamp() else {
+        return true
+    }
+    !c.complete
+        || c.root != root.index
+        || c.root_generation != root.generation
+        || !c.has_serial
+        || c.serial != stamp
+        || c.shape != ctx.tree.shape_serial
+        || c.nodes_len != ctx.tree.nodes.len()
+        || c.default_font_size != ctx.tree.default_font_size
+}
+
+pub fn FrameCols.pos_of(c: FrameCols, slot: u32) -> Option<u32> {
+    if slot.to_u64() >= c.pos.len() {
+        return .None
+    }
+    let p = c.pos[slot.to_u64()]
+    if p == COLS_NONE { .None } else { .Some(p) }
+}
+
+pub fn FrameCols.mark_ext_all(mut c: FrameCols) {
+    c.ext_all = true
+}
+
+pub fn FrameCols.reset_stage(mut c: FrameCols) {
+    c.stage_all = false
+}
+
+fn FrameCols.rebuild_order(mut c: FrameCols, ctx: zrowui_core_tree.Context, root: u32) fails { VisualError } {
+    let n_len = ctx.tree.nodes.len()
+    c.order.clear()
+    c.end.clear()
+    c.depth.clear()
+    c.pos.clear()
+    for _i in 0u64..n_len {
+        c.pos.push(COLS_NONE)
+    }
+
+    // Iterative explicit stack for pre-order + end index recording.
+    let stack_node: Vec<u32> = [root]
+    let stack_parent: Vec<u32> = [COLS_NONE]
+    let stack_depth: Vec<u16> = [1u16]
+    let stack_at: Vec<u32> = [0u32]
+    let stack_enter: Vec<bool> = [true]
+    let kids_tmp: Vec<u32> = []
+    let ident_tr = zrowui_core_anim.TransformValues.default()
+
+    while !stack_node.is_empty() {
+        let node = stack_node.pop() catch { NotFound => break }
+        let parent = stack_parent.pop() catch { NotFound => COLS_NONE }
+        let d = stack_depth.pop() catch { NotFound => 1u16 }
+        let at_saved = stack_at.pop() catch { NotFound => 0u32 }
+        let enter = stack_enter.pop() catch { NotFound => true }
+        if !enter {
+            c.end[at_saved.to_u64()] = c.order.len().to_u32()
+            continue
+        }
+        if d.to_u32() > zrowui_core_tree.MAX_LAYOUT_DEPTH {
+            fail .Limit
+        }
+        let at = c.order.len().to_u32()
+        c.pos[node.to_u64()] = at
+        c.order.push(node)
+        c.end.push(0u32)
+        c.depth.push(d)
+        // Push exit marker.
+        stack_node.push(node)
+        stack_parent.push(parent)
+        stack_depth.push(d)
+        stack_at.push(at)
+        stack_enter.push(false)
+
+        collect_children_paint_order(ctx, node, mut kids_tmp)
+        let k = kids_tmp.len()
+        while k > 0u64 {
+            k -= 1u64
+            let child = kids_tmp[k]
+            stack_node.push(child)
+            stack_parent.push(node)
+            stack_depth.push(d + 1u16)
+            stack_at.push(0u32)
+            stack_enter.push(true)
+        }
+    }
+    let _unused_t = ident_tr
+    c.stats.order_rebuilds += 1u64
+}
+
+fn FrameCols.resolve_hot(mut c: FrameCols, ctx: zrowui_core_tree.Context, idx: u32) {
+    let n = ctx.tree.nodes[idx.to_u64()]
+    let live = false
+    let static_tr = false
+    let owner_like = false
+    if n.paint_slot != COLS_NONE {
+        let psi = n.paint_slot.to_u64()
+        live = ctx.tree.paints[psi].style.has_transition() || ctx.tree.paints[psi].style.loops != 0u32 || ctx.tree.paints[psi].style.value_overlay != 0u32 || n.gfx.has(.Departing)
+        static_tr = !zrowui_core_anim.transform_values_same(ctx.tree.paints[psi].style.transform, zrowui_core_anim.TransformValues.default())
+        owner_like = effect_owner_node(ctx.tree.paints[psi])
+    } else {
+        live = n.gfx.has(.Departing)
+    }
+    if owner_like {
+        c.effects_zero = false
+    }
+    let was_live = c.hot[idx.to_u64()].live
+    c.hot[idx.to_u64()] = HotNode {
+        valid: true,
+        live: live,
+        was_moving: live,
+        static_transform: static_tr,
+        owner_like: owner_like,
+        tick: c.tick,
+    }
+    if live && !was_live {
+        c.live.push(idx)
+    }
+    c.stats.hot_resolves += 1u64
+}
+
+pub fn FrameCols.sync(
+    mut c: FrameCols,
+    ctx: zrowui_core_tree.Context,
+    root: zrowui_core_wire.Handle,
+    scale: f32,
+    animated: bool,
+) fails { VisualError } {
+    c.tick += 1u32
+    let n_len = ctx.tree.nodes.len()
+    let rebuilt = c.stale(ctx, root)
+    if rebuilt {
+        c.complete = false
+        c.root = root.index
+        c.root_generation = root.generation
+        c.effects_zero = true
+        c.live.clear()
+        c.hot.clear()
+        c.ext.clear()
+        c.kid_slots.clear()
+        c.kid_of.clear()
+        c.kid_at.clear()
+        c.kids.clear()
+        for _i in 0u64..n_len {
+            c.hot.push(HotNode { valid: false, live: false, was_moving: false, static_transform: false, owner_like: false, tick: 0u32 })
+            c.ext.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+            c.kid_of.push(COLS_NONE)
+            c.kid_at.push(0u32)
+        }
+        c.rebuild_order(ctx, root.index)?
+        for oi in 0u64..c.order.len() {
+            c.resolve_hot(ctx, c.order[oi])
+        }
+        c.ext_all = true
+        c.stage_all = true
+        if ctx.tree.structural_stamp() is .Some(st) {
+            c.has_serial = true
+            c.serial = st
+        } else {
+            c.has_serial = false
+        }
+        c.shape = ctx.tree.shape_serial
+        c.nodes_len = n_len
+        c.default_font_size = ctx.tree.default_font_size
+        c.scale = scale
+        c.animated = animated
+        c.layout_runs = ctx.tree.layout_stats.runs
+        c.complete = true
+    } else if c.scale != scale || c.animated != animated || c.layout_runs != ctx.tree.layout_stats.runs {
+        c.scale = scale
+        c.animated = animated
+        c.layout_runs = ctx.tree.layout_stats.runs
+        c.ext_all = true
+        c.stage_all = true
+    }
+}

@@ -1,0 +1,441 @@
+// Pending clipboard read requests (OSC 52 "?" & OSC 5522) answered by the host application.
+// Pure Blood replacement for Ghostty's synchronous refusal-interception hack in clipboard_read.zig.
+namespace zrowui_terminal
+
+const KITTY_READ_CHUNK: u64 = 4096u64
+const OSC52_HEAD: str = "\x1b]52;"
+const KITTY_HEAD: str = "\x1b]5522;type=read:status="
+const MAX_OSC52_SELECTOR_BYTES: u64 = 8u64
+
+/// Strict OSC 52 selector validator: empty or <= 8 bytes in `[cps01234567]`.
+pub fn is_valid_osc52_selector_bytes(bytes: [u8]) -> bool {
+    if bytes.len() > MAX_OSC52_SELECTOR_BYTES {
+        return false
+    }
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let ok = b == 0x63u8 || b == 0x70u8 || b == 0x73u8 || (b >= 0x30u8 && b <= 0x37u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_valid_osc52_selector(selector: str) -> bool {
+    if selector.len() > MAX_OSC52_SELECTOR_BYTES {
+        return false
+    }
+    for i in 0u64..selector.len() {
+        let b = selector.byte(i)
+        let ok = b == 0x63u8 || b == 0x70u8 || b == 0x73u8 || (b >= 0x30u8 && b <= 0x37u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Strict Kitty OSC 5522 id validator: <= CLIPBOARD_ID_BYTES bytes in `[A-Za-z0-9_+.-]`.
+pub fn is_valid_kitty_id(kitty_id: str) -> bool {
+    if kitty_id.len() > CLIPBOARD_ID_BYTES {
+        return false
+    }
+    for i in 0u64..kitty_id.len() {
+        let b = kitty_id.byte(i)
+        let ok = (b >= 0x41u8 && b <= 0x5au8)
+            || (b >= 0x61u8 && b <= 0x7au8)
+            || (b >= 0x30u8 && b <= 0x39u8)
+            || b == 0x5fu8
+            || b == 0x2bu8
+            || b == 0x2eu8
+            || b == 0x2du8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Only BEL (`\x07`) and 7-bit ST (`\x1b\\`) are valid OSC terminators for PTY replies.
+pub fn is_valid_osc_terminator(terminator: str) -> bool {
+    terminator == "\x07" || terminator == "\x1b\\"
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ClipReadKind {
+    Osc52,
+    Osc5522,
+}
+
+pub fn ClipReadKind.to_u32(k: ClipReadKind) -> u32 {
+    match k {
+        .Osc52 => 0u32,
+        .Osc5522 => 1u32,
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ClipSlotState {
+    Free,
+    Pending,
+}
+
+pub struct ClipReadSlot {
+    pub state: ClipSlotState
+    pub request_id: u32
+    pub kind: ClipReadKind
+    pub list: bool
+    pub primary: bool
+    pub want_text: bool
+    pub mimes: Vec<str>
+    pub prefix: str
+    pub terminator: str
+    pub refusal: Vec<u8>
+    pub kitty_id: str
+    pub deadline_ns: u64
+}
+
+pub fn ClipReadSlot.empty() -> ClipReadSlot {
+    ClipReadSlot {
+        state: .Free,
+        request_id: 0u32,
+        kind: .Osc52,
+        list: false,
+        primary: false,
+        want_text: false,
+        mimes: [],
+        prefix: "",
+        terminator: "\x07",
+        refusal: [],
+        kitty_id: "",
+        deadline_ns: 0u64,
+    }
+}
+
+pub fn ClipReadSlot.serves_text(s: ClipReadSlot, text: [u8]) -> bool {
+    text.len() > 0u64 && (s.want_text || s.list)
+}
+
+fn push_str_bytes(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s)
+    for i in 0u64..b.len() {
+        out.push(b[i])
+    }
+}
+
+fn push_slice_bytes(mut out: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+}
+
+fn push_base64_bytes(mut out: Vec<u8>, src: [u8]) {
+    if src.len() == 0u64 {
+        return
+    }
+    let encoded_len = std.enc.base64_encoded_len(src.len(), .Standard)
+    let tmp: Vec<u8> = Vec.with_capacity(encoded_len)
+    for _ in 0u64..encoded_len {
+        tmp.push(0u8)
+    }
+    let written = std.enc.base64_encode_into(src, .Standard, mut tmp.slice_mut(0u64, encoded_len))
+    for i in 0u64..written {
+        out.push(tmp[i])
+    }
+}
+
+fn push_kitty_packet_head(mut out: Vec<u8>, status: str, primary: bool, include_loc: bool, kitty_id: str) {
+    push_str_bytes(mut out, KITTY_HEAD)
+    push_str_bytes(mut out, status)
+    if include_loc && primary {
+        push_str_bytes(mut out, ":loc=primary")
+    }
+    if kitty_id.len() > 0u64 {
+        push_str_bytes(mut out, ":id=")
+        push_str_bytes(mut out, kitty_id)
+    }
+}
+
+pub fn ClipReadSlot.encode_answer(s: ClipReadSlot, text: [u8], serve: bool) -> Vec<u8> {
+    if !serve {
+        let out: Vec<u8> = Vec.with_capacity(s.refusal.len())
+        push_slice_bytes(mut out, s.refusal.view_of())
+        return out
+    }
+    let out: Vec<u8> = []
+    match s.kind {
+        .Osc52 => {
+            push_str_bytes(mut out, s.prefix)
+            push_base64_bytes(mut out, text)
+            push_str_bytes(mut out, s.terminator)
+        }
+        .Osc5522 => {
+            push_kitty_packet_head(mut out, "OK", s.primary, true, s.kitty_id)
+            push_str_bytes(mut out, s.terminator)
+            if s.list {
+                push_kitty_packet_head(mut out, "DATA", s.primary, false, s.kitty_id)
+                push_str_bytes(mut out, ":mime=")
+                push_base64_bytes(mut out, std.bytes.of_str(".").view_of())
+                push_str_bytes(mut out, ";")
+                push_base64_bytes(mut out, std.bytes.of_str("text/plain\n").view_of())
+                push_str_bytes(mut out, s.terminator)
+            }
+            if s.want_text {
+                let at: u64 = 0u64
+                while at < text.len() {
+                    let rem = text.len() - at
+                    let take = if rem < KITTY_READ_CHUNK { rem } else { KITTY_READ_CHUNK }
+                    push_kitty_packet_head(mut out, "DATA", s.primary, false, s.kitty_id)
+                    push_str_bytes(mut out, ":mime=")
+                    push_base64_bytes(mut out, std.bytes.of_str("text/plain").view_of())
+                    push_str_bytes(mut out, ";")
+                    push_base64_bytes(mut out, text[at..at + take])
+                    push_str_bytes(mut out, s.terminator)
+                    at += take
+                }
+            }
+            push_kitty_packet_head(mut out, "DONE", s.primary, false, s.kitty_id)
+            push_str_bytes(mut out, s.terminator)
+        }
+    }
+    out
+}
+
+pub fn make_osc52_refusal(selector: str, terminator: str) -> Vec<u8> {
+    if !is_valid_osc52_selector(selector) || !is_valid_osc_terminator(terminator) {
+        return []
+    }
+    let out: Vec<u8> = []
+    push_str_bytes(mut out, OSC52_HEAD)
+    push_str_bytes(mut out, selector)
+    push_str_bytes(mut out, ";")
+    push_str_bytes(mut out, terminator)
+    out
+}
+
+pub fn make_kitty_refusal(kitty_id: str, terminator: str) -> Vec<u8> {
+    if !is_valid_kitty_id(kitty_id) || !is_valid_osc_terminator(terminator) {
+        return []
+    }
+    let out: Vec<u8> = []
+    push_kitty_packet_head(mut out, "EPERM", false, false, kitty_id)
+    push_str_bytes(mut out, terminator)
+    out
+}
+
+pub struct ClipReadTable {
+    pub slots: Vec<ClipReadSlot>
+    pub next_request: u32
+}
+
+pub fn ClipReadTable.new() -> ClipReadTable {
+    let slots: Vec<ClipReadSlot> = Vec.with_capacity(MAX_CLIPBOARD_REQUESTS)
+    for _ in 0u64..MAX_CLIPBOARD_REQUESTS {
+        slots.push(ClipReadSlot.empty())
+    }
+    ClipReadTable {
+        slots: move slots,
+        next_request: 1u32,
+    }
+}
+
+pub fn ClipReadTable.pending_count(t: ClipReadTable) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..t.slots.len() {
+        if t.slots[i].state == .Pending {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn ClipReadTable.alloc_id(mut t: ClipReadTable) -> u32 {
+    let id = t.next_request
+    t.next_request = if id == std.u32.MAX { 1u32 } else { id + 1u32 }
+    id
+}
+
+fn ClipReadTable.free_slot(t: ClipReadTable) -> Option<u64> {
+    for i in 0u64..t.slots.len() {
+        if t.slots[i].state == .Free {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn announce_clip_request(mut ring: EventRing, slot: ClipReadSlot) -> bool {
+    let payload: Vec<u8> = Vec.with_capacity(SZ_CLIPBOARD_REQUEST + 64u64)
+    for _ in 0u64..SZ_CLIPBOARD_REQUEST {
+        payload.push(0u8)
+    }
+    let flags: u32 = 0u32
+    if slot.list { flags = flags | CLIP_REQ_FLAG_LIST }
+    if slot.primary { flags = flags | CLIP_REQ_FLAG_PRIMARY }
+    zrowui_ext.write_u32_le(mut payload.slice_mut(0u64, SZ_CLIPBOARD_REQUEST), 0u64, slot.request_id)
+    zrowui_ext.write_u32_le(mut payload.slice_mut(0u64, SZ_CLIPBOARD_REQUEST), 4u64, ClipReadKind.to_u32(slot.kind))
+    zrowui_ext.write_u32_le(mut payload.slice_mut(0u64, SZ_CLIPBOARD_REQUEST), 8u64, flags)
+    zrowui_ext.write_u32_le(mut payload.slice_mut(0u64, SZ_CLIPBOARD_REQUEST), 12u64, slot.mimes.len().to_u32())
+    for i in 0u64..slot.mimes.len() {
+        let mb = std.bytes.of_str(slot.mimes[i])
+        let len_buf = [0u8; 4]
+        zrowui_ext.write_u32_le(mut len_buf, 0u64, mb.len().to_u32())
+        for j in 0u64..4u64 {
+            payload.push(len_buf[j])
+        }
+        push_slice_bytes(mut payload, mb.view_of())
+    }
+    ring.push_bytes(.ClipboardRequest, 0u32, payload.view_of())
+}
+
+/// Registers an OSC 52 read request directly and announces it to `ring`.
+/// Returns `.Some(id)` when queued, `.None` if the table is full or announcement failed.
+pub fn ClipReadTable.enqueue_osc52(
+    mut t: ClipReadTable,
+    mut ring: EventRing,
+    selector: str,
+    primary: bool,
+    terminator: str,
+) -> Option<u32> {
+    if !is_valid_osc52_selector(selector) || !is_valid_osc_terminator(terminator) {
+        return .None
+    }
+    let .Some(idx) = t.free_slot() else {
+        return .None
+    }
+    let refusal = make_osc52_refusal(selector, terminator)
+    if refusal.len() == 0u64 || refusal.len() > CLIPBOARD_REFUSAL_BYTES {
+        return .None
+    }
+    let id = t.alloc_id()
+    let prefix = ""
+    prefix.push(OSC52_HEAD)
+    prefix.push(selector)
+    prefix.push(";")
+    let mimes: Vec<str> = []
+    mimes.push("text/plain")
+    let slot = ClipReadSlot {
+        state: .Pending,
+        request_id: id,
+        kind: .Osc52,
+        list: false,
+        primary: primary,
+        want_text: true,
+        mimes: move mimes,
+        prefix: prefix,
+        terminator: terminator.clone(),
+        refusal: move refusal,
+        kitty_id: "",
+        deadline_ns: 0u64,
+    }
+    if !announce_clip_request(mut ring, slot) {
+        return .None
+    }
+    t.slots[idx] = move slot
+    .Some(id)
+}
+
+/// Registers an OSC 5522 Kitty clipboard read request directly and announces it to `ring`.
+pub fn ClipReadTable.enqueue_kitty(
+    mut t: ClipReadTable,
+    mut ring: EventRing,
+    list: bool,
+    primary: bool,
+    kitty_id: str,
+    req_mimes: [str],
+    terminator: str,
+) -> Option<u32> {
+    if !is_valid_kitty_id(kitty_id) || !is_valid_osc_terminator(terminator) {
+        return .None
+    }
+    let .Some(idx) = t.free_slot() else {
+        return .None
+    }
+    let refusal = make_kitty_refusal(kitty_id, terminator)
+    if refusal.len() == 0u64 || refusal.len() > CLIPBOARD_REFUSAL_BYTES {
+        return .None
+    }
+    let id = t.alloc_id()
+    let want_text = false
+    let kept: Vec<str> = []
+    for i in 0u64..req_mimes.len() {
+        let m = req_mimes[i]
+        if m == "text/plain" {
+            want_text = true
+        }
+        if kept.len() < CLIPBOARD_REQUEST_MIMES && m.len() <= CLIPBOARD_REQUEST_MIME_BYTES {
+            kept.push(m.clone())
+        }
+    }
+    let slot = ClipReadSlot {
+        state: .Pending,
+        request_id: id,
+        kind: .Osc5522,
+        list: list,
+        primary: primary,
+        want_text: want_text,
+        mimes: move kept,
+        prefix: "",
+        terminator: terminator.clone(),
+        refusal: move refusal,
+        kitty_id: kitty_id.clone(),
+        deadline_ns: 0u64,
+    }
+    if !announce_clip_request(mut ring, slot) {
+        return .None
+    }
+    t.slots[idx] = move slot
+    .Some(id)
+}
+
+pub fn ClipReadTable.find_index(t: ClipReadTable, request_id: u32) -> Option<u64> {
+    for i in 0u64..t.slots.len() {
+        if t.slots[i].state == .Pending && t.slots[i].request_id == request_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ClipReadTable.release_index(mut t: ClipReadTable, idx: u64) {
+    t.slots[idx] = ClipReadSlot.empty()
+}
+
+pub fn ClipReadTable.release_all(mut t: ClipReadTable) {
+    for i in 0u64..t.slots.len() {
+        t.slots[i] = ClipReadSlot.empty()
+    }
+}
+
+/// Stamps deadlines on newly seen pending reads and returns the index of the first expired read.
+pub fn ClipReadTable.next_due(mut t: ClipReadTable, now_ns: u64, timeout_ns: u64) -> Option<u64> {
+    for i in 0u64..t.slots.len() {
+        if t.slots[i].state != .Pending {
+            continue
+        }
+        if t.slots[i].deadline_ns == 0u64 {
+            let max_rem = std.u64.MAX - now_ns
+            let deadline = if timeout_ns > max_rem { std.u64.MAX } else { now_ns + timeout_ns }
+            let cur = std.mem.replace(mut t.slots[i], ClipReadSlot.empty())
+            t.slots[i] = ClipReadSlot { deadline_ns: deadline, ..cur }
+        }
+        if now_ns >= t.slots[i].deadline_ns {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Collects and clears all pending refusal packets (called on shutdown / close before closing PTY).
+pub fn ClipReadTable.drain_refusals(mut t: ClipReadTable) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for i in 0u64..t.slots.len() {
+        if t.slots[i].state != .Pending {
+            continue
+        }
+        let slot = std.mem.replace(mut t.slots[i], ClipReadSlot.empty())
+        out.push(move slot.refusal)
+    }
+    out
+}

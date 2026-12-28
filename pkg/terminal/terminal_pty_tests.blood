@@ -1,0 +1,320 @@
+namespace zrowui_terminal
+
+fn push_len_str(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s)
+    let lb = [0u8; 4]
+    zrowui_ext.write_u32_le(mut lb, 0u64, b.len().to_u32())
+    for i in 0u64..4u64 { out.push(lb[i]) }
+    for i in 0u64..b.len() { out.push(b[i]) }
+}
+
+fn push_u32_le_vec(mut out: Vec<u8>, v: u32) {
+    let lb = [0u8; 4]
+    zrowui_ext.write_u32_le(mut lb, 0u64, v)
+    for i in 0u64..4u64 { out.push(lb[i]) }
+}
+
+fn build_create_pty_req(cols: u32, rows: u32, cmd: str, args: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u32_le_vec(mut out, PROTOCOL_VERSION)
+    push_u32_le_vec(mut out, CMD_CREATE_PTY)
+    push_u32_le_vec(mut out, cols)
+    push_u32_le_vec(mut out, rows)
+    push_u32_le_vec(mut out, 8u32)
+    push_u32_le_vec(mut out, 16u32)
+    push_u32_le_vec(mut out, 65536u32)
+    push_u32_le_vec(mut out, 0u32) // reserved
+    push_len_str(mut out, cmd)
+    push_u32_le_vec(mut out, args.len().to_u32())
+    for i in 0u64..args.len() {
+        push_len_str(mut out, args[i])
+    }
+    push_len_str(mut out, "") // cwd
+    push_u32_le_vec(mut out, 0u32) // env count
+    out
+}
+
+fn build_write_req(id: u32, gen: u32, text: str) -> Vec<u8> {
+    let b = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    push_u32_le_vec(mut out, PROTOCOL_VERSION)
+    push_u32_le_vec(mut out, CMD_WRITE)
+    push_u32_le_vec(mut out, id)
+    push_u32_le_vec(mut out, gen)
+    push_u32_le_vec(mut out, b.len().to_u32())
+    push_u32_le_vec(mut out, 0u32)
+    for i in 0u64..b.len() { out.push(b[i]) }
+    out
+}
+
+test "outbound queue: reserve protects keys/replies, partial respects reserve, wrap-around works" {
+    let q = OutboundQueue.new()
+    let big: Vec<u8> = Vec.with_capacity(OUTBOUND_BYTES - OUTBOUND_RESERVE_BYTES)
+    for _ in 0u64..(OUTBOUND_BYTES - OUTBOUND_RESERVE_BYTES) {
+        big.push(0x41u8)
+    }
+    // User write filling up to reserve boundary succeeds.
+    q.push(big.view_of())?
+    assert(!q.accepts(1u64))
+    let refused = match (try q.push(std.bytes.of_str("x").view_of())) { .Err(e) => match e { .Busy => true, _ => false }, .Ok(_) => false }
+    assert(refused)
+    // Reserve still admits keys and replies.
+    q.push_key(std.bytes.of_str("\x03").view_of())?
+    q.push_reply(std.bytes.of_str("\x1b[?62c").view_of())
+    assert(q.push_partial(std.bytes.of_str("paste").view_of()) == 0u64)
+
+    // Consume front & verify wrap-around.
+    let n0 = q.front_len()
+    q.consume(n0)
+    assert(q.front_len() == 1u64)
+    assert(q.front_slice()[0] == 0x03u8)
+    q.consume(1u64)
+    let n2 = q.front_len()
+    assert(std.text.from_utf8_lossy(q.front_slice()[0u64..n2]) == "\x1b[?62c")
+    q.consume(n2)
+    assert(q.count == 0u64 && q.used == 0u64)
+}
+
+test "prepare_launch validates NUL bytes, env format, and signal bounds" {
+    let bad_cmd = match (try prepare_launch("/bin/s\x00h", [], "", [], "/bin/sh")) { .Err(e) => match e { .Invalid => true, _ => false }, .Ok(_) => false }
+    assert(bad_cmd)
+    let bad_env = match (try prepare_launch("/bin/sh", [], "", ["NO_EQUALS"], "/bin/sh")) { .Err(e) => match e { .Invalid => true, _ => false }, .Ok(_) => false }
+    assert(bad_env)
+    let bad_sig = match (try posix_signal_to_pty(0u32)) { .Err(e) => match e { .Invalid => true, _ => false }, .Ok(_) => false }
+    assert(bad_sig)
+    let bad_sig2 = match (try posix_signal_to_pty(32u32)) { .Err(e) => match e { .Invalid => true, _ => false }, .Ok(_) => false }
+    assert(bad_sig2)
+    assert(posix_signal_to_pty(15u32)? == .Terminate)
+    assert(posix_signal_to_pty(9u32)? == .Kill)
+}
+
+test "live /bin/sh PTY: createPty, write, non-blocking drain into vt, resize, clearScreen, io_ready, close" {
+    provide { pty.PtySys, std.os.Libc } {
+        let host = zrowui_ext.FakeHost.new(91u64, 1u64)
+        let ch = host.handle()
+        let ext = TerminalExt.new()
+        let reply = zrowui_ext.RequestReply.new()
+
+        let args: [str; 2] = ["-c", "stty -echo; cat"]
+        let req = build_create_pty_req(80u32, 24u32, "/bin/sh", args)
+        ext.request(mut host, 1u64, ch, req.view_of(), mut reply)
+        assert(reply.kind == .Succeeded && reply.len == SZ_CREATE_PTY_REPLY)
+        let id = zrowui_ext.read_u32_le(reply.bytes.view_of(), OFF_CREATE_REPLY_ID)
+        let gen = zrowui_ext.read_u32_le(reply.bytes.view_of(), OFF_CREATE_REPLY_GEN)
+        let pid = zrowui_ext.read_u32_le(reply.bytes.view_of(), OFF_CREATE_PTY_REPLY_PID)
+        assert(pid > 0u32)
+
+        let h = TermHandle { id: id, generation: gen }
+        // Watches registered & armed on IoTable.
+        assert(ext.io_table.live_count() == 2u32)
+
+        // Write line and pump non-blocking drain via tick + io_ready until output arrives in VT.
+        let wr = build_write_req(id, gen, "hello-live-pty\r\n")
+        ext.request(mut host, 1u64, ch, wr.view_of(), mut reply)
+        assert(reply.kind == .Succeeded)
+
+        let saw = false
+        for _ in 0u64..80u64 {
+            let e_opt: Option<TerminalEntry> = (try ext.registry.take_entry(h)).ok()
+            let .Some(entry) = e_opt else {
+                assert(false)
+                break
+            }
+            let _ = ext.drain_pty_into_vt(mut entry)
+            let plain = std.text.from_utf8_lossy(entry.vt.export_plain().view_of())
+            ext.registry.put_entry(h, move entry)
+            if plain.contains("hello-live-pty") {
+                saw = true
+                break
+            }
+            ext.tick(mut host, 1u64, ch)
+            // Bounded wait via read_within on live pty fd.
+            let e2_opt: Option<TerminalEntry> = (try ext.registry.take_entry(h)).ok()
+            if e2_opt is .Some(entry2) {
+                if entry2.pty is .Some(s) {
+                    let b = std.bytes.Bytes.new()
+                    let _ = ext.pty_pool.read_within(s.pty_id, mut b, 25i64)
+                    if b.len() > 0u64 {
+                        entry2.feed(b.view_of())
+                    }
+                }
+                ext.registry.put_entry(h, move entry2)
+            }
+        }
+        assert(saw)
+
+        // Resize live PTY.
+        let rz: Vec<u8> = []
+        push_u32_le_vec(mut rz, PROTOCOL_VERSION)
+        push_u32_le_vec(mut rz, CMD_RESIZE)
+        push_u32_le_vec(mut rz, id)
+        push_u32_le_vec(mut rz, gen)
+        push_u32_le_vec(mut rz, 100u32)
+        push_u32_le_vec(mut rz, 30u32)
+        push_u32_le_vec(mut rz, 8u32)
+        push_u32_le_vec(mut rz, 16u32)
+        ext.request(mut host, 1u64, ch, rz.view_of(), mut reply)
+        assert(reply.kind == .Succeeded)
+
+        // Clear screen RPC.
+        let cs: Vec<u8> = []
+        push_u32_le_vec(mut cs, PROTOCOL_VERSION)
+        push_u32_le_vec(mut cs, CMD_CLEAR_SCREEN)
+        push_u32_le_vec(mut cs, id)
+        push_u32_le_vec(mut cs, gen)
+        push_u32_le_vec(mut cs, 1u32)
+        push_u32_le_vec(mut cs, 0u32)
+        ext.request(mut host, 1u64, ch, cs.view_of(), mut reply)
+        assert(reply.kind == .Succeeded)
+
+        // Destroy moves PTY to orphans and counts against cap until reaped/shutdown.
+        let ds: Vec<u8> = []
+        push_u32_le_vec(mut ds, PROTOCOL_VERSION)
+        push_u32_le_vec(mut ds, CMD_DESTROY)
+        push_u32_le_vec(mut ds, id)
+        push_u32_le_vec(mut ds, gen)
+        ext.request(mut host, 1u64, ch, ds.view_of(), mut reply)
+        assert(reply.kind == .Succeeded)
+        assert(ext.orphans.count() == 1u64)
+
+        TerminalExt.deinit(move ext)
+    }
+}
+
+test "live /bin/sh PTY: OSC 52;? clipboard reply, CMD_KILL, and CMD_CLOSE + Exit event" {
+    provide { pty.PtySys, std.os.Libc } {
+        let host = zrowui_ext.FakeHost.new(92u64, 1u64)
+        let ch = host.handle()
+        let ext = TerminalExt.new()
+        let reply = zrowui_ext.RequestReply.new()
+
+        // 1. Spawn PTY that emits OSC 52;? query and waits on cat.
+        let args: [str; 2] = ["-c", "printf '\\033]52;c;?\\007'; cat"]
+        let req = build_create_pty_req(40u32, 10u32, "/bin/sh", args)
+        ext.request(mut host, 1u64, ch, req.view_of(), mut reply)
+        assert(reply.kind == .Succeeded)
+        let id = zrowui_ext.read_u32_le(reply.bytes.view_of(), OFF_CREATE_REPLY_ID)
+        let gen = zrowui_ext.read_u32_le(reply.bytes.view_of(), OFF_CREATE_REPLY_GEN)
+        let h = TermHandle { id: id, generation: gen }
+
+        // Allow clipboard reads via CMD_SET_POLICY before draining PTY output.
+        let pol: Vec<u8> = []
+        for _ in 0u64..SZ_SET_POLICY { pol.push(0u8) }
+        zrowui_ext.write_u32_le(mut pol.slice_mut(0u64, pol.len()), 0u64, PROTOCOL_VERSION)
+        zrowui_ext.write_u32_le(mut pol.slice_mut(0u64, pol.len()), 4u64, CMD_SET_POLICY)
+        zrowui_ext.write_u32_le(mut pol.slice_mut(0u64, pol.len()), OFF_HANDLE_ID, id)
+        zrowui_ext.write_u32_le(mut pol.slice_mut(0u64, pol.len()), OFF_HANDLE_GEN, gen)
+        zrowui_ext.write_u32_le(mut pol.slice_mut(0u64, pol.len()), OFF_SET_POLICY_CLIP_READ, 1u32) // Allow
+        zrowui_ext.write_u32_le(mut pol.slice_mut(0u64, pol.len()), OFF_SET_POLICY_CLIP_TIMEOUT_MS, 5000u32)
+        ext.request(mut host, 1u64, ch, pol.view_of(), mut reply)
+        assert(reply.kind == .Succeeded)
+
+        // Drain until ClipboardRequest arrives (wait up to 25ms per iteration).
+        let clip_req_id: u32 = 0u32
+        for _ in 0u64..80u64 {
+            let e_opt: Option<TerminalEntry> = (try ext.registry.take_entry(h)).ok()
+            if e_opt is .Some(entry) {
+                if entry.pty is .Some(s) {
+                    let b = std.bytes.Bytes.new()
+                    let _ = ext.pty_pool.read_within(s.pty_id, mut b, 25i64)
+                    if b.len() > 0u64 {
+                        entry.feed(b.view_of())
+                    }
+                }
+                let _ = ext.drain_pty_into_vt(mut entry)
+                if entry.clip.pending_count() > 0u64 {
+                    let evs = read_all_events(mut entry.events)
+                    for ei in 0u64..evs.len() {
+                        let (k, _, p) = evs[ei]
+                        if k == EventKind.to_u32(.ClipboardRequest) {
+                            clip_req_id = zrowui_ext.read_u32_le(p.view_of(), 0u64)
+                        }
+                    }
+                }
+                ext.registry.put_entry(h, move entry)
+            }
+            if clip_req_id != 0u32 {
+                break
+            }
+            ext.tick(mut host, 1u64, ch)
+        }
+        assert(clip_req_id != 0u32)
+
+        // Answer OSC 52;? via CMD_CLIPBOARD_REPLY.
+        let cdata = std.bytes.of_str("clip-ok")
+        let cr: Vec<u8> = []
+        for _ in 0u64..SZ_CLIPBOARD_REPLY { cr.push(0u8) }
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), 0u64, PROTOCOL_VERSION)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), 4u64, CMD_CLIPBOARD_REPLY)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), OFF_HANDLE_ID, id)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), OFF_HANDLE_GEN, gen)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), OFF_CLIP_REPLY_ID, clip_req_id)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), OFF_CLIP_REPLY_ALLOWED, 1u32)
+        zrowui_ext.write_u32_le(mut cr.slice_mut(0u64, cr.len()), OFF_CLIP_REPLY_LEN, cdata.len().to_u32())
+        for i in 0u64..cdata.len() { cr.push(cdata[i]) }
+        ext.request(mut host, 1u64, ch, cr.view_of(), mut reply)
+        assert(reply.kind == .Succeeded)
+
+        // Send CMD_KILL (SIGKILL = 9) and poll tick until Exit event arrives.
+        let kl: Vec<u8> = []
+        push_u32_le_vec(mut kl, PROTOCOL_VERSION)
+        push_u32_le_vec(mut kl, CMD_KILL)
+        push_u32_le_vec(mut kl, id)
+        push_u32_le_vec(mut kl, gen)
+        push_u32_le_vec(mut kl, 9u32)
+        push_u32_le_vec(mut kl, 0u32)
+        ext.request(mut host, 1u64, ch, kl.view_of(), mut reply)
+        assert(reply.kind == .Succeeded)
+
+        let saw_exit = false
+        for _ in 0u64..100u64 {
+            let e_wait: Option<TerminalEntry> = (try ext.registry.take_entry(h)).ok()
+            if e_wait is .Some(entry) {
+                if entry.pty is .Some(s) {
+                    let b = std.bytes.Bytes.new()
+                    let _ = ext.pty_pool.read_within(s.pty_id, mut b, 20i64)
+                    if b.len() > 0u64 {
+                        entry.feed(b.view_of())
+                    }
+                }
+                let _ = ext.drain_pty_into_vt(mut entry)
+                ext.registry.put_entry(h, move entry)
+            }
+            ext.tick(mut host, 1u64, ch)
+            let e_opt: Option<TerminalEntry> = (try ext.registry.take_entry(h)).ok()
+            if e_opt is .Some(entry) {
+                let evs = read_all_events(mut entry.events)
+                for ei in 0u64..evs.len() {
+                    let (k, _, p) = evs[ei]
+                    if k == EventKind.to_u32(.Exit) && p.len() == SZ_EXIT_RECORD {
+                        saw_exit = true
+                    }
+                }
+                ext.registry.put_entry(h, move entry)
+            }
+            if saw_exit {
+                break
+            }
+        }
+        assert(saw_exit)
+
+        // 2. Spawn second PTY and test CMD_CLOSE (non-blocking graceful close).
+        let args2: [str; 2] = ["-c", "sleep 30"]
+        let req2 = build_create_pty_req(40u32, 10u32, "/bin/sh", args2)
+        ext.request(mut host, 1u64, ch, req2.view_of(), mut reply)
+        assert(reply.kind == .Succeeded)
+        let id2 = zrowui_ext.read_u32_le(reply.bytes.view_of(), OFF_CREATE_REPLY_ID)
+        let gen2 = zrowui_ext.read_u32_le(reply.bytes.view_of(), OFF_CREATE_REPLY_GEN)
+        let cl: Vec<u8> = []
+        push_u32_le_vec(mut cl, PROTOCOL_VERSION)
+        push_u32_le_vec(mut cl, CMD_CLOSE)
+        push_u32_le_vec(mut cl, id2)
+        push_u32_le_vec(mut cl, gen2)
+        push_u32_le_vec(mut cl, 200u32)
+        push_u32_le_vec(mut cl, 0u32)
+        ext.request(mut host, 1u64, ch, cl.view_of(), mut reply)
+        assert(reply.kind == .Succeeded)
+
+        TerminalExt.deinit(move ext)
+    }
+}

@@ -1,0 +1,297 @@
+namespace zrowui_ui
+
+// Regression tests for vector_cache eviction, View.map/map_env move semantics,
+// reduced_motion layout_id FLIP handling, View.with_underlay, and AppSession O(1) facades.
+
+fn dx_test_vector(w: f32, h: f32) -> Vec<u8> {
+    let b = zrowui_core_anim.vector_builder_new([0.0f32, 0.0f32, w, h])
+    zrowui_core_anim.vector_builder_stroke(mut b, 0xFFFFFFFFu32, 1.5f32)
+    zrowui_core_anim.vector_builder_move_to(mut b, 1.0f32, 1.0f32)
+    zrowui_core_anim.vector_builder_line_to(mut b, w - 1.0f32, h - 1.0f32)
+    zrowui_core_anim.vector_builder_finish(move b)
+}
+
+test "P0-22: Reconciler.vector_cache evicts unused dynamic vectors and keeps mounted ones alive" {
+    provide {
+        zrowui_ffi_shims.EventRingC,
+        zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC,
+        zrowui_gpu_d3d12.D3D12C,
+        zrowui_gpu_vulkan.VkDlBridgeC,
+    } {
+        let engine = zrowui_engine.EngineContext.new()
+        defer engine.close()
+        let win = engine.create_window(400.0f32, 300.0f32)?
+        let r: Reconciler<TestMsg> = Reconciler.new<TestMsg>()
+        let sample = dx_test_vector(24.0f32, 24.0f32)
+
+        // Mount >2500 distinct dynamic vector keys while keeping a static icon (and a kept icon) mounted.
+        for i in 0u64..2600u64 {
+            let static_icon = if i == 0u64 {
+                vector_icon<TestMsg>("static-kept", sample.clone(), 16.0f32, .None).with_key("kept-icon")
+            } else {
+                kept<TestMsg>("kept-icon")
+            }
+            let view = row<TestMsg>(Style.new().size(400.0f32, 300.0f32), [
+                vector_icon<TestMsg>("static-pinned", sample.clone(), 16.0f32, .None).with_key("pinned-icon"),
+                move static_icon,
+                vector_icon<TestMsg>("dyn-$i", sample.clone(), 24.0f32, .None).with_key("dyn-node"),
+            ]).with_key("root")
+            r.reconcile_pure(mut engine, win, move view)
+        }
+
+        // Cache and ResourceTable stay bounded well below MAX_RESOURCES (65536).
+        assert r.vector_cache.len() <= VECTOR_CACHE_HIGH_WATER + 4u64
+        assert engine.ctx.resources.live_count.to_u64() <= VECTOR_CACHE_HIGH_WATER + 16u64
+
+        // Mounted vectors (both normal and kept) remained cached and alive in ResourceTable.
+        let .Some(pinned_id) = r.vector_cache.lookup("static-pinned") else { assert false; return }
+        let .Some(kept_id) = r.vector_cache.lookup("static-kept") else { assert false; return }
+        let .Some(latest_id) = r.vector_cache.lookup("dyn-2599") else { assert false; return }
+        assert engine.ctx.resources.alive(zrowui_core_wire.ResourceId.from_u64(pinned_id), zrowui_core_tree.RES_KIND_VECTOR)
+        assert engine.ctx.resources.alive(zrowui_core_wire.ResourceId.from_u64(kept_id), zrowui_core_tree.RES_KIND_VECTOR)
+        assert engine.ctx.resources.alive(zrowui_core_wire.ResourceId.from_u64(latest_id), zrowui_core_tree.RES_KIND_VECTOR)
+        // Early unmounted dynamic keys were evicted.
+        assert r.vector_cache.lookup("dyn-0").is_none()
+        assert r.vector_cache.lookup("dyn-500").is_none()
+    }
+}
+
+// Non-Copy message enums (holding owned `str` and `Vec<u32>`) for testing View.map & View.map_env move semantics.
+@derive(Eq, Show)
+enum NonCopyChildMsg {
+    Picked(str, Vec<u32>)
+}
+
+@derive(Eq, Show)
+enum NonCopyParentMsg {
+    FromRow(str, NonCopyChildMsg)
+}
+
+test "View.map and View.map_env move non-Copy Msg values cleanly without cloning" {
+    provide {
+        zrowui_ffi_shims.EventRingC,
+        zrowui_ffi_shims.ThreadShimC,
+        zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC,
+        zrowui_gpu_d3d12.D3D12C,
+        zrowui_gpu_vulkan.VkDlBridgeC,
+        std.sys.Host,
+    } {
+        let sess = AppSession.new<NonCopyParentMsg>(AppConfig.default_with("MapMove", 240u32, 120u32))?
+        defer sess.close()
+
+        let child_a = button<NonCopyChildMsg>(
+            "A",
+            Style.new().size(80.0f32, 40.0f32),
+            .Picked("alpha", [1u32, 2u32]),
+        ).with_key("btn-a").with_test_id("btn-a")
+            .map(|move m: NonCopyChildMsg| -> NonCopyParentMsg { NonCopyParentMsg.FromRow("row-A", move m) })
+
+        let child_b = button<NonCopyChildMsg>(
+            "B",
+            Style.new().size(80.0f32, 40.0f32),
+            .Picked("beta", [3u32, 4u32]),
+        ).with_key("btn-b").with_test_id("btn-b")
+            .map_env("row-B", |env: str, move m: NonCopyChildMsg| -> NonCopyParentMsg { NonCopyParentMsg.FromRow(env.clone(), move m) })
+
+        sess.mount(row<NonCopyParentMsg>(Style.new().size(240.0f32, 120.0f32), [move child_a, move child_b]).with_key("root"))
+        sess.layout_only()?
+
+        let ma = sess.click_test_id("btn-a")
+        let mb = sess.click_test_id("btn-b")
+        assert ma.len() == 1u64
+        assert mb.len() == 1u64
+        assert ma[0] == .FromRow("row-A", .Picked("alpha", [1u32, 2u32]))
+        assert mb[0] == .FromRow("row-B", .Picked("beta", [3u32, 4u32]))
+    }
+}
+
+fn flip_bar_view(right_side: bool) -> View<TestMsg> {
+    let pill = box_view<TestMsg>(
+        Style.new().position(.Absolute).left(if right_side { 140.0f32 } else { 10.0f32 }).top(10.0f32).size(60.0f32, 30.0f32),
+        [],
+    ).with_key(if right_side { "pill-b" } else { "pill-a" }).with_test_id("pill").with_layout_id("shared-pill")
+    box_view<TestMsg>(Style.new().size(240.0f32, 80.0f32), [move pill]).with_key("root")
+}
+
+test "layout_id FLIP respects set_reduced_motion before move and cancels in-flight flips" {
+    provide {
+        zrowui_ffi_shims.EventRingC,
+        zrowui_ffi_shims.ThreadShimC,
+        zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC,
+        zrowui_gpu_d3d12.D3D12C,
+        zrowui_gpu_metal.MetalShadersC,
+        zrowui_gpu_d3d12.D3D12ShadersC,
+        zrowui_gpu_vulkan.VkDlBridgeC,
+        zrowui_gpu_vulkan.VkSpvC,
+        std.sys.Host,
+    } {
+        let sess = AppSession.new<TestMsg>(AppConfig.default_with("FlipReduced", 240u32, 80u32))?
+        defer sess.close()
+        sess.set_time_ms(0u64)
+
+        // 1. With reduced_motion enabled beforehand, moving a layout_id never starts an ActiveFlip.
+        sess.set_reduced_motion(true)
+        assert sess.is_reduced_motion()
+        sess.mount(flip_bar_view(false))
+        let _ = sess.step_frame()?
+        sess.advance_time_ms(16u64)
+        sess.mount(flip_bar_view(true))
+        let _ = sess.step_frame()?
+        assert sess.reconciler.extras.active_flips.is_empty()
+
+        // 2. With reduced_motion off, moving starts an ActiveFlip; toggling reduced_motion mid-flight snaps it immediately.
+        sess.set_reduced_motion(false)
+        assert !sess.is_reduced_motion()
+        sess.advance_time_ms(16u64)
+        let _ = sess.step_frame()?
+        sess.advance_time_ms(16u64)
+        sess.mount(flip_bar_view(false))
+        let _ = sess.step_frame()?
+        assert !sess.reconciler.extras.active_flips.is_empty()
+
+        sess.set_reduced_motion(true)
+        sess.advance_time_ms(16u64)
+        let _ = sess.step_frame()?
+        assert sess.reconciler.extras.active_flips.is_empty()
+    }
+}
+
+test "View.with_underlay prepends absolute underlay inside virtual_list_kept and sticky scroller" {
+    let st = VirtualListState.fixed(20u64, 30.0f32)
+    st.viewport = 120.0f32
+    let list_plain = virtual_list_kept<TestMsg>(
+        "vlist",
+        Style.new().size(200.0f32, 120.0f32),
+        mut st,
+        |i| "item-$i",
+        |_i| 1u64,
+        |i, _k| box_view<TestMsg>(Style.new().height(30.0f32), []).with_key("item-$i"),
+    ).with_underlay(
+        box_view<TestMsg>(Style.new().top(30.0f32).left(0.0f32).right(0.0f32).height(30.0f32), [])
+            .with_key("hover-bar").with_test_id("hover-bar"),
+    )
+    let r = list_plain.root.to_u64()
+    assert list_plain.nodes[r].kind == .ScrollView
+    let first_child = list_plain.nodes[r].children[0].to_u64()
+    assert list_plain.nodes[first_child].key == "hover-bar"
+    assert list_plain.nodes[first_child].style.get_position() == .Some(.Absolute)
+
+    // Also works when virtual_list has a sticky shell (`__vshell -> __vframe -> __vscroll`).
+    let st2 = VirtualListState.fixed(20u64, 30.0f32)
+    st2.viewport = 120.0f32
+    st2.set_sticky_indices([0u64])
+    let list_sticky = virtual_list_of<TestMsg>(
+        "vlist-sticky",
+        Style.new().size(200.0f32, 120.0f32),
+        st2,
+        |i| "item-$i",
+        |i, _k| box_view<TestMsg>(Style.new().height(30.0f32), []).with_key("item-$i"),
+    ).with_underlay(
+        box_view<TestMsg>(Style.new().top(0.0f32).height(30.0f32), []).with_test_id("sticky-under"),
+    )
+    let sr = list_sticky.root.to_u64()
+    assert list_sticky.nodes[sr].key == "__vshell"
+    let frame = list_sticky.nodes[sr].children[0].to_u64()
+    let sc = list_sticky.nodes[frame].children[0].to_u64()
+    assert list_sticky.nodes[sc].key == "__vscroll"
+    let u_idx = list_sticky.nodes[sc].children[0].to_u64()
+    assert list_sticky.nodes[u_idx].props.test_id == "sticky-under"
+    assert list_sticky.nodes[u_idx].style.get_position() == .Some(.Absolute)
+}
+
+test "AppSession O(1) facades: scroll_content_offset, has_active_modal_layer, pointer_feedback_stamp" {
+    provide {
+        zrowui_ffi_shims.EventRingC,
+        zrowui_ffi_shims.ThreadShimC,
+        zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC,
+        zrowui_gpu_d3d12.D3D12C,
+        zrowui_gpu_vulkan.VkDlBridgeC,
+        std.sys.Host,
+    } {
+        let sess = AppSession.new<TestMsg>(AppConfig.default_with("Facades", 320u32, 200u32))?
+        defer sess.close()
+
+        let sc_kids: Vec<View<TestMsg>> = []
+        for i in 0u64..20u64 {
+            sc_kids.push(box_view<TestMsg>(Style.new().height(40.0f32).flex_shrink(0.0f32), []).with_key("r-$i"))
+        }
+        let base_view = col<TestMsg>(Style.new().size(320.0f32, 200.0f32), [
+            button<TestMsg>("Action", Style.new().size(100.0f32, 32.0f32), .Inc).with_key("act").with_test_id("act"),
+            scroll_area<TestMsg>(Style.new().size(320.0f32, 120.0f32), move sc_kids).with_key("sc").with_test_id("sc"),
+        ]).with_key("root")
+
+        sess.mount(move base_view)
+        sess.layout_only()?
+
+        // 1. scroll_content_offset
+        assert sess.scroll_content_offset("missing").is_none()
+        assert sess.run(.ScrollTo { id: "sc", x: 0.0f64, y: 84.0f64 })
+        let .Some((sx, sy)) = sess.scroll_content_offset("sc") else { assert false; return }
+        assert std.f32.abs(sx) < 0.01f32 && std.f32.abs(sy - 84.0f32) < 0.5f32
+
+        // 2. has_active_modal_layer
+        assert !sess.has_active_modal_layer()
+        let with_menu = col<TestMsg>(Style.new().size(320.0f32, 200.0f32), [
+            box_view<TestMsg>(Style.new().size(120.0f32, 80.0f32), []).with_key("pop").on_dismiss(.CloseModal),
+        ]).with_key("root")
+        sess.mount(move with_menu)
+        assert sess.has_active_modal_layer()
+
+        let with_modal_closed = col<TestMsg>(Style.new().size(320.0f32, 200.0f32), [
+            modal<TestMsg>(false, Style.new(), Style.new(), []).with_key("dlg"),
+        ]).with_key("root")
+        sess.mount(move with_modal_closed)
+        assert !sess.has_active_modal_layer()
+
+        let with_modal_open = col<TestMsg>(Style.new().size(320.0f32, 200.0f32), [
+            modal<TestMsg>(true, Style.new(), Style.new().size(120.0f32, 80.0f32), []).with_key("dlg"),
+        ]).with_key("root")
+        sess.mount(move with_modal_open)
+        assert sess.has_active_modal_layer()
+
+        // 3. pointer_feedback_stamp: stable when idle, changes on hover and press.
+        let btn_only = col<TestMsg>(Style.new().size(320.0f32, 200.0f32), [
+            button<TestMsg>("Action", Style.new().size(100.0f32, 32.0f32), .Inc).with_key("act").with_test_id("act"),
+        ]).with_key("root")
+        sess.mount(move btn_only)
+        sess.layout_only()?
+        let s0 = sess.pointer_feedback_stamp()
+        assert sess.pointer_feedback_stamp() == s0
+        let _ = sess.hover_test_id("act")
+        let s1 = sess.pointer_feedback_stamp()
+        assert s1 != s0
+        let .Some(b) = sess.box_of_test_id("act") else { assert false; return }
+        let _ = sess.press_down_at(b[0] + 10.0f32, b[1] + 10.0f32)
+        let s2 = sess.pointer_feedback_stamp()
+        assert s2 != s1
+    }
+}
+
+test "global test id falls back to the last surviving mount after rename, removal and slot reuse" {
+    provide { Headless, std.sys.Host } {
+        let sess = AppSession.new<TestMsg>(AppConfig.default_with("test ids", 200u32, 100u32))?
+        defer sess.close()
+        let a = text<TestMsg>("a", Style.new()).with_key("a").with_test_id("shared")
+        let b = text<TestMsg>("b", Style.new()).with_key("b").with_test_id("shared")
+        let c = text<TestMsg>("c", Style.new()).with_key("c").with_test_id("shared")
+        sess.mount(row<TestMsg>(Style.new(), [a.clone()]))
+        let .Some(first) = sess.reconciler.test_id_to_slot.lookup("shared") else { assert false; return }
+        sess.mount(row<TestMsg>(Style.new(), [a.clone(), b.clone()]))
+        let .Some(second) = sess.reconciler.test_id_to_slot.lookup("shared") else { assert false; return }
+        assert first != second
+        sess.mount(row<TestMsg>(Style.new(), [a.clone(), b.clone(), c.clone()]))
+        sess.mount(row<TestMsg>(Style.new(), [a.clone(), b.clone(), c.clone().with_test_id("other")]))
+        assert sess.reconciler.test_id_to_slot.lookup("shared") == .Some(second)
+        sess.mount(row<TestMsg>(Style.new(), [a.clone(), b.clone(), c.clone()]))
+        assert sess.reconciler.test_id_to_slot.lookup("other").is_none()
+        sess.mount(row<TestMsg>(Style.new(), [a.clone(), c.clone()]))
+        sess.mount(row<TestMsg>(Style.new(), [a.clone(), b.with_test_id("other")]))
+        assert sess.reconciler.test_id_to_slot.lookup("shared") == .Some(first)
+        sess.mount(row<TestMsg>(Style.new(), []))
+        assert sess.reconciler.test_id_to_slot.is_empty()
+    }
+}

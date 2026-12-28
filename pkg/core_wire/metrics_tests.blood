@@ -1,0 +1,225 @@
+namespace zrowui_core_wire
+
+@derive(Copy)
+struct DummyDebugSource {
+    txns: u64
+}
+
+impl DebugCountersSource for DummyDebugSource {
+    fn fill_debug_counters(s: DummyDebugSource, mut out: DebugCounters) {
+        out.queue_txns = s.txns
+        out.queue_inflight = 0u64
+        out.requests_pending = 0u64
+        out.idle = IDLE_MOTION | IDLE_FRAME
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn hot_summarize_probe(mut vals: [u32]) -> MetricsDist {
+    summarize_u32(mut vals)
+}
+
+@budget(max_heap_allocs: 0)
+fn hot_context_metrics_probe(t: TxnRing, now: u64, window_ns: u64, window_ms: u32, mut scratch: Vec<u32>) -> ContextMetrics {
+    context_metrics_record(t, now, window_ns, window_ms, mut scratch)
+}
+
+test "metrics: effective_window_ms, hist_bucket, summarize_u32 zero-heap" {
+    assert effective_window_ms(0u32) == METRICS_DEFAULT_WINDOW_MS
+    assert effective_window_ms(1234u32) == 1234u32
+    assert effective_window_ms(999_999u32) == METRICS_MAX_WINDOW_MS
+    assert hist_bucket(0u32) == 0u64
+    assert hist_bucket(1999u32) == 0u64
+    assert hist_bucket(2000u32) == 1u64
+    assert hist_bucket(2_000_000u32) == 11u64
+
+    let vals: Vec<u32> = Vec.with_capacity(100u64)
+    for i in 0u32..100u32 {
+        vals.push(100u32 - i)
+    }
+    let d = hot_summarize_probe(mut vals.items.slice_mut(0u64, 100u64))
+    assert d.count == 100u32
+    assert d.p50 == 50u32
+    assert d.p95 == 95u32
+    assert d.p99 == 99u32
+    assert d.max == 100u32
+}
+
+test "TxnRing and FrameRing: commit, presentation, late, txn_frame, wrap" {
+    let tr = TxnRing.new()
+    tr.push_txn(1_000_000_000u64, 25_000u64, 4u32, 128u32, 0u32)
+    tr.push_txn(2_000_000_000u64, 75_000u64, 8u32, 256u32, 1u32)
+    tr.push_depth(2_000_000_000u64, 3u32)
+    assert tr.txns_since(1_500_000_000u64) == 1u32
+    let scratch: Vec<u32> = Vec.with_capacity(16u64)
+    let cm = hot_context_metrics_probe(tr, 2_500_000_000u64, 5_000_000_000u64, 5000u32, mut scratch)
+    assert cm.txns == 2u32 && cm.txns_total == 2u32 && cm.txns_rejected == 1u32
+    assert cm.apply.max == 75u32 && cm.queue_depth.max == 3u32
+
+    let fr = FrameRing.new()
+    fr.period_ns = 16_666_667u64
+    fr.note_input(.Pointer, 1_000_000u64)
+    fr.note_touch(5u64, 1_000_000u64)
+    let fs = FrameSample {
+        seq: 0u32, flags: FRAME_FLAG_LAID_OUT, input_mask: 0u32, late_us: 0u32, missed_vsyncs: 0u32,
+        cpu_us: 5000u32, apply_us: 100u32, layout_us: 200u32, paint_us: 300u32, encode_us: 400u32,
+        present_us: 0u32, interval_us: 0u32, input_us: [0u32; 4], applied_seq: 5u64,
+        start_ns: 2_000_000u64, commit_ns: 7_000_000u64, presented_ns: 0u64, target_ns: 10_000_000u64, input_ns: [0u64; 4],
+    }
+    fr.commit(0u32, fs)
+    fr.presentation(0u32, 30_000_000u64)
+    assert fr.presented_total == 1u32
+    assert fr.late_total == 1u32 && fr.missed_total >= 1u32
+    assert fr.cpu_hist[hist_bucket(5000u32)] == 1u32
+    match fr.txn_frame(5u64, 30_000_000u64) {
+        .Found { frame, lost } => {
+            assert !lost && frame.applied_seq == 5u64 && frame.input_us[0] == 29_000u32
+        },
+        _ => assert false,
+    }
+    fr.note_failure(1u32, 2u32, .Some(Handle.new(3u32, 4u32)), 40_000_000u64)
+    assert fr.failed_total == 1u32 && fr.failure_episodes == 1u32 && fr.consecutive_failures == 1u32
+    // Grow ring past initial 64-slot capacity.
+    for i in 1u32..80u32 {
+        fr.commit(i, fs)
+    }
+    assert fr.frames.len() >= 128u64 && fr.recorded == 80u32
+}
+
+test "PerfLedger: arm, busy, limit, disarm_epoch, replaced, overflow, header" {
+    let l = PerfLedger.new()
+    defer l.close()
+    assert !l.on() && l.begin().is_none()
+    assert l.header(10u64).is_none()
+    let too_many = PerfCaps { size: 28u32, frames: PERF_MAX_FRAMES + 1u32, txns: 0u32, events: 0u32, epoch: 0u32, now_lo: 0u32, now_hi: 0u32 }
+    let lim = match (try l.arm(too_many)) { .Err(e) => match e { .Limit => true, _ => false }, .Ok(_) => false }
+    assert lim
+    let caps = PerfCaps { size: 28u32, frames: 2u32, txns: 2u32, events: 2u32, epoch: 0u32, now_lo: 0u32, now_hi: 0u32 }
+    let ep = l.arm(caps)?
+    assert ep == 1u32 && l.on()
+    let busy = match (try l.arm(caps)) { .Err(e) => match e { .Busy => true, _ => false }, .Ok(_) => false }
+    assert busy
+    l.note_event(ep, 10u64, EVENT_TYPE_POINTER_MOVE, PERF_CLASS_COALESCIBLE, 100u64, 4u32, 0u64)
+    l.note_event(ep, 11u64, EVENT_TYPE_POINTER_MOVE, PERF_CLASS_COALESCIBLE, 110u64, 4u32, 10u64)
+    l.note_event(ep, 12u64, EVENT_TYPE_POINTER_MOVE, PERF_CLASS_COALESCIBLE, 120u64, 4u32, 0u64)
+    l.note_event_written(11u64, 150u64)
+    l.note_txn(ep, PerfTxn { seq: 1u64, received_ns: 90u64, applied_ns: 100u64, frame_id: 0u64, apply_us: 10u32, depth: 0u32, bytes: 48u32, ops: 1u32, status: 0u32, flags: 0u32 })
+    let fid = l.note_frame(ep, PerfFrame {
+        frame_id: 0u64, window_index: 0u32, window_generation: 1u32, seq: 0u32, flags: PERF_FRAME_LAID_OUT,
+        applied_seq: 1u64, tick_enter_ns: 100u64, start_ns: 110u64, commit_ns: 120u64, present_ns: 0u64,
+        gpu_end_ns: 0u64, target_ns: 0u64, layout_us: 0u32, paint_us: 0u32, encode_us: 0u32,
+        drawable_wait_us: 0u32, apply_us: 0u32, staged_nodes: 0u32, staged_written: 0u32,
+        published_nodes: 0u32, published_written: 0u32, laid_nodes: 0u32, laid_skipped: 0u32,
+        extent_nodes: 0u32, period_ns: 0u64, capture_us: 0u32, reserved: 0u32,
+    })
+    assert fid == 1u64
+    let hdr = l.header(200u64).unwrap_or(PerfHeader { size: 0u32, schema: 0u32, epoch: 0u32, flags: 0u32, frame_count: 0u32, txn_count: 0u32, event_count: 0u32, frames_dropped: 0u32, txns_dropped: 0u32, events_dropped: 0u32, late_unmatched: 0u32, frame_size: 0u32, txn_size: 0u32, event_size: 0u32, now_lo: 0u32, now_hi: 0u32 })
+    assert hdr.event_count == 2u32 && hdr.events_dropped == 1u32
+    assert (hdr.flags & PERF_HDR_OVERFLOW) != 0u32 && (hdr.flags & PERF_HDR_ARMED) != 0u32
+    assert !l.disarm_epoch(99u32)
+    assert l.disarm_epoch(ep)
+    assert !l.on()
+}
+
+test "StallState and DebugCounters" {
+    let s = StallState.new()
+    s.arm(1000u64, 500u32)
+    let prev = s.swap_stage(.Layout)
+    assert prev == .None
+    let slot = s.acquire_window(2u32, 7u32).unwrap_or(99u64)
+    assert slot == 0u64
+    s.note_visible(slot, true, 1000u64)
+    s.note_wake(slot, 1000u64)
+    s.note_commit(slot, 0u64, 1000u64, 1000u64, .Some(1u32))
+    let stale = s.stale_of(slot, 5_000_000_000u64)
+    assert stale.is_some()
+    let snap = s.snapshot(5_000_000_000u64)
+    assert snap.active && snap.stalled_now && snap.stale_windows == 1u32
+    s.release_window(slot)
+    assert s.stale_windows(5_000_000_000u64) == 0u32
+    s.close()
+
+    assert std.mem.size_of<DebugCounters>() == 720u64
+    let dc = DebugCounters.new()
+    let src = DummyDebugSource { txns: 0u64 }
+    fill_debug_counters(src, mut dc)
+    assert dc.idle == (IDLE_QUEUE | IDLE_MOTION | IDLE_FRAME | IDLE_REQUESTS | IDLE_ALL)
+    let src2 = DummyDebugSource { txns: 1u64 }
+    fill_debug_counters(src2, mut dc)
+    assert (dc.idle & IDLE_ALL) == 0u32
+}
+
+test "audit fixes: PerfLedger sorted insert + read_into, StallState failure/seqlock, Clock seqlock" {
+    assert std.mem.size_of<PerfHeader>() == PERF_HEADER_SIZE
+    assert std.mem.size_of<PerfFrame>() == 144u64
+    assert std.mem.size_of<PerfTxn>() == 56u64
+    assert std.mem.size_of<PerfEvent>() == 40u64
+
+    let l = PerfLedger.new()
+    defer l.close()
+    let small: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let (r_never, _) = l.read_into(100u64, mut small.items.slice_mut(0u64, 8u64))
+    assert r_never == .NeverArmed
+
+    let caps = PerfCaps { size: 28u32, frames: 4u32, txns: 4u32, events: 8u32, epoch: 0u32, now_lo: 0u32, now_hi: 0u32 }
+    let ep = l.arm(caps)?
+    // Out-of-order seq insertion: 30, 10, 20.
+    l.note_event(ep, 30u64, 1u16, PERF_CLASS_CRITICAL, 300u64, 4u32, 0u64)
+    l.note_event(ep, 10u64, 1u16, PERF_CLASS_CRITICAL, 100u64, 4u32, 0u64)
+    l.note_event(ep, 20u64, 1u16, PERF_CLASS_CRITICAL, 200u64, 4u32, 10u64)
+    l.note_event_written(10u64, 150u64)
+    l.note_event_written(999u64, 999u64)
+    let (r_short, need) = l.read_into(500u64, mut small.items.slice_mut(0u64, 8u64))
+    assert r_short == .Short && need == PERF_HEADER_SIZE + 3u64 * 40u64
+
+    let out: Vec<u8> = Vec.with_capacity(need)
+    for _i in 0u64..need { out.push(0u8) }
+    let (r_ok, wrote) = l.read_into(500u64, mut out.items.slice_mut(0u64, need))
+    assert r_ok == .Ok && wrote == need
+    let ov = out.view_of()
+    assert std.bytes.load_u32_le(ov, 24u64) == 3u32 // event_count
+    assert std.bytes.load_u32_le(ov, 40u64) == 1u32 // late_unmatched (seq 999)
+    // Events sorted ascending: 10 (replaced & written_ns=150), 20, 30.
+    assert std.bytes.load_u64_le(ov, 64u64) == 10u64
+    assert std.bytes.load_u64_le(ov, 64u64 + 16u64) == 150u64
+    assert std.bytes.load_u32_le(ov, 64u64 + 28u64) == PERF_EVENT_REPLACED
+    assert std.bytes.load_u64_le(ov, 64u64 + 40u64) == 20u64
+    assert std.bytes.load_u64_le(ov, 64u64 + 80u64) == 30u64
+
+    // StallState failure recording & StallWatcher seqlock end duration.
+    let s = StallState.new()
+    defer s.close()
+    s.arm(1000u64, 100u32)
+    let slot = s.acquire_window(1u32, 2u32).unwrap_or(99u64)
+    s.note_visible(slot, true, 1000u64)
+    s.note_wake(slot, 1000u64)
+    s.record_failure(slot, 19u32, 3u32, .Some(Handle.new(5u32, 9u32)))
+    s.note_stale_episode(slot)
+    let sr = s.stale_of(slot, 5_000_000_000u64)
+    assert sr.is_some()
+    if sr is .Some(r) {
+        assert r.status == 19u32 && r.cause == 3u32 && r.node_index == 5u32 && r.node_generation == 9u32
+    }
+    assert s.snapshot(5_000_000_000u64).stale_episodes == 1u32
+    s.clear_failure(slot)
+    if s.stale_of(slot, 5_000_000_000u64) is .Some(r2) {
+        assert r2.status == 0u32 && r2.node_index == HEALTH_NODE_NONE
+    }
+    let w = StallWatcher.new()
+    assert w.poll(s, 200_000_000u64) is .Some(.Started { .. })
+    s.idle(350_000_000u64)
+    match w.poll(s, 999_000_000u64) {
+        .Some(.Ended { report }) => assert report.busy_ms == 349u32,
+        _ => assert false,
+    }
+
+    // Clock seqlock monotonicity across freeze / advance / use_real.
+    let c = Clock.new()
+    c.freeze_at(1000u64)
+    assert c.is_virtual()
+    assert c.advance(500u64) == .Some(1500u64)
+    c.use_real_at(1000u64)
+    assert !c.is_virtual()
+    assert c.offset_value() == 500u64
+    assert c.now_with_real(1000u64) == 1500u64
+}

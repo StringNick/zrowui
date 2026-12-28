@@ -1,0 +1,514 @@
+namespace zrowui_ui
+
+// From engine records to messages. `next_delivery` hands out one message at a time: whether a key goes on to the parent, and
+// whether Enter still clicks, depends on what the app answered (`mark_handled`).
+
+/// One message for the app and what happened.
+pub struct Delivery<Msg> {
+    pub msg: Msg
+    pub event: UiEvent
+}
+
+@derive(Copy, Eq, Show)
+enum Route {
+    /// Only the node itself.
+    Target,
+    /// The nearest node at or above with a handler.
+    Nearest,
+    /// As `Nearest`, then further up until a handler takes it.
+    Bubble,
+}
+
+struct QueuedEvent {
+    at: zrowui_core_wire.Handle
+    route: Route
+    event: UiEvent
+    from_key: bool
+    claim: KeyClaim
+}
+
+pub struct EventInbox {
+    pub win: zrowui_core_wire.Handle
+    queue: Vec<QueuedEvent>
+    head: u64
+    /// The event last handed out, until the app's answer is acted on.
+    current: Vec<QueuedEvent>
+    handled: bool
+    mute_text: bool
+    clicks: u32
+    /// Space went down on this node: its release clicks.
+    space_on: zrowui_core_wire.Handle
+    /// Slots with a layout or scroll handler.
+    watched: Vec<u32>
+    seen_frame: u64
+}
+
+pub fn EventInbox.new() -> EventInbox {
+    EventInbox {
+        win: zrowui_core_wire.Handle.null(), queue: [], head: 0u64, current: [], handled: false, mute_text: false, clicks: 0u32,
+        space_on: zrowui_core_wire.Handle.null(), watched: [], seen_frame: 0u64,
+    }
+}
+
+fn EventInbox.put(mut b: EventInbox, at: zrowui_core_wire.Handle, route: Route, move ev: UiEvent) {
+    b.queue.push(QueuedEvent { at: at, route: route, event: move ev, from_key: false, claim: KeyClaim.none() })
+}
+
+/// Before everything that waits.
+fn EventInbox.put_next(mut b: EventInbox, at: zrowui_core_wire.Handle, route: Route, move ev: UiEvent) {
+    let q = QueuedEvent { at: at, route: route, event: move ev, from_key: false, claim: KeyClaim.none() }
+    if b.head == 0u64 {
+        let _ = try b.queue.insert(0u64, move q)
+        return
+    }
+    b.head -= 1u64
+    b.queue[b.head] = move q
+}
+
+fn EventInbox.take(mut b: EventInbox) -> Option<QueuedEvent> {
+    if b.head >= b.queue.len() {
+        b.queue.clear()
+        b.head = 0u64
+        return .None
+    }
+    let q = std.mem.replace(mut b.queue[b.head], QueuedEvent { at: zrowui_core_wire.Handle.null(), route: .Target, event: UiEvent.of(.Click), from_key: false, claim: KeyClaim.none() })
+    b.head += 1u64
+    .Some(move q)
+}
+
+/// What a node last reported to its layout and scroll handlers.
+@derive(Copy)
+pub struct NodeWatch {
+    pub listed: bool
+    pub born: u64
+    pub has_box: bool
+    pub box: [f32; 4]
+    pub has_win_box: bool
+    pub win_box: [f32; 4]
+    pub has_scroll: bool
+    pub scroll: [f64; 2]
+    pub has_edge: bool
+    pub edge: [bool; 2]
+    pub zoom: Option<zrowui_core_ax.PanZoomNow>
+}
+
+pub fn NodeWatch.new() -> NodeWatch {
+    NodeWatch {
+        listed: false, born: 0u64, has_box: false, box: [0.0f32; 4], has_win_box: false, win_box: [0.0f32; 4],
+        has_scroll: false, scroll: [0.0f64; 2], has_edge: false, edge: [false; 2], zoom: .None,
+    }
+}
+
+fn watch_node<Msg>(mut r: Reconciler<Msg>, slot: u32) {
+    let i = slot.to_u64()
+    if r.nodes[i].watch.listed { return }
+    for k in 0u64..r.nodes[i].handlers.len() {
+        match r.nodes[i].handlers[k].on {
+            .Layout | .WindowLayout | .Scroll | .ScrollEdge | .Range | .PanZoom => {
+                r.nodes[i].watch.listed = true
+                r.nodes[i].watch.born = r.inbox.seen_frame
+                r.inbox.watched.push(slot)
+                return
+            },
+            _ => {},
+        }
+    }
+}
+
+/// The node is a press target: presses inside it that no closer target takes are its own.
+fn takes_presses<Msg>(n: MountedNode<Msg>) -> bool {
+    if n.clickable { return true }
+    for i in 0u64..n.handlers.len() {
+        match n.handlers[i].on {
+            .Click | .DoubleClick | .PointerDown | .PointerUp | .PointerMove | .ContextMenu => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+fn pointer_word<Msg>(n: MountedNode<Msg>) -> u64 {
+    let w: u64 = 0u64
+    if n.clickable { w = zrowui_core_tree.POINTER_GESTURE | zrowui_core_tree.POINTER_HOVER }
+    if n.stateful || n.group.len() > 0u64 { w = w | zrowui_core_tree.POINTER_HOVER }
+    for i in 0u64..n.handlers.len() {
+        match n.handlers[i].on {
+            .Click | .DoubleClick | .PointerDown | .PointerUp | .ContextMenu => {
+                w = w | zrowui_core_tree.POINTER_GESTURE | zrowui_core_tree.POINTER_HOVER
+            }
+            .PointerMove => {
+                w = w | zrowui_core_tree.POINTER_GESTURE | zrowui_core_tree.POINTER_HOVER | zrowui_core_tree.POINTER_MOVES
+            }
+            .Hover | .HoverEnd => {
+                w = w | zrowui_core_tree.POINTER_HOVER
+            }
+            _ => {}
+        }
+    }
+    w
+}
+
+fn layer_word<Msg>(n: MountedNode<Msg>) -> u64 {
+    let w: u64 = if n.focus_trap { zrowui_core_tree.LAYER_FOCUS_TRAP.to_u64() } else { 0u64 }
+    for i in 0u64..n.handlers.len() {
+        match n.handlers[i].on {
+            .PressOutside | .Dismiss => {
+                w = w | zrowui_core_tree.LAYER_OUTSIDE.to_u64()
+                break
+            }
+            _ => {}
+        }
+    }
+    w
+}
+
+fn MountedNode.focusable_by_press<Msg>(n: MountedNode<Msg>) -> bool {
+    if n.focusable || n.clickable { return true }
+    for i in 0u64..n.handlers.len() {
+        match n.handlers[i].on {
+            .Click | .Hover | .HoverEnd | .PointerDown | .PointerUp | .Focus | .Blur | .Input => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+/// The message node `n` has for `ev`, and whether it takes a key without being asked.
+fn message_for<Msg: std.Clone>(n: MountedNode<Msg>, ev: UiEvent) -> Option<(Msg, bool)> {
+    if ev.kind is .KeyDown {
+        for i in 0u64..n.handlers.len() {
+            if n.handlers[i].on == .Chord && n.handlers[i].chord.matches(ev) { return .Some((n.handlers[i].msg.clone(), true)) }
+        }
+    }
+    for i in 0u64..n.handlers.len() {
+        if n.handlers[i].on == ev.kind { return .Some((n.handlers[i].msg.clone(), false)) }
+    }
+    .None
+}
+
+fn slot_of<Msg>(r: Reconciler<Msg>, h: zrowui_core_wire.Handle) -> u32 {
+    if r.handle_to_slot.lookup(handle_key(h)) is .Some(s) { return s }
+    // Keys with no focus and events of the window itself belong to the root view.
+    if h.generation != 0u32 && h == r.inbox.win { r.root_slot } else { zrowui_core_wire.NONE_INDEX }
+}
+
+/// Hands out `q` at the first node from `slot` up that has a message for it.
+fn deliver_from<Msg: std.Clone>(mut r: Reconciler<Msg>, move q: QueuedEvent, slot: u32) -> Option<Delivery<Msg>> {
+    let s = slot
+    while s != zrowui_core_wire.NONE_INDEX {
+        let i = s.to_u64()
+        if !r.nodes[i].alive { break }
+        if !r.nodes[i].disabled {
+            if message_for<Msg>(r.nodes[i], q.event) is .Some((msg, takes)) {
+                q.at = r.nodes[i].handle
+                q.event.target_id = r.nodes[i].test_id.clone()
+                r.inbox.handled = takes
+                if q.event.kind is .Click {
+                    r.extras.acts.clicked = q.at
+                    feel_click<Msg>(mut r, s, q.event.from_keyboard)
+                }
+                if q.event.kind is .Input { field_told<Msg>(mut r, s) }
+                let ev = q.event.clone()
+                r.inbox.current.clear()
+                r.inbox.current.push(move q)
+                return .Some(Delivery { msg: move msg, event: move ev })
+            }
+        }
+        if q.route is .Target || s == q.claim.slot { break }
+        s = if q.route is .Bubble { key_parent<Msg>(r, s) } else { r.nodes[i].parent }
+    }
+    .None
+}
+
+/// The next message, or `.None` when there is nothing left. Answer with `mark_handled` before asking again.
+pub fn Reconciler.next_delivery<Msg: std.Clone>(
+    mut r: Reconciler<Msg>,
+    mut engine: zrowui_engine.EngineContext,
+) -> Option<Delivery<Msg>> {
+    let _ = r.sync_interaction_styles(mut engine)
+    loop () {
+        if r.inbox.current.len() > 0u64 {
+            let q = r.inbox.current.pop() catch { NotFound => { break } }
+            if r.inbox.handled && q.event.kind is .KeyDown { r.inbox.mute_text = true }
+            if !r.inbox.handled {
+                let ev = q.event.clone()
+                let claim = q.claim
+                let from = slot_of<Msg>(r, q.at)
+                if q.route is .Bubble && from != zrowui_core_wire.NONE_INDEX {
+                    let up = if from == claim.slot { zrowui_core_wire.NONE_INDEX } else { key_parent<Msg>(r, from) }
+                    if deliver_from<Msg>(mut r, move q, up) is .Some(d) { return .Some(move d) }
+                }
+                if !run_claim<Msg>(mut r, mut engine, claim, ev) { key_default<Msg>(mut r, mut engine, ev) }
+            }
+        }
+        if r.inbox.take() is .Some(q) {
+            // The text of a key an update took does not come. It may be a separate event of the window, so this outlives the queue.
+            if q.event.kind is .KeyDown || q.event.kind is .KeyUp { r.inbox.mute_text = false }
+            if q.from_key && r.inbox.mute_text { continue }
+            let at = slot_of<Msg>(r, q.at)
+            if q.event.kind is .TextInput && field_types<Msg>(mut r, mut engine, at, q.event.value) { continue }
+            if q.event.kind is .KeyDown { describe_caret<Msg>(r, engine, at, mut q.event) }
+            let ev = q.event.clone()
+            let claim = key_claim<Msg>(r, engine, ev, at)
+            q.claim = claim
+            let from = if claim.direct { zrowui_core_wire.NONE_INDEX } else { at }
+            if deliver_from<Msg>(mut r, move q, from) is .Some(d) { return .Some(move d) }
+            if !run_claim<Msg>(mut r, mut engine, claim, ev) { key_default<Msg>(mut r, mut engine, ev) }
+            continue
+        }
+        if !collect_events<Msg>(mut r, mut engine) { break }
+    }
+    .None
+}
+
+/// Something is waiting to be handed out.
+pub fn Reconciler.has_pending<Msg>(r: Reconciler<Msg>, engine: zrowui_engine.EngineContext) -> bool {
+    r.inbox.head < r.inbox.queue.len() || !engine.input_records.is_empty()
+}
+
+/// The app acted on the message last handed out: a key goes no further.
+pub fn Reconciler.mark_handled<Msg>(mut r: Reconciler<Msg>) { r.inbox.handled = true }
+
+/// All messages at once, each taken as handled. `next_delivery` gives the event data and lets keys go on.
+pub fn Reconciler.dispatch_events<Msg: std.Clone>(
+    mut r: Reconciler<Msg>,
+    mut engine: zrowui_engine.EngineContext,
+    mut out_msgs: Vec<Msg>,
+) {
+    while r.next_delivery(mut engine) is .Some(d) {
+        r.mark_handled()
+        out_msgs.push(d.msg.clone())
+    }
+}
+
+/// What a key does when no handler took it.
+fn key_default<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext, ev: UiEvent) {
+    let focus = engine.live_focus(r.inbox.win) ?? zrowui_core_wire.Handle.null()
+    if ev.kind is .KeyUp {
+        let armed = r.inbox.space_on
+        if ev.key == " " {
+            r.inbox.space_on = zrowui_core_wire.Handle.null()
+            if armed.generation != 0u32 && armed == focus && !ev.cancelled && !engine.pump.zoom.space_used { key_click<Msg>(mut r, engine, focus, ev) }
+        }
+        return
+    }
+    if !(ev.kind is .KeyDown) { return }
+    let menu = ev.key == "ContextMenu" && ev.mods() == 0u32 || ev.key == "F10" && ev.mods() == zrowui_core_wire.INPUT_MOD_SHIFT
+    if menu {
+        let at = if focus.generation != 0u32 { focus } else { r.inbox.win }
+        let m = keyboard_event(engine, at, .ContextMenu, ev)
+        r.inbox.put(at, .Nearest, move m)
+        return
+    }
+    if ev.ctrl || ev.alt || ev.meta { return }
+    // A field has its own Enter and Space.
+    if doc_at<Msg>(r, engine, slot_of_live<Msg>(r, focus)).is_some() { return }
+    if ev.key == "Enter" && !ev.repeat { key_click<Msg>(mut r, engine, focus, ev) }
+    if ev.key == " " && !ev.repeat { r.inbox.space_on = focus }
+}
+
+/// An event the keyboard made at a node: its place is the middle of the node.
+fn keyboard_event(engine: zrowui_engine.EngineContext, at: zrowui_core_wire.Handle, kind: On, key: UiEvent) -> UiEvent {
+    let ev = UiEvent.of(kind)
+    ev.from_keyboard = true
+    ev.set_mods(key.mods())
+    if engine.window_rect(at) is .Some(b) {
+        ev.box_x = b.x
+        ev.box_y = b.y
+        ev.box_w = b.w
+        ev.box_h = b.h
+        ev.local_x = b.w / 2.0f32
+        ev.local_y = b.h / 2.0f32
+        ev.x = b.x + ev.local_x
+        ev.y = b.y + ev.local_y
+    }
+    ev
+}
+
+fn key_click<Msg>(mut r: Reconciler<Msg>, engine: zrowui_engine.EngineContext, at: zrowui_core_wire.Handle, key: UiEvent) {
+    if at.generation == 0u32 { return }
+    let ev = keyboard_event(engine, at, .Click, key)
+    ev.click_count = 1u32
+    r.inbox.put(at, .Target, move ev)
+}
+
+/// Reads what the engine has produced into the queue. Returns whether there was anything.
+fn collect_events<Msg>(mut r: Reconciler<Msg>, mut engine: zrowui_engine.EngineContext) -> bool {
+    let recs = engine.drain_input_records()
+    let texts = engine.drain_texts()
+    for i in 0u64..recs.len() { queue_record<Msg>(mut r, engine, recs[i], texts) }
+    if !recs.is_empty() { return true }
+    if engine.pump.frame_epoch == r.inbox.seen_frame { return false }
+    r.inbox.seen_frame = engine.pump.frame_epoch
+    collect_geometry<Msg>(mut r, engine)
+    r.inbox.queue.len() > 0u64
+}
+
+fn pointer_event(kind: On, b: [u8]) -> UiEvent {
+    let ev = UiEvent.of(kind)
+    ev.local_x = zrowui_core_input.get_f32_le(b, 8u64)
+    ev.local_y = zrowui_core_input.get_f32_le(b, 12u64)
+    ev.x = zrowui_core_input.get_f32_le(b, 16u64)
+    ev.y = zrowui_core_input.get_f32_le(b, 20u64)
+    ev.button = zrowui_core_input.get_u32_le(b, 24u64)
+    ev.set_mods(zrowui_core_input.get_u32_le(b, 28u64))
+    ev.box_x = zrowui_core_input.get_f32_le(b, 44u64)
+    ev.box_y = zrowui_core_input.get_f32_le(b, 48u64)
+    ev.box_w = zrowui_core_input.get_f32_le(b, 52u64)
+    ev.box_h = zrowui_core_input.get_f32_le(b, 56u64)
+    ev.click_count = zrowui_core_input.get_u32_le(b, 60u64)
+    ev.cancelled = (zrowui_core_input.get_u32_le(b, 64u64) & zrowui_core_input.INPUT_POINTER_FLAG_CANCELLED) != 0u32
+    ev
+}
+
+fn queue_record<Msg>(mut r: Reconciler<Msg>, engine: zrowui_engine.EngineContext, rec: zrowui_core_input.InputEventRecord, texts: Vec<zrowui_engine.TextArrival>) {
+    if rec.len < 8u32 { return }
+    let b = rec.bytes[0u64..rec.len.to_u64()]
+    let t = rec.event_type
+    let h = zrowui_core_wire.Handle.new(zrowui_core_input.get_u32_le(b, 0u64), zrowui_core_input.get_u32_le(b, 4u64))
+    if t == zrowui_engine.EVT_LOCAL_TEXT {
+        let n = zrowui_core_input.get_u32_le(b, 8u64).to_u64()
+        if n >= texts.len() { return }
+        let ev = UiEvent.of(.TextInput)
+        ev.value = texts[n].text.clone()
+        r.inbox.queue.push(QueuedEvent { at: h, route: .Nearest, event: move ev, from_key: texts[n].from_key, claim: KeyClaim.none() })
+        return
+    }
+    if t == zrowui_core_input.EVT_PRESS {
+        if click_is_muted<Msg>(r, h) { return }
+        // A node may be a press target for its context menu alone; the click then belongs to the one around it.
+        let ev = pointer_event(.Click, b)
+        // Only the press itself carries the count.
+        ev.click_count = std.num.max(r.inbox.clicks, 1u32)
+        r.inbox.put(h, .Nearest, move ev)
+    } else if t == zrowui_core_input.EVT_DOUBLE_PRESS {
+        r.inbox.put(h, .Target, pointer_event(.DoubleClick, b))
+    } else if t == zrowui_core_input.EVT_POINTER_DOWN {
+        let ev = pointer_event(.PointerDown, b)
+        let menu = ev.button == 1u32
+        r.inbox.clicks = ev.click_count
+        r.inbox.put(h, .Target, move ev)
+        if menu { r.inbox.put(h, .Nearest, pointer_event(.ContextMenu, b)) }
+    } else if t == zrowui_core_input.EVT_POINTER_UP {
+        r.inbox.put(h, .Target, pointer_event(.PointerUp, b))
+    } else if t == zrowui_core_input.EVT_POINTER_MOVE {
+        r.inbox.put(h, .Target, pointer_event(.PointerMove, b))
+    } else if t == zrowui_core_input.EVT_POINTER_ENTER {
+        r.inbox.put(h, .Target, pointer_event(.Hover, b))
+    } else if t == zrowui_core_input.EVT_POINTER_LEAVE {
+        r.inbox.put(h, .Target, pointer_event(.HoverEnd, b))
+    } else if t == zrowui_core_input.EVT_PRESS_OUTSIDE {
+        r.inbox.put(h, .Target, UiEvent.of(.PressOutside))
+        pressed_outside<Msg>(mut r, engine, h)
+    } else if t == zrowui_core_input.EVT_FOCUS {
+        r.inbox.put(h, .Target, UiEvent.of(.Focus))
+    } else if t == zrowui_core_input.EVT_BLUR {
+        r.inbox.space_on = zrowui_core_wire.Handle.null()
+        r.inbox.put(h, .Target, UiEvent.of(.Blur))
+    } else if t == zrowui_core_input.EVT_KEY_DOWN || t == zrowui_core_input.EVT_KEY_UP {
+        r.inbox.put(h, .Bubble, key_event(if t == zrowui_core_input.EVT_KEY_DOWN { .KeyDown } else { .KeyUp }, b))
+    } else if t == zrowui_core_input.EVT_WHEEL {
+        let ev = UiEvent.of(.Wheel)
+        ev.local_x = zrowui_core_input.get_f32_le(b, 8u64)
+        ev.local_y = zrowui_core_input.get_f32_le(b, 12u64)
+        ev.x = zrowui_core_input.get_f32_le(b, 16u64)
+        ev.y = zrowui_core_input.get_f32_le(b, 20u64)
+        ev.delta_x = zrowui_core_input.get_f32_le(b, 24u64)
+        ev.delta_y = zrowui_core_input.get_f32_le(b, 28u64)
+        ev.set_mods(zrowui_core_input.get_u32_le(b, 32u64))
+        ev.precise = (zrowui_core_input.get_u32_le(b, 36u64) & zrowui_core_input.INPUT_WHEEL_FLAG_PRECISE) != 0u32
+        ev.momentum = zrowui_core_input.get_u32_le(b, 44u64) != 0u32
+        r.inbox.put(h, .Nearest, move ev)
+    }
+}
+
+fn key_event(kind: On, b: [u8]) -> UiEvent {
+    let ev = UiEvent.of(kind)
+    ev.set_mods(zrowui_core_input.get_u32_le(b, 8u64))
+    let flags = zrowui_core_input.get_u32_le(b, 12u64)
+    ev.repeat = (flags & zrowui_core_input.INPUT_KEY_FLAG_REPEAT) != 0u32
+    ev.from_text_field = (flags & zrowui_core_input.INPUT_KEY_FLAG_FROM_TEXT_FIELD) != 0u32
+    ev.cancelled = (flags & zrowui_core_input.INPUT_KEY_FLAG_CANCELLED) != 0u32
+    let n = std.num.min(zrowui_core_input.get_u32_le(b, 28u64).to_u64(), 32u64)
+    ev.key = std.text.from_utf8_slice(b[32u64..32u64 + n]) catch { _ => "" }
+    if b.len() >= 68u64 { ev.code = zrowui_core_input.get_u32_le(b, 64u64) }
+    ev
+}
+
+/// Layout and scroll handlers whose box, offset or edge is not what they last heard. Runs once per drawn frame.
+fn collect_geometry<Msg>(mut r: Reconciler<Msg>, engine: zrowui_engine.EngineContext) {
+    let keep: u64 = 0u64
+    for w in 0u64..r.inbox.watched.len() {
+        let slot = r.inbox.watched[w]
+        let i = slot.to_u64()
+        if i >= r.nodes.len() || !r.nodes[i].alive || !r.nodes[i].watch.listed { continue }
+        r.inbox.watched[keep] = slot
+        keep += 1u64
+        let h = r.nodes[i].handle
+        if any_handler<Msg>(r.nodes[i].handlers, .Layout) && h.index.to_u64() < engine.ctx.tree.layout.boxes.len() {
+            let b = engine.ctx.tree.layout.boxes[h.index.to_u64()]
+            let now = [b.x, b.y, b.w, b.h]
+            if !r.nodes[i].watch.has_box || r.nodes[i].watch.box != now {
+                r.nodes[i].watch.has_box = true
+                r.nodes[i].watch.box = now
+                r.inbox.put(h, .Target, box_event(.Layout, now))
+            }
+        }
+        if any_handler<Msg>(r.nodes[i].handlers, .WindowLayout) {
+            if engine.window_rect(h) is .Some(b) {
+                let now = [b.x, b.y, b.w, b.h]
+                if !r.nodes[i].watch.has_win_box || r.nodes[i].watch.win_box != now {
+                    r.nodes[i].watch.has_win_box = true
+                    r.nodes[i].watch.win_box = now
+                    r.inbox.put(h, .Target, box_event(.WindowLayout, now))
+                }
+            }
+        }
+        if any_handler<Msg>(r.nodes[i].handlers, .PanZoom) && engine.pan_zoom_info(h) is .Some(z) {
+            if zoom_news(r.nodes[i].watch.zoom, z, r.extras.pan_zooms.lookup(slot) ?? false) {
+                r.nodes[i].watch.zoom = .Some(z)
+                let ev = UiEvent.of(.PanZoom)
+                ev.zoom = z
+                r.inbox.put(h, .Target, move ev)
+            }
+        }
+        if engine.scroll_info(h) is .Some(s) {
+            let at = [s.x, s.y]
+            let was = if r.nodes[i].watch.has_scroll { r.nodes[i].watch.scroll } else { [0.0f64, 0.0f64] }
+            if was != at && any_handler<Msg>(r.nodes[i].handlers, .Scroll) {
+                r.inbox.put(h, .Target, scroll_event(.Scroll, s))
+            }
+            r.nodes[i].watch.has_scroll = true
+            r.nodes[i].watch.scroll = at
+            let edge = [s.at_start, s.at_end]
+            if (!r.nodes[i].watch.has_edge || r.nodes[i].watch.edge != edge) && any_handler<Msg>(r.nodes[i].handlers, .ScrollEdge) {
+                r.inbox.put(h, .Target, scroll_event(.ScrollEdge, s))
+            }
+            r.nodes[i].watch.has_edge = true
+            r.nodes[i].watch.edge = edge
+        }
+    }
+    r.inbox.watched.truncate(keep)
+}
+
+fn box_event(kind: On, b: [f32; 4]) -> UiEvent {
+    let ev = UiEvent.of(kind)
+    ev.box_x = b[0]
+    ev.box_y = b[1]
+    ev.box_w = b[2]
+    ev.box_h = b[3]
+    ev
+}
+
+fn scroll_event(kind: On, s: zrowui_engine.ScrollInfo) -> UiEvent {
+    let ev = UiEvent.of(kind)
+    ev.scroll_x = s.x.to_f32()
+    ev.scroll_y = s.y.to_f32()
+    ev.max_x = s.max_x.to_f32()
+    ev.max_y = s.max_y.to_f32()
+    ev.view_w = s.view_w
+    ev.view_h = s.view_h
+    ev.at_start = s.at_start
+    ev.at_end = s.at_end
+    ev
+}

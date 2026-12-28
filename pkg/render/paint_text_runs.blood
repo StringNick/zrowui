@@ -1,0 +1,776 @@
+// Plain, rich, and owned-layout text run emission + decorations (`render/paint_text.zig` part 2).
+namespace zrowui_render
+
+/// Cold fallback for `paint_unit_line_glyphs_fast` when a glyph misses `atlases.mask.hot`.
+fn place_unit_glyph_miss(
+    mut engine: zrowui_text_engine.PortableEngine,
+    mut atlases: GlyphAtlases,
+    mut glyph_scratch: Vec<u8>,
+    g: zrowui_text_engine.ShapedGlyphOut,
+    ix: i32,
+    glyph_base: i32,
+    sub: u8,
+    steps: u8,
+    shade: u8,
+    mode: zrowui_text_engine.Smoothing,
+    mode_byte: u8,
+) -> zrowui_render_raster.PlacedGlyph needs { zrowui_text_engine.HbC } {
+    let mask_key = zrowui_render_raster.GlyphKey {
+        font: g.font,
+        glyph: g.id,
+        sub: sub,
+        shade: shade,
+        mode: mode_byte,
+    }
+    if atlases.mask.lookup(mask_key) is .Some(e) {
+        if e.w == 0u16 || e.h == 0u16 {
+            return zrowui_render_raster.PlacedGlyph.default()
+        }
+        let shrink = e.shrink.to_u32()
+        let dw: u16 = if shrink > 1u32 { (e.w.to_u32() * shrink).to_u16() } else { 0u16 }
+        let dh: u16 = if shrink > 1u32 { (e.h.to_u32() * shrink).to_u16() } else { 0u16 }
+        return zrowui_render_raster.PlacedGlyph {
+            x: ix + e.left.to_i32(),
+            y: glyph_base - e.top.to_i32(),
+            ax: e.x,
+            ay: e.y,
+            w: e.w,
+            h: e.h,
+            color: false,
+            filter_mask: false,
+            dw: dw,
+            dh: dh,
+            big: 0u32,
+        }
+    }
+    place_glyph(mut engine, mut atlases, mut glyph_scratch, g, ix, glyph_base, sub, steps, shade, mode, false, 0i8, 1.0f32)
+}
+
+/// Single-line unit-zoom non-Android non-exact glyph placement fast path.
+/// Probes `atlases.mask.hot` directly inline without copying `GlyphHotSlot` or spilling cold miss state.
+@overflow(wrap)
+fn paint_unit_line_glyphs_fast(
+    mut engine: zrowui_text_engine.PortableEngine,
+    mut atlases: GlyphAtlases,
+    mut glyph_scratch: Vec<u8>,
+    line: zrowui_text_engine.TextLine,
+    glyphs: [zrowui_text_engine.ShapedGlyphOut],
+    font_size_px: f32,
+    color: zrowui_core_anim.Color,
+    shade: u8,
+    mode: zrowui_text_engine.Smoothing,
+    mode_byte: u8,
+    x_off: f32,
+    y: f32,
+    opacity: f32,
+    matrix: u32,
+    mut out: zrowui_render_raster.OpList,
+) needs { zrowui_text_engine.HbC } {
+    let .Some(base) = baseline_pixel(y + line.baseline) else { return }
+    let g0 = line.first.to_u64()
+    let g1 = g0 + line.count.to_u64()
+    let g_end = if g1 < glyphs.len() { g1 } else { glyphs.len() }
+    if g0 >= g_end { return }
+    let steps = subpixel_steps(font_size_px)
+    let s_f = steps.to_f32()
+    let s_max_i = steps.to_i32() - 1i32
+    let first = out.glyphs.len().to_u32()
+    out.glyphs.reserve(g_end - g0)
+    let min_xi = std.i32.MAX
+    let min_yi = std.i32.MAX
+    let max_xi = std.i32.MIN
+    let max_yi = std.i32.MIN
+    let hgen = atlases.mask.hot_gen
+    let aframe = atlases.mask.frame
+    let tag_tail = (shade.to_u64() << 8u64) | (mode_byte.to_u64() << 16u64)
+    let hits: u64 = 0u64
+    let last_shelf: u32 = 0xFFFF_FFFFu32
+
+    for gi in g0..g_end {
+        let g = glyphs[gi]
+        let pen = x_off + g.x
+        if !(pen >= -1073741824.0f32 && pen <= 1073741824.0f32) { continue }
+        let fl = std.f32.floor(pen)
+        let ix = fl.to_i32()
+        let ti = ((pen - fl) * s_f).to_i32()
+        let sub = (if ti < 0i32 { 0i32 } else if ti > s_max_i { s_max_i } else { ti }).to_u8()
+        let glyph_base = if g.y == 0.0f32 {
+            base
+        } else {
+            baseline_pixel(y + line.baseline + g.y) ?? base
+        }
+        let hh = (g.id.to_u64() * 0x9E37_79B9_7F4A_7C15u64)
+            ^ (g.font.to_u64() * 0xBF58_476D_1CE4_E5B9u64)
+            ^ ((sub.to_u64() | tag_tail) * 0x94D0_49BB_1331_11EBu64)
+        let hi = (hh ^ (hh >> 32u64)) & zrowui_render_raster.GLYPH_HOT_MASK
+        let hs = atlases.mask.hot[hi]
+        let placed = if hs.gen == hgen
+            && hs.key.glyph == g.id
+            && hs.key.font == g.font
+            && hs.key.sub == sub
+            && hs.key.shade == shade
+            && hs.key.mode == mode_byte
+        {
+            hits += 1u64
+            let e = hs.slot.e
+            if e.w == 0u16 || e.h == 0u16 { continue }
+            let sh_id = hs.slot.shelf
+            if sh_id != last_shelf {
+                last_shelf = sh_id
+                let si = sh_id.to_u64()
+                if atlases.mask.shelves[si].used != aframe {
+                    atlases.mask.shelves[si].used = aframe
+                }
+            }
+            let shrink = e.shrink.to_u32()
+            let dw: u16 = if shrink > 1u32 { (e.w.to_u32() * shrink).to_u16() } else { 0u16 }
+            let dh: u16 = if shrink > 1u32 { (e.h.to_u32() * shrink).to_u16() } else { 0u16 }
+            zrowui_render_raster.PlacedGlyph {
+                x: ix + e.left.to_i32(),
+                y: glyph_base - e.top.to_i32(),
+                ax: e.x,
+                ay: e.y,
+                w: e.w,
+                h: e.h,
+                color: false,
+                filter_mask: false,
+                dw: dw,
+                dh: dh,
+                big: 0u32,
+            }
+        } else {
+            let p = place_unit_glyph_miss(
+                mut engine, mut atlases, mut glyph_scratch,
+                g, ix, glyph_base, sub, steps, shade, mode, mode_byte,
+            )
+            hgen = atlases.mask.hot_gen
+            aframe = atlases.mask.frame
+            last_shelf = 0xFFFF_FFFFu32
+            if p.w == 0u16 || p.h == 0u16 { continue }
+            p
+        }
+        let px0 = placed.x
+        let py0 = placed.y
+        let pw = if placed.dw != 0u16 { placed.dw.to_i32() } else { placed.w.to_i32() }
+        let ph = if placed.dh != 0u16 { placed.dh.to_i32() } else { placed.h.to_i32() }
+        let px1 = px0 + pw
+        let py1 = py0 + ph
+        if px0 < min_xi { min_xi = px0 }
+        if py0 < min_yi { min_yi = py0 }
+        if px1 > max_xi { max_xi = px1 }
+        if py1 > max_yi { max_yi = py1 }
+        out.glyphs.push(placed)
+    }
+    if hits != 0u64 {
+        atlases.mask.hot_hits += hits
+    }
+    let count = out.glyphs.len().to_u32() - first
+    if count > 0u32 {
+        out.ops.push(zrowui_render_raster.RenderOp {
+            kind: .Glyphs,
+            rect: [min_xi.to_f32(), min_yi.to_f32(), (max_xi - min_xi).to_f32(), (max_yi - min_yi).to_f32()],
+            radii: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            color: color,
+            blur: 0.0f32,
+            border_w: 0.0f32,
+            border: zrowui_core_anim.COLOR_CLEAR,
+            opacity: opacity,
+            first: first,
+            count: count,
+            continuous: false,
+            fx: 0u32,
+            transform: matrix,
+        })
+    }
+}
+
+fn paint_plain_lines_glyphs_core(
+    mut engine: zrowui_text_engine.PortableEngine,
+    mut atlases: GlyphAtlases,
+    mut glyph_scratch: Vec<u8>,
+    lines: [zrowui_text_engine.TextLine],
+    glyphs: [zrowui_text_engine.ShapedGlyphOut],
+    font_size_px: f32,
+    text_color: zrowui_core_tree.Color,
+    font_smoothing: zrowui_core_tree.FontSmoothing,
+    text_align: u8,
+    x: f32,
+    y: f32,
+    w: f32,
+    opacity: f32,
+    zm: ZoomState,
+    mut out: zrowui_render_raster.OpList,
+) needs { zrowui_text_engine.HbC } {
+    let color = to_anim_color(text_color)
+    let shade = shade_of(color)
+    let mode = to_engine_smoothing(font_smoothing)
+    let mode_byte = to_engine_smoothing_byte(mode)
+    let is_android = mode == .Android
+    let is_unit_zoom = zm.k == 1.0f32 && zm.bucket == 0i8
+    if lines.len() == 1u64 && is_unit_zoom && !is_android && atlases.mask.hot.len() == zrowui_render_raster.GLYPH_HOT_LEN {
+        let dx = line_shift(text_align, w, lines[0])
+        paint_unit_line_glyphs_fast(
+            mut engine, mut atlases, mut glyph_scratch,
+            lines[0], glyphs, font_size_px, color, shade, mode, mode_byte,
+            x + dx, y, opacity, zm.matrix, mut out,
+        )
+        return
+    }
+    let steps = subpixel_steps(font_size_px * zm.k)
+    let s_f = steps.to_f32()
+    let s_max_i = steps.to_i32() - 1i32
+    let is_exact = zm.bucket == ZOOM_EXACT
+    let exact_hi: u32 = if is_exact { std.f32.round(zm.k * 1000.0f32).to_u32() << 16u32 } else { 0u32 }
+    let first = out.glyphs.len().to_u32()
+    out.glyphs.reserve(glyphs.len())
+    let min_xi = std.i32.MAX
+    let min_yi = std.i32.MAX
+    let max_xi = std.i32.MIN
+    let max_yi = std.i32.MIN
+
+    for li in 0u64..lines.len() {
+        let line = lines[li]
+        let .Some(base) = baseline_pixel((y + line.baseline) * zm.k) else {
+            continue
+        }
+        let dx = line_shift(text_align, w, line)
+        let x_off = x + dx
+        let g0 = line.first.to_u64()
+        let g1 = g0 + line.count.to_u64()
+        let g_end = if g1 < glyphs.len() { g1 } else { glyphs.len() }
+        for gi in g0..g_end {
+            let g = glyphs[gi]
+            let pen = if is_unit_zoom { x_off + g.x } else { (x_off + g.x) * zm.k }
+            if !(pen >= -1073741824.0f32 && pen <= 1073741824.0f32) {
+                continue
+            }
+            let fl = std.f32.floor(pen)
+            let ix = fl.to_i32()
+            let sub: u8 = if is_android {
+                0u8
+            } else {
+                let ti = ((pen - fl) * s_f).to_i32()
+                let clamped = if ti < 0i32 { 0i32 } else if ti > s_max_i { s_max_i } else { ti }
+                clamped.to_u8()
+            }
+            let glyph_base = if g.y == 0.0f32 {
+                base
+            } else {
+                baseline_pixel((y + line.baseline + g.y) * zm.k) ?? base
+            }
+            let zfont = if is_unit_zoom { g.font } else { zrowui_render_raster.zoomed_font(g.font, zm.bucket) }
+            let gid = if is_exact { g.id | exact_hi } else { g.id }
+            let mask_key = zrowui_render_raster.GlyphKey {
+                font: zfont,
+                glyph: gid,
+                sub: sub,
+                shade: shade,
+                mode: mode_byte,
+            }
+            let placed = if atlases.mask.lookup(mask_key) is .Some(e) {
+                if e.w == 0u16 || e.h == 0u16 {
+                    continue
+                }
+                let shrink = e.shrink.to_u32()
+                let dw: u16 = if shrink > 1u32 { (e.w.to_u32() * shrink).to_u16() } else { 0u16 }
+                let dh: u16 = if shrink > 1u32 { (e.h.to_u32() * shrink).to_u16() } else { 0u16 }
+                zrowui_render_raster.PlacedGlyph {
+                    x: ix + e.left.to_i32(),
+                    y: glyph_base - e.top.to_i32(),
+                    ax: e.x,
+                    ay: e.y,
+                    w: e.w,
+                    h: e.h,
+                    color: false,
+                    filter_mask: false,
+                    dw: dw,
+                    dh: dh,
+                    big: 0u32,
+                }
+            } else {
+                let p = place_glyph(
+                    mut engine,
+                    mut atlases,
+                    mut glyph_scratch,
+                    g,
+                    ix,
+                    glyph_base,
+                    sub,
+                    steps,
+                    shade,
+                    mode,
+                    false,
+                    zm.bucket,
+                    zm.k,
+                )
+                if p.w == 0u16 || p.h == 0u16 {
+                    continue
+                }
+                p
+            }
+            let px0 = placed.x
+            let py0 = placed.y
+            let pw = if placed.dw != 0u16 { placed.dw.to_i32() } else { placed.w.to_i32() }
+            let ph = if placed.dh != 0u16 { placed.dh.to_i32() } else { placed.h.to_i32() }
+            let px1 = px0 + pw
+            let py1 = py0 + ph
+            if px0 < min_xi { min_xi = px0 }
+            if py0 < min_yi { min_yi = py0 }
+            if px1 > max_xi { max_xi = px1 }
+            if py1 > max_yi { max_yi = py1 }
+            out.glyphs.push(placed)
+        }
+    }
+    let count = out.glyphs.len().to_u32() - first
+    if count > 0u32 {
+        let op = zrowui_render_raster.render_op_default(.Glyphs)
+        op.rect = [min_xi.to_f32(), min_yi.to_f32(), (max_xi - min_xi).to_f32(), (max_yi - min_yi).to_f32()]
+        op.color = color
+        op.first = first
+        op.count = count
+        op.opacity = opacity
+        op.transform = zm.matrix
+        out.ops.push(op)
+    }
+}
+
+fn paint_plain_lines_glyphs(
+    mut engine: zrowui_text_engine.PortableEngine,
+    mut atlases: GlyphAtlases,
+    mut glyph_scratch: Vec<u8>,
+    lines: [zrowui_text_engine.TextLine],
+    glyphs: [zrowui_text_engine.ShapedGlyphOut],
+    font_size_px: f32,
+    st: zrowui_core_tree.PaintStyle,
+    x: f32,
+    y: f32,
+    w: f32,
+    opacity: f32,
+    zm: ZoomState,
+    mut out: zrowui_render_raster.OpList,
+) needs { zrowui_text_engine.HbC } {
+    paint_plain_lines_glyphs_core(
+        mut engine, mut atlases, mut glyph_scratch, lines, glyphs, font_size_px,
+        st.text_color, st.font_smoothing, st.text_align, x, y, w, opacity, zm, mut out,
+    )
+}
+
+pub fn paint_plain_shaped(
+    mut engine: zrowui_text_engine.PortableEngine,
+    mut atlases: GlyphAtlases,
+    mut glyph_scratch: Vec<u8>,
+    shaped: zrowui_text_engine.ShapedResult,
+    font_size_px: f32,
+    st: zrowui_core_tree.PaintStyle,
+    x: f32,
+    y: f32,
+    w: f32,
+    opacity: f32,
+    zm: ZoomState,
+    mut out: zrowui_render_raster.OpList,
+) needs { zrowui_text_engine.HbC } {
+    paint_plain_lines_glyphs(
+        mut engine, mut atlases, mut glyph_scratch,
+        shaped.lines.view_of(), shaped.glyphs.view_of(),
+        font_size_px, st, x, y, w, opacity, zm, mut out,
+    )
+}
+
+/// The lines and glyphs of `s` in one style, `w` pixels wide.
+fn shape_plain_with(
+    mut engine: zrowui_text_engine.PortableEngine,
+    mut shapes: ShapeCache,
+    generation: u64,
+    resources: zrowui_core_tree.ResourceTable,
+    s: str,
+    st: zrowui_core_tree.PaintStyle,
+    scale: f32,
+    w: f32,
+) -> Option<zrowui_text_engine.ShapedResult> needs { zrowui_text_engine.HbC } {
+    let font_px = st.font_size * scale
+    let font = font_of(st, font_px, scale, resources)
+    let opts = zrowui_text_engine.ShapeOpts.default()
+    opts.max_width = if text_wraps(st) || st.ellipsis { w } else { 0.0f32 }
+    opts.max_lines = if st.ellipsis && st.max_lines == 0u32 { 1u32 } else { st.max_lines }
+    opts.ellipsis = st.ellipsis
+    opts.truncate = to_engine_truncate(st.truncate)
+    opts.paragraph = paragraph_of(st, scale)
+    let shaped = shapes.shape(mut engine, s, font, opts, generation) catch { _ => return .None }
+    .Some(shaped)
+}
+
+/// What a kept text has to know of the text just drawn, beside its operations.
+pub struct TextMeta {
+    pub known: bool
+    /// No glyph stands off its line.
+    pub level: bool
+    pub baselines: Vec<f32>
+}
+
+pub fn TextMeta.new() -> TextMeta { TextMeta { known: false, level: false, baselines: [] } }
+
+fn TextMeta.take(mut m: TextMeta, lines: [zrowui_text_engine.TextLine], glyphs: [zrowui_text_engine.ShapedGlyphOut]) {
+    m.known = true
+    m.level = true
+    for i in 0u64..glyphs.len() {
+        if glyphs[i].y != 0.0f32 { m.level = false; break }
+    }
+    m.baselines.clear()
+    for i in 0u64..lines.len() { m.baselines.push(lines[i].baseline) }
+}
+
+/// Draws raw UTF-8 `bytes` in one `TextPaintStyle`, avoiding `PaintStyle` copies and `str` allocation on ASCII fast-path hits.
+fn paint_text_bytes_meta(
+    mut engine: zrowui_text_engine.PortableEngine,
+    mut shapes: ShapeCache,
+    mut atlases: GlyphAtlases,
+    mut glyph_scratch: Vec<u8>,
+    generation: u64,
+    resources: zrowui_core_tree.ResourceTable,
+    bytes: [u8],
+    ts: TextPaintStyle,
+    scale: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    opacity: f32,
+    zm: ZoomState,
+    mut out: zrowui_render_raster.OpList,
+    mut meta: TextMeta,
+) -> Option<TextExtent> needs { zrowui_text_engine.HbC } {
+    meta.known = false
+    if bytes.len() == 0u64 {
+        return .None
+    }
+    let font_px = ts.font_size * scale
+    let wraps = text_wraps_ts(ts)
+    if !wraps && !ts.ellipsis {
+        if ascii_key_of_ts(ts, font_px, scale) is .Some(akey) {
+            let p = ts.para
+            let para = if ts.text_align != ALIGN_JUSTIFY
+                && p.writing_direction == 0u8
+                && p.word_break == 0u8
+                && p.overflow_wrap == 0u8
+                && p.text_wrap == 0u8
+                && p.white_space != 2u8
+                && p.tab_size == 8u8
+                && p.text_indent == 0.0f32
+                && ts.text_box_trim == 0u8
+                && ts.text_box_edge == 0u8
+                && ts.font_padding == 0u8
+                && ts.ellipsis_fitting == 0u8
+            {
+                zrowui_text_engine.ParagraphOpts.default()
+            } else {
+                paragraph_of_ts(ts, scale)
+            }
+            let gbuf = std.mem.take(mut shapes.scratch_glyphs)
+            let fast = engine.try_shape_ascii_key_into(bytes, akey, para, mut gbuf) catch { _ => .None }
+            if fast is .Some((line, _h)) {
+                let first_op = out.ops.len()
+                let mode = to_engine_smoothing(ts.font_smoothing)
+                let dx = line_shift(ts.text_align, w, line)
+                if zm.k == 1.0f32 && zm.bucket == 0i8 && mode != .Android && atlases.mask.hot.len() == zrowui_render_raster.GLYPH_HOT_LEN {
+                    let color = to_anim_color(ts.text_color)
+                    let shade = shade_of(color)
+                    let mode_byte = to_engine_smoothing_byte(mode)
+                    paint_unit_line_glyphs_fast(
+                        mut engine, mut atlases, mut glyph_scratch,
+                        line, gbuf.view_of(), font_px, color, shade, mode, mode_byte,
+                        x + dx, y, opacity, zm.matrix, mut out,
+                    )
+                } else {
+                    let line_arr: [zrowui_text_engine.TextLine; 1] = [line]
+                    paint_plain_lines_glyphs_core(
+                        mut engine, mut atlases, mut glyph_scratch,
+                        line_arr[0..1], gbuf.view_of(),
+                        font_px, ts.text_color, ts.font_smoothing, ts.text_align, x, y, w, opacity, zm, mut out,
+                    )
+                }
+                if out.ops.len() > first_op && ts.deco_line != 0u8 {
+                    let line_arr2: [zrowui_text_engine.TextLine; 1] = [line]
+                    paint_text_lines_ts_slice(line_arr2[0..1], ts, scale, x, y, w, opacity, zm, mut out)
+                }
+                shapes.scratch_glyphs = move gbuf
+                let r_ext = dx + line.width
+                let b_ext = line.top + line.height
+                return .Some(TextExtent {
+                    left: if dx < 0.0f32 { dx } else { 0.0f32 },
+                    right: if r_ext > 0.0f32 { r_ext } else { 0.0f32 },
+                    bottom: if b_ext > 0.0f32 { b_ext } else { 0.0f32 },
+                })
+            }
+            shapes.scratch_glyphs = move gbuf
+        }
+    }
+    let font = font_of_ts(ts, font_px, scale, resources)
+    let opts = zrowui_text_engine.ShapeOpts.default()
+    opts.max_width = if wraps || ts.ellipsis { w } else { 0.0f32 }
+    opts.max_lines = if ts.ellipsis && ts.max_lines == 0u32 { 1u32 } else { ts.max_lines }
+    opts.ellipsis = ts.ellipsis
+    opts.truncate = to_engine_truncate(ts.truncate)
+    opts.paragraph = paragraph_of_ts(ts, scale)
+    if !wraps && !ts.ellipsis {
+        let gbuf = std.mem.take(mut shapes.scratch_glyphs)
+        let fast = engine.try_shape_ascii_bytes_into(bytes, font, opts, mut gbuf) catch { _ => .None }
+        if fast is .Some((line, _h)) {
+            let line_arr: [zrowui_text_engine.TextLine; 1] = [line]
+            let first_op = out.ops.len()
+            paint_plain_lines_glyphs_core(
+                mut engine, mut atlases, mut glyph_scratch,
+                line_arr[0..1], gbuf.view_of(),
+                font_px, ts.text_color, ts.font_smoothing, ts.text_align, x, y, w, opacity, zm, mut out,
+            )
+            if out.ops.len() > first_op && ts.deco_line != 0u8 {
+                paint_text_lines_ts_slice(line_arr[0..1], ts, scale, x, y, w, opacity, zm, mut out)
+            }
+            meta.take(line_arr[0..1], gbuf.view_of())
+            shapes.scratch_glyphs = move gbuf
+            return .Some(TextExtent.of(line_arr[0..1], LineAlign { mode: ts.text_align, width: w }))
+        }
+        shapes.scratch_glyphs = move gbuf
+    }
+    let s = (try std.text.from_utf8_slice(bytes)).ok() ?? ""
+    if s.len() == 0u64 { return .None }
+    let placed = shapes.shape_slot(mut engine, s, font, opts, generation) catch { _ => return .None }
+    let first_op = out.ops.len()
+    match placed {
+        .Slot(slot) => {
+            paint_plain_lines_glyphs_core(
+                mut engine, mut atlases, mut glyph_scratch,
+                shapes.entries[slot].result.lines.view_of(),
+                shapes.entries[slot].result.glyphs.view_of(),
+                font_px, ts.text_color, ts.font_smoothing, ts.text_align, x, y, w, opacity, zm, mut out,
+            )
+            if out.ops.len() > first_op && ts.deco_line != 0u8 {
+                paint_text_lines_ts_slice(shapes.entries[slot].result.lines.view_of(), ts, scale, x, y, w, opacity, zm, mut out)
+            }
+            meta.take(shapes.entries[slot].result.lines.view_of(), shapes.entries[slot].result.glyphs.view_of())
+            .Some(TextExtent.of(shapes.entries[slot].result.lines.view_of(), LineAlign { mode: ts.text_align, width: w }))
+        },
+        .Loose(shaped) => {
+            paint_plain_lines_glyphs_core(
+                mut engine, mut atlases, mut glyph_scratch,
+                shaped.lines.view_of(), shaped.glyphs.view_of(),
+                font_px, ts.text_color, ts.font_smoothing, ts.text_align, x, y, w, opacity, zm, mut out,
+            )
+            if out.ops.len() > first_op && ts.deco_line != 0u8 {
+                paint_text_lines_ts_slice(shaped.lines.view_of(), ts, scale, x, y, w, opacity, zm, mut out)
+            }
+            meta.take(shaped.lines.view_of(), shaped.glyphs.view_of())
+            .Some(TextExtent.of(shaped.lines.view_of(), LineAlign { mode: ts.text_align, width: w }))
+        },
+    }
+}
+
+/// `paint_text_bytes_meta` for one who keeps nothing.
+pub fn paint_plain_text_ts_bytes(
+    mut engine: zrowui_text_engine.PortableEngine,
+    mut shapes: ShapeCache,
+    mut atlases: GlyphAtlases,
+    mut glyph_scratch: Vec<u8>,
+    generation: u64,
+    resources: zrowui_core_tree.ResourceTable,
+    bytes: [u8],
+    ts: TextPaintStyle,
+    scale: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    opacity: f32,
+    zm: ZoomState,
+    mut out: zrowui_render_raster.OpList,
+) -> Option<TextExtent> needs { zrowui_text_engine.HbC } {
+    let meta = TextMeta.new()
+    paint_text_bytes_meta(mut engine, mut shapes, mut atlases, mut glyph_scratch, generation, resources, bytes, ts, scale, x, y, w, opacity, zm, mut out, mut meta)
+}
+
+/// Draws `s` in one style. Returns how far its lines reach, `.None` when nothing could be drawn.
+pub fn paint_plain_text(
+    mut engine: zrowui_text_engine.PortableEngine,
+    mut shapes: ShapeCache,
+    mut atlases: GlyphAtlases,
+    mut glyph_scratch: Vec<u8>,
+    generation: u64,
+    resources: zrowui_core_tree.ResourceTable,
+    s: str,
+    st: zrowui_core_tree.PaintStyle,
+    scale: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    opacity: f32,
+    zm: ZoomState,
+    mut out: zrowui_render_raster.OpList,
+) -> Option<TextExtent> needs { zrowui_text_engine.HbC } {
+    paint_plain_text_ts_bytes(
+        mut engine, mut shapes, mut atlases, mut glyph_scratch, generation, resources,
+        std.bytes.of_str(s), TextPaintStyle.from_paint_style(st), scale, x, y, w, opacity, zm, mut out,
+    )
+}
+
+/// The underline and the strike line of the whole text (`st.deco_line`).
+fn paint_text_lines(
+    shaped: zrowui_text_engine.ShapedResult, st: zrowui_core_tree.PaintStyle, scale: f32, x: f32, y: f32, w: f32, opacity: f32, zm: ZoomState,
+    mut out: zrowui_render_raster.OpList,
+) {
+    paint_text_lines_slice(shaped.lines.view_of(), st, scale, x, y, w, opacity, zm, mut out)
+}
+
+fn paint_text_lines_ts_slice(
+    lines: [zrowui_text_engine.TextLine], ts: TextPaintStyle, scale: f32, x: f32, y: f32, w: f32, opacity: f32, zm: ZoomState,
+    mut out: zrowui_render_raster.OpList,
+) {
+    if ts.deco_line == 0u8 { return }
+    let dcol = if ts.has_deco_color { to_anim_color(ts.deco_color) } else { to_anim_color(ts.text_color) }
+    let dstyle = zrowui_render_raster.deco_style_from_wire(ts.deco_style.to_u32())
+    let dt = zrowui_render_raster.deco_device_thickness(if ts.deco_thickness > 0.0f32 { ts.deco_thickness } else { 1.0f32 }, scale)
+    for li in 0u64..lines.len() {
+        let line = lines[li]
+        let dx = line_shift(ts.text_align, w, line)
+        let m = zrowui_render_raster.DecoMetrics {
+            ascent: line.baseline - line.top,
+            descent: line.height - (line.baseline - line.top),
+            underline_position: -2.0f32,
+            underline_thickness: 1.0f32,
+            x_height: ts.font_size * 0.5f32 * scale,
+            os2_strikeout: .None,
+        }
+        if (ts.deco_line & 1u8) != 0u8 {
+            // As far under the letters as the line of a run (`paint_run_lines`), and further by what the style asks for.
+            let size = ts.font_size * scale
+            let down = std.f32.max(size * 0.12f32, scale) + std.f32.max(ts.underline_offset, 0.0f32) * scale
+            let band = zrowui_render_raster.deco_band(dstyle, std.f32.round(y + line.baseline + down), dt)
+            let op = zrowui_render_raster.render_op_default(.Fill)
+            op.rect = [x + dx, band[0], line.width, std.f32.max(band[1] - band[0], 1.0f32)]
+            op.color = dcol
+            op.opacity = opacity
+            op.transform = zm.matrix
+            out.ops.push(op)
+        }
+        if (ts.deco_line & 2u8) != 0u8 {
+            let dl = zrowui_render_raster.deco_strikethrough(m)
+            let op = zrowui_render_raster.render_op_default(.Fill)
+            op.rect = [x + dx, y + line.baseline - dl.center, line.width, std.f32.max(dt, 1.0f32)]
+            op.color = dcol
+            op.opacity = opacity
+            op.transform = zm.matrix
+            out.ops.push(op)
+        }
+    }
+}
+
+fn paint_text_lines_slice(
+    lines: [zrowui_text_engine.TextLine], st: zrowui_core_tree.PaintStyle, scale: f32, x: f32, y: f32, w: f32, opacity: f32, zm: ZoomState,
+    mut out: zrowui_render_raster.OpList,
+) {
+    if st.deco_line == 0u8 { return }
+    paint_text_lines_ts_slice(lines, TextPaintStyle.from_paint_style(st), scale, x, y, w, opacity, zm, mut out)
+}
+
+pub fn paint_owned_layout_runs(
+    mut engine: zrowui_text_engine.PortableEngine,
+    mut atlases: GlyphAtlases,
+    mut glyph_scratch: Vec<u8>,
+    source: OwnedLayout,
+    scale: f32,
+    opacity: f32,
+    x: f32,
+    y: f32,
+    default_color: zrowui_ext.Rgba,
+    runs: [zrowui_ext.ColorRun],
+    zm: ZoomState,
+    mut out: zrowui_render_raster.OpList,
+) needs { zrowui_text_engine.HbC } {
+    let steps = subpixel_steps(source.font.size * scale * zm.k)
+    let thicken = source.font.thicken != 0u8
+    let start = out.glyphs.len().to_u32()
+    let cur = default_color
+    let cur_shade = shade_of(zrowui_core_anim.Color { r: cur.r, g: cur.g, b: cur.b, a: cur.a })
+    let min_x = std.f32.INFINITY
+    let min_y = std.f32.INFINITY
+    let max_x = -std.f32.INFINITY
+    let max_y = -std.f32.INFINITY
+    let ri: u64 = 0u64
+
+    for li in 0u64..source.lines.len() {
+        let line = source.lines[li]
+        let .Some(base) = baseline_pixel((y + (line.top + line.baseline) * scale) * zm.k) else { continue }
+        let g0 = line.glyph_first.to_u64()
+        let g1 = g0 + line.glyph_count.to_u64()
+        for gi in g0..g1 {
+            if gi >= source.glyphs.len() { break }
+            let g = source.glyphs[gi]
+            while ri < runs.len() && runs[ri].end16 <= g.utf16 {
+                ri += 1u64
+            }
+            let c = if ri < runs.len() && g.utf16 >= runs[ri].start16 && g.utf16 < runs[ri].end16 {
+                runs[ri].color
+            } else {
+                default_color
+            }
+            if c != cur {
+                let count = out.glyphs.len().to_u32() - start
+                if count > 0u32 {
+                    let op = zrowui_render_raster.render_op_default(.Glyphs)
+                    op.rect = [min_x, min_y, max_x - min_x, max_y - min_y]
+                    op.color = zrowui_core_anim.Color { r: cur.r, g: cur.g, b: cur.b, a: cur.a }
+                    op.first = start
+                    op.count = count
+                    op.opacity = opacity
+                    op.transform = zm.matrix
+                    out.ops.push(op)
+                }
+                start = out.glyphs.len().to_u32()
+                cur = c
+                cur_shade = shade_of(zrowui_core_anim.Color { r: cur.r, g: cur.g, b: cur.b, a: cur.a })
+                min_x = std.f32.INFINITY
+                min_y = std.f32.INFINITY
+                max_x = -std.f32.INFINITY
+                max_y = -std.f32.INFINITY
+            }
+            let gx = x + g.x * scale
+            let pen = gx * zm.k
+            let .Some(ix) = snap_pixel(std.f32.floor(pen)) else { continue }
+            let frac = pen - ix.to_f32()
+            let sub = std.f32.min(std.f32.floor(frac * steps.to_f32()), steps.to_f32() - 1.0f32).to_u8()
+            let gbase = if g.y == 0.0f32 {
+                base
+            } else {
+                baseline_pixel((y + (line.top + line.baseline + g.y) * scale) * zm.k) ?? base
+            }
+            let placed = place_glyph(
+                mut engine,
+                mut atlases,
+                mut glyph_scratch,
+                zrowui_text_engine.ShapedGlyphOut { id: g.id, font: g.font, x: 0.0f32, y: 0.0f32 },
+                ix,
+                gbase,
+                sub,
+                steps,
+                cur_shade,
+                .Auto,
+                thicken,
+                zm.bucket,
+                zm.k,
+            )
+            if placed.w == 0u16 || placed.h == 0u16 { continue }
+            min_x = std.f32.min(min_x, placed.x.to_f32())
+            min_y = std.f32.min(min_y, placed.y.to_f32())
+            max_x = std.f32.max(max_x, placed.x.to_f32() + placed.draw_w().to_f32())
+            max_y = std.f32.max(max_y, placed.y.to_f32() + placed.draw_h().to_f32())
+            out.glyphs.push(placed)
+        }
+    }
+    let count = out.glyphs.len().to_u32() - start
+    if count > 0u32 {
+        let op = zrowui_render_raster.render_op_default(.Glyphs)
+        op.rect = [min_x, min_y, max_x - min_x, max_y - min_y]
+        op.color = zrowui_core_anim.Color { r: cur.r, g: cur.g, b: cur.b, a: cur.a }
+        op.first = start
+        op.count = count
+        op.opacity = opacity
+        op.transform = zm.matrix
+        out.ops.push(op)
+    }
+}

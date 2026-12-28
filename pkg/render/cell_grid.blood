@@ -1,0 +1,209 @@
+// Cell-grid row painter (`render/cell_grid.zig`).
+// Reuses `zrowui_ext.{Cell, CellGrid, CellFonts, collect_background_runs}` and `zrowui_render_raster.fill_rect_op`.
+namespace zrowui_render
+
+pub const CELL_GRID_MAX_ENTRIES: u64 = 1u64 << 15u64
+pub const CELL_GRID_MAX_FONTS: u64 = 16u64
+pub const CELL_GRID_MAX_ROW_CELLS: u64 = 1024u64
+pub const CELL_GRID_MAX_GLYPHS: u64 = 8u64
+
+@derive(Copy, Show)
+pub struct CellGlyph {
+    pub id: u32
+    pub font: u32
+    pub x: f32
+    pub y: f32
+}
+
+pub struct CellCacheEntry {
+    pub thick: bool
+    pub glyphs: Vec<CellGlyph>
+}
+
+pub struct CellGridCache {
+    pub entries: Vec<CellCacheEntry>
+    pub index: Map<u64, u64>
+    pub limit: u64
+}
+
+pub fn CellGridCache.new() -> CellGridCache {
+    CellGridCache {
+        entries: [],
+        index: Map.new(),
+        limit: CELL_GRID_MAX_ENTRIES,
+    }
+}
+
+pub fn CellGridCache.clear(mut c: CellGridCache) {
+    c.entries.clear()
+    c.index = Map.new()
+}
+
+@overflow(wrap)
+fn cell_cache_key(cell: zrowui_ext.Cell, advance: u32) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0u64..cell.len.to_u64() {
+        h = (h ^ cell.cluster[i].to_u64()) * 0x100000001b3u64
+    }
+    h = (h ^ cell.width.to_u64()) * 0x100000001b3u64
+    h = (h ^ cell.style.to_u64()) * 0x100000001b3u64
+    (h ^ advance.to_u64()) * 0x100000001b3u64
+}
+
+fn cell_effective_fg(cell: zrowui_ext.Cell) -> zrowui_ext.Rgba {
+    let a = if (cell.style & 4u8) != 0u8 { ((cell.fg.a.to_u16() + 1u16) / 2u16).to_u8() } else { cell.fg.a }
+    zrowui_ext.Rgba { r: cell.fg.r, g: cell.fg.g, b: cell.fg.b, a: a }
+}
+
+pub fn paint_cell_row(
+    mut cache: CellGridCache,
+    mut engine: zrowui_text_engine.PortableEngine,
+    mut atlases: GlyphAtlases,
+    mut glyph_scratch: Vec<u8>,
+    origin: [f32; 2],
+    grid: zrowui_ext.CellGrid,
+    fonts: zrowui_ext.CellFonts,
+    cells: [zrowui_ext.Cell],
+    scale: f32,
+    opacity: f32,
+    zm: ZoomState,
+    mut out: zrowui_render_raster.OpList,
+) needs { zrowui_text_engine.HbC } {
+    let .Some(ox) = snap_pixel(origin[0]) else { return }
+    let .Some(oy) = snap_pixel(origin[1]) else { return }
+    let base = oy + grid.baseline.to_i32()
+    let base_z = if zm.matrix == 0u32 {
+        base
+    } else {
+        snap_pixel(std.f32.ceil(base.to_f32() * zm.k - 0.001f32)) ?? base
+    }
+    if cache.entries.len() + cells.len() > cache.limit {
+        cache.clear()
+    }
+    // 1) Background runs (reusing `zrowui_ext.collect_background_runs`).
+    let bg_runs = zrowui_ext.collect_background_runs(cells)
+    for i in 0u64..bg_runs.len() {
+        let br = bg_runs[i]
+        let x0 = (ox + br.column.to_i32() * grid.advance.to_i32()).to_f32()
+        let w = ((br.end_col - br.column).to_i32() * grid.advance.to_i32()).to_f32()
+        let col_bytes: [u8; 4] = [br.color.r, br.color.g, br.color.b, br.color.a]
+        let op = zrowui_render_raster.fill_rect_op([x0, oy.to_f32(), w, grid.height.to_f32()], col_bytes, opacity)
+        op.transform = zm.matrix
+        out.ops.push(op)
+    }
+    // 2) Glyphs grouped by color.
+    let reg_font = owned_engine_font(fonts.regular, fonts.regular.size * scale, scale)
+    let steps = subpixel_steps(reg_font.size * zm.k)
+    let run_start = out.glyphs.len().to_u32()
+    let cur_fg = zrowui_ext.Rgba { r: 0u8, g: 0u8, b: 0u8, a: 0u8 }
+    let have_fg = false
+    let min_x = std.f32.INFINITY
+    let min_y = std.f32.INFINITY
+    let max_x = -std.f32.INFINITY
+    let max_y = -std.f32.INFINITY
+
+    for ci in 0u64..cells.len() {
+        let cell = cells[ci]
+        if cell.len == 0u8 {
+            continue
+        }
+        let key = cell_cache_key(cell, grid.advance)
+        let entry_idx = if cache.index.lookup(key) is .Some(ei) {
+            ei
+        } else {
+            let bytes = cell.cluster[0u64..cell.len.to_u64()]
+            let txt = std.text.from_utf8_slice(bytes) catch { std.Malformed => "\u{FFFD}" }
+            let room = (cell.width.to_u32() * grid.advance).to_f32()
+            let opts = zrowui_text_engine.ShapeOpts.default()
+            let shaped = engine.shape(txt, reg_font, opts) catch { _ => continue }
+            let gvec: Vec<CellGlyph> = []
+            if shaped.glyphs.len() > 0u64 && shaped.glyphs.len() <= CELL_GRID_MAX_GLYPHS {
+                let x0 = shaped.glyphs[0].x
+                for gi in 1u64..shaped.glyphs.len() {
+                    x0 = std.f32.min(x0, shaped.glyphs[gi].x)
+                }
+                let off = (room - shaped.width) / 2.0f32
+                let off_px = if std.f32.abs(off) < 0.5f32 { 0.0f32 } else { off }
+                for gi in 0u64..shaped.glyphs.len() {
+                    let sg = shaped.glyphs[gi]
+                    gvec.push(CellGlyph { id: sg.id, font: sg.font, x: off_px + (sg.x - x0), y: sg.y })
+                }
+            }
+            let idx = cache.entries.len()
+            cache.entries.push(CellCacheEntry { thick: reg_font.thicken, glyphs: gvec })
+            cache.index.insert(key, idx)
+            idx
+        }
+        if cache.entries[entry_idx].glyphs.is_empty() {
+            continue
+        }
+        let entry_thick = cache.entries[entry_idx].thick
+        let fg = cell_effective_fg(cell)
+        if !have_fg || fg != cur_fg {
+            let cnt = out.glyphs.len().to_u32() - run_start
+            if cnt > 0u32 {
+                let op = zrowui_render_raster.render_op_default(.Glyphs)
+                op.rect = [min_x, min_y, max_x - min_x, max_y - min_y]
+                op.color = zrowui_core_anim.Color { r: cur_fg.r, g: cur_fg.g, b: cur_fg.b, a: cur_fg.a }
+                op.first = run_start
+                op.count = cnt
+                op.opacity = opacity
+                op.transform = zm.matrix
+                out.ops.push(op)
+            }
+            run_start = out.glyphs.len().to_u32()
+            cur_fg = fg
+            have_fg = true
+            min_x = std.f32.INFINITY
+            min_y = std.f32.INFINITY
+            max_x = -std.f32.INFINITY
+            max_y = -std.f32.INFINITY
+        }
+        let cell_px = ox + cell.column.to_i32() * grid.advance.to_i32()
+        let shade = shade_of(zrowui_core_anim.Color { r: cur_fg.r, g: cur_fg.g, b: cur_fg.b, a: cur_fg.a })
+        for gi in 0u64..cache.entries[entry_idx].glyphs.len() {
+            let cg = cache.entries[entry_idx].glyphs[gi]
+            let pen = (cell_px.to_f32() + cg.x) * zm.k
+            let .Some(ix) = snap_pixel(std.f32.floor(pen)) else { continue }
+            let frac = pen - ix.to_f32()
+            let sub = std.f32.min(std.f32.floor(frac * steps.to_f32()), steps.to_f32() - 1.0f32).to_u8()
+            let gbase = if cg.y == 0.0f32 {
+                base_z
+            } else {
+                snap_pixel(std.f32.ceil((base.to_f32() + cg.y) * zm.k - 0.001f32)) ?? base_z
+            }
+            let placed = place_glyph(
+                mut engine,
+                mut atlases,
+                mut glyph_scratch,
+                zrowui_text_engine.ShapedGlyphOut { id: cg.id, font: cg.font, x: 0.0f32, y: 0.0f32 },
+                ix,
+                gbase,
+                sub,
+                steps,
+                shade,
+                .Auto,
+                entry_thick,
+                zm.bucket,
+                zm.k,
+            )
+            if placed.w == 0u16 || placed.h == 0u16 { continue }
+            min_x = std.f32.min(min_x, placed.x.to_f32())
+            min_y = std.f32.min(min_y, placed.y.to_f32())
+            max_x = std.f32.max(max_x, placed.x.to_f32() + placed.draw_w().to_f32())
+            max_y = std.f32.max(max_y, placed.y.to_f32() + placed.draw_h().to_f32())
+            out.glyphs.push(placed)
+        }
+    }
+    let cnt = out.glyphs.len().to_u32() - run_start
+    if cnt > 0u32 {
+        let op = zrowui_render_raster.render_op_default(.Glyphs)
+        op.rect = [min_x, min_y, max_x - min_x, max_y - min_y]
+        op.color = zrowui_core_anim.Color { r: cur_fg.r, g: cur_fg.g, b: cur_fg.b, a: cur_fg.a }
+        op.first = run_start
+        op.count = cnt
+        op.opacity = opacity
+        op.transform = zm.matrix
+        out.ops.push(op)
+    }
+}

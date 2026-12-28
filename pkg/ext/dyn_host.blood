@@ -1,0 +1,286 @@
+// Loaded module slot & lifecycle orchestration (parity with ext/dyn/host.zig & ext/dyn/convert.zig).
+namespace zrowui_ext
+
+pub struct LoadedSlot {
+    pub ctx: ExtensionContext
+    pub surface_state: SurfaceState
+    pub has_handle: bool
+    pub handle: ContextHandle
+    pub input_dispatching: bool
+    pub index: u64
+    pub module_ptr: u64
+    pub header: ModuleHeader
+    pub state_ptr: u64
+    pub has_wake_token: bool
+    pub wake_token: WakeToken
+    pub hook_active: bool
+    pub active_scope: SurfaceScope
+    pub paint_active: bool
+    pub visibility_refused: bool
+    pub store: ScopeStore
+    pub started_timer: bool
+}
+
+pub fn LoadedSlot.new(
+    owner_thread: u64,
+    identity: u64,
+    index: u64,
+    module_ptr: u64,
+    move header: ModuleHeader,
+    window_base: u32,
+    window_limit: u32,
+) -> LoadedSlot {
+    let ctx = ExtensionContext.new(owner_thread, identity)
+    ctx.readiness = IoTable.windowed(window_base, window_limit)
+    LoadedSlot {
+        ctx: move ctx,
+        surface_state: SurfaceState.new(owner_thread),
+        has_handle: false,
+        handle: ContextHandle.default(),
+        input_dispatching: false,
+        index: index,
+        module_ptr: module_ptr,
+        header: move header,
+        state_ptr: 0u64,
+        has_wake_token: false,
+        wake_token: WakeToken.default(),
+        hook_active: false,
+        active_scope: SurfaceScope {
+            serial: 0u64,
+            token: AttachmentToken.default(),
+            phase: .Revoke,
+        },
+        paint_active: false,
+        visibility_refused: false,
+        store: ScopeStore.new(),
+        started_timer: false,
+    }
+}
+
+pub fn LoadedSlot.has_io(s: LoadedSlot) -> bool {
+    s.header.has_hook(HOOK_BIT_IO_READY)
+}
+
+pub fn LoadedSlot.has_request(s: LoadedSlot) -> bool {
+    s.header.has_hook(HOOK_BIT_REQUEST)
+}
+
+pub fn LoadedSlot.start(
+    mut s: LoadedSlot,
+    caller_tid: u64,
+    host_api_ptr: u64,
+    notify_fn: u64,
+    notify_ctx: u64,
+    mut io_backend: IoBackendState,
+) needs { ExtTrampC } fails { ExtError } {
+    if s.state_ptr != 0u64 {
+        fail .Busy
+    }
+    let h = s.ctx.register(caller_tid, s.header.extension_id)?
+    let .Some(tok) = wake_allocate(s.ctx.identity, s.index + 1u64, notify_fn, notify_ctx) else {
+        s.ctx.abort_startup(caller_tid, h)?
+        fail .Limit
+    }
+    s.has_wake_token = true
+    s.wake_token = tok
+    s.ctx.has_attachment_host = true
+    let out_state: u64 = 0u64
+    let st = ExtTrampC.call_create(
+        s.module_ptr,
+        host_api_ptr,
+        h.context,
+        h.generation,
+        tok.slot,
+        tok.slot,
+        tok.generation,
+        mut out_state,
+    )
+    if st != zrowui_abi.EXT_E_OK || out_state == 0u64 {
+        if !s.ctx.readiness.cancel_all(mut io_backend) {
+            fail .Busy
+        }
+        wake_release(tok)
+        s.has_wake_token = false
+        s.ctx.abort_startup(caller_tid, h)?
+        if st == zrowui_abi.EXT_E_OK {
+            fail .Malformed
+        }
+        let .Some(err) = abi_status_to_error(st) else {
+            fail .Limit
+        }
+        fail err
+    }
+    s.state_ptr = out_state
+    s.has_handle = true
+    s.handle = h
+    s.started_timer = true
+}
+
+pub fn LoadedSlot.tick(mut s: LoadedSlot, caller_tid: u64) needs { ExtTrampC } {
+    if !s.has_handle || s.state_ptr == 0u64 {
+        return
+    }
+    let ok = try {
+        s.ctx.validate(caller_tid, s.handle)?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok {
+        return
+    }
+    ExtTrampC.call_tick(s.module_ptr, s.state_ptr, TICK_BUDGET)
+}
+
+pub fn LoadedSlot.quiesce(s: LoadedSlot) needs { ExtTrampC } {
+    if s.state_ptr != 0u64 {
+        ExtTrampC.call_quiesce(s.module_ptr, s.state_ptr)
+    }
+}
+
+/// Non-blocking release: returns false if the module answers BUSY (nothing freed, retry later).
+/// Any status other than BUSY completes release, retires the wake token, and clears layouts.
+pub fn LoadedSlot.release(mut s: LoadedSlot) -> bool needs { ExtTrampC } {
+    let released_now = false
+    if s.state_ptr != 0u64 {
+        let st = ExtTrampC.call_release(s.module_ptr, s.state_ptr)
+        if st == zrowui_abi.EXT_E_BUSY {
+            return false
+        }
+        s.state_ptr = 0u64
+        released_now = true
+    }
+    if s.has_wake_token {
+        wake_release(s.wake_token)
+        s.has_wake_token = false
+    }
+    s.store.clear_all()
+    let _ = released_now
+    true
+}
+
+pub fn LoadedSlot.drain_wake(mut s: LoadedSlot, caller_tid: u64) -> bool needs { ExtTrampC } {
+    if !s.has_wake_token || !s.has_handle || s.state_ptr == 0u64 {
+        return false
+    }
+    if !wake_take(s.wake_token) {
+        return false
+    }
+    let ok = try {
+        s.ctx.validate(caller_tid, s.handle)?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok {
+        return false
+    }
+    if s.header.has_hook(HOOK_BIT_ON_WAKE) {
+        ExtTrampC.call_on_wake(s.module_ptr, s.state_ptr)
+    }
+    true
+}
+
+pub fn LoadedSlot.drain_io(mut s: LoadedSlot, caller_tid: u64, mut io_backend: IoBackendState) -> u32 needs { ExtTrampC } {
+    if !s.has_io() || !s.has_handle || s.state_ptr == 0u64 {
+        return 0u32
+    }
+    let cursor: u32 = 0u32
+    let delivered: u32 = 0u32
+    while true {
+        let .Some(ready) = s.ctx.readiness.next_ready(mut io_backend, mut cursor) else {
+            break
+        }
+        let ok = try {
+            s.ctx.validate(caller_tid, s.handle)?
+            true
+        } catch {
+            _ => false
+        }
+        if !ok || s.state_ptr == 0u64 {
+            break
+        }
+        ExtTrampC.call_io_ready(
+            s.module_ptr,
+            s.state_ptr,
+            ready.token.index,
+            ready.token.generation,
+            ready.kind.to_abi(),
+        )
+        delivered += 1u32
+    }
+    delivered
+}
+
+pub fn LoadedSlot.call_detached(s: LoadedSlot, info: AttachmentInfo) needs { ExtTrampC } {
+    if !s.header.has_hook(HOOK_BIT_DETACHED) || s.state_ptr == 0u64 {
+        return
+    }
+    ExtTrampC.call_detached(
+        s.module_ptr,
+        s.state_ptr,
+        info.token.context,
+        info.token.registration_generation,
+        info.token.slot,
+        info.token.generation,
+        info.node.index,
+        info.node.generation,
+        info.view_id,
+    )
+}
+
+pub fn LoadedSlot.take_visibility_refusal(mut s: LoadedSlot) -> bool {
+    let was = s.visibility_refused
+    s.visibility_refused = false
+    was
+}
+
+pub fn decode_abi_input_reply(bytes: [u8]) -> InputReply {
+    if bytes.len() < 48u64 {
+        return InputReply.default()
+    }
+    let route_raw = read_u32_le(bytes, 0u64)
+    let redraw_raw = bytes[4]
+    let accepted_raw = bytes[5]
+    let composing_raw = bytes[6]
+    let text_route_raw = read_u32_le(bytes, 8u64)
+    let presence = read_u32_le(bytes, 12u64)
+    if redraw_raw > 1u8 || accepted_raw > 1u8 || composing_raw > 1u8 {
+        return InputReply.default()
+    }
+    let route = if route_raw == zrowui_abi.EXT_ROUTE_HANDLED {
+        Route.Handled
+    } else if route_raw == zrowui_abi.EXT_ROUTE_FORWARD {
+        Route.Forward
+    } else {
+        return InputReply.default()
+    }
+    let .Some(text_route) = TextRoute.from_abi(text_route_raw) else {
+        return InputReply.default()
+    }
+    let known = zrowui_abi.EXT_REPLY_HAS_RANGE | zrowui_abi.EXT_REPLY_HAS_RECT | zrowui_abi.EXT_REPLY_HAS_INDEX
+    if (presence & (known ^ std.u32.MAX)) != 0u32 {
+        return InputReply.default()
+    }
+    InputReply {
+        route: route,
+        redraw: redraw_raw == 1u8,
+        text: TextReply {
+            accepted: accepted_raw == 1u8,
+            composing: composing_raw == 1u8,
+            route: text_route,
+            has_range: (presence & zrowui_abi.EXT_REPLY_HAS_RANGE) != 0u32,
+            range: TextRange { loc: read_u32_le(bytes, 16u64), len: read_u32_le(bytes, 20u64) },
+            has_rect: (presence & zrowui_abi.EXT_REPLY_HAS_RECT) != 0u32,
+            rect: Rect {
+                x: std.f32.from_bits(read_u32_le(bytes, 24u64)),
+                y: std.f32.from_bits(read_u32_le(bytes, 28u64)),
+                w: std.f32.from_bits(read_u32_le(bytes, 32u64)),
+                h: std.f32.from_bits(read_u32_le(bytes, 36u64)),
+            },
+            has_index: (presence & zrowui_abi.EXT_REPLY_HAS_INDEX) != 0u32,
+            index: read_u32_le(bytes, 40u64),
+            bytes: read_u32_le(bytes, 44u64),
+        },
+    }
+}

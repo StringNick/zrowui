@@ -1,0 +1,277 @@
+// Unified bounded, bomb-resistant, cancel-checked image decode pipeline over Blood's `pkg/image`.
+// Semantics: premultiplied sRGB RGBA8, tightly packed, EXIF-oriented upright, longest side
+// downscaled to MAX_IMAGE_SIDE (INFO_FLAG_DOWNSCALED), truncated inputs refused as Malformed.
+// Supports animated GIF via `image.gif_open`/`image.gif_next` (APNG/animated WebP decode first frame).
+namespace zrowui_image
+
+@derive(Copy, Eq, Show)
+pub struct DecodePlan {
+    pub format: Format
+    pub header: Header
+    pub orientation: u32
+    pub colour: ColourPlan
+    pub width: u32
+    pub height: u32
+    pub scaled: bool
+    pub bytes: u64
+    pub peak: u64
+}
+
+pub fn DecodePlan.direct(p: DecodePlan) -> bool {
+    !p.scaled && !orientation_swaps(p.orientation)
+}
+
+/// Plans a decode from header bytes alone without allocating any pixel buffer.
+pub fn plan(data: [u8]) -> DecodePlan fails { ImageError } {
+    if data.len() == 0u64 { fail .Malformed }
+    if data.len() > MAX_IMAGE_INPUT { fail .TooLarge }
+    let .Some(f) = sniff(data) else { fail .Malformed }
+    if !format_supported(f) { fail .Unsupported }
+    let h = probe_header(f, data)?
+    let pixels = claim(h.width.to_u64(), h.height.to_u64(), image.MAX_RASTER_PIXELS)?
+    let o = match walk_exif_span(f, data) {
+        .Some(span) => exif_orientation(span.slice(data)),
+        .None => 0u32,
+    }
+    let s = scaled_size(h.width, h.height, MAX_IMAGE_SIDE)
+    let bytes = checked_mul(checked_mul(s.w.to_u64(), s.h.to_u64())?, 4u64)?
+    let full = checked_mul(pixels, 4u64)?
+    let sums: u64 = if s.scaled {
+        checked_mul(checked_mul(s.w.to_u64(), 4u64)?, 24u64)?
+    } else {
+        0u64
+    }
+    let turned = s.scaled || orientation_swaps(o)
+    let cp = colour_locate(f, data)
+    let wide_bytes: u64 = if cp.wide { checked_mul(pixels, 8u64)? } else { 0u64 }
+    let pixel_peak = if wide_bytes == 0u64 {
+        if turned {
+            checked_add(full, std.num.max<u64>(h.work, checked_add(bytes, sums)?))?
+        } else {
+            checked_add(bytes, h.work)?
+        }
+    } else {
+        let stage1 = checked_add(wide_bytes, std.num.max<u64>(h.work, full))?
+        let stage2 = if turned { checked_add(full, checked_add(bytes, sums)?)? } else { 0u64 }
+        std.num.max<u64>(stage1, stage2)
+    }
+    let peak = std.num.max<u64>(cp.bytes, pixel_peak)
+    if peak > MAX_PEAK_BYTES { fail .TooLarge }
+    DecodePlan {
+        format: f,
+        header: h,
+        orientation: o,
+        colour: cp,
+        width: if orientation_swaps(o) { s.h } else { s.w },
+        height: if orientation_swaps(o) { s.w } else { s.h },
+        scaled: s.scaled,
+        bytes,
+        peak,
+    }
+}
+
+/// Header probe: returns exact decoded byte count (`width * height * 4`), zero pixel allocation.
+pub fn probe(data: [u8]) -> u64 fails { ImageError } {
+    plan(data)?.bytes
+}
+
+priv fn decode_stored_rgba8(
+    p: DecodePlan,
+    data: [u8],
+    transform: Option<Transform>,
+    cancel: std.sync.Atomic<u32>,
+) -> Vec<u8> fails { ImageError } {
+    let n = checked_mul(checked_mul(p.header.width.to_u64(), p.header.height.to_u64())?, 4u64)?
+    if transform is .Some(t) {
+        if p.colour.wide {
+            let wide = decode_png16_rgba16le(data, p.header.width, p.header.height, cancel)?
+            if is_canceled(cancel) { fail .Canceled }
+            let out: Vec<u8> = Vec.filled(n, 0u8)
+            let out_view = out.view_of_mut()
+            colour_apply16_canceled(t, wide.view_of(), mut out_view, cancel)?
+            return move out
+        }
+        let buf: Vec<u8> = Vec.with_capacity_u8(n)
+        let _ = image.decode_into(data, image_caps(), mut buf) catch {
+            image.Error.PixelLimit { .. } => fail .TooLarge,
+            image.Error.Unsupported => fail .Unsupported,
+            image.Error.Malformed => fail .Malformed,
+        }
+        if buf.len() != n { fail .Malformed }
+        let buf_view = buf.view_of_mut()
+        colour_apply_canceled(t, mut buf_view, cancel)?
+        return move buf
+    }
+    let buf: Vec<u8> = Vec.with_capacity_u8(n)
+    let _ = image.decode_into(data, image_caps(), mut buf) catch {
+        image.Error.PixelLimit { .. } => fail .TooLarge,
+        image.Error.Unsupported => fail .Unsupported,
+        image.Error.Malformed => fail .Malformed,
+    }
+    if buf.len() != n { fail .Malformed }
+    let buf_view = buf.view_of_mut()
+    premultiply_rgba8_inplace(mut buf_view, cancel)?
+    move buf
+}
+
+/// Decodes a still image (or first frame of an animated image) to premultiplied sRGB RGBA8.
+pub fn decode(data: [u8], budget: u64, cancel: std.sync.Atomic<u32>) -> DecodedImage fails { ImageError } {
+    let p = plan(data)?
+    if !walk_complete(p.format, data) { fail .Malformed }
+    if is_canceled(cancel) { fail .Canceled }
+    if p.bytes > budget { fail .Limit }
+    let sw = p.header.width
+    let sh = p.header.height
+    let flags: u32 = if p.scaled { INFO_FLAG_DOWNSCALED } else { 0u32 }
+    if p.format == .Webp && is_animated_webp(data) {
+        let s = scaled_size(sw, sh, MAX_IMAGE_SIDE)
+        let anim_plan = DecodePlan { orientation: 0u32, width: s.w, height: s.h, ..p }
+        let first = decode_webp_anim_max(anim_plan, data, budget, 1u32, cancel)?
+        let o = if p.orientation == 0u32 { 1u32 } else { p.orientation }
+        if !orientation_swaps(p.orientation) {
+            let px_view = first.pixels.view_of_mut()
+            turn_in_place(mut px_view, s.w, s.h, p.orientation, cancel)?
+            return DecodedImage {
+                width: p.width,
+                height: p.height,
+                orientation: p.orientation,
+                flags,
+                pixels: move first.pixels,
+                frames: 1u32,
+                delays: [],
+                loops: 0u32,
+            }
+        }
+        let pixels: Vec<u8> = Vec.filled(p.bytes, 0u8)
+        let dst_view = pixels.view_of_mut()
+        turn_into(mut dst_view, first.pixels.view_of(), s.w, s.h, o, cancel)?
+        return DecodedImage {
+            width: p.width,
+            height: p.height,
+            orientation: p.orientation,
+            flags,
+            pixels: move pixels,
+            frames: 1u32,
+            delays: [],
+            loops: 0u32,
+        }
+    }
+    let transform = colour_prepare(p.colour, data)
+    if p.direct() {
+        let pixels = decode_stored_rgba8(p, data, transform, cancel)?
+        let px_view = pixels.view_of_mut()
+        turn_in_place(mut px_view, sw, sh, p.orientation, cancel)?
+        return DecodedImage {
+            width: p.width,
+            height: p.height,
+            orientation: p.orientation,
+            flags,
+            pixels: move pixels,
+            frames: 1u32,
+            delays: [],
+            loops: 0u32,
+        }
+    }
+    let full = decode_stored_rgba8(p, data, transform, cancel)?
+    if is_canceled(cancel) { fail .Canceled }
+    let pixels: Vec<u8> = Vec.filled(p.bytes, 0u8)
+    let dst_view = pixels.view_of_mut()
+    let o = if p.orientation == 0u32 { 1u32 } else { p.orientation }
+    if p.scaled {
+        let s = scaled_size(sw, sh, MAX_IMAGE_SIDE)
+        scale_into(mut dst_view, full.view_of(), sw, sh, s.w, s.h, o, cancel)?
+    } else {
+        turn_into(mut dst_view, full.view_of(), sw, sh, o, cancel)?
+    }
+    DecodedImage {
+        width: p.width,
+        height: p.height,
+        orientation: p.orientation,
+        flags,
+        pixels: move pixels,
+        frames: 1u32,
+        delays: [],
+        loops: 0u32,
+    }
+}
+
+/// Decodes an animated GIF, APNG, or Animated WebP (all frames up to `MAX_IMAGE_FRAMES`,
+/// `MAX_ANIMATION_BYTES`, and `budget`) with cooperative cancel checks between frames.
+/// Still images delegate to `decode`.
+pub fn decode_animated(data: [u8], budget: u64, cancel: std.sync.Atomic<u32>) -> DecodedImage fails { ImageError } {
+    let p = plan(data)?
+    if p.format == .Png && is_apng(data) {
+        return decode_apng(p, data, budget, cancel)?
+    }
+    if p.format == .Webp && is_animated_webp(data) {
+        return decode_webp_anim(p, data, budget, cancel)?
+    }
+    if p.format != .Gif {
+        return decode(data, budget, cancel)?
+    }
+    if !walk_complete(p.format, data) { fail .Malformed }
+    if is_canceled(cancel) { fail .Canceled }
+    if p.bytes > budget { fail .Limit }
+    let max_frames_budget = std.num.min<u64>(MAX_IMAGE_FRAMES.to_u64(), budget / p.bytes)
+    let frame_cap = kept_frames(max_frames_budget, p.bytes)
+    let reader = gif_open(data, image_caps()) catch {
+        image.Error.PixelLimit { .. } => fail .TooLarge,
+        image.Error.Unsupported => fail .Unsupported,
+        image.Error.Malformed => fail .Malformed,
+    }
+    let all_pixels: Vec<u8> = Vec.with_capacity_u8(p.bytes)
+    let delays: Vec<u32> = []
+    let count: u32 = 0u32
+    let sw = p.header.width
+    let sh = p.header.height
+    let s = scaled_size(sw, sh, MAX_IMAGE_SIDE)
+    let flags: u32 = if p.scaled { INFO_FLAG_DOWNSCALED } else { 0u32 }
+    while count < frame_cap {
+        if is_canceled(cancel) { fail .Canceled }
+        let next = gif_next(data, mut reader) catch {
+            image.Error.PixelLimit { .. } => fail .TooLarge,
+            image.Error.Unsupported => fail .Unsupported,
+            image.Error.Malformed => fail .Malformed,
+        }
+        let .Some(gf) = next else { break }
+        let canvas_src = reader.frame.pixels.view_of()
+        if p.scaled {
+            let scaled_buf: Vec<u8> = Vec.filled(p.bytes, 0u8)
+            let sview = scaled_buf.view_of_mut()
+            // Premultiply copy before downscaling so edges stay clean.
+            let tmp: Vec<u8> = Vec.with_capacity_u8(canvas_src.len())
+            tmp.push_bytes(canvas_src)
+            let tview = tmp.view_of_mut()
+            premultiply_rgba8_inplace(mut tview, cancel)?
+            scale_into(mut sview, tmp.view_of(), sw, sh, s.w, s.h, 1u32, cancel)?
+            all_pixels.push_bytes(scaled_buf.view_of())
+        } else {
+            let start = all_pixels.len()
+            all_pixels.push_bytes(canvas_src)
+            let all_view = all_pixels.view_of_mut()
+            premultiply_rgba8_range(mut all_view, start, start + p.bytes, cancel)?
+        }
+        delays.push(clamp_delay(gf.delay_ms.to_f64()))
+        count += 1u32
+    }
+    if count == 0u32 { fail .Malformed }
+    if count > 1u32 {
+        flags = flags | INFO_FLAG_ANIMATED
+    } else {
+        delays.clear()
+    }
+    let loops = match reader.loop_count {
+        .Some(l) => l,
+        .None => 0u32,
+    }
+    DecodedImage {
+        width: p.width,
+        height: p.height,
+        orientation: 0u32,
+        flags,
+        pixels: move all_pixels,
+        frames: count,
+        delays: move delays,
+        loops,
+    }
+}

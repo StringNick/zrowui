@@ -1,0 +1,960 @@
+// Motion op bytecode decoder, staging simulator, `motion_sample`, readback, and stats (`core/motion/wire.zig`).
+// Self-contained: `motion_wire_stage` validates & decodes into `MotionGraph`, `motion_wire_commit` applies atomically,
+// `motion_wire_rollback` frees staged slots. Wave 2 wires `g.ends` / `g.reads` / `g.value_events` to `tree.Context.events`.
+namespace zrowui_core_anim
+
+pub const MW_CMD_HEADER_BYTES: u32 = 8u32
+pub const MW_NODE_HEADER_BYTES: u32 = 8u32
+
+pub const MW_CMD_VALUE_CREATE: u16 = 1u16
+pub const MW_CMD_VALUE_RELEASE: u16 = 2u16
+pub const MW_CMD_VALUE_SET: u16 = 3u16
+pub const MW_CMD_VALUE_OFFSET: u16 = 4u16
+pub const MW_CMD_DERIVE: u16 = 5u16
+pub const MW_CMD_START: u16 = 6u16
+pub const MW_CMD_STOP: u16 = 7u16
+pub const MW_CMD_READ: u16 = 8u16
+pub const MW_CMD_LISTEN: u16 = 9u16
+
+pub const MW_OPERAND_CONSTANT: u32 = 0u32
+pub const MW_OPERAND_VALUE: u32 = 1u32
+
+pub const MW_STOP_TARGET_RUN: u32 = 0u32
+pub const MW_STOP_TARGET_VALUE: u32 = 1u32
+pub const MW_STOP_FLAG_RESET: u16 = 1u16
+
+pub const MW_DRIVER_FLAG_VELOCITY: u8 = 1u8
+pub const MW_DRIVER_FLAG_OVERSHOOT: u8 = 2u8
+pub const MW_DRIVER_FLAG_CLAMP: u8 = 4u8
+pub const MW_DRIVER_FLAG_WAKE_FRAME: u8 = 8u8
+
+pub const MW_START_MODE_SYSTEM: u16 = 0u16
+pub const MW_START_MODE_ALWAYS: u16 = 1u16
+pub const MW_START_MODE_NEVER: u16 = 2u16
+
+pub const MW_END_PAYLOAD_BYTES: u64 = 24u64
+pub const MW_READ_PAYLOAD_BYTES: u64 = 24u64
+pub const MW_VALUE_PAYLOAD_BYTES: u64 = 16u64
+pub const MW_VALUE_READBACK_BYTES: u64 = 32u64
+
+pub const MW_READBACK_FLAG_ACTIVE: u32 = 1u32
+pub const MW_READBACK_FLAG_COLOR: u32 = 2u32
+pub const MW_READBACK_FLAG_LISTENED: u32 = 4u32
+pub const MW_READBACK_FLAG_DRIVEN: u32 = 8u32
+
+pub const MW_SAMPLE_EASING: u32 = 0u32
+pub const MW_SAMPLE_DRIVER: u32 = 1u32
+pub const MW_MAX_MS: f64 = 4.0e9f64
+
+@derive(Copy)
+struct MwReader {
+    at: u64
+    end: u64
+}
+
+fn mw_need(r: MwReader, n: u64) fails { AnimError } {
+    if n > r.end - r.at { fail .Malformed }
+}
+
+fn mw_u8(b: [u8], mut r: MwReader) -> u8 fails { AnimError } {
+    mw_need(r, 1u64)?
+    let v = b[r.at]
+    r.at += 1u64
+    v
+}
+
+fn mw_u16(b: [u8], mut r: MwReader) -> u16 fails { AnimError } {
+    mw_need(r, 2u64)?
+    let v = read_u16_le(b, r.at)
+    r.at += 2u64
+    v
+}
+
+fn mw_u32(b: [u8], mut r: MwReader) -> u32 fails { AnimError } {
+    mw_need(r, 4u64)?
+    let v = read_u32_le(b, r.at)
+    r.at += 4u64
+    v
+}
+
+fn mw_u64(b: [u8], mut r: MwReader) -> u64 fails { AnimError } {
+    mw_need(r, 8u64)?
+    let v = read_u64_le(b, r.at)
+    r.at += 8u64
+    v
+}
+
+fn mw_f32(b: [u8], mut r: MwReader) -> f32 fails { AnimError } {
+    let v = std.f32.from_bits(mw_u32(b, mut r)?)
+    if !std.f32.is_finite(v) { fail .BadProp }
+    v
+}
+
+fn mw_f64(b: [u8], mut r: MwReader) -> f64 fails { AnimError } {
+    let v = std.f64.from_bits(mw_u64(b, mut r)?)
+    if !std.f64.is_finite(v) { fail .BadProp }
+    v
+}
+
+fn mw_zero_u8(b: [u8], mut r: MwReader) fails { AnimError } {
+    if mw_u8(b, mut r)? != 0u8 { fail .Malformed }
+}
+
+fn mw_zero_u16(b: [u8], mut r: MwReader) fails { AnimError } {
+    if mw_u16(b, mut r)? != 0u16 { fail .Malformed }
+}
+
+fn mw_zero_u32(b: [u8], mut r: MwReader) fails { AnimError } {
+    if mw_u32(b, mut r)? != 0u32 { fail .Malformed }
+}
+
+fn mw_handle(b: [u8], mut r: MwReader) -> Handle fails { AnimError } {
+    let index = mw_u32(b, mut r)?
+    let generation = mw_u32(b, mut r)?
+    Handle { index: index, generation: generation }
+}
+
+fn mw_align8(b: [u8], mut r: MwReader) fails { AnimError } {
+    while (r.at % 8u64) != 0u64 {
+        mw_need(r, 1u64)?
+        if b[r.at] != 0u8 { fail .Malformed }
+        r.at += 1u64
+    }
+}
+
+fn mw_ms_to_ns(ms: f64) -> u64 fails { AnimError } {
+    if ms < 0.0f64 || ms > MW_MAX_MS { fail .BadProp }
+    std.f64.round(ms * NS_PER_MS.to_f64()).to_u64()
+}
+
+fn mw_read_easing(b: [u8], mut r: MwReader, mut stops: Vec<f32>) -> (MotionEasing, u32, u32) fails { AnimError } {
+    let kind_b = mw_u8(b, mut r)?
+    let mode_b = mw_u8(b, mut r)?
+    let count = mw_u8(b, mut r)?
+    mw_zero_u8(b, mut r)?
+    mw_zero_u32(b, mut r)?
+    let .Some(kind) = motion_easing_kind_from_u8(kind_b) else { fail .Malformed }
+    let .Some(mode) = motion_easing_mode_from_u8(mode_b) else { fail .Malformed }
+    let p: [f32; 4] = [0.0f32; 4]
+    for i in 0u64..4u64 {
+        p[i] = mw_f32(b, mut r)?
+    }
+    let off: u32 = 0u32
+    let cnt_u64 = count.to_u64()
+    if count != 0u8 {
+        if kind != .Sampled || count < 2u8 || count.to_u32() > MOTION_EASING_MAX_STOPS { fail .Malformed }
+        off = stops.len().to_u32()
+        for _ in 0u64..cnt_u64 {
+            stops.push(mw_f32(b, mut r)?)
+        }
+        mw_align8(b, mut r)?
+    } else if kind == .Sampled {
+        fail .Malformed
+    }
+    let ez = MotionEasing { kind: kind, mode: mode, p: p, stop_count: count }
+    motion_easing_check(ez, cnt_u64)?
+    (ez, off, count.to_u32())
+}
+
+@derive(Copy, Show)
+struct SimSlot {
+    generation: u32
+    live: bool
+    depth: u8
+    color: bool
+    listeners: u16
+}
+
+struct MotionSim {
+    overlay: Map<u32, SimSlot>
+    free_cursor: u32
+    next_new: u32
+    live: u32
+    listened: u32
+    runs: u32
+    new_ids: Set<u32>
+}
+
+fn sim_new(g: MotionGraph) -> MotionSim {
+    MotionSim {
+        overlay: Map.new()
+        free_cursor: g.free_head
+        next_new: g.values.len().to_u32()
+        live: g.live
+        listened: g.listened
+        runs: g.active.len().to_u32()
+        new_ids: Set.new()
+    }
+}
+
+fn sim_lookup(g: MotionGraph, s: MotionSim, h: Handle) -> Option<SimSlot> {
+    if s.overlay.lookup(h.index) is .Some(o) {
+        return if o.live && o.generation == h.generation { .Some(o) } else { .None }
+    }
+    let .Some(i) = motion_graph_index_of(g, h) else { return .None }
+    let vs = g.values[i.to_u64()]
+    let is_color = vs.kind == .Interpolate && g.derived[vs.aux.to_u64()].is_color
+    .Some(SimSlot { generation: h.generation, live: true, depth: vs.depth, color: is_color, listeners: vs.listeners })
+}
+
+fn sim_live(g: MotionGraph, s: MotionSim, h: Handle) -> SimSlot fails { AnimError } {
+    let .Some(sl) = sim_lookup(g, s, h) else { fail .StaleHandle }
+    sl
+}
+
+fn sim_is_derived(g: MotionGraph, s: MotionSim, h: Handle) -> bool fails { AnimError } {
+    if s.overlay.lookup(h.index) is .Some(o) {
+        return o.depth != 0u8
+    }
+    let .Some(i) = motion_graph_index_of(g, h) else { fail .StaleHandle }
+    g.values[i.to_u64()].kind != .State
+}
+
+fn sim_create(g: MotionGraph, mut s: MotionSim, h: Handle, depth: u8, color: bool) fails { AnimError } {
+    if s.live >= MOTION_MAX_VALUES { fail .Limit }
+    let expected = if s.free_cursor != MOTION_NONE {
+        Handle { index: s.free_cursor, generation: g.values[s.free_cursor.to_u64()].generation }
+    } else {
+        Handle { index: s.next_new, generation: 1u32 }
+    }
+    if h.index != expected.index || h.generation != expected.generation { fail .HandleMismatch }
+    if s.free_cursor != MOTION_NONE {
+        s.free_cursor = g.values[s.free_cursor.to_u64()].next_free
+    } else {
+        s.next_new += 1u32
+    }
+    s.live += 1u32
+    s.overlay.insert(h.index, SimSlot { generation: h.generation, live: true, depth: depth, color: color, listeners: 0u16 })
+}
+
+fn sim_release(g: MotionGraph, mut s: MotionSim, h: Handle) fails { AnimError } {
+    let sl = sim_live(g, s, h)?
+    if sl.listeners != 0u16 { s.listened -= 1u32 }
+    s.live -= 1u32
+    s.overlay.insert(h.index, SimSlot { generation: h.generation, live: false, depth: 0u8, color: false, listeners: 0u16 })
+}
+
+fn sim_set_listeners(g: MotionGraph, mut s: MotionSim, h: Handle, on: bool) fails { AnimError } {
+    let sl = sim_live(g, s, h)?
+    if on {
+        if sl.listeners == 0u16 { s.listened += 1u32 }
+        if sl.listeners < std.u16.MAX { sl.listeners += 1u16 }
+    } else if sl.listeners != 0u16 {
+        sl.listeners -= 1u16
+        if sl.listeners == 0u16 { s.listened -= 1u32 }
+    }
+    if s.listened > MOTION_MAX_LISTENED { fail .Limit }
+    s.overlay.insert(h.index, sl)
+}
+
+fn sim_operand(g: MotionGraph, s: MotionSim, b: [u8], mut r: MwReader) -> MotionOperand fails { AnimError } {
+    let tag = mw_u32(b, mut r)?
+    mw_zero_u32(b, mut r)?
+    let h = mw_handle(b, mut r)?
+    let c = mw_f64(b, mut r)?
+    match tag {
+        MW_OPERAND_CONSTANT => {
+            if h.index != 0u32 || h.generation != 0u32 { fail .Malformed }
+            motion_operand_const(c)
+        }
+        MW_OPERAND_VALUE => {
+            if c != 0.0f64 { fail .Malformed }
+            let sl = sim_live(g, s, h)?
+            if sl.color { fail .Malformed }
+            motion_operand_val(h)
+        }
+        _ => fail .Malformed
+    }
+}
+
+fn mw_read_derive(g: MotionGraph, s: MotionSim, b: [u8], mut r: MwReader) -> (MotionValueKind, MotionDerived, u8, bool) fails { AnimError } {
+    let kind_w = mw_u32(b, mut r)?
+    mw_zero_u32(b, mut r)?
+    let d = motion_derived_new()
+    let depth: u8 = 0u8
+    let color = false
+    let kind = match kind_w {
+        2u32 => MotionValueKind.Interpolate
+        3u32 => MotionValueKind.Math
+        4u32 => MotionValueKind.Clamp
+        5u32 => MotionValueKind.DiffClamp
+        6u32 => MotionValueKind.Velocity
+        _ => fail .Malformed
+    }
+    match kind {
+        .Interpolate => {
+            d.input = mw_handle(b, mut r)?
+            let inp = sim_live(g, s, d.input)?
+            if inp.color { fail .Malformed }
+            depth = inp.depth
+            let n = mw_u8(b, mut r)?
+            let left_b = mw_u8(b, mut r)?
+            let right_b = mw_u8(b, mut r)?
+            let is_col = mw_u8(b, mut r)?
+            mw_zero_u32(b, mut r)?
+            if n < 2u8 || n.to_u64() > MOTION_MAX_STOPS || is_col > 1u8 { fail .Malformed }
+            let .Some(le) = motion_extrap_from_u8(left_b) else { fail .Malformed }
+            let .Some(re) = motion_extrap_from_u8(right_b) else { fail .Malformed }
+            d.n = n
+            d.left = le
+            d.right = re
+            d.is_color = is_col == 1u8
+            color = d.is_color
+            let stops: Vec<f32> = Vec.new()
+            let (ez, off, slen) = mw_read_easing(b, mut r, mut stops)?
+            for i in 0u64..slen.to_u64() {
+                d.samples[i] = stops[off.to_u64() + i]
+            }
+            d.sample_count = slen.to_u8()
+            d.ease = motion_easing_sanitize(ez, stops)
+            for k in 0u64..n.to_u64() {
+                let x = mw_f64(b, mut r)?
+                if k > 0u64 && x < d.in_stops[k - 1u64] { fail .BadProp }
+                d.in_stops[k] = x
+            }
+            for k in 0u64..n.to_u64() {
+                if d.is_color { d.colors[k] = mw_u32(b, mut r)? } else { d.out_stops[k] = mw_f32(b, mut r)? }
+            }
+            mw_align8(b, mut r)?
+        }
+        .Math => {
+            let op_w = mw_u32(b, mut r)?
+            mw_zero_u32(b, mut r)?
+            let .Some(op) = motion_math_op_from_u32(op_w) else { fail .Malformed }
+            d.op = op
+            d.a = sim_operand(g, s, b, mut r)?
+            d.b = sim_operand(g, s, b, mut r)?
+            if d.a.value is .Some(h) {
+                let dl = sim_live(g, s, h)?.depth
+                if dl > depth { depth = dl }
+            }
+            if d.b.value is .Some(h) {
+                let dl = sim_live(g, s, h)?.depth
+                if dl > depth { depth = dl }
+            }
+        }
+        .Clamp => {
+            d.input = mw_handle(b, mut r)?
+            let inp = sim_live(g, s, d.input)?
+            if inp.color { fail .Malformed }
+            depth = inp.depth
+            d.a = sim_operand(g, s, b, mut r)?
+            d.b = sim_operand(g, s, b, mut r)?
+            if d.a.value is .Some(h) {
+                let dl = sim_live(g, s, h)?.depth
+                if dl > depth { depth = dl }
+            }
+            if d.b.value is .Some(h) {
+                let dl = sim_live(g, s, h)?.depth
+                if dl > depth { depth = dl }
+            }
+        }
+        .DiffClamp => {
+            d.input = mw_handle(b, mut r)?
+            let inp = sim_live(g, s, d.input)?
+            if inp.color { fail .Malformed }
+            depth = inp.depth
+            d.min_v = mw_f64(b, mut r)?
+            d.max_v = mw_f64(b, mut r)?
+            let snap_w = mw_u32(b, mut r)?
+            mw_zero_u32(b, mut r)?
+            if snap_w > 1u32 || d.min_v > d.max_v { fail .BadProp }
+            d.snap = snap_w == 1u32
+        }
+        .Velocity => {
+            d.input = mw_handle(b, mut r)?
+            let inp = sim_live(g, s, d.input)?
+            if inp.color { fail .Malformed }
+            depth = inp.depth
+        }
+        _ => fail .Malformed
+    }
+    if (depth + 1u8).to_u64() > MOTION_MAX_DEPTH { fail .Limit }
+    (kind, d, depth + 1u8, color)
+}
+
+fn mw_read_driver(g: MotionGraph, s: MotionSim, b: [u8], mut r: MwReader, mut stops: Vec<f32>) -> DriverSpec fails { AnimError } {
+    let kind_b = mw_u8(b, mut r)?
+    let flags = mw_u8(b, mut r)?
+    mw_zero_u16(b, mut r)?
+    mw_zero_u32(b, mut r)?
+    let sp = driver_spec_default()
+    let .Some(kind) = driver_kind_from_u8(kind_b) else { fail .Malformed }
+    sp.kind = kind
+    match kind {
+        .Timing => {
+            if flags != 0u8 { fail .Malformed }
+            sp.to = sim_operand(g, s, b, mut r)?
+            sp.duration_ns = mw_ms_to_ns(mw_f64(b, mut r)?)?
+            sp.delay_ns = mw_ms_to_ns(mw_f64(b, mut r)?)?
+            let (ez, off, slen) = mw_read_easing(b, mut r, mut stops)?
+            sp.ease = ez
+            sp.stops_off = off
+            sp.stops_len = slen
+        }
+        .Spring => {
+            if (flags & (0xffu8 ^ (MW_DRIVER_FLAG_VELOCITY | MW_DRIVER_FLAG_OVERSHOOT | MW_DRIVER_FLAG_WAKE_FRAME))) != 0u8 {
+                fail .Malformed
+            }
+            sp.to = sim_operand(g, s, b, mut r)?
+            sp.m = mw_f64(b, mut r)?
+            sp.k = mw_f64(b, mut r)?
+            sp.c = mw_f64(b, mut r)?
+            let v0 = mw_f64(b, mut r)?
+            if (flags & MW_DRIVER_FLAG_VELOCITY) != 0u8 {
+                sp.v0 = .Some(v0)
+            } else if v0 != 0.0f64 {
+                fail .Malformed
+            }
+            sp.rest_x = mw_f64(b, mut r)?
+            sp.rest_v = mw_f64(b, mut r)?
+            sp.delay_ns = mw_ms_to_ns(mw_f64(b, mut r)?)?
+            sp.overshoot = (flags & MW_DRIVER_FLAG_OVERSHOOT) != 0u8
+            sp.wake_frame = (flags & MW_DRIVER_FLAG_WAKE_FRAME) != 0u8
+        }
+        .Decay => {
+            if (flags & (0xffu8 ^ (MW_DRIVER_FLAG_VELOCITY | MW_DRIVER_FLAG_CLAMP))) != 0u8 {
+                fail .Malformed
+            }
+            let v0 = mw_f64(b, mut r)?
+            if (flags & MW_DRIVER_FLAG_VELOCITY) != 0u8 {
+                sp.v0 = .Some(v0)
+            } else if v0 != 0.0f64 {
+                fail .Malformed
+            }
+            sp.decel = mw_f64(b, mut r)?
+            let lo = mw_f64(b, mut r)?
+            let hi = mw_f64(b, mut r)?
+            if (flags & MW_DRIVER_FLAG_CLAMP) != 0u8 {
+                sp.has_clamp = true
+                sp.clamp_lo = lo
+                sp.clamp_hi = hi
+            } else if lo != 0.0f64 || hi != 0.0f64 {
+                fail .Malformed
+            }
+            let bn = mw_f64(b, mut r)?
+            if bn < 0.0f64 || bn > 1.0f64 { fail .BadProp }
+            sp.bounce = bn
+        }
+        .Slosh => {
+            if flags != 0u8 { fail .Malformed }
+            sp.to = sim_operand(g, s, b, mut r)?
+            sp.k = mw_f64(b, mut r)?
+            sp.c = mw_f64(b, mut r)?
+            sp.restitution = mw_f64(b, mut r)?
+            sp.min_v = mw_f64(b, mut r)?
+            sp.max_v = mw_f64(b, mut r)?
+            if !(sp.k > 0.0f64 && sp.k <= SLOSH_STIFFNESS_MAX) { fail .BadProp }
+            if !(sp.c >= 0.0f64 && sp.c < 1.0f64) { fail .BadProp }
+            if !(sp.restitution >= 0.0f64 && sp.restitution <= 1.0f64) { fail .BadProp }
+            let amin = if sp.min_v < 0.0f64 { -sp.min_v } else { sp.min_v }
+            let amax = if sp.max_v < 0.0f64 { -sp.max_v } else { sp.max_v }
+            if amin > SLOSH_MAX_SPAN || amax > SLOSH_MAX_SPAN || !(sp.min_v < sp.max_v) { fail .BadProp }
+        }
+        .FollowLerp => {
+            if flags != 0u8 { fail .Malformed }
+            sp.to = sim_operand(g, s, b, mut r)?
+            sp.c = mw_f64(b, mut r)?
+            if !std.f64.is_finite(sp.c) || !(sp.c > 0.0f64 && sp.c <= 1.0f64) { fail .BadProp }
+        }
+    }
+    sp
+}
+
+fn mw_add_run_value(mut g: MotionGraph, slot: u32, h: Handle) {
+    let ri = slot.to_u64()
+    for k in 0u64..g.runs[ri].values.len() {
+        let v = g.runs[ri].values[k]
+        if v.index == h.index && v.generation == h.generation { return }
+    }
+    g.runs[ri].values.push(ValueStart { index: h.index, generation: h.generation, x: 0.0f64 })
+}
+
+@derive(Copy)
+struct ProgStackFrame {
+    node: u32
+    left: u32
+    last: u32
+}
+
+fn mw_read_program(mut g: MotionGraph, s: MotionSim, b: [u8], mut r: MwReader, slot: u32, count: u32) fails { AnimError } {
+    if count == 0u32 { fail .Malformed }
+    if count > MOTION_MAX_PROGRAM_NODES { fail .Limit }
+    let ri = slot.to_u64()
+    let stack: [ProgStackFrame; 17] = [ProgStackFrame { node: 0u32, left: 0u32, last: MOTION_NONE }; 17]
+    let depth: u64 = 0u64
+    for i in 0u32..count {
+        let start = r.at
+        let kind_b = mw_u8(b, mut r)?
+        let flags = mw_u8(b, mut r)?
+        let children = mw_u16(b, mut r)?
+        let len = mw_u32(b, mut r)?.to_u64()
+        if len < MW_NODE_HEADER_BYTES.to_u64() || (len % 8u64) != 0u64 || len > r.end - start { fail .Malformed }
+        let kind = match kind_b {
+            1u8 => ProgramNodeKind.Run
+            2u8 => ProgramNodeKind.Sequence
+            3u8 => ProgramNodeKind.Parallel
+            4u8 => ProgramNodeKind.Delay
+            5u8 => ProgramNodeKind.Loop
+            _ => fail .Malformed
+        }
+        let node = program_node_new(kind, flags, children)
+        match kind {
+            .Run => {
+                if children != 0u16 || (flags & (0xffu8 ^ PROG_FLAG_NEVER_REDUCE)) != 0u8 { fail .Malformed }
+                node.value = mw_handle(b, mut r)?
+                let sv = sim_live(g, s, node.value)?
+                if sv.color || sim_is_derived(g, s, node.value)? { fail .Malformed }
+                let stops = std.mem.take(mut g.runs[ri].stops)
+                let sp = mw_read_driver(g, s, b, mut r, mut stops)?
+                g.runs[ri].stops = stops
+                if sp.to.value is .Some(th) {
+                    if sim_is_derived(g, s, th)? {
+                        g.runs[ri].tracks_derived = true
+                    }
+                }
+                node.spec = sp
+                mw_add_run_value(mut g, slot, node.value)
+            }
+            .Sequence => {
+                if (flags & (0xffu8 ^ PROG_FLAG_NEVER_REDUCE)) != 0u8 { fail .Malformed }
+            }
+            .Parallel => {
+                if (flags & (0xffu8 ^ (PROG_FLAG_STOP_TOGETHER | PROG_FLAG_NEVER_REDUCE))) != 0u8 { fail .Malformed }
+            }
+            .Delay => {
+                if children != 0u16 || (flags & (0xffu8 ^ PROG_FLAG_NEVER_REDUCE)) != 0u8 { fail .Malformed }
+                node.delay_ns = mw_ms_to_ns(mw_f64(b, mut r)?)?
+            }
+            .Loop => {
+                if children != 1u16 || (flags & (0xffu8 ^ (PROG_FLAG_RESET | PROG_FLAG_NEVER_REDUCE))) != 0u8 { fail .Malformed }
+                let raw_iters = mw_u32(b, mut r)?
+                mw_zero_u32(b, mut r)?
+                let iters: i32 = if raw_iters == 0xffffffffu32 {
+                    -1i32
+                } else if raw_iters <= 0x7fffffffu32 {
+                    raw_iters.to_i32()
+                } else {
+                    fail .BadProp
+                }
+                node.iterations = iters
+            }
+        }
+        mw_align8(b, mut r)?
+        if r.at != start + len { fail .Malformed }
+        if depth == 0u64 {
+            if i != 0u32 { fail .Malformed }
+        } else {
+            let top = stack[depth - 1u64]
+            node.parent = top.node
+            if top.last == MOTION_NONE {
+                g.runs[ri].nodes[top.node.to_u64()].first = i
+            } else {
+                g.runs[ri].nodes[top.last.to_u64()].next = i
+            }
+            stack[depth - 1u64].last = i
+            stack[depth - 1u64].left -= 1u32
+        }
+        g.runs[ri].nodes.push(node)
+        if children != 0u16 {
+            if depth >= MOTION_MAX_PROGRAM_DEPTH.to_u64() { fail .Limit }
+            stack[depth] = ProgStackFrame { node: i, left: children.to_u32(), last: MOTION_NONE }
+            depth += 1u64
+        }
+        while depth > 0u64 && stack[depth - 1u64].left == 0u32 {
+            depth -= 1u64
+            let n = stack[depth].node
+            g.runs[ri].nodes[n.to_u64()].size = i + 1u32 - n
+        }
+    }
+    if depth != 0u64 { fail .Malformed }
+}
+
+/// Staged transaction handle returned by `motion_wire_stage`.
+pub struct MotionStage {
+    pub active: bool
+    pub count: u32
+    pub runs: Vec<u32>
+    pub refused: u64
+}
+
+pub fn motion_stage_new() -> MotionStage {
+    MotionStage { active: false, count: 0u32, runs: Vec.new(), refused: 0u64 }
+}
+
+pub fn motion_wire_rollback(mut g: MotionGraph, mut st: MotionStage) {
+    if !st.active { return }
+    st.refused += 1u64
+    for k in 0u64..st.runs.len() {
+        motion_program_drop_staged(mut g, st.runs[k])
+    }
+    st.runs.clear()
+    st.active = false
+    st.count = 0u32
+}
+
+/// Validates and stages a complete motion op payload against `g`.
+pub fn motion_wire_stage(mut g: MotionGraph, mut st: MotionStage, bytes: [u8], count: u32) fails { AnimError } {
+    if st.active || count == 0u32 || bytes.len() == 0u64 || (bytes.len() % 8u64) != 0u64 {
+        fail .Malformed
+    }
+    st.active = true
+    st.count = count
+    st.runs.clear()
+    let sim = sim_new(g)
+    let rd = MwReader { at: 0u64, end: bytes.len() }
+    let res: Option<AnimError> = try {
+        for _ in 0u32..count {
+            let start = rd.at
+            let kind = mw_u16(bytes, mut rd)?
+            let flags = mw_u16(bytes, mut rd)?
+            let len = mw_u32(bytes, mut rd)?.to_u64()
+            if len < MW_CMD_HEADER_BYTES.to_u64() || (len % 8u64) != 0u64 || len > bytes.len() - start {
+                fail .Malformed
+            }
+            let body = MwReader { at: rd.at, end: start + len }
+            match kind {
+                MW_CMD_VALUE_CREATE => {
+                    if flags != 0u16 { fail .Malformed }
+                    let h = mw_handle(bytes, mut body)?
+                    let _ = mw_f64(bytes, mut body)?
+                    sim_create(g, mut sim, h, 0u8, false)?
+                }
+                MW_CMD_VALUE_RELEASE => {
+                    if flags != 0u16 { fail .Malformed }
+                    sim_release(g, mut sim, mw_handle(bytes, mut body)?)?
+                }
+                MW_CMD_VALUE_SET => {
+                    if flags != 0u16 { fail .Malformed }
+                    let _ = sim_live(g, sim, mw_handle(bytes, mut body)?)?
+                    let _ = mw_f64(bytes, mut body)?
+                }
+                MW_CMD_VALUE_OFFSET => {
+                    if flags != 0u16 { fail .Malformed }
+                    let _ = sim_live(g, sim, mw_handle(bytes, mut body)?)?
+                    let mode = mw_u32(bytes, mut body)?
+                    mw_zero_u32(bytes, mut body)?
+                    let _ = mw_f64(bytes, mut body)?
+                    if mode > 2u32 { fail .Malformed }
+                }
+                MW_CMD_DERIVE => {
+                    if flags != 0u16 { fail .Malformed }
+                    let h = mw_handle(bytes, mut body)?
+                    let (_, _, depth, color) = mw_read_derive(g, sim, bytes, mut body)?
+                    sim_create(g, mut sim, h, depth, color)?
+                }
+                MW_CMD_START => {
+                    if flags > MW_START_MODE_NEVER { fail .Malformed }
+                    let id = mw_u32(bytes, mut body)?
+                    let nodes = mw_u32(bytes, mut body)?
+                    if id == 0u32 || id >= MOTION_NATIVE_RUN_BASE { fail .Malformed }
+                    if motion_program_slot_of(g, id).is_some() || sim.new_ids.contains(id) { fail .Malformed }
+                    let _ = sim.new_ids.insert(id)
+                    if sim.runs >= MOTION_MAX_RUNS { fail .Limit }
+                    sim.runs += 1u32
+                    let slot = motion_program_take_slot(mut g)
+                    st.runs.push(slot)
+                    g.runs[slot.to_u64()].id = id
+                    g.runs[slot.to_u64()].reduce_mode = match flags {
+                        MW_START_MODE_SYSTEM => .System
+                        MW_START_MODE_ALWAYS => .Always
+                        _ => .Never
+                    }
+                    mw_read_program(mut g, sim, bytes, mut body, slot, nodes)?
+                }
+                MW_CMD_STOP => {
+                    let target = mw_u32(bytes, mut body)?
+                    let a = mw_u32(bytes, mut body)?
+                    let b = mw_u32(bytes, mut body)?
+                    mw_zero_u32(bytes, mut body)?
+                    if (flags & (0xffffu16 ^ MW_STOP_FLAG_RESET)) != 0u16 { fail .Malformed }
+                    match target {
+                        MW_STOP_TARGET_RUN => { if b != 0u32 { fail .Malformed } }
+                        MW_STOP_TARGET_VALUE => {
+                            if flags != 0u16 { fail .Malformed }
+                            let _ = sim_live(g, sim, Handle { index: a, generation: b })?
+                        }
+                        _ => fail .Malformed
+                    }
+                }
+                MW_CMD_READ => {
+                    if flags != 0u16 { fail .Malformed }
+                    let _ = mw_u32(bytes, mut body)?
+                    mw_zero_u32(bytes, mut body)?
+                    let _ = sim_live(g, sim, mw_handle(bytes, mut body)?)?
+                }
+                MW_CMD_LISTEN => {
+                    if flags != 0u16 { fail .Malformed }
+                    let h = mw_handle(bytes, mut body)?
+                    let on = mw_u32(bytes, mut body)?
+                    mw_zero_u32(bytes, mut body)?
+                    if on > 1u32 { fail .Malformed }
+                    sim_set_listeners(g, mut sim, h, on == 1u32)?
+                }
+                _ => fail .Malformed
+            }
+            mw_align8(bytes, mut body)?
+            if body.at != start + len { fail .Malformed }
+            rd.at = start + len
+        }
+        if rd.at != bytes.len() { fail .Malformed }
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if res is .Some(err) {
+        motion_wire_rollback(mut g, mut st)
+        fail err
+    }
+}
+
+fn mw_read_driver_const(b: [u8], mut r: MwReader, mut stops: Vec<f32>) -> DriverSpec fails { AnimError } {
+    let kind_b = mw_u8(b, mut r)?
+    let flags = mw_u8(b, mut r)?
+    mw_zero_u16(b, mut r)?
+    mw_zero_u32(b, mut r)?
+    let sp = driver_spec_default()
+    let .Some(kind) = driver_kind_from_u8(kind_b) else { fail .Malformed }
+    sp.kind = kind
+    match kind {
+        .Timing => {
+            if flags != 0u8 { fail .Malformed }
+            let tag = mw_u32(b, mut r)?
+            mw_zero_u32(b, mut r)?
+            let h = mw_handle(b, mut r)?
+            let c = mw_f64(b, mut r)?
+            if tag != MW_OPERAND_CONSTANT || h.index != 0u32 || h.generation != 0u32 { fail .Malformed }
+            sp.to = motion_operand_const(c)
+            sp.duration_ns = mw_ms_to_ns(mw_f64(b, mut r)?)?
+            sp.delay_ns = mw_ms_to_ns(mw_f64(b, mut r)?)?
+            let (ez, off, slen) = mw_read_easing(b, mut r, mut stops)?
+            sp.ease = ez
+            sp.stops_off = off
+            sp.stops_len = slen
+        }
+        .Spring => {
+            if (flags & (0xffu8 ^ (MW_DRIVER_FLAG_VELOCITY | MW_DRIVER_FLAG_OVERSHOOT | MW_DRIVER_FLAG_WAKE_FRAME))) != 0u8 {
+                fail .Malformed
+            }
+            let tag = mw_u32(b, mut r)?
+            mw_zero_u32(b, mut r)?
+            let h = mw_handle(b, mut r)?
+            let c = mw_f64(b, mut r)?
+            if tag != MW_OPERAND_CONSTANT || h.index != 0u32 || h.generation != 0u32 { fail .Malformed }
+            sp.to = motion_operand_const(c)
+            sp.m = mw_f64(b, mut r)?
+            sp.k = mw_f64(b, mut r)?
+            sp.c = mw_f64(b, mut r)?
+            let v0 = mw_f64(b, mut r)?
+            if (flags & MW_DRIVER_FLAG_VELOCITY) != 0u8 {
+                sp.v0 = .Some(v0)
+            } else if v0 != 0.0f64 {
+                fail .Malformed
+            }
+            sp.rest_x = mw_f64(b, mut r)?
+            sp.rest_v = mw_f64(b, mut r)?
+            sp.delay_ns = mw_ms_to_ns(mw_f64(b, mut r)?)?
+            sp.overshoot = (flags & MW_DRIVER_FLAG_OVERSHOOT) != 0u8
+            sp.wake_frame = (flags & MW_DRIVER_FLAG_WAKE_FRAME) != 0u8
+        }
+        .Decay => {
+            if (flags & (0xffu8 ^ (MW_DRIVER_FLAG_VELOCITY | MW_DRIVER_FLAG_CLAMP))) != 0u8 {
+                fail .Malformed
+            }
+            let v0 = mw_f64(b, mut r)?
+            if (flags & MW_DRIVER_FLAG_VELOCITY) != 0u8 {
+                sp.v0 = .Some(v0)
+            } else if v0 != 0.0f64 {
+                fail .Malformed
+            }
+            sp.decel = mw_f64(b, mut r)?
+            let lo = mw_f64(b, mut r)?
+            let hi = mw_f64(b, mut r)?
+            if (flags & MW_DRIVER_FLAG_CLAMP) != 0u8 {
+                sp.has_clamp = true
+                sp.clamp_lo = lo
+                sp.clamp_hi = hi
+            } else if lo != 0.0f64 || hi != 0.0f64 {
+                fail .Malformed
+            }
+            let bn = mw_f64(b, mut r)?
+            if bn < 0.0f64 || bn > 1.0f64 { fail .BadProp }
+            sp.bounce = bn
+        }
+        _ => fail .Malformed
+    }
+    sp
+}
+
+/// Commits a previously staged motion op (cannot fail on validated bytes).
+pub fn motion_wire_commit(mut g: MotionGraph, mut st: MotionStage, bytes: [u8]) {
+    if !st.active { return }
+    let rd = MwReader { at: 0u64, end: bytes.len() }
+    let next_run: u64 = 0u64
+    let derive_sim = sim_new(g)
+    let _r_commit = try {
+        for _ in 0u32..st.count {
+            let start = rd.at
+            let kind = mw_u16(bytes, mut rd)?
+            let flags = mw_u16(bytes, mut rd)?
+            let len = mw_u32(bytes, mut rd)?.to_u64()
+            let body = MwReader { at: rd.at, end: start + len }
+            match kind {
+                MW_CMD_VALUE_CREATE => {
+                    let _ = mw_handle(bytes, mut body)?
+                    let v = std.f64.from_bits(mw_u64(bytes, mut body)?)
+                    let _ = motion_graph_create_state(mut g, v)
+                }
+                MW_CMD_VALUE_RELEASE => {
+                    let h = mw_handle(bytes, mut body)?
+                    if motion_graph_index_of(g, h) is .Some(i) {
+                        motion_graph_release_value(mut g, i)
+                    }
+                }
+                MW_CMD_VALUE_SET => {
+                    let h = mw_handle(bytes, mut body)?
+                    if motion_graph_index_of(g, h) is .Some(i) {
+                        let v = std.f64.from_bits(mw_u64(bytes, mut body)?)
+                        motion_graph_set_value(mut g, i, v)
+                    }
+                }
+                MW_CMD_VALUE_OFFSET => {
+                    let h = mw_handle(bytes, mut body)?
+                    if motion_graph_index_of(g, h) is .Some(i) {
+                        let mode_w = mw_u32(bytes, mut body)?
+                        let _ = mw_u32(bytes, mut body)?
+                        let v = std.f64.from_bits(mw_u64(bytes, mut body)?)
+                        let mode = match mode_w { 0u32 => MotionOffsetMode.Set, 1u32 => MotionOffsetMode.Flatten, _ => MotionOffsetMode.Extract }
+                        motion_graph_offset_value(mut g, i, mode, v)
+                    }
+                }
+                MW_CMD_DERIVE => {
+                    let _ = mw_handle(bytes, mut body)?
+                    let (dk, dd, _, _) = mw_read_derive(g, derive_sim, bytes, mut body)?
+                    let _ = motion_graph_create_derived(mut g, dk, dd)
+                }
+                MW_CMD_START => {
+                    let slot = st.runs[next_run]
+                    next_run += 1u64
+                    motion_program_activate(mut g, slot)
+                }
+                MW_CMD_STOP => {
+                    motion_graph_settle(mut g)
+                    let target = mw_u32(bytes, mut body)?
+                    let a = mw_u32(bytes, mut body)?
+                    let b = mw_u32(bytes, mut body)?
+                    if target == MW_STOP_TARGET_RUN {
+                        if motion_program_slot_of(g, a) is .Some(slot) {
+                            motion_program_cancel(mut g, slot, (flags & MW_STOP_FLAG_RESET) != 0u16)
+                        }
+                    } else {
+                        if motion_graph_index_of(g, Handle { index: a, generation: b }) is .Some(i) {
+                            motion_graph_interrupt_value(mut g, i, MOTION_NONE)
+                        }
+                    }
+                }
+                MW_CMD_READ => {
+                    motion_graph_settle(mut g)
+                    let req = mw_u32(bytes, mut body)?
+                    let _ = mw_u32(bytes, mut body)?
+                    let h = mw_handle(bytes, mut body)?
+                    if motion_graph_index_of(g, h) is .Some(i) {
+                        g.reads.push(MotionRead { request: req, ok: true, value: motion_graph_value_at(g, i), velocity: g.values[i.to_u64()].vel })
+                    }
+                }
+                MW_CMD_LISTEN => {
+                    let h = mw_handle(bytes, mut body)?
+                    if motion_graph_index_of(g, h) is .Some(i) {
+                        let on = mw_u32(bytes, mut body)? == 1u32
+                        motion_graph_listen(mut g, i, on)
+                    }
+                }
+                _ => {}
+            }
+            rd.at = start + len
+        }
+    }
+    motion_graph_settle(mut g)
+    motion_graph_finish_commit(mut g)
+    st.runs.clear()
+    st.active = false
+    st.count = 0u32
+}
+
+/// Pure `zrowui_motion_sample`: samples an easing curve (`t = i / (n - 1)`) or driver (`over window_ms`).
+pub fn motion_sample_into(record: [u8], mut out: [f32]) fails { AnimError } {
+    if out.len() < 2u64 { fail .Malformed }
+    let r = MwReader { at: 0u64, end: record.len() }
+    let what = mw_u32(record, mut r)?
+    mw_zero_u32(record, mut r)?
+    let stops: Vec<f32> = Vec.new()
+    let n = (out.len() - 1u64).to_f64()
+    match what {
+        MW_SAMPLE_EASING => {
+            let (ez, off, slen) = mw_read_easing(record, mut r, mut stops)?
+            if r.at != record.len() { fail .Malformed }
+            let sl = stops[off.to_u64()..(off.to_u64() + slen.to_u64())]
+            let sanitized = motion_easing_sanitize(ez, sl)
+            for i in 0u64..out.len() {
+                out[i] = motion_easing_apply(sanitized, sl, i.to_f64() / n).to_f32()
+            }
+        }
+        MW_SAMPLE_DRIVER => {
+            let from = mw_f64(record, mut r)?
+            let vel = mw_f64(record, mut r)?
+            let window = mw_ms_to_ns(mw_f64(record, mut r)?)?
+            let sp = mw_read_driver_const(record, mut r, mut stops)?
+            if sp.to.value.is_some() || r.at != record.len() { fail .Malformed }
+            let empty_stops: [f32; 0] = []
+            let sl = if sp.stops_len != 0u32 {
+                let s0 = sp.stops_off.to_u64()
+                stops[s0..(s0 + sp.stops_len.to_u64())]
+            } else {
+                empty_stops[0u64..0u64]
+            }
+            let drv = match sp.kind {
+                .Timing => Driver {
+                    start_ns: 0u64, origin_ns: sp.delay_ns, wake_ns: 0u64
+                    payload: .Timing(timing_driver_init(from, sp.to.constant, sp.duration_ns, motion_easing_sanitize(sp.ease, sl)))
+                }
+                .Spring => {
+                    let v0 = match sp.v0 { .Some(vv) => vv, .None => vel }
+                    Driver {
+                        start_ns: 0u64, origin_ns: sp.delay_ns, wake_ns: 0u64
+                        payload: .Spring(spring_driver_init(from, v0, sp.to.constant, sp.m, sp.k, sp.c, sp.rest_x, sp.rest_v, sp.overshoot))
+                    }
+                }
+                .Decay => {
+                    let v0 = match sp.v0 { .Some(vv) => vv, .None => vel / 1000.0f64 }
+                    Driver {
+                        start_ns: 0u64, origin_ns: 0u64, wake_ns: 0u64
+                        payload: .Decay(decay_driver_init(from, v0, sp.decel, sp.has_clamp, sp.clamp_lo, sp.clamp_hi, sp.bounce))
+                    }
+                }
+                _ => fail .Malformed
+            }
+            for i in 0u64..out.len() {
+                let t = std.f64.round(window.to_f64() * i.to_f64() / n).to_u64()
+                out[i] = driver_at(mut drv, sl, t, from).x.to_f32()
+            }
+        }
+        _ => fail .Malformed
+    }
+}
+
+/// Test readback of one motion value (32 bytes LE: f64 value, f64 vel, u32 color, u32 flags, u64 serial).
+pub fn motion_value_readback(g: MotionGraph, h: Handle, mut out: [u8]) fails { AnimError } {
+    if out.len() < MW_VALUE_READBACK_BYTES { fail .TooLarge }
+    let .Some(i) = motion_graph_index_of(g, h) else { fail .StaleHandle }
+    let s = g.values[i.to_u64()]
+    let flags: u32 = 0u32
+    if motion_graph_is_active(g, i) { flags = flags | MW_READBACK_FLAG_ACTIVE }
+    if s.kind == .Interpolate && g.derived[s.aux.to_u64()].is_color { flags = flags | MW_READBACK_FLAG_COLOR }
+    if s.listeners != 0u16 { flags = flags | MW_READBACK_FLAG_LISTENED }
+    if s.driver_run != MOTION_NONE { flags = flags | MW_READBACK_FLAG_DRIVEN }
+    write_f64_le(mut out, 0u64, motion_graph_value_at(g, i))
+    write_f64_le(mut out, 8u64, s.vel)
+    write_u32_le(mut out, 16u64, s.color)
+    write_u32_le(mut out, 20u64, flags)
+    write_u64_le(mut out, 24u64, s.changed)
+}

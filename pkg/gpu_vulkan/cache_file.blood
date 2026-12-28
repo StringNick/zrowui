@@ -1,0 +1,418 @@
+// Vulkan pipeline cache file format, hashing, pruning, and atomic storage (ports zrowui gpu/vulkan/cache_file.zig).
+// Uses std.crypto.Sha256 for both filename hashing and payload integrity checksum.
+namespace zrowui_gpu_vulkan
+
+pub const CACHE_MAX_FILE_BYTES: u64 = 32u64 << 20u64
+pub const CACHE_HEADER_LEN: u64 = 32u64
+pub const CACHE_VK_HEADER_LEN: u64 = 32u64
+pub const CACHE_PREFIX: str = "pipelines-"
+pub const CACHE_SUFFIX: str = ".bin"
+pub const CACHE_NAME_LEN: u64 = 46u64 // "pipelines-" (10) + 32 hex + ".bin" (4)
+pub const CACHE_TEMP_ATTEMPTS: u32 = 16u32
+pub const CACHE_TEMP_STALE_NS: i64 = 10i64 * 60i64 * 1_000_000_000i64
+pub const CACHE_KEEP_OTHERS: u64 = 3u64
+pub const CACHE_OTHER_MAX_AGE_NS: i64 = 30i64 * 86_400i64 * 1_000_000_000i64
+
+const CACHE_MAGIC: [u8; 8] = [0x5au8, 0x52u8, 0x56u8, 0x4bu8, 0x50u8, 0x43u8, 0x30u8, 0x31u8] // "ZRVKPC01"
+const VK_HEADER_VERSION_ONE: u32 = 1u32
+
+@derive(Copy, Eq, Show)
+pub struct CacheIdentity {
+    pub vendor_id: u32
+    pub device_id: u32
+    pub cache_uuid: [u8; 16]
+}
+
+pub struct CacheInputs {
+    pub spirv: Vec<Vec<u8>>
+    pub vendor_id: u32
+    pub device_id: u32
+    pub cache_uuid: [u8; 16]
+    pub driver_version: u32
+}
+
+fn push_u32_le(mut b: std.bytes.Bytes, v: u32) {
+    b.push_u32_le(v)
+}
+
+fn push_u64_le(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u64_le(v)
+}
+
+fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+fn read_u64_le(bytes: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(bytes, off).to_u64()
+    let hi = read_u32_le(bytes, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+fn hex_char(n: u8) -> u8 {
+    if n < 10u8 { 0x30u8 + n } else { 0x57u8 + n }
+}
+
+/// Computes `pipelines-<32 lowercase hex>.bin` from all SPIR-V modules, IDs, UUID, and driver version.
+pub fn cache_file_name(in_data: CacheInputs) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("zrowui-vulkan-pipelines-1").view_of())
+    for m in in_data.spirv {
+        let len_buf = std.bytes.Bytes.new()
+        push_u64_le(mut len_buf, m.len())
+        h.update(len_buf.view_of())
+        h.update(m.view_of())
+    }
+    let ids = std.bytes.Bytes.new()
+    push_u32_le(mut ids, in_data.vendor_id)
+    push_u32_le(mut ids, in_data.device_id)
+    push_u32_le(mut ids, in_data.driver_version)
+    h.update(ids.view_of())
+    h.update(in_data.cache_uuid)
+    let digest = h.finish()
+    let out = std.bytes.Bytes.new()
+    out.push_str(CACHE_PREFIX)
+    for i in 0u64..16u64 {
+        out.push_byte(hex_char((digest[i] >> 4u8) & 0xfu8))
+        out.push_byte(hex_char(digest[i] & 0xfu8))
+    }
+    out.push_str(CACHE_SUFFIX)
+    (try out.to_str()).ok() ?? ""
+}
+
+/// 64-bit integrity checksum over the payload (SHA-256 first 8 bytes LE).
+pub fn cache_checksum(payload: [u8]) -> u64 {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("ZRVKPC01").view_of())
+    h.update(payload)
+    let d = h.finish()
+    read_u64_le(d, 0u64)
+}
+
+pub fn cache_encode_header(payload: [u8]) -> [u8; 32] {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..8u64 {
+        b.push_byte(CACHE_MAGIC[i])
+    }
+    push_u64_le(mut b, payload.len())
+    push_u64_le(mut b, cache_checksum(payload))
+    push_u64_le(mut b, 0u64)
+    let out: [u8; 32] = [0u8; 32]
+    let v = b.view_of()
+    for i in 0u64..32u64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+pub fn cache_encode_file(payload: [u8]) -> Vec<u8> {
+    let hdr = cache_encode_header(payload)
+    let out: Vec<u8> = Vec.with_capacity(CACHE_HEADER_LEN + payload.len())
+    for i in 0u64..32u64 {
+        out.push(hdr[i])
+    }
+    for i in 0u64..payload.len() {
+        out.push(payload[i])
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum CacheCorrupt {
+    Truncated,
+    Magic,
+    Length,
+    Checksum,
+    Reserved,
+    TooLarge,
+    DriverHeader,
+}
+
+@derive(Eq, Show)
+pub enum CacheDecoded {
+    Ok { payload: Vec<u8> },
+    Corrupt { why: CacheCorrupt },
+}
+
+pub fn cache_decode(bytes: [u8]) -> CacheDecoded {
+    if bytes.len() > CACHE_MAX_FILE_BYTES {
+        return .Corrupt { why: .TooLarge }
+    }
+    if bytes.len() < CACHE_HEADER_LEN {
+        return .Corrupt { why: .Truncated }
+    }
+    for i in 0u64..8u64 {
+        if bytes[i] != CACHE_MAGIC[i] {
+            return .Corrupt { why: .Magic }
+        }
+    }
+    if read_u64_le(bytes, 24u64) != 0u64 {
+        return .Corrupt { why: .Reserved }
+    }
+    let len = read_u64_le(bytes, 8u64)
+    let avail = bytes.len() - CACHE_HEADER_LEN
+    if len < avail {
+        return .Corrupt { why: .Length }
+    }
+    if len > avail {
+        return .Corrupt { why: .Truncated }
+    }
+    let payload: Vec<u8> = Vec.with_capacity(avail)
+    for i in 0u64..avail {
+        payload.push(bytes[CACHE_HEADER_LEN + i])
+    }
+    if read_u64_le(bytes, 16u64) != cache_checksum(payload.view_of()) {
+        return .Corrupt { why: .Checksum }
+    }
+    .Ok { payload: payload }
+}
+
+pub fn driver_header_matches(payload: [u8], id: CacheIdentity) -> bool {
+    if payload.len() < CACHE_VK_HEADER_LEN {
+        return false
+    }
+    let len = read_u32_le(payload, 0u64).to_u64()
+    if len < CACHE_VK_HEADER_LEN || len > payload.len() {
+        return false
+    }
+    if read_u32_le(payload, 4u64) != VK_HEADER_VERSION_ONE
+        || read_u32_le(payload, 8u64) != id.vendor_id
+        || read_u32_le(payload, 12u64) != id.device_id
+    {
+        return false
+    }
+    for i in 0u64..16u64 {
+        if payload[16u64 + i] != id.cache_uuid[i] {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub struct CacheSeen {
+    pub mtime_ns: i64
+    pub is_temp: bool
+    pub delete: bool
+}
+
+/// Marks entries to prune: stale temp files, files older than 30 days, or beyond the 3 newest others.
+pub fn choose_prune(mut entries: [CacheSeen], now_ns: i64) {
+    let n = entries.len()
+    for i in 0u64..n {
+        let e = entries[i]
+        let age = now_ns - e.mtime_ns
+        if e.is_temp {
+            entries[i].delete = age > CACHE_TEMP_STALE_NS
+            continue
+        }
+        let newer: u64 = 0u64
+        for j in 0u64..n {
+            let o = entries[j]
+            if o.is_temp || j == i {
+                continue
+            }
+            if o.mtime_ns > e.mtime_ns || (o.mtime_ns == e.mtime_ns && j < i) {
+                newer += 1u64
+            }
+        }
+        entries[i].delete = age > CACHE_OTHER_MAX_AGE_NS || newer >= CACHE_KEEP_OTHERS
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CacheArchiveOutcome {
+    None,
+    Hit,
+    Miss,
+    Corrupt,
+}
+
+/// In-memory/FS pipeline cache store tracking written bytes, write counts, and discard counts.
+pub struct CacheStore {
+    pub dir_path: str
+    pub name: str
+    pub id: CacheIdentity
+    pub written: Vec<u8>
+    pub writes: u32
+    pub discards: u32
+    pub temp_seq: u32
+}
+
+pub fn CacheStore.full_path(s: CacheStore) -> str {
+    std.path.join(s.dir_path, s.name)
+}
+
+pub struct CacheStoreOpened {
+    pub store: CacheStore
+    pub archive: CacheArchiveOutcome
+    pub bytes: u64
+    pub corrupt: Option<CacheCorrupt>
+}
+
+fn empty_cache_store(dir_path: str, name: str, id: CacheIdentity) -> CacheStore {
+    CacheStore {
+        dir_path: dir_path.clone(),
+        name: name.clone(),
+        id: id,
+        written: [],
+        writes: 0u32,
+        discards: 0u32,
+        temp_seq: 0u32,
+    }
+}
+
+fn read_cache_bounded(full: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(full, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    defer { let _cl = try std.sys.Fs.close(fd) }
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    if st.kind != .File || st.len > CACHE_MAX_FILE_BYTES {
+        return .None
+    }
+    let cap = if st.len < CACHE_MAX_FILE_BYTES { st.len } else { CACHE_MAX_FILE_BYTES }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    while buf.len() <= CACHE_MAX_FILE_BYTES {
+        let want = (CACHE_MAX_FILE_BYTES + 1u64) - buf.len()
+        let got = std.sys.Fs.read_some_max(fd, mut buf, want) catch {
+            std.sys.IoError { .. } => { return .None },
+        }
+        if got == 0u64 {
+            break
+        }
+    }
+    if buf.len() > CACHE_MAX_FILE_BYTES {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+pub fn CacheStore.open(dir_path: str, name: str, id: CacheIdentity) -> Option<CacheStoreOpened> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir_path) catch { std.sys.IoError { .. } => { return .None } }
+    let full = std.path.join(dir_path, name)
+    let exists = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .Some(CacheStoreOpened {
+            store: empty_cache_store(dir_path, name, id),
+            archive: .Miss,
+            bytes: 0u64,
+            corrupt: .None,
+        })
+    }
+    let .Some(bytes) = read_cache_bounded(full) else {
+        let _rm = try std.sys.Fs.remove(full)
+        return .Some(CacheStoreOpened {
+            store: empty_cache_store(dir_path, name, id),
+            archive: .Corrupt,
+            bytes: 0u64,
+            corrupt: .Some(.Length),
+        })
+    }
+    let total = bytes.len()
+    match cache_decode(bytes.view_of()) {
+        .Corrupt { why } => {
+            let _rm = try std.sys.Fs.remove(full)
+            .Some(CacheStoreOpened {
+                store: CacheStore {
+                    dir_path: dir_path.clone(),
+                    name: name.clone(),
+                    id: id,
+                    written: [],
+                    writes: 0u32,
+                    discards: 0u32,
+                    temp_seq: 0u32,
+                },
+                archive: .Corrupt,
+                bytes: 0u64,
+                corrupt: .Some(why),
+            })
+        }
+        .Ok { payload } => {
+            if !driver_header_matches(payload.view_of(), id) {
+                let _rm = try std.sys.Fs.remove(full)
+                return .Some(CacheStoreOpened {
+                    store: CacheStore {
+                        dir_path: dir_path.clone(),
+                        name: name.clone(),
+                        id: id,
+                        written: [],
+                        writes: 0u32,
+                        discards: 0u32,
+                        temp_seq: 0u32,
+                    },
+                    archive: .Corrupt,
+                    bytes: 0u64,
+                    corrupt: .Some(.DriverHeader),
+                })
+            }
+            .Some(CacheStoreOpened {
+                store: CacheStore {
+                    dir_path: dir_path.clone(),
+                    name: name.clone(),
+                    id: id,
+                    written: payload,
+                    writes: 0u32,
+                    discards: 0u32,
+                    temp_seq: 0u32,
+                },
+                archive: .Hit,
+                bytes: total,
+                corrupt: .None,
+            })
+        }
+    }
+}
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Saves `payload` only when it differs from what the store believes is on disk.
+/// Delegates to `std.sys.Fs.write`, which performs exclusive `(pid, nonce)` temp-file creation, fsync, and atomic rename.
+pub fn CacheStore.save(mut s: CacheStore, payload: [u8]) needs { std.sys.Fs } {
+    if bytes_eq(payload, s.written.view_of()) {
+        return
+    }
+    if CACHE_HEADER_LEN + payload.len() > CACHE_MAX_FILE_BYTES {
+        return
+    }
+    let encoded = cache_encode_file(payload)
+    s.temp_seq += 1u32
+    let dst_path = s.full_path()
+    let wrote = try {
+        std.sys.Fs.write(dst_path, encoded)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !wrote {
+        return
+    }
+    let copy: Vec<u8> = Vec.with_capacity(payload.len())
+    for i in 0u64..payload.len() {
+        copy.push(payload[i])
+    }
+    s.written = copy
+    s.writes += 1u32
+}
+
+/// Deletes the file the driver refused and forgets its cached payload so the next save writes anew.
+pub fn CacheStore.discard(mut s: CacheStore) needs { std.sys.Fs } {
+    let _rm = try std.sys.Fs.remove(s.full_path())
+    s.written.clear()
+    s.discards += 1u32
+}

@@ -1,0 +1,1087 @@
+// Binary RPC dispatcher for all 30 commands in protocol-layout.json v9.
+namespace zrowui_terminal
+
+fn handle_of(bytes: [u8]) -> TermHandle {
+    TermHandle {
+        id: read_u32_field(bytes, OFF_HANDLE_ID),
+        generation: read_u32_field(bytes, OFF_HANDLE_GEN),
+    }
+}
+
+pub fn decode_font_request(bytes: [u8]) -> FontConfig fails { TermError } {
+    if bytes.len() < SZ_SET_FONT {
+        fail .Invalid
+    }
+    let size = std.f32.from_bits(read_u32_field(bytes, OFF_SET_FONT_SIZE))
+    let weight = read_u32_field(bytes, OFF_SET_FONT_WEIGHT)
+    let line_height = read_u32_field(bytes, OFF_SET_FONT_LINE_HEIGHT)
+    let flags = read_u32_field(bytes, OFF_SET_FONT_FLAGS)
+    if !zrowui_ext.is_finite_f32(size) || size < MIN_FONT_SIZE.to_f32() || size > MAX_FONT_SIZE.to_f32() {
+        fail .Invalid
+    }
+    if weight < 100u32 || weight > 900u32 {
+        fail .Invalid
+    }
+    if line_height < MIN_LINE_HEIGHT_MILLI || line_height > MAX_LINE_HEIGHT_MILLI {
+        fail .Invalid
+    }
+    if (flags & (1u32 ^ 0xffffffffu32)) != 0u32 {
+        fail .Invalid
+    }
+    let pos = OFF_SET_FONT_FAMILIES
+    let fcount = read_count(bytes, mut pos)?
+    if fcount > MAX_FAMILIES {
+        fail .Limit
+    }
+    let fams: Vec<str> = Vec.with_capacity(fcount.to_u64())
+    for _ in 0u32..fcount {
+        let flen = read_count(bytes, mut pos)?
+        if flen == 0u32 {
+            fail .Invalid
+        }
+        if flen > MAX_FAMILY_BYTES {
+            fail .Limit
+        }
+        let fl = flen.to_u64()
+        if bytes.len() - pos < fl {
+            fail .Invalid
+        }
+        let fbytes = bytes[pos..pos + fl]
+        for j in 0u64..fl {
+            let b = fbytes[j]
+            if b < 0x20u8 || b == 0x7fu8 {
+                fail .Invalid
+            }
+        }
+        let fname = std.text.from_utf8_slice(fbytes) catch {
+            std.Malformed { .. } => { fail .Invalid }
+        }
+        fams.push(fname)
+        pos += fl
+    }
+    let feat_count = read_count(bytes, mut pos)?
+    if feat_count > MAX_FEATURES {
+        fail .Limit
+    }
+    let feats: Vec<zrowui_ext.FeatureDesc> = Vec.with_capacity(feat_count.to_u64())
+    for _ in 0u32..feat_count {
+        if bytes.len() - pos < 8u64 {
+            fail .Invalid
+        }
+        let val = read_u32_field(bytes, pos + 4u64)
+        if val > 0xffffu32 {
+            fail .Invalid
+        }
+        let tag: [u8; 4] = [bytes[pos], bytes[pos + 1u64], bytes[pos + 2u64], bytes[pos + 3u64]]
+        feats.push(zrowui_ext.FeatureDesc { tag: tag, value: val.to_u16(), reserved: 0u16 })
+        pos += 8u64
+    }
+    if pos != bytes.len() {
+        fail .Invalid
+    }
+    FontConfig {
+        families: move fams,
+        features: move feats,
+        size: size,
+        weight: weight.to_u16(),
+        thicken: (flags & 1u32) != 0u32,
+        line_height_milli: line_height,
+    }
+}
+
+fn validate_view_req(
+    ext: TerminalExt,
+    host: zrowui_ext.FakeHost,
+    bytes: [u8],
+) -> u64 fails { TermError } {
+    if bytes.len() < OFF_VIEW_DATA {
+        fail .Invalid
+    }
+    let tok = read_token(bytes, OFF_VIEW_TOKEN)
+    let _ = host.attachments.validate(tok) catch {
+        err => { fail TermError.from_ext(err) }
+    }
+    let vid = read_u64_field(bytes, OFF_VIEW_ID)
+    let .Some(idx) = ext.views.find_by_token(vid, tok) else {
+        fail .Stale
+    }
+    if ext.views.slots[idx].view is .Some(v) && v.terminal != handle_of(bytes) {
+        fail .Invalid
+    }
+    idx
+}
+
+fn req_create(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply) fails { TermError } {
+    if bytes.len() != SZ_CREATE || read_u32_field(bytes, OFF_CREATE_RESERVED) != 0u32 {
+        fail .Invalid
+    }
+    if ext.occupied() >= MAX_TERMINALS {
+        if ext.registry.live_count() >= MAX_TERMINALS {
+            fail .Limit
+        }
+        fail .Busy
+    }
+    let h = ext.registry.create(TerminalSpec {
+        cols: read_u32_field(bytes, OFF_CREATE_COLS),
+        rows: read_u32_field(bytes, OFF_CREATE_ROWS),
+        cell_width_px: read_u32_field(bytes, OFF_CREATE_CELL_W),
+        cell_height_px: read_u32_field(bytes, OFF_CREATE_CELL_H),
+        scrollback_bytes: read_u32_field(bytes, OFF_CREATE_SCROLLBACK),
+    })?
+    put_u32_reply(mut reply, OFF_CREATE_REPLY_ID, h.id)
+    put_u32_reply(mut reply, OFF_CREATE_REPLY_GEN, h.generation)
+    succeed_reply(mut reply, SZ_CREATE_REPLY)
+}
+
+fn req_create_pty(
+    mut ext: TerminalExt,
+    bytes: [u8],
+    mut reply: zrowui_ext.RequestReply,
+) needs { pty.PtySys, std.os.Libc } fails { TermError } {
+    let sp = decode_spawn(bytes)?
+    if ext.occupied() >= MAX_TERMINALS {
+        fail .Busy
+    }
+    let h = ext.registry.create(TerminalSpec {
+        cols: sp.cols,
+        rows: sp.rows,
+        cell_width_px: sp.cell_width_px,
+        cell_height_px: sp.cell_height_px,
+        scrollback_bytes: sp.scrollback_bytes,
+    })?
+    let launch_res: std.Result<LaunchSpec, TermError> = try {
+        let l = prepare_launch(sp.command, sp.args.view_of(), sp.cwd, sp.env.view_of(), default_shell_for_target())?
+        std.Result.Ok(move l)
+    } catch {
+        err => std.Result.Err(err),
+    }
+    let launch = match launch_res {
+        .Ok(l) => l,
+        .Err(err) => {
+            let _ = ext.registry.remove(h) catch { err => { let _e = err; TerminalEntry.new(TerminalSpec { cols: 1u32, rows: 1u32, cell_width_px: 0u32, cell_height_px: 0u32, scrollback_bytes: 0u32 }) } }
+            fail err
+        }
+    }
+    let size = PtySize {
+        cols: sp.cols,
+        rows: sp.rows,
+        width_px: sp.cols * sp.cell_width_px,
+        height_px: sp.rows * sp.cell_height_px,
+    }
+    let p_res: std.Result<pty.Pty, TermError> = try {
+        let p = spawn_pty(launch, size)?
+        std.Result.Ok(move p)
+    } catch {
+        TermError.Invalid => std.Result.Err(.Invalid),
+        TermError.Stale => std.Result.Err(.Stale),
+        TermError.Limit => std.Result.Err(.Limit),
+        TermError.Busy => std.Result.Err(.Busy),
+        TermError.Shutdown => std.Result.Err(.Shutdown),
+        TermError.OutOfMemory => std.Result.Err(.OutOfMemory),
+        TermError.Internal => std.Result.Err(.Internal),
+    }
+    let p = match p_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            let _ = ext.registry.remove(h) catch { err => { let _e = err; TerminalEntry.new(TerminalSpec { cols: 1u32, rows: 1u32, cell_width_px: 0u32, cell_height_px: 0u32, scrollback_bytes: 0u32 }) } }
+            fail err
+        }
+    }
+    let (pty_id, pid, raw_fd) = ext.pty_pool.insert(move p)
+    let session = IoSession.new(pty_id, pid, raw_fd)
+    if ext.io_table.bound {
+        let watch_res: std.Result<(), zrowui_ext.ExtError> = try {
+            session.attach_watches(mut ext.io_table, mut ext.io_backend)?
+            std.Result.Ok(())
+        } catch {
+            err => std.Result.Err(err),
+        }
+        if watch_res is .Err(err) {
+            session.request_end(mut ext.pty_pool, ext.now_ns, IO_RELEASE_TIMEOUT_MS)
+            ext.orphans.push(move session)
+            let _ = ext.registry.remove(h) catch { err => { let _e = err; TerminalEntry.new(TerminalSpec { cols: 1u32, rows: 1u32, cell_width_px: 0u32, cell_height_px: 0u32, scrollback_bytes: 0u32 }) } }
+            fail TermError.from_ext(err)
+        }
+    }
+    let entry = ext.registry.take_entry(h)?
+    entry.pty = .Some(move session)
+    ext.registry.put_entry(h, move entry)
+    put_u32_reply(mut reply, OFF_CREATE_REPLY_ID, h.id)
+    put_u32_reply(mut reply, OFF_CREATE_REPLY_GEN, h.generation)
+    put_u32_reply(mut reply, OFF_CREATE_PTY_REPLY_PID, pid)
+    put_u32_reply(mut reply, OFF_CREATE_PTY_REPLY_RESERVED, 0u32)
+    succeed_reply(mut reply, SZ_CREATE_PTY_REPLY)
+}
+
+fn req_destroy(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply) needs { pty.PtySys, std.os.Libc } fails { TermError } {
+    if bytes.len() != SZ_DESTROY {
+        fail .Invalid
+    }
+    let target = handle_of(bytes)
+    let _ = ext.registry.validate(target)?
+    if ext.views.attached_to(target) {
+        fail .Busy
+    }
+    let entry = ext.registry.remove(target)?
+    ext.refuse_reads(mut entry)
+    if entry.pty is .Some(_) {
+        let .Some(s) = std.mem.replace(mut entry.pty, .None) else {
+            succeed_reply(mut reply, SZ_REPLY_HEADER)
+            return
+        }
+        s.request_end(mut ext.pty_pool, ext.now_ns, IO_RELEASE_TIMEOUT_MS)
+        let _ = s.cancel_io_watches(mut ext.io_table, mut ext.io_backend)
+        if ext.io_table.bound {
+            ext.orphans.push(move s)
+        } else {
+            s.kill_and_close_now(mut ext.pty_pool)
+        }
+    }
+    succeed_reply(mut reply, SZ_REPLY_HEADER)
+}
+
+fn req_feed(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply) fails { TermError } {
+    if bytes.len() < SZ_FEED {
+        fail .Invalid
+    }
+    let length = read_u32_field(bytes, OFF_FEED_LEN)
+    if read_u32_field(bytes, OFF_FEED_RESERVED) != 0u32 || bytes.len() - OFF_FEED_DATA != length.to_u64() {
+        fail .Invalid
+    }
+    let target = handle_of(bytes)
+    let entry = ext.registry.take_entry(target)?
+    if entry.pty.is_some() {
+        ext.registry.put_entry(target, move entry)
+        fail .Invalid
+    }
+    if length > MAX_FEED_BYTES {
+        ext.registry.put_entry(target, move entry)
+        fail .Limit
+    }
+    entry.feed(bytes[OFF_FEED_DATA..bytes.len()])
+    let rev = entry.revision
+    ext.registry.put_entry(target, move entry)
+    put_u64_reply(mut reply, OFF_FEED_REPLY_REV, rev)
+    put_u32_reply(mut reply, OFF_FEED_REPLY_ACCEPTED, length)
+    succeed_reply(mut reply, SZ_FEED_REPLY)
+}
+
+fn req_resize(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply) needs { pty.PtySys, std.os.Libc } fails { TermError } {
+    if bytes.len() != SZ_RESIZE {
+        fail .Invalid
+    }
+    let cols = read_u32_field(bytes, OFF_RESIZE_COLS)
+    let rows = read_u32_field(bytes, OFF_RESIZE_ROWS)
+    let cw = read_u32_field(bytes, OFF_RESIZE_CELL_W)
+    let ch = read_u32_field(bytes, OFF_RESIZE_CELL_H)
+    if size_is_malformed(cols, rows) {
+        fail .Invalid
+    }
+    let target = handle_of(bytes)
+    let _ = ext.registry.validate(target)?
+    if !size_within_caps(cols, rows, cw, ch) {
+        fail .Limit
+    }
+    let entry = ext.registry.take_entry(target)?
+    let res: std.Result<(), TermError> = try {
+        entry.resize_grid(mut ext.pty_pool, cols, rows, cw, ch)?
+        std.Result.Ok(())
+    } catch {
+        TermError.Invalid => std.Result.Err(.Invalid),
+        TermError.Stale => std.Result.Err(.Stale),
+        TermError.Limit => std.Result.Err(.Limit),
+        TermError.Busy => std.Result.Err(.Busy),
+        TermError.Shutdown => std.Result.Err(.Shutdown),
+        TermError.OutOfMemory => std.Result.Err(.OutOfMemory),
+        TermError.Internal => std.Result.Err(.Internal),
+    }
+    entry.notify_size()
+    let rev = entry.revision
+    ext.registry.put_entry(target, move entry)
+    if res is .Err(err) {
+        fail err
+    }
+    for i in 0u64..ext.views.slots.len() {
+        if ext.views.take_slot(i) is .Some(v) {
+            if v.terminal == target {
+                v.applied = TermGrid { cols: cols, rows: rows }
+                v.repaint = true
+                v.ptr.has_hover_cell = false
+            }
+            ext.views.put_slot(i, move v)
+        }
+    }
+    put_u64_reply(mut reply, OFF_REV_REPLY_REV, rev)
+    succeed_reply(mut reply, SZ_RESIZE_REPLY)
+}
+
+fn req_reset(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply) fails { TermError } {
+    if bytes.len() != SZ_RESET {
+        fail .Invalid
+    }
+    let target = handle_of(bytes)
+    let entry = ext.registry.take_entry(target)?
+    entry.reset()
+    let rev = entry.revision
+    ext.registry.put_entry(target, move entry)
+    put_u64_reply(mut reply, OFF_REV_REPLY_REV, rev)
+    succeed_reply(mut reply, SZ_RESET_REPLY)
+}
+
+fn req_chunk(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply, kind: ExportKind) fails { TermError } {
+    if bytes.len() != SZ_CHUNK {
+        fail .Invalid
+    }
+    let offset = read_u32_field(bytes, OFF_CHUNK_OFFSET).to_u64()
+    let max_bytes = read_u32_field(bytes, OFF_CHUNK_MAX_BYTES)
+    if max_bytes == 0u32 || max_bytes > MAX_CHUNK_BYTES {
+        fail .Invalid
+    }
+    if reply.bytes.len() < OFF_CHUNK_REPLY_DATA || max_bytes.to_u64() > reply.bytes.len() - OFF_CHUNK_REPLY_DATA {
+        fail .Limit
+    }
+    let target = handle_of(bytes)
+    let entry = ext.registry.take_entry(target)?
+    let out_end = OFF_CHUNK_REPLY_DATA + max_bytes.to_u64()
+    let res: std.Result<ExportChunk, TermError> = try {
+        let piece = entry.export_chunk(kind, offset, mut reply.bytes.slice_mut(OFF_CHUNK_REPLY_DATA, out_end))?
+        std.Result.Ok(piece)
+    } catch {
+        err => std.Result.Err(err),
+    }
+    ext.registry.put_entry(target, move entry)
+    let piece = match res {
+        .Ok(p) => p,
+        .Err(err) => { fail err }
+    }
+    put_u32_reply(mut reply, OFF_CHUNK_REPLY_TOTAL, piece.total.to_u32())
+    put_u32_reply(mut reply, OFF_CHUNK_REPLY_OFFSET, piece.offset.to_u32())
+    put_u32_reply(mut reply, OFF_CHUNK_REPLY_LEN, piece.length.to_u32())
+    put_u32_reply(mut reply, OFF_CHUNK_REPLY_RESERVED, 0u32)
+    put_u64_reply(mut reply, OFF_CHUNK_REPLY_REV, piece.revision)
+    succeed_reply(mut reply, OFF_CHUNK_REPLY_DATA + piece.length)
+}
+
+fn req_read_events(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply) fails { TermError } {
+    if bytes.len() != SZ_READ_EVENTS || read_u32_field(bytes, OFF_READ_EVENTS_RESERVED) != 0u32 {
+        fail .Invalid
+    }
+    let budget = read_u32_field(bytes, OFF_READ_EVENTS_MAX_BYTES)
+    if budget < MIN_EVENT_BUDGET_BYTES || budget > MAX_CHUNK_BYTES {
+        fail .Invalid
+    }
+    if reply.bytes.len() < OFF_READ_EVENTS_REPLY_FRAGMENTS || budget.to_u64() > reply.bytes.len() - OFF_READ_EVENTS_REPLY_FRAGMENTS {
+        fail .Limit
+    }
+    let target = handle_of(bytes)
+    let entry = ext.registry.take_entry(target)?
+    let end = OFF_READ_EVENTS_REPLY_FRAGMENTS + budget.to_u64()
+    let rd = entry.events.read(mut reply.bytes.slice_mut(OFF_READ_EVENTS_REPLY_FRAGMENTS, end))
+    let dropped = entry.events.dropped
+    ext.registry.put_entry(target, move entry)
+    put_u32_reply(mut reply, OFF_READ_EVENTS_REPLY_COUNT, rd.fragments)
+    put_u32_reply(mut reply, OFF_READ_EVENTS_REPLY_MORE, if rd.more { 1u32 } else { 0u32 })
+    put_u64_reply(mut reply, OFF_READ_EVENTS_REPLY_DROPPED, dropped)
+    put_u32_reply(mut reply, OFF_READ_EVENTS_REPLY_USED, rd.bytes.to_u32())
+    put_u32_reply(mut reply, OFF_READ_EVENTS_REPLY_RESERVED, 0u32)
+    succeed_reply(mut reply, OFF_READ_EVENTS_REPLY_FRAGMENTS + rd.bytes)
+}
+
+fn req_write(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply) needs { pty.PtySys, std.os.Libc } fails { TermError } {
+    if bytes.len() < SZ_WRITE {
+        fail .Invalid
+    }
+    let length = read_u32_field(bytes, OFF_WRITE_LEN)
+    if read_u32_field(bytes, OFF_WRITE_RESERVED) != 0u32 || bytes.len() - OFF_WRITE_DATA != length.to_u64() {
+        fail .Invalid
+    }
+    let target = handle_of(bytes)
+    let entry = ext.registry.take_entry(target)?
+    if entry.pty.is_none() {
+        ext.registry.put_entry(target, move entry)
+        fail .Invalid
+    }
+    if length > MAX_WRITE_BYTES {
+        ext.registry.put_entry(target, move entry)
+        fail .Limit
+    }
+    let .Some(s) = std.mem.replace(mut entry.pty, .None) else {
+        ext.registry.put_entry(target, move entry)
+        fail .Invalid
+    }
+    let res: std.Result<(), TermError> = if s.phase != .Running || s.input_ended {
+        std.Result.Err(.Stale)
+    } else {
+        try {
+            s.outbound.push(bytes[OFF_WRITE_DATA..bytes.len()])?
+            let st = s.flush_pending(mut ext.pty_pool)
+            if st == .Failed {
+                std.Result.Err(.Stale)
+            } else {
+                s.ensure_armed(mut ext.io_table, mut ext.io_backend)
+                std.Result.Ok(())
+            }
+        } catch {
+            TermError.Busy => {
+                let l = length.to_u64()
+                s.refused_len = if s.refused_len == 0u64 || l < s.refused_len { l } else { s.refused_len }
+                std.Result.Err(.Busy)
+            }
+            TermError.Invalid => std.Result.Err(.Invalid),
+            TermError.Stale => std.Result.Err(.Stale),
+            TermError.Limit => std.Result.Err(.Limit),
+            TermError.Shutdown => std.Result.Err(.Shutdown),
+            TermError.OutOfMemory => std.Result.Err(.OutOfMemory),
+            TermError.Internal => std.Result.Err(.Internal),
+        }
+    }
+    entry.pty = .Some(move s)
+    ext.registry.put_entry(target, move entry)
+    if res is .Err(err) {
+        fail err
+    }
+    put_u32_reply(mut reply, OFF_WRITE_REPLY_ACCEPTED, length)
+    succeed_reply(mut reply, SZ_WRITE_REPLY)
+}
+
+fn req_kill(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply) needs { pty.PtySys, std.os.Libc } fails { TermError } {
+    if bytes.len() != SZ_KILL || read_u32_field(bytes, OFF_KILL_RESERVED) != 0u32 {
+        fail .Invalid
+    }
+    let sig = read_u32_field(bytes, OFF_KILL_SIGNAL)
+    if sig == 0u32 || sig > MAX_SIGNAL {
+        fail .Invalid
+    }
+    let target = handle_of(bytes)
+    let entry = ext.registry.take_entry(target)?
+    if entry.pty.is_none() {
+        ext.registry.put_entry(target, move entry)
+        fail .Invalid
+    }
+    let .Some(s) = std.mem.replace(mut entry.pty, .None) else {
+        ext.registry.put_entry(target, move entry)
+        fail .Invalid
+    }
+    let res: std.Result<(), TermError> = try {
+        s.signal(mut ext.pty_pool, sig)?
+        std.Result.Ok(())
+    } catch {
+        TermError.Invalid => std.Result.Err(.Invalid),
+        TermError.Stale => std.Result.Err(.Stale),
+        TermError.Limit => std.Result.Err(.Limit),
+        TermError.Busy => std.Result.Err(.Busy),
+        TermError.Shutdown => std.Result.Err(.Shutdown),
+        TermError.OutOfMemory => std.Result.Err(.OutOfMemory),
+        TermError.Internal => std.Result.Err(.Internal),
+    }
+    entry.pty = .Some(move s)
+    ext.registry.put_entry(target, move entry)
+    if res is .Err(err) {
+        fail err
+    }
+    succeed_reply(mut reply, SZ_REPLY_HEADER)
+}
+
+fn req_close(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply) needs { pty.PtySys, std.os.Libc } fails { TermError } {
+    if bytes.len() != SZ_CLOSE || read_u32_field(bytes, OFF_CLOSE_RESERVED) != 0u32 {
+        fail .Invalid
+    }
+    let timeout = read_u32_field(bytes, OFF_CLOSE_TIMEOUT_MS)
+    if timeout > MAX_CLOSE_TIMEOUT_MS {
+        fail .Limit
+    }
+    let target = handle_of(bytes)
+    let entry = ext.registry.take_entry(target)?
+    if entry.pty.is_none() {
+        ext.registry.put_entry(target, move entry)
+        fail .Invalid
+    }
+    let res: std.Result<(), TermError> = try {
+        ext.close_pty_entry(mut entry, timeout)?
+        std.Result.Ok(())
+    } catch {
+        err => std.Result.Err(err),
+    }
+    ext.registry.put_entry(target, move entry)
+    if res is .Err(err) {
+        fail err
+    }
+    succeed_reply(mut reply, SZ_REPLY_HEADER)
+}
+
+fn req_attach(
+    mut ext: TerminalExt,
+    mut host: zrowui_ext.FakeHost,
+    caller_tid: u64,
+    handle: zrowui_ext.ContextHandle,
+    bytes: [u8],
+    mut reply: zrowui_ext.RequestReply,
+) fails { TermError } {
+    if bytes.len() != SZ_ATTACH {
+        fail .Invalid
+    }
+    let cap_tab = read_u32_field(bytes, OFF_ATTACH_CAPTURE_TAB)
+    if cap_tab > 1u32 {
+        fail .Invalid
+    }
+    let target = handle_of(bytes)
+    let node = zrowui_ext.AttachmentNode {
+        index: read_u32_field(bytes, OFF_ATTACH_NODE_INDEX),
+        generation: read_u32_field(bytes, OFF_ATTACH_NODE_GEN),
+    }
+    let initial = theme_from_block(bytes, OFF_ATTACH_THEME)?
+    let _ = ext.registry.validate(target)?
+    if ext.views.is_full() {
+        fail .Limit
+    }
+    let entry = ext.registry.take_entry(target)?
+    let grid = TermGrid { cols: entry.vt.cols(), rows: entry.vt.rows() }
+    let vid = ext.next_view_id
+    ext.next_view_id += 1u64
+    let view = View.new(vid, target, initial, grid)
+    view.set_theme(mut entry, initial)
+    ext.registry.put_entry(target, move entry)
+    let tok = host.attach_with_options(caller_tid, handle, node, vid, cap_tab == 1u32) catch {
+        err => { fail TermError.from_ext(err) }
+    }
+    view.token = tok
+    let _ = ext.views.insert(move view)
+    put_u64_reply(mut reply, OFF_ATTACH_REPLY_VIEW, vid)
+    put_token(mut reply.bytes.slice_mut(0u64, reply.bytes.len()), OFF_ATTACH_REPLY_TOKEN, tok)
+    succeed_reply(mut reply, SZ_ATTACH_REPLY)
+}
+
+fn req_detach(
+    mut ext: TerminalExt,
+    mut host: zrowui_ext.FakeHost,
+    caller_tid: u64,
+    handle: zrowui_ext.ContextHandle,
+    bytes: [u8],
+    mut reply: zrowui_ext.RequestReply,
+) fails { TermError } {
+    if bytes.len() != SZ_DETACH {
+        fail .Invalid
+    }
+    let idx = validate_view_req(ext, host, bytes)?
+    let .Some(v) = ext.views.remove_slot(idx) else {
+        fail .Stale
+    }
+    let _ = host.detach(caller_tid, handle, v.token) catch {
+        err => { fail TermError.from_ext(err) }
+    }
+    succeed_reply(mut reply, SZ_REPLY_HEADER)
+}
+
+fn req_set_theme(
+    mut ext: TerminalExt,
+    host: zrowui_ext.FakeHost,
+    bytes: [u8],
+    mut reply: zrowui_ext.RequestReply,
+) needs { pty.PtySys, std.os.Libc } fails { TermError } {
+    if bytes.len() != SZ_SET_THEME {
+        fail .Invalid
+    }
+    let idx = validate_view_req(ext, host, bytes)?
+    let th = theme_from_block(bytes, OFF_SET_THEME_BLOCK)?
+    let .Some(v) = ext.views.take_slot(idx) else {
+        fail .Stale
+    }
+    let target = v.terminal
+    let entry = ext.registry.take_entry(target) catch {
+        err => {
+            ext.views.put_slot(idx, move v)
+            fail err
+        }
+    }
+    let had_theme = entry.has_theme
+    let prev_dark = entry.is_dark
+    v.set_theme(mut entry, th)
+    if had_theme && prev_dark != entry.is_dark {
+        entry.notify_color_scheme()
+    }
+    ext.registry.put_entry(target, move entry)
+    ext.views.put_slot(idx, move v)
+    succeed_reply(mut reply, SZ_REPLY_HEADER)
+}
+
+fn req_set_font(mut ext: TerminalExt, host: zrowui_ext.FakeHost, bytes: [u8], mut reply: zrowui_ext.RequestReply) fails { TermError } {
+    if bytes.len() < SZ_SET_FONT {
+        fail .Invalid
+    }
+    let idx = validate_view_req(ext, host, bytes)?
+    let cfg = decode_font_request(bytes)?
+    let .Some(v) = ext.views.take_slot(idx) else {
+        fail .Stale
+    }
+    v.set_font(move cfg)
+    ext.views.put_slot(idx, move v)
+    succeed_reply(mut reply, SZ_REPLY_HEADER)
+}
+
+fn req_set_cursor(mut ext: TerminalExt, host: zrowui_ext.FakeHost, bytes: [u8], mut reply: zrowui_ext.RequestReply) fails { TermError } {
+    if bytes.len() != SZ_SET_CURSOR {
+        fail .Invalid
+    }
+    let idx = validate_view_req(ext, host, bytes)?
+    let shape: DefaultCursorStyle = match read_u32_field(bytes, OFF_SET_CURSOR_SHAPE) {
+        0u32 => .Block,
+        1u32 => .Bar,
+        2u32 => .Underline,
+        _ => { fail .Invalid }
+    }
+    let blink = match read_u32_field(bytes, OFF_SET_CURSOR_BLINK) {
+        0u32 => false,
+        1u32 => true,
+        _ => { fail .Invalid }
+    }
+    let .Some(v) = ext.views.take_slot(idx) else {
+        fail .Stale
+    }
+    let target = v.terminal
+    let entry = ext.registry.take_entry(target) catch {
+        err => {
+            ext.views.put_slot(idx, move v)
+            fail err
+        }
+    }
+    v.set_cursor(mut entry, shape, blink)
+    ext.registry.put_entry(target, move entry)
+    ext.views.put_slot(idx, move v)
+    succeed_reply(mut reply, SZ_REPLY_HEADER)
+}
+
+fn req_set_padding(mut ext: TerminalExt, host: zrowui_ext.FakeHost, bytes: [u8], mut reply: zrowui_ext.RequestReply) fails { TermError } {
+    if bytes.len() != SZ_SET_PADDING || read_u32_field(bytes, OFF_SET_PADDING_RESERVED) != 0u32 {
+        fail .Invalid
+    }
+    let idx = validate_view_req(ext, host, bytes)?
+    let px = read_u32_field(bytes, OFF_SET_PADDING_X)
+    let py = read_u32_field(bytes, OFF_SET_PADDING_Y)
+    if px > MAX_PAD_DIP || py > MAX_PAD_DIP {
+        fail .Limit
+    }
+    let transp = match read_u32_field(bytes, OFF_SET_PADDING_TRANSPARENT) {
+        0u32 => false,
+        1u32 => true,
+        _ => { fail .Invalid }
+    }
+    let .Some(v) = ext.views.take_slot(idx) else {
+        fail .Stale
+    }
+    v.set_padding(px, py, transp)
+    ext.views.put_slot(idx, move v)
+    succeed_reply(mut reply, SZ_REPLY_HEADER)
+}
+
+fn req_set_keybinds(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply) fails { TermError } {
+    let target = handle_of(bytes)
+    let entry = ext.registry.take_entry(target)?
+    let res: std.Result<KeybindTable, TermError> = try {
+        let tbl = decode_keybinds(bytes)?
+        std.Result.Ok(move tbl)
+    } catch {
+        err => std.Result.Err(err),
+    }
+    match res {
+        .Ok(tbl) => {
+            entry.keybinds = move tbl
+            ext.registry.put_entry(target, move entry)
+            succeed_reply(mut reply, SZ_REPLY_HEADER)
+        }
+        .Err(err) => {
+            ext.registry.put_entry(target, move entry)
+            fail err
+        }
+    }
+}
+
+fn req_set_option_as_alt(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply) fails { TermError } {
+    if bytes.len() != SZ_SET_OPTION_AS_ALT || read_u32_field(bytes, OFF_SET_OPT_ALT_RESERVED) != 0u32 {
+        fail .Invalid
+    }
+    let val = read_u32_field(bytes, OFF_SET_OPT_ALT_VALUE)
+    if val > 1u32 {
+        fail .Invalid
+    }
+    let target = handle_of(bytes)
+    let entry = ext.registry.take_entry(target)?
+    entry.option_as_alt = val == 1u32
+    ext.registry.put_entry(target, move entry)
+    succeed_reply(mut reply, SZ_REPLY_HEADER)
+}
+
+fn req_zoom(mut ext: TerminalExt, host: zrowui_ext.FakeHost, bytes: [u8], mut reply: zrowui_ext.RequestReply) fails { TermError } {
+    if bytes.len() != SZ_ZOOM {
+        fail .Invalid
+    }
+    let idx = validate_view_req(ext, host, bytes)?
+    let reset_flag = read_u32_field(bytes, OFF_ZOOM_RESET)
+    if reset_flag > 1u32 {
+        fail .Invalid
+    }
+    let .Some(v) = ext.views.take_slot(idx) else {
+        fail .Stale
+    }
+    if reset_flag == 1u32 {
+        v.zoom_reset()
+    } else {
+        let steps = read_i32_field(bytes, OFF_ZOOM_STEPS)
+        if steps < (0i32 - MAX_ZOOM_STEPS) || steps > MAX_ZOOM_STEPS {
+            ext.views.put_slot(idx, move v)
+            fail .Invalid
+        }
+        v.zoom_by(steps)
+    }
+    ext.views.put_slot(idx, move v)
+    succeed_reply(mut reply, SZ_REPLY_HEADER)
+}
+
+fn req_paste_chunk(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply) needs { pty.PtySys, std.os.Libc } fails { TermError } {
+    if bytes.len() < SZ_PASTE_CHUNK {
+        fail .Invalid
+    }
+    let length = read_u32_field(bytes, OFF_PASTE_CHUNK_LEN)
+    if length > MAX_WRITE_BYTES || bytes.len() != OFF_PASTE_CHUNK_DATA + length.to_u64() {
+        fail .Invalid
+    }
+    let target = handle_of(bytes)
+    let entry = ext.registry.take_entry(target)?
+    let flags = read_u32_field(bytes, OFF_PASTE_CHUNK_FLAGS)
+    let bracketed = entry.vt.bracketed_paste()
+    let res: std.Result<PasteChunkResult, TermError> = try {
+        let r = entry.paste.chunk(flags, bytes[OFF_PASTE_CHUNK_DATA..bytes.len()], bracketed)?
+        std.Result.Ok(r)
+    } catch {
+        err => std.Result.Err(err),
+    }
+    let ok_res = match res {
+        .Ok(r) => r,
+        .Err(err) => {
+            ext.registry.put_entry(target, move entry)
+            fail err
+        }
+    }
+    if ok_res == .Accepted && entry.paste.phase == .Sending {
+        reset_for_send(mut entry)
+        ext.repaint_views_of(target)
+        pump_paste(mut entry, mut ext.pty_pool)
+    }
+    ext.registry.put_entry(target, move entry)
+    put_u32_reply(mut reply, OFF_PASTE_CHUNK_REPLY_RESULT, PasteChunkResult.to_u32(ok_res))
+    succeed_reply(mut reply, SZ_PASTE_CHUNK_REPLY)
+}
+
+fn req_paste_answer(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply) needs { pty.PtySys, std.os.Libc } fails { TermError } {
+    if bytes.len() != SZ_PASTE_ANSWER || read_u32_field(bytes, OFF_PASTE_ANSWER_RESERVED) != 0u32 {
+        fail .Invalid
+    }
+    let allow = read_u32_field(bytes, OFF_PASTE_ANSWER_ALLOW)
+    if allow > 1u32 {
+        fail .Invalid
+    }
+    let target = handle_of(bytes)
+    let entry = ext.registry.take_entry(target)?
+    let bracketed = entry.vt.bracketed_paste()
+    let res: std.Result<(), TermError> = try {
+        entry.paste.answer(allow == 1u32, bracketed)?
+        std.Result.Ok(())
+    } catch {
+        err => std.Result.Err(err),
+    }
+    if res is .Err(err) {
+        ext.registry.put_entry(target, move entry)
+        fail err
+    }
+    if allow == 1u32 {
+        reset_for_send(mut entry)
+        ext.repaint_views_of(target)
+        pump_paste(mut entry, mut ext.pty_pool)
+    }
+    ext.registry.put_entry(target, move entry)
+    succeed_reply(mut reply, SZ_REPLY_HEADER)
+}
+
+fn req_scroll(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply) fails { TermError } {
+    if bytes.len() != SZ_SCROLL {
+        fail .Invalid
+    }
+    let mode = read_u32_field(bytes, OFF_SCROLL_MODE)
+    let rows = read_i32_field(bytes, OFF_SCROLL_ROWS)
+    let target = handle_of(bytes)
+    let entry = ext.registry.take_entry(target)?
+    if mode == 0u32 {
+        entry.vt.scroll_rows_wire(rows)
+    } else if mode == 1u32 {
+        entry.vt.scroll_top()
+    } else if mode == 2u32 {
+        entry.vt.scroll_bottom()
+    } else if mode == 3u32 {
+        entry.vt.scroll_prompt(rows)
+    } else {
+        ext.registry.put_entry(target, move entry)
+        fail .Invalid
+    }
+    ext.registry.put_entry(target, move entry)
+    ext.repaint_views_of(target)
+    succeed_reply(mut reply, SZ_REPLY_HEADER)
+}
+
+fn req_set_policy(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply) fails { TermError } {
+    let pol = decode_policy(bytes)?
+    let target = handle_of(bytes)
+    let entry = ext.registry.take_entry(target)?
+    entry.policy = pol
+    ext.registry.put_entry(target, move entry)
+    succeed_reply(mut reply, SZ_REPLY_HEADER)
+}
+
+fn req_select_all(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply) fails { TermError } {
+    if bytes.len() != SZ_SELECT_ALL {
+        fail .Invalid
+    }
+    let target = handle_of(bytes)
+    let entry = ext.registry.take_entry(target)?
+    entry.vt.select_all()
+    ext.registry.put_entry(target, move entry)
+    ext.repaint_views_of(target)
+    succeed_reply(mut reply, SZ_REPLY_HEADER)
+}
+
+fn req_clipboard_reply(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply) needs { pty.PtySys, std.os.Libc } fails { TermError } {
+    if bytes.len() < SZ_CLIPBOARD_REPLY {
+        fail .Invalid
+    }
+    let length = read_u32_field(bytes, OFF_CLIP_REPLY_LEN)
+    if bytes.len() != OFF_CLIP_REPLY_DATA + length.to_u64() {
+        fail .Invalid
+    }
+    let allowed = read_u32_field(bytes, OFF_CLIP_REPLY_ALLOWED)
+    if allowed > 1u32 {
+        fail .Invalid
+    }
+    let req_id = read_u32_field(bytes, OFF_CLIP_REPLY_ID)
+    let target = handle_of(bytes)
+    let entry = ext.registry.take_entry(target)?
+    let .Some(sidx) = entry.clip.find_index(req_id) else {
+        ext.registry.put_entry(target, move entry)
+        fail .Stale
+    }
+    if length > MAX_CLIPBOARD_REPLY_BYTES {
+        ext.registry.put_entry(target, move entry)
+        fail .Limit
+    }
+    let data = bytes[OFF_CLIP_REPLY_DATA..bytes.len()]
+    let serve = allowed == 1u32 && entry.clip.slots[sidx].serves_text(data)
+    let answer = entry.clip.slots[sidx].encode_answer(data, serve)
+    let res: std.Result<(), TermError> = if entry.pty is .Some(_) {
+        let paste_open = entry.paste.phase == .Sending
+        let .Some(s) = std.mem.replace(mut entry.pty, .None) else {
+            ext.registry.put_entry(target, move entry)
+            fail .Internal
+        }
+        let wres: std.Result<(), TermError> = if s.phase != .Running || s.input_ended {
+            s.outbound.replies_dropped += 1u64
+            std.Result.Ok(())
+        } else if paste_open {
+            let l = answer.len()
+            s.refused_len = if s.refused_len == 0u64 || l < s.refused_len { l } else { s.refused_len }
+            std.Result.Err(.Busy)
+        } else {
+            try {
+                s.outbound.push(answer.view_of())?
+                let _ = s.flush_pending(mut ext.pty_pool)
+                s.ensure_armed(mut ext.io_table, mut ext.io_backend)
+                std.Result.Ok(())
+            } catch {
+                TermError.Busy => {
+                    let l = answer.len()
+                    s.refused_len = if s.refused_len == 0u64 || l < s.refused_len { l } else { s.refused_len }
+                    std.Result.Err(.Busy)
+                }
+                TermError.Invalid => std.Result.Err(.Invalid),
+                TermError.Stale => std.Result.Err(.Stale),
+                TermError.Limit => std.Result.Err(.Limit),
+                TermError.Shutdown => std.Result.Err(.Shutdown),
+                TermError.OutOfMemory => std.Result.Err(.OutOfMemory),
+                TermError.Internal => std.Result.Err(.Internal),
+            }
+        }
+        entry.pty = .Some(move s)
+        wres
+    } else {
+        std.Result.Ok(())
+    }
+    if res is .Err(err) {
+        ext.registry.put_entry(target, move entry)
+        fail err
+    }
+    entry.clip.release_index(sidx)
+    ext.registry.put_entry(target, move entry)
+    succeed_reply(mut reply, SZ_REPLY_HEADER)
+}
+
+fn req_clear_screen(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply) needs { pty.PtySys, std.os.Libc } fails { TermError } {
+    if bytes.len() != SZ_CLEAR_SCREEN || read_u32_field(bytes, OFF_CLEAR_RESERVED) != 0u32 {
+        fail .Invalid
+    }
+    let sb = read_u32_field(bytes, OFF_CLEAR_SCROLLBACK)
+    if sb > 1u32 {
+        fail .Invalid
+    }
+    let target = handle_of(bytes)
+    let entry = ext.registry.take_entry(target)?
+    if entry.pty.is_none() {
+        ext.registry.put_entry(target, move entry)
+        fail .Invalid
+    }
+    let ctrl_l: [u8; 1] = [0x0cu8]
+    let res: std.Result<(), TermError> = try {
+        entry.send_input_bytes(mut ext.pty_pool, ctrl_l)?
+        std.Result.Ok(())
+    } catch {
+        TermError.Invalid => std.Result.Err(.Invalid),
+        TermError.Stale => std.Result.Err(.Stale),
+        TermError.Limit => std.Result.Err(.Limit),
+        TermError.Busy => std.Result.Err(.Busy),
+        TermError.Shutdown => std.Result.Err(.Shutdown),
+        TermError.OutOfMemory => std.Result.Err(.OutOfMemory),
+        TermError.Internal => std.Result.Err(.Internal),
+    }
+    if res is .Err(err) {
+        ext.registry.put_entry(target, move entry)
+        fail err
+    }
+    if sb == 1u32 {
+        let _ = erase_scrollback(mut entry)
+    }
+    ext.registry.put_entry(target, move entry)
+    ext.repaint_views_of(target)
+    succeed_reply(mut reply, SZ_REPLY_HEADER)
+}
+
+fn req_search(mut ext: TerminalExt, bytes: [u8], mut reply: zrowui_ext.RequestReply) fails { TermError } {
+    if bytes.len() < SZ_SEARCH {
+        fail .Invalid
+    }
+    let action = read_u32_field(bytes, OFF_SEARCH_ACTION)
+    if action > SEARCH_CLEAR {
+        fail .Invalid
+    }
+    let length = read_u32_field(bytes, OFF_SEARCH_LEN)
+    if length > MAX_SEARCH_BYTES {
+        fail .Limit
+    }
+    if bytes.len() != OFF_SEARCH_DATA + length.to_u64() {
+        fail .Invalid
+    }
+    if action != SEARCH_SET && length != 0u32 {
+        fail .Invalid
+    }
+    let query = if length > 0u32 {
+        std.text.from_utf8_slice(bytes[OFF_SEARCH_DATA..bytes.len()]) catch {
+            std.Malformed { .. } => { fail .Invalid }
+        }
+    } else {
+        ""
+    }
+    let target = handle_of(bytes)
+    let entry = ext.registry.take_entry(target)?
+    let res: std.Result<SearchResult, TermError> = try {
+        let sr = entry.vt.search(action, query)?
+        std.Result.Ok(sr)
+    } catch {
+        err => std.Result.Err(err),
+    }
+    ext.registry.put_entry(target, move entry)
+    let sr = match res {
+        .Ok(r) => r,
+        .Err(err) => { fail err }
+    }
+    ext.repaint_views_of(target)
+    put_u32_reply(mut reply, OFF_SEARCH_REPLY_TOTAL, sr.total)
+    put_i32_reply(mut reply, OFF_SEARCH_REPLY_SELECTED, sr.selected)
+    succeed_reply(mut reply, SZ_SEARCH_REPLY)
+}
+
+pub fn dispatch_request(
+    mut ext: TerminalExt,
+    mut host: zrowui_ext.FakeHost,
+    caller_tid: u64,
+    handle: zrowui_ext.ContextHandle,
+    bytes: [u8],
+    mut reply: zrowui_ext.RequestReply,
+) needs { pty.PtySys, std.os.Libc } fails { TermError } {
+    if caller_tid != host.owner_thread {
+        fail .Busy
+    }
+    if handle.context != host.identity || handle.generation != host.generation {
+        fail .Stale
+    }
+    if host.closed {
+        fail .Shutdown
+    }
+    let cmd = decode_command(bytes)?
+    if cmd == CMD_CREATE {
+        req_create(mut ext, bytes, mut reply)?
+    } else if cmd == CMD_DESTROY {
+        req_destroy(mut ext, bytes, mut reply)?
+    } else if cmd == CMD_FEED {
+        req_feed(mut ext, bytes, mut reply)?
+    } else if cmd == CMD_RESIZE {
+        req_resize(mut ext, bytes, mut reply)?
+    } else if cmd == CMD_RESET {
+        req_reset(mut ext, bytes, mut reply)?
+    } else if cmd == CMD_TEXT {
+        req_chunk(mut ext, bytes, mut reply, .Text)?
+    } else if cmd == CMD_SNAPSHOT {
+        req_chunk(mut ext, bytes, mut reply, .Snapshot)?
+    } else if cmd == CMD_READ_EVENTS {
+        req_read_events(mut ext, bytes, mut reply)?
+    } else if cmd == CMD_CREATE_PTY {
+        req_create_pty(mut ext, bytes, mut reply)?
+    } else if cmd == CMD_WRITE {
+        req_write(mut ext, bytes, mut reply)?
+    } else if cmd == CMD_KILL {
+        req_kill(mut ext, bytes, mut reply)?
+    } else if cmd == CMD_CLOSE {
+        req_close(mut ext, bytes, mut reply)?
+    } else if cmd == CMD_ATTACH {
+        req_attach(mut ext, mut host, caller_tid, handle, bytes, mut reply)?
+    } else if cmd == CMD_DETACH {
+        req_detach(mut ext, mut host, caller_tid, handle, bytes, mut reply)?
+    } else if cmd == CMD_SET_THEME {
+        req_set_theme(mut ext, host, bytes, mut reply)?
+    } else if cmd == CMD_SET_FONT {
+        req_set_font(mut ext, host, bytes, mut reply)?
+    } else if cmd == CMD_SET_CURSOR {
+        req_set_cursor(mut ext, host, bytes, mut reply)?
+    } else if cmd == CMD_SET_PADDING {
+        req_set_padding(mut ext, host, bytes, mut reply)?
+    } else if cmd == CMD_SET_KEYBINDS {
+        req_set_keybinds(mut ext, bytes, mut reply)?
+    } else if cmd == CMD_SET_OPTION_AS_ALT {
+        req_set_option_as_alt(mut ext, bytes, mut reply)?
+    } else if cmd == CMD_ZOOM {
+        req_zoom(mut ext, host, bytes, mut reply)?
+    } else if cmd == CMD_PASTE_CHUNK {
+        req_paste_chunk(mut ext, bytes, mut reply)?
+    } else if cmd == CMD_PASTE_ANSWER {
+        req_paste_answer(mut ext, bytes, mut reply)?
+    } else if cmd == CMD_SCROLL {
+        req_scroll(mut ext, bytes, mut reply)?
+    } else if cmd == CMD_SET_POLICY {
+        req_set_policy(mut ext, bytes, mut reply)?
+    } else if cmd == CMD_SELECT_ALL {
+        req_select_all(mut ext, bytes, mut reply)?
+    } else if cmd == CMD_SELECTION {
+        req_chunk(mut ext, bytes, mut reply, .Selection)?
+    } else if cmd == CMD_CLIPBOARD_REPLY {
+        req_clipboard_reply(mut ext, bytes, mut reply)?
+    } else if cmd == CMD_CLEAR_SCREEN {
+        req_clear_screen(mut ext, bytes, mut reply)?
+    } else if cmd == CMD_SEARCH {
+        req_search(mut ext, bytes, mut reply)?
+    } else {
+        fail .Invalid
+    }
+}

@@ -1,0 +1,295 @@
+namespace zrowui_window
+
+// Extended per-node accessibility metadata, iterative pre-order reading order,
+// live admission predicates, element-ID cache (flat `Vec`, zero `Vec<Option<Struct>>`),
+// and record hashing (`packages/native/src/window/ax_host.zig` + `window/pointer.zig`).
+
+pub fn ax_clamp_i32(v: i64) -> i32 {
+    if v < -1i64 {
+        -1i32
+    } else if v > std.i32.MAX.to_i64() {
+        std.i32.MAX
+    } else {
+        v.to_i32()
+    }
+}
+
+/// Live admission for AT-SPI2 / accessibility press actions.
+pub fn ax_press_admitted(
+    interactive: bool,
+    aria_hidden: bool,
+    sem_disabled: bool,
+    in_modal_scope: bool,
+) -> bool {
+    interactive && !aria_hidden && !sem_disabled && in_modal_scope
+}
+
+/// Live admission for AT-SPI2 `GrabFocus`.
+pub fn ax_focus_admitted(
+    interactive: bool,
+    aria_hidden: bool,
+    focusable: bool,
+    sem_disabled: bool,
+    reaches_modal: bool,
+) -> bool {
+    interactive && !aria_hidden && focusable && !sem_disabled && reaches_modal
+}
+
+/// Checks whether a node's semantics block carries `STATE_DISABLED`.
+pub fn semantic_disabled(states: u32) -> bool {
+    (states & zrowui_core_ax.STATE_DISABLED) != 0u32
+}
+
+/// Computes logical reading order (pre-order over `zrowui_core_tree.Tree`) iteratively
+/// with an explicit stack (no recursion!) so AT-SPI2 children keep JSX order even under `zIndex`.
+pub fn ax_sync_order(tree: zrowui_core_tree.Tree, root_index: u32, mut out_order: Vec<u32>) {
+    let n = tree.nodes.len()
+    out_order.clear()
+    for _i in 0u64..n {
+        out_order.push(std.u32.MAX)
+    }
+    if root_index.to_u64() >= n {
+        return
+    }
+    let stack: Vec<u32> = [root_index]
+    let rank: u32 = 0u32
+    while !stack.is_empty() {
+        let cur = stack.pop() catch { NotFound => break }
+        let ci = cur.to_u64()
+        if ci >= n {
+            continue
+        }
+        let node = tree.nodes[ci]
+        let is_live = node.state is .Live
+        let hidden = node.gfx.has(.Hidden) || node.vis.blocked()
+        if !is_live || hidden {
+            continue
+        }
+        out_order[ci] = rank
+        rank += 1u32
+        // Push children in reverse sibling order so `first` pops next (pre-order).
+        let child = node.last
+        let steps: u64 = 0u64
+        while child != zrowui_core_wire.NONE_INDEX && child.to_u64() < n && steps <= n {
+            stack.push(child)
+            child = tree.nodes[child.to_u64()].prev
+            steps += 1u64
+        }
+    }
+}
+
+/// Computes a fast 64-bit hash over an AX record buffer seeded by the selection revision
+/// (uses `std.hash.Xxh64` from Blood `std`).
+pub fn ax_hash_record(selection_rev: u64, record: [u8]) -> u64 {
+    let h = std.hash.Xxh64.new(selection_rev)
+    h.update(record)
+    h.finish()
+}
+
+/// Flat element-ID cache entry (zero `Vec<Option<Struct>>` mutations).
+@derive(Copy, Eq, Show, Default)
+pub struct AxCacheEntry {
+    pub node_index: u32
+    pub node_gen: u32
+    pub element_id: u32
+    pub seen_epoch: u64
+    pub alive: bool
+}
+
+/// Maps `(node_index, node_gen)` to stable non-zero accessibility element IDs.
+pub struct AxElementCache {
+    pub entries: Vec<AxCacheEntry>
+    pub index_map: Map<u64, u64>
+    pub free_slots: Vec<u64>
+    pub next_id: u32
+    pub epoch: u64
+}
+
+fn ax_node_key(node_index: u32, node_gen: u32) -> u64 {
+    (node_index.to_u64() << 32u64) | node_gen.to_u64()
+}
+
+pub fn AxElementCache.new() -> AxElementCache {
+    AxElementCache {
+        entries: [],
+        index_map: Map.new(),
+        free_slots: [],
+        next_id: 1u32,
+        epoch: 0u64,
+    }
+}
+
+@overflow(wrap)
+pub fn AxElementCache.begin(mut c: AxElementCache) {
+    c.epoch += 1u64
+}
+
+@overflow(wrap)
+pub fn AxElementCache.touch(mut c: AxElementCache, node_index: u32, node_gen: u32) -> u32 {
+    let key = ax_node_key(node_index, node_gen)
+    if c.index_map.lookup(key) is .Some(slot) {
+        if slot < c.entries.len() && c.entries[slot].alive {
+            c.entries[slot].seen_epoch = c.epoch
+            return c.entries[slot].element_id
+        }
+    }
+    let id = c.next_id
+    c.next_id += 1u32
+    if c.next_id == 0u32 {
+        c.next_id = 1u32
+    }
+    let entry = AxCacheEntry {
+        node_index: node_index,
+        node_gen: node_gen,
+        element_id: id,
+        seen_epoch: c.epoch,
+        alive: true,
+    }
+    if !c.free_slots.is_empty() {
+        let slot = c.free_slots.pop() catch { NotFound => 0u64 }
+        c.entries[slot] = entry
+        c.index_map.insert(key, slot)
+        return id
+    }
+    let slot = c.entries.len()
+    c.entries.push(entry)
+    c.index_map.insert(key, slot)
+    id
+}
+
+pub fn AxElementCache.find(c: AxElementCache, node_index: u32, node_gen: u32) -> Option<u32> {
+    let key = ax_node_key(node_index, node_gen)
+    if c.index_map.lookup(key) is .Some(slot) {
+        if slot < c.entries.len() && c.entries[slot].alive {
+            return .Some(c.entries[slot].element_id)
+        }
+    }
+    .None
+}
+
+/// Marks entries not seen in the current epoch dead and returns their element IDs.
+pub fn AxElementCache.sweep(mut c: AxElementCache, mut dropped_ids: Vec<u32>) {
+    dropped_ids.clear()
+    for i in 0u64..c.entries.len() {
+        if c.entries[i].alive && c.entries[i].seen_epoch != c.epoch {
+            let e = c.entries[i]
+            dropped_ids.push(e.element_id)
+            c.entries[i].alive = false
+            let _rm = c.index_map.remove(ax_node_key(e.node_index, e.node_gen))
+            c.free_slots.push(i)
+        }
+    }
+}
+
+pub fn AxElementCache.live_count(c: AxElementCache) -> u64 {
+    c.index_map.len()
+}
+
+/// Per-window accessibility tracking state (`notifyAxChanged`, `announceLiveRegions`).
+pub struct AxHostState {
+    pub active: bool
+    pub hash: u64
+    pub notifications: u64
+    pub focus_index: u32
+    pub focus_gen: u32
+    pub link_epoch_seen: u64
+    pub announcements: u64
+    pub cache: AxElementCache
+    pub order: Vec<u32>
+}
+
+pub fn AxHostState.new() -> AxHostState {
+    AxHostState {
+        active: false,
+        hash: 0u64,
+        notifications: 0u64,
+        focus_index: 0u32,
+        focus_gen: 0u32,
+        link_epoch_seen: 0u64,
+        announcements: 0u64,
+        cache: AxElementCache.new(),
+        order: [],
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AxNotifyDecision {
+    pub emit: bool
+    pub tree_changed: bool
+    pub focus_changed: bool
+    pub focus_index: u32
+    pub focus_gen: u32
+}
+
+/// Compares the newly hashed AX record + effective focus against the previous baseline.
+@overflow(wrap)
+pub fn AxHostState.check_notify(
+    mut st: AxHostState,
+    ax_enabled: bool,
+    drew: bool,
+    new_hash: u64,
+    eff_focus_index: u32,
+    eff_focus_gen: u32,
+) -> AxNotifyDecision {
+    let none = AxNotifyDecision { emit: false, tree_changed: false, focus_changed: false, focus_index: 0u32, focus_gen: 0u32 }
+    if !st.active {
+        return none
+    }
+    if !ax_enabled {
+        st.active = false
+        return none
+    }
+    if !drew && eff_focus_index == st.focus_index && eff_focus_gen == st.focus_gen {
+        return none
+    }
+    let tree_changed = new_hash != st.hash
+    let focus_changed = eff_focus_index != st.focus_index || eff_focus_gen != st.focus_gen
+    st.hash = new_hash
+    st.focus_index = eff_focus_index
+    st.focus_gen = eff_focus_gen
+    if tree_changed || focus_changed {
+        st.notifications += 1u64
+        return AxNotifyDecision {
+            emit: true,
+            tree_changed: tree_changed,
+            focus_changed: focus_changed,
+            focus_index: eff_focus_index,
+            focus_gen: if focus_changed { eff_focus_gen } else { 0u32 },
+        }
+    }
+    none
+}
+
+/// Returns `true` when `ctx_link_epoch` moved past the last posted accessibility link notification.
+pub fn AxHostState.take_links_changed(mut st: AxHostState, ctx_link_epoch: u64) -> bool {
+    if ctx_link_epoch == st.link_epoch_seen {
+        return false
+    }
+    st.link_epoch_seen = ctx_link_epoch
+    true
+}
+
+/// Projects a local rectangle through 4 corners into an axis-aligned finite `ZwRect`.
+pub fn ax_bound_rect(xs: [f64; 4], ys: [f64; 4]) -> Option<ZwRect> {
+    let lo_x = xs[0]
+    let hi_x = xs[0]
+    let lo_y = ys[0]
+    let hi_y = ys[0]
+    for i in 1u64..4u64 {
+        if xs[i] < lo_x { lo_x = xs[i] }
+        if xs[i] > hi_x { hi_x = xs[i] }
+        if ys[i] < lo_y { lo_y = ys[i] }
+        if ys[i] > hi_y { hi_y = ys[i] }
+    }
+    let r = ZwRect {
+        x: lo_x.to_f32(),
+        y: lo_y.to_f32(),
+        w: (hi_x - lo_x).to_f32(),
+        h: (hi_y - lo_y).to_f32(),
+    }
+    if valid_f32(r.x) && valid_f32(r.y) && valid_f32(r.w) && valid_f32(r.h) {
+        .Some(r)
+    } else {
+        .None
+    }
+}

@@ -1,0 +1,1224 @@
+// Exact per-glyph advance and pair-kerning fast path for simple printable ASCII single-line text.
+// Inspects the active OpenType GSUB/GPOS/AAT tables of each resolved HarfBuzz font instance once
+// via `HbC.ascii_classify`, caches per-glyph metrics and pair kerning deltas lazily with strict
+// caps, and falls back to the full Unicode + HarfBuzz pipeline whenever any rule or assumption
+// does not hold.
+namespace zrowui_text_engine
+
+const ASCII_FIRST: u8 = 0x20u8
+const ASCII_LAST: u8 = 0x7Eu8
+const ASCII_COUNT: u64 = 95u64
+const ASCII_REJECT: u8 = 0u8
+const ASCII_SAFE_NO_KERN: u8 = 1u8
+const ASCII_SAFE_KERN: u8 = 2u8
+const ASCII_LOADED: u8 = 4u8
+const KERN_UNKNOWN: i16 = -32768i16
+const KERN_UNSAFE: i16 = -32767i16
+const MAX_ASCII_PLANS: u64 = 16u64
+const SCRIPT_TAG_LATN: u32 = 0x4C61746Eu32 // "Latn"
+const SCRIPT_TAG_ZYYY: u32 = 0x5A797979u32 // "Zyyy"
+
+/// Compact scalar font descriptor for the zero-allocation ASCII fast path (no custom family list, features, or variations).
+@derive(Copy, Eq)
+pub struct AsciiFontKey {
+    pub family: GenericFamily
+    pub weight: u16
+    pub italic: bool
+    pub oblique: bool
+    pub size: f32
+    pub scale: f32
+    pub line_height: f32
+    pub letter_spacing: f32
+    pub thicken: bool
+}
+
+@derive(Copy, Eq, Default)
+pub struct AsciiGlyph {
+    pub id: u32
+    pub x_adv: i32
+    pub x_off: i32
+    pub y_off: i32
+    pub adv_px: f32
+    pub x_off_px: f32
+    pub y_off_px: f32
+}
+
+pub struct AsciiFontPlan {
+    pub key_lo: u64
+    pub key_hi: u64
+    pub families: Vec<str>
+    pub family: GenericFamily
+    pub weight: u16
+    pub italic: bool
+    pub oblique: bool
+    pub size: f32
+    pub scale: f32
+    pub thicken: bool
+    pub script_tag: u32
+    pub face_id: u32
+    /// The weight the face is set to. Its font is asked for each time (`ascii_plan_font`): the face lets go of the one used longest ago.
+    pub wght: u16
+    pub font_id: u32
+    pub fallback: u32
+    pub upem: f32
+    pub k: f32
+    pub default_box_a: f32
+    pub default_box_h: f32
+    pub default_ink: Ink
+    pub metrics: FaceMetrics
+    pub usable: bool
+    pub used: u64
+    pub flags: Vec<u8>
+    pub glyphs: Vec<AsciiGlyph>
+    pub kern: Vec<i16>
+}
+
+@inline
+priv fn ascii_pack_key(key: AsciiFontKey, script_tag: u32) -> (u64, u64) {
+    let lo = std.f32.to_bits(key.size).to_u64() | (std.f32.to_bits(key.scale).to_u64() << 32u64)
+    let hi = script_tag.to_u64()
+        | (key.weight.to_u64() << 32u64)
+        | (key.family.to_u8().to_u64() << 48u64)
+        | (if key.italic { 1u64 << 56u64 } else { 0u64 })
+        | (if key.oblique { 1u64 << 57u64 } else { 0u64 })
+        | (if key.thicken { 1u64 << 58u64 } else { 0u64 })
+    (lo, hi)
+}
+
+@inline
+priv fn AsciiFontPlan.matches_key(p: AsciiFontPlan, key: AsciiFontKey, script_tag: u32) -> bool {
+    let (lo, hi) = ascii_pack_key(key, script_tag)
+    p.key_lo == lo && p.key_hi == hi
+}
+
+priv fn AsciiFontPlan.matches(p: AsciiFontPlan, font: Font, script_tag: u32) -> bool {
+    if p.script_tag != script_tag
+        || p.weight != font.weight
+        || p.italic != font.italic
+        || p.oblique != font.oblique
+        || p.family != font.family
+        || p.thicken != font.thicken
+        || std.f32.to_bits(p.size) != std.f32.to_bits(font.size)
+        || std.f32.to_bits(p.scale) != std.f32.to_bits(font.scale)
+        || p.families.len() != font.families.len()
+    {
+        return false
+    }
+    for i in 0u64..p.families.len() {
+        if p.families[i] != font.families[i] { return false }
+    }
+    true
+}
+
+priv fn check_font_ascii_fast(font: Font) fails { EngineError } {
+    if font.families.len() > MAX_FAMILIES.to_u64() { fail .TooBig }
+    for i in 0u64..font.families.len() {
+        let name = font.families[i]
+        if name.len() > MAX_FAMILY_BYTES.to_u64() { fail .TooBig }
+        if name.len() == 0 { fail .BadFont }
+    }
+    if !(font.scale > 0.0) || !font.scale.is_finite() || !font.letter_spacing.is_finite() {
+        fail .BadFont
+    }
+    if !(font.size > 0.0) || !font.size.is_finite() { fail .BadText }
+    check_line_height(font.line_height)?
+}
+
+/// Scans `bytes` for printable ASCII `0x20..=0x7E` and returns the UAX #24 script tag (`Latn` or `Zyyy`).
+@inline
+@overflow(wrap)
+priv fn ascii_script_tag_bytes(bytes: [u8]) -> Option<u32> {
+    let n = bytes.len()
+    if n == 0u64 { return .None }
+    let has_latin = false
+    for i in 0u64..n {
+        let b = bytes[i]
+        if (b - ASCII_FIRST) > (ASCII_LAST - ASCII_FIRST) { return .None }
+        if ((b | 0x20u8) - 0x61u8) <= 25u8 {
+            has_latin = true
+        }
+    }
+    .Some(if has_latin { SCRIPT_TAG_LATN } else { SCRIPT_TAG_ZYYY })
+}
+
+/// Scans `s` for printable ASCII `0x20..=0x7E` and returns the UAX #24 script tag (`Latn` or `Zyyy`).
+priv fn ascii_script_tag(s: str) -> Option<u32> {
+    ascii_script_tag_bytes(std.bytes.of_str(s))
+}
+
+priv fn PortableEngine.ascii_plan_for(
+    mut e: PortableEngine,
+    font: Font,
+    script_tag: u32,
+) -> Option<u64> needs { HbC } fails { EngineError } {
+    e.sync_provider()
+    let bundled_n = if e.provider.is_system { 0u64 } else { e.provider.bundled.faces.len() }
+    if e.ascii_plans_gen != e.font_generation || e.ascii_plans_of != bundled_n {
+        e.ascii_plans.clear()
+        e.ascii_plans_gen = e.font_generation
+        e.ascii_plans_of = bundled_n
+    }
+    e.ascii_plan_clock += 1u64
+    if e.ascii_last_plan < e.ascii_plans.len() && e.ascii_plans[e.ascii_last_plan].matches(font, script_tag) {
+        let lp = e.ascii_last_plan
+        e.ascii_plans[lp].used = e.ascii_plan_clock
+        return if e.ascii_plans[lp].usable { .Some(lp) } else { .None }
+    }
+    for i in 0u64..e.ascii_plans.len() {
+        if e.ascii_plans[i].matches(font, script_tag) {
+            e.ascii_plans[i].used = e.ascii_plan_clock
+            e.ascii_last_plan = i
+            return if e.ascii_plans[i].usable { .Some(i) } else { .None }
+        }
+    }
+    if e.resolve_buf_scratch.len() < MAX_RESOLVED_FACES {
+        e.resolve_buf_scratch.clear()
+        for _i in 0u64..MAX_RESOLVED_FACES { e.resolve_buf_scratch.push(0u32) }
+    }
+    let buf = std.mem.take(mut e.resolve_buf_scratch)
+    let res_r: Result<ResolvedFaces, EngineError> = try {
+        .Ok(te_resolve_faces(mut e, font, mut buf.items.slice_mut(0u64, MAX_RESOLVED_FACES))?)
+    } catch {
+        err => .Err(err),
+    }
+    let primary_id = if buf.len() > 0u64 { buf[0] } else { 0u32 }
+    e.resolve_buf_scratch = move buf
+    let res = match res_r {
+        .Ok(r) => r,
+        .Err(err) => fail err,
+    }
+    if res.count == 0u64 { return .None }
+    let base_oblique = (font.italic || font.oblique) && ((res.fallback & FALLBACK_ITALIC) != 0u32)
+    let fb = if font.oblique { res.fallback & (0xFFFF_FFFFu32 ^ FALLBACK_ITALIC) } else { res.fallback }
+    e.ensure_face(primary_id)?
+    let .Some(f) = e.faces.remove(primary_id) else { fail .BadFont }
+    let can_use = !f.color && f.draws && !face_is_apple_emoji(f)
+    let upem = f.upem
+    let metrics = f.metrics
+    let wkey = f.weight_key(font.weight)
+    let points = font.size / font.scale
+    let empty_vars: [FontVariation; 0] = []
+    let hf_res: Result<u64, EngineError> = if can_use {
+        try {
+            .Ok(f.instance_font(wkey, points, empty_vars[0..0], 0u32)?)
+        } catch {
+            err => .Err(err),
+        }
+    } else {
+        .Ok(0u64)
+    }
+    e.faces.insert(primary_id, move f)
+    let hf = match hf_res {
+        .Ok(h) => h,
+        .Err(err) => fail err,
+    }
+    let fid = if can_use {
+        e.font_id(FontInstance {
+            face: primary_id,
+            size: font.size,
+            scale: font.scale,
+            thicken: font.thicken,
+            wght: wkey,
+            vars: 0u32,
+            oblique_synth: base_oblique,
+        })?
+    } else {
+        0u32
+    }
+    // `font_id` may have cleared `e.registry` and bumped `e.font_generation`.
+    if e.ascii_plans_gen != e.font_generation {
+        e.ascii_plans.clear()
+        e.ascii_plans_gen = e.font_generation
+    }
+    let flags: Vec<u8> = Vec.with_capacity(ASCII_COUNT)
+    for _i in 0u64..ASCII_COUNT { flags.push(ASCII_REJECT) }
+    let usable = false
+    if can_use && hf != 0u64 {
+        usable = HbC.ascii_classify(hf, script_tag, mut flags.items.slice_mut(0u64, ASCII_COUNT)) != 0i32
+    }
+    let has_kern = false
+    if usable {
+        for i in 0u64..ASCII_COUNT {
+            if flags[i] == ASCII_SAFE_KERN { has_kern = true; break }
+        }
+    }
+    let glyphs: Vec<AsciiGlyph> = if usable {
+        let g: Vec<AsciiGlyph> = Vec.with_capacity(ASCII_COUNT)
+        for _i in 0u64..ASCII_COUNT { g.push(AsciiGlyph.default()) }
+        move g
+    } else {
+        []
+    }
+    let kern: Vec<i16> = if usable && has_kern {
+        let kn = ASCII_COUNT * ASCII_COUNT
+        let k: Vec<i16> = Vec.with_capacity(kn)
+        for _i in 0u64..kn { k.push(KERN_UNKNOWN) }
+        move k
+    } else {
+        []
+    }
+    let (def_line, def_h) = ascii_single_line(metrics, upem, font.size, 0.0f32, ParagraphOpts.default(), 1u32, 0.0f32)
+    let p_key_lo = std.f32.to_bits(font.size).to_u64() | (std.f32.to_bits(font.scale).to_u64() << 32u64)
+    let p_key_hi = script_tag.to_u64()
+        | (font.weight.to_u64() << 32u64)
+        | (font.family.to_u8().to_u64() << 48u64)
+        | (if font.italic { 1u64 << 56u64 } else { 0u64 })
+        | (if font.oblique { 1u64 << 57u64 } else { 0u64 })
+        | (if font.thicken { 1u64 << 58u64 } else { 0u64 })
+        | (if !font.families.is_empty() { 1u64 << 63u64 } else { 0u64 })
+    let plan = AsciiFontPlan {
+        key_lo: p_key_lo,
+        key_hi: p_key_hi,
+        families: font.families.clone(),
+        family: font.family,
+        weight: font.weight,
+        italic: font.italic,
+        oblique: font.oblique,
+        size: font.size,
+        scale: font.scale,
+        thicken: font.thicken,
+        script_tag: script_tag,
+        face_id: primary_id,
+        wght: wkey,
+        font_id: fid,
+        fallback: fb,
+        upem: upem,
+        k: if upem > 0.0f32 { font.size / upem } else { 0.0f32 },
+        default_box_a: def_line.baseline,
+        default_box_h: def_h,
+        default_ink: def_line.ink,
+        metrics: metrics,
+        usable: usable,
+        used: e.ascii_plan_clock,
+        flags: move flags,
+        glyphs: move glyphs,
+        kern: move kern,
+    }
+    let slot: u64 = 0u64
+    if e.ascii_plans.len() >= MAX_ASCII_PLANS {
+        for i in 1u64..e.ascii_plans.len() {
+            if e.ascii_plans[i].used < e.ascii_plans[slot].used { slot = i }
+        }
+        e.ascii_plans[slot] = move plan
+    } else {
+        slot = e.ascii_plans.len()
+        e.ascii_plans.push(move plan)
+    }
+    e.ascii_last_plan = slot
+    if usable { .Some(slot) } else { .None }
+}
+
+/// Syncs `FontProvider` and validates `ascii_plans` once at the start of a multi-leaf pass
+/// (e.g. `settle_text_leaves` or `paint_frame_ops`) so per-leaf ASCII lookups skip `sync_provider()`.
+pub fn PortableEngine.begin_ascii_batch(mut e: PortableEngine) needs { HbC } {
+    e.sync_provider()
+    let bundled_n = if e.provider.is_system { 0u64 } else { e.provider.bundled.faces.len() }
+    if e.ascii_plans_gen != e.font_generation || e.ascii_plans_of != bundled_n {
+        e.ascii_plans.clear()
+        e.ascii_plans_gen = e.font_generation
+        e.ascii_plans_of = bundled_n
+    }
+    e.ascii_batch_synced = true
+}
+
+/// Ends a multi-leaf ASCII batch started by `begin_ascii_batch`.
+pub fn PortableEngine.end_ascii_batch(mut e: PortableEngine) {
+    e.ascii_batch_synced = false
+}
+
+priv fn PortableEngine.ascii_plan_for_key_miss(
+    mut e: PortableEngine,
+    key: AsciiFontKey,
+    script_tag: u32,
+) -> Option<u64> needs { HbC } fails { EngineError } {
+    let font = Font.new(key.size)
+    font.family = key.family
+    font.weight = key.weight
+    font.italic = key.italic
+    font.oblique = key.oblique
+    font.scale = key.scale
+    font.line_height = key.line_height
+    font.letter_spacing = key.letter_spacing
+    font.thicken = key.thicken
+    e.ascii_plan_for(font, script_tag)?
+}
+
+priv fn PortableEngine.ascii_plan_for_key_sync(mut e: PortableEngine) needs { HbC } {
+    e.sync_provider()
+    let bundled_n = if e.provider.is_system { 0u64 } else { e.provider.bundled.faces.len() }
+    if e.ascii_plans_gen != e.font_generation || e.ascii_plans_of != bundled_n {
+        e.ascii_plans.clear()
+        e.ascii_plans_gen = e.font_generation
+        e.ascii_plans_of = bundled_n
+    }
+}
+
+@inline
+priv fn PortableEngine.ascii_plan_for_key(
+    mut e: PortableEngine,
+    key: AsciiFontKey,
+    script_tag: u32,
+) -> Option<u64> needs { HbC } fails { EngineError } {
+    if !e.ascii_batch_synced {
+        e.ascii_plan_for_key_sync()
+    }
+    let (klo, khi) = ascii_pack_key(key, script_tag)
+    let plen = e.ascii_plans.len()
+    let lp = e.ascii_last_plan
+    if lp < plen && e.ascii_plans[lp].key_lo == klo && e.ascii_plans[lp].key_hi == khi {
+        if plen >= MAX_ASCII_PLANS {
+            e.ascii_plan_clock += 1u64
+            e.ascii_plans[lp].used = e.ascii_plan_clock
+        }
+        return if e.ascii_plans[lp].usable { .Some(lp) } else { .None }
+    }
+    for i in 0u64..plen {
+        if e.ascii_plans[i].key_lo == klo && e.ascii_plans[i].key_hi == khi {
+            if plen >= MAX_ASCII_PLANS {
+                e.ascii_plan_clock += 1u64
+                e.ascii_plans[i].used = e.ascii_plan_clock
+            }
+            e.ascii_last_plan = i
+            return if e.ascii_plans[i].usable { .Some(i) } else { .None }
+        }
+    }
+    e.ascii_plan_for_key_miss(key, script_tag)?
+}
+
+/// The font of a plan, 0 when there is none. The face of a plan is loaded: a face that goes takes all plans along.
+priv fn PortableEngine.ascii_plan_font(mut e: PortableEngine, plan_idx: u64) -> u64 needs { HbC } {
+    let p = e.ascii_plans[plan_idx]
+    let inst = FontInstance { face: p.face_id, size: p.size, scale: p.scale, thicken: p.thicken, wght: p.wght, vars: 0u32, oblique_synth: false }
+    e.instance_hb_font(inst) catch { _ => 0u64 }
+}
+
+priv fn PortableEngine.ascii_load_glyph(mut e: PortableEngine, plan_idx: u64, ci: u64) -> bool needs { HbC } {
+    let hf = e.ascii_plan_font(plan_idx)
+    let sc = e.ascii_plans[plan_idx].script_tag
+    let cps: [u32; 1] = [(ci + ASCII_FIRST.to_u64()).to_u32()]
+    let empty_feats: [HbFeature; 0] = []
+    let glen: u32 = 0u32
+    let st = HbC.shape_codepoints(
+        hf,
+        e.hb_buf_h,
+        cps[0..1],
+        0u32,
+        1u32,
+        HB_DIR_LTR,
+        sc,
+        HB_CLUSTER_MONOTONE_GRAPHEMES,
+        0u32,
+        empty_feats[0..0],
+        mut glen,
+    )
+    if st != HB_OK || glen != 1u32 {
+        e.ascii_plans[plan_idx].flags[ci] = ASCII_REJECT
+        return false
+    }
+    let out: [HbShapedGlyph; 1] = [HbShapedGlyph.default()]
+    let copied = HbC.buffer_copy_glyphs(e.hb_buf_h, 0u32, mut out[0..1])
+    if copied != 1u32 || out[0].y_advance != 0i32 {
+        e.ascii_plans[plan_idx].flags[ci] = ASCII_REJECT
+        return false
+    }
+    let k = e.ascii_plans[plan_idx].k
+    e.ascii_plans[plan_idx].glyphs[ci] = AsciiGlyph {
+        id: out[0].id,
+        x_adv: out[0].x_advance,
+        x_off: out[0].x_offset,
+        y_off: out[0].y_offset,
+        adv_px: out[0].x_advance.to_f32() * k,
+        x_off_px: out[0].x_offset.to_f32() * k,
+        y_off_px: -(out[0].y_offset.to_f32() * k),
+    }
+    e.ascii_plans[plan_idx].flags[ci] = e.ascii_plans[plan_idx].flags[ci] | ASCII_LOADED
+    true
+}
+
+priv fn PortableEngine.ascii_load_kern(mut e: PortableEngine, plan_idx: u64, c1: u64, c2: u64) -> i16 needs { HbC } {
+    if (e.ascii_plans[plan_idx].flags[c2] & 3u8) == ASCII_REJECT {
+        return KERN_UNSAFE
+    }
+    if (e.ascii_plans[plan_idx].flags[c2] & ASCII_LOADED) == 0u8 {
+        if !e.ascii_load_glyph(plan_idx, c2) { return KERN_UNSAFE }
+    }
+    let hf = e.ascii_plan_font(plan_idx)
+    let sc = e.ascii_plans[plan_idx].script_tag
+    let s1 = e.ascii_plans[plan_idx].glyphs[c1]
+    let s2 = e.ascii_plans[plan_idx].glyphs[c2]
+    let cps: [u32; 2] = [(c1 + ASCII_FIRST.to_u64()).to_u32(), (c2 + ASCII_FIRST.to_u64()).to_u32()]
+    let empty_feats: [HbFeature; 0] = []
+    let glen: u32 = 0u32
+    let st = HbC.shape_codepoints(
+        hf,
+        e.hb_buf_h,
+        cps[0..2],
+        0u32,
+        2u32,
+        HB_DIR_LTR,
+        sc,
+        HB_CLUSTER_MONOTONE_GRAPHEMES,
+        0u32,
+        empty_feats[0..0],
+        mut glen,
+    )
+    let k_idx = c1 * ASCII_COUNT + c2
+    if st != HB_OK || glen != 2u32 {
+        e.ascii_plans[plan_idx].kern[k_idx] = KERN_UNSAFE
+        return KERN_UNSAFE
+    }
+    let out: [HbShapedGlyph; 2] = [HbShapedGlyph.default(), HbShapedGlyph.default()]
+    let copied = HbC.buffer_copy_glyphs(e.hb_buf_h, 0u32, mut out[0..2])
+    if copied != 2u32
+        || out[0].id != s1.id
+        || out[1].id != s2.id
+        || out[0].x_offset != s1.x_off
+        || out[0].y_offset != s1.y_off
+        || out[0].y_advance != 0i32
+        || out[1].x_advance != s2.x_adv
+        || out[1].x_offset != s2.x_off
+        || out[1].y_offset != s2.y_off
+        || out[1].y_advance != 0i32
+    {
+        e.ascii_plans[plan_idx].kern[k_idx] = KERN_UNSAFE
+        return KERN_UNSAFE
+    }
+    let dx = out[0].x_advance - s1.x_adv
+    if dx < -32766i32 || dx > 32767i32 {
+        e.ascii_plans[plan_idx].kern[k_idx] = KERN_UNSAFE
+        return KERN_UNSAFE
+    }
+    let d16 = dx.to_i16()
+    e.ascii_plans[plan_idx].kern[k_idx] = d16
+    d16
+}
+
+/// Computes single-line `TextLine` vertical metrics identically to `te_line_base` + `te_line_extent` + `te_trim_lines`.
+priv fn ascii_single_line(
+    metrics: FaceMetrics,
+    upem: f32,
+    size: f32,
+    line_height: f32,
+    para: ParagraphOpts,
+    count: u32,
+    width: f32,
+) -> (TextLine, f32) {
+    let k = size / upem
+    let a0 = metrics.ascent * k
+    let d0 = metrics.descent * k
+    let l0 = metrics.leading * k
+    let cap = if metrics.cap_height > 0.0 { metrics.cap_height * k } else { a0 }
+    let xh = if metrics.x_height > 0.0 { metrics.x_height * k } else { a0 * 0.5 }
+    let top = metrics.y_max * k
+    let bottom = -metrics.y_min * k
+    let padding = if para.box_trim == .None { para.font_padding } else { FontPadding.Auto }
+    if padding != .Auto {
+        a0 = -(-a0 + 0.5).floor()
+        d0 = (d0 + 0.5).floor()
+        l0 = (l0 + 0.5).floor()
+    }
+    let lb = LineBase { ascent: a0, descent: d0, leading: l0, top, bottom, cap, xh, padding }
+    let line_a = std.num.max(a0, metrics.ascent * k)
+    let line_d = std.num.max(d0, metrics.descent * k)
+    let over = top
+    let under = bottom
+    let ink = if count == 0u32 {
+        Ink.zero()
+    } else {
+        Ink {
+            left: (metrics.x_min * k).floor(),
+            right: (metrics.x_max * k).ceil(),
+            top: (-metrics.y_max * k).floor(),
+            bottom: (-metrics.y_min * k).ceil(),
+        }
+    }
+    let (box_a, box_h) = te_line_extent(lb, line_height, line_a, line_d, over, under, true, true)
+    let line = TextLine {
+        first: 0u32,
+        count: count,
+        top: 0.0f32,
+        baseline: box_a,
+        width: width,
+        height: box_h,
+        ink: ink,
+        x: 0.0f32,
+        rtl: false,
+        fitted_ellipsis: false,
+    }
+    let out_h = box_h
+    if para.box_trim != .None {
+        let arr: [TextLine; 1] = [line]
+        let trimmed = te_trim_lines(mut arr[0..1], para, a0, d0, cap, xh)
+        line = arr[0]
+        out_h = std.num.max(out_h - trimmed, 0.0f32)
+    }
+    (line, out_h)
+}
+
+@inline
+priv fn ascii_single_line_fast(
+    plan: AsciiFontPlan,
+    line_height: f32,
+    para: ParagraphOpts,
+    count: u32,
+    width: f32,
+) -> (TextLine, f32) {
+    if line_height == 0.0f32 && para.font_padding == .Auto && para.box_trim == .None {
+        let line = TextLine {
+            first: 0u32,
+            count: count,
+            top: 0.0f32,
+            baseline: plan.default_box_a,
+            width: width,
+            height: plan.default_box_h,
+            ink: if count == 0u32 { Ink.zero() } else { plan.default_ink },
+            x: 0.0f32,
+            rtl: false,
+            fitted_ellipsis: false,
+        }
+        return (line, plan.default_box_h)
+    }
+    ascii_single_line(plan.metrics, plan.upem, plan.size, line_height, para, count, width)
+}
+
+/// Steady-state read-only shaping loop when all encountered glyphs/kerns are already cached in `plan`.
+/// Uses precomputed `adv_px`/`x_off_px`/`y_off_px` and avoids trailing-space checks when no trailing space exists.
+priv fn ascii_shape_cached_into(
+    plan: AsciiFontPlan,
+    bytes: [u8],
+    spacing: f32,
+    break_spaces: bool,
+    mut out_glyphs: Vec<ShapedGlyphOut>,
+) -> Option<f32> {
+    let n = bytes.len()
+    let k = plan.k
+    let fid = plan.font_id
+    let flags = plan.flags.view_of()
+    let glyphs = plan.glyphs.view_of()
+    let kern = plan.kern.view_of()
+    out_glyphs.clear()
+    out_glyphs.reserve(n)
+    if spacing == 0.0f32 && (break_spaces || bytes[n - 1u64] != 0x20u8) {
+        let pen: f32 = 0.0f32
+        for i in 0u64..n {
+            let ci = (bytes[i] - ASCII_FIRST).to_u64()
+            let fl = flags[ci]
+            if fl == (ASCII_LOADED | ASCII_SAFE_NO_KERN) {
+                let g = glyphs[ci]
+                out_glyphs.push(ShapedGlyphOut {
+                    id: g.id,
+                    font: fid,
+                    x: pen + g.x_off_px,
+                    y: g.y_off_px,
+                })
+                pen += g.adv_px
+            } else if fl == (ASCII_LOADED | ASCII_SAFE_KERN) {
+                let g = glyphs[ci]
+                let adv = if i + 1u64 < n {
+                    let ni = (bytes[i + 1u64] - ASCII_FIRST).to_u64()
+                    let kv = kern[ci * ASCII_COUNT + ni]
+                    if kv <= KERN_UNSAFE { out_glyphs.clear(); return .None }
+                    if kv == 0i16 { g.adv_px } else { (g.x_adv + kv.to_i32()).to_f32() * k }
+                } else {
+                    g.adv_px
+                }
+                out_glyphs.push(ShapedGlyphOut {
+                    id: g.id,
+                    font: fid,
+                    x: pen + g.x_off_px,
+                    y: g.y_off_px,
+                })
+                pen += adv
+            } else {
+                out_glyphs.clear()
+                return .None
+            }
+        }
+        return .Some(pen)
+    }
+    let pen: f32 = 0.0f32
+    let trail: f32 = 0.0f32
+    let ink_end = n
+    if !break_spaces {
+        while ink_end > 0u64 && bytes[ink_end - 1u64] == 0x20u8 {
+            ink_end -= 1u64
+        }
+    }
+    for i in 0u64..n {
+        let ci = (bytes[i] - ASCII_FIRST).to_u64()
+        let fl = flags[ci]
+        if fl < (ASCII_LOADED | ASCII_SAFE_NO_KERN) { out_glyphs.clear(); return .None }
+        let g = glyphs[ci]
+        let k_dx: i32 = 0i32
+        if i + 1u64 < n && fl == (ASCII_LOADED | ASCII_SAFE_KERN) {
+            let ni = (bytes[i + 1u64] - ASCII_FIRST).to_u64()
+            let kv = kern[ci * ASCII_COUNT + ni]
+            if kv <= KERN_UNSAFE { out_glyphs.clear(); return .None }
+            k_dx = kv.to_i32()
+        }
+        let adv = (if k_dx == 0i32 { g.adv_px } else { (g.x_adv + k_dx).to_f32() * k }) + spacing
+        out_glyphs.push(ShapedGlyphOut {
+            id: g.id,
+            font: fid,
+            x: pen + g.x_off_px,
+            y: g.y_off_px,
+        })
+        if i >= ink_end && adv > 0.0f32 {
+            trail += adv
+        }
+        pen += adv
+    }
+    .Some(pen - trail)
+}
+
+/// Steady-state read-only measure loop when all encountered glyphs/kerns are already cached in `plan`.
+priv fn ascii_measure_cached(
+    plan: AsciiFontPlan,
+    bytes: [u8],
+    spacing: f32,
+    break_spaces: bool,
+) -> Option<f32> {
+    let n = bytes.len()
+    let k = plan.k
+    let flags = plan.flags.view_of()
+    let glyphs = plan.glyphs.view_of()
+    let kern = plan.kern.view_of()
+    if spacing == 0.0f32 && (break_spaces || bytes[n - 1u64] != 0x20u8) {
+        let pen: f32 = 0.0f32
+        for i in 0u64..n {
+            let ci = (bytes[i] - ASCII_FIRST).to_u64()
+            let fl = flags[ci]
+            if fl == (ASCII_LOADED | ASCII_SAFE_NO_KERN) {
+                pen += glyphs[ci].adv_px
+            } else if fl == (ASCII_LOADED | ASCII_SAFE_KERN) {
+                let g = glyphs[ci]
+                if i + 1u64 < n {
+                    let ni = (bytes[i + 1u64] - ASCII_FIRST).to_u64()
+                    let kv = kern[ci * ASCII_COUNT + ni]
+                    if kv <= KERN_UNSAFE { return .None }
+                    pen += if kv == 0i16 { g.adv_px } else { (g.x_adv + kv.to_i32()).to_f32() * k }
+                } else {
+                    pen += g.adv_px
+                }
+            } else {
+                return .None
+            }
+        }
+        return .Some(pen)
+    }
+    let pen: f32 = 0.0f32
+    let trail: f32 = 0.0f32
+    let ink_end = n
+    if !break_spaces {
+        while ink_end > 0u64 && bytes[ink_end - 1u64] == 0x20u8 {
+            ink_end -= 1u64
+        }
+    }
+    for i in 0u64..n {
+        let ci = (bytes[i] - ASCII_FIRST).to_u64()
+        let fl = flags[ci]
+        if fl < (ASCII_LOADED | ASCII_SAFE_NO_KERN) { return .None }
+        let g = glyphs[ci]
+        let k_dx: i32 = 0i32
+        if i + 1u64 < n && fl == (ASCII_LOADED | ASCII_SAFE_KERN) {
+            let ni = (bytes[i + 1u64] - ASCII_FIRST).to_u64()
+            let kv = kern[ci * ASCII_COUNT + ni]
+            if kv <= KERN_UNSAFE { return .None }
+            k_dx = kv.to_i32()
+        }
+        let adv = (if k_dx == 0i32 { g.adv_px } else { (g.x_adv + k_dx).to_f32() * k }) + spacing
+        if i >= ink_end && adv > 0.0f32 {
+            trail += adv
+        }
+        pen += adv
+    }
+    .Some(pen - trail)
+}
+
+/// Zero-allocation single-line ASCII shaping from scalar `AsciiFontKey` directly into `out_glyphs`.
+/// Avoids constructing `Font` / `ShapeOpts` and uses cached default line metrics.
+pub fn PortableEngine.try_shape_ascii_key_into(
+    mut e: PortableEngine,
+    bytes: [u8],
+    key: AsciiFontKey,
+    para: ParagraphOpts,
+    mut out_glyphs: Vec<ShapedGlyphOut>,
+) -> Option<(TextLine, f32)> needs { HbC } fails { EngineError } {
+    if std.os.target() is .Wasm { return .None }
+    if para.direction == .Rtl || para.indent != 0.0f32 { return .None }
+    let .Some(sc_tag) = ascii_script_tag_bytes(bytes) else { return .None }
+    let n = bytes.len()
+    if !(key.scale > 0.0f32) || !key.scale.is_finite() || !key.letter_spacing.is_finite() { fail .BadFont }
+    if !(key.size > 0.0f32) || !key.size.is_finite() { fail .BadText }
+    if key.line_height != 0.0f32 { check_line_height(key.line_height)? }
+    let .Some(pi) = e.ascii_plan_for_key(key, sc_tag)? else { return .None }
+    let spacing = key.letter_spacing
+    if ascii_shape_cached_into(e.ascii_plans[pi], bytes, spacing, para.break_spaces, mut out_glyphs) is .Some(width) {
+        let (line, out_h) = ascii_single_line_fast(e.ascii_plans[pi], key.line_height, para, n.to_u32(), width)
+        e.ascii_fast_hits += 1u64
+        return .Some((line, out_h))
+    }
+    let k = e.ascii_plans[pi].k
+    let fid = e.ascii_plans[pi].font_id
+    out_glyphs.clear()
+    let pen: f32 = 0.0f32
+    let trail: f32 = 0.0f32
+    let ink_end = n
+    if !para.break_spaces {
+        while ink_end > 0u64 && bytes[ink_end - 1u64] == 0x20u8 {
+            ink_end -= 1u64
+        }
+    }
+    for i in 0u64..n {
+        let ci = (bytes[i] - ASCII_FIRST).to_u64()
+        let fl = e.ascii_plans[pi].flags[ci]
+        let kind = fl & 3u8
+        if kind == ASCII_REJECT { out_glyphs.clear(); return .None }
+        if (fl & ASCII_LOADED) == 0u8 {
+            if !e.ascii_load_glyph(pi, ci) { out_glyphs.clear(); return .None }
+        }
+        let g = e.ascii_plans[pi].glyphs[ci]
+        let k_dx: i32 = 0i32
+        if i + 1u64 < n && kind == ASCII_SAFE_KERN {
+            let ni = (bytes[i + 1u64] - ASCII_FIRST).to_u64()
+            let kv = e.ascii_plans[pi].kern[ci * ASCII_COUNT + ni]
+            if kv == KERN_UNKNOWN {
+                kv = e.ascii_load_kern(pi, ci, ni)
+            }
+            if kv == KERN_UNSAFE { out_glyphs.clear(); return .None }
+            k_dx = kv.to_i32()
+        }
+        let adv = (g.x_adv + k_dx).to_f32() * k + spacing
+        out_glyphs.push(ShapedGlyphOut {
+            id: g.id,
+            font: fid,
+            x: pen + g.x_off.to_f32() * k,
+            y: -(g.y_off.to_f32() * k),
+        })
+        if i >= ink_end && adv > 0.0f32 {
+            trail += adv
+        }
+        pen += adv
+    }
+    let width = pen - trail
+    let (line, out_h) = ascii_single_line_fast(e.ascii_plans[pi], key.line_height, para, n.to_u32(), width)
+    e.ascii_fast_hits += 1u64
+    .Some((line, out_h))
+}
+
+/// Zero-allocation single-line ASCII measure from scalar `AsciiFontKey` returning `[width, height, first_baseline, last_baseline]`.
+pub fn PortableEngine.try_measure_ascii_key(
+    mut e: PortableEngine,
+    bytes: [u8],
+    key: AsciiFontKey,
+    para: ParagraphOpts,
+) -> Option<[f32; 4]> needs { HbC } fails { EngineError } {
+    if std.os.target() is .Wasm { return .None }
+    if para.direction == .Rtl || para.indent != 0.0f32 { return .None }
+    let .Some(sc_tag) = ascii_script_tag_bytes(bytes) else { return .None }
+    let n = bytes.len()
+    if !(key.scale > 0.0f32) || !key.scale.is_finite() || !key.letter_spacing.is_finite() { fail .BadFont }
+    if !(key.size > 0.0f32) || !key.size.is_finite() { fail .BadText }
+    if key.line_height != 0.0f32 { check_line_height(key.line_height)? }
+    let .Some(pi) = e.ascii_plan_for_key(key, sc_tag)? else { return .None }
+    let spacing = key.letter_spacing
+    if ascii_measure_cached(e.ascii_plans[pi], bytes, spacing, para.break_spaces) is .Some(width) {
+        e.ascii_fast_hits += 1u64
+        if key.line_height == 0.0f32 && para.font_padding == .Auto && para.box_trim == .None {
+            let base = e.ascii_plans[pi].default_box_a
+            return .Some([width, e.ascii_plans[pi].default_box_h, base, base])
+        }
+        let (line, out_h) = ascii_single_line_fast(e.ascii_plans[pi], key.line_height, para, n.to_u32(), width)
+        return .Some([width, out_h, line.baseline, line.baseline])
+    }
+    let k = e.ascii_plans[pi].k
+    let pen: f32 = 0.0f32
+    let trail: f32 = 0.0f32
+    let ink_end = n
+    if !para.break_spaces {
+        while ink_end > 0u64 && bytes[ink_end - 1u64] == 0x20u8 {
+            ink_end -= 1u64
+        }
+    }
+    for i in 0u64..n {
+        let ci = (bytes[i] - ASCII_FIRST).to_u64()
+        let fl = e.ascii_plans[pi].flags[ci]
+        let kind = fl & 3u8
+        if kind == ASCII_REJECT { return .None }
+        if (fl & ASCII_LOADED) == 0u8 {
+            if !e.ascii_load_glyph(pi, ci) { return .None }
+        }
+        let g = e.ascii_plans[pi].glyphs[ci]
+        let k_dx: i32 = 0i32
+        if i + 1u64 < n && kind == ASCII_SAFE_KERN {
+            let ni = (bytes[i + 1u64] - ASCII_FIRST).to_u64()
+            let kv = e.ascii_plans[pi].kern[ci * ASCII_COUNT + ni]
+            if kv == KERN_UNKNOWN {
+                kv = e.ascii_load_kern(pi, ci, ni)
+            }
+            if kv == KERN_UNSAFE { return .None }
+            k_dx = kv.to_i32()
+        }
+        let adv = (g.x_adv + k_dx).to_f32() * k + spacing
+        if i >= ink_end && adv > 0.0f32 {
+            trail += adv
+        }
+        pen += adv
+    }
+    let width = pen - trail
+    e.ascii_fast_hits += 1u64
+    if key.line_height == 0.0f32 && para.font_padding == .Auto && para.box_trim == .None {
+        let base = e.ascii_plans[pi].default_box_a
+        return .Some([width, e.ascii_plans[pi].default_box_h, base, base])
+    }
+    let (line, out_h) = ascii_single_line_fast(e.ascii_plans[pi], key.line_height, para, n.to_u32(), width)
+    .Some([width, out_h, line.baseline, line.baseline])
+}
+
+/// Fast single-line ASCII shaping path using cached per-glyph advances and pair kerning.
+/// Returns `.None` when any assumption does not hold so the caller falls back to `PortableEngine.shape`.
+priv fn PortableEngine.try_shape_ascii_plain(
+    mut e: PortableEngine,
+    s: str,
+    font: Font,
+    opts: ShapeOpts,
+) -> Option<ShapedResult> needs { HbC } fails { EngineError } {
+    if std.os.target() is .Wasm { return .None }
+    if !opts.runs.is_empty()
+        || opts.line_ranges
+        || opts.min_content
+        || opts.max_width > 0.0f32
+        || (opts.ellipsis && opts.max_lines != 0u32)
+        || opts.paragraph.direction == .Rtl
+        || opts.paragraph.indent != 0.0f32
+        || !font.features.is_empty()
+        || font.variant != 0u64
+        || !font.variations.is_empty()
+    {
+        return .None
+    }
+    let .Some(sc_tag) = ascii_script_tag(s) else { return .None }
+    let n = s.len()
+    if n > opts.glyph_limit.to_u64() { return .None }
+    check_font_ascii_fast(font)?
+    te_check_opts(s, opts)?
+    let .Some(pi) = e.ascii_plan_for(font, sc_tag)? else { return .None }
+
+    // Validate all glyphs and pair kerns before building output; load lazily on first encounter.
+    let k = font.size / e.ascii_plans[pi].upem
+    let spacing = font.letter_spacing
+    let fid = e.ascii_plans[pi].font_id
+    let glyphs: Vec<ShapedGlyphOut> = Vec.with_capacity(n)
+    let clusters: Vec<u32> = Vec.with_capacity(n)
+    let pen: f32 = 0.0f32
+    let trail: f32 = 0.0f32
+    let trim_trail = !opts.paragraph.break_spaces
+    // Find where trailing ASCII spaces start so we accumulate `trail` without a second pass.
+    let ink_end = n
+    if trim_trail {
+        while ink_end > 0u64 && s.byte(ink_end - 1u64) == 0x20u8 {
+            ink_end -= 1u64
+        }
+    }
+    for i in 0u64..n {
+        let ci = (s.byte(i) - ASCII_FIRST).to_u64()
+        let fl = e.ascii_plans[pi].flags[ci]
+        let kind = fl & 3u8
+        if kind == ASCII_REJECT { return .None }
+        if (fl & ASCII_LOADED) == 0u8 {
+            if !e.ascii_load_glyph(pi, ci) { return .None }
+        }
+        let g = e.ascii_plans[pi].glyphs[ci]
+        let k_dx: i32 = 0i32
+        if i + 1u64 < n && kind == ASCII_SAFE_KERN {
+            let ni = (s.byte(i + 1u64) - ASCII_FIRST).to_u64()
+            let kv = e.ascii_plans[pi].kern[ci * ASCII_COUNT + ni]
+            if kv == KERN_UNKNOWN {
+                kv = e.ascii_load_kern(pi, ci, ni)
+            }
+            if kv == KERN_UNSAFE { return .None }
+            k_dx = kv.to_i32()
+        }
+        let adv = (g.x_adv + k_dx).to_f32() * k + spacing
+        glyphs.push(ShapedGlyphOut {
+            id: g.id,
+            font: fid,
+            x: pen + g.x_off.to_f32() * k,
+            y: -(g.y_off.to_f32() * k),
+        })
+        clusters.push(i.to_u32())
+        if i >= ink_end && adv > 0.0f32 {
+            trail += adv
+        }
+        pen += adv
+    }
+    let width = pen - trail
+    let (line, out_h) = ascii_single_line(
+        e.ascii_plans[pi].metrics,
+        e.ascii_plans[pi].upem,
+        font.size,
+        font.line_height,
+        opts.paragraph,
+        n.to_u32(),
+        width,
+    )
+    let lines: Vec<TextLine> = Vec.with_capacity(1u64)
+    lines.push(line)
+    e.ascii_fast_hits += 1u64
+    .Some(ShapedResult {
+        glyphs: move glyphs,
+        attributes: [],
+        lines: move lines,
+        width: width,
+        height: out_h,
+        line_ranges: [],
+        clusters: move clusters,
+        caret_lines: [],
+        caret_stops: [],
+        fallback: e.ascii_plans[pi].fallback,
+        visual_runs: [],
+        visual_edges: [],
+        visual_edge_lines: [],
+        edge_lines: [],
+        edges_complete: false,
+    })
+}
+
+/// Plain single-line shaping that takes the exact ASCII glyph/kerning fast path when eligible
+/// without touching `e.kept`, falling back to `PortableEngine.shape` otherwise.
+pub fn PortableEngine.shape_plain_fast(
+    mut e: PortableEngine,
+    s: str,
+    font: Font,
+    opts: ShapeOpts,
+) -> ShapedResult needs { HbC } fails { EngineError } {
+    if e.try_shape_ascii_plain(s, font, opts)? is .Some(res) {
+        return res
+    }
+    e.ascii_fast_fallbacks += 1u64
+    e.shape(s, font, opts)?
+}
+
+/// Shapes plain text for a caller that keeps the result. `.None` means the result is still in the engine:
+/// `take_plain_result` moves it out without a copy.
+pub fn PortableEngine.shape_plain_or_layout(mut e: PortableEngine, s: str, font: Font, opts: ShapeOpts) -> Option<ShapedResult> needs { HbC } fails { EngineError } {
+    if std.os.target() is .Wasm { return .Some(e.shape(s, font, opts)?) }
+    if e.try_shape_ascii_plain(s, font, opts)? is .Some(res) { return .Some(res) }
+    e.ascii_fast_fallbacks += 1u64
+    e.layout_plain(s, font, opts)?
+    .None
+}
+
+/// Moves the plain result of the last layout out of the engine, which goes on with the given (old) buffers.
+pub fn PortableEngine.take_plain_result(
+    mut e: PortableEngine,
+    opts: ShapeOpts,
+    move glyphs: Vec<ShapedGlyphOut>,
+    move lines: Vec<TextLine>,
+    move clusters: Vec<u32>,
+    move attributes: Vec<GlyphAttributes>,
+) -> ShapedResult {
+    let res = ShapedResult {
+        glyphs: std.mem.replace(mut e.glyphs, move glyphs),
+        attributes: if e.rich { std.mem.replace(mut e.attributes, move attributes) } else { [] },
+        lines: std.mem.replace(mut e.lines, move lines),
+        width: e.out_width,
+        height: e.out_height,
+        line_ranges: if opts.line_ranges { e.line_ranges.clone() } else { [] },
+        clusters: std.mem.replace(mut e.clusters, move clusters),
+        caret_lines: [],
+        caret_stops: [],
+        fallback: e.fallback,
+        visual_runs: [],
+        visual_edges: [],
+        visual_edge_lines: [],
+        edge_lines: [],
+        edges_complete: false,
+    }
+    e.result_valid = false
+    res
+}
+
+/// Zero-allocation single-line ASCII shaping from raw UTF-8 bytes directly into caller-owned `out_glyphs`.
+/// Returns `.Some((line, height))` on hit, or `.None` when the ordinary shaper must be used.
+pub fn PortableEngine.try_shape_ascii_bytes_into(
+    mut e: PortableEngine,
+    bytes: [u8],
+    font: Font,
+    opts: ShapeOpts,
+    mut out_glyphs: Vec<ShapedGlyphOut>,
+) -> Option<(TextLine, f32)> needs { HbC } fails { EngineError } {
+    if std.os.target() is .Wasm { return .None }
+    if !opts.runs.is_empty()
+        || opts.line_ranges
+        || opts.min_content
+        || opts.max_width > 0.0f32
+        || (opts.ellipsis && opts.max_lines != 0u32)
+        || opts.paragraph.direction == .Rtl
+        || opts.paragraph.indent != 0.0f32
+        || !font.features.is_empty()
+        || font.variant != 0u64
+        || !font.variations.is_empty()
+    {
+        return .None
+    }
+    let .Some(sc_tag) = ascii_script_tag_bytes(bytes) else { return .None }
+    let n = bytes.len()
+    if n > opts.glyph_limit.to_u64() { return .None }
+    check_font_ascii_fast(font)?
+    te_check_opts("", opts)?
+    let .Some(pi) = e.ascii_plan_for(font, sc_tag)? else { return .None }
+    let k = font.size / e.ascii_plans[pi].upem
+    let spacing = font.letter_spacing
+    let fid = e.ascii_plans[pi].font_id
+    out_glyphs.clear()
+    let pen: f32 = 0.0f32
+    let trail: f32 = 0.0f32
+    let ink_end = n
+    if !opts.paragraph.break_spaces {
+        while ink_end > 0u64 && bytes[ink_end - 1u64] == 0x20u8 {
+            ink_end -= 1u64
+        }
+    }
+    for i in 0u64..n {
+        let ci = (bytes[i] - ASCII_FIRST).to_u64()
+        let fl = e.ascii_plans[pi].flags[ci]
+        let kind = fl & 3u8
+        if kind == ASCII_REJECT { out_glyphs.clear(); return .None }
+        if (fl & ASCII_LOADED) == 0u8 {
+            if !e.ascii_load_glyph(pi, ci) { out_glyphs.clear(); return .None }
+        }
+        let g = e.ascii_plans[pi].glyphs[ci]
+        let k_dx: i32 = 0i32
+        if i + 1u64 < n && kind == ASCII_SAFE_KERN {
+            let ni = (bytes[i + 1u64] - ASCII_FIRST).to_u64()
+            let kv = e.ascii_plans[pi].kern[ci * ASCII_COUNT + ni]
+            if kv == KERN_UNKNOWN {
+                kv = e.ascii_load_kern(pi, ci, ni)
+            }
+            if kv == KERN_UNSAFE { out_glyphs.clear(); return .None }
+            k_dx = kv.to_i32()
+        }
+        let adv = (g.x_adv + k_dx).to_f32() * k + spacing
+        out_glyphs.push(ShapedGlyphOut {
+            id: g.id,
+            font: fid,
+            x: pen + g.x_off.to_f32() * k,
+            y: -(g.y_off.to_f32() * k),
+        })
+        if i >= ink_end && adv > 0.0f32 {
+            trail += adv
+        }
+        pen += adv
+    }
+    let width = pen - trail
+    let (line, out_h) = ascii_single_line(
+        e.ascii_plans[pi].metrics,
+        e.ascii_plans[pi].upem,
+        font.size,
+        font.line_height,
+        opts.paragraph,
+        n.to_u32(),
+        width,
+    )
+    e.ascii_fast_hits += 1u64
+    .Some((line, out_h))
+}
+
+/// Zero-allocation single-line ASCII shaping directly into caller-owned `out_glyphs`.
+/// Returns `.Some((line, height))` on hit, or `.None` when the ordinary shaper must be used.
+pub fn PortableEngine.try_shape_ascii_into(
+    mut e: PortableEngine,
+    s: str,
+    font: Font,
+    opts: ShapeOpts,
+    mut out_glyphs: Vec<ShapedGlyphOut>,
+) -> Option<(TextLine, f32)> needs { HbC } fails { EngineError } {
+    e.try_shape_ascii_bytes_into(std.bytes.of_str(s), font, opts, mut out_glyphs)?
+}
+
+/// Zero-allocation single-line ASCII measure from raw UTF-8 bytes returning `[width, height, first_baseline, last_baseline]`.
+pub fn PortableEngine.try_measure_ascii_bytes_plain(
+    mut e: PortableEngine,
+    bytes: [u8],
+    font: Font,
+    opts: ShapeOpts,
+) -> Option<[f32; 4]> needs { HbC } fails { EngineError } {
+    if std.os.target() is .Wasm { return .None }
+    if !opts.runs.is_empty()
+        || opts.line_ranges
+        || opts.min_content
+        || opts.max_width > 0.0f32
+        || (opts.ellipsis && opts.max_lines != 0u32)
+        || opts.paragraph.direction == .Rtl
+        || opts.paragraph.indent != 0.0f32
+        || !font.features.is_empty()
+        || font.variant != 0u64
+        || !font.variations.is_empty()
+    {
+        return .None
+    }
+    let .Some(sc_tag) = ascii_script_tag_bytes(bytes) else { return .None }
+    let n = bytes.len()
+    if n > opts.glyph_limit.to_u64() { return .None }
+    check_font_ascii_fast(font)?
+    te_check_opts("", opts)?
+    let .Some(pi) = e.ascii_plan_for(font, sc_tag)? else { return .None }
+    let k = font.size / e.ascii_plans[pi].upem
+    let spacing = font.letter_spacing
+    let pen: f32 = 0.0f32
+    let trail: f32 = 0.0f32
+    let ink_end = n
+    if !opts.paragraph.break_spaces {
+        while ink_end > 0u64 && bytes[ink_end - 1u64] == 0x20u8 {
+            ink_end -= 1u64
+        }
+    }
+    for i in 0u64..n {
+        let ci = (bytes[i] - ASCII_FIRST).to_u64()
+        let fl = e.ascii_plans[pi].flags[ci]
+        let kind = fl & 3u8
+        if kind == ASCII_REJECT { return .None }
+        if (fl & ASCII_LOADED) == 0u8 {
+            if !e.ascii_load_glyph(pi, ci) { return .None }
+        }
+        let g = e.ascii_plans[pi].glyphs[ci]
+        let k_dx: i32 = 0i32
+        if i + 1u64 < n && kind == ASCII_SAFE_KERN {
+            let ni = (bytes[i + 1u64] - ASCII_FIRST).to_u64()
+            let kv = e.ascii_plans[pi].kern[ci * ASCII_COUNT + ni]
+            if kv == KERN_UNKNOWN {
+                kv = e.ascii_load_kern(pi, ci, ni)
+            }
+            if kv == KERN_UNSAFE { return .None }
+            k_dx = kv.to_i32()
+        }
+        let adv = (g.x_adv + k_dx).to_f32() * k + spacing
+        if i >= ink_end && adv > 0.0f32 {
+            trail += adv
+        }
+        pen += adv
+    }
+    let width = pen - trail
+    let (line, out_h) = ascii_single_line(
+        e.ascii_plans[pi].metrics,
+        e.ascii_plans[pi].upem,
+        font.size,
+        font.line_height,
+        opts.paragraph,
+        n.to_u32(),
+        width,
+    )
+    e.ascii_fast_hits += 1u64
+    .Some([width, out_h, line.baseline, line.baseline])
+}
+
+/// Zero-allocation single-line ASCII measure returning `[width, height, first_baseline, last_baseline]`.
+pub fn PortableEngine.try_measure_ascii_plain(
+    mut e: PortableEngine,
+    s: str,
+    font: Font,
+    opts: ShapeOpts,
+) -> Option<[f32; 4]> needs { HbC } fails { EngineError } {
+    e.try_measure_ascii_bytes_plain(std.bytes.of_str(s), font, opts)?
+}

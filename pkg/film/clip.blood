@@ -1,0 +1,181 @@
+namespace zrowui_film
+
+pub enum FilmError {
+    BadTrack(str)
+    /// A program (the filmed application or ffmpeg) did not start, or ended with an error.
+    Program(str)
+    BadShader(str)
+    BadFilm(str)
+    Render(str)
+    Write(str)
+}
+
+pub fn FilmError.text(e: FilmError) -> str {
+    match e {
+        .BadTrack(s) => "track: $s"
+        .Program(s) => s.clone()
+        .BadShader(s) => s.clone()
+        .BadFilm(s) => s.clone()
+        .Render(s) => "could not draw: $s"
+        .Write(s) => "could not write: $s"
+    }
+}
+
+/// An application filmed on its own. Its frames are RGBA from the output of a program, read as the film needs them: nothing is kept on
+/// disk, and a program that is ahead waits on its pipe.
+@derive(Eq, Show)
+pub struct Clip {
+    pub name: str
+    pub program: str
+    pub args: Vec<str>
+    /// Pixels of a frame.
+    pub w: u32
+    pub h: u32
+    pub fps: u32
+    pub track: Track
+}
+
+/// Frames of a program that writes them to its output, `w * h * 4` bytes each. `track` says what happens in them.
+pub fn Clip.of_program(name: str, program: str, move args: Vec<str>, scale: f32, move track: Track) -> Clip {
+    let (w, h) = ((track.w * scale + 0.5f32).to_u32(), (track.h * scale + 0.5f32).to_u32())
+    Clip { name: name.clone(), program: program.clone(), args: move args, w: w, h: h, fps: track.fps, track: move track }
+}
+
+/// A video from disk, brought to `w` by `h` pixels. `seconds` is its length.
+pub fn Clip.of_video(name: str, path: str, w: u32, h: u32, fps: u32, seconds: f32) -> Clip {
+    let t = Track.empty(w.to_f32(), h.to_f32(), fps)
+    t.frames = (seconds * fps.to_f32()).to_u64()
+    Clip {
+        name: name.clone(), program: "ffmpeg", w: w, h: h, fps: fps, track: move t,
+        args: ["-v", "error", "-i", path.clone(), "-vf", "fps=$fps,scale=$w:$h:flags=lanczos", "-f", "rawvideo", "-pix_fmt", "rgba", "-"],
+    }
+}
+
+/// Runs a program that writes a track to its output.
+pub fn read_track(program: str, args: [str]) -> Track needs { std.sys.Process } fails { FilmError } {
+    let cmd = std.sys.command(program)
+    for i in 0u64..args.len() { cmd.args.push(args[i].clone()) }
+    cmd.stderr = .Inherit
+    let out = std.sys.Process.run(cmd) catch { _ => fail .Program("$program did not start") }
+    if !(out.status is .Code { code: 0u8 }) { fail .Program("$program ended with an error: ${std.text.join(cmd.args, " ")}") }
+    Track.parse(out.stdout)?
+}
+
+/// A clip that a shot is reading. Its program is the child of the same index in `Readers.children`.
+struct Reader {
+    shot: u64
+    clip: u64
+    /// Frames taken from the program.
+    got: u64
+    ended: bool
+    bytes: std.bytes.Bytes
+    cursor: u64
+    frame: Vec<u8>
+    /// The uploaded picture and the frame it shows.
+    picture: u64
+}
+
+linear struct Readers {
+    children: Vec<std.sys.IoChild>
+    list: Vec<Reader>
+}
+
+fn Readers.new() -> Readers { Readers { children: Vec.new_linear(), list: [] } }
+
+fn Readers.close(move r: Readers) needs { std.sys.Process } {
+    let Readers { children, list: _ } = move r
+    stop_all(move children)
+}
+
+fn stop_all(move children: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    loop (rest: Vec<std.sys.IoChild> = children) {
+        match move std.Vec.into_empty(move rest) {
+            .Ok(()) => break
+            .Err(some) => {
+                let popped = try some.pop_linear()
+                match move popped {
+                    .Ok(c) => std.sys.IoChild.abort(move c)
+                    .Err(_) => ()
+                }
+                continue(move some)
+            }
+        }
+    }
+}
+
+fn Readers.open(mut r: Readers, clip: Clip, shot: u64, index: u64) -> u64 needs { std.sys.Process } fails { FilmError } {
+    for i in 0u64..r.list.len() { if r.list[i].shot == shot { return i } }
+    let cmd = std.sys.command(clip.program)
+    cmd.args = clip.args.clone()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: false,
+    }) catch { _ => fail .Program("clip ${clip.name}: ${clip.program} did not start") }
+    let cap = clip.w.to_u64() * clip.h.to_u64() * 4u64 + 65536u64
+    r.children.push_linear(move child)
+    r.list.push(Reader {
+        shot: shot, clip: index, got: 0u64, ended: false,
+        bytes: std.bytes.Bytes.with_capacity(cap), cursor: 0u64, frame: [], picture: 0u64,
+    })
+    r.list.len() - 1u64
+}
+
+fn Reader.save_frame(mut rd: Reader, start: u64, need: u64) {
+    rd.frame.clear()
+    rd.frame.push_bytes(rd.bytes.view_range(start, start + need))
+}
+
+fn upload_or_update<M>(mut sess: zrowui_ui.AppSession<M>, pic: u64, w: u32, h: u32, px: [u8]) -> u64 needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C } {
+    if pic != 0u64 {
+        if sess.update_image_rgba(pic, w, h, px) { return pic }
+        sess.free_image(pic)
+    }
+    sess.upload_image_rgba(w, h, px)
+}
+
+/// Reads on to frame `want` (counted from 0) and leaves it uploaded. After the last frame it stays on the last one.
+fn Readers.show<M>(mut r: Readers, mut sess: zrowui_ui.AppSession<M>, clip: Clip, at: u64, want: u64) needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C } fails { FilmError } {
+    let need = clip.w.to_u64() * clip.h.to_u64() * 4u64
+    let fresh = false
+    let in_bytes = false
+    let frame_start: u64 = 0u64
+    while !r.list[at].ended && r.list[at].got <= want {
+        if r.list[at].bytes.len() - r.list[at].cursor < need {
+            if in_bytes {
+                r.list[at].save_frame(frame_start, need)
+                in_bytes = false
+            }
+            if r.list[at].cursor > 0u64 {
+                let avail = r.list[at].bytes.len() - r.list[at].cursor
+                if avail > 0u64 {
+                    r.list[at].bytes.copy_within(0u64, r.list[at].cursor, avail)
+                    r.list[at].bytes.truncate(avail)
+                } else {
+                    r.list[at].bytes.clear()
+                }
+                r.list[at].cursor = 0u64
+            }
+            while r.list[at].bytes.len() < need {
+                let n = r.children[at].read_stdout_some(mut r.list[at].bytes) catch { _ => fail .Program("clip ${clip.name}: reading failed") }
+                if n == 0u64 {
+                    r.list[at].ended = true
+                    break
+                }
+            }
+            if r.list[at].bytes.len() < need { break }
+        }
+        frame_start = r.list[at].cursor
+        r.list[at].cursor += need
+        in_bytes = true
+        fresh = true
+        r.list[at].got += 1u64
+    }
+    if r.list[at].got == 0u64 { fail .Program("clip ${clip.name}: ${clip.program} gave no frame of ${clip.w}x${clip.h}") }
+    if !fresh { return }
+    let pic = r.list[at].picture
+    let next_pic = if in_bytes {
+        upload_or_update(mut sess, pic, clip.w, clip.h, r.list[at].bytes.view_range(frame_start, frame_start + need))
+    } else {
+        upload_or_update(mut sess, pic, clip.w, clip.h, r.list[at].frame.view_of())
+    }
+    r.list[at].picture = next_pic
+}

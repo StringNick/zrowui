@@ -1,0 +1,317 @@
+// Native Windows Direct3D 12 + DXGI 1.6 + DirectComposition GPU backend.
+// Full GpuDeviceOps & GpuSurfaceOps parity with pkg/gpu_metal/metal.blood.
+// All foreign calls are guarded with `if std.os.target() is .Windows`.
+namespace zrowui_gpu_d3d12
+
+pub const FRAMES_IN_FLIGHT: u32 = 3u32
+pub const IMAGE_MAX_SIDE: u32 = zrowui_gpu_core.IMAGE_MAX_SIDE
+pub const IMAGE_FRAME_BUDGET: u64 = zrowui_gpu_core.IMAGE_FRAME_BUDGET
+pub const INSTANCE_SIZE: u32 = 64u32
+
+/// Capabilities implemented by the Windows D3D12 + DirectComposition backend.
+pub const D3D12_CAPS: zrowui_gpu_core.GpuCaps = zrowui_gpu_core.GpuCaps {
+    behind_window_material: true,
+    wide_gamut: true,
+    present_transaction: false,
+    gpu_timing: true,
+    present: true,
+    present_timing: false,
+    custom_effects: true,
+}
+
+/// Typed attachment descriptor for binding a D3D12Surface to a Win32 HWND or headless target.
+@derive(Copy, Eq, Show, Default)
+pub struct D3D12Attach {
+    pub hwnd: u64
+    pub width: u32
+    pub height: u32
+    pub transparent: bool
+    pub pre_commit_fn: u64
+    pub user: u64
+}
+
+pub fn D3D12Attach.from_hwnd(hwnd: u64, width: u32, height: u32, transparent: bool) -> D3D12Attach {
+    D3D12Attach {
+        hwnd: hwnd,
+        width: width,
+        height: height,
+        transparent: transparent,
+        pre_commit_fn: 0u64,
+        user: 0u64,
+    }
+}
+
+pub fn D3D12Attach.headless(width: u32, height: u32) -> D3D12Attach {
+    D3D12Attach {
+        hwnd: 0u64,
+        width: width,
+        height: height,
+        transparent: false,
+        pre_commit_fn: 0u64,
+        user: 0u64,
+    }
+}
+
+/// Native window surface handle produced when attaching a D3D12 swapchain or headless target.
+@derive(Copy, Eq, Show, Default)
+pub struct D3D12NativeSurface {
+    pub hwnd: u64
+    pub width: u32
+    pub height: u32
+    pub transparent: bool
+    pub is_headless: bool
+}
+
+pub fn D3D12NativeSurface.hwnd(hwnd: u64, width: u32, height: u32, transparent: bool) -> D3D12NativeSurface {
+    D3D12NativeSurface {
+        hwnd: hwnd,
+        width: width,
+        height: height,
+        transparent: transparent,
+        is_headless: false,
+    }
+}
+
+pub fn D3D12NativeSurface.headless(width: u32, height: u32) -> D3D12NativeSurface {
+    D3D12NativeSurface {
+        hwnd: 0u64,
+        width: width,
+        height: height,
+        transparent: false,
+        is_headless: true,
+    }
+}
+
+/// One D3D12 render target with its own 3-slot frame ring, upload buffers, and stats.
+pub struct D3D12Surface {
+    pub ptr: u64
+    pub w: u32
+    pub h: u32
+    pub owned: bool
+    pub had_effects: bool
+    pub last_error: str
+}
+
+/// Shared D3D12 GPU device: ID3D12Device, queue, fence, PSOs, atlases, picture cache, dcomp.
+pub struct D3D12Device {
+    pub ctx: u64
+    pub max_instances: u32
+    pub main: D3D12Surface
+    pub last_error: str
+}
+
+// --- D3D12Device ---
+
+pub fn D3D12Device.init(w: u32, h: u32, max_instances: u32) -> D3D12Device needs { D3D12C } fails { zrowui_gpu_core.GpuError } {
+    if !(std.os.target() is .Windows) {
+        fail .Unavailable
+    }
+    let prep = D3D12Prep.start(default_pipeline_cache_dir())?
+    defer prep.deinit()
+    let _ = prep.wait(120_000u32)
+    D3D12Device.init_with(prep.raw_handle(), w, h, max_instances)?
+}
+
+pub fn D3D12Device.init_with(prep_handle: u64, w: u32, h: u32, max_instances: u32) -> D3D12Device needs { D3D12C } fails { zrowui_gpu_core.GpuError } {
+    if std.os.target() is .Windows {
+        let out_ctx: u64 = 0u64
+        let err_buf: [u8; 512] = [0u8; 512]
+        let err_len: u64 = 0u64
+        let rc = D3D12C.create(prep_handle, w, h, INSTANCE_SIZE, max_instances, mut out_ctx, mut err_buf, mut err_len)
+        if rc != 0i32 || out_ctx == 0u64 {
+            fail_d3d12(rc)?
+        }
+        let main_ptr = D3D12C.main_surface(out_ctx)
+        return D3D12Device {
+            ctx: out_ctx,
+            max_instances: max_instances,
+            main: D3D12Surface { ptr: main_ptr, w: w, h: h, owned: false, had_effects: false, last_error: "" },
+            last_error: "",
+        }
+    }
+    fail .Unavailable
+}
+
+pub fn D3D12Device.deinit(mut d: D3D12Device) needs { D3D12C } {
+    if d.ctx != 0u64 {
+        if std.os.target() is .Windows {
+            D3D12C.effect_drain(d.ctx)
+            D3D12C.destroy(d.ctx)
+        }
+        d.ctx = 0u64
+        d.main.ptr = 0u64
+    }
+}
+
+pub fn D3D12Device.create_surface(d: D3D12Device, w: u32, h: u32) -> D3D12Surface needs { D3D12C } fails { zrowui_gpu_core.GpuError } {
+    if std.os.target() is .Windows {
+        let out_ptr: u64 = 0u64
+        let err_buf: [u8; 512] = [0u8; 512]
+        let err_len: u64 = 0u64
+        let rc = D3D12C.surface_create(d.ctx, w, h, mut out_ptr, mut err_buf, mut err_len)
+        if rc != 0i32 || out_ptr == 0u64 {
+            fail_d3d12(rc)?
+        }
+        return D3D12Surface { ptr: out_ptr, w: w, h: h, owned: true, had_effects: false, last_error: "" }
+    }
+    fail .Unavailable
+}
+
+pub fn D3D12Device.native_device(d: D3D12Device) -> u64 needs { D3D12C } {
+    if std.os.target() is .Windows {
+        return D3D12C.device(d.ctx)
+    }
+    0u64
+}
+
+pub fn D3D12Device.device_lost(d: D3D12Device) -> bool needs { D3D12C } {
+    if std.os.target() is .Windows {
+        return D3D12C.device_lost(d.ctx) != 0i32
+    }
+    false
+}
+
+pub fn D3D12Device.create_atlas_set(mut d: D3D12Device) -> D3D12AtlasSet needs { D3D12C } fails { zrowui_gpu_core.GpuError } {
+    if std.os.target() is .Windows {
+        let out_set: u64 = 0u64
+        let err_buf: [u8; 512] = [0u8; 512]
+        let err_len: u64 = 0u64
+        let rc = D3D12C.atlas_set_create(d.ctx, mut out_set, mut err_buf, mut err_len)
+        if rc != 0i32 || out_set == 0u64 {
+            d.last_error = err_bytes_to_str(err_buf, err_len)
+            fail_d3d12(rc)?
+        }
+        return D3D12AtlasSet { handle: out_set }
+    }
+    fail .Unavailable
+}
+
+pub fn D3D12Device.swap_atlas_set(d: D3D12Device, set: D3D12AtlasSet) needs { D3D12C } {
+    if std.os.target() is .Windows {
+        D3D12C.atlas_set_swap(d.ctx, set.handle)
+    }
+}
+
+pub fn D3D12Device.destroy_atlas_set(d: D3D12Device, set: D3D12AtlasSet) needs { D3D12C } {
+    if std.os.target() is .Windows {
+        D3D12C.atlas_set_destroy(d.ctx, set.handle)
+    }
+}
+
+pub fn D3D12Device.set_atlas(mut d: D3D12Device, color: bool, w: u32, h: u32, pixels: [u8]) needs { D3D12C } fails { zrowui_gpu_core.GpuError } {
+    if std.os.target() is .Windows {
+        let which: u32 = if color { 1u32 } else { 0u32 }
+        let err_buf: [u8; 512] = [0u8; 512]
+        let err_len: u64 = 0u64
+        let rc = D3D12C.set_atlas(d.ctx, which, w, h, pixels, mut err_buf, mut err_len)
+        if rc != 0i32 {
+            d.last_error = err_bytes_to_str(err_buf, err_len)
+            fail_d3d12(rc)?
+        }
+        return
+    }
+    fail .Unavailable
+}
+
+pub fn D3D12Device.backend_caps(_d: D3D12Device) -> zrowui_gpu_core.GpuCaps {
+    D3D12_CAPS
+}
+
+pub fn D3D12Device.frames_in_flight(_d: D3D12Device) -> u32 {
+    FRAMES_IN_FLIGHT
+}
+
+pub fn D3D12Device.instance_cap(d: D3D12Device) -> u32 {
+    d.max_instances
+}
+
+pub fn D3D12Device.configure_pipelines(d: D3D12Device, sync: bool, fail_mask: u64) needs { D3D12C } {
+    if std.os.target() is .Windows {
+        let s: i32 = if sync { 1i32 } else { 0i32 }
+        D3D12C.pipelines_configure(d.ctx, s, fail_mask)
+    }
+}
+
+pub fn D3D12Device.wait_pipelines(d: D3D12Device) needs { D3D12C } {
+    if std.os.target() is .Windows {
+        D3D12C.pipelines_wait(d.ctx)
+    }
+}
+
+pub fn D3D12Device.pipeline_stats(d: D3D12Device) -> zrowui_gpu_core.PipelineStats needs { D3D12C } {
+    let built: u32 = 0u32
+    let failed: u32 = 0u32
+    let fallbacks: u32 = 0u32
+    if std.os.target() is .Windows {
+        D3D12C.pipeline_stats(d.ctx, mut built, mut failed, mut fallbacks)
+    }
+    zrowui_gpu_core.PipelineStats { built: built, failed: failed, fallbacks: fallbacks }
+}
+
+pub fn D3D12Device.image_stats(d: D3D12Device) -> zrowui_gpu_core.ImageStats needs { D3D12C } {
+    let st = zrowui_gpu_core.ImageStats {
+        textures: 0u64, bytes: 0u64, uploads: 0u64, upload_bytes: 0u64,
+        evictions: 0u64, failed: 0u64, hits: 0u64, frames: 0u64,
+        levels: 0u64, deferred: 0u64, last_deferred: 0u64, forgotten: 0u64,
+        rolled_back: 0u64, dropped: 0u64, frame_failures: 0u64,
+    }
+    if std.os.target() is .Windows {
+        D3D12C.image_stats(d.ctx, mut st)
+    }
+    st
+}
+
+pub fn D3D12Device.fx6a_stats(d: D3D12Device) -> zrowui_gpu_core.Fx6aStats needs { D3D12C } {
+    let st = zrowui_gpu_core.Fx6aStats {
+        bytes: 0u64, cap: 0u64, peak: 0u64, allocated: 0u64,
+        evictions: 0u64, busy_frames: 0u64, device_allocated: 0u64,
+        allocations: 0u64, canvas: 0u64, taken: 0u64, released: 0u64,
+        released_idle: 0u64, kept: 0u64,
+    }
+    if std.os.target() is .Windows {
+        D3D12C.fx6a_stats(d.ctx, mut st)
+    }
+    st
+}
+
+pub fn D3D12Device.set_image_limits(d: D3D12Device, budget_bytes: u64, idle_frames: u32) needs { D3D12C } {
+    if std.os.target() is .Windows {
+        D3D12C.image_limits(d.ctx, budget_bytes, idle_frames, 0u64)
+    }
+}
+
+pub fn D3D12Device.set_image_frame_budget(d: D3D12Device, bytes: u64) needs { D3D12C } {
+    if std.os.target() is .Windows {
+        D3D12C.image_limits(d.ctx, 0u64, 0u32, bytes)
+    }
+}
+
+pub fn D3D12Device.forget_images(d: D3D12Device, keys: [u64]) needs { D3D12C } {
+    if std.os.target() is .Windows {
+        D3D12C.image_forget(d.ctx, keys)
+    }
+}
+
+pub fn D3D12Device.retain_only_images(d: D3D12Device, keys: [u64]) needs { D3D12C } {
+    if std.os.target() is .Windows {
+        D3D12C.image_retain_only(d.ctx, keys)
+    }
+}
+
+pub fn D3D12Device.update_image(d: D3D12Device, key: u64, w: u32, h: u32, format: zrowui_gpu_core.ImageFormat, pixels: [u8]) -> bool needs { D3D12C } {
+    if std.os.target() is .Windows {
+        let fmt: u32 = match format {
+            .Rgba8 => 0u32,
+            .R8 => 1u32,
+        }
+        return D3D12C.image_update(d.ctx, key, w, h, fmt, pixels) != 0i32
+    }
+    false
+}
+
+pub fn bytes_ptr(buf: [u8]) -> u64 needs { D3D12C } {
+    if std.os.target() is .Windows {
+        return D3D12C.bytes_ptr(buf)
+    }
+    0u64
+}

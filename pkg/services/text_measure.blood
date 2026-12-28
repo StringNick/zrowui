@@ -1,0 +1,451 @@
+namespace zrowui_services
+
+// Owner-thread batch text measurement coordinator (service 13, `services/text_measure.zig`).
+// Cleanly refactored with zero global test vars and zero `builtin.is_test` seams:
+// all text measuring and optional scalar metric ops are injected through `MeasureBackend`.
+
+pub const MEASURE_MAX_BATCHES: u64 = 8u64
+pub const MEASURE_OP_PLAIN: u16 = 1u16
+pub const MEASURE_OP_SCALAR_METRIC: u16 = 2u16
+pub const MEASURE_OP_SCALAR_CERT: u16 = 3u16
+pub const MEASURE_OP_LINES: u16 = 4u16
+
+@derive(Copy, Eq, Show)
+pub enum MeasureError {
+    OutOfMemory,
+    TooBig,
+    BadText,
+    Platform,
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct MeasuredLine {
+    pub top: f32
+    pub baseline: f32
+    pub width: f32
+    pub height: f32
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct MeasuredRange {
+    pub start: u32
+    pub end: u32
+}
+
+pub struct MeasuredResult {
+    pub width: f32
+    pub height: f32
+    pub lines: Vec<MeasuredLine>
+    pub ranges: Vec<MeasuredRange>
+}
+
+pub trait MeasureBackend {
+    fn measure(
+        mut b: Self,
+        text: [u8],
+        font_size: f32,
+        font_weight: u32,
+        wrap_width: f32,
+        scale: f32,
+        with_ranges: bool,
+    ) -> MeasuredResult fails { MeasureError }
+    fn has_scalar_metric(b: Self) -> bool
+    fn scalar_metric(mut b: Self, text: [u8]) -> (f32, f32) fails { MeasureError }
+    fn scalar_cert(mut b: Self, text: [u8], width: f32) -> i32 fails { MeasureError }
+}
+
+pub struct FakeMeasureBackend {
+    pub has_scalar: bool
+    pub order: Vec<u8>
+    pub fail_with: Option<MeasureError>
+    pub scalar_fail: bool
+    pub scalar_nonfinite: bool
+}
+
+pub fn FakeMeasureBackend.new(has_scalar: bool) -> FakeMeasureBackend {
+    FakeMeasureBackend {
+        has_scalar: has_scalar,
+        order: [],
+        fail_with: .None,
+        scalar_fail: false,
+        scalar_nonfinite: false,
+    }
+}
+
+/// Counts UTF-16 code units in valid UTF-8 `bytes`.
+pub fn utf16_len_of_utf8(bytes: [u8]) -> u32 {
+    let units: u32 = 0u32
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 0x80u8 {
+            units += 1u32
+            i += 1u64
+        } else if (b & 0xE0u8) == 0xC0u8 {
+            units += 1u32
+            i += 2u64
+        } else if (b & 0xF0u8) == 0xE0u8 {
+            units += 1u32
+            i += 3u64
+        } else {
+            units += 2u32
+            i += 4u64
+        }
+    }
+    units
+}
+
+impl MeasureBackend for FakeMeasureBackend {
+    fn measure(
+        mut b: FakeMeasureBackend,
+        text: [u8],
+        font_size: f32,
+        _font_weight: u32,
+        _wrap_width: f32,
+        _scale: f32,
+        with_ranges: bool,
+    ) -> MeasuredResult fails { MeasureError } {
+        if !text.is_empty() { b.order.push(text[0]) }
+        if b.fail_with is .Some(err) { fail err }
+        let w = if !text.is_empty() { text[0].to_f32() } else { font_size }
+        let lines: Vec<MeasuredLine> = [MeasuredLine { top: 0.0f32, baseline: 1.0f32, width: w, height: 2.0f32 }]
+        let ranges: Vec<MeasuredRange> = []
+        if with_ranges {
+            ranges.push(MeasuredRange { start: 0u32, end: utf16_len_of_utf8(text) })
+        }
+        MeasuredResult { width: w, height: 2.0f32, lines: move lines, ranges: move ranges }
+    }
+    fn has_scalar_metric(b: FakeMeasureBackend) -> bool { b.has_scalar }
+    fn scalar_metric(mut b: FakeMeasureBackend, text: [u8]) -> (f32, f32) fails { MeasureError } {
+        if !text.is_empty() { b.order.push(text[0]) }
+        if b.scalar_fail { fail .Platform }
+        if b.scalar_nonfinite { return (std.f32.NAN, 1.0f32) }
+        let w = if !text.is_empty() { text[0].to_f32() } else { 0.0f32 }
+        (w, 2.0f32)
+    }
+    fn scalar_cert(mut b: FakeMeasureBackend, text: [u8], width: f32) -> i32 fails { MeasureError } {
+        if !text.is_empty() { b.order.push(text[0]) }
+        if b.scalar_fail { fail .Platform }
+        if width >= 2.0f32 { 1i32 } else { 0i32 }
+    }
+}
+
+pub struct MeasureBatchSlot {
+    pub active: bool
+    pub id: u64
+    pub op: u16
+    pub args: Vec<u8>
+    pub payload: Vec<u8>
+    pub output: Vec<u8>
+    pub count: u32
+    pub next: u32
+    pub lines: u32
+}
+
+pub fn MeasureBatchSlot.empty() -> MeasureBatchSlot {
+    MeasureBatchSlot {
+        active: false,
+        id: 0u64,
+        op: 0u16,
+        args: [],
+        payload: [],
+        output: [],
+        count: 0u32,
+        next: 0u32,
+        lines: 0u32,
+    }
+}
+
+pub struct TextMeasureService<B: MeasureBackend> {
+    pub backend: B
+    pub op: u16
+    pub batches: Vec<MeasureBatchSlot>
+    pub cursor: u64
+    pub wakes: u64
+    pub stopped: bool
+}
+
+pub fn TextMeasureService.new<B: MeasureBackend>(move backend: B, op: u16) -> TextMeasureService<B> {
+    let batches: Vec<MeasureBatchSlot> = Vec.with_capacity<MeasureBatchSlot>(MEASURE_MAX_BATCHES)
+    for _i in 0u64..MEASURE_MAX_BATCHES { batches.push(MeasureBatchSlot.empty()) }
+    TextMeasureService {
+        backend: move backend,
+        op: op,
+        batches: move batches,
+        cursor: 0u64,
+        wakes: 0u64,
+        stopped: false,
+    }
+}
+
+pub fn TextMeasureService.pending<B: MeasureBackend>(s: TextMeasureService<B>) -> bool {
+    for i in 0u64..s.batches.len() {
+        if s.batches[i].active { return true }
+    }
+    false
+}
+
+fn measure_output_len(op: u16, count: u32, lines: u32) -> u64 {
+    if op == MEASURE_OP_SCALAR_METRIC {
+        zrowui_core_tree.GO_METRIC_HEADER_SIZE + count.to_u64() * zrowui_core_tree.GO_METRIC_ITEM_SIZE
+    } else if op == MEASURE_OP_SCALAR_CERT {
+        zrowui_core_tree.GO_METRIC_HEADER_SIZE + count.to_u64() * zrowui_core_tree.GO_METRIC_CERT_ITEM_SIZE
+    } else {
+        let lsz = if op == MEASURE_OP_LINES {
+            zrowui_core_text_doc.LINES_LINE_SIZE
+        } else {
+            zrowui_core_text_doc.MEASURE_LINE_SIZE
+        }
+        zrowui_core_text_doc.MEASURE_RESULT_HEADER_SIZE
+            + count.to_u64() * zrowui_core_text_doc.MEASURE_RESULT_ITEM_SIZE
+            + lines.to_u64() * lsz
+    }
+}
+
+fn measure_finish<B: MeasureBackend>(mut s: TextMeasureService<B>, r: zrowui_core_wire.Requests, idx: u64, status: i32) {
+    let id = s.batches[idx].id
+    let op = s.batches[idx].op
+    let count = s.batches[idx].count
+    let lines = s.batches[idx].lines
+    let out = std.mem.take(mut s.batches[idx].output)
+    s.batches[idx] = MeasureBatchSlot.empty()
+    if !out.is_empty() {
+        let out_slice = out.slice_mut(0u64, out.len())
+        sw_put_u32_le(mut out_slice, 8u64, lines)
+    }
+    let len = measure_output_len(op, count, lines)
+    let empty: Vec<u8> = []
+    let body = if status == zrowui_core_wire.STATUS_OK.code() && len <= out.len() {
+        out.view_of()[0u64..len]
+    } else {
+        empty.view_of()
+    }
+    if op == MEASURE_OP_LINES {
+        let _ = r.complete_backpressure(id, status, body)
+    } else {
+        let _ = r.complete(id, status, body)
+    }
+}
+
+pub fn TextMeasureService.start<B: MeasureBackend>(
+    mut s: TextMeasureService<B>,
+    _r: zrowui_core_wire.Requests,
+    view: zrowui_core_wire.RequestView,
+) -> i32 {
+    if s.stopped { return zrowui_core_wire.STATUS_SHUTDOWN.code() }
+    let op = view.op
+    let valid_op = op == s.op || op == MEASURE_OP_SCALAR_METRIC || op == MEASURE_OP_SCALAR_CERT || op == MEASURE_OP_LINES
+    if !valid_op || view.flags != 0u32 {
+        return zrowui_core_wire.STATUS_INVALID_ARG.code()
+    }
+    if op == MEASURE_OP_LINES {
+        zrowui_core_text_doc.validate_lines_request(view.args.view_of(), view.payload.view_of()) catch {
+            zrowui_core_text_doc.TextWireError.Limit => return zrowui_core_wire.STATUS_LIMIT.code(),
+            _ => return zrowui_core_wire.STATUS_INVALID_ARG.code(),
+        }
+    } else {
+        zrowui_core_text_doc.validate_measure_request(view.args.view_of(), view.payload.view_of()) catch {
+            zrowui_core_text_doc.TextWireError.Limit => return zrowui_core_wire.STATUS_LIMIT.code(),
+            _ => return zrowui_core_wire.STATUS_INVALID_ARG.code(),
+        }
+    }
+    if (op == MEASURE_OP_SCALAR_METRIC || op == MEASURE_OP_SCALAR_CERT) && !MeasureBackend.has_scalar_metric(s.backend) {
+        return zrowui_core_wire.STATUS_UNAVAILABLE.code()
+    }
+    if op == MEASURE_OP_SCALAR_METRIC && !scalar_metric_validate_profile(view.args.view_of(), view.payload.view_of()) {
+        return zrowui_core_wire.STATUS_FORMAT_UNAVAILABLE.code()
+    }
+    if op == MEASURE_OP_SCALAR_CERT && !scalar_metric_validate_cert_profile(view.args.view_of(), view.payload.view_of()) {
+        return zrowui_core_wire.STATUS_FORMAT_UNAVAILABLE.code()
+    }
+    let slot_idx: u64 = std.u64.MAX
+    for i in 0u64..s.batches.len() {
+        if !s.batches[i].active { slot_idx = i; break () }
+    }
+    if slot_idx == std.u64.MAX { return zrowui_core_wire.STATUS_BUSY.code() }
+    let out_cap = if op == MEASURE_OP_SCALAR_METRIC {
+        SCALAR_METRIC_MAX_OUTPUT
+    } else if op == MEASURE_OP_SCALAR_CERT {
+        SCALAR_METRIC_MAX_CERT_OUTPUT
+    } else if op == MEASURE_OP_LINES {
+        zrowui_core_text_doc.LINES_MAX_OUTPUT
+    } else {
+        zrowui_core_text_doc.MEASURE_MAX_OUTPUT
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(out_cap)
+    for _z in 0u64..out_cap { out.push(0u8) }
+    let count = sw_u32_le(view.args.view_of(), 4u64)
+    let version = if op == MEASURE_OP_LINES {
+        zrowui_core_text_doc.LINES_VERSION
+    } else {
+        zrowui_core_text_doc.MEASURE_VERSION
+    }
+    let out_s = out.slice_mut(0u64, out_cap)
+    sw_put_u32_le(mut out_s, 0u64, version)
+    sw_put_u32_le(mut out_s, 4u64, count)
+    s.batches[slot_idx] = MeasureBatchSlot {
+        active: true,
+        id: view.id,
+        op: op,
+        args: view.args.clone(),
+        payload: view.payload.clone(),
+        output: move out,
+        count: count,
+        next: 0u32,
+        lines: 0u32,
+    }
+    s.wakes += 1u64
+    zrowui_core_wire.STATUS_OK.code()
+}
+
+pub fn TextMeasureService.cancel<B: MeasureBackend>(mut s: TextMeasureService<B>, r: zrowui_core_wire.Requests, id: u64) {
+    for i in 0u64..s.batches.len() {
+        if s.batches[i].active && s.batches[i].id == id {
+            measure_finish(mut s, r, i, zrowui_core_wire.STATUS_CANCELED.code())
+            return
+        }
+    }
+}
+
+fn measure_run_item<B: MeasureBackend>(mut b: B, mut slot: MeasureBatchSlot) fails { MeasureError } {
+    let op = slot.op
+    let item_sz = if op == MEASURE_OP_LINES {
+        zrowui_core_text_doc.LINES_ITEM_SIZE
+    } else {
+        zrowui_core_text_doc.MEASURE_ITEM_SIZE
+    }
+    let rec = slot.next.to_u64() * item_sz
+    let payload = slot.payload.view_of()
+    let off = sw_u32_le(payload, rec).to_u64()
+    let len = sw_u32_le(payload, rec + 4u64).to_u64()
+    let rich_bytes = payload[off..(off + len)]
+    let content = zrowui_core_text_doc.rich_decode(rich_bytes) catch { _ => fail .BadText }
+    let text_bytes = content.text.slice_of(rich_bytes)
+    let out_s = slot.output.slice_mut(0u64, slot.output.len())
+
+    if op == MEASURE_OP_SCALAR_CERT {
+        let width = sw_f32_le(payload, rec + 16u64)
+        let one_line = MeasureBackend.scalar_cert(mut b, text_bytes, width)?
+        if one_line != 0i32 && one_line != 1i32 { fail .Platform }
+        let at = zrowui_core_tree.GO_METRIC_HEADER_SIZE + slot.next.to_u64() * zrowui_core_tree.GO_METRIC_CERT_ITEM_SIZE
+        sw_put_u32_le(mut out_s, at, one_line.to_u32())
+        slot.next += 1u32
+        return ()
+    }
+    if op == MEASURE_OP_SCALAR_METRIC {
+        let (w, h) = MeasureBackend.scalar_metric(mut b, text_bytes)?
+        if !std.f32.is_finite(w) || !std.f32.is_finite(h) { fail .Platform }
+        let at = zrowui_core_tree.GO_METRIC_HEADER_SIZE + slot.next.to_u64() * zrowui_core_tree.GO_METRIC_ITEM_SIZE
+        sw_put_u32_le(mut out_s, at, std.f32.to_bits(w))
+        sw_put_u32_le(mut out_s, at + 4u64, std.f32.to_bits(h))
+        slot.next += 1u32
+        return ()
+    }
+    let font_size = sw_f32_le(payload, rec + 8u64)
+    let font_weight = sw_u32_le(payload, rec + 12u64)
+    let wrap_w = sw_f32_le(payload, rec + 16u64)
+    let scale = sw_f32_le(slot.args.view_of(), 16u64)
+    let with_ranges = op == MEASURE_OP_LINES
+    let measured = MeasureBackend.measure(
+        mut b, text_bytes, font_size, font_weight,
+        if wrap_w == 0.0f32 { std.f32.INFINITY } else { wrap_w },
+        scale, with_ranges,
+    )?
+    let max_lines = if with_ranges {
+        zrowui_core_text_doc.LINES_MAX_LINES
+    } else {
+        zrowui_core_text_doc.MEASURE_MAX_LINES
+    }
+    if measured.lines.len() > zrowui_core_text_doc.MEASURE_MAX_ITEM_LINES.to_u64()
+        || measured.lines.len() > (max_lines - slot.lines).to_u64()
+        || !std.f32.is_finite(measured.width)
+        || !std.f32.is_finite(measured.height)
+    {
+        fail .TooBig
+    }
+    if with_ranges {
+        if measured.ranges.len() != measured.lines.len() { fail .Platform }
+        let expected: u32 = 0u32
+        for i in 0u64..measured.ranges.len() {
+            let rg = measured.ranges[i]
+            if rg.start != expected || rg.end < rg.start { fail .Platform }
+            expected = rg.end
+        }
+        if expected != utf16_len_of_utf8(text_bytes) { fail .Platform }
+    }
+    let at = zrowui_core_text_doc.MEASURE_RESULT_HEADER_SIZE
+        + slot.next.to_u64() * zrowui_core_text_doc.MEASURE_RESULT_ITEM_SIZE
+    sw_put_u32_le(mut out_s, at, std.f32.to_bits(measured.width))
+    sw_put_u32_le(mut out_s, at + 4u64, std.f32.to_bits(measured.height))
+    sw_put_u32_le(mut out_s, at + 8u64, slot.lines)
+    sw_put_u32_le(mut out_s, at + 12u64, measured.lines.len().to_u32())
+    let lines_at = zrowui_core_text_doc.MEASURE_RESULT_HEADER_SIZE
+        + slot.count.to_u64() * zrowui_core_text_doc.MEASURE_RESULT_ITEM_SIZE
+    for i in 0u64..measured.lines.len() {
+        let ln = measured.lines[i]
+        if !std.f32.is_finite(ln.top) || !std.f32.is_finite(ln.baseline)
+            || !std.f32.is_finite(ln.width) || !std.f32.is_finite(ln.height)
+        {
+            fail .TooBig
+        }
+        if with_ranges {
+            let rg = measured.ranges[i]
+            let p = lines_at + slot.lines.to_u64() * zrowui_core_text_doc.LINES_LINE_SIZE
+            sw_put_u32_le(mut out_s, p, rg.start)
+            sw_put_u32_le(mut out_s, p + 4u64, rg.end)
+            sw_put_u32_le(mut out_s, p + 8u64, std.f32.to_bits(ln.top))
+            sw_put_u32_le(mut out_s, p + 12u64, std.f32.to_bits(ln.baseline))
+            sw_put_u32_le(mut out_s, p + 16u64, std.f32.to_bits(ln.width))
+            sw_put_u32_le(mut out_s, p + 20u64, std.f32.to_bits(ln.height))
+        } else {
+            let p = lines_at + slot.lines.to_u64() * zrowui_core_text_doc.MEASURE_LINE_SIZE
+            sw_put_u32_le(mut out_s, p, std.f32.to_bits(ln.top))
+            sw_put_u32_le(mut out_s, p + 4u64, std.f32.to_bits(ln.baseline))
+            sw_put_u32_le(mut out_s, p + 8u64, std.f32.to_bits(ln.width))
+            sw_put_u32_le(mut out_s, p + 12u64, std.f32.to_bits(ln.height))
+        }
+        slot.lines += 1u32
+    }
+    slot.next += 1u32
+}
+
+/// Advances at most one item across active batches in round-robin order.
+pub fn TextMeasureService.quantum<B: MeasureBackend>(mut s: TextMeasureService<B>, r: zrowui_core_wire.Requests) {
+    if s.stopped { return }
+    for offset in 0u64..MEASURE_MAX_BATCHES {
+        let idx = (s.cursor + offset) % MEASURE_MAX_BATCHES
+        if !s.batches[idx].active { continue }
+        s.cursor = (idx + 1u64) % MEASURE_MAX_BATCHES
+        if s.batches[idx].next < s.batches[idx].count {
+            let failed: Option<MeasureError> = .None
+            measure_run_item(mut s.backend, mut s.batches[idx]) catch {
+                e => { failed = .Some(e) },
+            }
+            if failed is .Some(err) {
+                let st = match err {
+                    .OutOfMemory => zrowui_core_wire.STATUS_NO_MEMORY.code(),
+                    .TooBig => zrowui_core_wire.STATUS_LIMIT.code(),
+                    _ => zrowui_core_wire.STATUS_PLATFORM_FAILED.code(),
+                }
+                measure_finish(mut s, r, idx, st)
+                if s.pending() { s.wakes += 1u64 }
+                return
+            }
+        }
+        if s.batches[idx].next == s.batches[idx].count {
+            measure_finish(mut s, r, idx, zrowui_core_wire.STATUS_OK.code())
+        }
+        if s.pending() { s.wakes += 1u64 }
+        return
+    }
+}
+
+pub fn TextMeasureService.stop<B: MeasureBackend>(mut s: TextMeasureService<B>, r: zrowui_core_wire.Requests) {
+    if s.stopped { return }
+    s.stopped = true
+    for i in 0u64..s.batches.len() {
+        if s.batches[i].active {
+            measure_finish(mut s, r, i, zrowui_core_wire.STATUS_SHUTDOWN.code())
+        }
+    }
+}

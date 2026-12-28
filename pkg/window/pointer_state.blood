@@ -1,0 +1,448 @@
+namespace zrowui_window
+
+// Pointer state, move coalescing, window-owned glide momentum, touch-pan state,
+// deferred gesture-end tracking, drop hover, and cursor resolution
+// (`packages/native/src/window/pointer.zig`).
+// Zero `Vec<Option<Struct>>` mutations — flat arrays + explicit `active: bool` flags.
+
+pub const MOVE_HOLD_NS: u64 = 8u64 * NS_PER_MS
+pub const MAX_TOUCH_SLOTS: u64 = 16u64
+pub const TOUCH_PAN_THRESHOLD_SQ: f32 = 64.0f32
+
+@derive(Copy, Eq, Show)
+pub enum WheelOwnerKind {
+    None,
+    Platform,
+    Touch,
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct WheelOwner {
+    pub kind: u8 // 0 none, 1 platform, 2 touch
+    pub id: u64
+}
+
+pub fn WheelOwner.none() -> WheelOwner {
+    WheelOwner { kind: 0u8, id: 0u64 }
+}
+
+pub fn WheelOwner.platform(serial: u64) -> WheelOwner {
+    WheelOwner { kind: 1u8, id: serial }
+}
+
+pub fn WheelOwner.touch(contact: u32) -> WheelOwner {
+    WheelOwner { kind: 2u8, id: contact.to_u64() }
+}
+
+pub fn WheelOwner.is_none(o: WheelOwner) -> bool {
+    o.kind == 0u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct WheelTerminal {
+    pub active: bool
+    pub owner: WheelOwner
+    pub ts: u64
+}
+
+pub fn WheelTerminal.empty() -> WheelTerminal {
+    WheelTerminal { active: false, owner: WheelOwner.none(), ts: 0u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PanZoomTerminal {
+    pub active: bool
+    pub viewport_index: u32
+    pub viewport_gen: u32
+    pub serial: u64
+}
+
+pub fn PanZoomTerminal.empty() -> PanZoomTerminal {
+    PanZoomTerminal { active: false, viewport_index: 0u32, viewport_gen: 0u32, serial: 0u64 }
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct DeferredTouchEnd {
+    pub active: bool
+    pub contact: u32
+    pub ts: u64
+    pub mods: u32
+}
+
+/// Single-finger direct touch-pan tracking state (`window/pointer.zig` `TouchPan`).
+@derive(Copy, Eq, Show, Default)
+pub struct TouchPan {
+    pub panning: bool
+    pub contact: u32
+    pub x0: f32
+    pub y0: f32
+    pub last_x: f32
+    pub last_y: f32
+    pub modifiers: u32
+}
+
+pub fn TouchPan.empty() -> TouchPan {
+    TouchPan {
+        panning: false,
+        contact: 0u32,
+        x0: 0.0f32,
+        y0: 0.0f32,
+        last_x: 0.0f32,
+        last_y: 0.0f32,
+        modifiers: 0u32,
+    }
+}
+
+/// Window's own deceleration glide after a finger lift on platforms without OS momentum
+/// (`os_momentum == false`, e.g., Wayland). Reuses `zrowui_core_ax.Flick` and `Momentum`.
+pub struct Glide {
+    pub flick_x: zrowui_core_ax.Flick
+    pub flick_y: zrowui_core_ax.Flick
+    pub momentum: zrowui_core_ax.Momentum
+    pub x: f32
+    pub y: f32
+    pub modifiers: u32
+    pub scale: f32
+    pub follows: bool
+    pub owner: WheelOwner
+    pub started: u32
+}
+
+pub fn Glide.new() -> Glide {
+    Glide {
+        flick_x: zrowui_core_ax.Flick.new(),
+        flick_y: zrowui_core_ax.Flick.new(),
+        momentum: zrowui_core_ax.Momentum.new(),
+        x: 0.0f32,
+        y: 0.0f32,
+        modifiers: 0u32,
+        scale: 1.0f32,
+        follows: false,
+        owner: WheelOwner.none(),
+        started: 0u32,
+    }
+}
+
+pub fn Glide.track(mut g: Glide, at_ns: i64, dx: f32, dy: f32) {
+    if dx == 0.0f32 && dy == 0.0f32 {
+        return
+    }
+    g.flick_x.add(at_ns, dx.to_f64())
+    g.flick_y.add(at_ns, dy.to_f64())
+}
+
+pub fn Glide.reset_flick(mut g: Glide) {
+    g.flick_x.reset()
+    g.flick_y.reset()
+}
+
+pub fn Glide.clear(mut g: Glide) {
+    g.owner = WheelOwner.none()
+    g.momentum.stop()
+    g.flick_x.reset()
+    g.flick_y.reset()
+    g.follows = false
+}
+
+/// Pointer move coalescer (latest-wins at frame rate; non-moves flush first).
+pub struct MoveCoalescer {
+    pub enabled: bool
+    pub has_pending: bool
+    pub pending: ZwInput
+    pub last_move_ns: u64
+    pub held_count: u64
+    pub delivered_count: u64
+}
+
+pub fn MoveCoalescer.new(enabled: bool) -> MoveCoalescer {
+    MoveCoalescer {
+        enabled: enabled,
+        has_pending: false,
+        pending: ZwInput.default(),
+        last_move_ns: 0u64,
+        held_count: 0u64,
+        delivered_count: 0u64,
+    }
+}
+
+@overflow(wrap)
+pub fn MoveCoalescer.hold(mut c: MoveCoalescer, input: ZwInput, now_ns: u64, can_tick: bool) -> (bool, Option<ZwInput>) {
+    if !c.enabled {
+        c.delivered_count += 1u64
+        c.last_move_ns = now_ns
+        return (false, .None)
+    }
+    if !can_tick {
+        let flushed = c.flush(now_ns)
+        c.last_move_ns = now_ns
+        c.delivered_count += 1u64
+        return (false, flushed)
+    }
+    if !c.has_pending && now_ns >= c.last_move_ns && (now_ns - c.last_move_ns) >= MOVE_HOLD_NS {
+        c.last_move_ns = now_ns
+        c.delivered_count += 1u64
+        return (false, .None)
+    }
+    c.pending = input
+    c.has_pending = true
+    c.held_count += 1u64
+    (true, .None)
+}
+
+pub fn MoveCoalescer.flush(mut c: MoveCoalescer, now_ns: u64) -> Option<ZwInput> {
+    if !c.has_pending {
+        return .None
+    }
+    let out = c.pending
+    c.has_pending = false
+    c.last_move_ns = now_ns
+    c.delivered_count += 1u64
+    .Some(out)
+}
+
+/// OS drag-hover autoscroll tracking state (`dropHoverAt` / `dropHoverLeave`).
+@derive(Copy, Eq, Show, Default)
+pub struct DropHoverState {
+    pub active: bool
+    pub x: f32
+    pub y: f32
+    pub has_scroll_ns: bool
+    pub scroll_ns: u64
+}
+
+pub fn DropHoverState.new() -> DropHoverState {
+    DropHoverState {
+        active: false,
+        x: 0.0f32,
+        y: 0.0f32,
+        has_scroll_ns: false,
+        scroll_ns: 0u64,
+    }
+}
+
+pub fn DropHoverState.update(mut d: DropHoverState, x: f32, y: f32, scrolling: bool, now_ns: u64) {
+    d.active = true
+    d.x = x
+    d.y = y
+    if scrolling {
+        if !d.has_scroll_ns {
+            d.has_scroll_ns = true
+            d.scroll_ns = now_ns
+        }
+    } else {
+        d.has_scroll_ns = false
+    }
+}
+
+pub fn DropHoverState.leave(mut d: DropHoverState) {
+    d.active = false
+    d.has_scroll_ns = false
+}
+
+/// Window drag hit-test decision (`window/pointer.zig` `dragDecision`).
+@derive(Copy, Eq, Show)
+pub enum DragDecisionKind {
+    None,
+    Region,
+    Interactive,
+}
+
+@derive(Copy, Eq, Show)
+pub struct DragDecision {
+    pub kind: DragDecisionKind
+    pub has_node: bool
+    pub node_index: u32
+    pub node_gen: u32
+}
+
+pub fn DragDecision.none() -> DragDecision {
+    DragDecision { kind: .None, has_node: false, node_index: 0u32, node_gen: 0u32 }
+}
+
+/// Narrow pointer state owned by `WindowRecord` (mirrors the fields of `core/input.zig`
+/// that `window/` inspects without introducing a circular dep on `pkg/core_input`).
+@derive(Copy, Eq, Show)
+pub struct PointerState {
+    pub have_pos: bool
+    pub last_x: f32
+    pub last_y: f32
+    pub held: u32
+    pub primary_pointer_type: u32
+    pub stopped: bool
+    pub hover_index: u32
+    pub hover_gen: u32
+    pub capture_index: u32
+    pub capture_gen: u32
+    pub focus_index: u32
+    pub focus_gen: u32
+    pub deepest_index: u32
+    pub deepest_gen: u32
+    pub events_emitted: u32
+    pub events_ignored: u32
+    pub events_dropped: u32
+    pub bars_changed: bool
+    pub has_pending_events: bool
+    pub has_gesture_moves: bool
+    pub split_cursor: u8
+    pub pan_zoom_cursor: u8
+    pub bar_cursor: bool
+    pub has_split_cursor: bool
+    pub has_pan_zoom_cursor: bool
+    pub field_dragging: bool
+    pub text_sel_drag_moved: bool
+    pub interactive_hover_hand: bool
+    pub interactive_sel_allows: bool
+    pub hover_chain_cursor: u8
+    pub has_hover_chain_cursor: bool
+    pub selectable_text_under: bool
+    pub attached_hover_cursor: u8
+    pub has_attached_hover_cursor: bool
+    pub wheel_serial: u64
+    pub wheel_owner: WheelOwner
+    pub wheel_consumer_index: u32
+    pub wheel_consumer_gen: u32
+    pub wheel_hearer_index: u32
+    pub wheel_hearer_gen: u32
+    pub magnify_target_index: u32
+    pub magnify_target_gen: u32
+    pub deferred_wheel_end: WheelTerminal
+    pub deferred_pan_zoom_end: PanZoomTerminal
+    pub deferred_touch_ends: [DeferredTouchEnd; 16]
+    pub touch_pan: TouchPan
+    pub drop_hover: DropHoverState
+    pub queued_pan_zoom_end: bool
+    pub queued_pan_end: bool
+}
+
+pub fn PointerState.new() -> PointerState {
+    PointerState {
+        have_pos: false,
+        last_x: 0.0f32,
+        last_y: 0.0f32,
+        held: 0u32,
+        primary_pointer_type: zrowui_abi.INPUT_POINTER_TYPE_MOUSE,
+        stopped: false,
+        hover_index: 0u32,
+        hover_gen: 0u32,
+        capture_index: 0u32,
+        capture_gen: 0u32,
+        focus_index: 0u32,
+        focus_gen: 0u32,
+        deepest_index: 0u32,
+        deepest_gen: 0u32,
+        events_emitted: 0u32,
+        events_ignored: 0u32,
+        events_dropped: 0u32,
+        bars_changed: false,
+        has_pending_events: false,
+        has_gesture_moves: false,
+        split_cursor: CURSOR_DEFAULT,
+        pan_zoom_cursor: CURSOR_DEFAULT,
+        bar_cursor: false,
+        has_split_cursor: false,
+        has_pan_zoom_cursor: false,
+        field_dragging: false,
+        text_sel_drag_moved: false,
+        interactive_hover_hand: false,
+        interactive_sel_allows: true,
+        hover_chain_cursor: CURSOR_DEFAULT,
+        has_hover_chain_cursor: false,
+        selectable_text_under: false,
+        attached_hover_cursor: CURSOR_DEFAULT,
+        has_attached_hover_cursor: false,
+        wheel_serial: 0u64,
+        wheel_owner: WheelOwner.none(),
+        wheel_consumer_index: 0u32,
+        wheel_consumer_gen: 0u32,
+        wheel_hearer_index: 0u32,
+        wheel_hearer_gen: 0u32,
+        magnify_target_index: 0u32,
+        magnify_target_gen: 0u32,
+        deferred_wheel_end: WheelTerminal.empty(),
+        deferred_pan_zoom_end: PanZoomTerminal.empty(),
+        deferred_touch_ends: [DeferredTouchEnd { active: false, contact: 0u32, ts: 0u64, mods: 0u32 }; 16],
+        touch_pan: TouchPan.empty(),
+        drop_hover: DropHoverState.new(),
+        queued_pan_zoom_end: false,
+        queued_pan_end: false,
+    }
+}
+
+pub fn PointerState.remember_pointer(mut p: PointerState, x: f32, y: f32) {
+    p.have_pos = true
+    p.last_x = x
+    p.last_y = y
+}
+
+pub fn PointerState.owns_button(p: PointerState, button: u32, pointer_type: u32) -> bool {
+    let bit = 1u32 << (button & 31u32)
+    (p.held & bit) != 0u32 && (button != 0u32 || p.primary_pointer_type == pointer_type)
+}
+
+pub fn PointerState.accepts_pointer_motion(p: PointerState, pointer_type: u32) -> bool {
+    if (p.held & 1u32) == 0u32 {
+        return true
+    }
+    p.primary_pointer_type == pointer_type
+}
+
+pub fn PointerState.take_bars_changed(mut p: PointerState) -> bool {
+    let was = p.bars_changed
+    p.bars_changed = false
+    was
+}
+
+pub fn PointerState.has_deferred_ends(p: PointerState, closed_sent: bool, retiring: bool) -> bool {
+    if p.deferred_wheel_end.active && !closed_sent {
+        return true
+    }
+    if retiring {
+        return false
+    }
+    if p.deferred_pan_zoom_end.active {
+        return true
+    }
+    for i in 0u64..16u64 {
+        if p.deferred_touch_ends[i].active {
+            return true
+        }
+    }
+    false
+}
+
+pub fn PointerState.close_input_owed(p: PointerState) -> bool {
+    p.deferred_wheel_end.active || p.queued_pan_zoom_end || p.queued_pan_end
+}
+
+pub fn PointerState.input_retry_needs_tick(p: PointerState, hidden: bool, occluded: bool) -> bool {
+    p.has_pending_events && !((hidden || occluded) && (p.queued_pan_zoom_end || p.queued_pan_end))
+}
+
+/// Resolves the platform cursor kind (`window/pointer.zig` `wantedCursor` / `hoverCursor`).
+pub fn PointerState.wanted_cursor(p: PointerState) -> u8 {
+    if p.has_split_cursor {
+        return p.split_cursor
+    }
+    if p.has_pan_zoom_cursor {
+        return p.pan_zoom_cursor
+    }
+    if p.bar_cursor {
+        return CURSOR_DEFAULT
+    }
+    if p.field_dragging {
+        return CURSOR_TEXT
+    }
+    if p.has_attached_hover_cursor {
+        return p.attached_hover_cursor
+    }
+    if p.interactive_hover_hand && p.interactive_sel_allows {
+        return zrowui_core_tree.CURSOR_KIND_POINTER
+    }
+    if p.has_hover_chain_cursor {
+        return p.hover_chain_cursor
+    }
+    if p.selectable_text_under {
+        return CURSOR_TEXT
+    }
+    CURSOR_DEFAULT
+}

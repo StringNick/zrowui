@@ -1,0 +1,398 @@
+// Host-owned layout table & scope/paint/layout ABI entry layer
+// (parity with ext/dyn/layouts.zig & ext/dyn/scope_api.zig).
+namespace zrowui_ext
+
+pub struct LayoutEntry {
+    pub generation: u32
+    pub limits: LayoutLimits
+    pub shaped: bool
+    pub has_stamp: bool
+    pub stamp: LayoutStamp
+    pub shapes: u64
+    pub owned_bytes: u64
+    pub metrics: LayoutMetrics
+    pub glyph_count: u32
+    pub line_count: u32
+    pub stop_count: u32
+    pub fallback: u32
+}
+
+pub fn LayoutEntry.empty() -> LayoutEntry {
+    LayoutEntry {
+        generation: 0u32,
+        limits: LayoutLimits.default(),
+        shaped: false,
+        has_stamp: false,
+        stamp: LayoutStamp.default(),
+        shapes: 0u64,
+        owned_bytes: 0u64,
+        metrics: LayoutMetrics.default(),
+        glyph_count: 0u32,
+        line_count: 0u32,
+        stop_count: 0u32,
+        fallback: 0u32,
+    }
+}
+
+pub fn LayoutEntry.is_live(e: LayoutEntry) -> bool {
+    (e.generation & 1u32) == 1u32
+}
+
+pub fn validate_layout_limits(limits: LayoutLimits) fails { ExtError } {
+    if limits.max_utf8_bytes == 0u32 || limits.max_utf8_bytes > DEFAULT_MAX_UTF8_BYTES
+        || limits.max_glyphs == 0u32 || limits.max_glyphs > DEFAULT_MAX_GLYPHS
+        || limits.max_stops == 0u32 || limits.max_stops > DEFAULT_MAX_STOPS
+        || limits.max_owned_bytes == 0u32 || limits.max_owned_bytes > DEFAULT_MAX_OWNED_BYTES {
+        fail .Malformed
+    }
+}
+
+pub fn validate_caret_position(p: CaretPosition) fails { ExtError } {
+    if p.reserved0 != 0u8 || p.reserved1 != 0u16 {
+        fail .Malformed
+    }
+    if p.affinity != zrowui_abi.EXT_AFFINITY_DOWNSTREAM && p.affinity != zrowui_abi.EXT_AFFINITY_UPSTREAM {
+        fail .Malformed
+    }
+}
+
+pub fn validate_color_runs(runs: [ColorRun], max_utf16: u32) fails { ExtError } {
+    if runs.len() > MAX_COLOR_RUNS.to_u64() {
+        fail .LayoutLimit
+    }
+    let prev_end: u32 = 0u32
+    for i in 0u64..runs.len() {
+        let r = runs[i]
+        if r.start16 >= r.end16 || r.end16 > max_utf16 {
+            fail .TextRange
+        }
+        if i > 0u64 && r.start16 < prev_end {
+            fail .Malformed
+        }
+        prev_end = r.end16
+    }
+}
+
+/// Generation-checked table of host-owned layouts with owned-byte cap and validity epoch (ABI 1.1 & 1.2).
+pub struct LayoutTable {
+    pub entries: Vec<LayoutEntry>
+    pub live_count: u32
+    pub peak: u32
+    pub owned_bytes: u64
+    pub peak_owned_bytes: u64
+    pub epoch: u64
+    pub has_key: bool
+    pub key: LayoutStamp
+}
+
+pub fn LayoutTable.new() -> LayoutTable {
+    LayoutTable {
+        entries: [],
+        live_count: 0u32,
+        peak: 0u32,
+        owned_bytes: 0u64,
+        peak_owned_bytes: 0u64,
+        epoch: 0u64,
+        has_key: false,
+        key: LayoutStamp.default(),
+    }
+}
+
+pub fn LayoutTable.create(mut t: LayoutTable, limits: LayoutLimits) -> LayoutHandle fails { ExtError } {
+    if t.live_count >= MAX_LAYOUTS {
+        fail .LayoutLimit
+    }
+    validate_layout_limits(limits)?
+    let found = false
+    let slot_idx: u64 = 0u64
+    for i in 0u64..t.entries.len() {
+        let e = t.entries[i]
+        if !e.is_live() && e.generation < std.u32.MAX - 1u32 {
+            found = true
+            slot_idx = i
+            break
+        }
+    }
+    if !found {
+        slot_idx = t.entries.len()
+        t.entries.push(LayoutEntry.empty())
+    }
+    let next_gen = t.entries[slot_idx].generation + 1u32
+    t.entries[slot_idx] = LayoutEntry {
+        generation: next_gen,
+        limits: limits,
+        shaped: false,
+        has_stamp: false,
+        stamp: LayoutStamp.default(),
+        shapes: 0u64,
+        owned_bytes: 0u64,
+        metrics: LayoutMetrics.default(),
+        glyph_count: 0u32,
+        line_count: 0u32,
+        stop_count: 0u32,
+        fallback: 0u32,
+    }
+    t.live_count += 1u32
+    if t.live_count > t.peak {
+        t.peak = t.live_count
+    }
+    LayoutHandle { index: slot_idx.to_u32(), generation: next_gen }
+}
+
+pub fn LayoutTable.get_copy(t: LayoutTable, handle: LayoutHandle) -> Option<LayoutEntry> {
+    let idx = handle.index.to_u64()
+    if idx >= t.entries.len() {
+        return .None
+    }
+    let e = t.entries[idx]
+    if !e.is_live() || e.generation != handle.generation {
+        return .None
+    }
+    .Some(e)
+}
+
+pub fn LayoutTable.admit_shape(t: LayoutTable, handle: LayoutHandle) fails { ExtError } {
+    let .Some(e) = t.get_copy(handle) else {
+        fail .StaleLayout
+    }
+    let others = t.owned_bytes - e.owned_bytes
+    if others + e.limits.max_owned_bytes.to_u64() > MAX_LAYOUT_BYTES {
+        fail .LayoutLimit
+    }
+}
+
+pub fn LayoutTable.record_shape(
+    mut t: LayoutTable,
+    handle: LayoutHandle,
+    stamp: LayoutStamp,
+    owned_bytes: u64,
+    metrics: LayoutMetrics,
+    glyph_count: u32,
+    line_count: u32,
+    stop_count: u32,
+    fallback: u32,
+) fails { ExtError } {
+    let .Some(e) = t.get_copy(handle) else {
+        fail .StaleLayout
+    }
+    let idx = handle.index.to_u64()
+    let prev_had = e.has_stamp
+    let prev_stamp = e.stamp
+    t.owned_bytes = (t.owned_bytes - e.owned_bytes) + owned_bytes
+    if t.owned_bytes > t.peak_owned_bytes {
+        t.peak_owned_bytes = t.owned_bytes
+    }
+    t.entries[idx] = LayoutEntry {
+        shaped: true,
+        has_stamp: true,
+        stamp: stamp,
+        shapes: e.shapes + 1u64,
+        owned_bytes: owned_bytes,
+        metrics: metrics,
+        glyph_count: glyph_count,
+        line_count: line_count,
+        stop_count: stop_count,
+        fallback: fallback,
+        ..e
+    }
+    if prev_had && prev_stamp != stamp {
+        t.epoch += 1u64
+    }
+    t.observe(stamp)
+}
+
+pub fn LayoutTable.observe(mut t: LayoutTable, key: LayoutStamp) {
+    if t.has_key && t.key == key {
+        return
+    }
+    t.has_key = true
+    t.key = key
+    t.epoch += 1u64
+}
+
+pub fn LayoutTable.destroy(mut t: LayoutTable, handle: LayoutHandle) fails { ExtError } {
+    let .Some(e) = t.get_copy(handle) else {
+        fail .StaleHandle
+    }
+    let idx = handle.index.to_u64()
+    t.owned_bytes -= e.owned_bytes
+    t.entries[idx] = LayoutEntry {
+        generation: e.generation + 1u32,
+        shaped: false,
+        has_stamp: false,
+        owned_bytes: 0u64,
+        ..e
+    }
+    t.live_count -= 1u32
+    t.epoch += 1u64
+}
+
+pub fn LayoutTable.clear(mut t: LayoutTable) {
+    for i in 0u64..t.entries.len() {
+        let e = t.entries[i]
+        if e.is_live() {
+            t.entries[i] = LayoutEntry {
+                generation: e.generation + 1u32,
+                shaped: false,
+                has_stamp: false,
+                owned_bytes: 0u64,
+                ..e
+            }
+        }
+    }
+    t.live_count = 0u32
+    t.owned_bytes = 0u64
+    t.epoch += 1u64
+}
+
+pub fn LayoutTable.validate_drawable(t: LayoutTable, handle: LayoutHandle, scope_key: LayoutStamp) fails { ExtError } {
+    let .Some(e) = t.get_copy(handle) else {
+        fail .StaleLayout
+    }
+    if !e.shaped || !e.has_stamp || e.stamp != scope_key {
+        fail .StaleLayout
+    }
+}
+
+/// Validates a batch of layouts in order; returns `(status, out_index)`.
+pub fn LayoutTable.validate_batch(t: LayoutTable, handles: [LayoutHandle], scope_key: LayoutStamp) -> (i32, u32) {
+    if handles.len() == 0u64 {
+        return (zrowui_abi.EXT_E_OK, 0u32)
+    }
+    if handles.len() > MAX_LAYOUTS.to_u64() {
+        return (zrowui_abi.EXT_E_LAYOUT_LIMIT, 0u32)
+    }
+    for i in 0u64..handles.len() {
+        let ok: Option<ExtError> = try {
+            t.validate_drawable(handles[i], scope_key)?
+            .None
+        } catch {
+            err => .Some(err)
+        }
+        if ok is .Some(err) {
+            return (ext_error_to_abi_status(err), i.to_u32())
+        }
+    }
+    (zrowui_abi.EXT_E_OK, handles.len().to_u32())
+}
+
+/// ABI 1.2: observes `scope_key`, validates batch, and returns `(status, out_index, out_epoch)`.
+pub fn LayoutTable.validate_batch_epoch(mut t: LayoutTable, handles: [LayoutHandle], scope_key: LayoutStamp) -> (i32, u32, u64) {
+    t.observe(scope_key)
+    let (st, idx) = t.validate_batch(handles, scope_key)
+    if st != zrowui_abi.EXT_E_OK {
+        return (st, idx, 0u64)
+    }
+    (zrowui_abi.EXT_E_OK, idx, t.epoch)
+}
+
+pub struct ScopeStore {
+    pub layouts: LayoutTable
+    pub clipboard: Vec<u8>
+    pub has_clipboard_borrow: bool
+    pub clipboard_borrow: Vec<u8>
+}
+
+pub fn ScopeStore.new() -> ScopeStore {
+    ScopeStore {
+        layouts: LayoutTable.new(),
+        clipboard: [],
+        has_clipboard_borrow: false,
+        clipboard_borrow: [],
+    }
+}
+
+pub fn ScopeStore.end_hook(mut s: ScopeStore) {
+    s.has_clipboard_borrow = false
+    s.clipboard_borrow.clear()
+}
+
+pub fn ScopeStore.clear_all(mut s: ScopeStore) {
+    s.end_hook()
+    s.layouts.clear()
+}
+
+pub fn scope_clipboard_read(mut store: ScopeStore, phase: Phase, limit: u32) -> Vec<u8> fails { ExtError } {
+    if phase != .Input {
+        fail .Busy
+    }
+    if limit == 0u32 || limit > CLIPBOARD_MAX_BYTES {
+        fail .Malformed
+    }
+    if store.clipboard.len() > limit.to_u64() {
+        fail .ClipboardTooLarge
+    }
+    store.clipboard_borrow.clear()
+    for i in 0u64..store.clipboard.len() {
+        store.clipboard_borrow.push(store.clipboard[i])
+    }
+    store.has_clipboard_borrow = true
+    let copy: Vec<u8> = Vec.with_capacity(store.clipboard.len())
+    for i in 0u64..store.clipboard.len() {
+        copy.push(store.clipboard[i])
+    }
+    copy
+}
+
+pub fn scope_clipboard_write(mut store: ScopeStore, phase: Phase, bytes: [u8]) fails { ExtError } {
+    if phase != .Input {
+        fail .Busy
+    }
+    if bytes.len() > CLIPBOARD_MAX_BYTES.to_u64() {
+        fail .ClipboardTooLarge
+    }
+    if !is_valid_utf8(bytes) {
+        fail .BadUtf8
+    }
+    store.clipboard.clear()
+    for i in 0u64..bytes.len() {
+        store.clipboard.push(bytes[i])
+    }
+}
+
+pub fn scope_validate_flag(v: u8) -> bool fails { ExtError } {
+    if v == 0u8 {
+        false
+    } else if v == 1u8 {
+        true
+    } else {
+        fail .Malformed
+    }
+}
+
+pub fn scope_fill_rule(v: u32) -> FillRule fails { ExtError } {
+    if v == zrowui_abi.EXT_FILL_RULE_NONZERO {
+        .Nonzero
+    } else if v == zrowui_abi.EXT_FILL_RULE_EVEN_ODD {
+        .EvenOdd
+    } else {
+        fail .Malformed
+    }
+}
+
+pub fn scope_stroke_from_abi(width: f32, cap: u8, join: u8, reserved: u16, miter_limit: f32) -> StrokeDesc fails { ExtError } {
+    if reserved != 0u16 {
+        fail .Malformed
+    }
+    let c = if cap == zrowui_abi.EXT_LINE_CAP_BUTT {
+        LineCap.Butt
+    } else if cap == zrowui_abi.EXT_LINE_CAP_ROUND {
+        LineCap.Round
+    } else if cap == zrowui_abi.EXT_LINE_CAP_SQUARE {
+        LineCap.Square
+    } else {
+        fail .Malformed
+    }
+    let j = if join == zrowui_abi.EXT_LINE_JOIN_MITER {
+        LineJoin.Miter
+    } else if join == zrowui_abi.EXT_LINE_JOIN_ROUND {
+        LineJoin.Round
+    } else if join == zrowui_abi.EXT_LINE_JOIN_BEVEL {
+        LineJoin.Bevel
+    } else {
+        fail .Malformed
+    }
+    let s = StrokeDesc { width: width, cap: c, join: j, miter_limit: miter_limit }
+    validate_stroke_desc(s)?
+    s
+}

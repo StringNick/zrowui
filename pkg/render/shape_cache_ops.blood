@@ -1,0 +1,617 @@
+// Shaping cache lookup, insertion, set growth, LRU replacement, and byte-cap sweep
+// (`render/shape_cache.zig`), backed directly by `zrowui_text_engine.PortableEngine`.
+namespace zrowui_render
+
+fn ShapeCache.next_tick(mut c: ShapeCache) -> u64 {
+    let t = c.tick
+    c.tick += 1u64
+    if c.tick == 0u64 {
+        c.clear()
+        c.tick = 2u64
+        return 1u64
+    }
+    t
+}
+
+fn ShapeCache.find_slot_borrowed(
+    mut c: ShapeCache,
+    m: ShapeCacheMeta,
+    desc: [u8],
+    runs: [zrowui_text_engine.RichRun],
+    s: str,
+) -> Option<u64> {
+    let set = m.hash & (c.sets - 1u64)
+    let base = set * SHAPE_CACHE_WAYS
+    for w in 0u64..SHAPE_CACHE_WAYS {
+        let idx = base + w
+        if c.entries[idx].matches_borrowed(m, desc, runs, s) {
+            c.entries[idx].tick = c.next_tick()
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+fn ShapeCache.drop_slot(mut c: ShapeCache, idx: u64, count_eviction: bool) {
+    if c.entries[idx].tick == 0u64 {
+        return
+    }
+    let sz = c.entries[idx].byte_size()
+    if c.stats.bytes >= sz {
+        c.stats.bytes -= sz
+    } else {
+        c.stats.bytes = 0u64
+    }
+    if c.stats.entries > 0u32 {
+        c.stats.entries -= 1u32
+    }
+    if count_eviction {
+        c.stats.evictions += 1u64
+    }
+    c.entries[idx] = ShapeCacheEntry.empty()
+}
+
+fn ShapeCache.grow_sets(mut c: ShapeCache) {
+    if c.sets >= c.max_sets {
+        return
+    }
+    let new_sets = c.sets * 2u64
+    let new_slots = new_sets * SHAPE_CACHE_WAYS
+    let next: Vec<ShapeCacheEntry> = Vec.with_capacity(new_slots)
+    for _i in 0u64..new_slots {
+        next.push(ShapeCacheEntry.empty())
+    }
+    let kept: u32 = 0u32
+    let bytes: u64 = 0u64
+    let old = std.mem.take(mut c.entries)
+    let mask = new_sets - 1u64
+    for i in 0u64..old.len() {
+        let e = std.mem.replace(mut old[i], ShapeCacheEntry.empty())
+        if e.tick == 0u64 {
+            continue
+        }
+        let base = (e.hash & mask) * SHAPE_CACHE_WAYS
+        let e_bytes = e.byte_size()
+        let free_slot: Option<u64> = .None
+        for w in 0u64..SHAPE_CACHE_WAYS {
+            let slot = base + w
+            if next[slot].tick == 0u64 {
+                free_slot = .Some(slot)
+                break
+            }
+        }
+        if free_slot is .Some(slot) {
+            bytes += e_bytes
+            kept += 1u32
+            next[slot] = move e
+        } else {
+            let victim = base
+            let min_tick = next[base].tick
+            for w in 1u64..SHAPE_CACHE_WAYS {
+                if next[base + w].tick < min_tick {
+                    min_tick = next[base + w].tick
+                    victim = base + w
+                }
+            }
+            bytes -= next[victim].byte_size()
+            bytes += e_bytes
+            c.stats.evictions += 1u64
+            next[victim] = move e
+        }
+    }
+    c.entries = move next
+    c.sets = new_sets
+    c.stats.sets = new_sets.to_u32()
+    c.stats.entries = kept
+    c.stats.bytes = bytes
+    c.sweep_cursor = 0u64
+}
+
+fn ShapeCache.pick_victim(mut c: ShapeCache, hash: u64) -> u64 {
+    let base = (hash & (c.sets - 1u64)) * SHAPE_CACHE_WAYS
+    let victim = base
+    let oldest = c.entries[base].tick
+    for w in 0u64..SHAPE_CACHE_WAYS {
+        let idx = base + w
+        if c.entries[idx].tick == 0u64 {
+            return idx
+        }
+        if c.entries[idx].tick < oldest {
+            oldest = c.entries[idx].tick
+            victim = idx
+        }
+    }
+    // Eviction pressure: grow table if below max_sets before replacing LRU.
+    if c.sets < c.max_sets && c.stats.entries.to_u64() >= c.sets {
+        c.grow_sets()
+        let base2 = (hash & (c.sets - 1u64)) * SHAPE_CACHE_WAYS
+        victim = base2
+        oldest = c.entries[base2].tick
+        for w in 0u64..SHAPE_CACHE_WAYS {
+            let idx = base2 + w
+            if c.entries[idx].tick == 0u64 {
+                return idx
+            }
+            if c.entries[idx].tick < oldest {
+                oldest = c.entries[idx].tick
+                victim = idx
+            }
+        }
+    }
+    victim
+}
+
+fn ShapeCache.sweep_for(mut c: ShapeCache, need_bytes: u64) {
+    let cap = c.opts.max_bytes
+    if c.stats.bytes + need_bytes <= cap {
+        return
+    }
+    let total = c.entries.len()
+    if total == 0u64 {
+        return
+    }
+    let scanned: u64 = 0u64
+    while c.stats.bytes + need_bytes > cap && scanned < total {
+        let idx = c.sweep_cursor % total
+        c.sweep_cursor = (idx + 1u64) % total
+        if c.entries[idx].tick != 0u64 {
+            c.drop_slot(idx, true)
+        }
+        scanned += 1u64
+    }
+}
+
+fn ShapeCache.store_borrowed_slot(
+    mut c: ShapeCache,
+    m: ShapeCacheMeta,
+    desc: [u8],
+    runs: [zrowui_text_engine.RichRun],
+    s: str,
+    move res: zrowui_text_engine.ShapedResult,
+    has_caret: bool,
+    has_visual: bool,
+) -> Option<u64> {
+    let max_entry = if has_caret { c.opts.max_caret_entry_bytes } else { c.opts.max_entry_bytes }
+    let desc_copy: Vec<u8> = Vec.with_capacity(desc.len())
+    for i in 0u64..desc.len() { desc_copy.push(desc[i]) }
+    let runs_copy: Vec<zrowui_text_engine.RichRun> = Vec.with_capacity(runs.len())
+    for i in 0u64..runs.len() { runs_copy.push(runs[i]) }
+    let entry = ShapeCacheEntry {
+        tick: c.next_tick(),
+        hash: m.hash,
+        size_bits: m.size_bits,
+        scale_bits: m.scale_bits,
+        line_height_bits: m.line_height_bits,
+        max_width_bits: m.max_width_bits,
+        max_lines: m.max_lines,
+        indent_bits: m.indent_bits,
+        para: m.para,
+        weight: m.weight,
+        family: m.family,
+        ellipsis: m.ellipsis,
+        truncate: m.truncate,
+        desc: desc_copy,
+        runs: runs_copy,
+        attr_scale_bits: m.attr_scale_bits,
+        min_content: m.min_content,
+        generation: m.generation,
+        glyph_meta: m.glyph_meta,
+        text: s.clone(),
+        has_caret: has_caret,
+        has_visual: has_visual,
+        result: move res,
+    }
+    let sz = entry.byte_size()
+    let hard_cap = c.opts.max_bytes / 2u64
+    if sz > hard_cap || (sz > max_entry && c.stats.bytes + sz > c.opts.max_bytes) {
+        c.stats.uncached += 1u64
+        return .None
+    }
+    c.sweep_for(sz)
+    if c.stats.bytes + sz > c.opts.max_bytes {
+        c.stats.uncached += 1u64
+        return .None
+    }
+    let slot = c.pick_victim(m.hash)
+    if c.entries[slot].tick != 0u64 {
+        c.drop_slot(slot, true)
+    }
+    c.stats.entries += 1u32
+    c.stats.bytes += sz
+    c.entries[slot] = move entry
+    .Some(slot)
+}
+
+fn ShapeCache.store_borrowed(
+    mut c: ShapeCache,
+    m: ShapeCacheMeta,
+    desc: [u8],
+    runs: [zrowui_text_engine.RichRun],
+    s: str,
+    res: zrowui_text_engine.ShapedResult,
+    has_caret: bool,
+    has_visual: bool,
+) {
+    let _ = c.store_borrowed_slot(m, desc, runs, s, clone_shaped_result(res), has_caret, has_visual)
+}
+
+/// Logical payload reservation check for explicit RootAdmission (`render/shape_cache.zig`).
+fn root_reservation(bytes: u64, glyph_limit: u32) -> u32 fails { zrowui_text_engine.EngineError } {
+    let lines = bytes + 1u64
+    let payload = bytes + glyph_limit.to_u64() * 16u64 + lines * 44u64
+    if payload > 0xFFFF_FFFFu64 {
+        fail .TooBig
+    }
+    payload.to_u32()
+}
+
+/// Shapes `s` through `c`, backed by `engine`. When `has_ledger` is true, charges `ledger`
+/// using the explicit ROOT admission policy (no comptime dead branches).
+pub fn ShapeCache.shape_with(
+    mut c: ShapeCache,
+    mut engine: zrowui_text_engine.PortableEngine,
+    s: str,
+    font: zrowui_text_engine.Font,
+    opts: zrowui_text_engine.ShapeOpts,
+    generation: u64,
+    need_caret: bool,
+    need_visual: bool,
+    has_ledger: bool,
+    mut ledger: zrowui_ext.ShapeLedger,
+    now_ns: u64,
+) -> (zrowui_text_engine.ShapedResult, RootRefusal) needs { zrowui_text_engine.HbC } fails { zrowui_text_engine.EngineError } {
+    let is_rich = opts.runs.len() != 0u64 || opts.min_content
+    let desc_buf = std.mem.take(mut c.scratch_desc)
+    let meta_opt = shape_key_meta(s, font, opts, generation, mut desc_buf)
+    if !has_ledger {
+        if meta_opt is .Some(m) {
+            if c.find_slot_borrowed(m, desc_buf.view_of(), opts.runs.view_of(), s) is .Some(idx) {
+                let ok_caret = !need_caret || c.entries[idx].has_caret
+                let ok_visual = !need_visual || c.entries[idx].has_visual
+                if ok_caret && ok_visual {
+                    if is_rich { c.stats.rich_hits += 1u64 } else { c.stats.hits += 1u64 }
+                    let out = clone_shaped_result(c.entries[idx].result)
+                    c.scratch_desc = move desc_buf
+                    return (out, .None)
+                }
+            }
+        }
+    }
+    if has_ledger {
+        let resv = root_reservation(s.len(), opts.glyph_limit)?
+        let ref_opt = try {
+            ledger.preflight(resv, now_ns)?
+            RootRefusal.None
+        } catch {
+            zrowui_ext.ExtError.LayoutLimit => RootRefusal.LayoutLimit,
+            zrowui_ext.ExtError.Busy => RootRefusal.Busy,
+            _ => RootRefusal.BadResult,
+        }
+        if ref_opt != .None {
+            c.scratch_desc = move desc_buf
+            fail .TooBig
+        }
+    }
+    if is_rich { c.stats.rich_misses += 1u64 } else { c.stats.misses += 1u64 }
+    if need_caret { c.stats.caret_builds += 1u64 }
+    if need_visual { c.stats.visual_builds += 1u64 }
+    let res = if need_visual {
+        engine.shape_visual(s, font, opts)?
+    } else if need_caret {
+        engine.shape_caret(s, font, opts)?
+    } else {
+        engine.shape_plain_fast(s, font, opts)?
+    }
+    if has_ledger {
+        ledger.observe_shape(now_ns, now_ns)
+    }
+    if meta_opt is .Some(m) {
+        c.store_borrowed(m, desc_buf.view_of(), opts.runs.view_of(), s, res, need_caret, need_visual)
+    } else {
+        c.stats.uncached += 1u64
+    }
+    c.scratch_desc = move desc_buf
+    (res, .None)
+}
+
+/// Where the shaped text is: kept by the cache, or on its own when it is too large to keep.
+pub enum ShapeSlot {
+    Slot(u64)
+    Loose(zrowui_text_engine.ShapedResult)
+}
+
+/// A result nobody keeps. Without `whole` it is what the engine has just laid out.
+fn loose_result(mut engine: zrowui_text_engine.PortableEngine, move whole: Option<zrowui_text_engine.ShapedResult>, opts: zrowui_text_engine.ShapeOpts) -> zrowui_text_engine.ShapedResult {
+    if move whole is .Some(res) { return res }
+    engine.take_plain_result(opts, [], [], [], [])
+}
+
+/// Looks up or shapes plain text without cloning the result when it is kept in `c.entries`.
+pub fn ShapeCache.shape_slot(
+    mut c: ShapeCache,
+    mut engine: zrowui_text_engine.PortableEngine,
+    s: str,
+    font: zrowui_text_engine.Font,
+    opts: zrowui_text_engine.ShapeOpts,
+    generation: u64,
+) -> ShapeSlot needs { zrowui_text_engine.HbC } fails { zrowui_text_engine.EngineError } {
+    let is_rich = opts.runs.len() != 0u64 || opts.min_content
+    let desc_buf = std.mem.take(mut c.scratch_desc)
+    let meta_opt = shape_key_meta(s, font, opts, generation, mut desc_buf)
+    if meta_opt is .Some(m) {
+        if c.find_slot_borrowed(m, desc_buf.view_of(), opts.runs.view_of(), s) is .Some(idx) {
+            if is_rich { c.stats.rich_hits += 1u64 } else { c.stats.hits += 1u64 }
+            c.scratch_desc = move desc_buf
+            return .Slot(idx)
+        }
+    }
+    if is_rich { c.stats.rich_misses += 1u64 } else { c.stats.misses += 1u64 }
+    let shaped_res: Result<Option<zrowui_text_engine.ShapedResult>, zrowui_text_engine.EngineError> = try {
+        .Ok(engine.shape_plain_or_layout(s, font, opts)?)
+    } catch {
+        err => .Err(err),
+    }
+    let whole: Option<zrowui_text_engine.ShapedResult> = .None
+    match move shaped_res {
+        .Ok(v) => { whole = move v },
+        .Err(err) => {
+            c.scratch_desc = move desc_buf
+            fail err
+        },
+    }
+    let .Some(m) = meta_opt else {
+        c.stats.uncached += 1u64
+        c.scratch_desc = move desc_buf
+        return .Loose(loose_result(mut engine, move whole, opts))
+    }
+    if move whole is .Some(res) {
+        // Already a value of its own (the ASCII path, the browser): nothing to take from the engine.
+        let slot = c.store_borrowed_slot(m, desc_buf.view_of(), opts.runs.view_of(), s, move res, false, false)
+        c.scratch_desc = move desc_buf
+        if slot is .Some(i) { return .Slot(i) }
+        return .Loose(engine.shape_plain_fast(s, font, opts)?)
+    }
+    let attr_len = if engine.rich { engine.attributes.len() } else { 0u64 }
+    let sz = s.len()
+        + desc_buf.len()
+        + opts.runs.len() * 96u64
+        + engine.glyphs.len() * 16u64
+        + attr_len * 16u64
+        + engine.lines.len() * 44u64
+        + engine.clusters.len() * 4u64
+    let hard_cap = c.opts.max_bytes / 2u64
+    if sz > hard_cap || (sz > c.opts.max_entry_bytes && c.stats.bytes + sz > c.opts.max_bytes) {
+        c.stats.uncached += 1u64
+        c.scratch_desc = move desc_buf
+        return .Loose(loose_result(mut engine, .None, opts))
+    }
+    c.sweep_for(sz)
+    if c.stats.bytes + sz > c.opts.max_bytes {
+        c.stats.uncached += 1u64
+        c.scratch_desc = move desc_buf
+        return .Loose(loose_result(mut engine, .None, opts))
+    }
+    let slot = c.pick_victim(m.hash)
+    // Recycle victim's vectors back into `engine` so steady-state misses avoid heap alloc/free.
+    let old_glyphs: Vec<zrowui_text_engine.ShapedGlyphOut> = []
+    let old_lines: Vec<zrowui_text_engine.TextLine> = []
+    let old_clusters: Vec<u32> = []
+    let old_attrs: Vec<zrowui_text_engine.GlyphAttributes> = []
+    if c.entries[slot].tick != 0u64 {
+        let old_sz = c.entries[slot].byte_size()
+        if c.stats.bytes >= old_sz {
+            c.stats.bytes -= old_sz
+        } else {
+            c.stats.bytes = 0u64
+        }
+        if c.stats.entries > 0u32 {
+            c.stats.entries -= 1u32
+        }
+        c.stats.evictions += 1u64
+        old_glyphs = std.mem.take(mut c.entries[slot].result.glyphs)
+        old_lines = std.mem.take(mut c.entries[slot].result.lines)
+        old_clusters = std.mem.take(mut c.entries[slot].result.clusters)
+        old_attrs = std.mem.take(mut c.entries[slot].result.attributes)
+        c.entries[slot] = ShapeCacheEntry.empty()
+    }
+    let desc_copy: Vec<u8> = Vec.with_capacity(desc_buf.len())
+    for i in 0u64..desc_buf.len() { desc_copy.push(desc_buf[i]) }
+    let runs_copy: Vec<zrowui_text_engine.RichRun> = Vec.with_capacity(opts.runs.len())
+    for i in 0u64..opts.runs.len() { runs_copy.push(opts.runs[i]) }
+    let res = engine.take_plain_result(opts, move old_glyphs, move old_lines, move old_clusters, move old_attrs)
+    let entry = ShapeCacheEntry {
+        tick: c.next_tick(),
+        hash: m.hash,
+        size_bits: m.size_bits,
+        scale_bits: m.scale_bits,
+        line_height_bits: m.line_height_bits,
+        max_width_bits: m.max_width_bits,
+        max_lines: m.max_lines,
+        indent_bits: m.indent_bits,
+        para: m.para,
+        weight: m.weight,
+        family: m.family,
+        ellipsis: m.ellipsis,
+        truncate: m.truncate,
+        desc: desc_copy,
+        runs: runs_copy,
+        attr_scale_bits: m.attr_scale_bits,
+        min_content: m.min_content,
+        generation: m.generation,
+        glyph_meta: m.glyph_meta,
+        text: s.clone(),
+        has_caret: false,
+        has_visual: false,
+        result: move res,
+    }
+    let actual_sz = entry.byte_size()
+    c.stats.entries += 1u32
+    c.stats.bytes += actual_sz
+    c.entries[slot] = move entry
+    c.scratch_desc = move desc_buf
+    .Slot(slot)
+}
+
+pub fn ShapeCache.shape(
+    mut c: ShapeCache,
+    mut engine: zrowui_text_engine.PortableEngine,
+    s: str,
+    font: zrowui_text_engine.Font,
+    opts: zrowui_text_engine.ShapeOpts,
+    generation: u64,
+) -> zrowui_text_engine.ShapedResult needs { zrowui_text_engine.HbC } fails { zrowui_text_engine.EngineError } {
+    let dummy = zrowui_ext.ShapeLedger.new()
+    let (res, _r) = c.shape_with(mut engine, s, font, opts, generation, false, false, false, mut dummy, 0u64)?
+    res
+}
+
+pub fn ShapeCache.shape_caret(
+    mut c: ShapeCache,
+    mut engine: zrowui_text_engine.PortableEngine,
+    s: str,
+    font: zrowui_text_engine.Font,
+    opts: zrowui_text_engine.ShapeOpts,
+    generation: u64,
+) -> zrowui_text_engine.ShapedResult needs { zrowui_text_engine.HbC } fails { zrowui_text_engine.EngineError } {
+    let dummy = zrowui_ext.ShapeLedger.new()
+    let (res, _r) = c.shape_with(mut engine, s, font, opts, generation, true, false, false, mut dummy, 0u64)?
+    res
+}
+
+pub fn ShapeCache.shape_visual(
+    mut c: ShapeCache,
+    mut engine: zrowui_text_engine.PortableEngine,
+    s: str,
+    font: zrowui_text_engine.Font,
+    opts: zrowui_text_engine.ShapeOpts,
+    generation: u64,
+) -> zrowui_text_engine.ShapedResult needs { zrowui_text_engine.HbC } fails { zrowui_text_engine.EngineError } {
+    let dummy = zrowui_ext.ShapeLedger.new()
+    let (res, _r) = c.shape_with(mut engine, s, font, opts, generation, false, true, false, mut dummy, 0u64)?
+    res
+}
+
+fn ShapeCache.next_profile_tick(mut c: ShapeCache) -> u64 {
+    let t = c.profile_tick
+    c.profile_tick += 1u64
+    if c.profile_tick == 0u64 {
+        c.profiles.clear()
+        c.profile_bytes = 0u64
+        c.profile_sweep = 0u64
+        c.profile_tick = 2u64
+        return 1u64
+    }
+    t
+}
+
+/// Looks up or builds a `TextProfile` + `(natural, narrow)` in a bounded 4-way LRU cache on `ShapeCache`.
+/// Avoids re-running UAX#9/UAX#14/HarfBuzz analysis when wrapping texts revisit sizes/styles.
+pub fn ShapeCache.profile_or_build(
+    mut c: ShapeCache,
+    mut engine: zrowui_text_engine.PortableEngine,
+    s: str,
+    font: zrowui_text_engine.Font,
+    opts: zrowui_text_engine.ShapeOpts,
+    ellipsis: bool,
+    wraps: bool,
+    inv: f32,
+    generation: u64,
+) -> (zrowui_text_engine.TextProfile, [f32; 4], [f32; 4]) needs { zrowui_text_engine.HbC } fails { zrowui_text_engine.EngineError } {
+    let key_opts = opts
+    key_opts.ellipsis = ellipsis
+    key_opts.max_width = 0.0f32
+    let desc_buf = std.mem.take(mut c.scratch_desc)
+    let meta_opt = shape_key_meta(s, font, key_opts, generation, mut desc_buf)
+    if meta_opt is .Some(m) && !c.profiles.is_empty() {
+        let base = (m.hash & (PROFILE_CACHE_SETS - 1u64)) * SHAPE_CACHE_WAYS
+        for w in 0u64..SHAPE_CACHE_WAYS {
+            let idx = base + w
+            if c.profiles[idx].matches(m, wraps, desc_buf.view_of(), key_opts.runs.view_of(), s) && !c.profiles[idx].profile.is_empty() {
+                c.profiles[idx].tick = c.next_profile_tick()
+                c.profile_hits += 1u64
+                let p_copy = c.profiles[idx].profile[0].clone_profile()
+                let nat = c.profiles[idx].natural
+                let nar = c.profiles[idx].narrow
+                c.scratch_desc = move desc_buf
+                return (move p_copy, nat, nar)
+            }
+        }
+    }
+    c.profile_misses += 1u64
+    let p_res: Result<zrowui_text_engine.TextProfile, zrowui_text_engine.EngineError> = try {
+        .Ok(engine.profile(s, font, key_opts, ellipsis)?)
+    } catch {
+        err => .Err(err),
+    }
+    let p = match move p_res {
+        .Ok(v) => v,
+        .Err(err) => {
+            c.scratch_desc = move desc_buf
+            fail err
+        },
+    }
+    let nat = leaf_points(p.measure(std.f32.INFINITY), inv)
+    let nar = leaf_points(if wraps { p.measure(0.0f32) } else { p.measure_truncated_min() }, inv)
+    if meta_opt is .Some(m) {
+        let sz = s.len() + desc_buf.len() + key_opts.runs.len() * 96u64 + p.byte_size()
+        if sz <= PROFILE_CACHE_MAX_BYTES / 4u64 {
+            if c.profiles.is_empty() {
+                c.profiles = Vec.with_capacity(PROFILE_CACHE_SLOTS)
+                for _i in 0u64..PROFILE_CACHE_SLOTS { c.profiles.push(ProfileCacheEntry.empty()) }
+            }
+            let scanned = 0u64
+            while c.profile_bytes + sz > PROFILE_CACHE_MAX_BYTES && scanned < PROFILE_CACHE_SLOTS {
+                let si = c.profile_sweep % PROFILE_CACHE_SLOTS
+                c.profile_sweep = (si + 1u64) % PROFILE_CACHE_SLOTS
+                if c.profiles[si].tick != 0u64 {
+                    let b = c.profiles[si].bytes
+                    c.profile_bytes = if b > c.profile_bytes { 0u64 } else { c.profile_bytes - b }
+                    c.profiles[si] = ProfileCacheEntry.empty()
+                }
+                scanned += 1u64
+            }
+            if c.profile_bytes + sz <= PROFILE_CACHE_MAX_BYTES {
+                let base = (m.hash & (PROFILE_CACHE_SETS - 1u64)) * SHAPE_CACHE_WAYS
+                let vic = base
+                let oldest = c.profiles[base].tick
+                for w in 0u64..SHAPE_CACHE_WAYS {
+                    let idx = base + w
+                    if c.profiles[idx].tick == 0u64 {
+                        vic = idx
+                        break
+                    }
+                    if c.profiles[idx].tick < oldest {
+                        oldest = c.profiles[idx].tick
+                        vic = idx
+                    }
+                }
+                if c.profiles[vic].tick != 0u64 {
+                    let ob = c.profiles[vic].bytes
+                    c.profile_bytes = if ob > c.profile_bytes { 0u64 } else { c.profile_bytes - ob }
+                }
+                let desc_copy: Vec<u8> = Vec.with_capacity(desc_buf.len())
+                for i in 0u64..desc_buf.len() { desc_copy.push(desc_buf[i]) }
+                let runs_copy: Vec<zrowui_text_engine.RichRun> = Vec.with_capacity(key_opts.runs.len())
+                for i in 0u64..key_opts.runs.len() { runs_copy.push(key_opts.runs[i]) }
+                let pv: Vec<zrowui_text_engine.TextProfile> = Vec.with_capacity(1u64)
+                pv.push(p.clone_profile())
+                c.profiles[vic] = ProfileCacheEntry {
+                    tick: c.next_profile_tick(),
+                    hash: m.hash,
+                    meta: m,
+                    wraps: wraps,
+                    desc: move desc_copy,
+                    runs: move runs_copy,
+                    text: s.clone(),
+                    natural: nat,
+                    narrow: nar,
+                    bytes: sz,
+                    profile: move pv,
+                }
+                c.profile_bytes += sz
+            }
+        }
+    }
+    c.scratch_desc = move desc_buf
+    (move p, nat, nar)
+}

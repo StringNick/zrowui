@@ -1,0 +1,285 @@
+namespace zrowui_inspect
+
+// Screenshot crop/downsample, PNG encoding (via `zrowui_image.png_codec`), and waiting-shot queue
+// (`inspect_shot.zig`).
+
+pub const SHOT_WAIT_MAX_MS: u32 = zrowui_abi.INSPECT_INSPECT_TIMEOUT_MAX_MS
+pub const SHOT_MAX_PNG_BYTES: u64 = zrowui_abi.INSPECT_INSPECT_MAX_SCREENSHOT.to_u64()
+pub const SHOT_MAX_REPLY_BYTES: u64 = zrowui_abi.INSPECT_INSPECT_MAX_SCREENSHOT_REPLY.to_u64()
+pub const SHOT_FLAG_META: u32 = 1u32
+pub const SHOT_FLAG_FRAME: u32 = zrowui_abi.INSPECT_INSPECT_SCREENSHOT_FLAG_FRAME
+pub const SHOT_FLAG_REGION: u32 = zrowui_abi.INSPECT_INSPECT_SCREENSHOT_FLAG_REGION
+pub const SHOT_FLAG_OPAQUE_VIBRANCY: u32 = zrowui_abi.INSPECT_INSPECT_SCREENSHOT_FLAG_OPAQUE_VIBRANCY
+
+@derive(Eq, Show)
+pub enum ShotError {
+    InvalidRegion,
+    RegionOutOfBounds(str),
+    ScaleTooLarge(str),
+    EncodeFailed,
+    Limit,
+    BadReply,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShotRegion {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+@derive(Copy)
+pub struct ShotRequest {
+    pub id: u64
+    pub flags_a: u32
+    pub want_frame_lo: u32
+    pub want_frame_hi: u32
+    pub want_scale_milli: u32
+    pub has_region: bool
+    pub crop_region: ShotRegion
+    pub window: zrowui_core_wire.Handle
+}
+
+pub fn ShotRequest.wants_meta(r: ShotRequest) -> bool {
+    (r.flags_a & SHOT_FLAG_META) != 0u32
+}
+
+pub fn ShotRequest.requires_frame(r: ShotRequest) -> bool {
+    (r.flags_a & SHOT_FLAG_FRAME) != 0u32
+}
+
+pub fn ShotRequest.wanted_frame(r: ShotRequest) -> u64 {
+    r.want_frame_lo.to_u64() | (r.want_frame_hi.to_u64() << 32u64)
+}
+
+pub fn ShotRequest.opaque_vibrancy(r: ShotRequest) -> bool {
+    (r.flags_a & SHOT_FLAG_OPAQUE_VIBRANCY) != 0u32
+}
+
+pub struct WaitingShot {
+    pub req: ShotRequest
+    pub done: u64
+    pub since: u64
+    pub deadline_ns: u64
+}
+
+pub struct ReframedShot {
+    pub rgba: Vec<u8>
+    pub w: u32
+    pub h: u32
+    pub out_milli: u32
+    pub x: f32
+    pub y: f32
+    pub region_w: f32
+    pub region_h: f32
+}
+
+/// Decodes optional 16-byte LE `(x, y, width, height)` region payload.
+pub fn read_shot_region(flags_a: u32, payload: [u8]) -> Option<ShotRegion> fails { ShotError } {
+    if (flags_a & SHOT_FLAG_REGION) == 0u32 {
+        if !payload.is_empty() { fail .InvalidRegion }
+        return .None
+    }
+    if payload.len() != 16u64 { fail .InvalidRegion }
+    let x = std.f32.from_bits(std.bytes.load_u32_le(payload, 0u64))
+    let y = std.f32.from_bits(std.bytes.load_u32_le(payload, 4u64))
+    let rw = std.f32.from_bits(std.bytes.load_u32_le(payload, 8u64))
+    let rh = std.f32.from_bits(std.bytes.load_u32_le(payload, 12u64))
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(rw) || !std.f32.is_finite(rh) {
+        fail .InvalidRegion
+    }
+    if x < 0.0f32 || y < 0.0f32 || !(rw > 0.0f32) || !(rh > 0.0f32) {
+        fail .InvalidRegion
+    }
+    .Some(ShotRegion { x: x, y: y, w: rw, h: rh })
+}
+
+fn checked_rgba_bytes(w: u32, h: u32) -> Option<u64> {
+    if w == 0u32 || h == 0u32 { return .None }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    if wu > std.u64.MAX / hu { return .None }
+    let px = wu * hu
+    if px > std.u64.MAX / 4u64 { return .None }
+    .Some(px * 4u64)
+}
+
+/// Crops `pixels` (`pw` x `ph` at `scale_milli`) to `region` (in points) and optionally
+/// box-averages down to `want_milli` pixels per point (never upscales).
+pub fn reframe_shot(
+    pixels: [u8],
+    pw: u32,
+    ph: u32,
+    scale_milli: u32,
+    crop_region: Option<ShotRegion>,
+    want_milli: u32,
+) -> ReframedShot fails { ShotError } {
+    let .Some(need_bytes) = checked_rgba_bytes(pw, ph) else {
+        fail .RegionOutOfBounds("the screenshot dimensions overflow or are empty")
+    }
+    if pixels.len() < need_bytes {
+        fail .RegionOutOfBounds("the screenshot pixel buffer is smaller than width * height * 4")
+    }
+    let eff_scale = if scale_milli == 0u32 { 1000u32 } else { scale_milli }
+    let k = eff_scale.to_f64() / 1000.0f64
+    let cx: u32 = 0u32
+    let cy: u32 = 0u32
+    let cw: u32 = pw
+    let ch: u32 = ph
+    if crop_region is .Some(r) {
+        if !std.f32.is_finite(r.x) || !std.f32.is_finite(r.y) || !std.f32.is_finite(r.w) || !std.f32.is_finite(r.h) {
+            fail .InvalidRegion
+        }
+        if r.x < 0.0f32 || r.y < 0.0f32 || !(r.w > 0.0f32) || !(r.h > 0.0f32) {
+            fail .InvalidRegion
+        }
+        let x0 = std.f64.floor(r.x.to_f64() * k)
+        let y0 = std.f64.floor(r.y.to_f64() * k)
+        let x1 = std.f64.ceil((r.x.to_f64() + r.w.to_f64()) * k)
+        let y1 = std.f64.ceil((r.y.to_f64() + r.h.to_f64()) * k)
+        if !(x0 >= 0.0f64 && y0 >= 0.0f64 && x1 <= pw.to_f64() && y1 <= ph.to_f64()) {
+            let max_w = pw.to_f64() / k
+            let max_h = ph.to_f64() / k
+            fail .RegionOutOfBounds("the screenshot region ends past the window ($max_w x $max_h points)")
+        }
+        if !(x1 > x0 && y1 > y0) {
+            fail .InvalidRegion
+        }
+        cx = x0.to_u32()
+        cy = y0.to_u32()
+        cw = (x1 - x0).to_u32()
+        ch = (y1 - y0).to_u32()
+        if cw == 0u32 || ch == 0u32 || cx >= pw || cy >= ph || cw > pw - cx || ch > ph - cy {
+            fail .RegionOutOfBounds("the screenshot region is empty or out of bounds")
+        }
+    }
+    let ow = cw
+    let oh = ch
+    let out_milli = eff_scale
+    if want_milli != 0u32 && want_milli != eff_scale {
+        if want_milli > eff_scale {
+            fail .ScaleTooLarge("the screenshot scale ($want_milli thousandths) is above the capture's ($eff_scale); a screenshot is never enlarged")
+        }
+        out_milli = want_milli
+        let nw = std.f64.round(cw.to_f64() * want_milli.to_f64() / eff_scale.to_f64()).to_u32()
+        let nh = std.f64.round(ch.to_f64() * want_milli.to_f64() / eff_scale.to_f64()).to_u32()
+        ow = if nw > 1u32 { nw } else { 1u32 }
+        oh = if nh > 1u32 { nh } else { 1u32 }
+    }
+    let shown_x = (cx.to_f64() / k).to_f32()
+    let shown_y = (cy.to_f64() / k).to_f32()
+    let shown_w = (cw.to_f64() / k).to_f32()
+    let shown_h = (ch.to_f64() / k).to_f32()
+    if cx == 0u32 && cy == 0u32 && cw == pw && ch == ph && ow == cw && oh == ch {
+        let out: Vec<u8> = Vec.with_capacity<u8>(need_bytes)
+        for i in 0u64..need_bytes { out.push(pixels[i]) }
+        return ReframedShot {
+            rgba: out,
+            w: pw,
+            h: ph,
+            out_milli: out_milli,
+            x: shown_x,
+            y: shown_y,
+            region_w: shown_w,
+            region_h: shown_h,
+        }
+    }
+    let .Some(out_bytes) = checked_rgba_bytes(ow, oh) else {
+        fail .Limit
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(out_bytes)
+    let pw64 = pw.to_u64()
+    let cw64 = cw.to_u64()
+    let ch64 = ch.to_u64()
+    let ow64 = ow.to_u64()
+    let oh64 = oh.to_u64()
+    let cx64 = cx.to_u64()
+    let cy64 = cy.to_u64()
+    let max_sx = cx64 + cw64
+    let max_sy = cy64 + ch64
+    for oy in 0u64..oh64 {
+        let sy0 = cy64 + oy * ch64 / oh64
+        let sy1_raw = cy64 + (oy + 1u64) * ch64 / oh64
+        let sy1_min = if sy1_raw > sy0 + 1u64 { sy1_raw } else { sy0 + 1u64 }
+        let sy1 = if sy1_min < max_sy { sy1_min } else { max_sy }
+        for ox in 0u64..ow64 {
+            let sx0 = cx64 + ox * cw64 / ow64
+            let sx1_raw = cx64 + (ox + 1u64) * cw64 / ow64
+            let sx1_min = if sx1_raw > sx0 + 1u64 { sx1_raw } else { sx0 + 1u64 }
+            let sx1 = if sx1_min < max_sx { sx1_min } else { max_sx }
+            let s0: u64 = 0u64
+            let s1: u64 = 0u64
+            let s2: u64 = 0u64
+            let s3: u64 = 0u64
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let at = (sy * pw64 + sx) * 4u64
+                    s0 += pixels[at].to_u64()
+                    s1 += pixels[at + 1u64].to_u64()
+                    s2 += pixels[at + 2u64].to_u64()
+                    s3 += pixels[at + 3u64].to_u64()
+                }
+            }
+            let n = (sy1 - sy0) * (sx1 - sx0)
+            let half = n / 2u64
+            out.push(((s0 + half) / n).to_u8())
+            out.push(((s1 + half) / n).to_u8())
+            out.push(((s2 + half) / n).to_u8())
+            out.push(((s3 + half) / n).to_u8())
+        }
+    }
+    ReframedShot {
+        rgba: out,
+        w: ow,
+        h: oh,
+        out_milli: out_milli,
+        x: shown_x,
+        y: shown_y,
+        region_w: shown_w,
+        region_h: shown_h,
+    }
+}
+
+/// Encodes a reframed screenshot to raw PNG bytes or the JSON base64 metadata envelope.
+pub fn encode_shot_reply(
+    shot: ReframedShot,
+    meta: bool,
+    frame: u64,
+    current: bool,
+    pending: bool,
+    win: zrowui_core_wire.Handle,
+) -> Vec<u8> fails { ShotError } {
+    let encoded = zrowui_image.png_encode_rgba(shot.w, shot.h, shot.rgba.view_of()) catch {
+        _ => fail .EncodeFailed,
+    }
+    if encoded.len() > SHOT_MAX_PNG_BYTES {
+        fail .Limit
+    }
+    if !meta {
+        return encoded
+    }
+    let w = JsonWriter.new(SHOT_MAX_REPLY_BYTES)
+    w.put("{\"frame\":")
+    w.put_u64(frame)
+    w.put(",\"current\":")
+    w.boolean(current)
+    w.put(",\"pending\":")
+    w.boolean(pending)
+    w.put(",\"window\":")
+    w.handle(win.index, win.generation)
+    w.put(",\"scaleMilli\":")
+    w.put_u32(shot.out_milli)
+    w.put(",\"region\":{\"x\":")
+    w.put_f32(shot.x)
+    w.put(",\"y\":")
+    w.put_f32(shot.y)
+    w.put(",\"width\":")
+    w.put_f32(shot.region_w)
+    w.put(",\"height\":")
+    w.put_f32(shot.region_h)
+    w.put("},\"png\":\"")
+    w.base64(encoded.view_of())
+    w.put("\"}")
+    w.finish_bytes() catch { _ => fail .BadReply }
+}

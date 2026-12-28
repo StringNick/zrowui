@@ -1,0 +1,1238 @@
+namespace zrowui_core_input
+
+// Native pan gesture recogniser (`core/input_pan.zig`, input v49-50).
+// Supports simultaneous pans, activeOffset/failOffset, 20pt edge bands, wheel pan,
+// waitFor, O(depth) single-pass blocksAncestors, swipe cooperation, and <= 1 coalesced move/frame.
+
+@derive(Copy, Eq, Show)
+pub enum PanKeyEndMode {
+    Report,
+    Close,
+    Silent,
+}
+
+@derive(Copy, Eq, Show)
+pub enum WheelPanOutcome {
+    Passed,
+    Moved,
+    Consumed,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PanAdmission {
+    Ineligible,
+    Deferred,
+    Admitted,
+}
+
+pub struct PanSwipeEnd {
+    pub is_wheel: bool
+    pub pos: [f32; 2]
+    pub travel: [f32; 2]
+    pub modifiers: u32
+    pub pointer_velocity: [f64; 2]
+    pub emitted: [u32; 8]
+    pub len: u64
+}
+
+fn has_active_pan_node(st: PanInputState, node: u32) -> bool {
+    for i in 0u64..PAN_MAX_SLOTS {
+        if st.slots[i].active && st.slots[i].node.index == node {
+            return true
+        }
+    }
+    false
+}
+
+fn pan_can_activate_sim(
+    st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    candidate_node: u32,
+    from_wheel: bool,
+) -> bool {
+    for i in 0u64..PAN_MAX_SLOTS {
+        let sl = st.pan.slots[i]
+        if !sl.active || sl.from_wheel != from_wheel {
+            continue
+        }
+        if sl.node.index == candidate_node {
+            return false
+        }
+        let .Some(other) = st.live_index(tree, win, sl.node) else { continue }
+        if !are_simultaneous(tree, candidate_node, other) {
+            return false
+        }
+    }
+    true
+}
+
+fn pan_waiting_on_armed(
+    st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    list: [PanArmSlot],
+    candidate_node: u32,
+) -> bool {
+    for i in 0u64..list.len() {
+        let arm = list[i]
+        if arm.failed {
+            continue
+        }
+        let .Some(target) = st.live_index(tree, win, arm.h) else { continue }
+        if target == candidate_node {
+            continue
+        }
+        if waits_for(tree, candidate_node, target) {
+            return true
+        }
+    }
+    false
+}
+
+fn pan_check_fail(cfg: PanCfg, dx: f32, dy: f32) -> bool {
+    if cfg.has_fail_x && outside_range(dx.to_f64(), cfg.fail_x) { return true }
+    if cfg.has_fail_y && outside_range(dy.to_f64(), cfg.fail_y) { return true }
+    false
+}
+
+fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+fn pan_check_activate(cfg: PanCfg, dx: f32, dy: f32, dominant: u8) -> Option<u8> {
+    let has_offset = cfg.has_active_x || cfg.has_active_y
+    if has_offset {
+        let tx = if cfg.has_active_x { outside_range(dx.to_f64(), cfg.active_x) } else { false }
+        let ty = if cfg.has_active_y { outside_range(dy.to_f64(), cfg.active_y) } else { false }
+        if !tx && !ty {
+            return .None
+        }
+        if cfg.axes == 3u8 && cfg.lock_first {
+            if tx && !ty { return .Some(1u8) }
+            if ty && !tx { return .Some(2u8) }
+            return .Some(1u8 << dominant)
+        }
+        return .Some(cfg.axes)
+    }
+    let both = cfg.axes == 3u8
+    let travel = if both {
+        std.f64.sqrt((dx * dx + dy * dy).to_f64()).to_f32()
+    } else if dominant == 0u8 {
+        abs_f32(dx)
+    } else {
+        abs_f32(dy)
+    }
+    if !both && !cfg.handles(dominant) {
+        return .None
+    }
+    if travel <= cfg.claim {
+        return .None
+    }
+    if both && cfg.lock_first { .Some(1u8 << dominant) } else { .Some(cfg.axes) }
+}
+
+fn build_pan_payload(sl: PanSlot, phase: u32, snap: i32, travel: [f32; 2], vel: [f64; 2], ts: u64) -> zrowui_core_wire.InputPan {
+    zrowui_core_wire.InputPan {
+        target_index: sl.node.index,
+        target_generation: sl.node.generation,
+        phase: phase,
+        snap_index: snap,
+        value_x: sl.shown[0].to_f32(),
+        value_y: sl.shown[1].to_f32(),
+        velocity_x: vel[0].to_f32(),
+        velocity_y: vel[1].to_f32(),
+        translation_x: travel[0],
+        translation_y: travel[1],
+        timestamp_lo: (ts & 0xFFFF_FFFFu64).to_u32(),
+        timestamp_hi: (ts >> 32u64).to_u32(),
+    }
+}
+
+/// Arms pan nodes along the hit chain in single-pass O(depth), stopping at `blocksAncestors`.
+pub fn pan_arm(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    deepest: Option<u32>,
+    raw: RawInput,
+) {
+    if st.pan.phase is .Keys {
+        pan_retire_key(mut st, tree, win, raw.timestamp_ns, .Report)
+    }
+    if st.pan.any_active_pointer() {
+        return
+    }
+    st.pan.phase = .Idle
+    st.pan.narmed = 0u64
+    if !st.has_motion_graph {
+        return
+    }
+    let .Some(c0) = deepest else { return }
+    let scope = top_modal(tree, win, root)
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = c0
+    let steps: u32 = 0u32
+    while c != none && steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+        if scope is .Some(m) {
+            if !in_scope(tree, root, m, c) {
+                break
+            }
+        }
+        if pan_config_of(tree, c) is .Some(cfg) {
+            if edge_satisfied(tree, win, root, c, cfg.edge, raw.x, raw.y) && st.pan.narmed < PAN_MAX_ARMED {
+                st.pan.armed[st.pan.narmed] = PanArmSlot { h: handle_of(tree, c), failed: false, wheel_retry: false }
+                st.pan.narmed += 1u64
+            }
+        }
+        if node_blocks_ancestors(tree, c) {
+            break
+        }
+        if c == root.index {
+            break
+        }
+        c = tree.nodes[c.to_u64()].parent
+        steps += 1u32
+    }
+    if st.pan.narmed == 0u64 {
+        return
+    }
+    st.pan.phase = .Armed
+    st.pan.press = [raw.x, raw.y]
+}
+
+fn current_slot_config(
+    st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    sl: PanSlot,
+) -> Option<PanCfg> {
+    let .Some(node) = st.live_index(tree, win, sl.node) else { return .None }
+    if sl.from_wheel {
+        if top_modal(tree, win, root) is .Some(modal) {
+            if !in_scope(tree, root, modal, node) {
+                return .None
+            }
+        }
+    }
+    let .Some(cfg) = pan_config_of(tree, node) else { return .None }
+    if (cfg.axes & sl.axes) != sl.axes {
+        return .None
+    }
+    for k in 0u64..2u64 {
+        if (sl.axes & (1u8 << k.to_u8())) != 0u8 {
+            if cfg.value_handle(k) != sl.cfg.value_handle(k) {
+                return .None
+            }
+        }
+    }
+    .Some(cfg)
+}
+
+fn pan_find_free_slot(st: PanInputState) -> Option<u64> {
+    for i in 0u64..PAN_MAX_SLOTS {
+        if !st.slots[i].active {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn pan_take_slot(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    i: u32,
+    cfg: PanCfg,
+    axes: u8,
+    x: f32,
+    y: f32,
+    origin: [f32; 2],
+    ts: u64,
+    from_wheel: bool,
+) -> PanAdmission {
+    if !st.has_motion_graph || !pan_sources_available(st.motion, cfg, axes, 0u8) {
+        return .Ineligible
+    }
+    let .Some(slot_idx) = pan_find_free_slot(st.pan) else { return .Ineligible }
+    let cand = PanSlot.empty()
+    cand.active = true
+    cand.from_wheel = from_wheel
+    cand.node = handle_of(tree, i)
+    cand.cfg = cfg
+    cand.axes = axes
+    cand.last_pos = [x, y]
+    let dx = x - origin[0]
+    let dy = y - origin[1]
+    let len = std.f64.sqrt((dx * dx + dy * dy).to_f64()).to_f32()
+    cand.claim_at = origin
+    if !from_wheel && len > 0.0f32 && !cfg.has_active_x && !cfg.has_active_y {
+        let c = std.f32.min(cfg.claim, len)
+        cand.claim_at = [origin[0] + dx / len * c, origin[1] + dy / len * c]
+    }
+    if rect_of(tree, win, i) is .Some(rr) {
+        cand.dim = [rr.w.to_f64(), rr.h.to_f64()]
+    }
+    for k in 0u64..2u64 {
+        let sh = pan_shown_of(st.motion, cfg.value_handle(k)) ?? 0.0f64
+        cand.start[k] = sh
+        cand.shown[k] = sh
+    }
+    cand.add_sample(ts, x, y)
+    let ev = build_pan_payload(cand, zrowui_abi.INPUT_PAN_PHASE_START, -1i32, [x - cand.claim_at[0], y - cand.claim_at[1]], [0.0f64, 0.0f64], ts)
+    let bytes = encode_pan_buf(ev)
+    if from_wheel {
+        let .Some(seq) = emit_gesture_start(mut st, EVT_PAN, bytes[0u64..48u64]) else { return .Deferred }
+        cand.has_wheel_start_seq = true
+        cand.wheel_start_seq = seq
+    }
+    st.pan.slots[slot_idx] = cand
+    pan_hold(mut st.motion, cfg, axes, true)
+    if !from_wheel {
+        let _ = emit_critical_accepted(mut st, EVT_PAN, bytes[0u64..48u64])
+    }
+    .Admitted
+}
+
+fn pan_take_first(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    i: u32,
+    cfg: PanCfg,
+    axes: u8,
+    raw: RawInput,
+) -> bool {
+    if !st.has_motion_graph || !pan_sources_available(st.motion, cfg, axes, 0u8) {
+        return false
+    }
+    if pan_find_free_slot(st.pan).is_none() {
+        return false
+    }
+    let ts = st.ts_of(raw.timestamp_ns)
+    cancel_text_press(mut st)
+    let cancel = raw
+    cancel.timestamp_ns = ts
+    displace_capture(mut st, mut tree, win, root, cancel, true)
+    if st.stopped || !(st.pan.phase is .Armed) || (st.held & 1u32) == 0u32 {
+        return false
+    }
+    st.pan.phase = .Claimed
+    pan_take_slot(mut st, tree, win, root, i, cfg, axes, raw.x, raw.y, st.pan.press, ts, false) is .Admitted
+}
+
+fn pan_claim(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    raw: RawInput,
+) -> bool {
+    let dx = raw.x - st.pan.press[0]
+    let dy = raw.y - st.pan.press[1]
+    let dominant: u8 = if abs_f32(dx) >= abs_f32(dy) { 0u8 } else { 1u8 }
+    for idx in 0u64..st.pan.narmed {
+        if st.pan.armed[idx].failed { continue }
+        let .Some(i) = st.live_index(tree, win, st.pan.armed[idx].h) else {
+            st.pan.armed[idx].failed = true
+            continue
+        }
+        let .Some(cfg) = pan_config_of(tree, i) else {
+            st.pan.armed[idx].failed = true
+            continue
+        }
+        if pan_check_fail(cfg, dx, dy) {
+            st.pan.armed[idx].failed = true
+        }
+    }
+    let cap_node = st.live_index(tree, win, st.capture)
+    if responder_denies_termination(tree, win, root, cap_node, cap_node, st.pan.press[0], st.pan.press[1], raw.x, raw.y, true) {
+        return false
+    }
+    let claimed_any = false
+    for idx in 0u64..st.pan.narmed {
+        if st.pan.armed[idx].failed { continue }
+        let .Some(i) = st.live_index(tree, win, st.pan.armed[idx].h) else { continue }
+        let .Some(cfg) = pan_config_of(tree, i) else { continue }
+        let .Some(axes) = pan_check_activate(cfg, dx, dy, dominant) else { continue }
+        if pan_waiting_on_armed(st, tree, win, st.pan.armed[0u64..st.pan.narmed], i) { continue }
+        if !claimed_any {
+            claimed_any = pan_take_first(mut st, mut tree, win, root, i, cfg, axes, raw)
+        } else if pan_can_activate_sim(st, tree, win, i, false) {
+            let _ = pan_take_slot(mut st, tree, win, root, i, cfg, axes, raw.x, raw.y, st.pan.press, st.ts_of(raw.timestamp_ns), false)
+        }
+    }
+    if claimed_any {
+        let kept: u64 = 0u64
+        for idx in 0u64..st.pan.narmed {
+            let arm = st.pan.armed[idx]
+            if arm.failed { continue }
+            let .Some(i) = st.live_index(tree, win, arm.h) else { continue }
+            if !has_active_pan_node(st.pan, i) && pan_can_activate_sim(st, tree, win, i, false) {
+                st.pan.armed[kept] = arm
+                kept += 1u64
+            }
+        }
+        st.pan.narmed = kept
+    }
+    claimed_any
+}
+
+fn pan_claim_more(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    raw: RawInput,
+) -> bool {
+    let dx = raw.x - st.pan.press[0]
+    let dy = raw.y - st.pan.press[1]
+    let dominant: u8 = if abs_f32(dx) >= abs_f32(dy) { 0u8 } else { 1u8 }
+    let kept: u64 = 0u64
+    let added = false
+    for idx in 0u64..st.pan.narmed {
+        let arm = st.pan.armed[idx]
+        if arm.failed { continue }
+        let .Some(i) = st.live_index(tree, win, arm.h) else { continue }
+        if has_active_pan_node(st.pan, i) { continue }
+        let .Some(cfg) = pan_config_of(tree, i) else { continue }
+        if pan_check_fail(cfg, dx, dy) {
+            st.pan.armed[idx].failed = true
+            continue
+        }
+        if pan_can_activate_sim(st, tree, win, i, false) {
+            if pan_check_activate(cfg, dx, dy, dominant) is .Some(axes) {
+                if !pan_waiting_on_armed(st, tree, win, st.pan.armed[0u64..st.pan.narmed], i) {
+                    if pan_take_slot(mut st, tree, win, root, i, cfg, axes, raw.x, raw.y, st.pan.press, st.ts_of(raw.timestamp_ns), false) is .Admitted {
+                        added = true
+                        continue
+                    }
+                }
+            }
+            st.pan.armed[kept] = arm
+            kept += 1u64
+        }
+    }
+    st.pan.narmed = kept
+    added
+}
+
+fn pan_end_slot(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    slot_idx: u64,
+    ts: u64,
+    release: bool,
+    closing: bool,
+    has_lift: bool,
+    mut lift: PanSwipeEnd,
+) {
+    let ended = st.pan.slots[slot_idx]
+    st.pan.slots[slot_idx] = PanSlot.empty()
+    let current: Option<PanCfg> = if release { current_slot_config(st, tree, win, root, ended) } else { .None }
+    let cfg = match current { .Some(c) => c, .None => ended.cfg }
+    let vel = ended.velocity()
+    if ended.nsamples > 0u64 && ts > ended.samples[ended.nsamples - 1u64].t + PAN_VELOCITY_WINDOW_NS {
+        vel = [0.0f64, 0.0f64]
+    }
+    let travel: [f32; 2] = [ended.last_pos[0] - ended.claim_at[0], ended.last_pos[1] - ended.claim_at[1]]
+    let snap: Option<u64> = .None
+    if st.has_motion_graph {
+        for k in 0u64..2u64 {
+            if pan_shown_of(st.motion, ended.cfg.value_handle(k)) is .Some(v) {
+                ended.shown[k] = v
+            }
+        }
+        if current.is_some() {
+            snap = pan_release_all(mut st.motion, cfg, ended.axes, ended.shown, vel, st.reduced_motion)
+        } else {
+            pan_hold(mut st.motion, ended.cfg, ended.axes, false)
+        }
+    }
+    if ended.has_pending_move && cfg.notify_move && !closing {
+        let pm_bytes = encode_pan_buf(ended.pending_move)
+        let _ = emit_critical_accepted(mut st, EVT_PAN, pm_bytes[0u64..48u64])
+    }
+    let snap_i = match snap { .Some(s) => s.to_i32(), .None => -1i32 }
+    let ev = build_pan_payload(ended, zrowui_abi.INPUT_PAN_PHASE_END, snap_i, travel, vel, ts)
+    let bytes = encode_pan_buf(ev)
+    if ended.from_wheel {
+        if ended.has_wheel_start_seq {
+            emit_gesture_end(mut st, ended.wheel_start_seq, EVT_PAN, bytes[0u64..48u64], closing)
+        }
+    } else {
+        let _ = emit_with_echo(mut st, EVT_PAN, bytes[0u64..48u64], .None, closing)
+    }
+    if current.is_some() && has_lift {
+        let swipe_vel = if !lift.is_wheel { lift.pointer_velocity } else { vel }
+        swipe_check_pan_end(mut st, tree, win, root, ended.node.index, swipe_vel, ts, mut lift)
+    }
+}
+
+pub fn pan_move(
+    mut st: InputState,
+    mut tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    raw: RawInput,
+) -> bool {
+    if st.pan.phase is .Armed {
+        let _ = pan_claim(mut st, mut tree, win, root, raw)
+    } else if (st.pan.phase is .Claimed) && st.pan.narmed > 0u64 {
+        let _ = pan_claim_more(mut st, tree, win, root, raw)
+    }
+    if !st.pan.any_active_pointer() {
+        return false
+    }
+    if !st.has_motion_graph {
+        return true
+    }
+    let ts = st.ts_of(raw.timestamp_ns)
+    let no_lift = PanSwipeEnd {
+        is_wheel: false,
+        pos: [0.0f32, 0.0f32],
+        travel: [0.0f32, 0.0f32],
+        modifiers: 0u32,
+        pointer_velocity: [0.0f64, 0.0f64],
+        emitted: [0u32; 8],
+        len: 0u64,
+    }
+    for i in 0u64..PAN_MAX_SLOTS {
+        if !st.pan.slots[i].active || st.pan.slots[i].from_wheel {
+            continue
+        }
+        let .Some(cfg) = current_slot_config(st, tree, win, root, st.pan.slots[i]) else {
+            pan_end_slot(mut st, tree, win, root, i, ts, false, false, false, mut no_lift)
+            continue
+        }
+        let sl = st.pan.slots[i]
+        sl.cfg = cfg
+        sl.last_pos = [raw.x, raw.y]
+        sl.add_sample(ts, raw.x, raw.y)
+        let vel = sl.velocity()
+        for k in 0u64..2u64 {
+            if (sl.axes & (1u8 << k.to_u8())) == 0u8 { continue }
+            let p = if k == 0u64 { raw.x.to_f64() } else { raw.y.to_f64() }
+            let target = sl.start[k] + (p - sl.claim_at[k].to_f64())
+            let b = cfg.bounds_of(k)
+            let shown = pan_rubber_band(target, b[0].to_f64(), b[1].to_f64(), cfg.rubber.to_f64(), sl.dim[k])
+            sl.shown[k] = shown
+            pan_write(mut st.motion, cfg, k, shown, vel[k])
+        }
+        if cfg.notify_move {
+            let travel: [f32; 2] = [raw.x - sl.claim_at[0], raw.y - sl.claim_at[1]]
+            sl.has_pending_move = true
+            sl.pending_move = build_pan_payload(sl, zrowui_abi.INPUT_PAN_PHASE_MOVE, -1i32, travel, vel, ts)
+        } else {
+            sl.has_pending_move = false
+        }
+        st.pan.slots[i] = sl
+    }
+    if !st.pan.any_active_pointer() {
+        st.pan.phase = .Idle
+    }
+    st.bars_changed = true
+    true
+}
+
+pub fn pan_up(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    raw: RawInput,
+) -> bool {
+    match st.pan.phase {
+        .Armed => {
+            st.pan.phase = .Idle
+            st.pan.narmed = 0u64
+            false
+        },
+        .Claimed => {
+            if !st.pan.any_active_pointer() {
+                st.pan.phase = .Idle
+                st.pan.narmed = 0u64
+                return false
+            }
+            let ts = st.ts_of(raw.timestamp_ns)
+            let pvel = st.swipe.pointer_lift_velocity(ts, raw.x, raw.y)
+            let lift = PanSwipeEnd {
+                is_wheel: false,
+                pos: [raw.x, raw.y],
+                travel: [raw.x - st.pan.press[0], raw.y - st.pan.press[1]],
+                modifiers: raw.modifiers,
+                pointer_velocity: pvel,
+                emitted: [0u32; 8],
+                len: 0u64,
+            }
+            pan_end(mut st, tree, win, root, ts, true, mut lift)
+            true
+        },
+        _ => false,
+    }
+}
+
+fn pan_end(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    ts: u64,
+    has_lift: bool,
+    mut lift: PanSwipeEnd,
+) {
+    if st.pan.phase is .Keys {
+        pan_retire_key(mut st, tree, win, ts, .Report)
+        return
+    }
+    if !(st.pan.phase is .Claimed) {
+        return
+    }
+    st.pan.phase = .Idle
+    st.pan.narmed = 0u64
+    for i in 0u64..PAN_MAX_SLOTS {
+        if st.pan.slots[i].active && !st.pan.slots[i].from_wheel {
+            pan_end_slot(mut st, tree, win, root, i, ts, true, false, has_lift, mut lift)
+        }
+    }
+    st.bars_changed = true
+}
+
+pub fn pan_abort(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    raw: RawInput,
+) {
+    if st.pan.phase is .Armed {
+        st.pan.phase = .Idle
+        st.pan.narmed = 0u64
+    }
+    if (st.pan.phase is .Claimed) || (st.pan.phase is .Keys) {
+        let no_lift = PanSwipeEnd {
+            is_wheel: false, pos: [0.0f32, 0.0f32], travel: [0.0f32, 0.0f32],
+            modifiers: 0u32, pointer_velocity: [0.0f64, 0.0f64], emitted: [0u32; 8], len: 0u64,
+        }
+        pan_end(mut st, tree, win, root, st.ts_of(raw.timestamp_ns), false, mut no_lift)
+    }
+    if st.pan.wheel_claimed || st.pan.nwheel_armed > 0u64 {
+        let no_lift = PanSwipeEnd {
+            is_wheel: true, pos: [0.0f32, 0.0f32], travel: [0.0f32, 0.0f32],
+            modifiers: 0u32, pointer_velocity: [0.0f64, 0.0f64], emitted: [0u32; 8], len: 0u64,
+        }
+        pan_wheel_end(mut st, tree, win, root, st.now_ns, false, false, mut no_lift)
+    }
+    st.pan.wheel_owner = .None_
+    st.pan.wheel_consuming_momentum = false
+}
+
+pub fn pan_cancel_pointer(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    raw: RawInput,
+    modal: Option<u32>,
+) -> bool {
+    if !(st.pan.phase is .Armed) && !(st.pan.phase is .Claimed) {
+        return false
+    }
+    let kept: u64 = 0u64
+    if modal is .Some(m) {
+        for idx in 0u64..st.pan.narmed {
+            let arm = st.pan.armed[idx]
+            if !handle_in_modal(st, tree, win, root, m, arm.h) {
+                continue
+            }
+            st.pan.armed[kept] = arm
+            kept += 1u64
+        }
+    }
+    st.pan.narmed = kept
+    let ended = false
+    let no_lift = PanSwipeEnd {
+        is_wheel: false, pos: [0.0f32, 0.0f32], travel: [0.0f32, 0.0f32],
+        modifiers: 0u32, pointer_velocity: [0.0f64, 0.0f64], emitted: [0u32; 8], len: 0u64,
+    }
+    let ts = st.ts_of(raw.timestamp_ns)
+    for i in 0u64..PAN_MAX_SLOTS {
+        let sl = st.pan.slots[i]
+        if !sl.active || sl.from_wheel { continue }
+        if modal is .Some(m) {
+            if handle_in_modal(st, tree, win, root, m, sl.node) { continue }
+        }
+        pan_end_slot(mut st, tree, win, root, i, ts, false, false, false, mut no_lift)
+        ended = true
+    }
+    if ended {
+        st.bars_changed = true
+    }
+    let lost = ended && !st.pan.any_active_pointer()
+    if lost || ((st.pan.phase is .Armed) && kept == 0u64) {
+        st.pan.phase = .Idle
+        st.pan.narmed = 0u64
+    }
+    lost
+}
+
+pub fn pan_retire(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    ts: u64,
+    closing: bool,
+) {
+    let mode: PanKeyEndMode = if closing { .Close } else { .Report }
+    pan_retire_key(mut st, tree, win, ts, mode)
+    if !(st.pan.phase is .Keys) {
+        st.pan.phase = .Idle
+    }
+    st.pan.narmed = 0u64
+    if closing {
+        st.pan.wheel_claimed = false
+        st.pan.nwheel_armed = 0u64
+        st.pan.wheel_consuming_momentum = false
+        st.pan.wheel_owner = .None_
+    }
+    let no_lift = PanSwipeEnd {
+        is_wheel: false, pos: [0.0f32, 0.0f32], travel: [0.0f32, 0.0f32],
+        modifiers: 0u32, pointer_velocity: [0.0f64, 0.0f64], emitted: [0u32; 8], len: 0u64,
+    }
+    for i in 0u64..PAN_MAX_SLOTS {
+        if !st.pan.slots[i].active || (st.pan.slots[i].from_wheel && !closing) {
+            continue
+        }
+        pan_end_slot(mut st, tree, win, st.root, i, ts, false, closing, false, mut no_lift)
+        st.bars_changed = true
+    }
+}
+
+fn pan_wheel_admission_deferred(st: PanInputState) -> bool {
+    for i in 0u64..st.nwheel_armed {
+        if st.wheel_armed[i].wheel_retry { return true }
+    }
+    false
+}
+
+fn pan_apply_wheel_move(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    stamp: u64,
+) {
+    if !st.has_motion_graph { return }
+    let wx = st.pan.wheel_pos[0]
+    let wy = st.pan.wheel_pos[1]
+    let no_lift = PanSwipeEnd {
+        is_wheel: true, pos: [0.0f32, 0.0f32], travel: [0.0f32, 0.0f32],
+        modifiers: 0u32, pointer_velocity: [0.0f64, 0.0f64], emitted: [0u32; 8], len: 0u64,
+    }
+    for i in 0u64..PAN_MAX_SLOTS {
+        if !st.pan.slots[i].active || !st.pan.slots[i].from_wheel { continue }
+        let .Some(cfg) = current_slot_config(st, tree, win, root, st.pan.slots[i]) else {
+            pan_end_slot(mut st, tree, win, root, i, stamp, false, false, false, mut no_lift)
+            continue
+        }
+        let sl = st.pan.slots[i]
+        sl.cfg = cfg
+        sl.last_pos = [wx, wy]
+        sl.add_sample(stamp, wx, wy)
+        let vel = sl.velocity()
+        for k in 0u64..2u64 {
+            if (sl.axes & (1u8 << k.to_u8())) == 0u8 { continue }
+            let p = if k == 0u64 { wx.to_f64() } else { wy.to_f64() }
+            let target = sl.start[k] + (p - sl.claim_at[k].to_f64())
+            let b = cfg.bounds_of(k)
+            let shown = pan_rubber_band(target, b[0].to_f64(), b[1].to_f64(), cfg.rubber.to_f64(), sl.dim[k])
+            sl.shown[k] = shown
+            pan_write(mut st.motion, cfg, k, shown, vel[k])
+        }
+        if cfg.notify_move && sl.has_wheel_start_seq {
+            sl.has_pending_move = true
+            sl.pending_move = build_pan_payload(sl, zrowui_abi.INPUT_PAN_PHASE_MOVE, -1i32, [wx - sl.claim_at[0], wy - sl.claim_at[1]], vel, stamp)
+        } else {
+            sl.has_pending_move = false
+        }
+        st.pan.slots[i] = sl
+    }
+    st.bars_changed = true
+}
+
+fn pan_wheel_end(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    stamp: u64,
+    release: bool,
+    has_lift: bool,
+    mut lift: PanSwipeEnd,
+) {
+    for i in 0u64..PAN_MAX_SLOTS {
+        if st.pan.slots[i].active && st.pan.slots[i].from_wheel {
+            pan_end_slot(mut st, tree, win, root, i, stamp, release, false, has_lift, mut lift)
+        }
+    }
+    swipe_wheel_end(mut st)
+    st.pan.wheel_claimed = false
+    st.pan.nwheel_armed = 0u64
+    st.bars_changed = true
+}
+
+pub fn pan_finish_wheel_owner(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    owner: WheelOwner,
+    ts: u64,
+    release: bool,
+) {
+    if st.pan.wheel_owner != owner {
+        return
+    }
+    st.pan.wheel_owner = .None_
+    st.pan.wheel_consuming_momentum = false
+    let no_lift = PanSwipeEnd {
+        is_wheel: true, pos: [0.0f32, 0.0f32], travel: [0.0f32, 0.0f32],
+        modifiers: 0u32, pointer_velocity: [0.0f64, 0.0f64], emitted: [0u32; 8], len: 0u64,
+    }
+    pan_wheel_end(mut st, tree, win, root, ts, release, false, mut no_lift)
+}
+
+pub fn pan_wheel_route(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    owner: WheelOwner,
+    deepest: Option<u32>,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    mods: u32,
+    phase: u32,
+    momentum: u32,
+    ts: u64,
+) -> WheelPanOutcome {
+    if owner is .None_ {
+        return .Passed
+    }
+    if phase == 2u32 && momentum == 0u32 {
+        if !(st.pan.wheel_owner is .None_) {
+            let old = st.pan.wheel_owner
+            pan_finish_wheel_owner(mut st, tree, win, root, old, ts, false)
+        }
+        st.pan.wheel_owner = owner
+        swipe_wheel_begin(mut st, tree, win, root, deepest, x, y)
+    } else if st.pan.wheel_owner != owner {
+        return .Passed
+    }
+    if momentum != 0u32 {
+        if st.pan.wheel_consuming_momentum {
+            if momentum == 5u32 || momentum == 6u32 {
+                st.pan.wheel_consuming_momentum = false
+            }
+            return .Consumed
+        }
+        return .Passed
+    }
+    st.pan.wheel_consuming_momentum = false
+    let tdx = -dx
+    let tdy = -dy
+    let stamp = st.ts_of(ts)
+    if phase == 1u32 {
+        return .Passed
+    }
+    if phase == 2u32 {
+        st.pan.nwheel_armed = 0u64
+        st.pan.wheel_pos = [0.0f32, 0.0f32]
+        st.pan.wheel_travel = [0.0f32, 0.0f32]
+        st.pan.wheel_claimed = false
+        if st.has_motion_graph {
+            if deepest is .Some(c0) {
+                let scope = top_modal(tree, win, root)
+                let none = zrowui_core_wire.NONE_INDEX
+                let c = c0
+                let steps: u32 = 0u32
+                while c != none && steps <= zrowui_core_tree.MAX_LAYOUT_DEPTH {
+                    if scope is .Some(m) {
+                        if !in_scope(tree, root, m, c) { break }
+                    }
+                    if pan_config_of(tree, c) is .Some(cfg) {
+                        if cfg.wheel && edge_satisfied(tree, win, root, c, cfg.edge, x, y) && st.pan.nwheel_armed < PAN_MAX_ARMED {
+                            st.pan.wheel_armed[st.pan.nwheel_armed] = PanArmSlot { h: handle_of(tree, c), failed: false, wheel_retry: false }
+                            st.pan.nwheel_armed += 1u64
+                        }
+                    }
+                    if node_blocks_ancestors(tree, c) { break }
+                    if c == root.index { break }
+                    c = tree.nodes[c.to_u64()].parent
+                    steps += 1u32
+                }
+            }
+        }
+        if tdx == 0.0f32 && tdy == 0.0f32 {
+            return .Passed
+        }
+    }
+    if phase == 5u32 || phase == 6u32 {
+        if st.pan.wheel_claimed {
+            if tdx != 0.0f32 || tdy != 0.0f32 {
+                st.pan.wheel_travel[0] += tdx
+                st.pan.wheel_travel[1] += tdy
+                st.pan.wheel_pos[0] += tdx
+                st.pan.wheel_pos[1] += tdy
+                pan_apply_wheel_move(mut st, tree, win, root, stamp)
+            }
+            let lift = PanSwipeEnd {
+                is_wheel: true,
+                pos: [x, y],
+                travel: st.pan.wheel_travel,
+                modifiers: mods,
+                pointer_velocity: [0.0f64, 0.0f64],
+                emitted: [0u32; 8],
+                len: 0u64,
+            }
+            pan_wheel_end(mut st, tree, win, root, stamp, phase == 5u32, phase == 5u32, mut lift)
+            if phase == 5u32 {
+                st.pan.wheel_consuming_momentum = true
+            }
+            return .Consumed
+        }
+        let deferred = pan_wheel_admission_deferred(st.pan)
+        st.pan.nwheel_armed = 0u64
+        if deferred { swipe_wheel_end(mut st) }
+        if phase == 5u32 { st.pan.wheel_consuming_momentum = deferred }
+        return if deferred { .Consumed } else { .Passed }
+    }
+    st.pan.wheel_travel[0] += tdx
+    st.pan.wheel_travel[1] += tdy
+    let total_dx = st.pan.wheel_travel[0]
+    let total_dy = st.pan.wheel_travel[1]
+    let pos: [f32; 2] = [st.pan.wheel_pos[0] + tdx, st.pan.wheel_pos[1] + tdy]
+    let dom: u8 = if abs_f32(total_dx) >= abs_f32(total_dy) { 0u8 } else { 1u8 }
+    if st.pan.nwheel_armed > 0u64 && (!st.pan.wheel_claimed || pan_wheel_admission_deferred(st.pan)) {
+        let scope = top_modal(tree, win, root)
+        for idx in 0u64..st.pan.nwheel_armed {
+            let arm = st.pan.wheel_armed[idx]
+            if arm.failed || (st.pan.wheel_claimed && !arm.wheel_retry) { continue }
+            let .Some(i) = st.live_index(tree, win, arm.h) else {
+                st.pan.wheel_armed[idx].failed = true
+                st.pan.wheel_armed[idx].wheel_retry = false
+                continue
+            }
+            let .Some(cfg) = pan_config_of(tree, i) else {
+                st.pan.wheel_armed[idx].failed = true
+                st.pan.wheel_armed[idx].wheel_retry = false
+                continue
+            }
+            let out_scope = match scope { .Some(m) => !in_scope(tree, root, m, i), .None => false }
+            if !cfg.wheel || out_scope || pan_check_fail(cfg, total_dx, total_dy) {
+                st.pan.wheel_armed[idx].failed = true
+                st.pan.wheel_armed[idx].wheel_retry = false
+            }
+        }
+        let cap_node: Option<u32> = if (st.held & 1u32) != 0u32 { st.live_index(tree, win, st.capture) } else { .None }
+        let denied = match cap_node {
+            .Some(cn) => responder_denies_termination(tree, win, root, .Some(cn), .Some(cn), x, y, x, y, true),
+            .None => false,
+        }
+        if !denied {
+            let retry_only = st.pan.wheel_claimed
+            for idx in 0u64..st.pan.nwheel_armed {
+                let arm = st.pan.wheel_armed[idx]
+                if arm.failed || (retry_only && !arm.wheel_retry) { continue }
+                let .Some(i) = st.live_index(tree, win, arm.h) else { continue }
+                let .Some(cfg) = pan_config_of(tree, i) else { continue }
+                let .Some(axes) = pan_check_activate(cfg, total_dx, total_dy, dom) else { continue }
+                if pan_waiting_on_armed(st, tree, win, st.pan.wheel_armed[0u64..st.pan.nwheel_armed], i) { continue }
+                if st.pan.wheel_claimed && !pan_can_activate_sim(st, tree, win, i, true) {
+                    st.pan.wheel_armed[idx].wheel_retry = false
+                    continue
+                }
+                match pan_take_slot(mut st, tree, win, root, i, cfg, axes, pos[0], pos[1], [0.0f32, 0.0f32], stamp, true) {
+                    .Ineligible => { st.pan.wheel_armed[idx].wheel_retry = false },
+                    .Deferred => { st.pan.wheel_armed[idx].wheel_retry = true },
+                    .Admitted => {
+                        st.pan.wheel_armed[idx].wheel_retry = false
+                        st.pan.wheel_claimed = true
+                    },
+                }
+            }
+        }
+    }
+    if !st.pan.wheel_claimed && !pan_wheel_admission_deferred(st.pan) {
+        st.pan.wheel_pos = [0.0f32, 0.0f32]
+        return .Passed
+    }
+    st.pan.wheel_pos = pos
+    if !st.pan.wheel_claimed {
+        return .Consumed
+    }
+    pan_apply_wheel_move(mut st, tree, win, root, stamp)
+    .Moved
+}
+
+pub fn pan_report(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+) -> bool {
+    if !tree.is_live(st.root) {
+        return false
+    }
+    let owed = false
+    for i in 0u64..PAN_MAX_SLOTS {
+        if !st.pan.slots[i].active || !st.pan.slots[i].has_pending_move {
+            continue
+        }
+        if st.live_index(tree, win, st.pan.slots[i].node).is_none() {
+            st.pan.slots[i].has_pending_move = false
+            continue
+        }
+        if st.stopped || !st.pending.is_empty() {
+            owed = true
+            continue
+        }
+        let bytes = encode_pan_buf(st.pan.slots[i].pending_move)
+        if st.events.emit_critical(EVT_PAN, bytes[0u64..48u64]).is_some() {
+            st.stats.events_emitted += 1u32
+            st.pan.slots[i].has_pending_move = false
+        } else {
+            owed = true
+        }
+    }
+    owed
+}
+
+// ---- Keyboard pan ----
+
+pub fn owns_pan_key(st: InputState, code: u32) -> bool {
+    if (st.pan.phase is .Keys) && st.pan.key == code {
+        return true
+    }
+    for i in 0u64..4u64 {
+        if st.pan.has_retired_key[i] && st.pan.retired_keys[i] == code {
+            return true
+        }
+    }
+    false
+}
+
+pub fn fresh_pan_key(mut st: InputState, code: u32) {
+    for i in 0u64..4u64 {
+        if st.pan.has_retired_key[i] && st.pan.retired_keys[i] == code {
+            st.pan.has_retired_key[i] = false
+        }
+    }
+}
+
+fn pan_key_binding_live(
+    st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    sl: PanSlot,
+) -> bool {
+    if !tree.is_live(st.root) || st.focus != sl.node || st.live_index(tree, win, sl.node).is_none() {
+        return false
+    }
+    let .Some(cfg) = pan_config_of(tree, sl.node.index) else { return false }
+    cfg.keys && (cfg.axes & sl.axes) == sl.axes
+        && cfg.value_handle(0u64) == sl.cfg.value_handle(0u64)
+        && cfg.value_handle(1u64) == sl.cfg.value_handle(1u64)
+}
+
+fn pan_finish_key(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    ts: u64,
+    release: bool,
+    mode: PanKeyEndMode,
+) {
+    if !(st.pan.phase is .Keys) {
+        return
+    }
+    let sl = st.pan.key_slot
+    st.pan.phase = .Idle
+    st.pan.key_node = zrowui_core_wire.Handle.null()
+    st.pan.key_slot = PanSlot.empty()
+    let snap: Option<u64> = .None
+    if st.has_motion_graph {
+        for k in 0u64..2u64 {
+            if pan_shown_of(st.motion, sl.cfg.value_handle(k)) is .Some(v) {
+                sl.shown[k] = v
+            }
+        }
+        if release && pan_key_binding_live(st, tree, win, sl) {
+            snap = pan_release_all(mut st.motion, sl.cfg, sl.axes, sl.shown, [0.0f64, 0.0f64], st.reduced_motion)
+        } else {
+            pan_hold(mut st.motion, sl.cfg, sl.axes, false)
+        }
+    }
+    if !(mode is .Silent) {
+        let snap_i = match snap { .Some(s) => s.to_i32(), .None => -1i32 }
+        let ev = build_pan_payload(sl, zrowui_abi.INPUT_PAN_PHASE_END, snap_i, [0.0f32, 0.0f32], [0.0f64, 0.0f64], ts)
+        let bytes = encode_pan_buf(ev)
+        let _ = emit_with_echo(mut st, EVT_PAN, bytes[0u64..48u64], .None, mode is .Close)
+    }
+    st.bars_changed = true
+}
+
+pub fn pan_retire_key(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    ts: u64,
+    mode: PanKeyEndMode,
+) {
+    if !(st.pan.phase is .Keys) {
+        return
+    }
+    st.pan.has_retired_key[st.pan.key_dir] = true
+    st.pan.retired_keys[st.pan.key_dir] = st.pan.key
+    pan_finish_key(mut st, tree, win, ts, false, mode)
+}
+
+fn pan_step_key(mut st: InputState, mods: u32) {
+    if !st.has_motion_graph { return }
+    let sl = st.pan.key_slot
+    let axis = st.pan.key_dir / 2u64
+    let .Some(now) = pan_shown_of(st.motion, sl.cfg.value_handle(axis)) else { return }
+    let sign = if st.pan.key_dir % 2u64 == 0u64 { -1.0f64 } else { 1.0f64 }
+    let mult = if (mods & zrowui_core_wire.INPUT_MOD_SHIFT) != 0u32 { 4.0f64 } else { 1.0f64 }
+    let step = sl.cfg.key_step.to_f64() * mult
+    let b = sl.cfg.bounds_of(axis)
+    let next = std.num.clamp(now + sign * step, b[0].to_f64(), b[1].to_f64())
+    sl.shown[axis] = next
+    st.pan.key_slot = sl
+    pan_write(mut st.motion, sl.cfg, axis, next, 0.0f64)
+    st.bars_changed = true
+}
+
+pub fn pan_continue_key(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    raw: RawInput,
+) -> bool {
+    if !(raw.kind is .KeyUp) && !((raw.kind is .KeyDown) && raw.repeat) {
+        return false
+    }
+    if !owns_pan_key(st, raw.keycode) {
+        return false
+    }
+    if raw.kind is .KeyUp {
+        fresh_pan_key(mut st, raw.keycode)
+        if (st.pan.phase is .Keys) && st.pan.key == raw.keycode {
+            let mode: PanKeyEndMode = if st.stopped { .Silent } else { .Report }
+            pan_finish_key(mut st, tree, win, st.ts_of(raw.timestamp_ns), !st.stopped, mode)
+        }
+        return true
+    }
+    if !(st.pan.phase is .Keys) || st.pan.key != raw.keycode || st.stopped {
+        return true
+    }
+    if !pan_key_binding_live(st, tree, win, st.pan.key_slot) {
+        pan_retire_key(mut st, tree, win, st.ts_of(raw.timestamp_ns), .Report)
+        return true
+    }
+    let non_shift = zrowui_core_wire.INPUT_MOD_CONTROL | zrowui_core_wire.INPUT_MOD_ALT | zrowui_core_wire.INPUT_MOD_META
+    if (raw.modifiers & non_shift) == 0u32 {
+        pan_step_key(mut st, raw.modifiers)
+    }
+    true
+}
+
+pub fn pan_key(
+    mut st: InputState,
+    tree: zrowui_core_tree.Tree,
+    win: zrowui_core_tree.PublishedWindow,
+    root: zrowui_core_wire.Handle,
+    raw: RawInput,
+) -> bool {
+    if !(raw.kind is .KeyDown) || raw.repeat || st.stopped {
+        return false
+    }
+    let non_shift = zrowui_core_wire.INPUT_MOD_CONTROL | zrowui_core_wire.INPUT_MOD_ALT | zrowui_core_wire.INPUT_MOD_META
+    if (raw.modifiers & non_shift) != 0u32 || (st.pan.phase is .Claimed) {
+        return false
+    }
+    let .Some(f) = st.live_index(tree, win, st.focus) else { return false }
+    let .Some(cfg) = pan_config_of(tree, f) else { return false }
+    if !cfg.keys {
+        return false
+    }
+    let dir: u64 = if key_bytes_eq(raw.key, raw.key_len, "ArrowLeft") {
+        0u64
+    } else if key_bytes_eq(raw.key, raw.key_len, "ArrowRight") {
+        1u64
+    } else if key_bytes_eq(raw.key, raw.key_len, "ArrowUp") {
+        2u64
+    } else if key_bytes_eq(raw.key, raw.key_len, "ArrowDown") {
+        3u64
+    } else {
+        return false
+    }
+    let axis = (dir / 2u64).to_u8()
+    if !cfg.handles(axis) || !st.has_motion_graph {
+        return false
+    }
+    let axis_bit = 1u8 << axis
+    let fh = handle_of(tree, f)
+    if (st.pan.phase is .Keys) && st.pan.key_node == fh && pan_key_binding_live(st, tree, win, st.pan.key_slot) {
+        if !pan_sources_available(st.motion, st.pan.key_slot.cfg, axis_bit, st.pan.key_slot.axes) {
+            return false
+        }
+        if st.pan.key != raw.keycode {
+            st.pan.has_retired_key[st.pan.key_dir] = true
+            st.pan.retired_keys[st.pan.key_dir] = st.pan.key
+        }
+        st.pan.key = raw.keycode
+        st.pan.key_dir = dir
+        if (st.pan.key_slot.axes & axis_bit) == 0u8 {
+            pan_hold(mut st.motion, st.pan.key_slot.cfg, axis_bit, true)
+        }
+        st.pan.key_slot.axes = st.pan.key_slot.axes | axis_bit
+        pan_step_key(mut st, raw.modifiers)
+        return true
+    }
+    let ts = st.ts_of(raw.timestamp_ns)
+    pan_retire_key(mut st, tree, win, ts, .Report)
+    if !pan_sources_available(st.motion, cfg, axis_bit, 0u8) {
+        return false
+    }
+    fresh_pan_key(mut st, raw.keycode)
+    st.pan.phase = .Keys
+    st.pan.narmed = 0u64
+    st.pan.key = raw.keycode
+    st.pan.key_dir = dir
+    st.pan.key_node = fh
+    let sl = PanSlot.empty()
+    sl.node = fh
+    sl.cfg = cfg
+    sl.axes = axis_bit
+    sl.shown = [
+        pan_shown_of(st.motion, cfg.value_handle(0u64)) ?? 0.0f64,
+        pan_shown_of(st.motion, cfg.value_handle(1u64)) ?? 0.0f64,
+    ]
+    st.pan.key_slot = sl
+    pan_hold(mut st.motion, cfg, axis_bit, true)
+    let ev = build_pan_payload(sl, zrowui_abi.INPUT_PAN_PHASE_START, -1i32, [0.0f32, 0.0f32], [0.0f64, 0.0f64], ts)
+    let bytes = encode_pan_buf(ev)
+    let _ = emit_critical_accepted(mut st, EVT_PAN, bytes[0u64..48u64])
+    if st.pan.phase is .Keys {
+        pan_step_key(mut st, raw.modifiers)
+    }
+    true
+}

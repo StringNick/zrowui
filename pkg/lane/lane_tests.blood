@@ -1,0 +1,481 @@
+namespace zrowui_lane
+
+priv linear struct Two { a: Lane<u64, u64>, b: Lane<str, str> }
+
+priv fn Two.close(move t: Two) {
+    let Two { a, b } = move t
+    a.close()
+    b.close()
+}
+
+/// Three has no answer, four has two.
+priv fn count_up(port: std.sync.Channel<LaneWorker<u64, u64>>) needs { LoopWake } {
+    let .Some(l) = LaneWorker.at(port) else { return }
+    defer l.close()
+    while l.next() is .Some(n) {
+        if n == 3u64 { continue }
+        l.answer(n * 10u64)
+        if n == 4u64 { l.answer(41u64) }
+    }
+}
+
+priv fn wait_free(d: LaneDesk<u64, u64>) -> Vec<u64> needs { std.sys.Clock } {
+    let out: Vec<u64> = []
+    for _i in 0u64..5_000u64 {
+        for r in d.poll() { out.push(r) }
+        if !d.busy() { return out }
+        std.sys.Clock.sleep(std.time.nanos(200_000))
+    }
+    out.push(999u64)
+    out
+}
+
+priv fn ask_some(t: Two, port: std.sync.Channel<LaneWorker<u64, u64>>) -> (Vec<u64>, Vec<u64>) needs { std.tasks.Tasks, std.sys.Clock } {
+    provide { LoopWakeQuiet } {
+        scope {
+            let w = fork { count_up(port) }
+            let d = t.a.desk()
+            for n in [1u64, 2u64, 3u64, 4u64] { let _ = d.send(n) }
+            let first = wait_free(d)
+            // A request without an answer leaves the lane free all the same.
+            let _ = d.send(3u64)
+            let second = wait_free(d)
+            d.close()
+            t.a.stop()
+            w.join_ok()
+            (first, second)
+        }
+    }
+}
+
+test "answers come in order, a request may have none or several, and the lane knows when it is free" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = Two { a: Lane.new(), b: Lane.new() }
+        let (first, second) = ask_some(t, t.a.port)
+        t.close()
+        assert first == [10u64, 20u64, 40u64, 41u64]
+        assert second.is_empty()
+    }
+}
+
+test "attack: what was asked for before the stop is still done, what comes after is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LoopWakeQuiet } {
+        let l: Lane<u64, u64> = Lane.new()
+        let d = l.desk()
+        assert !d.busy()
+        assert d.send(1u64) && d.send(2u64)
+        assert d.busy()
+        l.stop()
+        assert !d.send(5u64)
+        assert d.offer(6u64) == .Some(6u64)
+        count_up(l.port)
+        // A second worker finds nothing to take.
+        count_up(l.port)
+        assert d.poll() == [10u64, 20u64]
+        assert !d.busy()
+        d.close()
+        l.close()
+    }
+}
+
+test "a desk that is replaced leaves the lane open, and an answer that nobody took keeps it busy" {
+    provide { LoopWakeQuiet } {
+        let lane: Lane<u64, u64> = Lane.new()
+        let .Some(l) = LaneWorker.at(lane.port) else {
+            lane.close()
+            assert false
+            return
+        }
+        let first = lane.desk()
+        assert first.send(1u64)
+        first.close()
+        assert !l.stopping()
+        let second = lane.desk()
+        assert second.send(2u64)
+        assert l.try_next() == .Some(1u64)
+        l.answer(1u64)
+        assert l.next() == .Some(2u64)
+        l.answer(2u64)
+        assert l.next_within(1_000u64) == .Err(.TimedOut)
+        assert second.busy()
+        assert second.poll() == [1u64, 2u64]
+        assert !second.busy()
+        lane.stop()
+        assert l.stopping()
+        assert l.next().is_none()
+        assert l.next_within(1_000u64) == .Err(.Closed)
+        second.close()
+        l.close()
+        lane.close()
+    }
+}
+
+/// A request that has to be let go of by hand.
+priv linear struct Held { n: std.sync.Shared<std.sync.Atomic<u64>> }
+
+priv fn Held.drop(move h: Held) {
+    let Held { n } = move h
+    n.with(|a: std.sync.Atomic<u64>| { let _ = a.fetch_add(1u64, .Relaxed) })
+    std.sync.Shared.release_atomic(move n)
+}
+
+priv fn give(d: LaneDesk<Held, u64>, move n: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    match d.offer(Held { n: move n }) {
+        .None => true
+        .Some(h) => {
+            h.drop()
+            false
+        }
+    }
+}
+
+test "attack: a request that must be let go of by hand is never lost" {
+    let gone = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let l: Lane<Held, u64> = Lane.new()
+    let d = l.desk()
+    let taken = give(d, gone.share())
+    l.stop()
+    let late = give(d, gone.share())
+    d.close()
+    l.close_with(|move h| { Held.drop(move h) })
+    let n = gone.with(|a: std.sync.Atomic<u64>| a.load(.Relaxed))
+    std.sync.Shared.release_atomic(move gone)
+    assert taken && !late && n == 2u64
+}
+
+/// Waits until two requests are being done at the same time.
+priv fn meet(port: std.sync.Channel<LaneWorker<u64, bool>>, seen: std.sync.Shared<std.sync.Atomic<u64>>) needs { LoopWake, std.sys.Clock } {
+    serve(port) { move n => both_here(seen, n) }
+}
+
+priv fn both_here(seen: std.sync.Shared<std.sync.Atomic<u64>>, n: u64) -> bool needs { std.sys.Clock } {
+    seen.with(|a: std.sync.Atomic<u64>| { let _ = a.fetch_add(n, .AcqRel) })
+    for _i in 0u64..5_000u64 {
+        if seen.with(|a: std.sync.Atomic<u64>| a.load(.Acquire)) >= 2u64 { return true }
+        std.sys.Clock.sleep(std.time.nanos(1_000_000))
+    }
+    false
+}
+
+test "a wide lane: a slow request does not hold up the next one, and the lane is free only when both are done" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LoopWakeQuiet } {
+        let l: Lane<u64, bool> = Lane.wide(2u64)
+        let d = l.desk()
+        let seen = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let port = l.port
+        scope {
+            let a = fork { meet(port, seen) }
+            let b = fork { meet(port, seen) }
+            // Each waits for the other, so with one worker neither would come back in time.
+            assert d.send(1u64) && d.busy()
+            assert d.send(1u64)
+            l.stop()
+            a.join_ok()
+            b.join_ok()
+        }
+        assert d.busy()
+        assert d.poll() == [true, true]
+        assert !d.busy()
+        // Both ends are taken: a third worker has nothing to serve.
+        assert l.port.len() == 0u64
+        d.close()
+        l.close()
+        std.sync.Shared.release_atomic(move seen)
+    }
+}
+
+/// One connection, one thread: it owns the lane, so the interface may go away at any time and all that was asked for is still done.
+priv fn slow_last(own: std.sync.Channel<Lane<u64, bool>>, done: std.sync.Shared<std.sync.Atomic<u64>>) needs { LoopWake, std.sys.Clock } {
+    let l = own.recv() catch { std.sync.ChannelClosed => return }
+    let port = l.port
+    if LaneWorker.at(port) is .Some(w) {
+        while w.next() is .Some(n) {
+            if n == 0u64 { break }
+            std.sys.Clock.sleep(std.time.nanos(20_000_000))
+            done.with(|a: std.sync.Atomic<u64>| { let _ = a.fetch_add(n, .AcqRel) })
+            w.answer(true)
+        }
+        w.close()
+    }
+    l.close()
+}
+
+test "a thread that owns its lane does all that it was asked, also when the interface has gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LoopWakeQuiet } {
+        let done = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let own: std.sync.Channel<Lane<u64, bool>> = std.sync.Channel.unbounded()
+        scope {
+            let w = fork { slow_last(own, done) }
+            let l: Lane<u64, bool> = Lane.new()
+            let d = l.desk()
+            match own.send(move l) {
+                .Ok(()) => ()
+                .Err(.Full { item }) | .Err(.Closed { item }) => item.close()
+            }
+            for _i in 0u64..3u64 { assert d.send(1u64) }
+            assert d.send(0u64)
+            d.close()
+            w.join_ok()
+        }
+        assert done.with(|a: std.sync.Atomic<u64>| a.load(.Acquire)) == 3u64
+        std.sync.Channel.close_drain(move own, |move l| { l.close() })
+        std.sync.Shared.release_atomic(move done)
+    }
+}
+
+/// Goes on only when `all` requests are being done at once.
+priv fn meet_all(port: std.sync.Channel<LaneWorker<u64, bool>>, seen: std.sync.Shared<std.sync.Atomic<u64>>) needs { LoopWake, std.sys.Clock, std.tasks.Tasks } {
+    serve_each(port) { move all => all_here(seen, all) }
+}
+
+priv fn all_here(seen: std.sync.Shared<std.sync.Atomic<u64>>, all: u64) -> bool needs { std.sys.Clock } {
+    seen.with(|a: std.sync.Atomic<u64>| { let _ = a.fetch_add(1u64, .AcqRel) })
+    for _i in 0u64..5_000u64 {
+        if seen.with(|a: std.sync.Atomic<u64>| a.load(.Acquire)) >= all { return true }
+        std.sys.Clock.sleep(std.time.nanos(1_000_000))
+    }
+    false
+}
+
+test "serve_each: thirty requests run at once, whatever the number of processors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LoopWakeQuiet } {
+        let l: Lane<u64, bool> = Lane.new()
+        let d = l.desk()
+        let seen = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let port = l.port
+        scope {
+            let w = fork { meet_all(port, seen) }
+            for _i in 0u64..30u64 { assert d.send(30u64) }
+            assert d.busy()
+            l.stop()
+            w.join_ok()
+        }
+        let got = d.poll()
+        assert got.len() == 30u64
+        for g in got { assert g }
+        assert !d.busy()
+        d.close()
+        l.close()
+        std.sync.Shared.release_atomic(move seen)
+    }
+}
+
+priv fn plus_one(port: std.sync.Channel<LaneWorker<u64, u64>>) needs { LoopWake, std.tasks.Tasks } { serve_each(port) { move n => n + 1u64 } }
+
+test "serve_each: threads that are done make room, so a lane may live as long as the app" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LoopWakeQuiet } {
+        let l: Lane<u64, u64> = Lane.new()
+        let d = l.desk()
+        let port = l.port
+        let sum = 0u64
+        scope {
+            let w = fork { plus_one(port) }
+            // More than there can be threads at one time, a few at once.
+            for round in 0u64..100u64 {
+                for _i in 0u64..4u64 { assert d.send(round) }
+                while d.busy() {
+                    for a in move d.poll() { sum += a }
+                    std.sys.Clock.sleep(std.time.nanos(50_000))
+                }
+            }
+            l.stop()
+            w.join_ok()
+        }
+        for a in move d.poll() { sum += a }
+        assert sum == 4u64 * 5050u64
+        d.close()
+        l.close()
+    }
+}
+
+test "LaneDesk.poll_up_to drains bounded batches in FIFO order and keeps busy accurate" {
+    provide { LoopWakeQuiet } {
+        let lane: Lane<u64, u64> = Lane.new()
+        let .Some(w) = LaneWorker.at(lane.port) else {
+            lane.close()
+            assert false
+            return
+        }
+        let d = lane.desk()
+        assert d.send(1u64)
+        assert w.try_next() == .Some(1u64)
+        for i in 10u64..15u64 { w.answer(i) }
+        w.settle_quiet()
+
+        assert d.poll_up_to(0u64).is_empty()
+        assert d.busy()
+        assert d.poll_up_to(2u64) == [10u64, 11u64]
+        assert d.busy()
+        assert d.poll_up_to(2u64) == [12u64, 13u64]
+        assert d.busy()
+        assert d.poll_up_to(5u64) == [14u64]
+        assert !d.busy()
+        assert d.poll_up_to(5u64).is_empty()
+
+        d.close()
+        w.close()
+        lane.close()
+    }
+}
+
+test "LaneDesk.send_urgent preempts queued normal asks and wakes blocked workers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LoopWakeQuiet } {
+        // 1. Preemption when normal asks are already queued.
+        let lane: Lane<u64, u64> = Lane.new()
+        let .Some(w) = LaneWorker.at(lane.port) else {
+            lane.close()
+            assert false
+            return
+        }
+        let d = lane.desk()
+        assert d.send(1u64) && d.send(2u64) && d.send(3u64)
+        assert d.send_urgent(99u64)
+        assert d.send_urgent(100u64)
+
+        assert w.try_next() == .Some(99u64)
+        assert w.next() == .Some(100u64)
+        assert w.next() == .Some(1u64)
+        assert w.next() == .Some(2u64)
+        assert w.next() == .Some(3u64)
+        w.settle_quiet()
+        assert !d.busy()
+        d.close()
+        w.close()
+        lane.close()
+
+        // 2. Waking a worker already blocked in `next()`.
+        let lane2: Lane<u64, u64> = Lane.new()
+        let d2 = lane2.desk()
+        let port2 = lane2.port
+        scope {
+            let worker = fork { count_up(port2) }
+            std.sys.Clock.sleep(std.time.millis(5))
+            assert d2.send_urgent(7u64)
+            let got = wait_free(d2)
+            assert got == [70u64]
+            lane2.stop()
+            worker.join_ok()
+        }
+        d2.close()
+        lane2.close()
+
+        // 3. Linear `?Discard` urgent requests are cleanly reclaimed on stop / close_with.
+        let gone = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let lane3: Lane<Held, u64> = Lane.new()
+        let d3 = lane3.desk()
+        let ok1 = match d3.offer_urgent(Held { n: gone.share() }) {
+            .None => true
+            .Some(h) => { h.drop(); false }
+        }
+        lane3.stop()
+        let ok2 = match d3.offer_urgent(Held { n: gone.share() }) {
+            .None => true
+            .Some(h) => { h.drop(); false }
+        }
+        d3.close()
+        lane3.close_with(|move h| { Held.drop(move h) })
+        let dropped = gone.with(|a: std.sync.Atomic<u64>| a.load(.Relaxed))
+        std.sync.Shared.release_atomic(move gone)
+        assert ok1 && !ok2 && dropped == 2u64
+    }
+}
+
+priv layer LoopWakeCount(count: std.sync.Shared<std.sync.Atomic<u64>>): LoopWake {
+    fn wake() {
+        count.with(|a: std.sync.Atomic<u64>| { let _ = a.fetch_add(1u64, .AcqRel) })
+    }
+}
+
+priv fn run_quiet_wake_test(wakes: std.sync.Shared<std.sync.Atomic<u64>>) {
+    provide { LoopWakeCount(wakes) } {
+        let lane: Lane<u64, u64> = Lane.new()
+        let .Some(w) = LaneWorker.at(lane.port) else {
+            lane.close()
+            assert false
+            return
+        }
+        let d = lane.desk()
+
+        // Quiet settle via next_within_quiet clears busy() with ZERO LoopWake.wake() calls.
+        assert d.send(1u64)
+        assert w.next_quiet() == .Some(1u64)
+        assert d.busy()
+        assert w.next_within_quiet(1_000u64) == .Err(.TimedOut)
+        assert !d.busy()
+        assert wakes.with(|a: std.sync.Atomic<u64>| a.load(.Acquire)) == 0u64
+
+        // settle_quiet followed by regular next_within also produces ZERO LoopWake.wake() calls.
+        assert d.send(2u64)
+        assert w.next() == .Some(2u64)
+        w.settle_quiet()
+        assert !d.busy()
+        assert w.next_within(1_000u64) == .Err(.TimedOut)
+        assert wakes.with(|a: std.sync.Atomic<u64>| a.load(.Acquire)) == 0u64
+
+        // Regular next_within without settle_quiet still wakes once (backward compatible).
+        assert d.send(3u64)
+        assert w.next() == .Some(3u64)
+        assert w.next_within(1_000u64) == .Err(.TimedOut)
+        assert !d.busy()
+        assert wakes.with(|a: std.sync.Atomic<u64>| a.load(.Acquire)) == 1u64
+
+        // answer() always wakes the UI thread.
+        w.answer(42u64)
+        assert wakes.with(|a: std.sync.Atomic<u64>| a.load(.Acquire)) == 2u64
+        assert d.poll() == [42u64]
+
+        lane.stop()
+        assert w.next_quiet().is_none()
+        d.close()
+        w.close()
+        lane.close()
+    }
+}
+
+test "LaneWorker.settle_quiet and next_quiet settle busy without invoking LoopWake.wake" {
+    let wakes = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    run_quiet_wake_test(wakes)
+    std.sync.Shared.release_atomic(move wakes)
+}
+
+priv fn bounded_worker(port: std.sync.Channel<LaneWorker<u64, u64>>, active: std.sync.Shared<std.sync.Atomic<u64>>, peak: std.sync.Shared<std.sync.Atomic<u64>>) needs { LoopWake, std.sys.Clock, std.tasks.Tasks } {
+    serve_each_max(port, 4u64) { move n =>
+        let cur = active.with(|a: std.sync.Atomic<u64>| a.fetch_add(1u64, .AcqRel) + 1u64)
+        peak.with(|p: std.sync.Atomic<u64>| {
+            loop {
+                let prev = p.load(.Relaxed)
+                if cur <= prev { break }
+                let (_was, swapped) = p.compare_exchange(prev, cur, .AcqRel, .Relaxed)
+                if swapped { break }
+            }
+        })
+        std.sys.Clock.sleep(std.time.millis(2))
+        active.with(|a: std.sync.Atomic<u64>| { let _ = a.fetch_sub(1u64, .AcqRel) })
+        n * 2u64
+    }
+}
+
+test "serve_each_max bounds concurrent tasks and completes all requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LoopWakeQuiet } {
+        let l: Lane<u64, u64> = Lane.new()
+        let d = l.desk()
+        let active = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let peak = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let port = l.port
+        scope {
+            let w = fork { bounded_worker(port, active, peak) }
+            for i in 1u64..25u64 { assert d.send(i) }
+            l.stop()
+            w.join_ok()
+        }
+        let got = d.poll()
+        assert got.len() == 24u64
+        let max_seen = peak.with(|p: std.sync.Atomic<u64>| p.load(.Acquire))
+        assert max_seen >= 1u64 && max_seen <= 4u64
+        assert !d.busy()
+        d.close()
+        l.close()
+        std.sync.Shared.release_atomic(move active)
+        std.sync.Shared.release_atomic(move peak)
+    }
+}

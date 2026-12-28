@@ -1,0 +1,2139 @@
+namespace zrowui_layout
+
+// Core layout types, style decoding, leaf measurement port, and flat SoA `LayoutEngine`
+// bridging `zrowui_core_tree.Context` / `LayoutArrays` and `zrowui_core_ax.ScrollState`.
+//
+// Design notes:
+// - Single canonical incremental layout engine (`IncrMode.Reset` / `IncrMode.Dirty`);
+//   legacy dual-path `runOpts` reference walk and mutable global `normalize_ext` are removed.
+// - Reuses `zrowui_core_ax.RowHeights` directly for virtualized lists (no duplicate heights index).
+// - Zero `Vec<Option<Struct>>` mutations via `get_view`: all side tables are flat `Vec<Struct>`
+//   with explicit `owner` / `slot` / `has_*` flags.
+
+pub const INF_F32: f32 = std.f32.INFINITY
+pub const NEG_INF_F32: f32 = std.f32.NEG_INFINITY
+pub const NAN_F32: f32 = std.f32.NAN
+pub const NONE_IDX: u32 = zrowui_core_wire.NONE_INDEX
+pub const NO_OWNER: u32 = zrowui_core_tree.NO_OWNER
+pub const EXT_USED: u32 = 0xFFFF_FFFFu32
+pub const MAX_DEPTH: u32 = zrowui_core_tree.MAX_LAYOUT_DEPTH
+pub const MAX_ROOTS: u64 = 16u64
+pub const EXT_TABLE_SLACK: u64 = 4096u64
+pub const INTR_INCOMPLETE: u8 = 0b1_0000u8
+pub const BAND_VIEWS: f32 = 2.0f32
+
+// Margin sides mask (bit 0 = top, bit 1 = right, bit 2 = bottom, bit 3 = left).
+const MARGIN_SIDES_MASK: u32 = (1u32 << zrowui_core_tree.PROP_MARGIN_TOP)
+    | (1u32 << zrowui_core_tree.PROP_MARGIN_RIGHT)
+    | (1u32 << zrowui_core_tree.PROP_MARGIN_BOTTOM)
+    | (1u32 << zrowui_core_tree.PROP_MARGIN_LEFT)
+
+// Layout property IDs >= 10 that populate `Ext`.
+const EXT_MASK: u32 = ((1u32 << zrowui_core_tree.LAYOUT_PROP_COUNT) - 1u32)
+    & (0xFFFF_FFFFu32 ^ ((1u32 << zrowui_core_tree.PROP_MARGIN_TOP) - 1u32))
+
+@derive(Copy, Eq, Show)
+pub enum LayoutError {
+    OutOfMemory,
+    Limit,
+    TooManyNames,
+    StaleHandle,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LenKind {
+    Auto,
+    Px,
+    Percent,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Len {
+    pub kind: LenKind
+    pub v: f32
+}
+
+pub fn Len.auto() -> Len { Len { kind: .Auto, v: 0.0f32 } }
+pub fn Len.px(v: f32) -> Len { Len { kind: .Px, v: v } }
+pub fn Len.percent(v: f32) -> Len { Len { kind: .Percent, v: v } }
+
+@derive(Copy, Eq, Show)
+pub enum Point {
+    TopLeft,
+    Top,
+    TopRight,
+    Left,
+    Center,
+    Right,
+    BottomLeft,
+    Bottom,
+    BottomRight,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NeedKind {
+    None,
+    Node,
+    Full,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Need {
+    pub kind: NeedKind
+    pub node: u32
+    pub generation: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum IncrMode {
+    Reset,
+    Dirty,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnchorMode {
+    Full,
+    Reposition,
+}
+
+/// Pure leaf measurement port supplied by the embedder (text engine adapter or test stub).
+/// Returns `[width, height, first_baseline, last_baseline]` in logical points for `text`
+/// laid out inside `avail_w` (`+inf` = max-content, `0` = min-content, else wrapped).
+/// Baselines are measured from the top of the text block (`NaN` when the leaf has no line).
+/// Always call qualified: `LeafMeasurer.measure(m, node, text, avail_w)`.
+pub trait LeafMeasurer {
+    fn measure(m: Self, node: u32, text: [u8], avail_w: f32) -> [f32; 4]
+}
+
+/// Default no-op measurer returning `[0, 0, NaN, NaN]`.
+@derive(Copy, Eq, Show, Default)
+pub struct NullLeafMeasurer {}
+
+impl LeafMeasurer for NullLeafMeasurer {
+    fn measure(_m: NullLeafMeasurer, _node: u32, _text: [u8], _avail_w: f32) -> [f32; 4] {
+        [0.0f32, 0.0f32, NAN_F32, NAN_F32]
+    }
+}
+
+/// Core per-node decoded style kept compact for hot flex loops.
+@derive(Copy, Show)
+pub struct Style {
+    pub row: bool
+    pub grow: f32
+    pub shrink: f32
+    pub width: Len
+    pub height: Len
+    pub margin: f32
+    pub auto_m: u8
+    pub pad_top: f32
+    pub pad_right: f32
+    pub pad_bottom: f32
+    pub pad_left: f32
+    pub pad_x: f32
+    pub pad_y: f32
+    pub ext: u32
+    pub abs: bool
+    pub content: bool
+}
+
+pub fn Style.default_style() -> Style {
+    Style {
+        row: false,
+        grow: 0.0f32,
+        shrink: 1.0f32,
+        width: Len.auto(),
+        height: Len.auto(),
+        margin: 0.0f32,
+        auto_m: 0u8,
+        pad_top: 0.0f32,
+        pad_right: 0.0f32,
+        pad_bottom: 0.0f32,
+        pad_left: 0.0f32,
+        pad_x: 0.0f32,
+        pad_y: 0.0f32,
+        ext: 0u32,
+        abs: false,
+        content: false,
+    }
+}
+
+@inline
+pub fn Style.pad_x_sum(s: Style) -> f32 { s.pad_x }
+
+@inline
+pub fn Style.pad_y_sum(s: Style) -> f32 { s.pad_y }
+
+/// Rarely-set layout values stored in `LayoutEngine.exts` (slot 0 holds shared defaults).
+@derive(Copy, Show)
+pub struct Ext {
+    pub align_items: u8
+    pub align_self: u8
+    pub justify: u8
+    pub absolute: bool
+    pub blank: bool
+    pub inset_set: bool
+    pub clip: bool
+    pub m: [f32; 4]
+    pub gap_row: Len
+    pub gap_column: Len
+    pub gap_row_set: bool
+    pub gap_column_set: bool
+    pub min_w: Len
+    pub max_w: Len
+    pub min_h: Len
+    pub max_h: Len
+    pub basis: Len
+    pub inset: [Len; 4]
+    pub scroll: u8
+    pub virt: bool
+    pub media: [f32; 2]
+    pub border: [f32; 4]
+    pub wrap: u8
+    pub container_type: u8
+    pub align_content: u8
+    pub grid_justify: u8
+    pub stack: bool
+    pub ratio: f32
+    pub reverse: bool
+    pub rtl: bool
+    pub mirrored: bool
+    pub grid: bool
+    pub grid_flow: u8
+    pub justify_items: u8
+    pub justify_self: u8
+    pub grid_item: bool
+    pub owner: u32
+}
+
+pub fn Ext.default_ext() -> Ext {
+    Ext {
+        align_items: zrowui_core_tree.ALIGN_STRETCH,
+        align_self: zrowui_core_tree.ALIGN_AUTO_SENTINEL,
+        justify: zrowui_core_tree.ALIGN_START,
+        absolute: false,
+        blank: false,
+        inset_set: false,
+        clip: false,
+        m: [0.0f32; 4],
+        gap_row: Len.px(0.0f32),
+        gap_column: Len.px(0.0f32),
+        gap_row_set: false,
+        gap_column_set: false,
+        min_w: Len.auto(),
+        max_w: Len.auto(),
+        min_h: Len.auto(),
+        max_h: Len.auto(),
+        basis: Len.auto(),
+        inset: [Len.auto(); 4],
+        scroll: 0u8,
+        virt: false,
+        media: [0.0f32, 0.0f32],
+        border: [0.0f32; 4],
+        wrap: zrowui_core_tree.WRAP_NONE,
+        container_type: zrowui_core_tree.CONTAINER_TYPE_NORMAL.to_u8(),
+        align_content: zrowui_core_tree.ALIGN_START,
+        grid_justify: zrowui_core_tree.ALIGN_NORMAL,
+        stack: false,
+        ratio: 0.0f32,
+        reverse: false,
+        rtl: false,
+        mirrored: false,
+        grid: false,
+        grid_flow: 0u8,
+        justify_items: zrowui_core_tree.ALIGN_NORMAL,
+        justify_self: zrowui_core_tree.ALIGN_AUTO_VALUE,
+        grid_item: false,
+        owner: NO_OWNER,
+    }
+}
+
+/// Grid cold data per node (resource slot indices for track lists + explicit line words).
+/// Track list blobs are read either from `ctx.resources.entries[slot].data` or from
+/// a container-query overlay's inline `tail` slice (`cq_tail_*` offsets when `cq_table_slot != NONE_IDX`).
+@derive(Copy, Eq, Show, Default)
+pub struct GridTrackRef {
+    pub res_slot: u32
+    pub cq_table_slot: u32
+    pub cq_off: u32
+    pub cq_len: u32
+}
+
+pub fn GridTrackRef.empty() -> GridTrackRef {
+    GridTrackRef { res_slot: NONE_IDX, cq_table_slot: NONE_IDX, cq_off: 0u32, cq_len: 0u32 }
+}
+
+pub fn GridTrackRef.from_res(slot: u32) -> GridTrackRef {
+    GridTrackRef { res_slot: slot, cq_table_slot: NONE_IDX, cq_off: 0u32, cq_len: 0u32 }
+}
+
+pub fn GridTrackRef.from_cq(table_slot: u32, packed: u64) -> GridTrackRef {
+    GridTrackRef {
+        res_slot: NONE_IDX,
+        cq_table_slot: table_slot,
+        cq_off: (packed & 0xFFFF_FFFFu64).to_u32(),
+        cq_len: (packed >> 32u64).to_u32(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct GridCold {
+    pub columns: GridTrackRef
+    pub rows: GridTrackRef
+    pub auto_columns: GridTrackRef
+    pub auto_rows: GridTrackRef
+    pub lines: [u64; 4]
+}
+
+pub fn GridCold.empty() -> GridCold {
+    GridCold {
+        columns: GridTrackRef.empty(),
+        rows: GridTrackRef.empty(),
+        auto_columns: GridTrackRef.empty(),
+        auto_rows: GridTrackRef.empty(),
+        lines: [0u64; 4],
+    }
+}
+
+@derive(Copy, Show, Default)
+pub struct Measure {
+    pub avail_w: f32
+    pub h: f32
+}
+
+@derive(Copy, Show)
+pub struct LeafMeasure {
+    pub stamp: u32
+    pub avail: u32
+    pub h: u32
+    pub size: [f32; 4]
+}
+
+pub fn LeafMeasure.empty() -> LeafMeasure {
+    LeafMeasure { stamp: 0u32, avail: 0u32, h: 0u32, size: [0.0f32, 0.0f32, NAN_F32, NAN_F32] }
+}
+
+/// Per-node layout state cached in `LayoutEngine.lays` (flat parallel to `Tree.nodes`).
+@derive(Copy, Show)
+pub struct LayState {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub s: Style
+    pub decoded: bool
+    pub kids_plain: bool
+    pub scroll: bool
+    /// True when the last committed flex layout on this container shrunk items (`line_main > main_size`).
+    pub compressed: bool
+    pub intr: [f32; 2]
+    pub intr_ok: u8
+    pub nmeasure: u8
+    pub measures: [Measure; 4]
+    /// What the node asked for along the line when the last layout broke its parent into lines, before it grew or shrank; below zero before the first.
+    pub asked: f32
+    /// What the last layout added to it across the line from the free room of its parent (`align-content: stretch`).
+    pub grown: f32
+}
+
+pub fn LayState.empty() -> LayState {
+    LayState {
+        x: 0.0f32,
+        y: 0.0f32,
+        w: 0.0f32,
+        h: 0.0f32,
+        s: Style.default_style(),
+        decoded: false,
+        kids_plain: true,
+        scroll: false,
+        compressed: false,
+        intr: [0.0f32, 0.0f32],
+        intr_ok: 0u8,
+        nmeasure: 0u8,
+        measures: [Measure { avail_w: 0.0f32, h: 0.0f32 }; 4],
+        asked: -1.0f32,
+        grown: 0.0f32,
+    }
+}
+
+/// One flex item during container layout.
+@derive(Copy, Show, Default)
+pub struct FlexItem {
+    pub node: u32
+    pub base: f32
+    pub hyp: f32
+    pub min_main: f32
+    pub max_main: f32
+    pub main: f32
+    pub cross: f32
+    /// The part of `cross` that is the share of the line in the free room of its parent (`align-content: stretch`), in a displayed frame.
+    pub grown: f32
+    pub violation: f32
+    pub margin_main: f32
+    pub margin_cross: f32
+    pub baseline: bool
+    pub last: bool
+    pub asc: f32
+    pub pad: f32
+    pub frozen: bool
+    pub lazy_min: bool
+    pub line_start: bool
+}
+
+@derive(Copy, Show, Default)
+pub struct Used {
+    pub w: f32
+    pub h: f32
+}
+
+/// Cumulative deterministic layout statistics (`layout/types.zig` `Stats`).
+@derive(Copy, Eq, Show, Default)
+pub struct LayoutStats {
+    pub reset_runs: u64
+    pub dirty_runs: u64
+    pub decoded: u64
+    pub laid: u64
+    pub skipped: u64
+    pub deferred: u64
+    pub measures: u64
+    pub probes: u64
+    pub roots: u64
+    pub text_replays: u64
+    pub text_cutoffs: u64
+}
+
+/// Relayout roots for a dirty incremental run.
+@derive(Copy, Show)
+pub struct Roots {
+    pub items: [u32; 16]
+    pub len: u64
+    pub whole: bool
+}
+
+pub fn Roots.empty() -> Roots {
+    Roots { items: [0u32; 16], len: 0u64, whole: false }
+}
+
+pub fn Roots.add(mut r: Roots, node: u32) {
+    for i in 0u64..r.len {
+        if r.items[i] == node {
+            return
+        }
+    }
+    if r.len == MAX_ROOTS {
+        r.whole = true
+        return
+    }
+    r.items[r.len] = node
+    r.len += 1u64
+}
+
+/// Active container-query scratch overlay for one node.
+@derive(Copy, Show)
+pub struct CqScratch {
+    pub mask: u32
+    pub props: [u64; 16]
+    pub hi: [u64; 16]
+    pub style: zrowui_core_tree.PaintStyle
+    pub grid_cq_table: u32
+    pub grid_cq_cols: u64
+    pub grid_cq_rows: u64
+    pub grid_cq_auto_cols: u64
+    pub grid_cq_auto_rows: u64
+}
+
+pub fn CqScratch.empty() -> CqScratch {
+    CqScratch {
+        mask: 0u32,
+        props: [0u64; 16],
+        hi: [0u64; 16],
+        style: zrowui_core_tree.PaintStyle.default_style(),
+        grid_cq_table: NONE_IDX,
+        grid_cq_cols: 0u64,
+        grid_cq_rows: 0u64,
+        grid_cq_auto_cols: 0u64,
+        grid_cq_auto_rows: 0u64,
+    }
+}
+
+/// Event emitted when a grid container with `LAYER_GRID_TRACKS` commits changed resolved tracks.
+@derive(Copy, Eq, Show, Default)
+pub struct GridTracksEvent {
+    pub node: u32
+    pub generation: u32
+    pub rev: u32
+}
+
+pub fn Ext.reset_defaults(mut x: Ext) {
+    x.align_items = zrowui_core_tree.ALIGN_STRETCH
+    x.align_self = zrowui_core_tree.ALIGN_AUTO_SENTINEL
+    x.justify = zrowui_core_tree.ALIGN_START
+    x.absolute = false
+    x.blank = false
+    x.inset_set = false
+    x.clip = false
+    x.m = [0.0f32; 4]
+    x.gap_row = Len.px(0.0f32)
+    x.gap_column = Len.px(0.0f32)
+    x.gap_row_set = false
+    x.gap_column_set = false
+    x.min_w = Len.auto()
+    x.max_w = Len.auto()
+    x.min_h = Len.auto()
+    x.max_h = Len.auto()
+    x.basis = Len.auto()
+    x.inset = [Len.auto(); 4]
+    x.scroll = 0u8
+    x.virt = false
+    x.media = [0.0f32, 0.0f32]
+    x.border = [0.0f32; 4]
+    x.wrap = zrowui_core_tree.WRAP_NONE
+    x.container_type = zrowui_core_tree.CONTAINER_TYPE_NORMAL.to_u8()
+    x.align_content = zrowui_core_tree.ALIGN_START
+    x.grid_justify = zrowui_core_tree.ALIGN_NORMAL
+    x.stack = false
+    x.ratio = 0.0f32
+    x.reverse = false
+    x.rtl = false
+    x.mirrored = false
+    x.grid = false
+    x.grid_flow = 0u8
+    x.justify_items = zrowui_core_tree.ALIGN_NORMAL
+    x.justify_self = zrowui_core_tree.ALIGN_AUTO_VALUE
+    x.grid_item = false
+    x.owner = NO_OWNER
+}
+
+@derive(Copy, Show)
+pub struct GridItemBox {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// Per-grid-container reusable scratch and track report (`GridState` + `keep` flags + `rev`).
+pub struct GridContainerState {
+    pub state: zrowui_core_tree.GridState
+    pub cand: zrowui_core_tree.GridTracksReport
+    pub keep_cols: Vec<bool>
+    pub keep_rows: Vec<bool>
+    pub cspans: Vec<zrowui_core_tree.GridSpan>
+    pub rspans: Vec<zrowui_core_tree.GridSpan>
+    pub col_at_copy: Vec<f32>
+    pub col_sz_copy: Vec<f32>
+    pub row_at_copy: Vec<f32>
+    pub row_sz_copy: Vec<f32>
+    pub kids_snap: Vec<u32>
+    pub boxes_snap: Vec<GridItemBox>
+    pub cached_valid: bool
+    pub cached_row_reusable: bool
+    pub cached_col_collapsed: bool
+    pub cached_row_collapsed: bool
+    pub cached_margins: bool
+    pub cached_saw_abs: bool
+    pub cached_stamp: u32
+    pub cached_cw: f32
+    pub cached_nc: u32
+    pub cached_nr: u32
+    pub cached_nc_pre: u32
+    pub cached_nr_pre: u32
+    pub cached_lc: u32
+    pub cached_lr: u32
+    pub cached_kids_len: u64
+    pub cached_used_w: f32
+    pub cached_used_h: f32
+    pub rev: u32
+    pub active: bool
+}
+
+pub fn GridContainerState.new() -> GridContainerState {
+    GridContainerState {
+        state: zrowui_core_tree.GridState.new(),
+        cand: zrowui_core_tree.GridTracksReport.new(),
+        keep_cols: [],
+        keep_rows: [],
+        cspans: [],
+        rspans: [],
+        col_at_copy: [],
+        col_sz_copy: [],
+        row_at_copy: [],
+        row_sz_copy: [],
+        kids_snap: [],
+        boxes_snap: [],
+        cached_valid: false,
+        cached_row_reusable: false,
+        cached_col_collapsed: false,
+        cached_row_collapsed: false,
+        cached_margins: false,
+        cached_saw_abs: false,
+        cached_stamp: 0u32,
+        cached_cw: 0.0f32,
+        cached_nc: 0u32,
+        cached_nr: 0u32,
+        cached_nc_pre: 0u32,
+        cached_nr_pre: 0u32,
+        cached_lc: 0u32,
+        cached_lr: 0u32,
+        cached_kids_len: 0u64,
+        cached_used_w: 0.0f32,
+        cached_used_h: 0.0f32,
+        rev: 0u32,
+        active: false,
+    }
+}
+
+/// Active `size` transition pin supplied to `reflow.run`.
+@derive(Copy, Show, Default)
+pub struct SizePin {
+    pub node: u32
+    pub w: f32
+    pub h: f32
+    pub moves_position: bool
+    pub shown_x: f32
+    pub shown_y: f32
+    /// The share of its room it takes up, 0 to 1: its margins and the gap to its neighbour open and close with it.
+    pub open: f32
+    /// It is closing: out of the layout, and what is in it stays as the last layout made it. `NONE_IDX` or its place in `Tree.departures`.
+    pub closing: bool
+    pub record: u32
+}
+
+@derive(Copy, Show)
+pub struct SavedAnchor {
+    pub node: u32
+    pub off: [f32; 2]
+    pub nat: f32
+    pub run: u64
+    pub last: [f32; 2]
+    pub for_anchor: u64
+    pub fit: [f32; 2]
+    pub dir: [i8; 2]
+}
+
+@derive(Copy, Show)
+pub struct SavedScroll {
+    pub slot: u64
+    pub view_w: f32
+    pub view_h: f32
+    pub laid: bool
+    pub content_w: f64
+    pub content_h: f64
+    pub occupied_w: f64
+    pub occupied_h: f64
+    pub base_y: f64
+    pub culled: bool
+    pub cull_reach: [f32; 4]
+}
+
+/// Non-destructive displayed rectangles published by `reflow.run` while `size` transitions animate.
+pub struct DisplayedLayout {
+    pub active: bool
+    pub rects: Vec<[f32; 4]>
+    pub lays: Vec<LayState>
+    pub pins: Vec<[f32; 2]>
+    /// `SizePin.open` by node, and whether the node is closing.
+    pub rooms: Vec<f32>
+    pub closing: Vec<bool>
+    /// Nodes this reflow must lay out even when they get the size they have: pinned nodes, what is above them, and nodes that hold
+    /// something the reflow passed over because it is far out of view.
+    pub open: Vec<bool>
+    /// Everything is laid out, however far out of view or unchanged: what tests compare with.
+    pub full: bool
+    pub saved_anchors: Vec<SavedAnchor>
+    pub saved_scrolls: Vec<SavedScroll>
+    /// The size of what each scroller shows in this reflow, by slot.
+    pub extents: Vec<[f64; 4]>
+    /// Reusable scratch for sorting closing departures in `closing_enter` (zero alloc per frame).
+    pub closing_order: Vec<u64>
+}
+
+pub fn DisplayedLayout.new() -> DisplayedLayout {
+    DisplayedLayout {
+        active: false,
+        rects: [],
+        lays: [],
+        pins: [],
+        rooms: [],
+        closing: [],
+        open: [],
+        full: false,
+        saved_anchors: [],
+        saved_scrolls: [],
+        extents: [],
+        closing_order: [],
+    }
+}
+
+@inline
+pub fn DisplayedLayout.box_of(d: DisplayedLayout, idx: u32, lay: LayState) -> [f32; 4] {
+    let i = idx.to_u64()
+    if d.active && i < d.rects.len() {
+        d.rects[i]
+    } else {
+        [lay.x, lay.y, lay.w, lay.h]
+    }
+}
+
+/// Options for `LayoutEngine.run_incremental`.
+@derive(Copy, Show)
+pub struct IncrOptions {
+    pub mode: IncrMode
+    pub roots: Roots
+    pub anchors: bool
+    pub consume: bool
+    pub scale: f32
+    pub font_epoch: u32
+}
+
+pub fn IncrOptions.reset(anchors: bool, scale: f32, font_epoch: u32) -> IncrOptions {
+    IncrOptions {
+        mode: .Reset,
+        roots: Roots.empty(),
+        anchors: anchors,
+        consume: true,
+        scale: scale,
+        font_epoch: font_epoch,
+    }
+}
+
+pub fn IncrOptions.dirty(roots: Roots, anchors: bool, scale: f32, font_epoch: u32) -> IncrOptions {
+    IncrOptions {
+        mode: .Dirty,
+        roots: roots,
+        anchors: anchors,
+        consume: true,
+        scale: scale,
+        font_epoch: font_epoch,
+    }
+}
+
+/// Persistent flat SoA layout engine owning reusable tables/scratch so steady-state incremental
+/// reflow executes with zero heap allocations.
+pub struct LayoutEngine {
+    pub lays: Vec<LayState>
+    pub exts: Vec<Ext>
+    pub ext_free: Vec<u32>
+    pub grid_cold: Vec<GridCold>
+    pub grid_slot_of: Vec<u32>
+    pub grid_states: Vec<GridContainerState>
+    pub grid_events: Vec<GridTracksEvent>
+    pub scroll_slot_of: Vec<u32>
+    pub cq_states: Vec<zrowui_core_tree.ContainerNodeState>
+    pub cq_active_nodes: Vec<u32>
+    pub cq_overlay: CqScratch
+    pub decode_ext: Ext
+    pub cq_unsettled: u32
+    pub cq_stats: zrowui_core_tree.ContainerStats
+    pub items: Vec<FlexItem>
+    pub ink: Vec<[f32; 2]>
+    pub ink_base: Vec<[f32; 2]>
+    pub leaf: Vec<LeafMeasure>
+    pub leaf_stamp: u32
+    pub prev_pos: Vec<[f32; 2]>
+    pub touched: Vec<u32>
+    pub skips: Vec<u32>
+    pub fresh: Vec<u32>
+    pub dirty_roots: Vec<u32>
+    pub anchor_scratch: Vec<u32>
+    pub displayed: DisplayedLayout
+    pub stats: LayoutStats
+    pub layout_gen: u64
+    pub layout_runs: u64
+    pub layout_nodes: u64
+    pub laid_valid: bool
+    pub laid_gen: u64
+    pub laid_font: u32
+    pub laid_scale: f32
+    pub any_rtl: bool
+    pub any_subgrid: bool
+    pub any_baseline: bool
+    pub has_scrolls: bool
+    pub container_used: bool
+    pub hidden_changed: bool
+    pub cq_text_changed: bool
+    pub query_hid_focus: bool
+    pub scroll_culled: bool
+    pub has_viewport: bool
+    pub viewport: [f32; 2]
+    /// Another window size lays everything out anew: what tests compare with.
+    pub size_resets: bool
+    /// What `cq_sync_nodes` last looked at.
+    cq_seen: [u64; 6]
+    pub has_measurer: bool
+    pub had_abs: bool
+    pub vp_node: u32
+    pub vp: [f32; 2]
+    pub incr: bool
+    pub culls: bool
+    pub tracking: bool
+    pub has_band: bool
+    pub band: [f32; 4]
+    pub band_scroll_slot: u32
+    pub band_org: [f32; 2]
+    pub n_laid: u64
+    pub n_skipped: u64
+    pub n_deferred: u64
+    pub n_measures: u64
+    pub n_probes: u64
+    pub probe_want: bool
+    pub probe_base: f32
+    pub probe_last: f32
+    pub in_reflow: bool
+    pub use_pins: bool
+    pub depth: u32
+    pub virt_parked: Vec<u32>
+    pub virt_nodes: Vec<u32>
+    pub virt_indices: Vec<u32>
+    pub virt_measured_h: Vec<f32>
+    pub virt_place_y: Vec<f64>
+    pub virt_place_h: Vec<f64>
+    pub err: Option<LayoutError>
+}
+
+pub fn LayoutEngine.new() -> LayoutEngine {
+    LayoutEngine {
+        lays: [],
+        exts: [Ext.default_ext()],
+        ext_free: [],
+        grid_cold: [],
+        grid_slot_of: [],
+        grid_states: [],
+        grid_events: [],
+        scroll_slot_of: [],
+        cq_states: [],
+        cq_active_nodes: [],
+        cq_overlay: CqScratch.empty(),
+        decode_ext: Ext.default_ext(),
+        cq_unsettled: 0u32,
+        cq_stats: zrowui_core_tree.ContainerStats {
+            containers: 0u32,
+            query_nodes: 0u32,
+            settle_rounds: 0u32,
+            flips: 0u32,
+            episodes: 0u32,
+            episode_open: 0u32,
+        },
+        items: [],
+        ink: [],
+        ink_base: [],
+        leaf: [],
+        leaf_stamp: 0u32,
+        prev_pos: [],
+        touched: [],
+        skips: [],
+        fresh: [],
+        dirty_roots: [],
+        anchor_scratch: [],
+        displayed: DisplayedLayout.new(),
+        stats: LayoutStats {
+            reset_runs: 0u64,
+            dirty_runs: 0u64,
+            decoded: 0u64,
+            laid: 0u64,
+            skipped: 0u64,
+            deferred: 0u64,
+            measures: 0u64,
+            probes: 0u64,
+            roots: 0u64,
+            text_replays: 0u64,
+            text_cutoffs: 0u64,
+        },
+        layout_gen: 1u64,
+        layout_runs: 0u64,
+        layout_nodes: 0u64,
+        laid_valid: false,
+        laid_gen: 0u64,
+        laid_font: 0u32,
+        laid_scale: 1.0f32,
+        any_rtl: false,
+        any_subgrid: false,
+        any_baseline: false,
+        has_scrolls: false,
+        container_used: false,
+        hidden_changed: false,
+        cq_text_changed: false,
+        query_hid_focus: false,
+        scroll_culled: false,
+        has_viewport: false,
+        viewport: [0.0f32, 0.0f32],
+        size_resets: false,
+        cq_seen: [0u64; 6],
+        has_measurer: false,
+        had_abs: false,
+        vp_node: NONE_IDX,
+        vp: [-1.0f32, -1.0f32],
+        incr: false,
+        culls: false,
+        tracking: false,
+        has_band: false,
+        band: [0.0f32; 4],
+        band_scroll_slot: NONE_IDX,
+        band_org: [0.0f32, 0.0f32],
+        n_laid: 0u64,
+        n_skipped: 0u64,
+        n_deferred: 0u64,
+        n_measures: 0u64,
+        n_probes: 0u64,
+        probe_want: false,
+        probe_base: NAN_F32,
+        probe_last: NAN_F32,
+        in_reflow: false,
+        use_pins: false,
+        depth: 0u32,
+        virt_parked: [],
+        virt_nodes: [],
+        virt_indices: [],
+        virt_measured_h: [],
+        virt_place_y: [],
+        virt_place_h: [],
+        err: .None,
+    }
+}
+
+pub fn LayoutEngine.ensure_node_capacity(mut eng: LayoutEngine, n: u64) {
+    if eng.lays.len() < n {
+        eng.lays.reserve(n - eng.lays.len())
+        while eng.lays.len() < n { eng.lays.push(LayState.empty()) }
+    }
+    if eng.grid_slot_of.len() < n {
+        eng.grid_slot_of.reserve(n - eng.grid_slot_of.len())
+        while eng.grid_slot_of.len() < n { eng.grid_slot_of.push(NONE_IDX) }
+    }
+    if eng.scroll_slot_of.len() < n {
+        eng.scroll_slot_of.reserve(n - eng.scroll_slot_of.len())
+        while eng.scroll_slot_of.len() < n { eng.scroll_slot_of.push(NONE_IDX) }
+    }
+    if eng.cq_states.len() < n {
+        eng.cq_states.reserve(n - eng.cq_states.len())
+        while eng.cq_states.len() < n { eng.cq_states.push(zrowui_core_tree.ContainerNodeState.new()) }
+    }
+    if eng.prev_pos.len() < n {
+        eng.prev_pos.reserve(n - eng.prev_pos.len())
+        while eng.prev_pos.len() < n { eng.prev_pos.push([NAN_F32, NAN_F32]) }
+    }
+}
+
+pub fn LayoutEngine.bind_scroll(mut eng: LayoutEngine, node_idx: u32, scroll_slot: u32) {
+    eng.ensure_node_capacity(node_idx.to_u64() + 1u64)
+    eng.scroll_slot_of[node_idx.to_u64()] = scroll_slot
+    eng.lays[node_idx.to_u64()].scroll = scroll_slot != NONE_IDX
+    if scroll_slot != NONE_IDX {
+        eng.has_scrolls = true
+    }
+}
+
+pub fn LayoutEngine.set_viewport(mut eng: LayoutEngine, w: f32, h: f32) {
+    eng.has_viewport = true
+    eng.viewport = [w, h]
+}
+
+pub fn LayoutEngine.clear_viewport(mut eng: LayoutEngine) {
+    eng.has_viewport = false
+}
+
+@cold
+pub fn LayoutEngine.fail_with(mut eng: LayoutEngine, e: LayoutError) {
+    if eng.err.is_none() {
+        eng.err = .Some(e)
+    }
+}
+
+@inline
+pub fn LayoutEngine.pinned_size(eng: LayoutEngine, idx: u32) -> Option<[f32; 2]> {
+    if !eng.use_pins {
+        return .None
+    }
+    let i = idx.to_u64()
+    if i >= eng.displayed.pins.len() {
+        return .None
+    }
+    let p = eng.displayed.pins[i]
+    if std.f32.is_nan(p[0]) {
+        .None
+    } else {
+        .Some([std.f32.max(p[0], 0.0f32), std.f32.max(p[1], 0.0f32)])
+    }
+}
+
+@inline
+pub fn LayoutEngine.xo(eng: LayoutEngine, s: Style) -> Ext {
+    eng.exts[s.ext.to_u64()]
+}
+
+@inline
+pub fn is_finite_f32(v: f32) -> bool { v < INF_F32 && v > NEG_INF_F32 }
+
+@inline
+pub fn known_size(v: f32) -> f32 { if v < INF_F32 { v } else { -1.0f32 } }
+
+@inline
+pub fn resolve_len(len: Len, base: f32) -> Option<f32> {
+    match len.kind {
+        .Px => .Some(len.v),
+        .Percent => if base >= 0.0f32 && base < INF_F32 { .Some(len.v / 100.0f32 * base) } else { .None },
+        .Auto => .None,
+    }
+}
+
+@inline
+pub fn f32_from_u64(v: u64) -> f32 {
+    std.f32.from_bits((v & 0xFFFF_FFFFu64).to_u32())
+}
+
+@inline
+fn prop_is_set(mask: u32, id: u32) -> bool {
+    ((mask >> id) & 1u32) != 0u32
+}
+
+@inline
+fn slot_word(props: [u64; 16], hi: [u64; 16], id: u32) -> u64 {
+    if id < 16u32 { props[id.to_u64()] } else { hi[(id - 16u32).to_u64()] }
+}
+
+@inline
+fn slot_word_tree(tree: zrowui_core_tree.Tree, ni: u64, mask: u32, id: u32) -> u64 {
+    if id < 16u32 {
+        tree.nodes[ni].props[id.to_u64()]
+    } else if (mask >> 16u32) != 0u32 && tree.nodes[ni].hi_slot != NONE_IDX {
+        tree.his[tree.nodes[ni].hi_slot.to_u64()].slots[(id - 16u32).to_u64()]
+    } else {
+        0u64
+    }
+}
+
+@inline
+fn decode_number(mask: u32, v: u64, id: u32, negative_ok: bool, def: f32) -> f32 {
+    if !prop_is_set(mask, id) { return def }
+    let f = f32_from_u64(v)
+    if (v >> 32u64) == 0u64 && std.f32.is_finite(f) && (negative_ok || f >= 0.0f32) { f } else { def }
+}
+
+@inline
+fn decode_length(mask: u32, v: u64, id: u32) -> Len {
+    if !prop_is_set(mask, id) { return Len.auto() }
+    let f = f32_from_u64(v)
+    let k = (v >> 32u64).to_u32()
+    if std.f32.is_finite(f) && (k == 1u32 || k == 2u32) {
+        Len { kind: if k == 1u32 { .Px } else { .Percent }, v: f }
+    } else {
+        Len.auto()
+    }
+}
+
+@inline
+fn decode_nonneg_length(mask: u32, v: u64, id: u32) -> Len {
+    if !prop_is_set(mask, id) { return Len.auto() }
+    let f = f32_from_u64(v)
+    let k = (v >> 32u64).to_u32()
+    if std.f32.is_finite(f) && f >= 0.0f32 && (k == 1u32 || k == 2u32) {
+        Len { kind: if k == 1u32 { .Px } else { .Percent }, v: f }
+    } else {
+        Len.auto()
+    }
+}
+
+@inline
+pub fn len_of_word(v: u64) -> Len {
+    let f = f32_from_u64(v)
+    let k = (v >> 32u64).to_u32()
+    if std.f32.is_finite(f) && (k == 1u32 || k == 2u32) {
+        Len { kind: if k == 1u32 { .Px } else { .Percent }, v: f }
+    } else {
+        Len.auto()
+    }
+}
+
+@inline
+pub fn gap_len(mask: u32, word: u64, id: u32) -> Len {
+    if !prop_is_set(mask, id) { return Len.px(0.0f32) }
+    let k = (word >> 32u64).to_u32()
+    let v = f32_from_u64(word)
+    if !std.f32.is_finite(v) || v < 0.0f32 { return Len.px(0.0f32) }
+    match k {
+        0u32 | 1u32 => Len.px(v),
+        2u32 => Len.percent(v),
+        _ => Len.px(0.0f32),
+    }
+}
+
+@inline
+pub fn gap_px(g: Len, basis: f32) -> f32 {
+    match g.kind {
+        .Px => g.v,
+        .Percent => if std.f32.is_finite(basis) && basis > 0.0f32 { g.v / 100.0f32 * basis } else { 0.0f32 },
+        .Auto => 0.0f32,
+    }
+}
+
+@inline
+fn decode_align_of(mask: u32, v: u64, id: u32, max_v: u64, def: u8) -> u8 {
+    if prop_is_set(mask, id) && v <= max_v { v.to_u8() } else { def }
+}
+
+@inline
+fn decode_align_cross(mask: u32, v: u64, id: u32, def: u8) -> u8 {
+    if !prop_is_set(mask, id) { return def }
+    let ok = v <= zrowui_core_tree.ALIGN_STRETCH.to_u64()
+        || v == zrowui_core_tree.ALIGN_BASELINE.to_u64()
+        || v == zrowui_core_tree.ALIGN_LAST_BASELINE.to_u64()
+    if ok { v.to_u8() } else { def }
+}
+
+@inline
+pub fn sticky_node(mask: u32, props: [u64; 16], hi: [u64; 16]) -> bool {
+    prop_is_set(mask, zrowui_core_tree.PROP_POSITION)
+        && slot_word(props, hi, zrowui_core_tree.PROP_POSITION) == zrowui_core_tree.POSITION_STICKY.to_u64()
+}
+
+@inline
+fn sticky_node_tree(tree: zrowui_core_tree.Tree, ni: u64, mask: u32) -> bool {
+    prop_is_set(mask, zrowui_core_tree.PROP_POSITION)
+        && slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_POSITION) == zrowui_core_tree.POSITION_STICKY.to_u64()
+}
+
+pub fn leaves_box(mask: u32, props: [u64; 16], hi: [u64; 16]) -> bool {
+    if prop_is_set(mask, zrowui_core_tree.PROP_POSITION)
+        && slot_word(props, hi, zrowui_core_tree.PROP_POSITION) != 0u64
+    {
+        return true
+    }
+    let inset_ids: [u32; 4] = [
+        zrowui_core_tree.PROP_TOP,
+        zrowui_core_tree.PROP_RIGHT,
+        zrowui_core_tree.PROP_BOTTOM,
+        zrowui_core_tree.PROP_LEFT,
+    ]
+    for i in 0u64..4u64 {
+        let id = inset_ids[i]
+        if prop_is_set(mask, id) && !(len_of_word(slot_word(props, hi, id)).kind is .Auto) {
+            return true
+        }
+    }
+    let m_ids: [u32; 5] = [
+        zrowui_core_tree.PROP_MARGIN,
+        zrowui_core_tree.PROP_MARGIN_TOP,
+        zrowui_core_tree.PROP_MARGIN_RIGHT,
+        zrowui_core_tree.PROP_MARGIN_BOTTOM,
+        zrowui_core_tree.PROP_MARGIN_LEFT,
+    ]
+    for i in 0u64..5u64 {
+        let id = m_ids[i]
+        if prop_is_set(mask, id) {
+            let v = slot_word(props, hi, id)
+            if (v >> 32u64) == 0u64 && f32_from_u64(v) < 0.0f32 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether node `idx` can leave its box (position, inset, negative margin) without copying `Node` or `[u64; 16]`.
+pub fn leaves_box_node(tree: zrowui_core_tree.Tree, idx: u32) -> bool {
+    let ni = idx.to_u64()
+    let mask = tree.nodes[ni].mask
+    if mask == 0u32 { return false }
+    if prop_is_set(mask, zrowui_core_tree.PROP_POSITION)
+        && slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_POSITION) != 0u64
+    {
+        return true
+    }
+    if prop_is_set(mask, zrowui_core_tree.PROP_TOP)
+        && !(len_of_word(slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_TOP)).kind is .Auto)
+    { return true }
+    if prop_is_set(mask, zrowui_core_tree.PROP_RIGHT)
+        && !(len_of_word(slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_RIGHT)).kind is .Auto)
+    { return true }
+    if prop_is_set(mask, zrowui_core_tree.PROP_BOTTOM)
+        && !(len_of_word(slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_BOTTOM)).kind is .Auto)
+    { return true }
+    if prop_is_set(mask, zrowui_core_tree.PROP_LEFT)
+        && !(len_of_word(slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_LEFT)).kind is .Auto)
+    { return true }
+    if prop_is_set(mask, zrowui_core_tree.PROP_MARGIN) {
+        let v = tree.nodes[ni].props[zrowui_core_tree.PROP_MARGIN.to_u64()]
+        if (v >> 32u64) == 0u64 && f32_from_u64(v) < 0.0f32 { return true }
+    }
+    if (mask & MARGIN_SIDES_MASK) != 0u32 {
+        if prop_is_set(mask, zrowui_core_tree.PROP_MARGIN_TOP) {
+            let v = slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_MARGIN_TOP)
+            if (v >> 32u64) == 0u64 && f32_from_u64(v) < 0.0f32 { return true }
+        }
+        if prop_is_set(mask, zrowui_core_tree.PROP_MARGIN_RIGHT) {
+            let v = slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_MARGIN_RIGHT)
+            if (v >> 32u64) == 0u64 && f32_from_u64(v) < 0.0f32 { return true }
+        }
+        if prop_is_set(mask, zrowui_core_tree.PROP_MARGIN_BOTTOM) {
+            let v = slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_MARGIN_BOTTOM)
+            if (v >> 32u64) == 0u64 && f32_from_u64(v) < 0.0f32 { return true }
+        }
+        if prop_is_set(mask, zrowui_core_tree.PROP_MARGIN_LEFT) {
+            let v = slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_MARGIN_LEFT)
+            if (v >> 32u64) == 0u64 && f32_from_u64(v) < 0.0f32 { return true }
+        }
+    }
+    false
+}
+
+@inline
+pub fn plain_ext(s: Style) -> Ext {
+    let x = Ext.default_ext()
+    x.m = [s.margin; 4]
+    x
+}
+
+@inline
+fn init_plain_ext(mut x: Ext, margin: f32) {
+    Ext.reset_defaults(mut x)
+    x.m = [margin; 4]
+}
+
+@inline
+fn ensure_ext(mut s: Style, mut x: Ext) {
+    if s.ext != EXT_USED {
+        init_plain_ext(mut x, s.margin)
+        s.ext = EXT_USED
+    }
+}
+
+fn uniform_sides(mut s: Style, mask: u32, props: [u64; 16], hi: [u64; 16], margin: f32) -> bool {
+    let ids: [u32; 4] = [
+        zrowui_core_tree.PROP_MARGIN_TOP,
+        zrowui_core_tree.PROP_MARGIN_RIGHT,
+        zrowui_core_tree.PROP_MARGIN_BOTTOM,
+        zrowui_core_tree.PROP_MARGIN_LEFT,
+    ]
+    let bits: [u32; 4] = [0u32; 4]
+    for i in 0u64..4u64 {
+        let id = ids[i]
+        let v = slot_word(props, hi, id)
+        let f = f32_from_u64(v)
+        let set = prop_is_set(mask, id)
+        if set && (v >> 32u64) == 1u64 {
+            return false
+        }
+        let val = if set && (v >> 32u64) == 0u64 && std.f32.is_finite(f) { f } else { margin }
+        bits[i] = std.f32.to_bits(val)
+    }
+    if bits[0] != bits[1] || bits[0] != bits[2] || bits[0] != bits[3] {
+        return false
+    }
+    s.margin = std.f32.from_bits(bits[0])
+    true
+}
+
+fn uniform_sides_tree(mut s: Style, tree: zrowui_core_tree.Tree, ni: u64, mask: u32, margin: f32) -> bool {
+    let v0 = slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_MARGIN_TOP)
+    let set0 = prop_is_set(mask, zrowui_core_tree.PROP_MARGIN_TOP)
+    if set0 && (v0 >> 32u64) == 1u64 { return false }
+    let f0 = f32_from_u64(v0)
+    let b0 = std.f32.to_bits(if set0 && (v0 >> 32u64) == 0u64 && std.f32.is_finite(f0) { f0 } else { margin })
+
+    let v1 = slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_MARGIN_RIGHT)
+    let set1 = prop_is_set(mask, zrowui_core_tree.PROP_MARGIN_RIGHT)
+    if set1 && (v1 >> 32u64) == 1u64 { return false }
+    let f1 = f32_from_u64(v1)
+    let b1 = std.f32.to_bits(if set1 && (v1 >> 32u64) == 0u64 && std.f32.is_finite(f1) { f1 } else { margin })
+    if b1 != b0 { return false }
+
+    let v2 = slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_MARGIN_BOTTOM)
+    let set2 = prop_is_set(mask, zrowui_core_tree.PROP_MARGIN_BOTTOM)
+    if set2 && (v2 >> 32u64) == 1u64 { return false }
+    let f2 = f32_from_u64(v2)
+    let b2 = std.f32.to_bits(if set2 && (v2 >> 32u64) == 0u64 && std.f32.is_finite(f2) { f2 } else { margin })
+    if b2 != b0 { return false }
+
+    let v3 = slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_MARGIN_LEFT)
+    let set3 = prop_is_set(mask, zrowui_core_tree.PROP_MARGIN_LEFT)
+    if set3 && (v3 >> 32u64) == 1u64 { return false }
+    let f3 = f32_from_u64(v3)
+    let b3 = std.f32.to_bits(if set3 && (v3 >> 32u64) == 0u64 && std.f32.is_finite(f3) { f3 } else { margin })
+    if b3 != b0 { return false }
+
+    s.margin = std.f32.from_bits(b0)
+    true
+}
+
+fn decode_ext_into(mut s: Style, mask: u32, props: [u64; 16], hi: [u64; 16], margin: f32, mut x: Ext) {
+    Ext.reset_defaults(mut x)
+    let m_ids: [u32; 4] = [
+        zrowui_core_tree.PROP_MARGIN_TOP,
+        zrowui_core_tree.PROP_MARGIN_RIGHT,
+        zrowui_core_tree.PROP_MARGIN_BOTTOM,
+        zrowui_core_tree.PROP_MARGIN_LEFT,
+    ]
+    for i in 0u64..4u64 {
+        let id = m_ids[i]
+        let set = prop_is_set(mask, id)
+        if !set {
+            x.m[i] = margin
+            continue
+        }
+        let v = slot_word(props, hi, id)
+        let f = f32_from_u64(v)
+        if (v >> 32u64) == 1u64 {
+            x.m[i] = 0.0f32
+            s.auto_m = s.auto_m | (1u8 << i.to_u8())
+        } else if (v >> 32u64) == 0u64 && std.f32.is_finite(f) {
+            x.m[i] = f
+        } else {
+            x.m[i] = margin
+        }
+    }
+    x.align_items = decode_align_cross(mask, slot_word(props, hi, zrowui_core_tree.PROP_ALIGN_ITEMS), zrowui_core_tree.PROP_ALIGN_ITEMS, zrowui_core_tree.ALIGN_STRETCH)
+    x.align_self = decode_align_cross(mask, slot_word(props, hi, zrowui_core_tree.PROP_ALIGN_SELF), zrowui_core_tree.PROP_ALIGN_SELF, zrowui_core_tree.ALIGN_AUTO_SENTINEL)
+    x.justify = decode_align_of(mask, slot_word(props, hi, zrowui_core_tree.PROP_JUSTIFY_CONTENT), zrowui_core_tree.PROP_JUSTIFY_CONTENT, 6u64, zrowui_core_tree.ALIGN_START)
+    let jc = slot_word(props, hi, zrowui_core_tree.PROP_JUSTIFY_CONTENT)
+    if prop_is_set(mask, zrowui_core_tree.PROP_JUSTIFY_CONTENT) && jc <= zrowui_core_tree.ALIGN_NORMAL.to_u64() {
+        x.grid_justify = jc.to_u8()
+    }
+    x.absolute = prop_is_set(mask, zrowui_core_tree.PROP_POSITION)
+        && slot_word(props, hi, zrowui_core_tree.PROP_POSITION) == 1u64
+    s.abs = x.absolute
+    x.gap_row = gap_len(mask, slot_word(props, hi, zrowui_core_tree.PROP_GAP_ROW), zrowui_core_tree.PROP_GAP_ROW)
+    x.gap_column = gap_len(mask, slot_word(props, hi, zrowui_core_tree.PROP_GAP_COLUMN), zrowui_core_tree.PROP_GAP_COLUMN)
+    x.gap_row_set = prop_is_set(mask, zrowui_core_tree.PROP_GAP_ROW)
+    x.gap_column_set = prop_is_set(mask, zrowui_core_tree.PROP_GAP_COLUMN)
+    x.min_w = decode_nonneg_length(mask, slot_word(props, hi, zrowui_core_tree.PROP_MIN_WIDTH), zrowui_core_tree.PROP_MIN_WIDTH)
+    x.max_w = decode_nonneg_length(mask, slot_word(props, hi, zrowui_core_tree.PROP_MAX_WIDTH), zrowui_core_tree.PROP_MAX_WIDTH)
+    x.min_h = decode_nonneg_length(mask, slot_word(props, hi, zrowui_core_tree.PROP_MIN_HEIGHT), zrowui_core_tree.PROP_MIN_HEIGHT)
+    x.max_h = decode_nonneg_length(mask, slot_word(props, hi, zrowui_core_tree.PROP_MAX_HEIGHT), zrowui_core_tree.PROP_MAX_HEIGHT)
+    x.basis = decode_nonneg_length(mask, slot_word(props, hi, zrowui_core_tree.PROP_FLEX_BASIS), zrowui_core_tree.PROP_FLEX_BASIS)
+    let in_ids: [u32; 4] = [
+        zrowui_core_tree.PROP_TOP,
+        zrowui_core_tree.PROP_RIGHT,
+        zrowui_core_tree.PROP_BOTTOM,
+        zrowui_core_tree.PROP_LEFT,
+    ]
+    if sticky_node(mask, props, hi) {
+        x.inset = [Len.auto(); 4]
+        x.inset_set = false
+    } else {
+        let any_in = false
+        for i in 0u64..4u64 {
+            let l = decode_length(mask, slot_word(props, hi, in_ids[i]), in_ids[i])
+            x.inset[i] = l
+            if !(l.kind is .Auto) { any_in = true }
+        }
+        x.inset_set = any_in
+    }
+}
+
+fn decode_ext_into_tree(mut s: Style, tree: zrowui_core_tree.Tree, ni: u64, mask: u32, margin: f32, mut x: Ext) {
+    Ext.reset_defaults(mut x)
+    if (mask & MARGIN_SIDES_MASK) == 0u32 {
+        x.m = [margin; 4]
+    } else {
+        if prop_is_set(mask, zrowui_core_tree.PROP_MARGIN_TOP) {
+            let v = slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_MARGIN_TOP)
+            let f = f32_from_u64(v)
+            if (v >> 32u64) == 1u64 { x.m[0] = 0.0f32; s.auto_m = s.auto_m | 1u8 }
+            else if (v >> 32u64) == 0u64 && std.f32.is_finite(f) { x.m[0] = f }
+            else { x.m[0] = margin }
+        } else { x.m[0] = margin }
+        if prop_is_set(mask, zrowui_core_tree.PROP_MARGIN_RIGHT) {
+            let v = slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_MARGIN_RIGHT)
+            let f = f32_from_u64(v)
+            if (v >> 32u64) == 1u64 { x.m[1] = 0.0f32; s.auto_m = s.auto_m | 2u8 }
+            else if (v >> 32u64) == 0u64 && std.f32.is_finite(f) { x.m[1] = f }
+            else { x.m[1] = margin }
+        } else { x.m[1] = margin }
+        if prop_is_set(mask, zrowui_core_tree.PROP_MARGIN_BOTTOM) {
+            let v = slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_MARGIN_BOTTOM)
+            let f = f32_from_u64(v)
+            if (v >> 32u64) == 1u64 { x.m[2] = 0.0f32; s.auto_m = s.auto_m | 4u8 }
+            else if (v >> 32u64) == 0u64 && std.f32.is_finite(f) { x.m[2] = f }
+            else { x.m[2] = margin }
+        } else { x.m[2] = margin }
+        if prop_is_set(mask, zrowui_core_tree.PROP_MARGIN_LEFT) {
+            let v = slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_MARGIN_LEFT)
+            let f = f32_from_u64(v)
+            if (v >> 32u64) == 1u64 { x.m[3] = 0.0f32; s.auto_m = s.auto_m | 8u8 }
+            else if (v >> 32u64) == 0u64 && std.f32.is_finite(f) { x.m[3] = f }
+            else { x.m[3] = margin }
+        } else { x.m[3] = margin }
+    }
+    if prop_is_set(mask, zrowui_core_tree.PROP_ALIGN_ITEMS) {
+        let v = slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_ALIGN_ITEMS)
+        x.align_items = decode_align_cross(mask, v, zrowui_core_tree.PROP_ALIGN_ITEMS, zrowui_core_tree.ALIGN_STRETCH)
+    }
+    if prop_is_set(mask, zrowui_core_tree.PROP_ALIGN_SELF) {
+        let v = slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_ALIGN_SELF)
+        x.align_self = decode_align_cross(mask, v, zrowui_core_tree.PROP_ALIGN_SELF, zrowui_core_tree.ALIGN_AUTO_SENTINEL)
+    }
+    if prop_is_set(mask, zrowui_core_tree.PROP_JUSTIFY_CONTENT) {
+        let jc = slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_JUSTIFY_CONTENT)
+        x.justify = if jc <= 6u64 { jc.to_u8() } else { zrowui_core_tree.ALIGN_START }
+        if jc <= zrowui_core_tree.ALIGN_NORMAL.to_u64() {
+            x.grid_justify = jc.to_u8()
+        }
+    }
+    if prop_is_set(mask, zrowui_core_tree.PROP_POSITION) {
+        let pos = slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_POSITION)
+        x.absolute = pos == 1u64
+        s.abs = x.absolute
+    }
+    if prop_is_set(mask, zrowui_core_tree.PROP_GAP_ROW) {
+        x.gap_row = gap_len(mask, slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_GAP_ROW), zrowui_core_tree.PROP_GAP_ROW)
+        x.gap_row_set = true
+    }
+    if prop_is_set(mask, zrowui_core_tree.PROP_GAP_COLUMN) {
+        x.gap_column = gap_len(mask, slot_word_tree(tree, ni, mask, zrowui_core_tree.PROP_GAP_COLUMN), zrowui_core_tree.PROP_GAP_COLUMN)
+        x.gap_column_set = true
+    }
+    if (mask >> 16u32) != 0u32 && tree.nodes[ni].hi_slot != NONE_IDX {
+        let hs = tree.nodes[ni].hi_slot.to_u64()
+        if prop_is_set(mask, zrowui_core_tree.PROP_MIN_WIDTH) {
+            x.min_w = decode_nonneg_length(mask, tree.his[hs].slots[(zrowui_core_tree.PROP_MIN_WIDTH - 16u32).to_u64()], zrowui_core_tree.PROP_MIN_WIDTH)
+        }
+        if prop_is_set(mask, zrowui_core_tree.PROP_MAX_WIDTH) {
+            x.max_w = decode_nonneg_length(mask, tree.his[hs].slots[(zrowui_core_tree.PROP_MAX_WIDTH - 16u32).to_u64()], zrowui_core_tree.PROP_MAX_WIDTH)
+        }
+        if prop_is_set(mask, zrowui_core_tree.PROP_MIN_HEIGHT) {
+            x.min_h = decode_nonneg_length(mask, tree.his[hs].slots[(zrowui_core_tree.PROP_MIN_HEIGHT - 16u32).to_u64()], zrowui_core_tree.PROP_MIN_HEIGHT)
+        }
+        if prop_is_set(mask, zrowui_core_tree.PROP_MAX_HEIGHT) {
+            x.max_h = decode_nonneg_length(mask, tree.his[hs].slots[(zrowui_core_tree.PROP_MAX_HEIGHT - 16u32).to_u64()], zrowui_core_tree.PROP_MAX_HEIGHT)
+        }
+        if prop_is_set(mask, zrowui_core_tree.PROP_FLEX_BASIS) {
+            x.basis = decode_nonneg_length(mask, tree.his[hs].slots[(zrowui_core_tree.PROP_FLEX_BASIS - 16u32).to_u64()], zrowui_core_tree.PROP_FLEX_BASIS)
+        }
+        if !sticky_node_tree(tree, ni, mask) {
+            let any_in = false
+            if prop_is_set(mask, zrowui_core_tree.PROP_TOP) {
+                let l = decode_length(mask, tree.his[hs].slots[(zrowui_core_tree.PROP_TOP - 16u32).to_u64()], zrowui_core_tree.PROP_TOP)
+                x.inset[0] = l
+                if !(l.kind is .Auto) { any_in = true }
+            }
+            if prop_is_set(mask, zrowui_core_tree.PROP_RIGHT) {
+                let l = decode_length(mask, tree.his[hs].slots[(zrowui_core_tree.PROP_RIGHT - 16u32).to_u64()], zrowui_core_tree.PROP_RIGHT)
+                x.inset[1] = l
+                if !(l.kind is .Auto) { any_in = true }
+            }
+            if prop_is_set(mask, zrowui_core_tree.PROP_BOTTOM) {
+                let l = decode_length(mask, tree.his[hs].slots[(zrowui_core_tree.PROP_BOTTOM - 16u32).to_u64()], zrowui_core_tree.PROP_BOTTOM)
+                x.inset[2] = l
+                if !(l.kind is .Auto) { any_in = true }
+            }
+            if prop_is_set(mask, zrowui_core_tree.PROP_LEFT) {
+                let l = decode_length(mask, tree.his[hs].slots[(zrowui_core_tree.PROP_LEFT - 16u32).to_u64()], zrowui_core_tree.PROP_LEFT)
+                x.inset[3] = l
+                if !(l.kind is .Auto) { any_in = true }
+            }
+            x.inset_set = any_in
+        }
+    }
+}
+
+/// Dense mask for padding, margin, grow, and shrink (`props 1,2,5,6,7,8,9`).
+pub const DENSE_EXTRA_MASK: u32 = (1u32 << zrowui_core_tree.PROP_GROW)
+    | (1u32 << zrowui_core_tree.PROP_SHRINK)
+    | (1u32 << zrowui_core_tree.PROP_MARGIN)
+    | (1u32 << zrowui_core_tree.PROP_PADDING_TOP)
+    | (1u32 << zrowui_core_tree.PROP_PADDING_RIGHT)
+    | (1u32 << zrowui_core_tree.PROP_PADDING_BOTTOM)
+    | (1u32 << zrowui_core_tree.PROP_PADDING_LEFT)
+
+/// Decodes a plain node (`(mask & EXT_MASK) == 0`) directly into a `Style` value with zero `Ext` or `LayState` COW calls.
+@inline
+@overflow(wrap)
+pub fn decode_plain_style(tree: zrowui_core_tree.Tree, ni: u64, mask: u32, is_row: bool) -> Style {
+    if mask == 0u32 {
+        return Style.default_style()
+    }
+    let pt: f32 = 0.0f32
+    let pr: f32 = 0.0f32
+    let pb: f32 = 0.0f32
+    let pl: f32 = 0.0f32
+    let margin: f32 = 0.0f32
+    let grow: f32 = 0.0f32
+    let shrink: f32 = 1.0f32
+    if (mask & DENSE_EXTRA_MASK) != 0u32 {
+        if (mask & (1u32 << zrowui_core_tree.PROP_PADDING_TOP)) != 0u32 {
+            pt = decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_PADDING_TOP.to_u64()], zrowui_core_tree.PROP_PADDING_TOP, false, 0.0f32)
+        }
+        if (mask & (1u32 << zrowui_core_tree.PROP_PADDING_RIGHT)) != 0u32 {
+            pr = decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_PADDING_RIGHT.to_u64()], zrowui_core_tree.PROP_PADDING_RIGHT, false, 0.0f32)
+        }
+        if (mask & (1u32 << zrowui_core_tree.PROP_PADDING_BOTTOM)) != 0u32 {
+            pb = decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_PADDING_BOTTOM.to_u64()], zrowui_core_tree.PROP_PADDING_BOTTOM, false, 0.0f32)
+        }
+        if (mask & (1u32 << zrowui_core_tree.PROP_PADDING_LEFT)) != 0u32 {
+            pl = decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_PADDING_LEFT.to_u64()], zrowui_core_tree.PROP_PADDING_LEFT, false, 0.0f32)
+        }
+        if (mask & (1u32 << zrowui_core_tree.PROP_MARGIN)) != 0u32 {
+            margin = decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_MARGIN.to_u64()], zrowui_core_tree.PROP_MARGIN, true, 0.0f32)
+        }
+        if (mask & (1u32 << zrowui_core_tree.PROP_GROW)) != 0u32 {
+            grow = decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_GROW.to_u64()], zrowui_core_tree.PROP_GROW, false, 0.0f32)
+        }
+        if (mask & (1u32 << zrowui_core_tree.PROP_SHRINK)) != 0u32 {
+            shrink = decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_SHRINK.to_u64()], zrowui_core_tree.PROP_SHRINK, false, 1.0f32)
+        }
+    }
+    let w_kind = LenKind.Auto
+    let w_v: f32 = 0.0f32
+    if (mask & (1u32 << zrowui_core_tree.PROP_WIDTH)) != 0u32 {
+        let vw = tree.nodes[ni].props[zrowui_core_tree.PROP_WIDTH.to_u64()]
+        let fw = f32_from_u64(vw)
+        let kw = (vw >> 32u64).to_u32()
+        if std.f32.is_finite(fw) && fw >= 0.0f32 && (kw == 1u32 || kw == 2u32) {
+            w_kind = if kw == 1u32 { .Px } else { .Percent }
+            w_v = fw
+        }
+    }
+    let h_kind = LenKind.Auto
+    let h_v: f32 = 0.0f32
+    if (mask & (1u32 << zrowui_core_tree.PROP_HEIGHT)) != 0u32 {
+        let vh = tree.nodes[ni].props[zrowui_core_tree.PROP_HEIGHT.to_u64()]
+        let fh = f32_from_u64(vh)
+        let kh = (vh >> 32u64).to_u32()
+        if std.f32.is_finite(fh) && fh >= 0.0f32 && (kh == 1u32 || kh == 2u32) {
+            h_kind = if kh == 1u32 { .Px } else { .Percent }
+            h_v = fh
+        }
+    }
+    Style {
+        row: is_row,
+        grow: grow,
+        shrink: shrink,
+        width: Len { kind: w_kind, v: w_v },
+        height: Len { kind: h_kind, v: h_v },
+        margin: margin,
+        auto_m: 0u8,
+        pad_top: pt,
+        pad_right: pr,
+        pad_bottom: pb,
+        pad_left: pl,
+        pad_x: pr + pl,
+        pad_y: pt + pb,
+        ext: 0u32,
+        abs: false,
+        content: false,
+    }
+}
+
+/// Decodes dense layout properties `0..28` directly into `eng.lays[ni].s` in a single struct write.
+/// Eliminates per-field COW checks on `eng.lays`, zero `[u64; 16]` copy, zero `Ext` init on plain nodes.
+@inline
+@overflow(wrap)
+pub fn decode_style_into_lay(tree: zrowui_core_tree.Tree, ni: u64, mut eng: LayoutEngine) {
+    let mask = tree.nodes[ni].mask
+    if mask == 0u32 {
+        eng.lays[ni].s = Style.default_style()
+        return
+    }
+    let pt: f32 = if (mask & (1u32 << zrowui_core_tree.PROP_PADDING_TOP)) != 0u32 {
+        decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_PADDING_TOP.to_u64()], zrowui_core_tree.PROP_PADDING_TOP, false, 0.0f32)
+    } else { 0.0f32 }
+    let pr: f32 = if (mask & (1u32 << zrowui_core_tree.PROP_PADDING_RIGHT)) != 0u32 {
+        decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_PADDING_RIGHT.to_u64()], zrowui_core_tree.PROP_PADDING_RIGHT, false, 0.0f32)
+    } else { 0.0f32 }
+    let pb: f32 = if (mask & (1u32 << zrowui_core_tree.PROP_PADDING_BOTTOM)) != 0u32 {
+        decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_PADDING_BOTTOM.to_u64()], zrowui_core_tree.PROP_PADDING_BOTTOM, false, 0.0f32)
+    } else { 0.0f32 }
+    let pl: f32 = if (mask & (1u32 << zrowui_core_tree.PROP_PADDING_LEFT)) != 0u32 {
+        decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_PADDING_LEFT.to_u64()], zrowui_core_tree.PROP_PADDING_LEFT, false, 0.0f32)
+    } else { 0.0f32 }
+    let margin: f32 = if (mask & (1u32 << zrowui_core_tree.PROP_MARGIN)) != 0u32 {
+        decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_MARGIN.to_u64()], zrowui_core_tree.PROP_MARGIN, true, 0.0f32)
+    } else { 0.0f32 }
+    let is_row = if (mask & (1u32 << zrowui_core_tree.PROP_DIRECTION)) != 0u32 {
+        let dir = tree.nodes[ni].props[zrowui_core_tree.PROP_DIRECTION.to_u64()]
+        dir == zrowui_core_tree.DIRECTION_ROW || dir == zrowui_core_tree.DIRECTION_ROW_REVERSE
+    } else { false }
+    let grow: f32 = if (mask & (1u32 << zrowui_core_tree.PROP_GROW)) != 0u32 {
+        decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_GROW.to_u64()], zrowui_core_tree.PROP_GROW, false, 0.0f32)
+    } else { 0.0f32 }
+    let shrink: f32 = if (mask & (1u32 << zrowui_core_tree.PROP_SHRINK)) != 0u32 {
+        decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_SHRINK.to_u64()], zrowui_core_tree.PROP_SHRINK, false, 1.0f32)
+    } else { 1.0f32 }
+    let w_kind = LenKind.Auto
+    let w_v: f32 = 0.0f32
+    if (mask & (1u32 << zrowui_core_tree.PROP_WIDTH)) != 0u32 {
+        let vw = tree.nodes[ni].props[zrowui_core_tree.PROP_WIDTH.to_u64()]
+        let fw = f32_from_u64(vw)
+        let kw = (vw >> 32u64).to_u32()
+        if std.f32.is_finite(fw) && fw >= 0.0f32 && (kw == 1u32 || kw == 2u32) {
+            w_kind = if kw == 1u32 { .Px } else { .Percent }
+            w_v = fw
+        }
+    }
+    let h_kind = LenKind.Auto
+    let h_v: f32 = 0.0f32
+    if (mask & (1u32 << zrowui_core_tree.PROP_HEIGHT)) != 0u32 {
+        let vh = tree.nodes[ni].props[zrowui_core_tree.PROP_HEIGHT.to_u64()]
+        let fh = f32_from_u64(vh)
+        let kh = (vh >> 32u64).to_u32()
+        if std.f32.is_finite(fh) && fh >= 0.0f32 && (kh == 1u32 || kh == 2u32) {
+            h_kind = if kh == 1u32 { .Px } else { .Percent }
+            h_v = fh
+        }
+    }
+    let s = Style {
+        row: is_row,
+        grow: grow,
+        shrink: shrink,
+        width: Len { kind: w_kind, v: w_v },
+        height: Len { kind: h_kind, v: h_v },
+        margin: margin,
+        auto_m: 0u8,
+        pad_top: pt,
+        pad_right: pr,
+        pad_bottom: pb,
+        pad_left: pl,
+        pad_x: pr + pl,
+        pad_y: pt + pb,
+        ext: 0u32,
+        abs: false,
+        content: false,
+    }
+    if (mask & EXT_MASK) != 0u32 {
+        if ((mask & EXT_MASK) & (0xFFFF_FFFFu32 ^ MARGIN_SIDES_MASK)) == 0u32
+            && uniform_sides_tree(mut s, tree, ni, mask, margin)
+        {
+            eng.lays[ni].s = s
+            return
+        }
+        decode_ext_into_tree(mut s, tree, ni, mask, margin, mut eng.decode_ext)
+        s.ext = EXT_USED
+    }
+    eng.lays[ni].s = s
+}
+
+/// Decodes dense layout properties `0..28` directly from `tree.nodes[ni]` without copying `Node`, `[u64; 16]`, or `Ext`.
+/// Only initializes `x` when `s.ext == EXT_USED`.
+pub fn decode_style_from_tree(tree: zrowui_core_tree.Tree, ni: u64, mut x: Ext) -> Style {
+    let mask = tree.nodes[ni].mask
+    let pt: f32 = if prop_is_set(mask, zrowui_core_tree.PROP_PADDING_TOP) {
+        decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_PADDING_TOP.to_u64()], zrowui_core_tree.PROP_PADDING_TOP, false, 0.0f32)
+    } else { 0.0f32 }
+    let pr: f32 = if prop_is_set(mask, zrowui_core_tree.PROP_PADDING_RIGHT) {
+        decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_PADDING_RIGHT.to_u64()], zrowui_core_tree.PROP_PADDING_RIGHT, false, 0.0f32)
+    } else { 0.0f32 }
+    let pb: f32 = if prop_is_set(mask, zrowui_core_tree.PROP_PADDING_BOTTOM) {
+        decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_PADDING_BOTTOM.to_u64()], zrowui_core_tree.PROP_PADDING_BOTTOM, false, 0.0f32)
+    } else { 0.0f32 }
+    let pl: f32 = if prop_is_set(mask, zrowui_core_tree.PROP_PADDING_LEFT) {
+        decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_PADDING_LEFT.to_u64()], zrowui_core_tree.PROP_PADDING_LEFT, false, 0.0f32)
+    } else { 0.0f32 }
+    let margin: f32 = if prop_is_set(mask, zrowui_core_tree.PROP_MARGIN) {
+        decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_MARGIN.to_u64()], zrowui_core_tree.PROP_MARGIN, true, 0.0f32)
+    } else { 0.0f32 }
+    let is_row = if prop_is_set(mask, zrowui_core_tree.PROP_DIRECTION) {
+        let dir = tree.nodes[ni].props[zrowui_core_tree.PROP_DIRECTION.to_u64()]
+        dir == zrowui_core_tree.DIRECTION_ROW || dir == zrowui_core_tree.DIRECTION_ROW_REVERSE
+    } else { false }
+    let grow: f32 = if prop_is_set(mask, zrowui_core_tree.PROP_GROW) {
+        decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_GROW.to_u64()], zrowui_core_tree.PROP_GROW, false, 0.0f32)
+    } else { 0.0f32 }
+    let shrink: f32 = if prop_is_set(mask, zrowui_core_tree.PROP_SHRINK) {
+        decode_number(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_SHRINK.to_u64()], zrowui_core_tree.PROP_SHRINK, false, 1.0f32)
+    } else { 1.0f32 }
+    let width = if prop_is_set(mask, zrowui_core_tree.PROP_WIDTH) {
+        decode_nonneg_length(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_WIDTH.to_u64()], zrowui_core_tree.PROP_WIDTH)
+    } else { Len.auto() }
+    let height = if prop_is_set(mask, zrowui_core_tree.PROP_HEIGHT) {
+        decode_nonneg_length(mask, tree.nodes[ni].props[zrowui_core_tree.PROP_HEIGHT.to_u64()], zrowui_core_tree.PROP_HEIGHT)
+    } else { Len.auto() }
+    let s = Style {
+        row: is_row,
+        grow: grow,
+        shrink: shrink,
+        width: width,
+        height: height,
+        margin: margin,
+        auto_m: 0u8,
+        pad_top: pt,
+        pad_right: pr,
+        pad_bottom: pb,
+        pad_left: pl,
+        pad_x: pr + pl,
+        pad_y: pt + pb,
+        ext: 0u32,
+        abs: false,
+        content: false,
+    }
+    if (mask & EXT_MASK) != 0u32 {
+        if ((mask & EXT_MASK) & (0xFFFF_FFFFu32 ^ MARGIN_SIDES_MASK)) == 0u32
+            && uniform_sides_tree(mut s, tree, ni, mask, margin)
+        {
+            return s
+        }
+        decode_ext_into_tree(mut s, tree, ni, mask, margin, mut x)
+        s.ext = EXT_USED
+    }
+    s
+}
+
+/// Decodes dense layout properties `0..28` into `(Style, Ext)`.
+pub fn decode_style(mask: u32, props: [u64; 16], hi: [u64; 16]) -> (Style, Ext) {
+    let pt = decode_number(mask, props[zrowui_core_tree.PROP_PADDING_TOP.to_u64()], zrowui_core_tree.PROP_PADDING_TOP, false, 0.0f32)
+    let pr = decode_number(mask, props[zrowui_core_tree.PROP_PADDING_RIGHT.to_u64()], zrowui_core_tree.PROP_PADDING_RIGHT, false, 0.0f32)
+    let pb = decode_number(mask, props[zrowui_core_tree.PROP_PADDING_BOTTOM.to_u64()], zrowui_core_tree.PROP_PADDING_BOTTOM, false, 0.0f32)
+    let pl = decode_number(mask, props[zrowui_core_tree.PROP_PADDING_LEFT.to_u64()], zrowui_core_tree.PROP_PADDING_LEFT, false, 0.0f32)
+    let margin = decode_number(mask, props[zrowui_core_tree.PROP_MARGIN.to_u64()], zrowui_core_tree.PROP_MARGIN, true, 0.0f32)
+    let dir = props[zrowui_core_tree.PROP_DIRECTION.to_u64()]
+    let s = Style {
+        row: prop_is_set(mask, zrowui_core_tree.PROP_DIRECTION)
+            && (dir == zrowui_core_tree.DIRECTION_ROW || dir == zrowui_core_tree.DIRECTION_ROW_REVERSE),
+        grow: decode_number(mask, props[zrowui_core_tree.PROP_GROW.to_u64()], zrowui_core_tree.PROP_GROW, false, 0.0f32),
+        shrink: decode_number(mask, props[zrowui_core_tree.PROP_SHRINK.to_u64()], zrowui_core_tree.PROP_SHRINK, false, 1.0f32),
+        width: decode_nonneg_length(mask, props[zrowui_core_tree.PROP_WIDTH.to_u64()], zrowui_core_tree.PROP_WIDTH),
+        height: decode_nonneg_length(mask, props[zrowui_core_tree.PROP_HEIGHT.to_u64()], zrowui_core_tree.PROP_HEIGHT),
+        margin: margin,
+        auto_m: 0u8,
+        pad_top: pt,
+        pad_right: pr,
+        pad_bottom: pb,
+        pad_left: pl,
+        pad_x: pr + pl,
+        pad_y: pt + pb,
+        ext: 0u32,
+        abs: false,
+        content: false,
+    }
+    let x = Ext.default_ext()
+    if (mask & EXT_MASK) != 0u32 {
+        if ((mask & EXT_MASK) & (0xFFFF_FFFFu32 ^ MARGIN_SIDES_MASK)) == 0u32
+            && uniform_sides(mut s, mask, props, hi, margin)
+        {
+            return (s, x)
+        }
+        decode_ext_into(mut s, mask, props, hi, margin, mut x)
+        s.ext = EXT_USED
+    }
+    (s, x)
+}
+
+@inline
+pub fn add_border(mut s: Style, mut x: Ext, border: [f32; 4]) {
+    if !(border[0] > 0.0f32 || border[1] > 0.0f32 || border[2] > 0.0f32 || border[3] > 0.0f32) {
+        return
+    }
+    s.pad_x = s.pad_right + s.pad_left + border[1] + border[3]
+    s.pad_y = s.pad_top + s.pad_bottom + border[0] + border[2]
+    ensure_ext(mut s, mut x)
+    x.border = border
+}
+
+@inline
+pub fn add_wrap(mut s: Style, mut x: Ext, wrap: u8, align_content: u8) {
+    if wrap == zrowui_core_tree.WRAP_NONE { return }
+    ensure_ext(mut s, mut x)
+    x.wrap = wrap
+    x.align_content = zrowui_core_tree.align_normal_start(align_content)
+}
+
+@inline
+pub fn add_clip(mut s: Style, mut x: Ext, clip: bool) {
+    if !clip { return }
+    ensure_ext(mut s, mut x)
+    x.clip = true
+}
+
+@inline
+pub fn add_container(mut s: Style, mut x: Ext, container_type: u8) {
+    if container_type == zrowui_core_tree.CONTAINER_TYPE_NORMAL.to_u8() { return }
+    ensure_ext(mut s, mut x)
+    x.container_type = container_type
+}
+
+@inline
+pub fn add_stack(mut s: Style, mut x: Ext, stack: bool) {
+    if !stack { return }
+    ensure_ext(mut s, mut x)
+    x.stack = true
+}
+
+@inline
+pub fn add_ratio(mut s: Style, mut x: Ext, ratio: f32) {
+    if !(ratio > 0.0f32) { return }
+    ensure_ext(mut s, mut x)
+    x.ratio = ratio
+}
+
+@inline
+pub fn add_reverse(mut s: Style, mut x: Ext, mask: u32, props: [u64; 16]) {
+    if !prop_is_set(mask, zrowui_core_tree.PROP_DIRECTION) { return }
+    let v = props[zrowui_core_tree.PROP_DIRECTION.to_u64()]
+    if v != zrowui_core_tree.DIRECTION_ROW_REVERSE && v != zrowui_core_tree.DIRECTION_COLUMN_REVERSE { return }
+    ensure_ext(mut s, mut x)
+    x.reverse = true
+}
+
+@inline
+pub fn add_reverse_tree(mut s: Style, mut x: Ext, tree: zrowui_core_tree.Tree, ni: u64, mask: u32) {
+    if !prop_is_set(mask, zrowui_core_tree.PROP_DIRECTION) { return }
+    let v = tree.nodes[ni].props[zrowui_core_tree.PROP_DIRECTION.to_u64()]
+    if v != zrowui_core_tree.DIRECTION_ROW_REVERSE && v != zrowui_core_tree.DIRECTION_COLUMN_REVERSE { return }
+    ensure_ext(mut s, mut x)
+    x.reverse = true
+}
+
+@inline
+pub fn aligns_baseline(x: Ext) -> bool {
+    x.align_items == zrowui_core_tree.ALIGN_BASELINE
+        || x.align_items == zrowui_core_tree.ALIGN_LAST_BASELINE
+        || x.align_self == zrowui_core_tree.ALIGN_BASELINE
+        || x.align_self == zrowui_core_tree.ALIGN_LAST_BASELINE
+}
+
+@inline
+pub fn grid_wanted(container: bool, justify_self: u8, lines: [u64; 4]) -> bool {
+    let auto_l = zrowui_core_tree.GRID_LINE_AUTO
+    container
+        || justify_self != zrowui_core_tree.ALIGN_AUTO_VALUE
+        || lines[0] != auto_l
+        || lines[1] != auto_l
+        || lines[2] != auto_l
+        || lines[3] != auto_l
+}
+
+pub fn add_grid(
+    mut s: Style,
+    mut x: Ext,
+    container: bool,
+    cols: GridTrackRef,
+    rows: GridTrackRef,
+    auto_cols: GridTrackRef,
+    auto_rows: GridTrackRef,
+    flow: u8,
+    justify_items: u8,
+    justify_self: u8,
+    align_content: u8,
+    lines: [u64; 4],
+) -> Option<GridCold> {
+    if !grid_wanted(container, justify_self, lines) {
+        return .None
+    }
+    let auto_l = zrowui_core_tree.GRID_LINE_AUTO
+    let placed = lines[0] != auto_l || lines[1] != auto_l || lines[2] != auto_l || lines[3] != auto_l
+    ensure_ext(mut s, mut x)
+    x.grid = container
+    x.grid_item = placed
+    x.grid_flow = flow
+    x.justify_items = justify_items
+    x.justify_self = justify_self
+    x.align_content = align_content
+    if container || placed {
+        .Some(GridCold { columns: cols, rows: rows, auto_columns: auto_cols, auto_rows: auto_rows, lines: lines })
+    } else {
+        .None
+    }
+}
+
+/// Applies start/end margins, paddings, and insets (`LogicalEdges`) against `rtl` before `add_border`.
+pub fn add_logical(mut s: Style, mut x: Ext, lg: zrowui_core_tree.LogicalEdges, rtl: bool) {
+    let box_mask: u16 = (1u16 << 0u16) | (1u16 << 1u16) | (1u16 << 4u16) | (1u16 << 5u16) | (1u16 << 8u16) | (1u16 << 9u16)
+    let set = lg.set_mask & box_mask
+    if set == 0u16 { return }
+    let start_i: u64 = if rtl { 1u64 } else { 3u64 }
+    let end_i: u64 = if rtl { 3u64 } else { 1u64 }
+    if (set & ((1u16 << 4u16) | (1u16 << 5u16))) != 0u16 {
+        let pad: [f32; 4] = [s.pad_top, s.pad_right, s.pad_bottom, s.pad_left]
+        if (set & (1u16 << 4u16)) != 0u16 { pad[start_i] = lg.pad_start }
+        if (set & (1u16 << 5u16)) != 0u16 { pad[end_i] = lg.pad_end }
+        s.pad_right = pad[1]
+        s.pad_left = pad[3]
+        s.pad_x = s.pad_right + s.pad_left
+    }
+    if (set & ((1u16 << 0u16) | (1u16 << 1u16) | (1u16 << 8u16) | (1u16 << 9u16))) == 0u16 {
+        return
+    }
+    ensure_ext(mut s, mut x)
+    if (set & (1u16 << 0u16)) != 0u16 {
+        let is_auto = (lg.set_mask & (1u16 << 2u16)) != 0u16
+        x.m[start_i] = if is_auto { 0.0f32 } else { lg.margin_start }
+        let b = 1u8 << start_i.to_u8()
+        s.auto_m = if is_auto { s.auto_m | b } else { s.auto_m & (0xFFu8 ^ b) }
+    }
+    if (set & (1u16 << 1u16)) != 0u16 {
+        let is_auto = (lg.set_mask & (1u16 << 3u16)) != 0u16
+        x.m[end_i] = if is_auto { 0.0f32 } else { lg.margin_end }
+        let b = 1u8 << end_i.to_u8()
+        s.auto_m = if is_auto { s.auto_m | b } else { s.auto_m & (0xFFu8 ^ b) }
+    }
+    if (set & (1u16 << 8u16)) != 0u16 { x.inset[start_i] = len_of_word(lg.inset_start) }
+    if (set & (1u16 << 9u16)) != 0u16 { x.inset[end_i] = len_of_word(lg.inset_end) }
+    x.inset_set = !(x.inset[0].kind is .Auto)
+        || !(x.inset[1].kind is .Auto)
+        || !(x.inset[2].kind is .Auto)
+        || !(x.inset[3].kind is .Auto)
+}
+
+@inline
+pub fn add_rtl(mut s: Style, mut x: Ext) {
+    ensure_ext(mut s, mut x)
+    x.rtl = true
+}
+
+@inline
+pub fn add_mirror(mut s: Style, mut x: Ext) {
+    if s.ext != EXT_USED { return }
+    let tmp_m = x.m[1]
+    x.m[1] = x.m[3]
+    x.m[3] = tmp_m
+    let tmp_i = x.inset[1]
+    x.inset[1] = x.inset[3]
+    x.inset[3] = tmp_i
+    let a = s.auto_m
+    s.auto_m = (a & 0b0101u8) | ((a & 0b0010u8) << 2u8) | ((a & 0b1000u8) >> 2u8)
+    x.mirrored = true
+}
+
+@inline
+pub fn physical_margins(x: Ext) -> [f32; 4] {
+    if x.mirrored { [x.m[0], x.m[3], x.m[2], x.m[1]] } else { x.m }
+}
+
+@inline
+fn sync_one_box(
+    eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    scrolls: [zrowui_core_ax.ScrollState],
+    i: u64,
+    has_scrolls: bool,
+    has_measurer: bool,
+) {
+    let lx = eng.lays[i].x
+    let ly = eng.lays[i].y
+    let lw = eng.lays[i].w
+    let lh = eng.lays[i].h
+    let old_x = ctx.tree.layout.boxes[i].x
+    let old_y = ctx.tree.layout.boxes[i].y
+    ctx.tree.layout.boxes[i].prev_x = old_x
+    ctx.tree.layout.boxes[i].prev_y = old_y
+    ctx.tree.layout.boxes[i].x = lx
+    ctx.tree.layout.boxes[i].y = ly
+    ctx.tree.layout.boxes[i].w = lw
+    ctx.tree.layout.boxes[i].h = lh
+    ctx.tree.layout.boxes[i].content_w = std.f32.max(lw - eng.lays[i].s.pad_x, 0.0f32)
+    ctx.tree.layout.boxes[i].content_h = std.f32.max(lh - eng.lays[i].s.pad_y, 0.0f32)
+    ctx.tree.layout.boxes[i].ext_slot = eng.lays[i].s.ext
+    ctx.tree.layout.boxes[i].is_scroll = eng.lays[i].scroll
+    if has_scrolls && i < eng.scroll_slot_of.len() {
+        let ss_slot = eng.scroll_slot_of[i]
+        if ss_slot != NONE_IDX && ss_slot.to_u64() < scrolls.len() {
+            ctx.tree.layout.boxes[i].scroll_w = scrolls[ss_slot.to_u64()].content_w.to_f32()
+            ctx.tree.layout.boxes[i].scroll_h = scrolls[ss_slot.to_u64()].content_h.to_f32()
+        }
+    }
+    if has_measurer && i < eng.ink.len() {
+        let ik0 = eng.ink[i][0]
+        let ik1 = eng.ink[i][1]
+        if std.f32.is_finite(ik0) && std.f32.is_finite(ik1) {
+            ctx.tree.layout.boxes[i].ink_w = ik0
+            ctx.tree.layout.boxes[i].ink_h = ik1
+            ctx.tree.layout.boxes[i].has_ink = true
+            let ib0 = eng.ink_base[i][0]
+            let ib1 = eng.ink_base[i][1]
+            ctx.tree.layout.boxes[i].baseline_first = ib0
+            ctx.tree.layout.boxes[i].baseline_last = ib1
+            ctx.tree.layout.boxes[i].has_baseline = std.f32.is_finite(ib0) || std.f32.is_finite(ib1)
+        } else {
+            ctx.tree.layout.boxes[i].has_ink = false
+        }
+    }
+}
+
+/// Syncs computed rectangles, ink extents, baselines, scroll sizes, and stats back into `ctx.tree`.
+/// On incremental `Dirty` passes (`only_touched = true`), iterates ONLY `eng.touched` (O(dirty)).
+@overflow(wrap)
+pub fn LayoutEngine.sync_outputs_to_tree(
+    eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+    root_idx: u32,
+    mut scrolls: [zrowui_core_ax.ScrollState],
+    only_touched: bool,
+) {
+    let n_nodes = ctx.tree.nodes.len()
+    while ctx.tree.layout.boxes.len() < n_nodes {
+        ctx.tree.layout.push_slot()
+    }
+    let count = std.num.min(n_nodes, eng.lays.len())
+    let has_scrolls = eng.has_scrolls
+    let has_measurer = eng.has_measurer
+    if only_touched {
+        let tlen = eng.touched.len()
+        for ti in 0u64..tlen {
+            let idx = eng.touched[ti].to_u64()
+            if idx < count {
+                sync_one_box(eng, mut ctx, scrolls, idx, has_scrolls, has_measurer)
+            }
+        }
+    } else if !has_scrolls && !has_measurer {
+        for i in 0u64..count {
+            let lx = eng.lays[i].x
+            let ly = eng.lays[i].y
+            let lw = eng.lays[i].w
+            let lh = eng.lays[i].h
+            let old_x = ctx.tree.layout.boxes[i].x
+            let old_y = ctx.tree.layout.boxes[i].y
+            let px = eng.lays[i].s.pad_x
+            let py = eng.lays[i].s.pad_y
+            let ext = eng.lays[i].s.ext
+            ctx.tree.layout.boxes[i] = zrowui_core_tree.ComputedLayout {
+                x: lx,
+                y: ly,
+                w: lw,
+                h: lh,
+                content_w: std.f32.max(lw - px, 0.0f32),
+                content_h: std.f32.max(lh - py, 0.0f32),
+                scroll_w: 0.0f32,
+                scroll_h: 0.0f32,
+                baseline_first: NAN_F32,
+                baseline_last: NAN_F32,
+                ink_w: NAN_F32,
+                ink_h: NAN_F32,
+                prev_x: old_x,
+                prev_y: old_y,
+                ext_slot: ext,
+                is_scroll: false,
+                has_ink: false,
+                has_baseline: false,
+            }
+        }
+    } else {
+        for i in 0u64..count {
+            sync_one_box(eng, mut ctx, scrolls, i, has_scrolls, has_measurer)
+        }
+    }
+    let _ = root_idx
+    ctx.tree.layout_stats = zrowui_core_tree.LayoutStats {
+        runs: eng.layout_runs,
+        subtree_runs: eng.stats.roots,
+        nodes_prepared: eng.stats.decoded,
+        nodes_skipped: eng.stats.skipped,
+    }
+    ctx.tree.container_stats = eng.cq_stats
+}
+
+/// Fused full-pass sync that updates `eng.prev_pos[i]` in the same sequential loop as `boxes[i]`.
+@overflow(wrap)
+pub fn LayoutEngine.sync_outputs_fused_reset(
+    mut eng: LayoutEngine,
+    mut ctx: zrowui_core_tree.Context,
+) {
+    let n_nodes = ctx.tree.nodes.len()
+    while ctx.tree.layout.boxes.len() < n_nodes {
+        ctx.tree.layout.push_slot()
+    }
+    let count = std.num.min(n_nodes, std.num.min(eng.lays.len(), eng.prev_pos.len()))
+    for i in 0u64..count {
+        let lx = eng.lays[i].x
+        let ly = eng.lays[i].y
+        let lw = eng.lays[i].w
+        let lh = eng.lays[i].h
+        let px = eng.lays[i].s.pad_x
+        let py = eng.lays[i].s.pad_y
+        let ext = eng.lays[i].s.ext
+        let old_x = ctx.tree.layout.boxes[i].x
+        let old_y = ctx.tree.layout.boxes[i].y
+        eng.prev_pos[i] = [lx, ly]
+        ctx.tree.layout.boxes[i] = zrowui_core_tree.ComputedLayout {
+            x: lx,
+            y: ly,
+            w: lw,
+            h: lh,
+            content_w: std.f32.max(lw - px, 0.0f32),
+            content_h: std.f32.max(lh - py, 0.0f32),
+            scroll_w: 0.0f32,
+            scroll_h: 0.0f32,
+            baseline_first: NAN_F32,
+            baseline_last: NAN_F32,
+            ink_w: NAN_F32,
+            ink_h: NAN_F32,
+            prev_x: old_x,
+            prev_y: old_y,
+            ext_slot: ext,
+            is_scroll: false,
+            has_ink: false,
+            has_baseline: false,
+        }
+    }
+    ctx.tree.layout_stats = zrowui_core_tree.LayoutStats {
+        runs: eng.layout_runs,
+        subtree_runs: eng.stats.roots,
+        nodes_prepared: eng.stats.decoded,
+        nodes_skipped: eng.stats.skipped,
+    }
+    ctx.tree.container_stats = eng.cq_stats
+}
+
+/// Helper reading a node's sparse prop value from `ctx.tree` without allocating.
+@inline
+pub fn node_prop_opt(tree: zrowui_core_tree.Tree, idx: u32, id: u32) -> Option<u64> {
+    let ni = idx.to_u64()
+    let mask = tree.nodes[ni].mask
+    if id < 16u32 {
+        return if prop_is_set(mask, id) { .Some(tree.nodes[ni].props[id.to_u64()]) } else { .None }
+    }
+    if id < zrowui_core_tree.LAYOUT_PROP_COUNT {
+        let hs = tree.nodes[ni].hi_slot
+        if !prop_is_set(mask, id) || hs == NONE_IDX { return .None }
+        return .Some(tree.his[hs.to_u64()].slots[(id - 16u32).to_u64()])
+    }
+    let ps = tree.nodes[ni].paint_slot
+    if ps == NONE_IDX { return .None }
+    tree.paints[ps.to_u64()].groups.get(id)
+}
+
+@inline
+pub fn node_text_bytes(tree: zrowui_core_tree.Tree, idx: u32) -> Option<[u8]> from { tree } {
+    let ts = tree.nodes[idx.to_u64()].text_slot
+    if ts == NONE_IDX {
+        .None
+    } else {
+        .Some(tree.texts[ts.to_u64()].bytes.view_of())
+    }
+}
+
+@inline
+pub fn node_is_field(tree: zrowui_core_tree.Tree, idx: u32) -> bool {
+    let ps = tree.nodes[idx.to_u64()].paint_slot
+    if ps == NONE_IDX { return false }
+    let psi = ps.to_u64()
+    tree.paints[psi].field_slot != NONE_IDX || tree.paints[psi].groups.has(zrowui_core_tree.PROP_TEXT_FIELD)
+}
+
+@inline
+pub fn node_is_rich(tree: zrowui_core_tree.Tree, idx: u32) -> bool {
+    let ps = tree.nodes[idx.to_u64()].paint_slot
+    if ps == NONE_IDX { return false }
+    tree.paints[ps.to_u64()].rich_slot != NONE_IDX
+}
+
+@inline
+pub fn node_has_scroll_y(eng: LayoutEngine, idx: u32) -> bool {
+    let i = idx.to_u64()
+    if i >= eng.lays.len() { return false }
+    let ext = eng.lays[i].s.ext
+    if ext == 0u32 { return false }
+    (eng.exts[ext.to_u64()].scroll & zrowui_core_tree.SCROLL_AXIS_Y.to_u8()) != 0u8
+}
+
+/// Resolves a `GridTrackRef` to its underlying byte slice (either a `TRACK_LIST` resource blob or
+/// an inline run of a `CONTAINER_STYLE` table's `tail`).
+@inline
+pub fn track_ref_bytes(res: zrowui_core_tree.ResourceTable, r: GridTrackRef) -> Option<[u8]> from { res } {
+    if r.cq_table_slot != NONE_IDX {
+        let ti = r.cq_table_slot.to_u64()
+        if ti < res.container_styles.len() {
+            let tail = res.container_styles[ti].tail.view_of()
+            let off = r.cq_off.to_u64()
+            let end = off + r.cq_len.to_u64()
+            if end <= tail.len() {
+                return .Some(tail[off..end])
+            }
+        }
+        return .None
+    }
+    if r.res_slot != NONE_IDX {
+        let si = r.res_slot.to_u64()
+        if si < res.entries.len() {
+            return .Some(res.entries[si].data.view_of())
+        }
+    }
+    .None
+}

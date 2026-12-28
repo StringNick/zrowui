@@ -1,0 +1,348 @@
+// Anti-aliased paths of attached surfaces: definition cache, tile plan, and pure-CPU emission.
+namespace zrowui_render_raster
+
+pub const PATH_MAX_DEFS: u64 = 256u64
+const PATH_MAX_SCALE: f32 = 64.0f32
+
+@derive(Copy)
+pub enum PathError {
+    Limit
+    AtlasFull
+    RasterBudget
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct PathDefKey {
+    pub slot: u32 = 0u32
+    pub gen: u32 = 0u32
+}
+
+struct PathDef {
+    style: VectorStyle
+    cmds: Vec<zrowui_core_anim.VectorCommand>
+    gen: u32 = 0u32
+}
+
+pub struct PathDefCache {
+    pub defs: Vec<PathDef>
+    pub index: Map<u64, u32>
+    pub next_gen: u32 = 1u32
+    pub limit: u64 = 256u64
+    pub budget_skipped: u64 = 0u64
+    pub blank: BlankSet
+}
+
+pub fn path_def_cache_new() -> PathDefCache {
+    PathDefCache {
+        defs: Vec.new()
+        index: Map.new()
+        next_gen: 1u32
+        limit: PATH_MAX_DEFS
+        budget_skipped: 0u64
+        blank: blank_set_new()
+    }
+}
+
+pub fn PathDefCache.clear(mut c: PathDefCache) {
+    c.defs.clear()
+    c.index.clear()
+    c.blank.clear()
+}
+
+fn path_style_words(s: VectorStyle) -> [u32; 6] {
+    let cap_u: u32 = match s.cap { .Butt => 0u32, .Round => 1u32, .Square => 2u32 }
+    let join_u: u32 = match s.join { .Miter => 0u32, .Round => 1u32, .Bevel => 2u32 }
+    let rule_u: u32 = match s.rule { .Nonzero => 0u32, .EvenOdd => 1u32 }
+    [
+        if s.stroke { 1u32 } else { 0u32 }
+        std.f32.to_bits(s.width)
+        cap_u
+        join_u
+        std.f32.to_bits(s.miter_limit)
+        rule_u
+    ]
+}
+
+@overflow(wrap)
+fn path_mix(h: u64, v: u64) -> u64 {
+    let x = h ^ v
+    x *= 0xBF58476D1CE4E5B9u64
+    x ^= x >> 30u64
+    x *= 0x94D049BB133111EBu64
+    x ^ (x >> 31u64)
+}
+
+@overflow(wrap)
+pub fn path_def_hash(style: VectorStyle, cmds: [zrowui_core_anim.VectorCommand]) -> u64 {
+    let h = 0x9E3779B97F4A7C15u64
+    let sw = path_style_words(style)
+    for i in 0u64..6u64 {
+        h = path_mix(h, sw[i].to_u64())
+    }
+    h = path_mix(h, cmds.len())
+    for i in 0u64..cmds.len() {
+        let cmd = cmds[i]
+        h = path_mix(h, zrowui_core_anim.vector_op_to_u32(cmd.op).to_u64())
+        for k in 0u64..6u64 {
+            h = path_mix(h, std.f32.to_bits(cmd.p[k]).to_u64())
+        }
+    }
+    h
+}
+
+fn path_same_def(held: PathDef, style: VectorStyle, cmds: [zrowui_core_anim.VectorCommand]) -> bool {
+    let a = path_style_words(held.style)
+    let b = path_style_words(style)
+    for i in 0u64..6u64 {
+        if a[i] != b[i] { return false }
+    }
+    if held.cmds.len() != cmds.len() { return false }
+    for i in 0u64..cmds.len() {
+        let x = held.cmds[i]
+        let y = cmds[i]
+        if x.op != y.op { return false }
+        for k in 0u64..6u64 {
+            if std.f32.to_bits(x.p[k]) != std.f32.to_bits(y.p[k]) { return false }
+        }
+    }
+    true
+}
+
+fn path_clone_cmds(cmds: [zrowui_core_anim.VectorCommand]) -> Vec<zrowui_core_anim.VectorCommand> {
+    let out: Vec<zrowui_core_anim.VectorCommand> = Vec.with_capacity(cmds.len())
+    for i in 0u64..cmds.len() { out.push(cmds[i]) }
+    out
+}
+
+pub fn PathDefCache.define(mut c: PathDefCache, style: VectorStyle, cmds: [zrowui_core_anim.VectorCommand]) -> PathDefKey fails { PathError } {
+    let hash = path_def_hash(style, cmds)
+    if c.index.lookup(hash) is .Some(slot) {
+        let su = slot.to_u64()
+        if path_same_def(c.defs[su], style, cmds) {
+            return PathDefKey { slot: slot, gen: c.defs[su].gen }
+        }
+        if c.next_gen == 0xFFFFFFFFu32 { fail .Limit }
+        let gen = c.next_gen
+        c.next_gen += 1u32
+        c.defs[su] = PathDef { style: style, cmds: path_clone_cmds(cmds), gen: gen }
+        return PathDefKey { slot: slot, gen: gen }
+    }
+    if c.defs.len() >= c.limit {
+        c.clear()
+    }
+    if c.next_gen == 0xFFFFFFFFu32 { fail .Limit }
+    let slot = c.defs.len().to_u32()
+    let gen = c.next_gen
+    c.next_gen += 1u32
+    c.defs.push(PathDef { style: style, cmds: path_clone_cmds(cmds), gen: gen })
+    c.index.insert(hash, slot)
+    PathDefKey { slot: slot, gen: gen }
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct PathPlan {
+    pub ix: i32 = 0i32
+    pub iy: i32 = 0i32
+    pub qx: u32 = 0u32
+    pub qy: u32 = 0u32
+    pub has_grid: bool = false
+    pub grid: MaskGrid
+    pub count: u32 = 0u32
+}
+
+fn path_snap_i32(v: f32) -> Option<i32> {
+    if !std.f32.is_finite(v) { return .None }
+    let r = std.f32.round(v)
+    if r < -2147483520.0f32 || r > 2147483520.0f32 { return .None }
+    .Some(r.to_i32())
+}
+
+pub fn path_plan(cmds: [zrowui_core_anim.VectorCommand], style: VectorStyle, origin: [f32; 2], scale: f32, clip: Option<[f32; 4]>) -> PathPlan fails { PathError } {
+    if !(std.f32.is_finite(origin[0]) && std.f32.is_finite(origin[1]) && std.f32.is_finite(scale) && scale > 0.0f32 && scale <= PATH_MAX_SCALE) {
+        fail .Limit
+    }
+    let floor_x = std.f32.floor(origin[0])
+    let floor_y = std.f32.floor(origin[1])
+    let .Some(ix) = path_snap_i32(floor_x) else { fail .Limit }
+    let .Some(iy) = path_snap_i32(floor_y) else { fail .Limit }
+    let qx = std.f32.round((origin[0] - floor_x) * 4.0f32).to_u32()
+    let qy = std.f32.round((origin[1] - floor_y) * 4.0f32).to_u32()
+    if qx == 4u32 {
+        qx = 0u32
+        if ix == std.i32.MAX { fail .Limit }
+        ix += 1i32
+    }
+    if qy == 4u32 {
+        qy = 0u32
+        if iy == std.i32.MAX { fail .Limit }
+        iy += 1i32
+    }
+    let out = PathPlan {
+        ix: ix
+        iy: iy
+        qx: qx
+        qy: qy
+        has_grid: false
+        grid: MaskGrid { box: MaskBox { x0: 0i32, y0: 0i32, x1: 0i32, y1: 0i32 }, single: false, i0: 0i32, i1: -1i32, j0: 0i32, j1: -1i32 }
+        count: 0u32
+    }
+    let k = scale.to_f64()
+    let reach = reach_of(style, k)
+    let box = match extent_of(drawn_box_cmds(cmds), reach, k, qx.to_f64() / 4.0f64, qy.to_f64() / 4.0f64) {
+        .None => return out
+        .TooFar(_) => fail .Limit
+        .Box(b) => b
+    }
+    let visible: Option<[f64; 4]> = match clip {
+        .Some(c) => {
+            if !(std.f32.is_finite(c[0]) && std.f32.is_finite(c[1]) && std.f32.is_finite(c[2]) && std.f32.is_finite(c[3])) {
+                fail .Limit
+            }
+            let ox = ix.to_f64()
+            let oy = iy.to_f64()
+            .Some([c[0].to_f64() - ox, c[1].to_f64() - oy, c[0].to_f64() + c[2].to_f64() - ox, c[1].to_f64() + c[3].to_f64() - oy])
+        }
+        .None => .None
+    }
+    let g = mask_grid_of(box, visible)
+    let n = g.count()
+    if n > MASK_MAX_VISIBLE_TILES { fail .Limit }
+    out.has_grid = true
+    out.grid = g
+    out.count = n.to_u32()
+    out
+}
+
+pub fn path_vkey(def: PathDefKey, scale: f32, pl: PathPlan, w4: u16, h4: u16) -> VKey {
+    let sm = std.num.clamp(std.f32.round(scale * 1000.0f32), 1.0f32, 65535.0f32).to_u16()
+    let k = vkey_default(def.slot, def.gen, w4, h4, sm, 0u8, (pl.qx | (pl.qy << 2u32)).to_u8())
+    k.source = PATH_SOURCE
+    k
+}
+
+fn path_rollback(mut out: OpList, g0: u64, o0: u64, i0: u64, f0: u64) {
+    while out.glyphs.len() > g0 { let _ = out.glyphs.pop() catch { NotFound { .. } => break } }
+    while out.ops.len() > o0 { let _ = out.ops.pop() catch { NotFound { .. } => break } }
+    while out.images.len() > i0 { let _ = out.images.pop() catch { NotFound { .. } => break } }
+    while out.fx.len() > f0 { let _ = out.fx.pop() catch { NotFound { .. } => break } }
+}
+
+/// Pure-CPU path paint: emits one glyph op covering all visible mask tiles into `out`.
+pub fn path_paint_into(
+    mut cache: PathDefCache
+    mut atlas: Atlas
+    mut textures: VectorTextureStore
+    mut raster: VectorRaster
+    mut out: OpList
+    cmds: [zrowui_core_anim.VectorCommand]
+    style: VectorStyle
+    color: zrowui_core_anim.Color
+    opacity: f32
+    origin: [f32; 2]
+    scale: f32
+    clip: Option<[f32; 4]>
+    atlas_drop: bool
+    atlas_id: u32
+    mut budget_used: u64
+    budget_cap: u64
+    mut atlas_dropped: u64
+    mut budget_deferred: u32
+) fails { PathError } {
+    let pl = path_plan(cmds, style, origin, scale, clip)?
+    if pl.count == 0u32 || !pl.has_grid { return }
+    let g = pl.grid
+    let def = cache.define(style, cmds)?
+    let tr = VectorTransform { s: scale, tx: pl.qx.to_f32() / 4.0f32, ty: pl.qy.to_f32() / 4.0f32, scale: scale }
+    let tiler = mask_tiler_new(true, false, atlas_drop, true, atlas_id)
+    let g0 = out.glyphs.len()
+    let o0 = out.ops.len()
+    let i0 = out.images.len()
+    let f0 = out.fx.len()
+    let fx: u32 = 0u32
+    let x0 = std.i32.MAX
+    let y0 = std.i32.MAX
+    let x1 = std.i32.MIN
+    let y1 = std.i32.MIN
+    let j = g.j0
+    while j <= g.j1 {
+        let i = g.i0
+        while i <= g.i1 {
+            let win = g.window(i, j)
+            let key = path_vkey(def, scale, pl, win.w4, win.h4)
+            let fetched: PathFetched = match atlas.vlookup(key) {
+                .Some(hit) => if hit.w == 0u16 || hit.h == 0u16 { .Blank } else { .Entry(hit) }
+                .None => {
+                    let admit = budget_used < budget_cap
+                    let f = tiler_fetch_path_missed(mut tiler, mut atlas, mut cache.blank, mut textures, mut raster, style, cmds, tr, key, win, admit, mut budget_used) catch {
+                        RasterError.Limit => {
+                            path_rollback(mut out, g0, o0, i0, f0)
+                            fail .Limit
+                        }
+                    }
+                    f
+                }
+            }
+            match fetched {
+                .Entry(e) => {
+                    let px64 = pl.ix.to_i64() + win.x0.to_i64() + e.left.to_i64()
+                    let py64 = pl.iy.to_i64() + win.y0.to_i64() - e.top.to_i64()
+                    let rx64 = px64 + e.w.to_i64()
+                    let ry64 = py64 + e.h.to_i64()
+                    if px64 < -2147483648i64 || py64 < -2147483648i64 || rx64 > 2147483647i64 || ry64 > 2147483647i64 {
+                        path_rollback(mut out, g0, o0, i0, f0)
+                        fail .Limit
+                    }
+                    let px = px64.to_i32()
+                    let py = py64.to_i32()
+                    out.glyphs.push(PlacedGlyph {
+                        x: px
+                        y: py
+                        ax: e.x
+                        ay: e.y
+                        w: e.w
+                        h: e.h
+                        color: false
+                        filter_mask: false
+                        dw: 0u16
+                        dh: 0u16
+                    })
+                    x0 = std.num.min(x0, px)
+                    y0 = std.num.min(y0, py)
+                    x1 = std.num.max(x1, rx64.to_i32())
+                    y1 = std.num.max(y1, ry64.to_i32())
+                }
+                .Blank => {}
+                .Deferred => {
+                    cache.budget_skipped += 1u64
+                    budget_deferred = zrowui_core_wire.sat_add_u32(budget_deferred, 1u32)
+                    path_rollback(mut out, g0, o0, i0, f0)
+                    fail .RasterBudget
+                }
+                .Stored(t) => {
+                    let px64 = pl.ix.to_i64() + win.x0.to_i64() + t.left.to_i64()
+                    let py64 = pl.iy.to_i64() + win.y0.to_i64() - t.top.to_i64()
+                    let op = vtex_image_op(mut out, t, px64, py64, color, opacity, mut fx)
+                    out.ops.push(op)
+                }
+                .AtlasFull => {
+                    if !atlas_drop {
+                        path_rollback(mut out, g0, o0, i0, f0)
+                        fail .AtlasFull
+                    }
+                    atlas_dropped += 1u64
+                }
+            }
+            i += 1i32
+        }
+        j += 1i32
+    }
+    let n = out.glyphs.len() - g0
+    if n == 0u64 { return }
+    let op = render_op_default(.Glyphs)
+    op.rect = [x0.to_f32(), y0.to_f32(), (x1 - x0).to_f32(), (y1 - y0).to_f32()]
+    op.color = color
+    op.first = g0.to_u32()
+    op.count = n.to_u32()
+    op.opacity = opacity
+    out.ops.push(op)
+}

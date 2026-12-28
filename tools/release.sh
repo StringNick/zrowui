@@ -1,0 +1,58 @@
+#!/bin/sh
+# Builds a version of zrowui and publishes it: the tag that apps depend on, and the ready `zrowui` tool that install.sh fetches.
+#
+#   tools/release.sh check            the checks and the tool, nothing leaves this machine
+#   tools/release.sh publish NOTES    the same, then the tag and the release on GitHub, with the text of the file NOTES
+#
+# The version is the one in app/zrowui_cli/new_cmd.blood. The result is in target/release-vX.Y.Z.
+set -eu
+cd "$(dirname "$0")/.."
+
+stop() { echo "release: $1" >&2; exit 1; }
+command -v blood >/dev/null || stop "blood is not in PATH"
+
+what=${1:-check}
+notes=${2:-}
+case $what in
+  check) ;;
+  publish) [ -s "$notes" ] || stop "say which file has the notes of the version" ;;
+  *) stop "check or publish" ;;
+esac
+
+version=$(sed -n 's/^const VERSION: str = "\(.*\)"$/\1/p' app/zrowui_cli/new_cmd.blood)
+[ -n "$version" ] || stop "no VERSION in app/zrowui_cli/new_cmd.blood"
+tag=v$version
+other=$(grep -L "version: \"$version\"" pkg/*/package.blood app/*/package.blood || true)
+[ -z "$other" ] || stop "these packages have another version than $version:
+$other"
+[ -z "$(git status --porcelain)" ] || stop "commit your changes first"
+[ -z "$(find pkg -type l)" ] || stop "Blood refuses a package with a symlink inside: $(find pkg -type l)"
+
+python3 tools/as_dependency.py --check
+python3 tools/gen_skills_docs.py --check
+python3 tools/gen_kit_code.py --check
+
+if [ "$what" = publish ]; then
+  [ "$(git branch --show-current)" = main ] || stop "publish from main"
+  ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null || stop "$tag is there already. A tag never moves: raise the version"
+  repo=$(git remote get-url origin | sed -E 's#^(git@github.com:|https://github.com/)##; s#\.git$##')
+  gh repo view "$repo" --json name >/dev/null || stop "gh cannot see $repo"
+fi
+
+out=target/release-$tag
+mkdir -p "$out"
+blood build app/zrowui_cli --release -o "$out/zrowui"
+"$out/zrowui" llms >/dev/null || stop "the tool does not start"
+archive=zrowui-macos-arm64.tar.gz
+[ "$(uname -sm)" = "Darwin arm64" ] || stop "the tool for Macs is built on a Mac with Apple silicon"
+tar -czf "$out/$archive" -C "$out" zrowui
+(cd "$out" && shasum -a 256 "$archive" >"$archive.sha256")
+ls -l "$out"
+
+if [ "$what" = check ]; then
+  echo "$tag is ready. To publish it: tools/release.sh publish NOTES"
+  exit 0
+fi
+git tag -a "$tag" -m "zrowui $tag"
+git push origin main "$tag"
+gh release create "$tag" "$out/$archive" "$out/$archive.sha256" --repo "$repo" --title "$tag" --notes-file "$notes" --verify-tag

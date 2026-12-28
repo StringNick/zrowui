@@ -1,0 +1,319 @@
+namespace zrowui_services
+
+// Font families service 18 (`services/fonts.zig`), portable over `FontsBackend` trait
+// (CoreText on macOS, fontconfig on Linux, deterministic `FakeFontsBackend` for tests).
+
+pub const FONTS_MAX_JOBS: u64 = 2u64
+
+@derive(Copy, Eq, Show)
+pub enum FontsBackendError {
+    Limit,
+    Canceled,
+    OutOfMemory,
+    Failed,
+}
+
+pub fn fonts_status_of(err: FontsBackendError) -> i32 {
+    match err {
+        .Limit => zrowui_core_wire.STATUS_LIMIT.code(),
+        .Canceled => zrowui_core_wire.STATUS_CANCELED.code(),
+        .OutOfMemory => zrowui_core_wire.STATUS_NO_MEMORY.code(),
+        .Failed => zrowui_core_wire.STATUS_PLATFORM_FAILED.code(),
+    }
+}
+
+pub trait FontsBackend {
+    fn watch_start(mut b: Self)
+    fn epoch(b: Self) -> u32
+    fn enumerations(b: Self) -> u32
+    fn list(mut b: Self, cancel_flag: bool, max_bytes: u64) -> Vec<u8> fails { FontsBackendError }
+    fn notify_changed(mut b: Self)
+}
+
+pub struct FakeFontsBackend {
+    pub cur_epoch: u32
+    pub cached_epoch: u32
+    pub enum_count: u32
+    pub cached_records: Vec<zrowui_core_tree.FontWireRecord>
+    pub cached_blob: Vec<u8>
+}
+
+pub fn FakeFontsBackend.new() -> FakeFontsBackend {
+    FakeFontsBackend {
+        cur_epoch: 1u32,
+        cached_epoch: 0u32,
+        enum_count: 0u32,
+        cached_records: [],
+        cached_blob: [],
+    }
+}
+
+pub fn FakeFontsBackend.add_installed(mut b: FakeFontsBackend, name: str, monospace: bool, faces: Vec<zrowui_core_tree.FontWireFace>) {
+    let flags: u16 = if monospace { zrowui_core_tree.FONTS_FLAG_MONOSPACE } else { 0u16 }
+    b.cached_records.push(zrowui_core_tree.FontWireRecord {
+        name: std.bytes.of_str(name),
+        localized: [],
+        flags: flags,
+        faces: faces.clone(),
+    })
+    b.cached_epoch = 0u32
+}
+
+impl FontsBackend for FakeFontsBackend {
+    fn watch_start(mut _b: FakeFontsBackend) {}
+    fn epoch(b: FakeFontsBackend) -> u32 { b.cur_epoch }
+    fn enumerations(b: FakeFontsBackend) -> u32 { b.enum_count }
+    fn list(mut b: FakeFontsBackend, cancel_flag: bool, max_bytes: u64) -> Vec<u8> fails { FontsBackendError } {
+        if cancel_flag { fail .Canceled }
+        if b.cached_epoch != b.cur_epoch || b.cached_blob.is_empty() {
+            let blob = zrowui_core_tree.fonts_encode_list(b.cur_epoch, 0u32, b.cached_records.view_of()) catch {
+                zrowui_core_tree.DomainWireError.Limit => fail .Limit,
+                _ => fail .Failed,
+            }
+            if blob.len() > max_bytes { fail .Limit }
+            b.cached_blob = move blob
+            b.cached_epoch = b.cur_epoch
+            b.enum_count += 1u32
+        }
+        if b.cached_blob.len() > max_bytes { fail .Limit }
+        b.cached_blob.clone()
+    }
+    fn notify_changed(mut b: FakeFontsBackend) {
+        b.cur_epoch = zrowui_core_wire.wrap_add_u32(b.cur_epoch, 1u32)
+    }
+}
+
+fn fonts_clone_record(r: zrowui_core_tree.FontWireRecord) -> zrowui_core_tree.FontWireRecord {
+    zrowui_core_tree.FontWireRecord {
+        name: r.name.clone(),
+        localized: r.localized.clone(),
+        flags: r.flags,
+        faces: r.faces.clone(),
+    }
+}
+
+fn fonts_merge_faces(mut existing: Vec<zrowui_core_tree.FontWireFace>, wmin: u32, wmax: u32, italic: bool) {
+    let lo = std.num.clamp(wmin, 100u32, 900u32)
+    let hi = std.num.clamp(wmax, lo, 900u32)
+    let step = lo
+    while step <= hi {
+        let w = step.to_u16()
+        let dup = false
+        for i in 0u64..existing.len() {
+            if existing[i].weight == w && existing[i].italic == italic { dup = true; break () }
+        }
+        if !dup && existing.len() < zrowui_core_tree.FONTS_MAX_FACES {
+            existing.push(zrowui_core_tree.FontWireFace { weight: w, italic: italic })
+        }
+        if step >= hi { break () }
+        let next = step + 100u32
+        step = if next > hi && step < hi { hi } else { next }
+    }
+    // Sort by (weight, italic) ascending.
+    for i in 0u64..existing.len() {
+        for j in (i + 1u64)..existing.len() {
+            let swap = existing[j].weight < existing[i].weight
+                || (existing[j].weight == existing[i].weight && !existing[j].italic && existing[i].italic)
+            if swap {
+                let tmp = existing[i]
+                existing[i] = existing[j]
+                existing[j] = tmp
+            }
+        }
+    }
+}
+
+/// Merges installed system families blob with context-registered faces (strict ASCII case-folded sort).
+pub fn fonts_merge_list(blob: [u8], registered: [zrowui_core_tree.FontWireRegistered]) -> Vec<u8> fails { zrowui_core_tree.DomainWireError } {
+    let (hdr, records) = zrowui_core_tree.fonts_decode_list(blob)?
+    for i in 0u64..registered.len() {
+        let reg = registered[i]
+        let found: u64 = std.u64.MAX
+        for j in 0u64..records.len() {
+            if zrowui_core_tree.fonts_fold_cmp(records[j].name.view_of(), reg.name.view_of()) == 0i32 {
+                found = j
+                break ()
+            }
+        }
+        if found != std.u64.MAX {
+            records[found].flags = records[found].flags | zrowui_core_tree.FONTS_FLAG_REGISTERED
+            fonts_merge_faces(mut records[found].faces, reg.weight_min, reg.weight_max, reg.italic)
+        } else {
+            let faces: Vec<zrowui_core_tree.FontWireFace> = []
+            fonts_merge_faces(mut faces, reg.weight_min, reg.weight_max, reg.italic)
+            records.push(zrowui_core_tree.FontWireRecord {
+                name: reg.name.clone(),
+                localized: [],
+                flags: zrowui_core_tree.FONTS_FLAG_REGISTERED,
+                faces: faces.clone(),
+            })
+        }
+    }
+    // Sort records strictly ascending by fold order.
+    for i in 0u64..records.len() {
+        for j in (i + 1u64)..records.len() {
+            if zrowui_core_tree.fonts_fold_cmp(records[j].name.view_of(), records[i].name.view_of()) < 0i32 {
+                let tmp = fonts_clone_record(records[i])
+                records[i] = fonts_clone_record(records[j])
+                records[j] = move tmp
+            }
+        }
+    }
+    zrowui_core_tree.fonts_encode_list(hdr.epoch, hdr.skipped, records.view_of())?
+}
+
+pub fn fonts_encode_changes(epoch: u32) -> [u8; 4] {
+    let out = [0u8; 4]
+    sw_put_u32_le(mut out, 0u64, epoch)
+    out
+}
+
+pub struct FontsService<B: FontsBackend> {
+    pub backend: B
+    pub registered: Vec<zrowui_core_tree.FontWireRegistered>
+    pub face_epoch: u32
+    pub watches: Vec<u64>
+    pub active_jobs: u64
+    pub stopped: bool
+    pub listener_ok: bool
+}
+
+pub fn FontsService.new<B: FontsBackend>(move backend: B) -> FontsService<B> {
+    let max_w = zrowui_core_tree.FONTS_MAX_WATCHES.to_u64()
+    let watches: Vec<u64> = Vec.with_capacity<u64>(max_w)
+    for _i in 0u64..max_w { watches.push(0u64) }
+    FontsService {
+        backend: move backend,
+        registered: [],
+        face_epoch: 0u32,
+        watches: move watches,
+        active_jobs: 0u64,
+        stopped: false,
+        listener_ok: true,
+    }
+}
+
+pub fn FontsService.attach<B: FontsBackend>(mut s: FontsService<B>) {
+    FontsBackend.watch_start(mut s.backend)
+}
+
+@overflow(wrap)
+pub fn FontsService.epoch<B: FontsBackend>(s: FontsService<B>) -> u32 {
+    FontsBackend.epoch(s.backend) + s.face_epoch
+}
+
+pub fn FontsService.wake<B: FontsBackend>(mut s: FontsService<B>, r: zrowui_core_wire.Requests) {
+    let now = s.epoch()
+    let body = fonts_encode_changes(now)
+    for i in 0u64..s.watches.len() {
+        let id = s.watches[i]
+        if id != 0u64 {
+            s.watches[i] = 0u64
+            let _ = r.complete(id, zrowui_core_wire.STATUS_OK.code(), body)
+        }
+    }
+}
+
+pub fn FontsService.register_face<B: FontsBackend>(
+    mut s: FontsService<B>,
+    r: zrowui_core_wire.Requests,
+    name: str,
+    weight_min: u32,
+    weight_max: u32,
+    italic: bool,
+) {
+    s.registered.push(zrowui_core_tree.FontWireRegistered {
+        name: std.bytes.of_str(name),
+        weight_min: weight_min,
+        weight_max: weight_max,
+        italic: italic,
+    })
+    s.face_epoch = zrowui_core_wire.wrap_add_u32(s.face_epoch, 1u32)
+    s.wake(r)
+}
+
+pub fn FontsService.notify_system_change<B: FontsBackend>(mut s: FontsService<B>, r: zrowui_core_wire.Requests) {
+    FontsBackend.notify_changed(mut s.backend)
+    s.wake(r)
+}
+
+pub fn FontsService.start<B: FontsBackend>(
+    mut s: FontsService<B>,
+    r: zrowui_core_wire.Requests,
+    view: zrowui_core_wire.RequestView,
+) -> i32 {
+    if s.stopped { return zrowui_core_wire.STATUS_SHUTDOWN.code() }
+    if view.flags != 0u32 { return zrowui_core_wire.STATUS_INVALID_ARG.code() }
+    let op = view.op.to_u32()
+    if op == zrowui_core_tree.FONTS_OP_FAMILIES {
+        zrowui_core_tree.fonts_parse_families(view.args.view_of(), view.payload.view_of()) catch {
+            _ => return zrowui_core_wire.STATUS_INVALID_ARG.code(),
+        }
+        if s.active_jobs >= FONTS_MAX_JOBS { return zrowui_core_wire.STATUS_BUSY.code() }
+        s.active_jobs += 1u64
+        let blob = FontsBackend.list(mut s.backend, false, zrowui_core_tree.FONTS_MAX_RESULT_BYTES) catch {
+            e => {
+                s.active_jobs -= 1u64
+                return fonts_status_of(e)
+            },
+        }
+        let merged = fonts_merge_list(blob.view_of(), s.registered.view_of()) catch {
+            zrowui_core_tree.DomainWireError.Limit => {
+                s.active_jobs -= 1u64
+                return zrowui_core_wire.STATUS_LIMIT.code()
+            },
+            _ => {
+                s.active_jobs -= 1u64
+                return zrowui_core_wire.STATUS_PLATFORM_FAILED.code()
+            },
+        }
+        s.active_jobs -= 1u64
+        let _ = r.complete_backpressure(view.id, zrowui_core_wire.STATUS_OK.code(), merged.view_of())
+        return zrowui_core_wire.STATUS_OK.code()
+    }
+    if op == zrowui_core_tree.FONTS_OP_CHANGES {
+        let want = zrowui_core_tree.fonts_parse_changes(view.args.view_of(), view.payload.view_of()) catch {
+            _ => return zrowui_core_wire.STATUS_INVALID_ARG.code(),
+        }
+        if !s.listener_ok { return zrowui_core_wire.STATUS_UNAVAILABLE.code() }
+        let now = s.epoch()
+        if !want.from_now && now != want.since {
+            let body = fonts_encode_changes(now)
+            let _ = r.complete(view.id, zrowui_core_wire.STATUS_OK.code(), body)
+            return zrowui_core_wire.STATUS_OK.code()
+        }
+        for i in 0u64..s.watches.len() {
+            if s.watches[i] == 0u64 {
+                s.watches[i] = view.id
+                let _ = r.park(view.id)
+                return zrowui_core_wire.STATUS_OK.code()
+            }
+        }
+        return zrowui_core_wire.STATUS_BUSY.code()
+    }
+    zrowui_core_wire.STATUS_INVALID_ARG.code()
+}
+
+pub fn FontsService.cancel<B: FontsBackend>(mut s: FontsService<B>, r: zrowui_core_wire.Requests, id: u64) {
+    for i in 0u64..s.watches.len() {
+        if s.watches[i] == id && id != 0u64 {
+            s.watches[i] = 0u64
+            break ()
+        }
+    }
+    let empty: Vec<u8> = []
+    let _ = r.complete(id, zrowui_core_wire.STATUS_CANCELED.code(), empty.view_of())
+}
+
+pub fn FontsService.stop<B: FontsBackend>(mut s: FontsService<B>, r: zrowui_core_wire.Requests) {
+    if s.stopped { return }
+    s.stopped = true
+    let empty: Vec<u8> = []
+    for i in 0u64..s.watches.len() {
+        let id = s.watches[i]
+        if id != 0u64 {
+            s.watches[i] = 0u64
+            let _ = r.complete(id, zrowui_core_wire.STATUS_SHUTDOWN.code(), empty.view_of())
+        }
+    }
+}

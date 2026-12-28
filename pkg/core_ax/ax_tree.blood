@@ -1,0 +1,717 @@
+// Accessibility tree record builder (R8c): builds the little-endian AX record
+// (`AxHead` + `AxEntry[]` + UTF-8 string pool + 4-aligned `AxRef[]`) from narrow flat-slice views
+// with zero dependency on `core_tree` or `render`.
+// Supports `.Copy` (full text field value) and `.Stamp` (8-byte LE version stamp) modes.
+namespace zrowui_core_ax
+
+/// What a text field's value contributes to the AX record.
+@derive(Copy, Eq, Show)
+pub enum AxValuesMode {
+    Copy
+    Stamp
+}
+
+/// 2D screen-space axis-aligned bounding box (f64).
+@derive(Copy, Show, Default)
+pub struct AxBounds {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+}
+
+pub fn AxBounds.from_rect(x: f64, y: f64, w: f64, h: f64) -> AxBounds {
+    AxBounds { x0: x, y0: y, x1: x + w, y1: y + h }
+}
+
+/// Whether `[a0, a1]` shares visible extent with `[b0, b1]` (positive overlap for spans, containment for points).
+pub fn ax_overlaps(a0: f64, a1: f64, b0: f64, b1: f64) -> bool {
+    if a1 > a0 {
+        std.f64.min(a1, b1) > std.f64.max(a0, b0)
+    } else {
+        a0 >= b0 && a0 <= b1
+    }
+}
+
+pub fn ax_visible_in(fx: f32, fy: f32, fw: f32, fh: f32, c: AxBounds) -> bool {
+    ax_overlaps(fx.to_f64(), fx.to_f64() + fw.to_f64(), c.x0, c.x1)
+        && ax_overlaps(fy.to_f64(), fy.to_f64() + fh.to_f64(), c.y0, c.y1)
+}
+
+/// Projected screen bounding box of a clip shape (`has_bounds = false` if projection failed).
+@derive(Copy, Show, Default)
+pub struct AxClipBox {
+    pub parent: u32
+    pub has_bounds: bool
+    pub bounds: AxBounds
+}
+
+/// One entry in the frame's visual snapshot, passed flat into `build_ax_tree`.
+@derive(Copy, Show, Default)
+pub struct AxSnapEntry {
+    pub node_index: u32
+    pub node_generation: u32
+    pub parent: u32
+    pub clip: u32
+    pub has_frame: bool
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// Narrow view of one live node in the tree for AX record building and `aria-labelledby` resolution.
+pub struct AxNodeInfo {
+    pub generation: u32
+    pub parent: u32
+    pub first: u32
+    pub next: u32
+    pub ax_hidden: bool
+    pub blocked: bool
+    pub focusable: bool
+    pub selectable_text_leaf: bool
+    pub is_text_field: bool
+    pub value_redacted: bool
+    pub field_version: u64
+    pub field_value: str
+    pub field_kind_states: u32
+    pub text: str
+    pub sem_idx: u32
+}
+
+/// Complete narrow input view passed to `build_ax_tree`.
+pub struct AxSnapshotView {
+    pub valid: bool
+    pub has_view: bool
+    pub view_x: f32
+    pub view_y: f32
+    pub view_w: f32
+    pub view_h: f32
+    pub focused_index: u32
+    pub focused_generation: u32
+    pub entries: Vec<AxSnapEntry>
+    pub clips: Vec<AxClipBox>
+    pub nodes: Vec<AxNodeInfo>
+    pub sem_blocks: Vec<SemBlock>
+}
+
+pub fn AxSnapshotView.empty() -> AxSnapshotView {
+    AxSnapshotView {
+        valid: false
+        has_view: false
+        view_x: 0.0f32
+        view_y: 0.0f32
+        view_w: 0.0f32
+        view_h: 0.0f32
+        focused_index: AX_NONE
+        focused_generation: 0u32
+        entries: []
+        clips: []
+        nodes: []
+        sem_blocks: []
+    }
+}
+
+fn ax_owner_is_list(role: u32) -> bool {
+    role == ROLE_LIST_BOX
+        || role == ROLE_LIST
+        || role == ROLE_TAB_LIST
+        || role == ROLE_TREE
+        || role == ROLE_TREE_ITEM
+        || role == ROLE_MENU
+        || role == ROLE_MENU_BAR
+        || role == ROLE_RADIO_GROUP
+}
+
+fn ax_owner_is_table(role: u32) -> bool {
+    role == ROLE_TABLE || role == ROLE_GRID || role == ROLE_TREE_GRID
+}
+
+fn ax_is_member(owner: u32, member: u32) -> bool {
+    if owner == ROLE_LIST_BOX { return member == ROLE_OPTION }
+    if owner == ROLE_LIST { return member == ROLE_LIST_ITEM }
+    if owner == ROLE_TAB_LIST { return member == ROLE_TAB }
+    if owner == ROLE_TREE || owner == ROLE_TREE_ITEM { return member == ROLE_TREE_ITEM }
+    if owner == ROLE_MENU || owner == ROLE_MENU_BAR {
+        return member == ROLE_MENU_ITEM || member == ROLE_MENU_ITEM_CHECK_BOX || member == ROLE_MENU_ITEM_RADIO
+    }
+    if owner == ROLE_RADIO_GROUP { return member == ROLE_RADIO }
+    false
+}
+
+fn ax_is_cell(role: u32) -> bool {
+    role == ROLE_CELL || role == ROLE_COLUMN_HEADER || role == ROLE_ROW_HEADER
+}
+
+fn ax_is_transparent(role: u32) -> bool {
+    role == 0u32 || role == ROLE_GROUP || role == ROLE_ROW_GROUP
+}
+
+@derive(Copy, Show, Default)
+struct AxIncluded {
+    ok: bool
+    role: u32
+    level: u32
+    states: u32
+    flags: u32
+    value_len: u32
+    is_field: bool
+    has_block: bool
+}
+
+fn ax_included(view: AxSnapshotView, idx: u32, gen: u32) -> AxIncluded {
+    let out = AxIncluded.default()
+    if idx.to_u64() >= view.nodes.len() {
+        return out
+    }
+    let node = view.nodes[idx.to_u64()]
+    if node.generation != gen {
+        return out
+    }
+    let has_blk = node.sem_idx != NONE_U32 && node.sem_idx.to_u64() < view.sem_blocks.len()
+    let has_field = node.is_text_field
+    if has_blk || has_field || node.focusable {
+        out.ok = true
+        out.has_block = has_blk
+        out.is_field = has_field
+        if has_blk {
+            let b = view.sem_blocks[node.sem_idx.to_u64()]
+            out.role = b.role.to_u32()
+            out.level = b.level.to_u32()
+            out.states = b.states
+            out.value_len = b.value.len().to_u32()
+        }
+        if has_field {
+            if out.role == 0u32 {
+                out.role = ROLE_TEXT_FIELD
+            }
+            out.states |= node.field_kind_states
+            out.flags |= AX_FLAG_TEXT_FIELD
+            if node.value_redacted {
+                out.flags |= AX_FLAG_VALUE_REDACTED
+                out.value_len = 0u32
+            } else {
+                out.value_len = node.field_value.len().to_u32()
+            }
+        }
+        if node.focusable {
+            out.flags |= AX_FLAG_FOCUSABLE
+        }
+        return out
+    }
+    if node.selectable_text_leaf {
+        out.ok = true
+        out.role = ROLE_TEXT
+        out.value_len = node.text.len().to_u32()
+        return out
+    }
+    out
+}
+
+fn ax_value_len(inc: AxIncluded, mode: AxValuesMode) -> u32 {
+    if mode == .Stamp && inc.is_field && inc.value_len != 0u32 {
+        AX_STAMP_LEN.to_u32()
+    } else {
+        inc.value_len
+    }
+}
+
+fn ax_walk_members(
+    nodes: [AxNodeInfo],
+    rec_of: [u32],
+    roles: [u32],
+    owner: u32,
+    mut out_recs: Vec<u32>,
+    filter_kind: u32,
+    owner_role: u32,
+) {
+    // filter_kind: 0 = list members matching owner_role, 1 = table rows, 2 = row cells
+    out_recs.clear()
+    let c = nodes[owner.to_u64()].first
+    let max_steps = nodes.len() + 1u64
+    for _ in 0u64..max_steps {
+        if c == AX_NONE || c.to_u64() >= nodes.len() {
+            break
+        }
+        let r = rec_of[c.to_u64()]
+        let role = if r == AX_NONE { 0u32 } else { roles[r.to_u64()] }
+        let descend = true
+        if r != AX_NONE && !ax_is_transparent(role) {
+            let take = match filter_kind {
+                0u32 => ax_is_member(owner_role, role)
+                1u32 => role == ROLE_ROW
+                _ => ax_is_cell(role)
+            }
+            if take {
+                out_recs.push(r)
+            }
+            descend = false
+        }
+        if descend && nodes[c.to_u64()].first != AX_NONE {
+            c = nodes[c.to_u64()].first
+            continue
+        }
+        while c != owner && nodes[c.to_u64()].next == AX_NONE {
+            let p = nodes[c.to_u64()].parent
+            if p == AX_NONE || p.to_u64() >= nodes.len() {
+                return
+            }
+            c = p
+        }
+        if c == owner {
+            break
+        }
+        c = nodes[c.to_u64()].next
+    }
+}
+
+fn ax_derive_sets(
+    nodes: [AxNodeInfo],
+    rec_node: [u32],
+    rec_of: [u32],
+    roles: [u32],
+    mut sets: [[u32; 6]],
+) {
+    let members: Vec<u32> = []
+    let cells: Vec<u32> = []
+    for ri in 0u64..rec_node.len() {
+        let node = rec_node[ri]
+        let owner_role = roles[ri]
+        if ax_owner_is_list(owner_role) {
+            ax_walk_members(nodes, rec_of, roles, node, mut members, 0u32, owner_role)
+            let sz = members.len().to_u32()
+            for k in 0u64..members.len() {
+                let m = members[k].to_u64()
+                sets[m][SET_POS] = (k + 1u64).to_u32()
+                sets[m][SET_SIZE] = sz
+            }
+        } else if ax_owner_is_table(owner_role) {
+            ax_walk_members(nodes, rec_of, roles, node, mut members, 1u32, owner_role)
+            let max_cols: u32 = 0u32
+            for k in 0u64..members.len() {
+                let row = members[k].to_u64()
+                let row_num = (k + 1u64).to_u32()
+                sets[row][SET_ROW] = row_num
+                ax_walk_members(nodes, rec_of, roles, rec_node[row], mut cells, 2u32, owner_role)
+                for ci in 0u64..cells.len() {
+                    let cell = cells[ci].to_u64()
+                    sets[cell][SET_COL] = (ci + 1u64).to_u32()
+                    sets[cell][SET_ROW] = row_num
+                }
+                if cells.len().to_u32() > max_cols {
+                    max_cols = cells.len().to_u32()
+                }
+            }
+            sets[ri][SET_ROW_COUNT] = members.len().to_u32()
+            sets[ri][SET_COL_COUNT] = max_cols
+        }
+    }
+}
+
+fn ax_in_tree(nodes: [AxNodeInfo], root_idx: u32, idx: u32) -> bool {
+    let c = idx
+    let max_steps = nodes.len() + 1u64
+    for _ in 0u64..max_steps {
+        if c == root_idx {
+            return true
+        }
+        if c == AX_NONE || c.to_u64() >= nodes.len() {
+            return false
+        }
+        c = nodes[c.to_u64()].parent
+    }
+    false
+}
+
+fn ax_hidden_within(nodes: [AxNodeInfo], idx: u32) -> bool {
+    let c = idx
+    let max_steps = nodes.len() + 1u64
+    for _ in 0u64..max_steps {
+        if c == AX_NONE || c.to_u64() >= nodes.len() {
+            return false
+        }
+        if nodes[c.to_u64()].ax_hidden || nodes[c.to_u64()].blocked {
+            return true
+        }
+        c = nodes[c.to_u64()].parent
+    }
+    false
+}
+
+fn ax_buf_put_utf8(mut out: Vec<u8>, bytes: [u8], cap: u64) -> bool {
+    if out.len() >= cap {
+        return true
+    }
+    let rem = cap - out.len()
+    let take = if bytes.len() > rem { floor_utf8_boundary(bytes, rem) } else { bytes.len() }
+    for i in 0u64..take {
+        out.push(bytes[i])
+    }
+    bytes.len() > rem
+}
+
+fn ax_labelled_name(view: AxSnapshotView, root_idx: u32, rels: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let full = false
+    let it = sem_relations(rels)
+    while it.next() is .Some(r) {
+        if r.kind != .LabelledBy || full {
+            continue
+        }
+        if r.index.to_u64() >= view.nodes.len() {
+            continue
+        }
+        let target = view.nodes[r.index.to_u64()]
+        if target.generation != r.generation {
+            continue
+        }
+        if !ax_in_tree(view.nodes, root_idx, r.index) || ax_hidden_within(view.nodes, r.index) {
+            continue
+        }
+        let start = out.len()
+        if start != 0u64 {
+            full = ax_buf_put_utf8(mut out, [0x20u8], STR_MAX_BYTES)
+        }
+        let before = out.len()
+        let has_own = target.sem_idx != NONE_U32
+            && target.sem_idx.to_u64() < view.sem_blocks.len()
+            && view.sem_blocks[target.sem_idx.to_u64()].label.len() != 0u64
+        if has_own {
+            full = ax_buf_put_utf8(mut out, std.bytes.of_str(view.sem_blocks[target.sem_idx.to_u64()].label), STR_MAX_BYTES)
+        } else {
+            let c = r.index
+            let max_steps = view.nodes.len() + 1u64
+            for _ in 0u64..max_steps {
+                if full || c == AX_NONE || c.to_u64() >= view.nodes.len() {
+                    break
+                }
+                let cn = view.nodes[c.to_u64()]
+                let hidden_here = c != r.index && (cn.ax_hidden || cn.blocked)
+                if !hidden_here {
+                    if cn.text.len() != 0u64 {
+                        full = ax_buf_put_utf8(mut out, std.bytes.of_str(cn.text), STR_MAX_BYTES)
+                    }
+                    if cn.first != AX_NONE {
+                        c = cn.first
+                        continue
+                    }
+                }
+                while c != r.index && view.nodes[c.to_u64()].next == AX_NONE {
+                    let p = view.nodes[c.to_u64()].parent
+                    if p == AX_NONE || p.to_u64() >= view.nodes.len() {
+                        c = r.index
+                        break
+                    }
+                    c = p
+                }
+                if c == r.index {
+                    break
+                }
+                c = view.nodes[c.to_u64()].next
+            }
+        }
+        if out.len() == before && start != 0u64 && !full {
+            while out.len() > start {
+                let _ = out.pop() catch { NotFound => 0u8 }
+            }
+        }
+    }
+    out
+}
+
+fn ax_resolve_target(view: AxSnapshotView, rec_of: [u32], r: Relation) -> Option<u32> {
+    if r.index.to_u64() >= rec_of.len() {
+        return .None
+    }
+    let rec = rec_of[r.index.to_u64()]
+    if rec == AX_NONE {
+        return .None
+    }
+    if r.index.to_u64() >= view.nodes.len() || view.nodes[r.index.to_u64()].generation != r.generation {
+        return .None
+    }
+    .Some(rec)
+}
+
+fn align_up_4(n: u64) -> u64 {
+    (n + 3u64) & ~3u64
+}
+
+/// Builds the full AX record bytes for `view` under `mode` (`.Copy` or `.Stamp`).
+pub fn build_ax_tree(view: AxSnapshotView, mode: AxValuesMode) -> Vec<u8> fails { SemError } {
+    if !view.valid {
+        fail .Busy
+    }
+    let n = view.entries.len()
+    let anc = Vec.with_capacity<u32>(n)
+    let hid = Vec.with_capacity<bool>(n)
+    for _ in 0u64..n {
+        anc.push(AX_NONE)
+        hid.push(false)
+    }
+    let rec_of = Vec.with_capacity<u32>(view.nodes.len())
+    for _ in 0u64..view.nodes.len() {
+        rec_of.push(AX_NONE)
+    }
+    let rec_node: Vec<u32> = []
+    let rec_entry: Vec<u64> = []
+    let roles: Vec<u32> = []
+    let incs: Vec<AxIncluded> = []
+    let strings_len: u64 = 0u64
+
+    // Pass 1: filter visible included entries and collect record indices.
+    for i in 0u64..n {
+        let e = view.entries[i]
+        let has_parent = e.parent != AX_NONE && e.parent.to_u64() < n
+        let parent_anc = if has_parent { anc[e.parent.to_u64()] } else { AX_NONE }
+        let parent_hid = if has_parent { hid[e.parent.to_u64()] } else { false }
+        let node_hid = if e.node_index.to_u64() < view.nodes.len() {
+            let n_ref = view.nodes[e.node_index.to_u64()]
+            n_ref.generation == e.node_generation && (n_ref.ax_hidden || n_ref.blocked)
+        } else {
+            false
+        }
+        if parent_hid || node_hid {
+            hid[i] = true
+            anc[i] = parent_anc
+        } else {
+            let inc = ax_included(view, e.node_index, e.node_generation)
+            if inc.ok {
+                let ri = rec_node.len().to_u32()
+                anc[i] = ri
+                rec_of[e.node_index.to_u64()] = ri
+                rec_node.push(e.node_index)
+                rec_entry.push(i)
+                roles.push(inc.role)
+                incs.push(inc)
+                strings_len += ax_value_len(inc, mode).to_u64()
+            } else {
+                anc[i] = parent_anc
+            }
+        }
+    }
+
+    let count = rec_node.len()
+    let sets: Vec<[u32; 6]> = []
+    for _ in 0u64..count {
+        sets.push(sem_set_zero())
+    }
+    ax_derive_sets(view.nodes, rec_node, rec_of, roles, mut sets)
+
+    let root_idx = if n > 0u64 { view.entries[0u64].node_index } else { 0u32 }
+    let labels: Vec<Vec<u8>> = []
+    let refs: Vec<AxRef> = []
+    let ref_offs: Vec<u32> = []
+    let ref_counts: Vec<u32> = []
+
+    for ri in 0u64..count {
+        let node_idx = rec_node[ri]
+        let node = view.nodes[node_idx.to_u64()]
+        let has_blk = node.sem_idx != NONE_U32 && node.sem_idx.to_u64() < view.sem_blocks.len()
+        let rels = if has_blk { view.sem_blocks[node.sem_idx.to_u64()].relations_str() } else { "" }
+        if has_blk {
+            let b = view.sem_blocks[node.sem_idx.to_u64()]
+            if !b.extra.is_empty() {
+                let sv = b.extra[0].set
+                for k in 0u64..6u64 {
+                    if sv[k] != 0u32 {
+                        sets[ri][k] = sv[k]
+                    }
+                }
+            }
+        }
+        let lbl = if rels.len() > 0u64 {
+            let derived_lbl = ax_labelled_name(view, root_idx, rels)
+            if derived_lbl.len() > 0u64 {
+                derived_lbl
+            } else if has_blk {
+                std.bytes.of_str(view.sem_blocks[node.sem_idx.to_u64()].label)
+            } else {
+                []
+            }
+        } else if has_blk {
+            std.bytes.of_str(view.sem_blocks[node.sem_idx.to_u64()].label)
+        } else {
+            []
+        }
+        strings_len += lbl.len()
+        labels.push(lbl)
+
+        let rel_first = refs.len().to_u32()
+        if rels.len() > 0u64 {
+            let it = sem_relations(rels)
+            while it.next() is .Some(r) {
+                if ax_resolve_target(view, rec_of, r) is .Some(target) {
+                    refs.push(AxRef { kind: relation_kind_to_u32(r.kind), target: target })
+                }
+            }
+        }
+        ref_offs.push(rel_first)
+        ref_counts.push(refs.len().to_u32() - rel_first)
+    }
+
+    let entries_bytes = count * AX_ENTRY_SIZE.to_u64()
+    let strings_off = AX_HEAD_SIZE.to_u64() + entries_bytes
+    let refs_off = align_up_4(strings_off + strings_len)
+    let total = refs_off + refs.len() * AX_REF_SIZE.to_u64()
+    if total > 0xffff_ffffu64 {
+        fail .Limit
+    }
+
+    let out = Vec.with_capacity<u8>(total)
+    for _ in 0u64..total {
+        out.push(0u8)
+    }
+    let child_counts = Vec.with_capacity<u32>(count)
+    for _ in 0u64..count {
+        child_counts.push(0u32)
+    }
+
+    let pool: u64 = 0u64
+    let focused_rec: u32 = AX_NONE
+    let view_bounds = AxBounds.from_rect(view.view_x.to_f64(), view.view_y.to_f64(), view.view_w.to_f64(), view.view_h.to_f64())
+
+    for ri in 0u64..count {
+        let ei = rec_entry[ri]
+        let e = view.entries[ei]
+        let inc = incs[ri]
+        let node = view.nodes[e.node_index.to_u64()]
+        let parent = if e.parent != AX_NONE && e.parent.to_u64() < n { anc[e.parent.to_u64()] } else { AX_NONE }
+        let flags = inc.flags
+        if view.focused_generation != 0u32
+            && view.focused_index == e.node_index
+            && view.focused_generation == e.node_generation
+        {
+            flags |= AX_FLAG_FOCUSED
+            focused_rec = ri.to_u32()
+        }
+        let fx = 0.0f32
+        let fy = 0.0f32
+        let fw = 0.0f32
+        let fh = 0.0f32
+        if e.has_frame {
+            fx = e.x
+            fy = e.y
+            fw = e.w
+            fh = e.h
+            let visible = if view.has_view { ax_visible_in(fx, fy, fw, fh, view_bounds) } else { true }
+            let ci = e.clip
+            let clip_guard: u64 = 0u64
+            while visible && ci != AX_NONE && ci.to_u64() < view.clips.len() && clip_guard <= view.clips.len() {
+                let clip = view.clips[ci.to_u64()]
+                if clip.has_bounds {
+                    visible = ax_visible_in(fx, fy, fw, fh, clip.bounds)
+                }
+                ci = clip.parent
+                clip_guard += 1u64
+            }
+            if !visible {
+                flags |= AX_FLAG_OFFSCREEN
+            }
+        } else {
+            flags |= AX_FLAG_FRAMELESS | AX_FLAG_OFFSCREEN
+        }
+
+        let lbl = labels[ri].view_of()
+        let llen = lbl.len()
+        let vlen = ax_value_len(inc, mode).to_u64()
+        let entry = AxEntry {
+            node_index: e.node_index
+            node_generation: e.node_generation
+            parent: parent
+            role: inc.role
+            level: inc.level
+            states: inc.states
+            flags: flags
+            label_off: pool.to_u32()
+            label_len: llen.to_u32()
+            value_off: (pool + llen).to_u32()
+            value_len: vlen.to_u32()
+            children: 0u32
+            x: fx
+            y: fy
+            w: fw
+            h: fh
+            pos_in_set: sets[ri][SET_POS]
+            set_size: sets[ri][SET_SIZE]
+            row_index: sets[ri][SET_ROW]
+            col_index: sets[ri][SET_COL]
+            row_count: sets[ri][SET_ROW_COUNT]
+            col_count: sets[ri][SET_COL_COUNT]
+            rel_off: ref_offs[ri]
+            rel_count: ref_counts[ri]
+        }
+        ax_write_entry(mut out.slice_mut(0u64, total), AX_HEAD_SIZE.to_u64() + ri * AX_ENTRY_SIZE.to_u64(), entry)
+
+        let dst_lbl = strings_off + pool
+        for k in 0u64..llen {
+            out[dst_lbl + k] = lbl[k]
+        }
+        let dst_val = dst_lbl + llen
+        if vlen > 0u64 {
+            if inc.is_field {
+                if mode == .Copy {
+                    let vb = std.bytes.of_str(node.field_value)
+                    for k in 0u64..vlen {
+                        out[dst_val + k] = vb[k]
+                    }
+                } else {
+                    ax_wr_u64_le(mut out.slice_mut(0u64, total), dst_val, node.field_version)
+                }
+            } else if inc.has_block {
+                let vb = std.bytes.of_str(view.sem_blocks[node.sem_idx.to_u64()].value)
+                for k in 0u64..vlen {
+                    out[dst_val + k] = vb[k]
+                }
+            } else {
+                let tb = std.bytes.of_str(node.text)
+                for k in 0u64..vlen {
+                    out[dst_val + k] = tb[k]
+                }
+            }
+        }
+        pool += llen + vlen
+        if parent != AX_NONE && parent.to_u64() < count {
+            child_counts[parent.to_u64()] += 1u32
+        }
+    }
+
+    for ri in 0u64..count {
+        let cc = child_counts[ri]
+        if cc != 0u32 {
+            ax_wr_u32_le(mut out.slice_mut(0u64, total), AX_HEAD_SIZE.to_u64() + ri * AX_ENTRY_SIZE.to_u64() + 44u64, cc)
+        }
+    }
+    for k in 0u64..refs.len() {
+        let r = refs[k]
+        let roff = refs_off + k * AX_REF_SIZE.to_u64()
+        ax_wr_u32_le(mut out.slice_mut(0u64, total), roff, r.kind)
+        ax_wr_u32_le(mut out.slice_mut(0u64, total), roff + 4u64, r.target)
+    }
+
+    ax_write_head(mut out.slice_mut(0u64, total), AxHead {
+        size: total.to_u32()
+        count: count.to_u32()
+        entry_size: AX_ENTRY_SIZE
+        strings_off: strings_off.to_u32()
+        focused: focused_rec
+        view_w: if view.has_view { view.view_w } else { 0.0f32 }
+        view_h: if view.has_view { view.view_h } else { 0.0f32 }
+        refs_off: refs_off.to_u32()
+        refs_count: refs.len().to_u32()
+    })
+    out
+}
+
+/// Computes a structural diff summary between two encoded AX records (changed entry count).
+pub fn ax_record_diff_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}

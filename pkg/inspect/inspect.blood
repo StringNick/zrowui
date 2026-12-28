@@ -1,0 +1,586 @@
+namespace zrowui_inspect
+
+// Local inspector automation bridge (`inspect.zig`).
+// Pure Blood, zero globals: owns its own `KeyRing`, `AckSlot`, metadata slots, waiting screenshots,
+// settle sample ring, and pending checkpoint state.
+
+pub const INSPECT_SERVICE: u16 = 1u16
+pub const INSPECT_FLAG_ACTIONS: u32 = 1u32
+pub const INSPECT_FLAG_ACTIVATE: u32 = 2u32
+pub const INSPECT_MAX_META: u64 = 16u64
+
+pub const STATUS_OK: i32 = 0i32
+pub const STATUS_INVALID_ARG: i32 = -1i32
+pub const STATUS_STALE_HANDLE: i32 = -4i32
+pub const STATUS_NO_MEMORY: i32 = -5i32
+pub const STATUS_LIMIT: i32 = -7i32
+pub const STATUS_BUSY: i32 = -10i32
+pub const STATUS_UNAVAILABLE: i32 = -11i32
+pub const STATUS_SHUTDOWN: i32 = -12i32
+pub const STATUS_CANCELED: i32 = -13i32
+
+@derive(Copy, Eq, Show)
+pub struct InspectMeta {
+    pub id: u64
+    pub reason: u32
+    pub width: u32
+    pub height: u32
+}
+
+pub fn InspectMeta.empty() -> InspectMeta {
+    InspectMeta { id: 0u64, reason: zrowui_abi.INSPECT_INSPECT_REASON_NONE, width: 0u32, height: 0u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct QuitWait {
+    pub id: u64
+    pub stops: u64
+    pub vetoes: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum PendingKind {
+    Settle,
+    Action,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PendingPhase {
+    Awaiting,
+    Checking,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClickAfterHover {
+    pub flags: u32
+    pub args: InspectArgs
+    pub count: u32
+}
+
+pub struct PendingCheckpoint {
+    pub id: u64
+    pub kind: PendingKind
+    pub has_then: bool
+    pub then_click: ClickAfterHover
+    pub has_frame_mark: bool
+    pub frame_mark: u64
+    pub token: u32
+    pub deadline_ns: u64
+    pub phase: PendingPhase
+    pub ack_commits: u64
+    pub checkpoint_work: u64
+    pub start_ns: u64
+    pub timeout_ms: u32
+    pub rounds: u32
+    pub explain: bool
+    pub post: PostKind
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ack {
+    pub token: u32
+    pub ok: bool
+}
+
+/// One Worker acknowledgment slot for one checkpoint round (`inspect.zig` `AckSlot`).
+/// Packs `(token << 2) | state` into an atomic `u64` so stale round replies fail CAS atomically.
+pub struct AckSlot {
+    pub word: std.sync.Atomic<u64>
+}
+
+priv const ACK_STATE_MASK: u64 = 3u64
+priv const ACK_EMPTY: u64 = 0u64
+priv const ACK_ACCEPTED: u64 = 1u64
+priv const ACK_FAILED: u64 = 2u64
+priv const ACK_DONE: u64 = 3u64
+
+fn ack_word_for(token: u32, state: u64) -> u64 {
+    (token.to_u64() << 2u64) | state
+}
+
+fn ack_token_of(word: u64) -> u32 {
+    (word >> 2u64).to_u32()
+}
+
+pub fn AckSlot.new() -> AckSlot {
+    AckSlot { word: std.sync.Atomic.new(0u64) }
+}
+
+pub fn AckSlot.arm(a: AckSlot, token: u32) {
+    a.word.store(ack_word_for(token, ACK_EMPTY), .Release)
+}
+
+pub fn AckSlot.clear(a: AckSlot) {
+    a.word.store(0u64, .Release)
+}
+
+pub fn AckSlot.publish(a: AckSlot, token: u32, ok: bool) -> bool {
+    if token == 0u32 { return false }
+    let expect = ack_word_for(token, ACK_EMPTY)
+    let want = ack_word_for(token, if ok { ACK_ACCEPTED } else { ACK_FAILED })
+    let (_old, swapped) = a.word.compare_exchange(expect, want, .AcqRel, .Acquire)
+    swapped
+}
+
+pub fn AckSlot.take(a: AckSlot) -> Option<Ack> {
+    let cur = a.word.load(.Acquire)
+    let st = cur & ACK_STATE_MASK
+    if cur == 0u64 || (st != ACK_ACCEPTED && st != ACK_FAILED) {
+        return .None
+    }
+    let token = ack_token_of(cur)
+    let done_w = ack_word_for(token, ACK_DONE)
+    let (_old, swapped) = a.word.compare_exchange(cur, done_w, .AcqRel, .Acquire)
+    if swapped {
+        return .Some(Ack { token: token, ok: st == ACK_ACCEPTED })
+    }
+    .None
+}
+
+pub struct InspectCompletion {
+    pub id: u64
+    pub status: i32
+    pub reason: u32
+    pub op: u32
+    pub width: u32
+    pub height: u32
+    pub body: Vec<u8>
+}
+
+pub struct InspectBridge {
+    pub actions: bool
+    pub activate: bool
+    pub stopped: bool
+    pub injecting: bool
+    pub has_pending: bool
+    pub pending: PendingCheckpoint
+    pub has_quit_wait: bool
+    pub quit_wait: QuitWait
+    pub ack: AckSlot
+    pub next_token: u32
+    pub key_ring: KeyRing
+    pub samples: SettleSamples
+    pub last_pump_ns: u64
+    pub max_pump_gap_ns: u64
+    pub last_readable_ns: u64
+    pub meta: Vec<InspectMeta>
+    pub meta_evict_cursor: u64
+    pub shots: Vec<WaitingShot>
+    pub completed: Vec<InspectCompletion>
+}
+
+pub fn InspectBridge.start(flags: u32) -> InspectBridge {
+    let actions = (flags & INSPECT_FLAG_ACTIONS) != 0u32
+    let activate = actions && (flags & INSPECT_FLAG_ACTIVATE) != 0u32
+    let meta: Vec<InspectMeta> = []
+    for _i in 0u64..INSPECT_MAX_META {
+        meta.push(InspectMeta.empty())
+    }
+    InspectBridge {
+        actions: actions,
+        activate: activate,
+        stopped: false,
+        injecting: false,
+        has_pending: false,
+        pending: PendingCheckpoint {
+            id: 0u64,
+            kind: .Settle,
+            has_then: false,
+            then_click: ClickAfterHover {
+                flags: 0u32,
+                args: InspectArgs { index: 0u32, generation: 0u32, a: 0u32, b: 0u32, c: 0u32, d: 0u32, flags: 0u32 },
+                count: 1u32,
+            },
+            has_frame_mark: false,
+            frame_mark: 0u64,
+            token: 0u32,
+            deadline_ns: 0u64,
+            phase: .Awaiting,
+            ack_commits: 0u64,
+            checkpoint_work: 0u64,
+            start_ns: 0u64,
+            timeout_ms: 0u32,
+            rounds: 0u32,
+            explain: false,
+            post: .None_,
+        },
+        has_quit_wait: false,
+        quit_wait: QuitWait { id: 0u64, stops: 0u64, vetoes: 0u64 },
+        ack: AckSlot.new(),
+        next_token: 1u32,
+        key_ring: KeyRing.new(),
+        samples: SettleSamples.new(),
+        last_pump_ns: 0u64,
+        max_pump_gap_ns: 0u64,
+        last_readable_ns: 0u64,
+        meta: meta,
+        meta_evict_cursor: 0u64,
+        shots: [],
+        completed: [],
+    }
+}
+
+pub fn InspectBridge.close(mut b: InspectBridge) {
+    b.stop()
+}
+
+pub fn is_action_op(op: u32) -> bool {
+    op == zrowui_abi.INSPECT_INSPECT_OP_CLICK
+        || op == zrowui_abi.INSPECT_INSPECT_OP_TYPE
+        || op == zrowui_abi.INSPECT_INSPECT_OP_KEY
+        || op == zrowui_abi.INSPECT_INSPECT_OP_SCROLL
+        || op == zrowui_abi.INSPECT_INSPECT_OP_IME
+        || op == zrowui_abi.INSPECT_INSPECT_OP_MODAL_ANSWER
+        || op == zrowui_abi.INSPECT_INSPECT_OP_WINDOW_KEY
+        || op == zrowui_abi.INSPECT_INSPECT_OP_WINDOW_CLOSE
+        || op == zrowui_abi.INSPECT_INSPECT_OP_FORCE_STATE
+}
+
+pub fn InspectBridge.set_meta(mut b: InspectBridge, m: InspectMeta) {
+    if b.meta.is_empty() { return }
+    for i in 0u64..b.meta.len() {
+        if b.meta[i].id == 0u64 || b.meta[i].id == m.id {
+            b.meta[i] = m
+            return
+        }
+    }
+    let slot = b.meta_evict_cursor % b.meta.len()
+    b.meta[slot] = m
+    b.meta_evict_cursor = (slot + 1u64) % b.meta.len()
+}
+
+pub fn InspectBridge.meta_of(b: InspectBridge, id: u64) -> InspectMeta {
+    for i in 0u64..b.meta.len() {
+        if b.meta[i].id == id {
+            return b.meta[i]
+        }
+    }
+    InspectMeta { id: id, reason: zrowui_abi.INSPECT_INSPECT_REASON_NONE, width: 0u32, height: 0u32 }
+}
+
+pub fn InspectBridge.complete_record(
+    mut b: InspectBridge,
+    id: u64,
+    op: u32,
+    status: i32,
+    reason: u32,
+    width: u32,
+    height: u32,
+    move body: Vec<u8>,
+) {
+    b.set_meta(InspectMeta { id: id, reason: reason, width: width, height: height })
+    b.completed.push(InspectCompletion {
+        id: id,
+        status: status,
+        reason: reason,
+        op: op,
+        width: width,
+        height: height,
+        body: move body,
+    })
+}
+
+pub fn InspectBridge.complete_str(
+    mut b: InspectBridge,
+    id: u64,
+    op: u32,
+    status: i32,
+    reason: u32,
+    msg: str,
+) {
+    b.complete_record(id, op, status, reason, 0u32, 0u32, move std.bytes.of_str(msg))
+}
+
+pub fn InspectBridge.clear_pending(mut b: InspectBridge) {
+    b.has_pending = false
+    b.ack.clear()
+}
+
+pub fn InspectBridge.stop(mut b: InspectBridge) {
+    if b.stopped { return }
+    b.stopped = true
+    b.key_ring.set(false)
+    if b.has_pending {
+        let pid = b.pending.id
+        b.clear_pending()
+        b.complete_str(pid, 0u32, STATUS_SHUTDOWN, zrowui_abi.INSPECT_INSPECT_REASON_SESSION, "the inspector is stopping")
+    }
+    for i in 0u64..b.shots.len() {
+        let sid = b.shots[i].req.id
+        b.complete_str(sid, zrowui_abi.INSPECT_INSPECT_OP_SCREENSHOT, STATUS_SHUTDOWN, zrowui_abi.INSPECT_INSPECT_REASON_SESSION, "the inspector is stopping")
+    }
+    b.shots.clear()
+    if b.has_quit_wait {
+        let qid = b.quit_wait.id
+        b.has_quit_wait = false
+        b.complete_str(qid, zrowui_abi.INSPECT_INSPECT_OP_SHUTDOWN, STATUS_SHUTDOWN, zrowui_abi.INSPECT_INSPECT_REASON_SESSION, "the inspector is stopping")
+    }
+}
+
+/// Validates envelope arguments for an incoming inspector request. Returns empty string on OK.
+pub fn validate_request_envelope(
+    actions_enabled: bool,
+    pending_or_injecting: bool,
+    op: u32,
+    a: InspectArgs,
+    payload_len: u64,
+) -> (i32, u32, str) {
+    if !InspectArgs.valid_flags(a.flags) || !a.valid_handle() {
+        return (STATUS_INVALID_ARG, zrowui_abi.INSPECT_INSPECT_REASON_PROTOCOL, "unexpected request flags ${a.flags} or handle ${a.index}:${a.generation}")
+    }
+    if payload_len > zrowui_abi.INSPECT_INSPECT_MAX_PAYLOAD.to_u64() {
+        return (STATUS_LIMIT, zrowui_abi.INSPECT_INSPECT_REASON_LIMIT, "request payload is over the inspector cap")
+    }
+    if (a.flags & zrowui_abi.INSPECT_INSPECT_FLAG_TARGET) != 0u32 && op != zrowui_abi.INSPECT_INSPECT_OP_ATTACHMENTS {
+        return (STATUS_INVALID_ARG, zrowui_abi.INSPECT_INSPECT_REASON_PROTOCOL, "the target flag is only for attachments")
+    }
+    if (a.flags & zrowui_abi.INSPECT_INSPECT_FLAG_EXPLAIN) != 0u32 && op != zrowui_abi.INSPECT_INSPECT_OP_SETTLE {
+        return (STATUS_INVALID_ARG, zrowui_abi.INSPECT_INSPECT_REASON_PROTOCOL, "the explain flag is only for settle")
+    }
+    if (a.flags & zrowui_abi.INSPECT_INSPECT_FLAG_VIA_APP) != 0u32 && op != zrowui_abi.INSPECT_INSPECT_OP_KEY {
+        return (STATUS_INVALID_ARG, zrowui_abi.INSPECT_INSPECT_REASON_PROTOCOL, "the via-app flag is only for key")
+    }
+    if (a.flags & zrowui_abi.INSPECT_INSPECT_FLAG_SECONDARY) != 0u32 && op != zrowui_abi.INSPECT_INSPECT_OP_CLICK {
+        return (STATUS_INVALID_ARG, zrowui_abi.INSPECT_INSPECT_REASON_PROTOCOL, "the secondary flag is only for click")
+    }
+    if actions_enabled && is_action_op(op) && (a.d == 0u32 || a.d > zrowui_abi.INSPECT_INSPECT_TIMEOUT_MAX_MS) {
+        return (STATUS_INVALID_ARG, zrowui_abi.INSPECT_INSPECT_REASON_OPTION, "action timeout is outside 1..60000 ms")
+    }
+    if pending_or_injecting && (op == zrowui_abi.INSPECT_INSPECT_OP_SETTLE || is_action_op(op)) {
+        return (STATUS_BUSY, zrowui_abi.INSPECT_INSPECT_REASON_BUSY, "another settle or action is pending")
+    }
+    (STATUS_OK, zrowui_abi.INSPECT_INSPECT_REASON_NONE, "")
+}
+
+/// Allocates a non-zero checkpoint token, arms `AckSlot`, and returns the token.
+@overflow(wrap)
+pub fn InspectBridge.begin_checkpoint(
+    mut b: InspectBridge,
+    id: u64,
+    kind: PendingKind,
+    timeout_ms: u32,
+    now_ns: u64,
+    explain: bool,
+    post: PostKind,
+    checkpoint_work: u64,
+) -> u32 {
+    let token = b.next_token
+    b.next_token += 1u32
+    if b.next_token == 0u32 { b.next_token = 1u32 }
+    if token == 0u32 {
+        token = b.next_token
+        b.next_token += 1u32
+    }
+    let add_ns = timeout_ms.to_u64() * 1_000_000u64
+    let deadline = if now_ns > std.u64.MAX - add_ns { std.u64.MAX } else { now_ns + add_ns }
+    b.has_pending = true
+    b.pending = PendingCheckpoint {
+        id: id,
+        kind: kind,
+        has_then: false,
+        then_click: ClickAfterHover {
+            flags: 0u32,
+            args: InspectArgs { index: 0u32, generation: 0u32, a: 0u32, b: 0u32, c: 0u32, d: 0u32, flags: 0u32 },
+            count: 1u32,
+        },
+        has_frame_mark: false,
+        frame_mark: 0u64,
+        token: token,
+        deadline_ns: deadline,
+        phase: .Awaiting,
+        ack_commits: 0u64,
+        checkpoint_work: checkpoint_work,
+        start_ns: now_ns,
+        timeout_ms: timeout_ms,
+        rounds: 1u32,
+        explain: explain,
+        post: post,
+    }
+    b.samples.reset()
+    b.last_pump_ns = 0u64
+    b.max_pump_gap_ns = 0u64
+    b.last_readable_ns = 0u64
+    b.ack.arm(token)
+    token
+}
+
+pub fn InspectBridge.checkpoint_ack(b: InspectBridge, token: u32, ok: bool) -> bool {
+    b.ack.publish(token, ok)
+}
+
+/// Consumes any published checkpoint ack and checks quiet/deadline conditions.
+/// Returns `true` when the pending request completed and was appended to `b.completed`.
+@overflow(wrap)
+pub fn InspectBridge.advance(
+    mut b: InspectBridge,
+    now_ns: u64,
+    commits: u64,
+    work_epoch: u64,
+    counters: zrowui_core_wire.DebugCounters,
+    images_busy: u64,
+) -> bool {
+    if !b.has_pending { return false }
+    if b.last_pump_ns != 0u64 && now_ns > b.last_pump_ns {
+        let gap = now_ns - b.last_pump_ns
+        if gap > b.max_pump_gap_ns { b.max_pump_gap_ns = gap }
+    }
+    b.last_pump_ns = now_ns
+
+    if b.ack.take() is .Some(resp) {
+        if resp.token == b.pending.token && b.pending.phase is .Awaiting {
+            if !resp.ok {
+                let pid = b.pending.id
+                b.clear_pending()
+                b.complete_str(pid, zrowui_abi.INSPECT_INSPECT_OP_SETTLE, STATUS_UNAVAILABLE, zrowui_abi.INSPECT_INSPECT_REASON_WORKER, "the application rejected the inspector checkpoint")
+                return true
+            }
+            b.pending.phase = .Checking
+            b.pending.ack_commits = commits
+        }
+    }
+
+    if now_ns >= b.pending.deadline_ns {
+        let pid = b.pending.id
+        let op = if b.pending.kind is .Settle { zrowui_abi.INSPECT_INSPECT_OP_SETTLE } else { 0u32 }
+        let f = SettleFacts.new()
+        f.kind_action = b.pending.kind is .Action
+        f.timeout_ms = b.pending.timeout_ms
+        f.elapsed_ms = (if now_ns >= b.pending.start_ns { now_ns - b.pending.start_ns } else { 0u64 }) / 1_000_000u64
+        f.owner_lag_ms = (now_ns - b.pending.deadline_ns) / 1_000_000u64
+        f.max_pump_gap_ms = b.max_pump_gap_ns / 1_000_000u64
+        f.rounds = b.pending.rounds
+        f.awaiting_worker = b.pending.phase is .Awaiting
+        f.idle = counters.idle
+        f.windows = counters.windows
+        f.images_busy = images_busy
+        let t_ms = f.elapsed_ms.to_u32()
+        b.samples.note(t_ms, counters.idle, counters.requests_pending.to_u32(), b.pending.rounds, true)
+        let w = JsonWriter.new(SETTLE_RECORD_CAP)
+        write_settle_explain(mut w, f, b.samples, "settle deadline passed")
+        let body = w.finish_bytes() catch { _ => std.bytes.of_str("settle deadline passed") }
+        b.clear_pending()
+        b.complete_record(pid, op, STATUS_BUSY, zrowui_abi.INSPECT_INSPECT_REASON_SETTLE, 0u32, 0u32, move body)
+        return true
+    }
+
+    if b.pending.phase is .Awaiting { return false }
+    if commits != b.pending.ack_commits || work_epoch != b.pending.checkpoint_work {
+        // Needs another checkpoint round (caller re-emits checkpoint event).
+        let next_tok = b.next_token
+        b.next_token = next_tok + 1u32
+        if b.next_token == 0u32 { b.next_token = 1u32 }
+        if next_tok == 0u32 {
+            next_tok = b.next_token
+            b.next_token = next_tok + 1u32
+            if b.next_token == 0u32 { b.next_token = 1u32 }
+        }
+        b.pending.token = next_tok
+        b.pending.phase = .Awaiting
+        b.pending.ack_commits = commits
+        b.pending.checkpoint_work = work_epoch
+        b.pending.rounds += 1u32
+        b.ack.arm(next_tok)
+        return false
+    }
+
+    if counters.windows > 0u64 { b.last_readable_ns = now_ns }
+    let elapsed_ms = (if now_ns >= b.pending.start_ns { now_ns - b.pending.start_ns } else { 0u64 }) / 1_000_000u64
+    b.samples.note(elapsed_ms.to_u32(), counters.idle, counters.requests_pending.to_u32(), b.pending.rounds, false)
+
+    let quiet = match b.pending.kind {
+        .Settle => {
+            counters.windows > 0u64
+                && (counters.idle & zrowui_core_wire.IDLE_ALL) != 0u32
+                && images_busy == 0u64
+        },
+        .Action => {
+            (counters.idle & zrowui_core_wire.IDLE_QUEUE) != 0u32
+                && (counters.idle & zrowui_core_wire.IDLE_REQUESTS) != 0u32
+                && images_busy == 0u64
+        },
+    }
+    if !quiet { return false }
+
+    let pid = b.pending.id
+    let op = if b.pending.kind is .Settle { zrowui_abi.INSPECT_INSPECT_OP_SETTLE } else { 0u32 }
+    let w = JsonWriter.new(zrowui_abi.INSPECT_INSPECT_MAX_RESULT.to_u64())
+    write_counters(mut w, counters, b.pending.kind is .Action)
+    if b.pending.explain && (b.pending.kind is .Settle) {
+        let f = SettleFacts.new()
+        f.explain_success = true
+        f.timeout_ms = b.pending.timeout_ms
+        f.elapsed_ms = elapsed_ms
+        f.rounds = b.pending.rounds
+        f.idle = counters.idle
+        f.windows = counters.windows
+        f.max_pump_gap_ms = b.max_pump_gap_ns / 1_000_000u64
+        if b.last_readable_ns != 0u64 && now_ns >= b.last_readable_ns {
+            f.has_readable_age = true
+            f.readable_age_ms = (now_ns - b.last_readable_ns) / 1_000_000u64
+        }
+        b.samples.note(elapsed_ms.to_u32(), counters.idle, counters.requests_pending.to_u32(), b.pending.rounds, true)
+        w.put("\n")
+        write_settle_explain(mut w, f, b.samples, "settled")
+    }
+    let body = w.finish_bytes() catch { _ => [] }
+    b.clear_pending()
+    b.complete_record(pid, op, STATUS_OK, zrowui_abi.INSPECT_INSPECT_REASON_NONE, 0u32, 0u32, move body)
+    true
+}
+
+pub fn InspectBridge.advance_quit(mut b: InspectBridge, stop_requests: u64, replies_rejected: u64) -> bool {
+    if !b.has_quit_wait { return false }
+    if stop_requests != b.quit_wait.stops {
+        let qid = b.quit_wait.id
+        b.has_quit_wait = false
+        b.complete_str(qid, zrowui_abi.INSPECT_INSPECT_OP_SHUTDOWN, STATUS_OK, zrowui_abi.INSPECT_INSPECT_REASON_NONE, "{\"stopped\":true}")
+        return true
+    }
+    if replies_rejected != b.quit_wait.vetoes {
+        let qid = b.quit_wait.id
+        b.has_quit_wait = false
+        b.complete_str(qid, zrowui_abi.INSPECT_INSPECT_OP_SHUTDOWN, STATUS_OK, zrowui_abi.INSPECT_INSPECT_REASON_NONE, "{\"vetoed\":true}")
+        return true
+    }
+    false
+}
+
+pub fn InspectBridge.drain_completions(mut b: InspectBridge) -> Vec<InspectCompletion> {
+    let out: Vec<InspectCompletion> = []
+    for i in 0u64..b.completed.len() {
+        out.push(InspectCompletion {
+            id: b.completed[i].id,
+            status: b.completed[i].status,
+            reason: b.completed[i].reason,
+            op: b.completed[i].op,
+            width: b.completed[i].width,
+            height: b.completed[i].height,
+            body: b.completed[i].body.clone(),
+        })
+    }
+    b.completed.clear()
+    out
+}
+
+/// Human-readable reason why node handle `h` is stale (`inspect.zig` `staleNodeText`).
+pub fn stale_node_text(tree: zrowui_core_tree.Tree, h: zrowui_core_wire.Handle, what: str) -> str {
+    if h.index.to_u64() >= tree.nodes.len() {
+        return "the $what ${h.index}:${h.generation} names no node (there is no slot ${h.index})"
+    }
+    let n = tree.nodes[h.index.to_u64()]
+    if n.generation != h.generation || !(n.state is .Live) {
+        let kind = if n.state is .Live { "a different node" } else { "free" }
+        return "the $what ${h.index}:${h.generation} was released (slot ${h.index} is now generation ${n.generation}, $kind); a node id stays valid until its node is released, so this node is gone: snapshot or query again"
+    }
+    let cur = h.index
+    let steps: u32 = 0u32
+    while cur != zrowui_core_wire.NONE_INDEX && steps <= 4096u32 {
+        let up = tree.nodes[cur.to_u64()]
+        if up.kind == zrowui_core_wire.NODE_KIND_WINDOW {
+            return "the $what ${h.index}:${h.generation} is in the tree of window ${cur}:${up.generation}, which has no live window record (closed or not opened yet)"
+        }
+        cur = up.parent
+        steps += 1u32
+    }
+    "the $what ${h.index}:${h.generation} is live but not in a window's tree (removed, leaving with an exit, or not inserted yet)"
+}

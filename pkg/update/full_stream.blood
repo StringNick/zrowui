@@ -1,0 +1,173 @@
+namespace zrowui_update
+
+// Read-only streaming full artifact verifier (compressed SHA-256 + single zstd frame + D6 tar + D5 tree/size).
+
+const FULL_WINDOW_LOG: u8 = 27u8
+const FULL_STEP_OUT_BYTES: u64 = 65_536u64
+
+@derive(Copy, Eq, Show)
+pub enum FullStreamError {
+    ZstdErr(ZstdError)
+    TarErr(TarError)
+    InvalidConfig
+    InvalidVerifierState
+    CompressedSizeMismatch
+    CompressedHashMismatch
+    DecoderStalled
+}
+
+@derive(Copy, Eq, Show)
+pub struct FullStreamConfig {
+    pub compressed_sha256: [u8; 32]
+    pub compressed_size: u64
+    pub tree_sha256: [u8; 32]
+    pub unpacked_size: u64
+    pub max_tar_bytes: u64
+}
+
+@derive(Copy, Eq, Show)
+enum FullStreamState {
+    Active
+    Failed
+    Finished
+}
+
+pub struct FullVerifier {
+    decoder: ZstdStreamDecoder
+    tar_stream: TarStream
+    compressed_hash: std.crypto.Sha256
+    expected_compressed_hash: [u8; 32]
+    expected_compressed_size: u64
+    compressed_bytes: u64
+    frame_done: bool
+    busy: bool
+    state: FullStreamState
+    scratch_out: Vec<u8>
+}
+
+pub fn full_verifier_new(config: FullStreamConfig) -> FullVerifier fails { FullStreamError } {
+    if (config.compressed_size == 0u64 ||
+        config.compressed_size > DELTA_MAX_ARTIFACT_BYTES ||
+        config.unpacked_size > TREE_MAX_TREE_BYTES ||
+        config.max_tar_bytes == 0u64) {
+        fail .InvalidConfig
+    }
+    let decoder = zstd_stream_decoder_new(FULL_WINDOW_LOG, config.max_tar_bytes) catch {
+        ze => { fail .ZstdErr(ze) }
+    }
+    FullVerifier {
+        decoder: decoder
+        tar_stream: tar_stream_new(config.tree_sha256, config.unpacked_size, config.max_tar_bytes)
+        compressed_hash: std.crypto.Sha256.new()
+        expected_compressed_hash: config.compressed_sha256
+        expected_compressed_size: config.compressed_size
+        compressed_bytes: 0u64
+        frame_done: false
+        busy: false
+        state: .Active
+        scratch_out: Vec.with_capacity(FULL_STEP_OUT_BYTES)
+    }
+}
+
+pub fn full_verifier_feed_with<S: TarSink>(mut v: FullVerifier, chunk: [u8], mut sink: S) fails { FullStreamError } {
+    if (v.busy || v.state != .Active) { fail .InvalidVerifierState }
+    v.busy = true
+    if (chunk.len() == 0u64) {
+        v.busy = false
+        return
+    }
+    let res = try {
+        if (v.frame_done) { fail .ZstdErr(.NotSingleFrame) }
+        if (chunk.len() > v.expected_compressed_size - v.compressed_bytes) {
+            fail .CompressedSizeMismatch
+        }
+        v.compressed_bytes += chunk.len()
+        v.compressed_hash.update(chunk)
+        let pos: u64 = 0u64
+        while (true) {
+            v.scratch_out.clear()
+            let step = zstd_stream_decoder_step(mut v.decoder, chunk[pos..chunk.len()], FULL_STEP_OUT_BYTES, mut v.scratch_out) catch {
+                ze => { fail .ZstdErr(ze) }
+            }
+            if (v.scratch_out.len() != 0u64) {
+                tar_stream_feed_with(mut v.tar_stream, v.scratch_out.view_of(), mut sink) catch {
+                    te => { fail .TarErr(te) }
+                }
+            }
+            pos += step.consumed
+            if (step.frame_done) {
+                if (pos != chunk.len()) { fail .ZstdErr(.NotSingleFrame) }
+                v.frame_done = true
+                break
+            }
+            if (step.consumed == 0u64 && step.produced == 0u64) {
+                if (pos != chunk.len()) { fail .DecoderStalled }
+                break
+            }
+        }
+    } catch {
+        e => {
+            v.state = .Failed
+            v.busy = false
+            fail e
+        }
+    }
+    v.busy = false
+    res
+}
+
+pub fn full_verifier_feed(mut v: FullVerifier, chunk: [u8]) fails { FullStreamError } {
+    let sink = NullTarSink {}
+    full_verifier_feed_with(mut v, chunk, mut sink)?
+}
+
+pub fn full_verifier_finish_with<S: TarSink>(mut v: FullVerifier, mut sink: S) fails { FullStreamError } {
+    if (v.busy || v.state != .Active) { fail .InvalidVerifierState }
+    v.busy = true
+    let res = try {
+        while (!v.frame_done) {
+            v.scratch_out.clear()
+            let step = zstd_stream_decoder_step(mut v.decoder, [], FULL_STEP_OUT_BYTES, mut v.scratch_out) catch {
+                ze => { fail .ZstdErr(ze) }
+            }
+            if (step.consumed != 0u64) { fail .DecoderStalled }
+            if (v.scratch_out.len() != 0u64) {
+                tar_stream_feed_with(mut v.tar_stream, v.scratch_out.view_of(), mut sink) catch {
+                    te => { fail .TarErr(te) }
+                }
+            }
+            if (step.frame_done) {
+                v.frame_done = true
+                break
+            }
+            if (step.produced == 0u64) { break }
+        }
+        v.scratch_out.clear()
+        zstd_stream_decoder_finish(mut v.decoder, mut v.scratch_out) catch {
+            ze => { fail .ZstdErr(ze) }
+        }
+        if (v.scratch_out.len() != 0u64) {
+            tar_stream_feed_with(mut v.tar_stream, v.scratch_out.view_of(), mut sink) catch {
+                te => { fail .TarErr(te) }
+            }
+        }
+        if (v.compressed_bytes != v.expected_compressed_size) { fail .CompressedSizeMismatch }
+        let digest = v.compressed_hash.finish()
+        if (!bytes_eq_32(digest, v.expected_compressed_hash)) { fail .CompressedHashMismatch }
+        tar_stream_finish(mut v.tar_stream) catch { te => { fail .TarErr(te) } }
+        v.state = .Finished
+    } catch {
+        e => {
+            v.state = .Failed
+            v.busy = false
+            fail e
+        }
+    }
+    v.busy = false
+    res
+}
+
+pub fn full_verifier_finish(mut v: FullVerifier) fails { FullStreamError } {
+    let sink = NullTarSink {}
+    full_verifier_finish_with(mut v, mut sink)?
+}

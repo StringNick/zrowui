@@ -1,0 +1,391 @@
+namespace zrowui_core_tree
+
+/// Property ID space (`0..1024`, 16 groups of 64) and sparse rank-packed store for groups `1..15`
+/// (`core/props.zig`). Group 0 (layout, IDs `0..28`) lives directly in dense node slots for hot layout reads.
+/// Zero-unsafe, zero-`Vec<Option<Struct>>`: each block stores its `u64` mask followed by values packed by popcount rank.
+pub const MAX_PROPS: u32 = 1024u32
+pub const GROUP_SHIFT: u32 = 6u32
+pub const GROUP_SIZE: u32 = 64u32
+pub const GROUP_COUNT: u32 = 16u32
+pub const MAX_GROUPS: u32 = 15u32
+pub const LAYOUT_GROUP: u32 = 0u32
+pub const PAINT_GROUP: u32 = 1u32
+pub const BORDER_GROUP: u32 = 2u32
+pub const WINDOW_GROUP: u32 = 3u32
+
+/// Retired IDs kept unassigned so writes are rejected with `BAD_PROP` (`0x9dd9a725`).
+pub const RETIRED_PROP_FONT: u32 = 72u32
+pub const RETIRED_PROP_HIT_PRIORITY: u32 = 331u32
+
+/// Exact per-group bitmasks derived from `core/props.zig` pre-domain ranges + `abi.allocated_props` (364 IDs).
+/// Retired IDs 72 (`propFont`) and 331 (`hitPriority`) are clear.
+pub const ASSIGNED_MASKS: [u64; 16] = [
+    0x0000_0000_1fff_ffffu64, // group 0: layout 0..28
+    0xc03c_07f7_ffff_feffu64, // group 1: paint, media, scroll, text fields, exit, cursor/wheel (72 clear)
+    0x7fff_ffff_ffff_dde1u64, // group 2: borders, opacity, FX, transform, enter, radii, outlines
+    0x0000_0000_0007_ffffu64, // group 3: window props 192..205 + drop/drag_out/autoscroll 206, 209, 210
+    0x0000_0000_0000_0000u64, // group 4
+    0xffff_ffff_ffff_d7ffu64, // group 5: style domain allocated (331 clear)
+    0x0000_0000_000f_ffffu64, // group 6: text domain allocated
+    0x0000_0000_001f_fc00u64, // group 7: animation domain allocated
+    0xffff_ffff_ffff_ffffu64, // group 8: input domain allocated
+    0x0000_0000_0000_07ffu64, // group 9: input/scroll domain allocated
+    0x0000_0000_0000_0000u64, // group 10
+    0x0000_0000_0000_0000u64, // group 11
+    0x0000_0000_0000_0000u64, // group 12
+    0x0000_0000_0000_0000u64, // group 13
+    0x0000_000f_ffff_ffffu64, // group 14: effects/media/webview allocated
+    0x0000_001f_0001_0003u64, // group 15: observe/platform allocated
+]
+
+pub fn group_of(id: u32) -> u32 {
+    id >> GROUP_SHIFT
+}
+
+pub fn slot_of(id: u32) -> u64 {
+    (id & (GROUP_SIZE - 1u32)).to_u64()
+}
+
+/// True when `id` is an assigned property a transaction may set or unset.
+@inline(always)
+pub fn prop_assigned(id: u32) -> bool {
+    if id >= MAX_PROPS {
+        return false
+    }
+    let g = group_of(id).to_u64()
+    let s = slot_of(id)
+    ((ASSIGNED_MASKS[g] >> s) & 1u64) != 0u64
+}
+
+/// True when `id` belongs exclusively to window nodes (group 3 excluding drop/drag node props).
+@inline(always)
+pub fn prop_window_only(id: u32) -> bool {
+    group_of(id) == WINDOW_GROUP
+        && id != zrowui_abi.PLATFORM_PROP_DROP_TARGET
+        && id != zrowui_abi.PLATFORM_PROP_DRAG_OUT
+        && id != zrowui_abi.PLATFORM_PROP_DROP_AUTOSCROLL
+}
+
+/// Entry pointing to one group's block inside `GroupTable.data`.
+@derive(Copy, Eq, Show, Default)
+pub struct GroupEntry {
+    pub group: u8
+    pub off: u16
+}
+
+/// Sparse per-node property store for groups `1..15`, sorted by group.
+/// Each block in `data` starts with its `u64` presence mask, followed by `popcount(mask)` values in slot rank order.
+/// `unset` keeps an emptied block's mask word and counts `held` words so transactional `restore` never allocates.
+pub struct GroupTable {
+    pub entries: Vec<GroupEntry>
+    pub data: Vec<u64>
+    pub held: u16
+}
+
+pub fn GroupTable.new() -> GroupTable {
+    GroupTable {
+        entries: [],
+        data: [],
+        held: 0u16,
+    }
+}
+
+pub fn GroupTable.is_empty(t: GroupTable) -> bool {
+    t.entries.is_empty() || t.data.len() == t.entries.len()
+}
+
+pub fn GroupTable.clear(mut t: GroupTable) {
+    t.entries.clear()
+    t.data.clear()
+    t.held = 0u16
+}
+
+pub fn GroupTable.count(t: GroupTable) -> u64 {
+    let total = t.data.len()
+    let hdrs = t.entries.len()
+    if total >= hdrs { total - hdrs } else { 0u64 }
+}
+
+pub fn GroupTable.byte_size(t: GroupTable) -> u64 {
+    t.entries.len() * 4u64 + t.data.len() * 8u64
+}
+
+@inline(always)
+@overflow(wrap)
+fn GroupTable.find_entry(t: GroupTable, group: u32) -> Option<u64> {
+    let g = group.to_u8()
+    for i in 0u64..t.entries.len() {
+        let eg = t.entries[i].group
+        if eg == g {
+            return .Some(i)
+        }
+        if eg > g {
+            return .None
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+fn rank_below(mask: u64, bit: u64) -> u64 {
+    std.u64.popcount(mask & (bit - 1u64))
+}
+
+@inline
+pub fn GroupTable.group_mask(t: GroupTable, group: u32) -> u64 {
+    let .Some(i) = t.find_entry(group) else {
+        return 0u64
+    }
+    let off = t.entries[i].off.to_u64()
+    t.data[off]
+}
+
+/// Returns `true` when any rare paint-side group property is set:
+/// shadow list (`139`), background gradient (`140`), edge fade (`640`), text shimmer (`643`),
+/// pan ground (`645`), or effect filter/backdrop-filter (`929`/`930`).
+@inline
+pub fn GroupTable.has_paint_extras(t: GroupTable) -> bool {
+    for i in 0u64..t.entries.len() {
+        let eg = t.entries[i].group
+        if eg == 2u8 {
+            let m = t.data[t.entries[i].off.to_u64()]
+            if (m & ((1u64 << 11u64) | (1u64 << 12u64))) != 0u64 { return true }
+        } else if eg == 10u8 {
+            let m = t.data[t.entries[i].off.to_u64()]
+            if (m & ((1u64 << 0u64) | (1u64 << 3u64) | (1u64 << 5u64))) != 0u64 { return true }
+        } else if eg == 14u8 {
+            let m = t.data[t.entries[i].off.to_u64()]
+            if (m & ((1u64 << 33u64) | (1u64 << 34u64))) != 0u64 { return true }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `EFFECTS_EFFECT_FILTER` (`929`) or `EFFECTS_EFFECT_BACKDROP_FILTER` (`930`) is present.
+@inline
+pub fn GroupTable.has_effect_filters(t: GroupTable) -> bool {
+    for i in 0u64..t.entries.len() {
+        let eg = t.entries[i].group
+        if eg == 14u8 {
+            let m = t.data[t.entries[i].off.to_u64()]
+            return (m & ((1u64 << 33u64) | (1u64 << 34u64))) != 0u64
+        }
+        if eg > 14u8 { return false }
+    }
+    false
+}
+
+@inline
+pub fn GroupTable.has(t: GroupTable, id: u32) -> bool {
+    if id >= MAX_PROPS || group_of(id) == LAYOUT_GROUP {
+        return false
+    }
+    ((t.group_mask(group_of(id)) >> slot_of(id)) & 1u64) != 0u64
+}
+
+@inline
+pub fn GroupTable.get(t: GroupTable, id: u32) -> Option<u64> {
+    if id >= MAX_PROPS || group_of(id) == LAYOUT_GROUP {
+        return .None
+    }
+    let .Some(i) = t.find_entry(group_of(id)) else {
+        return .None
+    }
+    let off = t.entries[i].off.to_u64()
+    let mask = t.data[off]
+    let bit = 1u64 << slot_of(id)
+    if (mask & bit) == 0u64 {
+        return .None
+    }
+    .Some(t.data[off + 1u64 + rank_below(mask, bit)])
+}
+
+/// Inserts a word at index `at` inside `t.data` and shifts later entries' offsets by `+1`.
+fn GroupTable.insert_word(mut t: GroupTable, entry_idx: u64, at: u64, word: u64) {
+    let old_len = t.data.len()
+    t.data.push(0u64)
+    let j = old_len
+    while j > at {
+        t.data[j] = t.data[j - 1u64]
+        j -= 1u64
+    }
+    t.data[at] = word
+    for k in (entry_idx + 1u64)..t.entries.len() {
+        t.entries[k].off = t.entries[k].off + 1u16
+    }
+}
+
+/// Removes `n` words at `at` inside `t.data` and shifts later entries' offsets by `-n`.
+fn GroupTable.remove_words(mut t: GroupTable, entry_idx: u64, at: u64, n: u64) {
+    let old_len = t.data.len()
+    let dst = at
+    while dst + n < old_len {
+        t.data[dst] = t.data[dst + n]
+        dst += 1u64
+    }
+    for _r in 0u64..n {
+        let _ = t.data.pop() catch { NotFound => 0u64 }
+    }
+    let nu = n.to_u16()
+    for k in (entry_idx + 1u64)..t.entries.len() {
+        t.entries[k].off = t.entries[k].off - nu
+    }
+}
+
+/// Stores `value` for `id` (non-layout group `1..15`), returning the previous value if present.
+pub fn GroupTable.set(mut t: GroupTable, id: u32, value: u64) -> Option<u64> {
+    assert id < MAX_PROPS && group_of(id) != LAYOUT_GROUP
+    let group = group_of(id)
+    let bit = 1u64 << slot_of(id)
+    if t.find_entry(group) is .Some(i) {
+        let off = t.entries[i].off.to_u64()
+        let mask = t.data[off]
+        let rank = rank_below(mask, bit)
+        if (mask & bit) != 0u64 {
+            let old = t.data[off + 1u64 + rank]
+            t.data[off + 1u64 + rank] = value
+            return .Some(old)
+        }
+        t.insert_word(i, off + 1u64 + rank, value)
+        t.data[off] = mask | bit
+        return .None
+    }
+    // Insert a new 2-word block in sorted group order.
+    let g_u8 = group.to_u8()
+    let pos = t.entries.len()
+    while pos > 0u64 && t.entries[pos - 1u64].group > g_u8 {
+        pos -= 1u64
+    }
+    let off = if pos < t.entries.len() {
+        t.entries[pos].off.to_u64()
+    } else {
+        t.data.len()
+    }
+    // Shift data words by 2 to make room for (mask, value).
+    let old_len = t.data.len()
+    t.data.push(0u64)
+    t.data.push(0u64)
+    let j = old_len + 1u64
+    while j >= off + 2u64 {
+        t.data[j] = t.data[j - 2u64]
+        j -= 1u64
+    }
+    t.data[off] = bit
+    t.data[off + 1u64] = value
+    // Insert entry at `pos` and bump subsequent offsets by 2.
+    let elen = t.entries.len()
+    t.entries.push(GroupEntry { group: 0u8, off: 0u16 })
+    let ek = elen
+    while ek > pos {
+        let prev = t.entries[ek - 1u64]
+        t.entries[ek] = GroupEntry { group: prev.group, off: prev.off + 2u16 }
+        ek -= 1u64
+    }
+    t.entries[pos] = GroupEntry { group: g_u8, off: off.to_u16() }
+    .None
+}
+
+fn GroupTable.remove_id(mut t: GroupTable, id: u32) -> Option<u64> {
+    let .Some(i) = t.find_entry(group_of(id)) else {
+        return .None
+    }
+    let off = t.entries[i].off.to_u64()
+    let mask = t.data[off]
+    let bit = 1u64 << slot_of(id)
+    if (mask & bit) == 0u64 {
+        return .None
+    }
+    let rank = rank_below(mask, bit)
+    let old = t.data[off + 1u64 + rank]
+    t.remove_words(i, off + 1u64 + rank, 1u64)
+    t.data[off] = mask & (std.u64.MAX ^ bit)
+    .Some(old)
+}
+
+/// Removes `id` and returns its previous value if present. Keeps emptied block until `settle`.
+pub fn GroupTable.unset(mut t: GroupTable, id: u32) -> Option<u64> {
+    let .Some(old) = t.remove_id(id) else {
+        return .None
+    }
+    t.held = t.held + 1u16
+    .Some(old)
+}
+
+/// Restores `previous` (`.None` removes `id`). Used during transaction rollback.
+pub fn GroupTable.restore(mut t: GroupTable, id: u32, previous: Option<u64>) {
+    let .Some(prev) = previous else {
+        let _ = t.remove_id(id)
+        return
+    }
+    if t.find_entry(group_of(id)) is .Some(i) {
+        let off = t.entries[i].off.to_u64()
+        let mask = t.data[off]
+        let bit = 1u64 << slot_of(id)
+        let rank = rank_below(mask, bit)
+        if (mask & bit) != 0u64 {
+            t.data[off + 1u64 + rank] = prev
+        } else {
+            t.insert_word(i, off + 1u64 + rank, prev)
+            t.data[off] = mask | bit
+            if t.held > 0u16 {
+                t.held = t.held - 1u16
+            }
+        }
+        return
+    }
+    let _ = t.set(id, prev)
+}
+
+/// Drops emptied blocks for `group` at commit or rollback completion and resets `held`.
+pub fn GroupTable.settle(mut t: GroupTable, group: u32) {
+    t.held = 0u16
+    let .Some(i) = t.find_entry(group) else {
+        return
+    }
+    let off = t.entries[i].off.to_u64()
+    if t.data[off] == 0u64 {
+        t.remove_words(i, off, 1u64)
+        let elen = t.entries.len()
+        let k = i
+        while k + 1u64 < elen {
+            t.entries[k] = t.entries[k + 1u64]
+            k += 1u64
+        }
+        let _ = t.entries.pop() catch { NotFound => GroupEntry { group: 0u8, off: 0u16 } }
+    }
+}
+
+/// One stored `(id, value)` pair yielded during `GroupTable.collect_items`.
+@derive(Copy, Eq, Show, Default)
+pub struct PropItem {
+    pub id: u32
+    pub value: u64
+}
+
+/// Collects all stored `(id, value)` pairs in ascending ID order into `out` (reusing its buffer).
+pub fn GroupTable.collect_items(t: GroupTable, mut out: Vec<PropItem>) {
+    out.clear()
+    for i in 0u64..t.entries.len() {
+        let e = t.entries[i]
+        let off = e.off.to_u64()
+        let bits = t.data[off]
+        let rank: u64 = 0u64
+        let gbase = e.group.to_u32() << GROUP_SHIFT
+        while bits != 0u64 {
+            let slot = std.u64.trailing_zeros(bits).to_u32()
+            bits = bits & (bits - 1u64)
+            let v = t.data[off + 1u64 + rank]
+            out.push(PropItem { id: gbase | slot, value: v })
+            rank += 1u64
+        }
+    }
+}
+
+/// Stateless helper to read an optional group value from a node's `paint_slot` (`NONE_INDEX` = absent).
+@inline
+pub fn group_get_from_blocks(blocks: [GroupTable], paint_slot: u32, id: u32) -> Option<u64> {
+    if paint_slot == zrowui_core_wire.NONE_INDEX {
+        return .None
+    }
+    blocks[paint_slot.to_u64()].get(id)
+}

@@ -1,0 +1,869 @@
+namespace zrowui_core_tree
+
+// Transactional all-or-nothing batch apply, rollback, and commit (`core/tree.zig`).
+// Validates header ABI hash (`0x9dd9a725`) and every record before any mutation,
+// records compact undo entries for zero-allocation rollback on any mid-batch error,
+// and commits styles, registries, dirty propagation, windows, and deferred frees atomically.
+
+@derive(Copy, Eq, Show)
+pub enum UndoTag {
+    Create,
+    Move,
+    Release,
+    Prop,
+    Unset,
+    Splice,
+    Focus,
+    Blur,
+    ResRelease,
+    ScrollReq,
+    Str,
+    TextEdit,
+    Sem,
+    DepartAdd,
+    DepartDel,
+    DepartEnd,
+    Measure,
+    FrameRequest,
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct Undo {
+    pub tag_raw: u8
+    pub node: u32
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub d: u32
+    pub v: u64
+    pub saved_start: u32
+    pub saved_len: u32
+}
+
+pub fn undo_tag_raw(t: UndoTag) -> u8 {
+    match t {
+        .Create => 0u8,
+        .Move => 1u8,
+        .Release => 2u8,
+        .Prop => 3u8,
+        .Unset => 4u8,
+        .Splice => 5u8,
+        .Focus => 6u8,
+        .Blur => 7u8,
+        .ResRelease => 8u8,
+        .ScrollReq => 9u8,
+        .Str => 10u8,
+        .TextEdit => 11u8,
+        .Sem => 12u8,
+        .DepartAdd => 13u8,
+        .DepartDel => 14u8,
+        .DepartEnd => 15u8,
+        .Measure => 16u8,
+        .FrameRequest => 17u8,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BadPropReason {
+    None,
+    UnknownProp,
+    InvalidValue,
+    WindowOnly,
+    ForbiddenOnWindow,
+    ResourceDisabled,
+    ResourceInvalid,
+    ContainerStyleInvalid,
+    EffectConflict,
+    ExitInvalid,
+    EnterInvalid,
+    LayerCap,
+}
+
+pub struct TxScratch {
+    pub undo: Vec<Undo>
+    pub saved: Vec<u8>
+    pub new_vals: Vec<u64>
+    pub op_mask: u32
+    pub created_count: u64
+    pub props_count: u64
+    pub texts_count: u64
+    pub failed_item: u32
+    pub last_bad_prop_id: u32
+    pub last_bad_prop_reason: BadPropReason
+    pub reg_pending: u32
+    pub anchor_pending: u32
+    pub win_creating: u32
+    pub z_touched_parents: Vec<u32>
+}
+
+pub fn TxScratch.new() -> TxScratch {
+    TxScratch {
+        undo: [],
+        saved: [],
+        new_vals: [],
+        op_mask: 0u32,
+        created_count: 0u64,
+        props_count: 0u64,
+        texts_count: 0u64,
+        failed_item: zrowui_core_wire.NONE_INDEX,
+        last_bad_prop_id: zrowui_core_wire.NONE_INDEX,
+        last_bad_prop_reason: .None,
+        reg_pending: 0u32,
+        anchor_pending: 0u32,
+        win_creating: 0u32,
+        z_touched_parents: [],
+    }
+}
+
+pub fn TxScratch.note_bad_prop(mut s: TxScratch, id: u32, reason: BadPropReason) {
+    s.last_bad_prop_id = id
+    s.last_bad_prop_reason = reason
+}
+
+pub fn TxScratch.last_bad_prop(s: TxScratch) -> Option<(u32, BadPropReason)> {
+    if s.last_bad_prop_reason is .None {
+        .None
+    } else {
+        .Some((s.last_bad_prop_id, s.last_bad_prop_reason))
+    }
+}
+
+pub fn TxScratch.clear(mut s: TxScratch) {
+    s.undo.clear()
+    s.saved.clear()
+    s.new_vals.clear()
+    s.op_mask = 0u32
+    s.created_count = 0u64
+    s.props_count = 0u64
+    s.texts_count = 0u64
+    s.reg_pending = 0u32
+    s.anchor_pending = 0u32
+    s.win_creating = 0u32
+    s.z_touched_parents.clear()
+}
+
+@inline(always)
+pub fn is_effect_conflict_prop(id: u32) -> bool {
+    id == PROP_WIDE_BACKGROUND
+        || id == PROP_BACKGROUND
+        || id == PROP_BACKGROUND_PAINT
+        || id == PROP_TRANSITION
+        || id == PROP_TRANSITION_LIST
+        || id == PROP_EFFECT
+        || id == PROP_MATERIAL
+        || id == PROP_BLUR
+        || id == PROP_EFFECT_FILTER
+        || id == PROP_EFFECT_BACKDROP_FILTER
+}
+
+fn push_z_parent(mut s: TxScratch, parent: u32) {
+    if parent == zrowui_core_wire.NONE_INDEX { return }
+    for i in 0u64..s.z_touched_parents.len() {
+        if s.z_touched_parents[i] == parent { return }
+    }
+    s.z_touched_parents.push(parent)
+}
+
+fn check_effect_conflicts(tree: Tree, res: ResourceTable, pb: PaintBlock, id: u32, value: u64) fails { zrowui_core_wire.WireError } {
+    if id == PROP_WIDE_BACKGROUND {
+        if pb.groups.get(PROP_BACKGROUND) is .Some(_)
+            || pb.groups.get(PROP_BACKGROUND_PAINT) is .Some(_)
+            || pb.groups.get(PROP_TRANSITION) is .Some(_)
+            || pb.groups.get(PROP_TRANSITION_LIST) is .Some(_)
+        {
+            fail .BadProp
+        }
+    } else if id == PROP_BACKGROUND || id == PROP_BACKGROUND_PAINT || id == PROP_TRANSITION || id == PROP_TRANSITION_LIST {
+        if pb.groups.get(PROP_WIDE_BACKGROUND) is .Some(_) {
+            fail .BadProp
+        }
+    }
+    if id == PROP_EFFECT {
+        let blur_val = pb.groups.get(PROP_BLUR) ?? 0u64
+        let blur = lo_f32(blur_val)
+        if pb.groups.get(PROP_MATERIAL) is .Some(_) || blur > 0.0f32 {
+            fail .BadProp
+        }
+        let h = ResourceTable.handle_of(value)
+        let role = res.effect_role(h)
+        if role == 1u8 && pb.groups.get(PROP_EFFECT_FILTER) is .Some(_) { fail .BadProp }
+        if role == 2u8 && pb.groups.get(PROP_EFFECT_BACKDROP_FILTER) is .Some(_) { fail .BadProp }
+    } else if id == PROP_MATERIAL {
+        if pb.groups.get(PROP_EFFECT) is .Some(_) || pb.groups.get(PROP_EFFECT_BACKDROP_FILTER) is .Some(_) {
+            fail .BadProp
+        }
+    } else if id == PROP_BLUR && lo_f32(value) > 0.0f32 {
+        if pb.groups.get(PROP_EFFECT) is .Some(_) {
+            fail .BadProp
+        }
+    } else if id == PROP_EFFECT_FILTER {
+        if pb.groups.get(PROP_EFFECT) is .Some(ev) && res.effect_role(ResourceTable.handle_of(ev)) == 1u8 {
+            fail .BadProp
+        }
+    } else if id == PROP_EFFECT_BACKDROP_FILTER {
+        if pb.groups.get(PROP_MATERIAL) is .Some(_) { fail .BadProp }
+        if pb.groups.get(PROP_EFFECT) is .Some(ev) && res.effect_role(ResourceTable.handle_of(ev)) == 2u8 {
+            fail .BadProp
+        }
+    }
+}
+
+/// Optional helper on `ResourceTable` returning stored effect role (0 unknown, 1 content, 2 backdrop).
+pub fn ResourceTable.effect_role(res: ResourceTable, id: zrowui_core_wire.ResourceId) -> u8 {
+    let i = id.index().to_u64()
+    if id.generation() == 0u32 || i >= res.entries.len() { return 0u8 }
+    let e = res.entries[i]
+    if !e.live || e.generation != id.generation() { 0u8 } else { e.effect_role }
+}
+
+fn tree_apply_record(
+    mut tree: Tree,
+    mut res: ResourceTable,
+    mut windows: WindowRegistry,
+    mut sc: TxScratch,
+    r: zrowui_core_wire.TxRecord,
+    payload: [u8],
+    resources_enabled: bool,
+) fails { zrowui_core_wire.WireError } {
+    let none = zrowui_core_wire.NONE_INDEX
+    let .Some(op) = r.op() else { fail .Malformed }
+    let a = r.a
+
+    match op {
+        .Create => {
+            let from_free = tree.free_head != none
+            let idx: u32 = if from_free { tree.free_head } else { tree.nodes.len().to_u32() }
+            let gen: u32 = if from_free { tree.nodes[idx.to_u64()].generation } else { 1u32 }
+            if a.index != idx || a.generation != gen {
+                fail .HandleMismatch
+            }
+            if !from_free && tree.nodes.len() >= zrowui_core_wire.MAX_NODES.to_u64() {
+                fail .Limit
+            }
+            if from_free {
+                tree.free_head = tree.nodes[idx.to_u64()].next_free
+                tree.nodes[idx.to_u64()].next_free = none
+                while tree.layout.boxes.len() <= idx.to_u64() {
+                    tree.layout.push_slot()
+                }
+                tree.layout.reset_slot(idx)
+            } else {
+                tree.push_node(Node.empty())
+                while tree.layout.boxes.len() < tree.nodes.len() {
+                    tree.layout.push_slot()
+                }
+            }
+            tree.nodes[idx.to_u64()].state = .Live
+            tree.nodes[idx.to_u64()].kind = r.arg
+            tree.nodes[idx.to_u64()].generation = gen
+            tree.nodes[idx.to_u64()].dirty = zrowui_core_wire.Dirty.fresh()
+            tree.nodes[idx.to_u64()].gfx = zrowui_core_wire.Gfx.none()
+            tree.nodes[idx.to_u64()].vis = zrowui_core_wire.Vis.none()
+            tree.nodes[idx.to_u64()].parent = none
+            tree.nodes[idx.to_u64()].first = none
+            tree.nodes[idx.to_u64()].last = none
+            tree.nodes[idx.to_u64()].prev = none
+            tree.nodes[idx.to_u64()].next = none
+            tree.structural_changed()
+            tree.live += 1u32
+            if r.arg == zrowui_core_wire.NODE_KIND_WINDOW {
+                let _ = tree.ensure_paint(idx)
+            }
+            sc.op_mask = sc.op_mask | 1u32
+            sc.created_count += 1u64
+            sc.undo.push(Undo {
+                tag_raw: undo_tag_raw(.Create),
+                node: idx,
+                a: if from_free { 1u32 } else { 0u32 },
+                b: r.arg,
+                c: 0u32,
+                d: 0u32,
+                v: 0u64,
+                saved_start: 0u32,
+                saved_len: 0u32,
+            })
+        },
+        .InsertBefore => {
+            let parent_idx = tree.get_index(a)?
+            let child_h = r.b_handle()
+            let child_idx = tree.get_index(child_h)?
+            let ref_h = r.c_handle()
+            let ref_idx = none
+            if ref_h.index != 0u32 || ref_h.generation != 0u32 {
+                ref_idx = tree.get_index(ref_h)?
+                if ref_idx == child_idx || tree.nodes[ref_idx.to_u64()].parent != parent_idx {
+                    fail .InvalidMove
+                }
+            }
+            if child_idx == parent_idx {
+                fail .InvalidMove
+            }
+            if tree.nodes[child_idx.to_u64()].first != none {
+                let p = tree.nodes[parent_idx.to_u64()].parent
+                for _d in 0u32..MAX_LAYOUT_DEPTH {
+                    if p == none { break }
+                    if p == child_idx { fail .InvalidMove }
+                    p = tree.nodes[p.to_u64()].parent
+                }
+            }
+            let ci = child_idx.to_u64()
+            let old_parent = tree.nodes[ci].parent
+            let old_next = tree.nodes[ci].next
+            let was_laid = tree.nodes[ci].gfx.has(.Laid)
+            let is_zed = tree.nodes[ci].vis.has(.Zed)
+            let child_ps = tree.nodes[ci].paint_slot
+            if is_zed {
+                tree.z_pending = true
+                push_z_parent(mut sc, old_parent)
+                push_z_parent(mut sc, parent_idx)
+            }
+            if child_ps != none {
+                let cz = tree.paints[child_ps.to_u64()].groups.get(PROP_Z_INDEX) ?? 0u64
+                if (cz & 0xFFFF_FFFFu64) != 0u64 {
+                    let _ = tree.ensure_paint(parent_idx)
+                    tree.z_pending = true
+                    push_z_parent(mut sc, parent_idx)
+                }
+            }
+            sc.op_mask = sc.op_mask | (1u32 << 1u32)
+            sc.undo.push(Undo {
+                tag_raw: undo_tag_raw(.Move),
+                node: child_idx,
+                a: old_parent,
+                b: old_next,
+                c: if is_zed { 1u32 } else { 0u32 },
+                d: 0u32,
+                v: if was_laid { 1u64 } else { 0u64 },
+                saved_start: 0u32,
+                saved_len: 0u32,
+            })
+            if old_parent != none {
+                // What the moved child showed in its exits ends, and so does the exit of the detached subtree it leaves.
+                tree.depart_detach(child_idx, mut sc.undo)
+                tree.unlink(child_idx)
+                tree.depart_structural(old_parent, mut sc.undo)
+            }
+            // A departing child that comes back takes its exit back; a change under a departing subtree ends that exit.
+            tree.depart_forget(child_idx, mut sc.undo)
+            tree.depart_structural(parent_idx, mut sc.undo)
+            tree.link_before(parent_idx, child_idx, ref_idx)
+            if tree.direction_used || tree.ui_rtl
+                || tree.nodes[parent_idx.to_u64()].vis.has(.Rtl)
+                || tree.nodes[child_idx.to_u64()].vis.has(.Rtl)
+            {
+                tree.direction_pending = true
+            }
+            if old_parent != parent_idx && tree.nodes[child_idx.to_u64()].paint_slot != none {
+                let ps = tree.nodes[child_idx.to_u64()].paint_slot
+                tree.paints[ps.to_u64()].slide_y = 0.0f32
+            }
+        },
+        .Remove => {
+            let idx = tree.get_index(a)?
+            let iu = idx.to_u64()
+            let old_parent = tree.nodes[iu].parent
+            if old_parent == none { fail .InvalidMove }
+            let old_next = tree.nodes[iu].next
+            let was_laid = tree.nodes[iu].gfx.has(.Laid)
+            let is_zed = tree.nodes[iu].vis.has(.Zed)
+            if is_zed {
+                tree.z_pending = true
+                push_z_parent(mut sc, old_parent)
+            }
+            sc.op_mask = sc.op_mask | (1u32 << 1u32)
+            sc.undo.push(Undo {
+                tag_raw: undo_tag_raw(.Move),
+                node: idx,
+                a: old_parent,
+                b: old_next,
+                c: if is_zed { 1u32 } else { 0u32 },
+                d: 0u32,
+                v: if was_laid { 1u64 } else { 0u64 },
+                saved_start: 0u32,
+                saved_len: 0u32,
+            })
+            tree.depart_detach(idx, mut sc.undo)
+            tree.unlink(idx)
+            let _ = tree.depart_removed(idx, old_parent, r.arg, was_laid, mut sc.undo)
+        },
+        .Release => {
+            let idx = tree.get_index(a)?
+            let iu = idx.to_u64()
+            if tree.nodes[iu].parent != none || tree.nodes[iu].first != none {
+                fail .Busy
+            }
+            tree.layer_clear(idx)
+            tree.depart_detach(idx, mut sc.undo)
+            tree.depart_forget(idx, mut sc.undo)
+            tree.nodes[iu].state = .Released
+            tree.structural_changed()
+            sc.op_mask = sc.op_mask | (1u32 << 2u32)
+            sc.undo.push(Undo {
+                tag_raw: undo_tag_raw(.Release),
+                node: idx,
+                a: 0u32,
+                b: 0u32,
+                c: 0u32,
+                d: 0u32,
+                v: 0u64,
+                saved_start: 0u32,
+                saved_len: 0u32,
+            })
+        },
+        .SetProp => {
+            let idx = tree.get_index(a)?
+            let id = r.b_lo
+            let value = r.c_u64()
+            let n_kind = tree.nodes[idx.to_u64()].kind
+            if prop_window_only(id) && n_kind != zrowui_core_wire.NODE_KIND_WINDOW {
+                sc.note_bad_prop(id, .WindowOnly)
+                fail .BadProp
+            }
+            if (id == PROP_HIDDEN || id == PROP_INERT) && n_kind == zrowui_core_wire.NODE_KIND_WINDOW {
+                sc.note_bad_prop(id, .ForbiddenOnWindow)
+                fail .BadProp
+            }
+            if id == PROP_LAYER {
+                tree.layer_set(idx, value) catch {
+                    err => {
+                        sc.note_bad_prop(id, .LayerCap)
+                        fail err
+                    },
+                }
+            }
+            if id == PROP_Z_INDEX {
+                tree.z_pending = true
+                let p_idx = tree.nodes[idx.to_u64()].parent
+                if p_idx != none {
+                    if (value & 0xFFFF_FFFFu64) != 0u64 {
+                        let _ = tree.ensure_paint(p_idx)
+                    }
+                    push_z_parent(mut sc, p_idx)
+                }
+            }
+            if id == PROP_LAYOUT_DIRECTION {
+                tree.direction_pending = true
+            }
+            if group_of(id) != LAYOUT_GROUP {
+                if !resources_enabled && prop_resource_kind(id) != 0u32 && value != 0u64 {
+                    sc.note_bad_prop(id, .ResourceDisabled)
+                    fail .BadProp
+                }
+                if resources_enabled {
+                    res.validate_prop(id, value) catch {
+                        err => {
+                            sc.note_bad_prop(id, .ResourceInvalid)
+                            fail err
+                        },
+                    }
+                }
+                let ps = tree.ensure_paint(idx)
+                if id == PROP_CONTAINER_STYLE && value != 0u64 {
+                    let h = ResourceTable.handle_of(value)
+                    if res.aux_slot_of(h, RES_KIND_CONTAINER_STYLE) == none {
+                        sc.note_bad_prop(id, .ContainerStyleInvalid)
+                        fail .BadProp
+                    }
+                }
+                if !tree.paints[ps.to_u64()].groups.entries.is_empty() && is_effect_conflict_prop(id) {
+                    check_effect_conflicts(tree, res, tree.paints[ps.to_u64()], id, value) catch {
+                        err => {
+                            sc.note_bad_prop(id, .EffectConflict)
+                            fail err
+                        },
+                    }
+                }
+                if is_exit_id(id) {
+                    if n_kind == zrowui_core_wire.NODE_KIND_WINDOW {
+                        sc.note_bad_prop(id, .ForbiddenOnWindow)
+                        fail .BadProp
+                    }
+                    exit_check(tree.paints[ps.to_u64()].groups, id, value) catch {
+                        err => {
+                            sc.note_bad_prop(id, .ExitInvalid)
+                            fail err
+                        },
+                    }
+                }
+                if is_append_enter_id(id) {
+                    append_enter_check(id, value) catch {
+                        err => {
+                            sc.note_bad_prop(id, .EnterInvalid)
+                            fail err
+                        },
+                    }
+                }
+                if is_enter_id(id) {
+                    enter_check(id, value) catch {
+                        err => {
+                            sc.note_bad_prop(id, .EnterInvalid)
+                            fail err
+                        },
+                    }
+                }
+                let old_opt = tree.paints[ps.to_u64()].groups.set(id, value)
+                if id == PROP_CURSOR { tree.has_cursor_prop = true }
+                if id == PROP_POINTER || id == PROP_INNER_STOPS || id == PROP_HOVER_FILL { tree.has_pointer_targets = true }
+                if old_opt is .Some(o) && o == value {
+                    return
+                }
+                let had_old = old_opt.is_some()
+                let old_val = old_opt ?? 0u64
+                if !had_old {
+                    tree.paints[ps.to_u64()].dirty = true
+                }
+                if resources_enabled {
+                    res.retain_prop(id, value)
+                }
+                let nv_idx = sc.new_vals.len().to_u32()
+                sc.new_vals.push(value)
+                sc.op_mask = sc.op_mask | (1u32 << 3u32)
+                sc.props_count += 1u64
+                sc.undo.push(Undo {
+                    tag_raw: undo_tag_raw(.Prop),
+                    node: idx,
+                    a: 0u32,
+                    b: id,
+                    c: nv_idx,
+                    d: if had_old { 1u32 } else { 0u32 },
+                    v: old_val,
+                    saved_start: 0u32,
+                    saved_len: 0u32,
+                })
+            } else {
+                let bit = 1u32 << id
+                let iu = idx.to_u64()
+                let had_old = (tree.nodes[iu].mask & bit) != 0u32
+                let old_val: u64 = if id >= LAYOUT_SLOTS.to_u32() {
+                    let hs = tree.ensure_hi(idx)
+                    let slot = (id - LAYOUT_SLOTS.to_u32()).to_u64()
+                    let prev = tree.his[hs.to_u64()].slots[slot]
+                    if had_old && prev == value { return }
+                    tree.his[hs.to_u64()].slots[slot] = value
+                    prev
+                } else {
+                    let prev = tree.nodes[iu].props[id.to_u64()]
+                    if had_old && prev == value { return }
+                    tree.nodes[iu].props[id.to_u64()] = value
+                    prev
+                }
+                tree.nodes[iu].mask = tree.nodes[iu].mask | bit
+                if id == PROP_POSITION {
+                    tree.sticky_set(idx, value == POSITION_STICKY.to_u64())
+                }
+                sc.op_mask = sc.op_mask | (1u32 << 3u32)
+                sc.props_count += 1u64
+                sc.undo.push(Undo {
+                    tag_raw: undo_tag_raw(.Prop),
+                    node: idx,
+                    a: 0u32,
+                    b: id,
+                    c: 0u32,
+                    d: if had_old { 1u32 } else { 0u32 },
+                    v: old_val,
+                    saved_start: 0u32,
+                    saved_len: 0u32,
+                })
+            }
+        },
+        .UnsetProp => {
+            let idx = tree.get_index(a)?
+            let id = r.b_lo
+            if prop_window_only(id) && tree.nodes[idx.to_u64()].kind != zrowui_core_wire.NODE_KIND_WINDOW {
+                sc.note_bad_prop(id, .WindowOnly)
+                fail .BadProp
+            }
+            if id == PROP_Z_INDEX {
+                tree.z_pending = true
+                push_z_parent(mut sc, tree.nodes[idx.to_u64()].parent)
+            }
+            if id == PROP_LAYER {
+                tree.layer_clear(idx)
+            }
+            if id == PROP_LAYOUT_DIRECTION {
+                tree.direction_pending = true
+            }
+            if group_of(id) != LAYOUT_GROUP {
+                let ps = tree.nodes[idx.to_u64()].paint_slot
+                if ps != none {
+                    if tree.paints[ps.to_u64()].groups.unset(id) is .Some(old_val) {
+                        tree.paints[ps.to_u64()].dirty = true
+                        sc.op_mask = sc.op_mask | (1u32 << 4u32)
+                        sc.undo.push(Undo {
+                            tag_raw: undo_tag_raw(.Unset),
+                            node: idx,
+                            a: 0u32,
+                            b: id,
+                            c: 0u32,
+                            d: 1u32,
+                            v: old_val,
+                            saved_start: 0u32,
+                            saved_len: 0u32,
+                        })
+                    }
+                }
+            } else {
+                let bit = 1u32 << id
+                if (tree.nodes[idx.to_u64()].mask & bit) != 0u32 {
+                    let old_val: u64 = if id >= LAYOUT_SLOTS.to_u32() {
+                        let hs = tree.nodes[idx.to_u64()].hi_slot
+                        let slot = (id - LAYOUT_SLOTS.to_u32()).to_u64()
+                        let prev = tree.his[hs.to_u64()].slots[slot]
+                        tree.his[hs.to_u64()].slots[slot] = 0u64
+                        prev
+                    } else {
+                        let prev = tree.nodes[idx.to_u64()].props[id.to_u64()]
+                        tree.nodes[idx.to_u64()].props[id.to_u64()] = 0u64
+                        prev
+                    }
+                    tree.nodes[idx.to_u64()].mask = tree.nodes[idx.to_u64()].mask & (0xFFFFFFFFu32 ^ bit)
+                    if id == PROP_POSITION {
+                        tree.sticky_set(idx, false)
+                    }
+                    sc.op_mask = sc.op_mask | (1u32 << 4u32)
+                    sc.undo.push(Undo {
+                        tag_raw: undo_tag_raw(.Unset),
+                        node: idx,
+                        a: 0u32,
+                        b: id,
+                        c: 0u32,
+                        d: 1u32,
+                        v: old_val,
+                        saved_start: 0u32,
+                        saved_len: 0u32,
+                    })
+                }
+            }
+        },
+        .TextSplice => {
+            let idx = tree.get_index(a)?
+            let off = r.b_lo.to_u64()
+            let del = r.b_hi.to_u64()
+            let (s, e) = zrowui_core_wire.checked_range_u32(payload.len(), r.c_lo, r.c_hi)?
+            let ins = payload[s..e]
+            let ts = tree.ensure_text(idx)
+            tree.check_splice_range(idx, r.b_lo, r.b_hi, ins.len())?
+            let place: Option<(u32, u32)> = if tree.append_owner(idx) != none { tree.append_place(idx, off, del, ins) } else { .None }
+            let cur = tree.texts[ts.to_u64()].bytes.view_of()
+            let saved_start = sc.saved.len().to_u32()
+            for k in 0u64..del {
+                sc.saved.push(cur[off + k])
+            }
+            let was_pending = tree.nodes[idx.to_u64()].text_pending
+            splice_bytes_in_place(mut tree.texts[ts.to_u64()].bytes, off, del, ins)
+            tree.nodes[idx.to_u64()].text_len = tree.texts[ts.to_u64()].bytes.len().to_u32()
+            tree.nodes[idx.to_u64()].text_pending = true
+            sc.op_mask = sc.op_mask | (1u32 << 5u32)
+            sc.texts_count += 1u64
+            sc.undo.push(Undo {
+                tag_raw: undo_tag_raw(.Splice),
+                node: idx,
+                a: off.to_u32(),
+                b: ins.len().to_u32(),
+                c: if place.is_some() { 1u32 } else { 0u32 },
+                d: if was_pending { 1u32 } else { 0u32 },
+                v: match place { .Some(p) => p.0.to_u64() | (p.1.to_u64() << 32u64), .None => 0u64 },
+                saved_start: saved_start,
+                saved_len: del.to_u32(),
+            })
+        },
+        .ResourceRelease => {
+            let rid = zrowui_core_wire.ResourceId.new(a.index, a.generation)
+            res.release(rid)?
+            sc.op_mask = sc.op_mask | (1u32 << 8u32)
+            sc.undo.push(Undo {
+                tag_raw: undo_tag_raw(.ResRelease),
+                node: 0u32,
+                a: a.index,
+                b: a.generation,
+                c: 0u32,
+                d: 0u32,
+                v: 0u64,
+                saved_start: 0u32,
+                saved_len: 0u32,
+            })
+        },
+        .Focus => {
+            let idx = tree.get_index(a)?
+            sc.op_mask = sc.op_mask | (1u32 << 6u32)
+            sc.undo.push(Undo {
+                tag_raw: undo_tag_raw(.Focus),
+                node: idx,
+                a: r.b_lo,
+                b: r.arg,
+                c: 0u32,
+                d: 0u32,
+                v: 0u64,
+                saved_start: 0u32,
+                saved_len: 0u32,
+            })
+        },
+        .Blur | .FrameRequest => {
+            let idx = tree.get_index(a)?
+            if tree.nodes[idx.to_u64()].kind != zrowui_core_wire.NODE_KIND_WINDOW {
+                fail .Malformed
+            }
+            let tag: UndoTag = if op is .Blur { .Blur } else { .FrameRequest }
+            let raw = undo_tag_raw(tag)
+            sc.op_mask = sc.op_mask | (1u32 << raw)
+            sc.undo.push(Undo {
+                tag_raw: raw,
+                node: idx,
+                a: r.b_lo,
+                b: 0u32,
+                c: 0u32,
+                d: 0u32,
+                v: 0u64,
+                saved_start: 0u32,
+                saved_len: 0u32,
+            })
+        },
+        .Measure => {
+            sc.undo.push(Undo {
+                tag_raw: undo_tag_raw(.Measure),
+                node: a.index,
+                a: a.generation,
+                b: r.b_lo,
+                c: r.b_hi,
+                d: r.arg,
+                v: 0u64,
+                saved_start: 0u32,
+                saved_len: 0u32,
+            })
+        },
+        .SetStr => {
+            let idx = tree.get_index(a)?
+            if r.b_lo == 0u32 && tree.nodes[idx.to_u64()].kind == zrowui_core_wire.NODE_KIND_WINDOW {
+                if windows.find(idx, tree.nodes[idx.to_u64()].generation) is .Some(widx) {
+                    let (s, e) = zrowui_core_wire.checked_range_u32(payload.len(), r.c_lo, r.c_hi)?
+                    let saved_start = sc.saved.len().to_u32()
+                    let old_bytes = std.bytes.of_str(windows.list[widx].title)
+                    for k in 0u64..old_bytes.len() {
+                        sc.saved.push(old_bytes[k])
+                    }
+                    let title_str = std.text.from_utf8_slice(payload[s..e]) catch { std.Malformed => fail .BadUtf8 }
+                    windows.list[widx].title = move title_str
+                    windows.list[widx].title_dirty = true
+                    sc.undo.push(Undo {
+                        tag_raw: undo_tag_raw(.Str),
+                        node: idx,
+                        a: r.b_lo,
+                        b: 0u32,
+                        c: 0u32,
+                        d: 0u32,
+                        v: 0u64,
+                        saved_start: saved_start,
+                        saved_len: old_bytes.len().to_u32(),
+                    })
+                }
+            }
+        },
+        .SetSemantics => {
+            let idx = tree.get_index(a)?
+            sc.op_mask = sc.op_mask | (1u32 << 12u32)
+            sc.undo.push(Undo {
+                tag_raw: undo_tag_raw(.Sem),
+                node: idx,
+                a: r.b_lo,
+                b: r.b_hi,
+                c: 0u32,
+                d: 0u32,
+                v: 0u64,
+                saved_start: 0u32,
+                saved_len: 0u32,
+            })
+        },
+        .Scroll => {
+            let idx = tree.get_index(a)?
+            scroll_wire_check(r, payload)?
+            sc.undo.push(Undo {
+                tag_raw: undo_tag_raw(.ScrollReq),
+                node: idx,
+                a: r.b_lo,
+                b: r.b_hi,
+                c: r.c_lo,
+                d: r.c_hi,
+                v: r.arg.to_u64(),
+                saved_start: 0u32,
+                saved_len: 0u32,
+            })
+        },
+        .TextEdit => {
+            let idx = tree.get_index(a)?
+            sc.op_mask = sc.op_mask | (1u32 << 11u32)
+            sc.texts_count += 1u64
+            sc.undo.push(Undo {
+                tag_raw: undo_tag_raw(.TextEdit),
+                node: idx,
+                a: r.c_lo,
+                b: r.c_hi,
+                c: r.b_lo,
+                d: r.b_hi,
+                v: 0u64,
+                saved_start: 0u32,
+                saved_len: 0u32,
+            })
+        },
+        .VirtualText | .Motion => {},
+    }
+}
+
+/// Validates and atomically applies a transaction batch.
+/// On failure, rolls back every applied record and stores the failing item index in `sc.failed_item`
+/// (`NONE_INDEX` when header validation failed).
+pub fn Tree.submit(
+    mut tree: Tree,
+    words: [u32],
+    payload: [u8],
+    mut res: ResourceTable,
+    mut windows: WindowRegistry,
+    mut sc: TxScratch,
+    resources_enabled: bool,
+) fails { zrowui_core_wire.WireError } {
+    sc.failed_item = zrowui_core_wire.NONE_INDEX
+    sc.last_bad_prop_id = zrowui_core_wire.NONE_INDEX
+    sc.last_bad_prop_reason = .None
+    sc.clear()
+    let hdr = zrowui_core_wire.check_tx_header(words, payload)?
+    let win_creates: u32 = 0u32
+    let win_live = windows.live_count()
+    let overflow_win_item = zrowui_core_wire.NONE_INDEX
+    for i in 0u32..hdr.item_count {
+        let rec = zrowui_core_wire.read_tx_record(words, i)?
+        let is_create = check_tx_record(windows.caps, rec, payload) catch {
+            err => {
+                sc.failed_item = i
+                if err is .BadProp {
+                    let reason: BadPropReason = if !prop_assigned(rec.b_lo) { .UnknownProp } else { .InvalidValue }
+                    sc.note_bad_prop(rec.b_lo, reason)
+                }
+                fail err
+            },
+        }
+        if is_create && rec.arg == zrowui_core_wire.NODE_KIND_WINDOW {
+            win_creates += 1u32
+            if overflow_win_item == zrowui_core_wire.NONE_INDEX && win_live + win_creates > zrowui_core_wire.MAX_WINDOWS {
+                overflow_win_item = i
+            }
+        }
+    }
+    if win_creates != 0u32 {
+        windows.reserve(win_creates) catch {
+            err => {
+                sc.failed_item = overflow_win_item
+                fail err
+            },
+        }
+    }
+    for i in 0u32..hdr.item_count {
+        let rec = zrowui_core_wire.read_tx_record(words, i)?
+        tree_apply_record(mut tree, mut res, mut windows, mut sc, rec, payload, resources_enabled) catch {
+            err => {
+                tree_rollback(mut tree, mut res, mut windows, mut sc, resources_enabled)
+                sc.failed_item = i
+                fail err
+            },
+        }
+    }
+    tree_commit(mut tree, mut res, mut windows, mut sc, resources_enabled)
+}

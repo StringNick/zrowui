@@ -1,0 +1,879 @@
+// CPU path rasterizer core: signed-area coverage (font-rs style) with 4-lane SIMD f32x4
+// scanline accumulation, path flattening, grid-fitting warp, stroke trim, and stroke dashing.
+namespace zrowui_render_raster
+
+pub const VECTOR_MAX_SIDE: u32 = 512u32
+pub const VECTOR_FIT_BELOW_SCALE: f32 = 2.0f32
+pub const VECTOR_FIT_SLACK: f64 = 1.0f64
+const FIT_WIDTH_SLACK: f32 = 0.15f32
+const MAX_STEMS: u64 = 128u64
+const STEM_EPS: f32 = 0.01f32
+pub const TRIM_PHASE_SCALE: u32 = 65536u32
+pub const VECTOR_MAX_DASH: u64 = 32u64
+pub const VECTOR_MAX_DASH_PIECES: u64 = 1u64 << 16u64
+
+@derive(Copy)
+pub enum RasterError {
+    Limit
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct TrimWindow {
+    pub start: u16 = 0u16
+    pub length: u32 = 65536u32
+}
+
+@derive(Copy, Show, Default)
+pub struct Pt {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+}
+
+@derive(Copy, Show)
+pub struct VectorDash {
+    pub n: u8 = 0u8
+    pub offset: f32 = 0.0f32
+    pub v: [f32; 32] = [0.0f32; 32]
+}
+
+pub fn vector_dash_empty() -> VectorDash {
+    VectorDash { n: 0u8, offset: 0.0f32, v: [0.0f32; 32] }
+}
+
+fn clamp_int_f64(v: f64) -> i64 {
+    if std.f64.is_nan(v) {
+        return 0i64
+    }
+    std.num.clamp(v, -1.0e12f64, 1.0e12f64).to_i64()
+}
+
+fn clamp_int_f32(v: f32) -> i64 {
+    clamp_int_f64(v.to_f64())
+}
+
+fn abs_f32_r(v: f32) -> f32 {
+    if v < 0.0f32 { -v } else { v }
+}
+
+fn fmod_pos_f64(a: f64, b: f64) -> f64 {
+    let q = std.f64.floor(a / b)
+    a - q * b
+}
+
+/// 4-lane SIMD coverage math (`nonzero` and `even_odd`), matching scalar loops byte-for-byte.
+fn simd_coverage(acc: simd<f32, 4>, rule: zrowui_core_anim.VectorRule) -> simd<f32, 4> {
+    let one = std.simd.f32x4.splat(1.0f32)
+    let zero = std.simd.f32x4.splat(0.0f32)
+    match rule {
+        .Nonzero => std.simd.f32x4.min(std.simd.f32x4.abs(acc), one)
+        .EvenOdd => {
+            // Fold winding per lane matching scalar `clamp_int_f32(a / 2.0)` exactly.
+            let vals = std.simd.f32x4.to_array(std.simd.f32x4.abs(acc))
+            let folded: [f32; 4] = [0.0f32; 4]
+            for l in 0u64..4u64 {
+                let a = vals[l]
+                let k = clamp_int_f32(a / 2.0f32).to_f32()
+                let f = a - 2.0f32 * k
+                if f > 1.0f32 { f = 2.0f32 - f }
+                folded[l] = std.num.clamp(f, 0.0f32, 1.0f32)
+            }
+            let _ = zero
+            std.simd.f32x4.from_array(folded)
+        }
+    }
+}
+
+pub struct Rasterizer {
+    pub acc: Vec<f32>
+    pub w: i64 = 0i64
+    pub h: i64 = 0i64
+    pub pen_x: f32 = 0.0f32
+    pub pen_y: f32 = 0.0f32
+    pub first_x: f32 = 0.0f32
+    pub first_y: f32 = 0.0f32
+    pub open: bool = false
+}
+
+pub fn rasterizer_new() -> Rasterizer {
+    Rasterizer {
+        acc: Vec.new()
+        w: 0i64
+        h: 0i64
+        pen_x: 0.0f32
+        pen_y: 0.0f32
+        first_x: 0.0f32
+        first_y: 0.0f32
+        open: false
+    }
+}
+
+pub fn Rasterizer.reset(mut z: Rasterizer, w: u32, h: u32) {
+    z.w = w.to_i64()
+    z.h = h.to_i64()
+    let need = w.to_u64() * h.to_u64()
+    let cur = z.acc.len()
+    if cur >= need {
+        for i in 0u64..need {
+            z.acc[i] = 0.0f32
+        }
+        while z.acc.len() > need {
+            let _ = z.acc.pop() catch { NotFound { .. } => break }
+        }
+    } else {
+        for i in 0u64..cur {
+            z.acc[i] = 0.0f32
+        }
+        z.acc.reserve(need - cur)
+        for _i in cur..need {
+            z.acc.push(0.0f32)
+        }
+    }
+    z.open = false
+}
+
+pub fn Rasterizer.move_to(mut z: Rasterizer, x: f32, y: f32) {
+    z.close_path()
+    z.first_x = x
+    z.first_y = y
+    z.pen_x = x
+    z.pen_y = y
+    z.open = true
+}
+
+pub fn Rasterizer.close_path(mut z: Rasterizer) {
+    if z.open {
+        z.line_to(z.first_x, z.first_y)
+        z.open = false
+    }
+}
+
+fn acc_add(mut acc: Vec<f32>, row_off: u64, w_len: u64, x_in: i64, v: f32) {
+    let x = if x_in < 0i64 { 0u64 } else { x_in.to_u64() }
+    if x < w_len {
+        acc[row_off + x] += v
+    }
+}
+
+pub fn Rasterizer.line_to(mut z: Rasterizer, bx_in: f32, by_in: f32) {
+    let ax = z.pen_x
+    let ay = z.pen_y
+    let bx = bx_in
+    let by = by_in
+    z.pen_x = bx
+    z.pen_y = by
+    if !std.f32.is_finite(ax) || !std.f32.is_finite(ay) || !std.f32.is_finite(bx) || !std.f32.is_finite(by) {
+        return
+    }
+    let dir = 1.0f32
+    if ay > by {
+        dir = -1.0f32
+        let tx = ax
+        ax = bx
+        bx = tx
+        let ty = ay
+        ay = by
+        by = ty
+    }
+    if by - ay <= 0.0f32 || by <= 0.0f32 || ay >= z.h.to_f32() {
+        return
+    }
+    let dxdy = (bx - ax) / (by - ay)
+    let x = ax
+    let y0 = clamp_int_f32(std.f32.floor(ay))
+    let y1 = clamp_int_f32(std.f32.ceil(by))
+    if y0 < 0i64 {
+        x += dxdy * (0.0f32 - ay)
+        ay = 0.0f32
+        y0 = 0i64
+    }
+    if y1 > z.h { y1 = z.h }
+    let w_u = z.w.to_u64()
+    let y = y0
+    while y < y1 {
+        let fy = y.to_f32()
+        let dy = std.f32.min(fy + 1.0f32, by) - std.f32.max(fy, ay)
+        let x_next = x + dy * dxdy
+        let d = dy * dir
+        let row_off = y.to_u64() * w_u
+        let x0 = x
+        let x1 = x_next
+        if x0 > x1 {
+            let tmp = x0
+            x0 = x1
+            x1 = tmp
+        }
+        let x0i = clamp_int_f32(std.f32.floor(x0))
+        let x0f = x0i.to_f32()
+        let x1i = clamp_int_f32(std.f32.ceil(x1))
+        let x1c = x1i.to_f32()
+        if x1i <= x0i + 1i64 {
+            let xmf = 0.5f32 * (x + x_next) - x0f
+            acc_add(mut z.acc, row_off, w_u, x0i, d - d * xmf)
+            acc_add(mut z.acc, row_off, w_u, x0i + 1i64, d * xmf)
+        } else {
+            let s = 1.0f32 / (x1 - x0)
+            let x0fr = x0 - x0f
+            let omx = 1.0f32 - x0fr
+            let a0 = 0.5f32 * s * omx * omx
+            let x1fr = x1 - x1c + 1.0f32
+            let am = 0.5f32 * s * x1fr * x1fr
+            acc_add(mut z.acc, row_off, w_u, x0i, d * a0)
+            if x1i == x0i + 2i64 {
+                acc_add(mut z.acc, row_off, w_u, x0i + 1i64, d * (1.0f32 - a0 - am))
+            } else {
+                let a1 = s * (1.5f32 - x0fr)
+                acc_add(mut z.acc, row_off, w_u, x0i + 1i64, d * (a1 - a0))
+                let xi = x0i + 2i64
+                let stop = std.num.min(x1i - 1i64, z.w + 1i64)
+                if xi < 0i64 && stop > xi {
+                    let clip_n = std.num.min(stop, 0i64) - xi
+                    acc_add(mut z.acc, row_off, w_u, 0i64, d * s * clip_n.to_f32())
+                    xi = std.num.min(stop, 0i64)
+                }
+                while xi < stop {
+                    acc_add(mut z.acc, row_off, w_u, xi, d * s)
+                    xi += 1i64
+                }
+                let a2 = a1 + s * (x1i - x0i - 3i64).to_f32()
+                acc_add(mut z.acc, row_off, w_u, x1i - 1i64, d * (1.0f32 - a2 - am))
+            }
+            acc_add(mut z.acc, row_off, w_u, x1i, d * am)
+        }
+        x = x_next
+        y += 1i64
+    }
+}
+
+pub fn Rasterizer.cube_to(mut z: Rasterizer, bx: f32, by: f32, cx: f32, cy: f32, dx: f32, dy: f32) {
+    let ax = z.pen_x
+    let ay = z.pen_y
+    let ex = ax - 2.0f32 * bx + cx
+    let ey = ay - 2.0f32 * by + cy
+    let fx = bx - 2.0f32 * cx + dx
+    let fy = by - 2.0f32 * cy + dy
+    let dd = std.f32.max(ex * ex + ey * ey, fx * fx + fy * fy)
+    let nf = std.f64.ceil(std.f64.sqrt(std.f64.sqrt(dd.to_f64()) * 3.0f64))
+    let n = std.num.max(1i64, std.num.min(clamp_int_f64(nf), 100i64))
+    let n_f = n.to_f32()
+    for i in 1i64..(n + 1i64) {
+        let t = i.to_f32() / n_f
+        let u = 1.0f32 - t
+        let a = u * u * u
+        let b = 3.0f32 * u * u * t
+        let c = 3.0f32 * u * t * t
+        let d = t * t * t
+        z.line_to(a * ax + b * bx + c * cx + d * dx, a * ay + b * by + c * cy + d * dy)
+    }
+}
+
+fn cover_rows_simd4(z: Rasterizer, mut dst: [u8], stride: u64, rule: zrowui_core_anim.VectorRule) {
+    let w = z.w.to_u64()
+    let h = z.h.to_u64()
+    let v255 = std.simd.f32x4.splat(255.0f32)
+    let vhalf = std.simd.f32x4.splat(0.5f32)
+    let y: u64 = 0u64
+    while y + 4u64 <= h {
+        let acc = std.simd.f32x4.splat(0.0f32)
+        let r0 = y * w
+        let r1 = (y + 1u64) * w
+        let r2 = (y + 2u64) * w
+        let r3 = (y + 3u64) * w
+        let d0 = y * stride
+        let d1 = (y + 1u64) * stride
+        let d2 = (y + 2u64) * stride
+        let d3 = (y + 3u64) * stride
+        for x in 0u64..w {
+            let col = std.simd.f32x4.from_array([
+                z.acc[r0 + x]
+                z.acc[r1 + x]
+                z.acc[r2 + x]
+                z.acc[r3 + x]
+            ])
+            acc = std.simd.f32x4.add(acc, col)
+            let cov = simd_coverage(acc, rule)
+            let scaled = std.simd.f32x4.add(std.simd.f32x4.mul(cov, v255), vhalf)
+            let px = std.simd.f32x4.to_array(scaled)
+            dst[d0 + x] = px[0].to_u8()
+            dst[d1 + x] = px[1].to_u8()
+            dst[d2 + x] = px[2].to_u8()
+            dst[d3 + x] = px[3].to_u8()
+        }
+        y += 4u64
+    }
+    match rule {
+        .Nonzero => scalar_nonzero(z, mut dst, stride, y)
+        .EvenOdd => scalar_even_odd(z, mut dst, stride, y)
+    }
+}
+
+fn scalar_nonzero(z: Rasterizer, mut dst: [u8], stride: u64, from_y: u64) {
+    let w = z.w.to_u64()
+    let h = z.h.to_u64()
+    for y in from_y..h {
+        let acc = 0.0f32
+        let row_off = y * w
+        let dst_off = y * stride
+        for x in 0u64..w {
+            acc += z.acc[row_off + x]
+            let a = std.f32.min(abs_f32_r(acc), 1.0f32)
+            dst[dst_off + x] = (a * 255.0f32 + 0.5f32).to_u8()
+        }
+    }
+}
+
+fn scalar_even_odd(z: Rasterizer, mut dst: [u8], stride: u64, from_y: u64) {
+    let w = z.w.to_u64()
+    let h = z.h.to_u64()
+    for y in from_y..h {
+        let acc = 0.0f32
+        let row_off = y * w
+        let dst_off = y * stride
+        for x in 0u64..w {
+            acc += z.acc[row_off + x]
+            let a = abs_f32_r(acc)
+            a -= 2.0f32 * clamp_int_f32(a / 2.0f32).to_f32()
+            if a > 1.0f32 { a = 2.0f32 - a }
+            dst[dst_off + x] = (std.num.clamp(a, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
+        }
+    }
+}
+
+pub fn Rasterizer.mask(mut z: Rasterizer, mut dst: [u8], stride: u64) {
+    z.close_path()
+    cover_rows_simd4(z, mut dst, stride, .Nonzero)
+}
+
+pub fn Rasterizer.mask_even_odd(mut z: Rasterizer, mut dst: [u8], stride: u64) {
+    z.close_path()
+    cover_rows_simd4(z, mut dst, stride, .EvenOdd)
+}
+
+pub fn Rasterizer.mask_scalar(mut z: Rasterizer, mut dst: [u8], stride: u64) {
+    z.close_path()
+    scalar_nonzero(z, mut dst, stride, 0u64)
+}
+
+pub fn Rasterizer.mask_even_odd_scalar(mut z: Rasterizer, mut dst: [u8], stride: u64) {
+    z.close_path()
+    scalar_even_odd(z, mut dst, stride, 0u64)
+}
+
+// ------------------------------------------------------------------ flattening & grid fitting
+
+pub struct FlatPath {
+    pub pts: Vec<Pt>
+    pub starts: Vec<u32>
+    pub closed: Vec<bool>
+}
+
+pub fn flat_path_new() -> FlatPath {
+    FlatPath { pts: Vec.new(), starts: Vec.new(), closed: Vec.new() }
+}
+
+pub fn FlatPath.clear(mut f: FlatPath) {
+    f.pts.clear()
+    f.starts.clear()
+    f.closed.clear()
+}
+
+pub fn FlatPath.polys(f: FlatPath) -> u64 {
+    f.starts.len()
+}
+
+pub fn FlatPath.poly_range(f: FlatPath, i: u64) -> (u64, u64) {
+    let s = f.starts[i].to_u64()
+    let e = if i + 1u64 < f.starts.len() { f.starts[i + 1u64].to_u64() } else { f.pts.len() }
+    (s, e)
+}
+
+pub fn pt_dist(a: Pt, b: Pt) -> f32 {
+    std.f64.hypot((a.x - b.x).to_f64(), (a.y - b.y).to_f64()).to_f32()
+}
+
+pub fn seg_len_f64(a: Pt, b: Pt) -> f64 {
+    std.f64.hypot((b.x - a.x).to_f64(), (b.y - a.y).to_f64())
+}
+
+fn curve_steps(a: Pt, b: Pt, c: Pt, d: Pt) -> u64 {
+    let l = pt_dist(a, b) + pt_dist(b, c) + pt_dist(c, d)
+    let s = std.f64.sqrt(l.to_f64()) * 2.0f64
+    let n = std.num.min(s, 1000.0f64).to_u64()
+    std.num.max(2u64, std.num.min(n, 64u64))
+}
+
+@derive(Copy, Show)
+pub struct VectorTransform {
+    pub s: f32 = 1.0f32
+    pub tx: f32 = 0.0f32
+    pub ty: f32 = 0.0f32
+    pub scale: f32 = 1.0f32
+}
+
+pub fn VectorTransform.at(t: VectorTransform, x: f32, y: f32) -> Pt {
+    Pt { x: x * t.s + t.tx, y: y * t.s + t.ty }
+}
+
+pub fn snap_stem(f: f32, odd: bool) -> f32 {
+    if odd { std.f32.floor(f + 1.0e-3f32) + 0.5f32 } else { std.f32.round(f) }
+}
+
+@derive(Copy, Show)
+pub struct WarpAxis {
+    pub n: u64 = 0u64
+    pub from: [f32; 128] = [0.0f32; 128]
+    pub to: [f32; 128] = [0.0f32; 128]
+    pub overflow: bool = false
+}
+
+pub fn warp_axis_new() -> WarpAxis {
+    WarpAxis { n: 0u64, from: [0.0f32; 128], to: [0.0f32; 128], overflow: false }
+}
+
+pub fn WarpAxis.add(mut a: WarpAxis, v: f32, odd: bool) {
+    if a.overflow { return }
+    let i: u64 = 0u64
+    while i < a.n && a.from[i] < v - STEM_EPS {
+        i += 1u64
+    }
+    if i < a.n && a.from[i] <= v + STEM_EPS { return }
+    if a.n == MAX_STEMS {
+        a.overflow = true
+        return
+    }
+    let j = a.n
+    while j > i {
+        a.from[j] = a.from[j - 1u64]
+        a.to[j] = a.to[j - 1u64]
+        j -= 1u64
+    }
+    a.from[i] = v
+    a.to[i] = snap_stem(v, odd)
+    a.n += 1u64
+    if i > 0u64 && a.to[i] < a.to[i - 1u64] { a.to[i] = a.to[i - 1u64] }
+    if i + 1u64 < a.n && a.to[i] > a.to[i + 1u64] { a.to[i] = a.to[i + 1u64] }
+}
+
+pub fn WarpAxis.apply(a: WarpAxis, v: f32) -> f32 {
+    if a.n == 0u64 || a.overflow { return v }
+    if v <= a.from[0] { return v + (a.to[0] - a.from[0]) }
+    if v >= a.from[a.n - 1u64] { return v + (a.to[a.n - 1u64] - a.from[a.n - 1u64]) }
+    let i: u64 = 1u64
+    while a.from[i] < v { i += 1u64 }
+    let f0 = a.from[i - 1u64]
+    let f1 = a.from[i]
+    let u = (v - f0) / (f1 - f0)
+    a.to[i - 1u64] + u * (a.to[i] - a.to[i - 1u64])
+}
+
+@derive(Copy, Show)
+pub struct VectorWarp {
+    pub x: WarpAxis
+    pub y: WarpAxis
+}
+
+pub fn vector_warp_new() -> VectorWarp {
+    VectorWarp { x: warp_axis_new(), y: warp_axis_new() }
+}
+
+pub fn VectorWarp.is_empty(w: VectorWarp) -> bool {
+    (w.x.n == 0u64 || w.x.overflow) && (w.y.n == 0u64 || w.y.overflow)
+}
+
+pub fn VectorWarp.map(w: VectorWarp, p: Pt) -> Pt {
+    Pt { x: w.x.apply(p.x), y: w.y.apply(p.y) }
+}
+
+fn warp_anchor(mut w: VectorWarp, p: Pt, d: Pt, odd: bool) {
+    if d.x == 0.0f32 && d.y == 0.0f32 { return }
+    if abs_f32_r(d.y) <= STEM_EPS { w.y.add(p.y, odd) }
+    if abs_f32_r(d.x) <= STEM_EPS { w.x.add(p.x, odd) }
+}
+
+fn warp_edge(mut w: VectorWarp, a: Pt, b: Pt, odd: bool) {
+    let d = Pt { x: b.x - a.x, y: b.y - a.y }
+    warp_anchor(mut w, a, d, odd)
+    warp_anchor(mut w, b, d, odd)
+}
+
+fn tangent2(from: Pt, c0: Pt, c1: Pt) -> Pt {
+    if c0.x != from.x || c0.y != from.y { return Pt { x: c0.x - from.x, y: c0.y - from.y } }
+    if c1.x != from.x || c1.y != from.y { return Pt { x: c1.x - from.x, y: c1.y - from.y } }
+    Pt { x: 0.0f32, y: 0.0f32 }
+}
+
+fn tangent3(from: Pt, c0: Pt, c1: Pt, c2: Pt) -> Pt {
+    if c0.x != from.x || c0.y != from.y { return Pt { x: c0.x - from.x, y: c0.y - from.y } }
+    if c1.x != from.x || c1.y != from.y { return Pt { x: c1.x - from.x, y: c1.y - from.y } }
+    if c2.x != from.x || c2.y != from.y { return Pt { x: c2.x - from.x, y: c2.y - from.y } }
+    Pt { x: 0.0f32, y: 0.0f32 }
+}
+
+pub fn fit_width(px: f32) -> Option<f32> {
+    if !std.f32.is_finite(px) || !(px < 2.0e4f32) {
+        return .None
+    }
+    .Some(std.f32.max(1.0f32, std.f32.round(px)))
+}
+
+pub fn VectorWarp.add_stroke_cmds(mut w: VectorWarp, cmds: [zrowui_core_anim.VectorCommand], t: VectorTransform, n: f32) {
+    let odd = (n.to_i64() % 2i64) != 0i64
+    let pen = Pt { x: 0.0f32, y: 0.0f32 }
+    let origin = Pt { x: 0.0f32, y: 0.0f32 }
+    for i in 0u64..cmds.len() {
+        let c = cmds[i]
+        match c.op {
+            .Move => {
+                pen = t.at(c.p[0], c.p[1])
+                origin = pen
+            }
+            .Line => {
+                let e = t.at(c.p[0], c.p[1])
+                warp_edge(mut w, pen, e, odd)
+                pen = e
+            }
+            .Quad => {
+                let b = t.at(c.p[0], c.p[1])
+                let e = t.at(c.p[2], c.p[3])
+                warp_anchor(mut w, pen, tangent2(pen, b, e), odd)
+                warp_anchor(mut w, e, tangent2(e, b, pen), odd)
+                pen = e
+            }
+            .Cubic => {
+                let b = t.at(c.p[0], c.p[1])
+                let d = t.at(c.p[2], c.p[3])
+                let e = t.at(c.p[4], c.p[5])
+                warp_anchor(mut w, pen, tangent3(pen, b, d, e), odd)
+                warp_anchor(mut w, e, tangent3(e, d, b, pen), odd)
+                pen = e
+            }
+            .Close => {
+                warp_edge(mut w, pen, origin, odd)
+                pen = origin
+            }
+        }
+    }
+}
+
+pub fn vector_layer_cmds(buf: [u8], layer: zrowui_core_anim.VectorLayer, mut out: Vec<zrowui_core_anim.VectorCommand>) {
+    out.clear()
+    let at = layer.body_start
+    while at < layer.body_end {
+        let (cmd, next_at) = zrowui_core_anim.vector_command_at(buf, at)
+        out.push(cmd)
+        at = next_at
+    }
+}
+
+pub fn vector_warp_of_buffer(buf: [u8], t: VectorTransform) -> VectorWarp {
+    let w = vector_warp_new()
+    if !(t.scale < VECTOR_FIT_BELOW_SCALE) {
+        return w
+    }
+    let tmp: Vec<zrowui_core_anim.VectorCommand> = Vec.new()
+    let nl = zrowui_core_anim.vector_layer_count(buf)
+    for i in 0u32..nl {
+        let layer = zrowui_core_anim.vector_layer(buf, i)
+        if layer.kind != .Stroke || !(layer.width > 0.0f32) { continue }
+        let .Some(n) = fit_width(layer.width * t.scale) else { continue }
+        vector_layer_cmds(buf, layer, mut tmp)
+        w.add_stroke_cmds(tmp.view_of(), t, n)
+    }
+    w
+}
+
+fn flat_flush(mut f: FlatPath, mut begin: u64, mut is_closed: bool) {
+    if f.pts.len() - begin > 1u64 {
+        f.starts.push(begin.to_u32())
+        f.closed.push(is_closed)
+    } else {
+        while f.pts.len() > begin {
+            let _ = f.pts.pop() catch { NotFound { .. } => break }
+        }
+    }
+    begin = f.pts.len()
+    is_closed = false
+}
+
+fn map_at(t: VectorTransform, warp: Option<VectorWarp>, x: f32, y: f32) -> Pt {
+    let p = t.at(x, y)
+    if warp is .Some(w) { w.map(p) } else { p }
+}
+
+pub fn flatten_cmds_fit(mut f: FlatPath, cmds: [zrowui_core_anim.VectorCommand], t: VectorTransform, warp: Option<VectorWarp>) {
+    f.clear()
+    let begin: u64 = 0u64
+    let is_closed = false
+    let origin = Pt { x: 0.0f32, y: 0.0f32 }
+    let pen = Pt { x: 0.0f32, y: 0.0f32 }
+    for ci in 0u64..cmds.len() {
+        let c = cmds[ci]
+        match c.op {
+            .Move => {
+                flat_flush(mut f, mut begin, mut is_closed)
+                pen = map_at(t, warp, c.p[0], c.p[1])
+                origin = pen
+                f.pts.push(pen)
+            }
+            .Line => {
+                if f.pts.len() == begin { f.pts.push(pen) }
+                pen = map_at(t, warp, c.p[0], c.p[1])
+                f.pts.push(pen)
+            }
+            .Quad => {
+                if f.pts.len() == begin { f.pts.push(pen) }
+                let b = map_at(t, warp, c.p[0], c.p[1])
+                let e = map_at(t, warp, c.p[2], c.p[3])
+                let n = curve_steps(pen, b, e, e)
+                let nf = n.to_f32()
+                for i in 1u64..(n + 1u64) {
+                    let tt = i.to_f32() / nf
+                    let u = 1.0f32 - tt
+                    f.pts.push(Pt {
+                        x: u * u * pen.x + 2.0f32 * u * tt * b.x + tt * tt * e.x
+                        y: u * u * pen.y + 2.0f32 * u * tt * b.y + tt * tt * e.y
+                    })
+                }
+                pen = e
+            }
+            .Cubic => {
+                if f.pts.len() == begin { f.pts.push(pen) }
+                let b = map_at(t, warp, c.p[0], c.p[1])
+                let cc = map_at(t, warp, c.p[2], c.p[3])
+                let e = map_at(t, warp, c.p[4], c.p[5])
+                let n = curve_steps(pen, b, cc, e)
+                let nf = n.to_f32()
+                for i in 1u64..(n + 1u64) {
+                    let tt = i.to_f32() / nf
+                    let u = 1.0f32 - tt
+                    let a0 = u * u * u
+                    let b0 = 3.0f32 * u * u * tt
+                    let c0 = 3.0f32 * u * tt * tt
+                    let d0 = tt * tt * tt
+                    f.pts.push(Pt {
+                        x: a0 * pen.x + b0 * b.x + c0 * cc.x + d0 * e.x
+                        y: a0 * pen.y + b0 * b.y + c0 * cc.y + d0 * e.y
+                    })
+                }
+                pen = e
+            }
+            .Close => {
+                if f.pts.len() > begin {
+                    if f.pts.len() - begin == 1u64 {
+                        f.pts.push(f.pts[begin])
+                    }
+                    is_closed = true
+                    flat_flush(mut f, mut begin, mut is_closed)
+                    pen = origin
+                }
+            }
+        }
+    }
+    flat_flush(mut f, mut begin, mut is_closed)
+}
+
+// ------------------------------------------------------------------ trim & dash
+
+fn flat_length(f: FlatPath) -> f64 {
+    let total = 0.0f64
+    for k in 0u64..f.polys() {
+        let (s, e) = f.poly_range(k)
+        for j in (s + 1u64)..e {
+            total += seg_len_f64(f.pts[j - 1u64], f.pts[j])
+        }
+        if f.closed[k] {
+            total += seg_len_f64(f.pts[e - 1u64], f.pts[s])
+        }
+    }
+    total
+}
+
+fn cutter_add(mut dst: FlatPath, mut open: bool, a: Pt, b: Pt) {
+    if open && !dst.pts.is_empty() {
+        let last = dst.pts[dst.pts.len() - 1u64]
+        if last.x == a.x && last.y == a.y {
+            dst.pts.push(b)
+            return
+        }
+    }
+    dst.starts.push(dst.pts.len().to_u32())
+    dst.closed.push(false)
+    dst.pts.push(a)
+    dst.pts.push(b)
+    open = true
+}
+
+fn emit_trim_range(mut dst: FlatPath, mut open: bool, src: FlatPath, lo: f64, hi: f64) {
+    let d = 0.0f64
+    for k in 0u64..src.polys() {
+        let (s, e) = src.poly_range(k)
+        let plen = e - s
+        let segs = if src.closed[k] { plen } else { plen - 1u64 }
+        for j in 0u64..segs {
+            let a = src.pts[s + j]
+            let b = src.pts[s + ((j + 1u64) % plen)]
+            let l = seg_len_f64(a, b)
+            let s0 = d
+            let s1 = d + l
+            d = s1
+            if !(l > 0.0f64) || s1 <= lo || s0 >= hi { continue }
+            let t0 = if lo > s0 { ((lo - s0) / l).to_f32() } else { 0.0f32 }
+            let t1 = if hi < s1 { ((hi - s0) / l).to_f32() } else { 1.0f32 }
+            if !(t1 > t0) { continue }
+            let pa = if t0 == 0.0f32 { a } else { Pt { x: a.x + (b.x - a.x) * t0, y: a.y + (b.y - a.y) * t0 } }
+            let pb = if t1 == 1.0f32 { b } else { Pt { x: a.x + (b.x - a.x) * t1, y: a.y + (b.y - a.y) * t1 } }
+            cutter_add(mut dst, mut open, pa, pb)
+        }
+    }
+}
+
+pub fn trim_flat(mut dst: FlatPath, src: FlatPath, w: TrimWindow) {
+    dst.clear()
+    let total = flat_length(src)
+    if !(total > 0.0f64) || w.length == 0u32 { return }
+    let unit = total / TRIM_PHASE_SCALE.to_f64()
+    let lo = w.start.to_f64() * unit
+    let hi = lo + w.length.to_f64() * unit
+    let open = false
+    if hi <= total {
+        emit_trim_range(mut dst, mut open, src, lo, hi)
+    } else {
+        emit_trim_range(mut dst, mut open, src, lo, total)
+        emit_trim_range(mut dst, mut open, src, 0.0f64, hi - total)
+    }
+}
+
+fn dash_at_pt(a: Pt, b: Pt, s: f64, l: f64) -> Pt {
+    let t = (s / l).to_f32()
+    Pt { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
+}
+
+fn dash_open(mut dst: FlatPath, p: Pt, mut made: u64, mut open: bool) fails { RasterError } {
+    made += 1u64
+    if made > VECTOR_MAX_DASH_PIECES { fail .Limit }
+    dst.starts.push(dst.pts.len().to_u32())
+    dst.closed.push(false)
+    dst.pts.push(p)
+    open = true
+}
+
+fn dash_add(mut dst: FlatPath, p: Pt) {
+    let last = dst.pts[dst.pts.len() - 1u64]
+    if last.x != p.x || last.y != p.y {
+        dst.pts.push(p)
+    }
+}
+
+fn dash_close(mut dst: FlatPath, mut open: bool, dot: bool) {
+    open = false
+    let begin = dst.starts[dst.starts.len() - 1u64].to_u64()
+    if dst.pts.len() - begin > 1u64 { return }
+    if dot {
+        dst.pts.push(dst.pts[begin])
+        return
+    }
+    while dst.pts.len() > begin {
+        let _ = dst.pts.pop() catch { NotFound { .. } => break }
+    }
+    let _ = dst.starts.pop() catch { NotFound { .. } => 0u32 }
+    let _ = dst.closed.pop() catch { NotFound { .. } => false }
+}
+
+pub fn dash_flat(mut dst: FlatPath, src: FlatPath, d: VectorDash, scale: f32, dots: bool) fails { RasterError } {
+    dst.clear()
+    let dn = d.n.to_u64()
+    if dn == 0u64 { return }
+    if dn > 32u64 { fail .Limit }
+    let m = if dn % 2u64 == 1u64 { 2u64 * dn } else { dn }
+    if m > 64u64 { fail .Limit }
+    let pat: [f64; 64] = [0.0f64; 64]
+    let period = 0.0f64
+    for i in 0u64..m {
+        pat[i] = d.v[i % dn].to_f64() * scale.to_f64()
+        period += pat[i]
+    }
+    if !(period > 0.0f64) || !std.f64.is_finite(period) { return }
+    let phase0 = fmod_pos_f64(d.offset.to_f64() * scale.to_f64(), period)
+    let made: u64 = 0u64
+    for k in 0u64..src.polys() {
+        let (ps, pe) = src.poly_range(k)
+        let plen = pe - ps
+        let closed = src.closed[k]
+        let idx: u64 = 0u64
+        let rem = pat[0]
+        let phase = phase0
+        while phase > 0.0f64 && phase >= rem {
+            phase -= rem
+            idx = (idx + 1u64) % m
+            rem = pat[idx]
+        }
+        rem -= phase
+        let begins_on = (idx % 2u64 == 0u64) && rem > 0.0f64
+        let first = dst.starts.len()
+        let open = false
+        let segs = if closed { plen } else { plen - 1u64 }
+        for j in 0u64..segs {
+            let a = src.pts[ps + j]
+            let b = src.pts[ps + ((j + 1u64) % plen)]
+            let l = seg_len_f64(a, b)
+            if !(l > 0.0f64) { continue }
+            let s = 0.0f64
+            while true {
+                let on = (idx % 2u64) == 0u64
+                let avail = l - s
+                if rem > avail {
+                    if on {
+                        if !open { dash_open(mut dst, dash_at_pt(a, b, s, l), mut made, mut open)? }
+                        dash_add(mut dst, b)
+                    }
+                    rem -= avail
+                    break
+                }
+                let e = s + rem
+                if on {
+                    if !open { dash_open(mut dst, dash_at_pt(a, b, s, l), mut made, mut open)? }
+                    dash_add(mut dst, if e >= l { b } else { dash_at_pt(a, b, e, l) })
+                    dash_close(mut dst, mut open, dots && pat[idx] == 0.0f64)
+                }
+                s = e
+                idx = (idx + 1u64) % m
+                rem = pat[idx]
+            }
+        }
+        if open {
+            let pieces = dst.starts.len() - first
+            let last_start = dst.starts[dst.starts.len() - 1u64].to_u64()
+            let started = dst.pts.len() - last_start > 1u64
+            if !started {
+                dash_close(mut dst, mut open, false)
+            } else if closed && begins_on && pieces == 1u64 {
+                dst.closed[first] = true
+                open = false
+            } else if closed && begins_on {
+                let a0 = dst.starts[first].to_u64()
+                let a1 = dst.starts[first + 1u64].to_u64()
+                let delta = a1 - a0
+                for ii in (a0 + 1u64)..a1 {
+                    dst.pts.push(dst.pts[ii])
+                }
+                // Remove [a0..a1) by shifting left.
+                let new_pts_len = dst.pts.len() - delta
+                for ii in a0..new_pts_len {
+                    dst.pts[ii] = dst.pts[ii + delta]
+                }
+                while dst.pts.len() > new_pts_len {
+                    let _ = dst.pts.pop() catch { NotFound { .. } => break }
+                }
+                let new_st_len = dst.starts.len() - 1u64
+                for ii in first..new_st_len {
+                    dst.starts[ii] = dst.starts[ii + 1u64] - delta.to_u32()
+                    dst.closed[ii] = dst.closed[ii + 1u64]
+                }
+                let _ = dst.starts.pop() catch { NotFound { .. } => 0u32 }
+                let _ = dst.closed.pop() catch { NotFound { .. } => false }
+                open = false
+            } else {
+                dash_close(mut dst, mut open, false)
+            }
+        }
+    }
+}

@@ -1,0 +1,242 @@
+// Applies `rubber.blood` elastic overscroll and pull-to-refresh to a `ScrollState`.
+// Snapping containers intentionally do not stretch (their release settles on a snap point).
+namespace zrowui_core_ax
+
+pub fn rubber_bounces(ss: ScrollState, axis: u64) -> bool {
+    if ss.area || ss.snap.is_some() || (ss.bounce_bits & zrowui_abi.SCROLL_SCROLL_BOUNCE_OFF) != 0u32 {
+        return false
+    }
+    let bit = if axis == 0u64 { SCROLL_AXIS_X } else { SCROLL_AXIS_Y }
+    if (ss.axes & bit) == 0u8 {
+        return false
+    }
+    let r = scroll_range(ss.view())
+    let ar = if axis == 0u64 { r.x } else { r.y }
+    if ar.max > ar.min {
+        return true
+    }
+    let always_bit = if axis == 0u64 {
+        zrowui_abi.SCROLL_SCROLL_BOUNCE_ALWAYS_X
+    } else {
+        zrowui_abi.SCROLL_SCROLL_BOUNCE_ALWAYS_Y
+    }
+    if (ss.bounce_bits & always_bit) != 0u32 {
+        return true
+    }
+    axis == 1u64 && ss.refresh_on
+}
+
+pub fn rubber_holding(ss: ScrollState) -> bool {
+    ss.refresh_on && (ss.axes & SCROLL_AXIS_Y) != 0u8 && (ss.refreshing || ss.refresh_asked != ss.refresh_ack)
+}
+
+pub fn rubber_limits(ss: ScrollState, axis: u64) -> RubberLimits {
+    let r = scroll_range(ss.view())
+    let ar = if axis == 0u64 { r.x } else { r.y }
+    let holds = axis == 1u64 && rubber_holding(ss)
+    RubberLimits {
+        min: ar.min
+        max: ar.max
+        hold: if holds { RUBBER_REFRESH_HOLD } else { 0.0f64 }
+        threshold: if axis == 1u64 && ss.refresh_on && !holds { RUBBER_REFRESH_THRESHOLD } else { 0.0f64 }
+        bounces: rubber_bounces(ss, axis)
+        touch: if ss.touch { (if axis == 0u64 { ss.view_w } else { ss.view_h }).to_f64() } else { 0.0f64 }
+    }
+}
+
+pub fn rubber_elastic(ss: ScrollState) -> bool {
+    rubber_bounces(ss, 0u64) || rubber_bounces(ss, 1u64)
+        || ss.band[0].s != 0.0f64 || ss.band[1].s != 0.0f64
+        || rubber_holding(ss)
+}
+
+pub fn rubber_can_stretch(ss: ScrollState, dx: f32, dy: f32) -> bool {
+    if !ss.laid {
+        return false
+    }
+    if dy != 0.0f32 && std.f32.abs(dy) >= std.f32.abs(dx) {
+        return rubber_bounces(ss, 1u64)
+    }
+    dx != 0.0f32 && rubber_bounces(ss, 0u64)
+}
+
+/// Applies one precise phase event of a trackpad gesture (or its momentum) to `ss`.
+/// Returns true if content offset or stretch changed.
+pub fn rubber_gesture_event(
+    mut ss: ScrollState,
+    dx: f32,
+    dy: f32,
+    phase: ScrollPhase,
+    momentum: ScrollPhase,
+    clock: ScrollClock,
+) -> bool {
+    let now = clock.now
+    if phase == .Began || phase == .MayBegin {
+        for a in 0u64..2u64 {
+            let b = ss.band[a]
+            b.catch_it()
+            b.spent = false
+            b.last_ns = 0i64
+            ss.band[a] = b
+        }
+    }
+    if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) || (dx == 0.0f32 && dy == 0.0f32) {
+        return false
+    }
+    let finger = momentum == .None
+    let off = ss.motion.offset()
+    let d: [f64; 2] = [if ss.rtl { -dx.to_f64() } else { dx.to_f64() }, dy.to_f64()]
+    let content: [f64; 2] = [0.0f64, 0.0f64]
+    let changed = false
+    for a in 0u64..2u64 {
+        if d[a] == 0.0f64 {
+            continue
+        }
+        let bit = if a == 0u64 { SCROLL_AXIS_X } else { SCROLL_AXIS_Y }
+        if (ss.axes & bit) == 0u8 {
+            continue
+        }
+        let b = ss.band[a]
+        let l = rubber_limits(ss, a)
+        let o = if a == 0u64 { off.x } else { off.y }
+        if finger {
+            if b.bouncing {
+                b.catch_it()
+            }
+            let mv = rubber_fingers(o, b.s, d[a], l)
+            b.spent = mv.stretch < -l.hold || mv.stretch > 0.0f64
+            b.vel = b.speed_of(now, mv.stretch - b.s)
+            if mv.stretch != b.s {
+                changed = true
+            }
+            b.s = mv.stretch
+            content[a] = mv.content
+        } else if !(b.bouncing || b.spent || b.s < -l.hold || b.s > 0.0f64) {
+            let mv = rubber_glide(o, b.s, d[a], l)
+            if mv.stretch != b.s {
+                changed = true
+            }
+            b.s = mv.stretch
+            content[a] = mv.content
+            if mv.hit {
+                b.spent = true
+                b.bounce(now, mv.stretch, b.speed_of(now, d[a]))
+                changed = true
+            }
+        }
+        b.last_ns = now
+        ss.band[a] = b
+    }
+    if content[0] != 0.0f64 || content[1] != 0.0f64 {
+        let cx = (if ss.rtl { -content[0] } else { content[0] }).to_f32()
+        let cy = content[1].to_f32()
+        if ss.motion.scroll_event(now, ss.view(), cx, cy, true, clock.instant()) {
+            changed = true
+        }
+    }
+    changed
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct RubberStep {
+    pub animating: bool
+    pub repaint: bool
+}
+
+@overflow(wrap)
+fn wrap_inc_u16(v: u16) -> u16 {
+    v + 1u16
+}
+
+/// Advances both axes' rubber bands and pull-to-refresh hold/spinner for one frame.
+pub fn rubber_frame(mut ss: ScrollState, clock: ScrollClock) -> RubberStep {
+    let out = RubberStep.default()
+    let now = clock.now
+    let off = ss.motion.offset()
+    for a in 0u64..2u64 {
+        let bit = if a == 0u64 { SCROLL_AXIS_X } else { SCROLL_AXIS_Y }
+        let b = ss.band[a]
+        if (ss.axes & bit) == 0u8 {
+            ss.band[a] = RubberBand.new()
+            continue
+        }
+        let l = rubber_limits(ss, a)
+        let o = if a == 0u64 { off.x } else { off.y }
+        if (b.s < 0.0f64 && o > l.min + 0.5f64) || (b.s > 0.0f64 && o < l.max - 0.5f64) {
+            let fresh = RubberBand.new()
+            fresh.last_ns = b.last_ns
+            ss.band[a] = fresh
+            out.repaint = true
+            continue
+        }
+        if !ss.gesture && !b.bouncing {
+            if a == 1u64 && ss.refresh_on && !rubber_holding(ss) && b.s <= -RUBBER_REFRESH_THRESHOLD {
+                ss.refresh_asked = wrap_inc_u16(ss.refresh_asked)
+                ss.refresh_owed = true
+                l = rubber_limits(ss, a)
+            }
+            let lo_rest = -l.hold
+            if b.s < lo_rest {
+                b.bounce(now, lo_rest, b.vel)
+            } else if b.s > 0.0f64 {
+                b.bounce(now, 0.0f64, b.vel)
+            } else if a == 1u64 && l.hold > 0.0f64 && !ss.refresh_held && o <= l.min + 0.5f64 && b.s > lo_rest {
+                b.bounce(now, lo_rest, 0.0f64)
+            }
+        }
+        if b.bouncing {
+            if b.step(now, clock.snap) {
+                out.animating = true
+            }
+            out.repaint = true
+        }
+        ss.band[a] = b
+    }
+    let holds = rubber_holding(ss)
+    if holds && !ss.refresh_held {
+        ss.refresh_spin_t0 = now
+    }
+    ss.refresh_held = holds
+    if holds && ss.band[1].s < 0.0f64 && !clock.snap {
+        let lead = lead_spoke(now - ss.refresh_spin_t0).to_u8()
+        if lead != ss.refresh_lead {
+            out.repaint = true
+        }
+        ss.refresh_lead = lead
+        out.animating = true
+    }
+    if ss.refresh_owed {
+        out.animating = true
+    }
+    out
+}
+
+@derive(Copy, Show)
+pub struct RefreshIndicator {
+    pub cx: f32
+    pub cy: f32
+    pub progress: f32
+    pub spinning: bool
+    pub lead: u32
+    pub alpha: f32
+}
+
+pub fn refresh_indicator(ss: ScrollState, box_w: f32) -> Option<RefreshIndicator> {
+    if !ss.refresh_on && !ss.refresh_held {
+        return .None
+    }
+    let s = ss.band[1].s
+    if !(s < 0.0f64) {
+        return .None
+    }
+    let holds = rubber_holding(ss)
+    let progress = if holds { 1.0f64 } else { pull_progress(s, RUBBER_REFRESH_THRESHOLD) }
+    .Some(RefreshIndicator {
+        cx: box_w / 2.0f32
+        cy: (-s - RUBBER_REFRESH_HOLD / 2.0f64).to_f32()
+        progress: progress.to_f32()
+        spinning: holds
+        lead: ss.refresh_lead.to_u32()
+        alpha: std.f64.clamp(-s / 24.0f64, 0.0f64, 1.0f64).to_f32()
+    })
+}

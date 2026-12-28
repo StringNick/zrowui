@@ -1,0 +1,2101 @@
+namespace zrowui_text
+
+// B+tree single-edit mutations, compaction, relink, and atomic prepared change batches (graft + fallback).
+
+@inline
+@overflow(wrap)
+priv fn adjust_path_delta(mut b: TextBuffer, path: TreePath, d_bytes: u32, d_utf16: u32, d_lines: u32) {
+    if ((d_bytes | d_utf16 | d_lines) == 0u32) { return }
+    let i: u64 = 0
+    let pn = path.n.to_u64()
+    while (i < pn) {
+        let nid = path.nodes[i].to_u64()
+        let slot = path.idxs[i].to_u64()
+        let n = b.inners[nid].n.to_u64()
+        if (d_bytes != 0u32) {
+            let j = slot
+            while (j < n) {
+                b.inners[nid].p_bytes[j] += d_bytes
+                j += 1
+            }
+        }
+        if (d_utf16 != 0u32) {
+            let j = slot
+            while (j < n) {
+                b.inners[nid].p_utf16[j] += d_utf16
+                j += 1
+            }
+        }
+        if (d_lines != 0u32) {
+            let j = slot
+            while (j < n) {
+                b.inners[nid].p_lines[j] += d_lines
+                j += 1
+            }
+        }
+        i += 1
+    }
+    b.total.bytes += d_bytes
+    b.total.utf16 += d_utf16
+    b.total.lines += d_lines
+}
+
+@inline
+@overflow(wrap)
+priv fn adjust_finger_delta(mut b: TextBuffer, d_bytes: u32, d_utf16: u32, d_lines: u32) {
+    if ((d_bytes | d_utf16 | d_lines) == 0u32) { return }
+    let i: u64 = 0
+    let pn = b.finger.path_len.to_u64()
+    while (i < pn) {
+        let nid = b.finger.path_nodes[i].to_u64()
+        let slot = b.finger.path_slots[i].to_u64()
+        let n = b.inners[nid].n.to_u64()
+        if (d_bytes != 0u32) {
+            let j = slot
+            while (j < n) {
+                b.inners[nid].p_bytes[j] += d_bytes
+                j += 1
+            }
+        }
+        if (d_utf16 != 0u32) {
+            let j = slot
+            while (j < n) {
+                b.inners[nid].p_utf16[j] += d_utf16
+                j += 1
+            }
+        }
+        if (d_lines != 0u32) {
+            let j = slot
+            while (j < n) {
+                b.inners[nid].p_lines[j] += d_lines
+                j += 1
+            }
+        }
+        i += 1
+    }
+    b.total.bytes += d_bytes
+    b.total.utf16 += d_utf16
+    b.total.lines += d_lines
+    b.finger.sum.bytes += d_bytes
+    b.finger.sum.utf16 += d_utf16
+    b.finger.sum.lines += d_lines
+}
+
+@inline
+@overflow(wrap)
+priv fn adjust_path(mut b: TextBuffer, path: TreePath, plus: Summary, minus: Summary) {
+    adjust_path_delta(mut b, path, plus.bytes - minus.bytes, plus.utf16 - minus.utf16, plus.lines - minus.lines)
+}
+
+@overflow(wrap)
+priv fn insert_in_inner_at(mut b: TextBuffer, nid: u64, at: u32, kid: u32, sum: Summary) {
+    let i = b.inners[nid].n
+    while (i > at) {
+        let iu = i.to_u64()
+        let pm = (i - 1).to_u64()
+        b.inners[nid].children[iu] = b.inners[nid].children[pm]
+        b.inners[nid].p_bytes[iu] = b.inners[nid].p_bytes[pm] + sum.bytes
+        b.inners[nid].p_utf16[iu] = b.inners[nid].p_utf16[pm] + sum.utf16
+        b.inners[nid].p_lines[iu] = b.inners[nid].p_lines[pm] + sum.lines
+        i -= 1
+    }
+    let atu = at.to_u64()
+    let prev_b: u32 = if (at == 0) { 0 } else { b.inners[nid].p_bytes[atu - 1] }
+    let prev_u: u32 = if (at == 0) { 0 } else { b.inners[nid].p_utf16[atu - 1] }
+    let prev_l: u32 = if (at == 0) { 0 } else { b.inners[nid].p_lines[atu - 1] }
+    b.inners[nid].children[atu] = kid
+    b.inners[nid].p_bytes[atu] = prev_b + sum.bytes
+    b.inners[nid].p_utf16[atu] = prev_u + sum.utf16
+    b.inners[nid].p_lines[atu] = prev_l + sum.lines
+    b.inners[nid].n += 1
+}
+
+priv fn vbyte(leaf: Leaf, a: u32, text: [u8], i: u64) -> u8 {
+    let a64 = a.to_u64()
+    if (i < a64) {
+        leaf.data[i]
+    } else if (i < a64 + text.len()) {
+        text[i - a64]
+    } else {
+        leaf.data[i - text.len()]
+    }
+}
+
+priv fn cut_at(leaf: Leaf, a: u32, text: [u8], n: u32, k: u32, i: u32) -> u32 {
+    let p = (n.to_u64() * i.to_u64()) / k.to_u64()
+    while (p > 0 && is_cont(vbyte(leaf, a, text, p))) {
+        p -= 1
+    }
+    p.to_u32()
+}
+
+priv fn copy_virtual(src_leaf: Leaf, a: u32, text: [u8], from: u64, mut dst_leaf: Leaf, count: u64) {
+    let a64 = a.to_u64()
+    let tlen = text.len()
+    let slen = src_leaf.len.to_u64()
+    let i = from
+    let o: u64 = 0
+    while (o < count) {
+        if (i < a64) {
+            let take = a64 - i
+            let n = if (take < count - o) { take } else { count - o }
+            let j: u64 = 0
+            while (j < n) {
+                dst_leaf.data[o + j] = src_leaf.data[i + j]
+                j += 1
+            }
+            o += n
+            i += n
+        } else if (i < a64 + tlen) {
+            let seg_off = i - a64
+            let take = tlen - seg_off
+            let n = if (take < count - o) { take } else { count - o }
+            let j: u64 = 0
+            while (j < n) {
+                dst_leaf.data[o + j] = text[seg_off + j]
+                j += 1
+            }
+            o += n
+            i += n
+        } else {
+            let seg_off = a64 + (i - (a64 + tlen))
+            let take = slen - seg_off
+            let n = if (take < count - o) { take } else { count - o }
+            let j: u64 = 0
+            while (j < n) {
+                dst_leaf.data[o + j] = src_leaf.data[seg_off + j]
+                j += 1
+            }
+            o += n
+            i += n
+        }
+    }
+}
+
+priv fn free_subtree(mut b: TextBuffer, root_id: u32, root_level: u32) {
+    let stack_node: Vec<u32> = [root_id]
+    let stack_lvl: Vec<u32> = [root_level]
+    while (stack_node.len() > 0) {
+        let top = stack_node.len() - 1
+        let id = stack_node[top]
+        let lvl = stack_lvl[top]
+        stack_node.truncate(top)
+        stack_lvl.truncate(top)
+        if (lvl == 0) {
+            release_leaf(mut b, id)
+            b.leaf_count -= 1
+        } else {
+            let n = b.inners[id.to_u64()].n
+            let i: u32 = 0
+            while (i < n) {
+                stack_node.push(b.inners[id.to_u64()].children[i.to_u64()])
+                stack_lvl.push(lvl - 1)
+                i += 1
+            }
+            release_inner(mut b, id)
+        }
+    }
+}
+
+priv fn free_inner_shells(mut b: TextBuffer, root_id: u32, root_level: u32) {
+    if (root_level == 0) { return }
+    let stack_node: Vec<u32> = [root_id]
+    let stack_lvl: Vec<u32> = [root_level]
+    while (stack_node.len() > 0) {
+        let top = stack_node.len() - 1
+        let id = stack_node[top]
+        let lvl = stack_lvl[top]
+        stack_node.truncate(top)
+        stack_lvl.truncate(top)
+        if (lvl == 0) { continue }
+        let n = b.inners[id.to_u64()].n
+        let i: u32 = 0
+        while (i < n) {
+            if (lvl > 1) {
+                stack_node.push(b.inners[id.to_u64()].children[i.to_u64()])
+                stack_lvl.push(lvl - 1)
+            }
+            i += 1
+        }
+        release_inner(mut b, id)
+    }
+}
+
+@overflow(wrap)
+priv fn insert_leaf_after(mut b: TextBuffer, pos: u32, nl_id: u32, lsum: Summary) {
+    b.finger.valid = false
+    let path = TreePath.empty()
+    let _ = tree_descend_path(b, .Bytes, pos, .Left, mut path)
+    b.leaf_count += 1
+    let cur_id = nl_id
+    let cur_sum = lsum
+    let j = path.n.to_i64() - 1
+    while (j >= 0) {
+        let ju = j.to_u64()
+        let in_id = path.nodes[ju]
+        let in_u = in_id.to_u64()
+        let idx = path.idxs[ju]
+        let fanout = b.fanout
+        if (b.inners[in_u].n < fanout) {
+            insert_in_inner_at(mut b, in_u, idx + 1, cur_id, cur_sum)
+            let a: i64 = 0
+            while (a < j) {
+                let au = a.to_u64()
+                let anc = path.nodes[au].to_u64()
+                let aidx = path.idxs[au].to_u64()
+                let an = b.inners[anc].n.to_u64()
+                let s = aidx
+                while (s < an) {
+                    b.inners[anc].p_bytes[s] += lsum.bytes
+                    b.inners[anc].p_utf16[s] += lsum.utf16
+                    b.inners[anc].p_lines[s] += lsum.lines
+                    s += 1
+                }
+                a += 1
+            }
+            b.total = Summary.add(b.total, lsum)
+            return
+        }
+        let ks: [u32; 17] = [NO_NODE; 17]
+        let ss: [Summary; 17] = [Summary.zero(); 17]
+        let at = idx + 1
+        let t: u32 = 0
+        while (t < at) {
+            let tu = t.to_u64()
+            ks[tu] = b.inners[in_u].children[tu]
+            ss[tu] = inner_child_sum(b, in_u, tu)
+            t += 1
+        }
+        ks[at.to_u64()] = cur_id
+        ss[at.to_u64()] = cur_sum
+        t = at
+        while (t < fanout) {
+            let tu = t.to_u64()
+            ks[tu + 1] = b.inners[in_u].children[tu]
+            ss[tu + 1] = inner_child_sum(b, in_u, tu)
+            t += 1
+        }
+        let ln = (fanout + 2) / 2
+        let rn = fanout + 1 - ln
+        let right_id = alloc_inner(mut b)
+        let right_u = right_id.to_u64()
+        b.inners[in_u].n = ln
+        let ls = Summary.zero()
+        t = 0
+        while (t < ln) {
+            let tu = t.to_u64()
+            ls = Summary.add(ls, ss[tu])
+            b.inners[in_u].children[tu] = ks[tu]
+            b.inners[in_u].p_bytes[tu] = ls.bytes
+            b.inners[in_u].p_utf16[tu] = ls.utf16
+            b.inners[in_u].p_lines[tu] = ls.lines
+            t += 1
+        }
+        b.inners[right_u].n = rn
+        let rs = Summary.zero()
+        t = 0
+        while (t < rn) {
+            let tu = t.to_u64()
+            let src_i = (ln + t).to_u64()
+            rs = Summary.add(rs, ss[src_i])
+            b.inners[right_u].children[tu] = ks[src_i]
+            b.inners[right_u].p_bytes[tu] = rs.bytes
+            b.inners[right_u].p_utf16[tu] = rs.utf16
+            b.inners[right_u].p_lines[tu] = rs.lines
+            t += 1
+        }
+        if (j > 0) {
+            let up = path.nodes[(j - 1).to_u64()].to_u64()
+            let up_idx = path.idxs[(j - 1).to_u64()].to_u64()
+            let old_up = inner_child_sum(b, up, up_idx)
+            let db = ls.bytes - old_up.bytes
+            let du = ls.utf16 - old_up.utf16
+            let dl = ls.lines - old_up.lines
+            let up_n = b.inners[up].n.to_u64()
+            let s = up_idx
+            while (s < up_n) {
+                b.inners[up].p_bytes[s] += db
+                b.inners[up].p_utf16[s] += du
+                b.inners[up].p_lines[s] += dl
+                s += 1
+            }
+            cur_id = right_id
+            cur_sum = rs
+            j -= 1
+        } else {
+            let root_id = alloc_inner(mut b)
+            let ru = root_id.to_u64()
+            let tot = Summary.add(ls, rs)
+            b.inners[ru].n = 2
+            b.inners[ru].children[0] = b.root
+            b.inners[ru].p_bytes[0] = ls.bytes
+            b.inners[ru].p_utf16[0] = ls.utf16
+            b.inners[ru].p_lines[0] = ls.lines
+            b.inners[ru].children[1] = right_id
+            b.inners[ru].p_bytes[1] = tot.bytes
+            b.inners[ru].p_utf16[1] = tot.utf16
+            b.inners[ru].p_lines[1] = tot.lines
+            b.root = root_id
+            b.height += 1
+            b.total = Summary.add(b.total, lsum)
+            return
+        }
+    }
+    let root_id = alloc_inner(mut b)
+    let ru = root_id.to_u64()
+    let tot = Summary.add(b.total, lsum)
+    b.inners[ru].n = 2
+    b.inners[ru].children[0] = b.root
+    b.inners[ru].p_bytes[0] = b.total.bytes
+    b.inners[ru].p_utf16[0] = b.total.utf16
+    b.inners[ru].p_lines[0] = b.total.lines
+    b.inners[ru].children[1] = nl_id
+    b.inners[ru].p_bytes[1] = tot.bytes
+    b.inners[ru].p_utf16[1] = tot.utf16
+    b.inners[ru].p_lines[1] = tot.lines
+    b.root = root_id
+    b.height = 1
+    b.total = tot
+}
+
+@overflow(wrap)
+priv fn delete_in_node(mut b: TextBuffer, node_id: u32, level: u32, lo: u32, hi: u32) -> Summary {
+    if (level == 0) {
+        let leaf_idx = node_id.to_u64()
+        let lo64 = lo.to_u64()
+        let hi64 = hi.to_u64()
+        let len64 = b.leaves[leaf_idx].len.to_u64()
+        let removed = summarize_bytes(b.leaves[leaf_idx].data[lo64..hi64])
+        let tail = len64 - hi64
+        memmove_leaf(mut b.leaves[leaf_idx], lo64, hi64, tail)
+        b.leaves[leaf_idx].len = (len64 - (hi64 - lo64)).to_u32()
+        b.leaves[leaf_idx].marks_valid = false
+        return removed
+    }
+    let in_idx = node_id.to_u64()
+    let orig_n = b.inners[in_idx].n
+    let removed = Summary.zero()
+    let start: u32 = 0
+    let w: u32 = 0
+    let acc = Summary.zero()
+    let prev_b: u32 = 0
+    let prev_u: u32 = 0
+    let prev_l: u32 = 0
+    let i: u32 = 0
+    while (i < orig_n) {
+        let iu = i.to_u64()
+        let pb = b.inners[in_idx].p_bytes[iu]
+        let pu = b.inners[in_idx].p_utf16[iu]
+        let pl = b.inners[in_idx].p_lines[iu]
+        let cs = Summary { bytes: pb - prev_b, utf16: pu - prev_u, lines: pl - prev_l }
+        prev_b = pb
+        prev_u = pu
+        prev_l = pl
+        let kid = b.inners[in_idx].children[iu]
+        let cend = start + cs.bytes
+        let keep = true
+        let new_cs = cs
+        if (cend > lo && start < hi) {
+            let cl = if (lo > start) { lo - start } else { 0 }
+            let ch = (if (hi < cend) { hi } else { cend }) - start
+            if (cl == 0 && ch == cs.bytes) {
+                removed = Summary.add(removed, cs)
+                free_subtree(mut b, kid, level - 1)
+                keep = false
+            } else {
+                let r = delete_in_node(mut b, kid, level - 1, cl, ch)
+                removed = Summary.add(removed, r)
+                new_cs = Summary.sub(cs, r)
+            }
+        }
+        if (keep) {
+            let wu = w.to_u64()
+            acc = Summary.add(acc, new_cs)
+            b.inners[in_idx].children[wu] = kid
+            b.inners[in_idx].p_bytes[wu] = acc.bytes
+            b.inners[in_idx].p_utf16[wu] = acc.utf16
+            b.inners[in_idx].p_lines[wu] = acc.lines
+            w += 1
+        }
+        start = cend
+        i += 1
+    }
+    b.inners[in_idx].n = w
+    removed
+}
+
+priv fn delete_range(mut b: TextBuffer, lo: u32, hi: u32) -> Summary {
+    b.finger.valid = false
+    let removed = delete_in_node(mut b, b.root, b.height, lo, hi)
+    b.total = Summary.sub(b.total, removed)
+    while (b.height > 0 && b.inners[b.root.to_u64()].n == 1) {
+        let old = b.root
+        b.root = b.inners[old.to_u64()].children[0]
+        release_inner(mut b, old)
+        b.height -= 1
+    }
+    removed
+}
+
+@overflow(wrap)
+priv fn compact_near(mut b: TextBuffer, pos: u32) {
+    if (b.height == 0) { return }
+    let path = TreePath.empty()
+    let loc = tree_descend_path(b, .Bytes, pos, .Left, mut path)
+    let pe_idx = (path.n - 1).to_u64()
+    let in_id = path.nodes[pe_idx].to_u64()
+    let child_idx = path.idxs[pe_idx]
+    let n = b.inners[in_id].n
+    if (b.leaves[loc.leaf_id.to_u64()].len >= b.chunk_max / 4 || n <= 1) { return }
+    let li = if (child_idx + 1 < n) { child_idx } else { child_idx - 1 }
+    let liu = li.to_u64()
+    let a_id = b.inners[in_id].children[liu]
+    let c_id = b.inners[in_id].children[liu + 1]
+    let au = a_id.to_u64()
+    let cu = c_id.to_u64()
+    let a_len = b.leaves[au].len
+    let c_len = b.leaves[cu].len
+    if (a_len + c_len > (b.chunk_max * 3) / 4) { return }
+    b.finger.valid = false
+    let j: u64 = 0
+    while (j + 16 <= c_len.to_u64()) {
+        let v = std.simd.u8x16.load_slice(b.leaves[cu].data, j)
+        std.simd.u8x16.store_slice(v, mut b.leaves[au].data, a_len.to_u64() + j)
+        j += 16
+    }
+    while (j < c_len.to_u64()) {
+        b.leaves[au].data[a_len.to_u64() + j] = b.leaves[cu].data[j]
+        j += 1
+    }
+    b.leaves[au].len = a_len + c_len
+    let merged_sum = Summary.add(inner_child_sum(b, in_id, liu), inner_child_sum(b, in_id, liu + 1))
+    b.leaves[au].marks_valid = merged_sum.bytes == merged_sum.utf16 || (a_len + c_len).to_u64() < 2 * MARK_STEP
+    b.inners[in_id].p_bytes[liu] = b.inners[in_id].p_bytes[liu + 1]
+    b.inners[in_id].p_utf16[liu] = b.inners[in_id].p_utf16[liu + 1]
+    b.inners[in_id].p_lines[liu] = b.inners[in_id].p_lines[liu + 1]
+    let i = li + 1
+    while (i + 1 < n) {
+        let iu = i.to_u64()
+        b.inners[in_id].children[iu] = b.inners[in_id].children[iu + 1]
+        b.inners[in_id].p_bytes[iu] = b.inners[in_id].p_bytes[iu + 1]
+        b.inners[in_id].p_utf16[iu] = b.inners[in_id].p_utf16[iu + 1]
+        b.inners[in_id].p_lines[iu] = b.inners[in_id].p_lines[iu + 1]
+        i += 1
+    }
+    b.inners[in_id].n -= 1
+    release_leaf(mut b, c_id)
+    b.leaf_count -= 1
+    while (b.height > 0 && b.inners[b.root.to_u64()].n == 1) {
+        let old = b.root
+        b.root = b.inners[old.to_u64()].children[0]
+        release_inner(mut b, old)
+        b.height -= 1
+    }
+}
+
+@derive(Copy)
+priv struct TreeRoot {
+    root: u32
+    height: u32
+    inner_count: u32
+}
+
+@overflow(wrap)
+priv fn assemble_nodes(mut b: TextBuffer, leaf_ids: [u32], leaf_sums: [Summary]) -> TreeRoot {
+    assert leaf_ids.len() > 0
+    if (leaf_ids.len() == 1) {
+        return TreeRoot { root: leaf_ids[0], height: 0, inner_count: 0 }
+    }
+    let per_node_u32 = (b.fanout * 3) / 4
+    let per_node: u64 = if (per_node_u32 > 2) { per_node_u32.to_u64() } else { 2 }
+    let cur_ids: Vec<u32> = Vec.with_capacity(leaf_ids.len())
+    for id in leaf_ids { cur_ids.push(id) }
+    let cur_sums: Vec<Summary> = Vec.with_capacity(leaf_sums.len())
+    for sm in leaf_sums { cur_sums.push(sm) }
+    let nxt_ids: Vec<u32> = []
+    let nxt_sums: Vec<Summary> = []
+    let level: u32 = 0
+    let built: u32 = 0
+    while (cur_ids.len() > 1) {
+        nxt_ids.clear()
+        nxt_sums.clear()
+        let k: u64 = 0
+        let total_n = cur_ids.len()
+        while (k < total_n) {
+            let rem = total_n - k
+            let n = if (per_node < rem) { per_node } else { rem }
+            let take = if (rem - n == 1) { n - 1 } else { n }
+            let in_id = alloc_inner(mut b)
+            let in_u = in_id.to_u64()
+            b.inners[in_u].n = take.to_u32()
+            let s = Summary.zero()
+            let t: u64 = 0
+            while (t < take) {
+                let cid = cur_ids[k + t]
+                let cs = cur_sums[k + t]
+                s = Summary.add(s, cs)
+                b.inners[in_u].children[t] = cid
+                b.inners[in_u].p_bytes[t] = s.bytes
+                b.inners[in_u].p_utf16[t] = s.utf16
+                b.inners[in_u].p_lines[t] = s.lines
+                t += 1
+            }
+            nxt_ids.push(in_id)
+            nxt_sums.push(s)
+            built += 1
+            k += take
+        }
+        std.mem.swap(mut cur_ids, mut nxt_ids)
+        std.mem.swap(mut cur_sums, mut nxt_sums)
+        level += 1
+    }
+    TreeRoot { root: cur_ids[0], height: level, inner_count: built }
+}
+
+priv fn collect_leaves(b: TextBuffer, mut ids: Vec<u32>, mut sums: Vec<Summary>) {
+    ids.clear()
+    sums.clear()
+    let stack_node: Vec<u32> = [b.root]
+    let stack_lvl: Vec<u32> = [b.height]
+    let stack_idx: Vec<u32> = [0]
+    let stack_sum: Vec<Summary> = [b.total]
+    while (stack_node.len() > 0) {
+        let top = stack_node.len() - 1
+        let lvl = stack_lvl[top]
+        if (lvl == 0) {
+            ids.push(stack_node[top])
+            sums.push(stack_sum[top])
+            stack_node.truncate(top)
+            stack_lvl.truncate(top)
+            stack_idx.truncate(top)
+            stack_sum.truncate(top)
+            continue
+        }
+        let nid = stack_node[top].to_u64()
+        let idx = stack_idx[top]
+        if (idx >= b.inners[nid].n) {
+            stack_node.truncate(top)
+            stack_lvl.truncate(top)
+            stack_idx.truncate(top)
+            stack_sum.truncate(top)
+            continue
+        }
+        stack_idx[top] = idx + 1
+        let iu = idx.to_u64()
+        let kid = b.inners[nid].children[iu]
+        let cs = inner_child_sum(b, nid, iu)
+        stack_node.push(kid)
+        stack_lvl.push(lvl - 1)
+        stack_idx.push(0)
+        stack_sum.push(cs)
+    }
+}
+
+/// Rebuilds inner levels balanced over existing leaves without copying text.
+pub fn TextBuffer.relink(mut b: TextBuffer) {
+    b.finger.valid = false
+    let ids: Vec<u32> = Vec.with_capacity(b.leaf_count.to_u64())
+    let sums: Vec<Summary> = Vec.with_capacity(b.leaf_count.to_u64())
+    collect_leaves(b, mut ids, mut sums)
+    assert ids.len() == b.leaf_count.to_u64()
+    free_inner_shells(mut b, b.root, b.height)
+    let built = assemble_nodes(mut b, ids.view_of(), sums.view_of())
+    b.root = built.root
+    b.height = built.height
+}
+
+priv fn rebuild_tree(mut b: TextBuffer, text: [u8], counts: Option<Counts>) -> Summary fails { TextError } {
+    b.finger.valid = false
+    let load = b.chunk_max.to_u64()
+    let ids: Vec<u32> = []
+    let sums: Vec<Summary> = []
+    let total = Summary.zero()
+    let i: u64 = 0
+    let made: u64 = 0
+    while (made == 0 || i < text.len()) {
+        let j = if (i + load < text.len()) { i + load } else { text.len() }
+        let back: u64 = 0
+        while (j < text.len() && is_cont(text[j])) {
+            if (back == 3) { fail .BadUtf8 }
+            back += 1
+            j -= 1
+        }
+        let piece = text[i..j]
+        let sum = match counts {
+            .Some(_) => summarize_bytes(piece)
+            .None => {
+                let .Some(s) = summarize_validated(piece) else { fail .BadUtf8 }
+                s
+            }
+        }
+        let leaf = Leaf.empty()
+        copy_into_leaf(mut leaf, 0, piece)
+        leaf.len = piece.len().to_u32()
+        refresh_leaf_marks(mut leaf, sum)
+        let lid = alloc_leaf_value(mut b, leaf)
+        ids.push(lid)
+        sums.push(sum)
+        total = Summary.add(total, sum)
+        made += 1
+        i = j
+    }
+    if (VERIFY_SPANS) {
+        if counts is .Some(c) {
+            assert total.utf16 == c.utf16 && total.lines == c.lines
+        }
+    }
+    free_subtree(mut b, b.root, b.height)
+    let built = assemble_nodes(mut b, ids.view_of(), sums.view_of())
+    b.root = built.root
+    b.height = built.height
+    b.leaf_count = made.to_u32()
+    b.total = total
+    total
+}
+
+/// Fast summary validation with zero-SIMD branch for 1-byte ASCII/UTF-8 inserts.
+@inline
+@overflow(wrap)
+priv fn fast_summarize_validated(text: [u8]) -> Option<Summary> {
+    let n = text.len()
+    if (n == 0) {
+        return .Some(Summary.zero())
+    }
+    if (n == 1) {
+        let c = text[0]
+        if (c < 0x80u8) {
+            return .Some(Summary { bytes: 1, utf16: 1, lines: if (c == 0x0Au8) { 1u32 } else { 0u32 } })
+        }
+        return .None
+    }
+    summarize_validated(text)
+}
+
+/// Single-pass scalar summary for short valid UTF-8 spans (avoids SIMD setup on <= 16B edits).
+@inline
+@overflow(wrap)
+priv fn summarize_short(s: [u8]) -> Summary {
+    let n = s.len()
+    let u16: u32 = 0
+    let nl: u32 = 0
+    let i: u64 = 0
+    while (i < n) {
+        let c = s[i]
+        if (c < 0x80u8) {
+            u16 += 1
+            if (c == 0x0Au8) { nl += 1 }
+        } else if (!is_cont(c)) {
+            u16 += if (c >= 0xF0u8) { 2u32 } else { 1u32 }
+        }
+        i += 1
+    }
+    Summary { bytes: n.to_u32(), utf16: u16, lines: nl }
+}
+
+/// Fast single-leaf mutation helper when the edit fits strictly inside `b.leaves[lid]`.
+/// Preserves `marks_valid` when byte length and UTF-16 length are unchanged (or leaf becomes ASCII).
+/// When `maintain_marks` is true (UTF-16 API), incrementally updates marks from `off / 64 + 1` onwards.
+@inline
+@overflow(wrap)
+priv fn apply_single_leaf_edit(
+    mut b: TextBuffer,
+    lid: u64,
+    leaf_sum: Summary,
+    off: u32,
+    del: u32,
+    text: [u8],
+    ts: Summary,
+    use_finger: bool,
+    path: TreePath,
+    base: Summary,
+    leaf_id_u32: u32,
+    maintain_marks: bool,
+    cursor_u16: u16,
+) -> (Summary, bool) {
+    let cur_len = b.leaves[lid].len
+    let tlen = text.len()
+    let removed = if (del == 0) {
+        Summary.zero()
+    } else if (del == 1) {
+        let c = b.leaves[lid].data[off.to_u64()]
+        Summary { bytes: 1, utf16: 1, lines: if (c == 0x0Au8) { 1u32 } else { 0u32 } }
+    } else if (del <= 16) {
+        summarize_short(b.leaves[lid].data[off.to_u64()..(off + del).to_u64()])
+    } else if (leaf_sum.bytes == leaf_sum.utf16) {
+        let nl = count_newlines(b.leaves[lid].data[off.to_u64()..(off + del).to_u64()])
+        Summary { bytes: del, utf16: del, lines: nl }
+    } else {
+        summarize_bytes(b.leaves[lid].data[off.to_u64()..(off + del).to_u64()])
+    }
+    let tail = (cur_len - off - del).to_u64()
+    if (del.to_u64() != tlen) {
+        memmove_leaf(mut b.leaves[lid], off.to_u64() + tlen, (off + del).to_u64(), tail)
+    }
+    if (tlen > 0) {
+        copy_into_leaf(mut b.leaves[lid], off.to_u64(), text)
+    }
+    let new_len = (cur_len.to_u64() - del.to_u64() + tlen).to_u32()
+    b.leaves[lid].len = new_len
+    let d_bytes = ts.bytes - removed.bytes
+    let d_utf16 = ts.utf16 - removed.utf16
+    let d_lines = ts.lines - removed.lines
+    let new_sum = Summary {
+        bytes: leaf_sum.bytes + d_bytes
+        utf16: leaf_sum.utf16 + d_utf16
+        lines: leaf_sum.lines + d_lines
+    }
+    if (new_sum.bytes == new_sum.utf16 || new_len.to_u64() < 2 * MARK_STEP) {
+        b.leaves[lid].marks_valid = true
+    } else if (d_bytes != 0u32 || d_utf16 != 0u32) {
+        if (maintain_marks) {
+            let start_blk = if (b.leaves[lid].marks_valid) { off.to_u64() / MARK_STEP + 1 } else { 1 }
+            refresh_leaf_marks_from(mut b.leaves[lid], start_blk, new_sum)
+        } else {
+            b.leaves[lid].marks_valid = false
+        }
+    }
+    let end_b = (off + ts.bytes).to_u16()
+    let end_u = cursor_u16 + ts.utf16.to_u16()
+    if (use_finger) {
+        adjust_finger_delta(mut b, d_bytes, d_utf16, d_lines)
+        b.finger.last_byte = off.to_u16()
+        b.finger.last_utf16 = cursor_u16
+        b.finger.end_byte = end_b
+        b.finger.end_utf16 = end_u
+    } else {
+        adjust_path_delta(mut b, path, d_bytes, d_utf16, d_lines)
+        finger_set_cursor(mut b, leaf_id_u32, path, base, new_sum, off.to_u16(), cursor_u16, end_b, end_u)
+    }
+    let need_compact = new_len < b.chunk_max / 4 && b.leaf_count > 1
+    (new_sum, need_compact)
+}
+
+/// Replaces UTF-16 range `[start16, end16)` with `text` (strict surrogate check).
+/// Uses TreeFinger (0 descents) on hits and fuses lookup+edit into 1 descent on misses.
+@overflow(wrap)
+pub fn TextBuffer.replace_utf16(mut b: TextBuffer, start16: u32, end16: u32, text: [u8]) -> Option<Delta> fails { TextError } {
+    if (start16 > end16 || end16 > b.total.utf16) { fail .TextRange }
+    let tlen = text.len()
+    // Pure-ASCII fast path (zero UTF-16 scanning across tree or leaves).
+    if (b.total.bytes == b.total.utf16) {
+        let del = end16 - start16
+        if (del == 0 && tlen == 0) { return .None }
+        if (b.total.bytes.to_u64() - del.to_u64() + tlen > b.max_bytes.to_u64()) { fail .TextTooLarge }
+        if (b.height < RELINK_HEIGHT) {
+            // Try finger cache (0 descents).
+            if (b.finger.valid && start16 >= b.finger.base.bytes && end16 <= b.finger.base.bytes + b.finger.sum.bytes) {
+                let lid = b.finger.leaf_id.to_u64()
+                let off = start16 - b.finger.base.bytes
+                let cur_len = b.leaves[lid].len
+                if (off + del <= cur_len) {
+                    let new_len64 = cur_len.to_u64() - del.to_u64() + tlen
+                    if (new_len64 <= b.chunk_max.to_u64() && (new_len64 > 0 || b.leaf_count == 1)) {
+                        let .Some(ts) = fast_summarize_validated(text) else { fail .BadUtf8 }
+                        let fsum = b.finger.sum
+                        let fbase = b.finger.base
+                        let flid = b.finger.leaf_id
+                        let (_ns, need_compact) = apply_single_leaf_edit(mut b, lid, fsum, off, del, text, ts, true, TreePath.empty(), fbase, flid, false, off.to_u16())
+                        b.version += 1
+                        let d = Delta { version: b.version, start16: start16, old16: del, new16: ts.utf16, start8: start16, old8: del, new8: ts.bytes }
+                        if (need_compact) {
+                            b.finger.valid = false
+                            let pos = if (start16 + ts.bytes < b.total.bytes) { start16 + ts.bytes } else { b.total.bytes }
+                            compact_near(mut b, pos)
+                        }
+                        return .Some(d)
+                    }
+                }
+            }
+            // Single fused descent.
+            let path = TreePath.empty()
+            let rule = if (del > 0) { DescendRule.Right } else { DescendRule.Left }
+            let loc = tree_descend_path(b, .Bytes, start16, rule, mut path)
+            if (del == 0 && loc.k == b.leaves[loc.leaf_id.to_u64()].len && loc.k.to_u64() + tlen > b.chunk_max.to_u64() && start16 < b.total.bytes) {
+                loc = tree_descend_path(b, .Bytes, start16, .Right, mut path)
+            }
+            let lid = loc.leaf_id.to_u64()
+            let cur_len = b.leaves[lid].len
+            let off = loc.k
+            if (off + del <= cur_len) {
+                let new_len64 = cur_len.to_u64() - del.to_u64() + tlen
+                if (new_len64 <= b.chunk_max.to_u64() && (new_len64 > 0 || b.leaf_count == 1)) {
+                    let .Some(ts) = fast_summarize_validated(text) else { fail .BadUtf8 }
+                    let (_ns, need_compact) = apply_single_leaf_edit(mut b, lid, loc.sum, off, del, text, ts, false, path, loc.base, loc.leaf_id, false, off.to_u16())
+                    b.version += 1
+                    let d = Delta { version: b.version, start16: start16, old16: del, new16: ts.utf16, start8: start16, old8: del, new8: ts.bytes }
+                    if (need_compact) {
+                        b.finger.valid = false
+                        let pos = if (start16 + ts.bytes < b.total.bytes) { start16 + ts.bytes } else { b.total.bytes }
+                        compact_near(mut b, pos)
+                    }
+                    return .Some(d)
+                }
+            }
+        }
+        return replace_pos(mut b, Pos { byte: start16, utf16: start16 }, Pos { byte: end16, utf16: end16 }, text, .None)?
+    }
+
+    // Non-ASCII buffer: try TreeFinger first (0 tree descents).
+    let use_finger = false
+    let path = TreePath.empty()
+    let loc = TreeLoc { leaf_id: NO_NODE, sum: Summary.zero(), base: Summary.zero(), k: 0 }
+    if (b.finger.valid && start16 >= b.finger.base.utf16 && (start16 < b.finger.base.utf16 + b.finger.sum.utf16 || (start16 == b.finger.base.utf16 + b.finger.sum.utf16 && start16 == b.total.utf16))) {
+        use_finger = true
+        loc = TreeLoc {
+            leaf_id: b.finger.leaf_id
+            sum: b.finger.sum
+            base: b.finger.base
+            k: start16 - b.finger.base.utf16
+        }
+    } else {
+        loc = tree_descend_path(b, .Utf16, start16, .Right, mut path)
+    }
+    let lid = loc.leaf_id.to_u64()
+    let s_at = if (use_finger && loc.k == b.finger.last_utf16.to_u32()) {
+        UnitsAt { byte: b.finger.last_byte.to_u32(), units: loc.k }
+    } else if (use_finger && loc.k == b.finger.end_utf16.to_u32()) {
+        UnitsAt { byte: b.finger.end_byte.to_u32(), units: loc.k }
+    } else {
+        let .Some(res) = leaf_bytes_for_units(b, lid, loc.sum, loc.k, .Strict) else { fail .TextRange }
+        res
+    }
+    let s = Pos { byte: loc.base.bytes + s_at.byte, utf16: loc.base.utf16 + s_at.units }
+    // Fast single-leaf resolution when end16 sits inside the same leaf.
+    if (end16 <= loc.base.utf16 + loc.sum.utf16) {
+        let end_k = end16 - loc.base.utf16
+        let e_off = if (end16 == start16) {
+            s_at.byte
+        } else if (use_finger && end_k == b.finger.end_utf16.to_u32()) {
+            b.finger.end_byte.to_u32()
+        } else if (loc.sum.bytes == loc.sum.utf16) {
+            end_k
+        } else {
+            let len = b.leaves[lid].len.to_u64()
+            let .Some(rel) = bytes_for_units(b.leaves[lid].data[s_at.byte.to_u64()..len], end16 - start16, .Strict) else { fail .TextRange }
+            s_at.byte + rel.byte
+        }
+        let e = Pos { byte: loc.base.bytes + e_off, utf16: end16 }
+        let del = e.byte - s.byte
+        if (del == 0 && tlen == 0) {
+            if (!use_finger) { finger_set_cursor(mut b, loc.leaf_id, path, loc.base, loc.sum, s_at.byte.to_u16(), loc.k.to_u16(), e_off.to_u16(), end_k.to_u16()) }
+            return .None
+        }
+        if (b.total.bytes.to_u64() - del.to_u64() + tlen > b.max_bytes.to_u64()) { fail .TextTooLarge }
+        if (b.height < RELINK_HEIGHT) {
+            let cur_len = b.leaves[lid].len
+            let new_len64 = cur_len.to_u64() - del.to_u64() + tlen
+            if (new_len64 <= b.chunk_max.to_u64() && (new_len64 > 0 || b.leaf_count == 1)) {
+                let .Some(ts) = fast_summarize_validated(text) else { fail .BadUtf8 }
+                let (_ns, need_compact) = apply_single_leaf_edit(mut b, lid, loc.sum, s_at.byte, del, text, ts, use_finger, path, loc.base, loc.leaf_id, true, loc.k.to_u16())
+                b.version += 1
+                let d = Delta {
+                    version: b.version
+                    start16: s.utf16
+                    old16: e.utf16 - s.utf16
+                    new16: ts.utf16
+                    start8: s.byte
+                    old8: del
+                    new8: ts.bytes
+                }
+                if (need_compact) {
+                    b.finger.valid = false
+                    let pos = if (s.byte + ts.bytes < b.total.bytes) { s.byte + ts.bytes } else { b.total.bytes }
+                    compact_near(mut b, pos)
+                }
+                return .Some(d)
+            }
+        }
+        return replace_pos(mut b, s, e, text, .None)?
+    }
+    let e = b.pos_of_utf16(end16, .Strict)?
+    replace_pos(mut b, s, e, text, .None)?
+}
+
+/// Replaces byte range `[start8, end8)` with `text` (code-point boundary check).
+/// Uses TreeFinger (0 descents) on hits and fuses lookup+edit into 1 descent on misses.
+@overflow(wrap)
+pub fn TextBuffer.replace_bytes(mut b: TextBuffer, start8: u32, end8: u32, text: [u8]) -> Option<Delta> fails { TextError } {
+    if (start8 > end8 || end8 > b.total.bytes) { fail .TextRange }
+    let del = end8 - start8
+    let tlen = text.len()
+    if (b.total.bytes == b.total.utf16) {
+        if (del == 0 && tlen == 0) { return .None }
+        if (b.total.bytes.to_u64() - del.to_u64() + tlen > b.max_bytes.to_u64()) { fail .TextTooLarge }
+        if (b.height < RELINK_HEIGHT) {
+            if (b.finger.valid && start8 >= b.finger.base.bytes && end8 <= b.finger.base.bytes + b.finger.sum.bytes) {
+                let lid = b.finger.leaf_id.to_u64()
+                let off = start8 - b.finger.base.bytes
+                let cur_len = b.leaves[lid].len
+                if (off + del <= cur_len) {
+                    let new_len64 = cur_len.to_u64() - del.to_u64() + tlen
+                    if (new_len64 <= b.chunk_max.to_u64() && (new_len64 > 0 || b.leaf_count == 1)) {
+                        let .Some(ts) = fast_summarize_validated(text) else { fail .BadUtf8 }
+                        let fsum = b.finger.sum
+                        let fbase = b.finger.base
+                        let flid = b.finger.leaf_id
+                        let (_ns, need_compact) = apply_single_leaf_edit(mut b, lid, fsum, off, del, text, ts, true, TreePath.empty(), fbase, flid, false, off.to_u16())
+                        b.version += 1
+                        let d = Delta { version: b.version, start16: start8, old16: del, new16: ts.utf16, start8: start8, old8: del, new8: ts.bytes }
+                        if (need_compact) {
+                            b.finger.valid = false
+                            let pos = if (start8 + ts.bytes < b.total.bytes) { start8 + ts.bytes } else { b.total.bytes }
+                            compact_near(mut b, pos)
+                        }
+                        return .Some(d)
+                    }
+                }
+            }
+            let path = TreePath.empty()
+            let rule = if (del > 0) { DescendRule.Right } else { DescendRule.Left }
+            let loc = tree_descend_path(b, .Bytes, start8, rule, mut path)
+            if (del == 0 && loc.k == b.leaves[loc.leaf_id.to_u64()].len && loc.k.to_u64() + tlen > b.chunk_max.to_u64() && start8 < b.total.bytes) {
+                loc = tree_descend_path(b, .Bytes, start8, .Right, mut path)
+            }
+            let lid = loc.leaf_id.to_u64()
+            let cur_len = b.leaves[lid].len
+            let off = loc.k
+            if (off + del <= cur_len) {
+                let new_len64 = cur_len.to_u64() - del.to_u64() + tlen
+                if (new_len64 <= b.chunk_max.to_u64() && (new_len64 > 0 || b.leaf_count == 1)) {
+                    let .Some(ts) = fast_summarize_validated(text) else { fail .BadUtf8 }
+                    let (_ns, need_compact) = apply_single_leaf_edit(mut b, lid, loc.sum, off, del, text, ts, false, path, loc.base, loc.leaf_id, false, off.to_u16())
+                    b.version += 1
+                    let d = Delta { version: b.version, start16: start8, old16: del, new16: ts.utf16, start8: start8, old8: del, new8: ts.bytes }
+                    if (need_compact) {
+                        b.finger.valid = false
+                        let pos = if (start8 + ts.bytes < b.total.bytes) { start8 + ts.bytes } else { b.total.bytes }
+                        compact_near(mut b, pos)
+                    }
+                    return .Some(d)
+                }
+            }
+        }
+        return replace_pos(mut b, Pos { byte: start8, utf16: start8 }, Pos { byte: end8, utf16: end8 }, text, .None)?
+    }
+
+    // Non-ASCII buffer: try TreeFinger or single fused descent.
+    let use_finger = false
+    let path = TreePath.empty()
+    let loc = TreeLoc { leaf_id: NO_NODE, sum: Summary.zero(), base: Summary.zero(), k: 0 }
+    if (b.finger.valid && start8 >= b.finger.base.bytes && (start8 < b.finger.base.bytes + b.finger.sum.bytes || (start8 == b.finger.base.bytes + b.finger.sum.bytes && start8 == b.total.bytes))) {
+        use_finger = true
+        loc = TreeLoc { leaf_id: b.finger.leaf_id, sum: b.finger.sum, base: b.finger.base, k: start8 - b.finger.base.bytes }
+    } else {
+        loc = tree_descend_path(b, .Bytes, start8, .Right, mut path)
+    }
+    let lid = loc.leaf_id.to_u64()
+    let len = b.leaves[lid].len.to_u64()
+    let sk = loc.k.to_u64()
+    if (sk < len && is_cont(b.leaves[lid].data[sk])) { fail .TextRange }
+    if (end8 <= loc.base.bytes + loc.sum.bytes) {
+        let ek = (end8 - loc.base.bytes).to_u64()
+        if (ek < len && is_cont(b.leaves[lid].data[ek])) { fail .TextRange }
+        let s16 = loc.base.utf16 + leaf_utf16_at_byte(b, lid, loc.sum, sk)
+        let e16 = if (ek == sk) {
+            s16
+        } else if (loc.sum.bytes == loc.sum.utf16) {
+            loc.base.utf16 + ek.to_u32()
+        } else {
+            s16 + utf16_units(b.leaves[lid].data[sk..ek])
+        }
+        let s = Pos { byte: start8, utf16: s16 }
+        let e = Pos { byte: end8, utf16: e16 }
+        if (del == 0 && tlen == 0) {
+            if (!use_finger) { finger_set(mut b, loc.leaf_id, path, loc.base, loc.sum) }
+            return .None
+        }
+        if (b.total.bytes.to_u64() - del.to_u64() + tlen > b.max_bytes.to_u64()) { fail .TextTooLarge }
+        if (b.height < RELINK_HEIGHT) {
+            let cur_len = b.leaves[lid].len
+            let new_len64 = cur_len.to_u64() - del.to_u64() + tlen
+            if (new_len64 <= b.chunk_max.to_u64() && (new_len64 > 0 || b.leaf_count == 1)) {
+                let .Some(ts) = fast_summarize_validated(text) else { fail .BadUtf8 }
+                let (_ns, need_compact) = apply_single_leaf_edit(mut b, lid, loc.sum, loc.k, del, text, ts, use_finger, path, loc.base, loc.leaf_id, false, (s16 - loc.base.utf16).to_u16())
+                b.version += 1
+                let d = Delta {
+                    version: b.version
+                    start16: s16
+                    old16: e16 - s16
+                    new16: ts.utf16
+                    start8: start8
+                    old8: del
+                    new8: ts.bytes
+                }
+                if (need_compact) {
+                    b.finger.valid = false
+                    let pos = if (start8 + ts.bytes < b.total.bytes) { start8 + ts.bytes } else { b.total.bytes }
+                    compact_near(mut b, pos)
+                }
+                return .Some(d)
+            }
+        }
+        return replace_pos(mut b, s, e, text, .None)?
+    }
+    let s = Pos { byte: start8, utf16: loc.base.utf16 + leaf_utf16_at_byte(b, lid, loc.sum, sk) }
+    let e = b.pos_of_byte(end8)?
+    replace_pos(mut b, s, e, text, .None)?
+}
+
+/// Replaces byte range `[start8, end8)` with pre-validated `ValidSpan` without re-scanning UTF-8.
+pub fn TextBuffer.replace_bytes_valid(mut b: TextBuffer, start8: u32, end8: u32, text: ValidSpan) -> Option<Delta> fails { TextError } {
+    if (start8 > end8) { fail .TextRange }
+    let s = b.pos_of_byte(start8)?
+    let e = b.pos_of_byte(end8)?
+    replace_pos(mut b, s, e, text.bytes, .Some(text.counts))?
+}
+
+/// Replaces the entire text.
+pub fn TextBuffer.replace_all(mut b: TextBuffer, text: [u8]) -> Option<Delta> fails { TextError } {
+    let s = Pos { byte: 0, utf16: 0 }
+    let e = Pos { byte: b.total.bytes, utf16: b.total.utf16 }
+    replace_pos(mut b, s, e, text, .None)?
+}
+
+priv fn replace_pos(mut b: TextBuffer, s: Pos, e: Pos, text: [u8], counts: Option<Counts>) -> Option<Delta> fails { TextError } {
+    let del = e.byte - s.byte
+    if (del == 0 && text.len() == 0) { return .None }
+    if (b.total.bytes.to_u64() - del.to_u64() + text.len() > b.max_bytes.to_u64()) {
+        fail .TextTooLarge
+    }
+    if (VERIFY_SPANS) {
+        if counts is .Some(c) {
+            assert (ValidSpan { bytes: text, counts: c }).holds()
+        }
+    }
+    if (b.height >= RELINK_HEIGHT) {
+        b.relink()
+    }
+    let compact = false
+    let ts = Summary.zero()
+    if ((s.byte == 0 && e.byte == b.total.bytes && del > 0) || (b.total.bytes == 0 && text.len() > b.chunk_max.to_u64())) {
+        ts = rebuild_tree(mut b, text, counts)?
+    } else {
+        ts = match counts {
+            .Some(c) => Summary { bytes: text.len().to_u32(), utf16: c.utf16, lines: c.lines }
+            .None => {
+                let .Some(sum) = summarize_validated(text) else { fail .BadUtf8 }
+                sum
+            }
+        }
+        let fast = replace_in_leaf(mut b, s.byte, del, text, ts)
+        if (fast == 1u8) {
+            compact = true
+        } else if (fast == 2u8) {
+            replace_general(mut b, s.byte, del, text, ts)
+            compact = true
+        }
+    }
+    b.version += 1
+    let d = Delta {
+        version: b.version
+        start16: s.utf16
+        old16: e.utf16 - s.utf16
+        new16: ts.utf16
+        start8: s.byte
+        old8: del
+        new8: ts.bytes
+    }
+    if (compact) {
+        b.finger.valid = false
+        let pos = if (s.byte + ts.bytes < b.total.bytes) { s.byte + ts.bytes } else { b.total.bytes }
+        compact_near(mut b, pos)
+    }
+    .Some(d)
+}
+
+// Returns 0 = applied, 1 = applied but small, 2 = needs general path.
+@overflow(wrap)
+priv fn replace_in_leaf(mut b: TextBuffer, start: u32, del: u32, text: [u8], ts: Summary) -> u8 {
+    let path = TreePath.empty()
+    let rule = if (del > 0) { DescendRule.Right } else { DescendRule.Left }
+    let loc = tree_descend_path(b, .Bytes, start, rule, mut path)
+    if (del == 0 && loc.k == b.leaves[loc.leaf_id.to_u64()].len && loc.k.to_u64() + text.len() > b.chunk_max.to_u64() && start < b.total.bytes) {
+        loc = tree_descend_path(b, .Bytes, start, .Right, mut path)
+    }
+    let lid = loc.leaf_id.to_u64()
+    let cur_len = b.leaves[lid].len
+    let off = loc.k
+    if (off + del > cur_len) { return 2u8 }
+    let new_len64 = cur_len.to_u64() - del.to_u64() + text.len()
+    if (new_len64 > b.chunk_max.to_u64() || (new_len64 == 0 && b.leaf_count > 1)) {
+        return 2u8
+    }
+    let cur_u16 = if (off == 0) { 0u16 } else { leaf_utf16_at_byte(b, lid, loc.sum, off.to_u64()).to_u16() }
+    let (_ns, need_compact) = apply_single_leaf_edit(mut b, lid, loc.sum, off, del, text, ts, false, path, loc.base, loc.leaf_id, false, cur_u16)
+    if (need_compact) { 1u8 } else { 0u8 }
+}
+
+@overflow(wrap)
+priv fn replace_general(mut b: TextBuffer, start: u32, del: u32, text: [u8], ts: Summary) {
+    b.finger.valid = false
+    if (text.len() > 0) {
+        let path = TreePath.empty()
+        let loc = tree_descend_path(b, .Bytes, start, .Left, mut path)
+        let lid = loc.leaf_id.to_u64()
+        let a = loc.k
+        let tl = text.len().to_u32()
+        let n = b.leaves[lid].len + tl
+        if (n <= b.chunk_max) {
+            let tail = (b.leaves[lid].len - a).to_u64()
+            memmove_leaf(mut b.leaves[lid], a.to_u64() + text.len(), a.to_u64(), tail)
+            copy_into_leaf(mut b.leaves[lid], a.to_u64(), text)
+            b.leaves[lid].len = n
+            let new_sum = Summary.add(loc.sum, ts)
+            b.leaves[lid].marks_valid = new_sum.bytes == new_sum.utf16 || n.to_u64() < 2 * MARK_STEP
+            adjust_path(mut b, path, ts, Summary.zero())
+        } else {
+            let load = (b.chunk_max * 3) / 4
+            let k = (n + load - 1) / load
+            let src_copy = b.leaves[lid]
+            let b1 = cut_at(src_copy, a, text, n, k, 1)
+            let extra_ids: Vec<u32> = Vec.with_capacity(k.to_u64())
+            let extra_sums: Vec<Summary> = Vec.with_capacity(k.to_u64())
+            let i: u32 = 1
+            while (i < k) {
+                let from = cut_at(src_copy, a, text, n, k, i)
+                let to = if (i + 1 == k) { n } else { cut_at(src_copy, a, text, n, k, i + 1) }
+                let nl = Leaf.empty()
+                let nlen = (to - from).to_u64()
+                copy_virtual(src_copy, a, text, from.to_u64(), mut nl, nlen)
+                nl.len = nlen.to_u32()
+                let nsum = summarize_bytes(nl.data[0..nlen])
+                refresh_leaf_marks(mut nl, nsum)
+                extra_ids.push(alloc_leaf_value(mut b, nl))
+                extra_sums.push(nsum)
+                i += 1
+            }
+            if (b1 > a) {
+                if (b1 <= a + tl) {
+                    copy_into_leaf(mut b.leaves[lid], a.to_u64(), text[0..(b1 - a).to_u64()])
+                } else {
+                    let q = (b1 - a - tl).to_u64()
+                    memmove_leaf(mut b.leaves[lid], a.to_u64() + text.len(), a.to_u64(), q)
+                    copy_into_leaf(mut b.leaves[lid], a.to_u64(), text)
+                }
+            }
+            b.leaves[lid].len = b1
+            let first_sum = summarize_bytes(b.leaves[lid].data[0..b1.to_u64()])
+            refresh_leaf_marks(mut b.leaves[lid], first_sum)
+            adjust_path(mut b, path, first_sum, loc.sum)
+            let pos = loc.base.bytes + b1
+            let ei: u64 = 0
+            while (ei < extra_ids.len()) {
+                let eid = extra_ids[ei]
+                let esum = extra_sums[ei]
+                insert_leaf_after(mut b, pos, eid, esum)
+                pos += esum.bytes
+                ei += 1
+            }
+        }
+    }
+    if (del > 0) {
+        let hi = start + text.len().to_u32()
+        let _ = delete_range(mut b, hi, hi + del)
+    }
+}
+
+// ---------------------------------------------------------------- Prepared change batches
+
+const LEAF_BYTES_EST: u64 = 1068
+const INNER_BYTES_EST: u64 = 260
+const RUN_BYTES_EST: u64 = 128
+const STAGED_META_BYTES: u64 = 20
+
+@repr(u8) @derive(Copy, Eq, Show)
+pub enum PreparedKind {
+    Noop
+    Graft
+    Fallback
+}
+
+@derive(Copy)
+priv struct RetainedChange {
+    start16: u32
+    end16: u32
+    start8: u32
+    end8: u32
+    sum: Summary
+    text_off: u64
+    text_len: u64
+}
+
+@derive(Copy, Eq, Default)
+pub struct StagedMeta {
+    pub leaf_idx: u32
+    pub sum: Summary
+    pub off8: u32
+    pub off16: u32
+}
+
+@derive(Copy, Eq, Default)
+pub struct BatchRun {
+    pub change_start: u32
+    pub change_end: u32
+    pub first_leaf: u32
+    pub last_leaf: u32
+    pub first_base: Summary
+    pub last_base: Summary
+    pub last_sum: Summary
+    pub old_sum: Summary
+    pub anchor: u32
+    pub staged_start: u32
+    pub staged_len: u32
+    pub staged_sum: Summary
+    pub empty_root: bool
+    pub first_ordinal: u32
+    pub last_ordinal: u32
+    pub delta_before8: i64
+    pub delta_before16: i64
+    pub delta_after8: i64
+    pub delta_after16: i64
+    pub cand_start8: u32
+    pub cand_start16: u32
+}
+
+/// Validated multi-change edit plan; owns staged leaves until `commit_changes` or `dispose`.
+pub struct PreparedChanges {
+    pub before_version: u64
+    pub after_version: u64
+    pub info_data: PreparedInfo
+    pub geometry_data: Vec<ChangeGeometry>
+    pub active: bool
+    pub kind: PreparedKind
+    pub runs: Vec<BatchRun>
+    pub staged_leaves: Vec<Leaf>
+    pub staged_meta: Vec<StagedMeta>
+    pub charged: u64
+}
+
+pub fn PreparedChanges.info(p: PreparedChanges) -> PreparedInfo {
+    p.info_data
+}
+
+pub fn PreparedChanges.geometry(p: PreparedChanges) -> [ChangeGeometry] from { p } {
+    p.geometry_data.view_of()
+}
+
+pub fn PreparedChanges.dispose(mut p: PreparedChanges, mut budget: PreparationBudget) {
+    if (!p.active) { return }
+    budget.release(p.charged)
+    p.charged = 0
+    p.active = false
+    p.staged_leaves.clear()
+    p.staged_meta.clear()
+    p.runs.clear()
+    p.geometry_data.clear()
+}
+
+priv fn batch_range_summary(b: TextBuffer, from: u32, to: u32) -> Summary fails { TextError } {
+    if (from == to) { return Summary.zero() }
+    let a = b.pos_of_byte(from)?
+    let z = b.pos_of_byte(to)?
+    Summary { bytes: to - from, utf16: z.utf16 - a.utf16, lines: b.line_of_byte(to) - b.line_of_byte(from) }
+}
+
+priv fn retained_sum(b: TextBuffer, retained: [RetainedChange], run: BatchRun) -> Summary fails { TextError } {
+    let first = retained[run.change_start.to_u64()]
+    let last = retained[(run.change_end - 1).to_u64()]
+    let s = batch_range_summary(b, run.first_base.bytes, first.start8)?
+    let i = run.change_start
+    while (i < run.change_end) {
+        let c = retained[i.to_u64()]
+        s = Summary.add(s, c.sum)
+        if (i + 1 < run.change_end) {
+            let nxt = retained[(i + 1).to_u64()]
+            s = Summary.add(s, batch_range_summary(b, c.end8, nxt.start8)?)
+        }
+        i += 1
+    }
+    s = Summary.add(s, batch_range_summary(b, last.end8, run.last_base.bytes + run.last_sum.bytes)?)
+    s
+}
+
+priv fn append_staged_bytes(
+    bytes: [u8]
+    chunk_max: u64
+    mut cur: Leaf
+    mut cur_len: u64
+    mut has_cur: bool
+    mut leaves: Vec<Leaf>
+    mut meta: Vec<StagedMeta>
+    mut off8: u32
+    mut off16: u32
+    mut budget: PreparationBudget
+    mut charged: u64
+) fails { TextError } {
+    let at: u64 = 0
+    while (at < bytes.len()) {
+        if (!has_cur) {
+            budget.reserve(LEAF_BYTES_EST + STAGED_META_BYTES)?
+            charged += LEAF_BYTES_EST + STAGED_META_BYTES
+            cur = Leaf.empty()
+            cur_len = 0
+            has_cur = true
+        }
+        let avail = chunk_max - cur_len
+        let rem = bytes.len() - at
+        let take = if (rem < avail) { rem } else { avail }
+        if (take < rem) {
+            let cut = take
+            while (cut > 0 && is_cont(bytes[at + cut])) {
+                cut -= 1
+            }
+            take = cut
+        }
+        if (take == 0) {
+            cur.len = cur_len.to_u32()
+            let sum = summarize_bytes(cur.data[0..cur_len])
+            refresh_leaf_marks(mut cur, sum)
+            let idx = leaves.len().to_u32()
+            leaves.push(cur)
+            meta.push(StagedMeta { leaf_idx: idx, sum: sum, off8: off8, off16: off16 })
+            off8 += sum.bytes
+            off16 += sum.utf16
+            has_cur = false
+            cur_len = 0
+            continue
+        }
+        copy_into_leaf(mut cur, cur_len, bytes[at..(at + take)])
+        cur_len += take
+        at += take
+        if (cur_len == chunk_max) {
+            cur.len = cur_len.to_u32()
+            let sum = summarize_bytes(cur.data[0..cur_len])
+            refresh_leaf_marks(mut cur, sum)
+            let idx = leaves.len().to_u32()
+            leaves.push(cur)
+            meta.push(StagedMeta { leaf_idx: idx, sum: sum, off8: off8, off16: off16 })
+            off8 += sum.bytes
+            off16 += sum.utf16
+            has_cur = false
+            cur_len = 0
+        }
+    }
+}
+
+priv fn append_staged_range(
+    b: TextBuffer
+    from: u32
+    to: u32
+    chunk_max: u64
+    mut cur: Leaf
+    mut cur_len: u64
+    mut has_cur: bool
+    mut leaves: Vec<Leaf>
+    mut meta: Vec<StagedMeta>
+    mut off8: u32
+    mut off16: u32
+    mut budget: PreparationBudget
+    mut charged: u64
+) fails { TextError } {
+    let at = from
+    while (at < to) {
+        let c = b.chunk_at(at)
+        let rem = (to - at).to_u64()
+        let take = if (c.len() < rem) { c.len() } else { rem }
+        append_staged_bytes(c[0..take], chunk_max, mut cur, mut cur_len, mut has_cur, mut leaves, mut meta, mut off8, mut off16, mut budget, mut charged)?
+        at += take.to_u32()
+    }
+}
+
+priv fn leaf_span_of(b: TextBuffer, c: RetainedChange) -> (TreeLoc, TreeLoc) {
+    if (c.start8 == c.end8) {
+        let loc = tree_descend(b, .Bytes, c.start8, .Left)
+        return (loc, loc)
+    }
+    let f = tree_descend(b, .Bytes, c.start8, .Right)
+    let l = tree_descend(b, .Bytes, c.end8, .Left)
+    (f, l)
+}
+
+/// Validates and stages a batch of sorted non-overlapping changes against `b` without mutating `b`.
+pub fn TextBuffer.prepare_changes(
+    b: TextBuffer
+    expected_version: u64
+    base_length16: u32
+    changes: [TextChange]
+    limits: PrepareLimits
+    mut budget: PreparationBudget
+) -> PreparedChanges fails { TextError } {
+    if (expected_version != b.version) { fail .StaleVersion }
+    if (base_length16 != b.total.utf16) { fail .InvalidPrepared }
+    if (changes.len() > limits.max_changes.to_u64() || changes.len() > std.u32.MAX.to_u64()) {
+        fail .InvalidPrepared
+    }
+    let retained: Vec<RetainedChange> = []
+    let text_pool: Vec<u8> = []
+    let insert_bytes: u64 = 0
+    let prev_end16: u32 = 0
+    let new_bytes = b.total.bytes.to_u64()
+    let new_utf16 = b.total.utf16.to_u64()
+    let new_lines = b.total.lines.to_i64()
+    let ci: u64 = 0
+    while (ci < changes.len()) {
+        let c = changes[ci]
+        if (c.start16 > c.end16 || c.end16 > base_length16) { fail .TextRange }
+        if (ci != 0 && c.start16 < prev_end16) { fail .TextRange }
+        prev_end16 = c.end16
+        if (c.text.len() > std.u32.MAX.to_u64()) { fail .TextTooLarge }
+        insert_bytes += c.text.len()
+        if (insert_bytes > limits.max_insert_bytes.to_u64()) { fail .TextTooLarge }
+        let s = b.pos_of_utf16(c.start16, .Strict)?
+        let e = b.pos_of_utf16(c.end16, .Strict)?
+        let .Some(sum) = summarize_validated(c.text) else { fail .BadUtf8 }
+        if (!(c.start16 == c.end16 && c.text.len() == 0)) {
+            new_bytes = new_bytes - (e.byte - s.byte).to_u64() + sum.bytes.to_u64()
+            new_utf16 = new_utf16 - (e.utf16 - s.utf16).to_u64() + sum.utf16.to_u64()
+            new_lines = new_lines - b.line_of_byte(e.byte).to_i64() + b.line_of_byte(s.byte).to_i64() + sum.lines.to_i64()
+            let off = text_pool.len()
+            text_pool.push_bytes(c.text)
+            retained.push(RetainedChange {
+                start16: c.start16
+                end16: c.end16
+                start8: s.byte
+                end8: e.byte
+                sum: sum
+                text_off: off
+                text_len: c.text.len()
+            })
+        }
+        ci += 1
+    }
+    if (new_bytes > b.max_bytes.to_u64() || new_bytes > std.u32.MAX.to_u64() || new_utf16 > std.u32.MAX.to_u64() || new_lines < 0 || new_lines > std.u32.MAX.to_i64()) {
+        fail .TextTooLarge
+    }
+    let retained_count = retained.len().to_u32()
+    if (retained_count == 0) {
+        return PreparedChanges {
+            before_version: b.version
+            after_version: b.version
+            info_data: PreparedInfo {
+                before_version: b.version
+                after_version: b.version
+                before: b.total
+                after: b.total
+                supplied_count: changes.len().to_u32()
+                retained_count: 0
+                changed: false
+            }
+            geometry_data: []
+            active: true
+            kind: .Noop
+            runs: []
+            staged_leaves: []
+            staged_meta: []
+            charged: 0
+        }
+    }
+    if (b.version == std.u64.MAX) { fail .VersionExhausted }
+    let after_version = b.version + 1
+    let charged: u64 = 0
+    let geom_cost = retained_count.to_u64() * 24
+    budget.reserve(geom_cost)?
+    charged += geom_cost
+    let geom: Vec<ChangeGeometry> = Vec.with_capacity(retained_count.to_u64())
+    for r in retained {
+        geom.push(ChangeGeometry {
+            start16: r.start16
+            old16: r.end16 - r.start16
+            new16: r.sum.utf16
+            start8: r.start8
+            old8: r.end8 - r.start8
+            new8: r.sum.bytes
+        })
+    }
+
+    // Group retained changes sharing a leaf into runs.
+    let runs: Vec<BatchRun> = []
+    let ri: u64 = 0
+    while (ri < retained.len()) {
+        let span0 = leaf_span_of(b, retained[ri])
+        let first_loc = span0.0
+        let last_loc = span0.1
+        let run = BatchRun {
+            change_start: ri.to_u32()
+            change_end: (ri + 1).to_u32()
+            first_leaf: first_loc.leaf_id
+            last_leaf: last_loc.leaf_id
+            first_base: first_loc.base
+            last_base: last_loc.base
+            last_sum: last_loc.sum
+            old_sum: Summary.zero()
+            anchor: first_loc.leaf_id
+            staged_start: 0
+            staged_len: 0
+            staged_sum: Summary.zero()
+            empty_root: false
+            first_ordinal: 0
+            last_ordinal: 0
+            delta_before8: 0
+            delta_before16: 0
+            delta_after8: 0
+            delta_after16: 0
+            cand_start8: 0
+            cand_start16: 0
+        }
+        ri += 1
+        while (ri < retained.len()) {
+            let nxt_span = leaf_span_of(b, retained[ri])
+            if (nxt_span.0.leaf_id != run.last_leaf) { break }
+            run.change_end = (ri + 1).to_u32()
+            run.last_leaf = nxt_span.1.leaf_id
+            run.last_base = nxt_span.1.base
+            run.last_sum = nxt_span.1.sum
+            ri += 1
+        }
+        run.old_sum = Summary.sub(Summary.add(run.last_base, run.last_sum), run.first_base)
+        match (try budget.reserve(RUN_BYTES_EST)) {
+            .Ok(_) => ()
+            .Err(e) => {
+                budget.release(charged)
+                fail e
+            }
+        }
+        charged += RUN_BYTES_EST
+        runs.push(run)
+    }
+
+    // Resolve runs whose retained bytes would be empty (absorb a neighbour leaf or mark empty_root).
+    let r_idx: u64 = 0
+    while (r_idx < runs.len()) {
+        let merged_prev = false
+        while (true) {
+            let cur_run = runs[r_idx]
+            let ret = match (try retained_sum(b, retained.view_of(), cur_run)) {
+                .Ok(v) => v
+                .Err(e) => {
+                    budget.release(charged)
+                    fail e
+                }
+            }
+            if (ret.bytes != 0 || ret.utf16 != 0) { break }
+            let run_end = cur_run.last_base.bytes + cur_run.last_sum.bytes
+            let nxt = tree_descend(b, .Bytes, run_end, .Right)
+            if (nxt.leaf_id != cur_run.last_leaf) {
+                if (r_idx + 1 < runs.len() && runs[r_idx + 1].first_leaf == nxt.leaf_id) {
+                    let nr = runs[r_idx + 1]
+                    runs[r_idx].change_end = nr.change_end
+                    runs[r_idx].last_leaf = nr.last_leaf
+                    runs[r_idx].last_base = nr.last_base
+                    runs[r_idx].last_sum = nr.last_sum
+                    runs[r_idx].old_sum = Summary.sub(Summary.add(nr.last_base, nr.last_sum), cur_run.first_base)
+                    let _ = try runs.remove(r_idx + 1)
+                    continue
+                }
+                runs[r_idx].last_leaf = nxt.leaf_id
+                runs[r_idx].last_base = nxt.base
+                runs[r_idx].last_sum = nxt.sum
+                runs[r_idx].old_sum = Summary.sub(Summary.add(nxt.base, nxt.sum), cur_run.first_base)
+                continue
+            }
+            let prv = tree_descend(b, .Bytes, cur_run.first_base.bytes, .Left)
+            if (prv.leaf_id != cur_run.first_leaf) {
+                if (r_idx > 0 && runs[r_idx - 1].last_leaf == prv.leaf_id) {
+                    let cr = runs[r_idx]
+                    runs[r_idx - 1].change_end = cr.change_end
+                    runs[r_idx - 1].last_leaf = cr.last_leaf
+                    runs[r_idx - 1].last_base = cr.last_base
+                    runs[r_idx - 1].last_sum = cr.last_sum
+                    runs[r_idx - 1].old_sum = Summary.sub(Summary.add(cr.last_base, cr.last_sum), runs[r_idx - 1].first_base)
+                    let _ = try runs.remove(r_idx)
+                    r_idx -= 1
+                    merged_prev = true
+                    break
+                }
+                runs[r_idx].first_leaf = prv.leaf_id
+                runs[r_idx].first_base = prv.base
+                runs[r_idx].anchor = prv.leaf_id
+                runs[r_idx].old_sum = Summary.sub(Summary.add(cur_run.last_base, cur_run.last_sum), prv.base)
+                continue
+            }
+            if (runs.len() > 1) {
+                if (r_idx + 1 < runs.len()) {
+                    let nr = runs[r_idx + 1]
+                    runs[r_idx].change_end = nr.change_end
+                    runs[r_idx].last_leaf = nr.last_leaf
+                    runs[r_idx].last_base = nr.last_base
+                    runs[r_idx].last_sum = nr.last_sum
+                    runs[r_idx].old_sum = Summary.sub(Summary.add(nr.last_base, nr.last_sum), cur_run.first_base)
+                    let _ = try runs.remove(r_idx + 1)
+                    continue
+                }
+                let cr = runs[r_idx]
+                runs[r_idx - 1].change_end = cr.change_end
+                runs[r_idx - 1].last_leaf = cr.last_leaf
+                runs[r_idx - 1].last_base = cr.last_base
+                runs[r_idx - 1].last_sum = cr.last_sum
+                runs[r_idx - 1].old_sum = Summary.sub(Summary.add(cr.last_base, cr.last_sum), runs[r_idx - 1].first_base)
+                let _ = try runs.remove(r_idx)
+                r_idx -= 1
+                merged_prev = true
+                break
+            }
+            runs[r_idx].empty_root = true
+            break
+        }
+        if (merged_prev) { continue }
+        r_idx += 1
+    }
+
+    // Stage leaves for every run.
+    let staged_leaves: Vec<Leaf> = []
+    let staged_meta: Vec<StagedMeta> = []
+    let pool_view = text_pool.view_of()
+    let run_i: u64 = 0
+    while (run_i < runs.len()) {
+        let start_idx = staged_meta.len().to_u32()
+        let run = runs[run_i]
+        if (run.empty_root) {
+            match (try budget.reserve(LEAF_BYTES_EST + STAGED_META_BYTES)) {
+                .Ok(_) => ()
+                .Err(e) => {
+                    budget.release(charged)
+                    fail e
+                }
+            }
+            charged += LEAF_BYTES_EST + STAGED_META_BYTES
+            let lidx = staged_leaves.len().to_u32()
+            staged_leaves.push(Leaf.empty())
+            staged_meta.push(StagedMeta { leaf_idx: lidx, sum: Summary.zero(), off8: 0, off16: 0 })
+            runs[run_i].staged_start = start_idx
+            runs[run_i].staged_len = 1
+            runs[run_i].staged_sum = Summary.zero()
+            run_i += 1
+            continue
+        }
+        let cur = Leaf.empty()
+        let cur_len: u64 = 0
+        let has_cur = false
+        let off8: u32 = 0
+        let off16: u32 = 0
+        let first_c = retained[run.change_start.to_u64()]
+        let last_c = retained[(run.change_end - 1).to_u64()]
+        match (try append_staged_range(b, run.first_base.bytes, first_c.start8, b.chunk_max.to_u64(), mut cur, mut cur_len, mut has_cur, mut staged_leaves, mut staged_meta, mut off8, mut off16, mut budget, mut charged)) {
+            .Ok(_) => ()
+            .Err(e) => {
+                budget.release(charged)
+                fail e
+            }
+        }
+        let k = run.change_start
+        while (k < run.change_end) {
+            let ch = retained[k.to_u64()]
+            match (try append_staged_bytes(pool_view[ch.text_off..(ch.text_off + ch.text_len)], b.chunk_max.to_u64(), mut cur, mut cur_len, mut has_cur, mut staged_leaves, mut staged_meta, mut off8, mut off16, mut budget, mut charged)) {
+                .Ok(_) => ()
+                .Err(e) => {
+                    budget.release(charged)
+                    fail e
+                }
+            }
+            if (k + 1 < run.change_end) {
+                let nxt = retained[(k + 1).to_u64()]
+                match (try append_staged_range(b, ch.end8, nxt.start8, b.chunk_max.to_u64(), mut cur, mut cur_len, mut has_cur, mut staged_leaves, mut staged_meta, mut off8, mut off16, mut budget, mut charged)) {
+                    .Ok(_) => ()
+                    .Err(e) => {
+                        budget.release(charged)
+                        fail e
+                    }
+                }
+            }
+            k += 1
+        }
+        match (try append_staged_range(b, last_c.end8, run.last_base.bytes + run.last_sum.bytes, b.chunk_max.to_u64(), mut cur, mut cur_len, mut has_cur, mut staged_leaves, mut staged_meta, mut off8, mut off16, mut budget, mut charged)) {
+            .Ok(_) => ()
+            .Err(e) => {
+                budget.release(charged)
+                fail e
+            }
+        }
+        if (has_cur && cur_len > 0) {
+            cur.len = cur_len.to_u32()
+            let sum = summarize_bytes(cur.data[0..cur_len])
+            refresh_leaf_marks(mut cur, sum)
+            let lidx = staged_leaves.len().to_u32()
+            staged_leaves.push(cur)
+            staged_meta.push(StagedMeta { leaf_idx: lidx, sum: sum, off8: off8, off16: off16 })
+        }
+        let slen = staged_meta.len().to_u32() - start_idx
+        if (slen == 0) {
+            budget.release(charged)
+            fail .InvalidPrepared
+        }
+        let ssum = Summary.zero()
+        let mi: u32 = 0
+        while (mi < slen) {
+            ssum = Summary.add(ssum, staged_meta[(start_idx + mi).to_u64()].sum)
+            mi += 1
+        }
+        runs[run_i].staged_start = start_idx
+        runs[run_i].staged_len = slen
+        runs[run_i].staged_sum = ssum
+        run_i += 1
+    }
+
+    // Compute candidate deltas.
+    let d8: i64 = 0
+    let d16: i64 = 0
+    let extra_leaves: u64 = 0
+    let staged_bytes_total: u64 = 0
+    for r in mut runs {
+        r.delta_before8 = d8
+        r.delta_before16 = d16
+        let c8 = r.first_base.bytes.to_i64() + d8
+        let c16 = r.first_base.utf16.to_i64() + d16
+        if (c8 < 0 || c8 > std.u32.MAX.to_i64() || c16 < 0 || c16 > std.u32.MAX.to_i64()) {
+            budget.release(charged)
+            fail .InvalidPrepared
+        }
+        r.cand_start8 = c8.to_u32()
+        r.cand_start16 = c16.to_u32()
+        d8 += r.staged_sum.bytes.to_i64() - r.old_sum.bytes.to_i64()
+        d16 += r.staged_sum.utf16.to_i64() - r.old_sum.utf16.to_i64()
+        r.delta_after8 = d8
+        r.delta_after16 = d16
+        extra_leaves += (r.staged_len - 1).to_u64()
+        staged_bytes_total += r.staged_sum.bytes.to_u64()
+    }
+
+    // Record leaf ordinals for fallback commits.
+    let old_ids: Vec<u32> = Vec.with_capacity(b.leaf_count.to_u64())
+    let old_sums: Vec<Summary> = Vec.with_capacity(b.leaf_count.to_u64())
+    collect_leaves(b, mut old_ids, mut old_sums)
+    let oi: u64 = 0
+    let ord_ri: u64 = 0
+    while (oi < old_ids.len() && ord_ri < runs.len()) {
+        let lid = old_ids[oi]
+        if (lid == runs[ord_ri].anchor) {
+            runs[ord_ri].first_ordinal = oi.to_u32()
+        }
+        if (lid == runs[ord_ri].last_leaf) {
+            runs[ord_ri].last_ordinal = oi.to_u32()
+            ord_ri += 1
+        }
+        oi += 1
+    }
+
+    let fits = (b.height.to_u64() + extra_leaves <= MAX_HEIGHT)
+        && (b.total.bytes.to_u64() + staged_bytes_total <= std.u32.MAX.to_u64())
+    let kind = if (fits) {
+        let res_cost = (MAX_HEIGHT + 1) * extra_leaves * INNER_BYTES_EST
+        if (res_cost > 0) {
+            match (try budget.reserve(res_cost)) {
+                .Ok(_) => ()
+                .Err(e) => {
+                    budget.release(charged)
+                    fail e
+                }
+            }
+            charged += res_cost
+        }
+        PreparedKind.Graft
+    } else {
+        PreparedKind.Fallback
+    }
+
+    let after = Summary { bytes: new_bytes.to_u32(), utf16: new_utf16.to_u32(), lines: new_lines.to_u32() }
+    PreparedChanges {
+        before_version: b.version
+        after_version: after_version
+        info_data: PreparedInfo {
+            before_version: b.version
+            after_version: after_version
+            before: b.total
+            after: after
+            supplied_count: changes.len().to_u32()
+            retained_count: retained_count
+            changed: true
+        }
+        geometry_data: geom
+        active: true
+        kind: kind
+        runs: runs
+        staged_leaves: staged_leaves
+        staged_meta: staged_meta
+        charged: charged
+    }
+}
+
+pub fn TextBuffer.validate_prepared(b: TextBuffer, p: PreparedChanges) fails { TextError } {
+    if (!p.active) { fail .InvalidPrepared }
+    if (p.before_version != b.version) { fail .StaleVersion }
+}
+
+/// Resolves a UTF-16 offset in the prepared candidate text without committing it.
+pub fn TextBuffer.candidate_pos_of_utf16(b: TextBuffer, p: PreparedChanges, offset16: u32) -> Pos fails { TextError } {
+    b.validate_prepared(p)?
+    let after = p.info_data.after
+    if (offset16 > after.utf16) { fail .TextRange }
+    if (offset16 == after.utf16) { return Pos { byte: after.bytes, utf16: after.utf16 } }
+    let runs = p.runs.view_of()
+    let lo: u64 = 0
+    let hi = runs.len()
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2
+        if (runs[mid].cand_start16 <= offset16) { lo = mid + 1 } else { hi = mid }
+    }
+    if (lo != 0) {
+        let run = runs[lo - 1]
+        if (offset16 >= run.cand_start16 && offset16 < run.cand_start16 + run.staged_sum.utf16) {
+            let rel16 = offset16 - run.cand_start16
+            let sstart = run.staged_start.to_u64()
+            let sslice = p.staged_meta.view_of()[sstart..(sstart + run.staged_len.to_u64())]
+            let slo: u64 = 0
+            let shi = sslice.len()
+            while (slo < shi) {
+                let mid = slo + (shi - slo) / 2
+                if (sslice[mid].off16 <= rel16) { slo = mid + 1 } else { shi = mid }
+            }
+            let st = sslice[slo - 1]
+            let k = rel16 - st.off16
+            let slid = st.leaf_idx.to_u64()
+            let len = p.staged_leaves[slid].len.to_u64()
+            let at = if (st.sum.bytes == st.sum.utf16) {
+                UnitsAt { byte: k, units: k }
+            } else if (len < 2 * MARK_STEP || !p.staged_leaves[slid].marks_valid) {
+                let .Some(u) = bytes_for_units(p.staged_leaves[slid].data[0..len], k, .Strict) else { fail .TextRange }
+                u
+            } else {
+                let i: u64 = 0
+                while ((i + 1) * MARK_STEP <= len && p.staged_leaves[slid].marks[i + 1].to_u32() < k) {
+                    i += 1
+                }
+                let from = i * MARK_STEP
+                let m = p.staged_leaves[slid].marks[i].to_u32()
+                let .Some(u) = bytes_for_units(p.staged_leaves[slid].data[from..len], k - m, .Strict) else { fail .TextRange }
+                UnitsAt { byte: from.to_u32() + u.byte, units: m + u.units }
+            }
+            return Pos { byte: run.cand_start8 + st.off8 + at.byte, utf16: run.cand_start16 + st.off16 + at.units }
+        }
+    }
+    let d16: i64 = if (lo != 0) { runs[lo - 1].delta_after16 } else { 0 }
+    let d8: i64 = if (lo != 0) { runs[lo - 1].delta_after8 } else { 0 }
+    let old16_i = offset16.to_i64() - d16
+    if (old16_i < 0 || old16_i > b.total.utf16.to_i64()) { fail .TextRange }
+    let old_pos = b.pos_of_utf16(old16_i.to_u32(), .Strict)?
+    let cand8_i = old_pos.byte.to_i64() + d8
+    if (cand8_i < 0 || cand8_i > after.bytes.to_i64()) { fail .TextRange }
+    Pos { byte: cand8_i.to_u32(), utf16: offset16 }
+}
+
+@derive(Copy)
+priv struct CandLocated {
+    is_staged: bool
+    leaf_idx: u32
+    start8: u32
+    start16: u32
+    len: u32
+}
+
+priv fn cand_locate(b: TextBuffer, p: PreparedChanges, c8: u32) -> CandLocated {
+    let runs = p.runs.view_of()
+    let lo: u64 = 0
+    let hi = runs.len()
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2
+        if (runs[mid].cand_start8 <= c8) { lo = mid + 1 } else { hi = mid }
+    }
+    if (lo != 0) {
+        let run = runs[lo - 1]
+        if (c8 < run.cand_start8 + run.staged_sum.bytes) {
+            let rel8 = c8 - run.cand_start8
+            let sstart = run.staged_start.to_u64()
+            let sslice = p.staged_meta.view_of()[sstart..(sstart + run.staged_len.to_u64())]
+            let slo: u64 = 0
+            let shi = sslice.len()
+            while (slo < shi) {
+                let mid = slo + (shi - slo) / 2
+                if (sslice[mid].off8 <= rel8) { slo = mid + 1 } else { shi = mid }
+            }
+            let st = sslice[slo - 1]
+            return CandLocated {
+                is_staged: true
+                leaf_idx: st.leaf_idx
+                start8: run.cand_start8 + st.off8
+                start16: run.cand_start16 + st.off16
+                len: st.sum.bytes
+            }
+        }
+    }
+    let d8: i64 = if (lo != 0) { runs[lo - 1].delta_after8 } else { 0 }
+    let d16: i64 = if (lo != 0) { runs[lo - 1].delta_after16 } else { 0 }
+    let loc = tree_descend(b, .Bytes, (c8.to_i64() - d8).to_u32(), .Right)
+    CandLocated {
+        is_staged: false
+        leaf_idx: loc.leaf_id
+        start8: (loc.base.bytes.to_i64() + d8).to_u32()
+        start16: (loc.base.utf16.to_i64() + d16).to_u32()
+        len: loc.sum.bytes
+    }
+}
+
+/// Maps sorted UTF-16 targets to the first grapheme boundary at or after each target in the candidate text.
+pub fn TextBuffer.candidate_positions(
+    b: TextBuffer
+    p: PreparedChanges
+    sorted_targets16: [u32]
+    mut output: [Pos]
+) fails { TextError } {
+    b.validate_prepared(p)?
+    if (output.len() != sorted_targets16.len()) { fail .InvalidPrepared }
+    let prev: u32 = 0
+    for i in 0u64..sorted_targets16.len() {
+        let t = sorted_targets16[i]
+        if (i != 0 && t < prev) { fail .TextRange }
+        prev = t
+        let _ = b.candidate_pos_of_utf16(p, t)?
+    }
+    if (sorted_targets16.len() == 0) { return }
+    let old_ids: Vec<u32> = Vec.with_capacity(b.leaf_count.to_u64())
+    let old_sums: Vec<Summary> = Vec.with_capacity(b.leaf_count.to_u64())
+    collect_leaves(b, mut old_ids, mut old_sums)
+    let stream = GraphemeStream.new()
+    let pos8: u32 = 0
+    let pos16: u32 = 0
+    let ti: u64 = 0
+    let oi: u64 = 0
+    let ri: u64 = 0
+    let done = false
+    while (!done && oi < old_ids.len()) {
+        if (ri < p.runs.len() && old_ids[oi] == p.runs[ri].anchor) {
+            let run = p.runs[ri]
+            let si: u32 = 0
+            while (!done && si < run.staged_len) {
+                let st = p.staged_meta[(run.staged_start + si).to_u64()]
+                let slid = st.leaf_idx.to_u64()
+                let seg = p.staged_leaves[slid].data[0..p.staged_leaves[slid].len.to_u64()]
+                let off: u64 = 0
+                while (off < seg.len()) {
+                    let d = decode_utf8(seg, off)
+                    if (stream.push(d.cp)) {
+                        while (ti < sorted_targets16.len() && sorted_targets16[ti] <= pos16) {
+                            output[ti] = Pos { byte: pos8, utf16: pos16 }
+                            ti += 1
+                            if (ti == sorted_targets16.len()) {
+                        done = true
+                        break
+                    }
+                        }
+                        if (done) { break }
+                    }
+                    off += d.len.to_u64()
+                    pos8 += d.len.to_u32()
+                    pos16 += if (d.len == 4) { 2u32 } else { 1u32 }
+                }
+                si += 1
+            }
+            while (oi < old_ids.len() && old_ids[oi] != run.last_leaf) {
+                oi += 1
+            }
+            oi += 1
+            ri += 1
+            continue
+        }
+        let olid = old_ids[oi].to_u64()
+        let seg = b.leaves[olid].data[0..b.leaves[olid].len.to_u64()]
+        let off: u64 = 0
+        while (off < seg.len()) {
+            let d = decode_utf8(seg, off)
+            if (stream.push(d.cp)) {
+                while (ti < sorted_targets16.len() && sorted_targets16[ti] <= pos16) {
+                    output[ti] = Pos { byte: pos8, utf16: pos16 }
+                    ti += 1
+                    if (ti == sorted_targets16.len()) {
+                        done = true
+                        break
+                    }
+                }
+                if (done) { break }
+            }
+            off += d.len.to_u64()
+            pos8 += d.len.to_u32()
+            pos16 += if (d.len == 4) { 2u32 } else { 1u32 }
+        }
+        oi += 1
+    }
+    while (ti < sorted_targets16.len() && sorted_targets16[ti] <= pos16) {
+        output[ti] = Pos { byte: pos8, utf16: pos16 }
+        ti += 1
+    }
+    assert ti == sorted_targets16.len()
+}
+
+/// Commits a prepared change batch atomically via graft or balanced fallback rebuild.
+pub fn TextBuffer.commit_changes(mut b: TextBuffer, move p: PreparedChanges, mut budget: PreparationBudget) -> PreparedInfo fails { TextError } {
+    b.validate_prepared(p)?
+    let info = p.info_data
+    match p.kind {
+        .Noop => {}
+        .Graft => {
+            b.finger.valid = false
+            let i = p.runs.len()
+            while (i > 0) {
+                i -= 1
+                let run = p.runs[i]
+                let anchor_end = run.first_base.bytes + b.leaves[run.anchor.to_u64()].len
+                let run_end = run.last_base.bytes + run.last_sum.bytes
+                if (anchor_end < run_end) {
+                    let _ = delete_range(mut b, anchor_end, run_end)
+                }
+                let path = TreePath.empty()
+                let loc = tree_descend_path(b, .Bytes, run.first_base.bytes, .Right, mut path)
+                let first_meta = p.staged_meta[run.staged_start.to_u64()]
+                b.leaves[run.anchor.to_u64()] = p.staged_leaves[first_meta.leaf_idx.to_u64()]
+                adjust_path(mut b, path, first_meta.sum, loc.sum)
+                let pos = run.first_base.bytes + first_meta.sum.bytes
+                let k: u32 = 1
+                while (k < run.staged_len) {
+                    let meta = p.staged_meta[(run.staged_start + k).to_u64()]
+                    let nid = alloc_leaf_value(mut b, p.staged_leaves[meta.leaf_idx.to_u64()])
+                    insert_leaf_after(mut b, pos, nid, meta.sum)
+                    pos += meta.sum.bytes
+                    k += 1
+                }
+            }
+            b.total = info.after
+            b.version = p.after_version
+        }
+        .Fallback => {
+            b.finger.valid = false
+            let old_ids: Vec<u32> = Vec.with_capacity(b.leaf_count.to_u64())
+            let old_sums: Vec<Summary> = Vec.with_capacity(b.leaf_count.to_u64())
+            collect_leaves(b, mut old_ids, mut old_sums)
+            free_inner_shells(mut b, b.root, b.height)
+            let cand_ids: Vec<u32> = []
+            let cand_sums: Vec<Summary> = []
+            let oi: u64 = 0
+            let ri: u64 = 0
+            while (oi < old_ids.len()) {
+                if (ri < p.runs.len() && oi == p.runs[ri].first_ordinal.to_u64()) {
+                    let run = p.runs[ri]
+                    let k: u32 = 0
+                    while (k < run.staged_len) {
+                        let meta = p.staged_meta[(run.staged_start + k).to_u64()]
+                        let nid = alloc_leaf_value(mut b, p.staged_leaves[meta.leaf_idx.to_u64()])
+                        cand_ids.push(nid)
+                        cand_sums.push(meta.sum)
+                        k += 1
+                    }
+                    let di = run.first_ordinal.to_u64()
+                    while (di <= run.last_ordinal.to_u64()) {
+                        release_leaf(mut b, old_ids[di])
+                        di += 1
+                    }
+                    oi = run.last_ordinal.to_u64() + 1
+                    ri += 1
+                } else {
+                    cand_ids.push(old_ids[oi])
+                    cand_sums.push(old_sums[oi])
+                    oi += 1
+                }
+            }
+            let built = assemble_nodes(mut b, cand_ids.view_of(), cand_sums.view_of())
+            b.root = built.root
+            b.height = built.height
+            b.leaf_count = cand_ids.len().to_u32()
+            b.total = info.after
+            b.version = p.after_version
+        }
+    }
+    p.dispose(mut budget)
+    info
+}

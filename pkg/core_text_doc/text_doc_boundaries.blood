@@ -1,0 +1,1276 @@
+namespace zrowui_core_text_doc
+
+// Resumable UAX #29 grapheme cursor over zrowui_text.GraphemeStream (Unicode 18.0, ZERO GCP1 blob!),
+// boundary builder/table, ID sort/lookup/join, and rebase plan/table.
+// Replaces go_grapheme.zig + go_grapheme_properties.gcp and consolidates text_boundary_builder.zig,
+// text_boundary_table.zig, text_id_sort.zig, text_id_lookup.zig, text_id_join.zig,
+// text_rebase_plan.zig, and text_rebase_table.zig.
+
+// ---- Resumable byte-budgeted GraphemeCursor over zrowui_text.GraphemeStream ----
+
+@derive(Copy, Eq, Show)
+pub enum GraphemeEvent {
+    Boundary(u64)
+    Progress
+    Finished
+    InvalidUtf8
+}
+
+@derive(Copy, Eq, Show)
+pub struct GraphemeCursorStep {
+    pub bytes: u64
+    pub event: GraphemeEvent
+}
+
+/// Resumable, allocation-free byte-budgeted grapheme boundary cursor backed by zrowui_text.GraphemeStream.
+@derive(Copy)
+pub struct GraphemeCursor {
+    pub stream: zrowui_text.GraphemeStream
+    pub offset: u64
+    pub started: bool
+    pub finished: bool
+    pub failed: bool
+    pub pending: [u8; 4]
+    pub pending_len: u8
+    pub sequence_len: u8
+}
+
+pub fn GraphemeCursor.init() -> GraphemeCursor {
+    GraphemeCursor {
+        stream: zrowui_text.GraphemeStream.new()
+        offset: 0u64
+        started: false
+        finished: false
+        failed: false
+        pending: [0u8; 4]
+        pending_len: 0u8
+        sequence_len: 0u8
+    }
+}
+
+/// Reads at most `budget` bytes from `input`. Boundary 0 and terminal events consume 0 bytes.
+pub fn GraphemeCursor.next(mut c: GraphemeCursor, input: [u8], budget: u64) -> GraphemeCursorStep {
+    if c.failed {
+        return GraphemeCursorStep { bytes: 0u64, event: .InvalidUtf8 }
+    }
+    if !c.started {
+        c.started = true
+        return GraphemeCursorStep { bytes: 0u64, event: .Boundary(0u64) }
+    }
+    if c.finished {
+        return GraphemeCursorStep { bytes: 0u64, event: .Finished }
+    }
+    let used: u64 = 0u64
+    while used < budget && c.offset < input.len() {
+        let byte = input[c.offset]
+        c.offset += 1u64
+        used += 1u64
+        if c.pending_len == 0u8 {
+            let sl = utf8_seq_len(byte)
+            if sl == 0u8 {
+                c.failed = true
+                return GraphemeCursorStep { bytes: used, event: .InvalidUtf8 }
+            }
+            c.sequence_len = sl
+        }
+        c.pending[c.pending_len.to_u64()] = byte
+        c.pending_len += 1u8
+        if c.pending_len == c.sequence_len {
+            let plen = c.pending_len.to_u64()
+            let .Some(cp) = utf8_decode_strict(c.pending[0u64..plen]) else {
+                c.failed = true
+                return GraphemeCursorStep { bytes: used, event: .InvalidUtf8 }
+            }
+            let start = c.offset - plen
+            c.pending_len = 0u8
+            let is_boundary = c.stream.push(cp)
+            if start != 0u64 && is_boundary {
+                return GraphemeCursorStep { bytes: used, event: .Boundary(start) }
+            }
+        }
+    }
+    if c.offset == input.len() {
+        if c.pending_len != 0u8 {
+            c.failed = true
+            return GraphemeCursorStep { bytes: used, event: .InvalidUtf8 }
+        }
+        c.finished = true
+        if input.len() != 0u64 {
+            return GraphemeCursorStep { bytes: used, event: .Boundary(input.len()) }
+        }
+        return GraphemeCursorStep { bytes: used, event: .Finished }
+    }
+    GraphemeCursorStep { bytes: used, event: .Progress }
+}
+
+// ---- text_boundary_builder ----
+
+@derive(Copy, Eq, Show)
+pub enum BoundaryBuildPhase {
+    Zero
+    Scan
+    CursorInit
+    Cursor
+    BitRead
+    BitWrite
+    LineEnd
+    PrevWrite
+    PrevRead
+    Done
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum BoundaryBuildStatus {
+    Pending
+    Done
+    InvalidUtf8
+}
+
+pub struct BoundaryBuilder {
+    pub word_base: u64
+    pub word_len: u64
+    pub prev_base: u64
+    pub prev_len: u64
+    pub text_len: u64
+    pub phase: BoundaryBuildPhase
+    pub index: u64
+    pub start: u64
+    pub end: u64
+    pub cursor: GraphemeCursor
+    pub bit: u64
+    pub word: u64
+    pub last: u32
+}
+
+pub fn BoundaryBuilder.init(
+    text_len: u64,
+    word_base: u64,
+    word_len: u64,
+    prev_base: u64,
+    prev_len: u64,
+) -> BoundaryBuilder fails { DocError } {
+    if text_len > DOC_MAX_BYTES { fail .Limit }
+    if word_len != (text_len + 63u64) / 64u64 || prev_len != (text_len + 255u64) / 256u64 {
+        fail .Invalid
+    }
+    BoundaryBuilder {
+        word_base: word_base
+        word_len: word_len
+        prev_base: prev_base
+        prev_len: prev_len
+        text_len: text_len
+        phase: .Zero
+        index: 0u64
+        start: 0u64
+        end: 0u64
+        cursor: GraphemeCursor.init()
+        bit: 0u64
+        word: 0u64
+        last: 0u32
+    }
+}
+
+pub fn BoundaryBuilder.empty() -> BoundaryBuilder {
+    BoundaryBuilder {
+        word_base: 0u64
+        word_len: 0u64
+        prev_base: 0u64
+        prev_len: 0u64
+        text_len: 0u64
+        phase: .Done
+        index: 0u64
+        start: 0u64
+        end: 0u64
+        cursor: GraphemeCursor.init()
+        bit: 0u64
+        word: 0u64
+        last: 0u32
+    }
+}
+
+pub fn BoundaryBuilder.result(b: BoundaryBuilder) -> Option<BoundaryRange> {
+    if b.phase != .Done { return .None }
+    .Some(BoundaryRange {
+        word_off: b.word_base.to_u32()
+        word_len: b.word_len.to_u32()
+        prev_off: b.prev_base.to_u32()
+        prev_len: b.prev_len.to_u32()
+    })
+}
+
+pub fn BoundaryBuilder.step(
+    mut b: BoundaryBuilder,
+    text: [u8],
+    mut words: Vec<u64>,
+    mut previous: Vec<u32>,
+    budget: u64,
+) -> BoundaryBuildStatus {
+    let rem = budget
+    while rem != 0u64 && b.phase != .Done && b.phase != .Failed {
+        rem -= 1u64
+        match b.phase {
+            .Zero => {
+                if b.index < b.word_len {
+                    words.push(0u64)
+                    b.index += 1u64
+                } else {
+                    b.phase = .Scan
+                }
+            }
+            .Scan => {
+                if b.end == b.text_len {
+                    b.phase = if b.start == b.end { .PrevWrite } else { .CursorInit }
+                    b.index = 0u64
+                    b.bit = 0u64
+                } else {
+                    let byte = text[b.end]
+                    b.end += 1u64
+                    if byte == 0x0Au8 { b.phase = .CursorInit }
+                }
+            }
+            .CursorInit => {
+                b.cursor = GraphemeCursor.init()
+                b.phase = .Cursor
+            }
+            .Cursor => {
+                let st = b.cursor.next(text[b.start..b.end], 1u64)
+                match st.event {
+                    .Boundary(bound) => {
+                        b.bit = b.start + bound
+                        if b.bit < b.text_len { b.phase = .BitRead }
+                    }
+                    .Progress => {}
+                    .Finished => { b.phase = .LineEnd }
+                    .InvalidUtf8 => { b.phase = .Failed }
+                }
+            }
+            .BitRead => {
+                b.word = words[b.word_base + b.bit / 64u64]
+                b.phase = .BitWrite
+            }
+            .BitWrite => {
+                let wi = b.word_base + b.bit / 64u64
+                words[wi] = b.word | (1u64 << (b.bit % 64u64))
+                b.phase = .Cursor
+            }
+            .LineEnd => {
+                b.start = b.end
+                b.phase = .Scan
+            }
+            .PrevWrite => {
+                if b.index == b.prev_len {
+                    b.phase = .Done
+                } else {
+                    previous.push(b.last)
+                    b.index += 1u64
+                    b.phase = .PrevRead
+                }
+            }
+            .PrevRead => {
+                let i = (b.index - 1u64) * 4u64 + b.bit
+                if b.bit == 4u64 || i == b.word_len {
+                    b.bit = 0u64
+                    b.phase = .PrevWrite
+                } else {
+                    let w = words[b.word_base + i]
+                    if w != 0u64 {
+                        b.last = (i * 64u64 + 63u64 - clz64(w)).to_u32()
+                    }
+                    b.bit += 1u64
+                }
+            }
+            _ => { break }
+        }
+    }
+    match b.phase {
+        .Done => .Done
+        .Failed => .InvalidUtf8
+        _ => .Pending
+    }
+}
+
+// ---- text_boundary_table ----
+
+@derive(Copy, Eq, Show)
+pub enum BoundaryTablePhase {
+    Prepare
+    Build
+    Store
+    Done
+    Invalid
+    InvalidUtf8
+    Limit
+    Scratch
+}
+
+@derive(Copy, Eq, Show)
+pub enum BoundaryTableStatus {
+    Progress
+    Done
+    Invalid
+    InvalidUtf8
+    Limit
+    Scratch
+}
+
+pub struct BoundaryTable {
+    pub index: u64
+    pub word_offset: u64
+    pub prev_offset: u64
+    pub builder: BoundaryBuilder
+    pub phase: BoundaryTablePhase
+}
+
+pub fn BoundaryTable.init() -> BoundaryTable {
+    BoundaryTable {
+        index: 0u64
+        word_offset: 0u64
+        prev_offset: 0u64
+        builder: BoundaryBuilder.empty()
+        phase: .Prepare
+    }
+}
+
+pub fn BoundaryTable.advance(
+    mut t: BoundaryTable,
+    segments: [DocSegmentDesc],
+    payload: [u8],
+    mut outputs: Vec<BoundaryRange>,
+    mut words: Vec<u64>,
+    mut previous: Vec<u32>,
+    budget: u64,
+) -> BoundaryTableStatus {
+    let rem = budget
+    while rem != 0u64 {
+        rem -= 1u64
+        match t.phase {
+            .Prepare => {
+                if t.index == segments.len() {
+                    t.phase = .Done
+                    continue
+                }
+                let seg = segments[t.index]
+                let tlen = seg.text.len.to_u64()
+                if tlen > DOC_MAX_BYTES {
+                    t.phase = .Limit
+                    continue
+                }
+                let wc = (tlen + 63u64) / 64u64
+                let pc = (tlen + 255u64) / 256u64
+                let built = BoundaryBuilder.init(tlen, t.word_offset, wc, t.prev_offset, pc) catch {
+                    DocError.Limit => {
+                        t.phase = .Limit
+                        continue
+                    }
+                    _ => {
+                        t.phase = .Invalid
+                        continue
+                    }
+                }
+                t.builder = built
+                t.phase = .Build
+            }
+            .Build => {
+                let seg = segments[t.index]
+                match t.builder.step(seg.text.slice_of(payload), mut words, mut previous, 1u64) {
+                    .Pending => {}
+                    .Done => { t.phase = .Store }
+                    .InvalidUtf8 => { t.phase = .InvalidUtf8 }
+                }
+            }
+            .Store => {
+                let .Some(out) = t.builder.result() else {
+                    t.phase = .Invalid
+                    continue
+                }
+                outputs.push(out)
+                t.word_offset += out.word_len.to_u64()
+                t.prev_offset += out.prev_len.to_u64()
+                t.index += 1u64
+                t.phase = .Prepare
+            }
+            _ => { break }
+        }
+    }
+    match t.phase {
+        .Done => .Done
+        .Invalid => .Invalid
+        .InvalidUtf8 => .InvalidUtf8
+        .Limit => .Limit
+        .Scratch => .Scratch
+        _ => .Progress
+    }
+}
+
+// ---- text_id_sort ----
+
+@derive(Copy, Eq, Show)
+pub enum IdSortOutcome {
+    Running
+    Success
+    Invalid
+    Limit
+    Duplicate
+}
+
+@derive(Copy, Eq, Show)
+pub enum IdSortState {
+    InitRead
+    InitWrite
+    Pass
+    Run
+    Pick
+    LeftIndex
+    RightIndex
+    LeftDesc
+    RightDesc
+    Compare
+    LeftByte
+    RightByte
+    Decide
+    Write
+    Adjacent
+    AdjacentLeft
+    AdjacentRight
+    Done
+}
+
+pub struct IdSort {
+    pub count: u64
+    pub state: IdSortState
+    pub outcome: IdSortOutcome
+    pub i: u64
+    pub total: u64
+    pub width: u64
+    pub start: u64
+    pub left: u64
+    pub mid: u64
+    pub right: u64
+    pub end: u64
+    pub out: u64
+    pub source_a: bool
+    pub li: u32
+    pub ri: u32
+    pub l_span: ByteSpan
+    pub r_span: ByteSpan
+    pub pos: u64
+    pub byte: u8
+    pub order: Ordering
+    pub checking: bool
+    pub take_left: bool
+    pub raw: bool
+    pub has_dup: bool
+    pub dup_ordinal: u32
+}
+
+pub fn IdSort.empty() -> IdSort {
+    IdSort {
+        count: 0u64
+        state: .Done
+        outcome: .Success
+        i: 0u64
+        total: 0u64
+        width: 1u64
+        start: 0u64
+        left: 0u64
+        mid: 0u64
+        right: 0u64
+        end: 0u64
+        out: 0u64
+        source_a: true
+        li: 0u32
+        ri: 0u32
+        l_span: ByteSpan.empty()
+        r_span: ByteSpan.empty()
+        pos: 0u64
+        byte: 0u8
+        order: .Equal
+        checking: false
+        take_left: false
+        raw: false
+        has_dup: false
+        dup_ordinal: 0u32
+    }
+}
+
+pub fn IdSort.init(count: u64, a_cap: u64, b_cap: u64) -> IdSort fails { DocError } {
+    if count > DOC_MAX_COUNT { fail .Limit }
+    if a_cap < count || b_cap < count { fail .Invalid }
+    IdSort {
+        count: count
+        state: .InitRead
+        outcome: .Running
+        i: 0u64
+        total: 0u64
+        width: 1u64
+        start: 0u64
+        left: 0u64
+        mid: 0u64
+        right: 0u64
+        end: 0u64
+        out: 0u64
+        source_a: true
+        li: 0u32
+        ri: 0u32
+        l_span: ByteSpan.empty()
+        r_span: ByteSpan.empty()
+        pos: 0u64
+        byte: 0u8
+        order: .Equal
+        checking: false
+        take_left: false
+        raw: false
+        has_dup: false
+        dup_ordinal: 0u32
+    }
+}
+
+pub fn IdSort.init_raw(count: u64, a_cap: u64, b_cap: u64) -> IdSort fails { DocError } {
+    let s = IdSort.init(count, a_cap, b_cap)?
+    s.raw = true
+    s
+}
+
+pub fn IdSort.duplicate_ordinal(s: IdSort) -> Option<u64> {
+    if s.has_dup { .Some(s.dup_ordinal.to_u64()) } else { .None }
+}
+
+priv fn sort_finish(mut s: IdSort, outcome: IdSortOutcome) {
+    s.outcome = outcome
+    s.state = .Done
+}
+
+pub fn IdSort.step(
+    mut s: IdSort,
+    ids: [ByteSpan],
+    payload: [u8],
+    mut a: [u32],
+    mut b: [u32],
+    budget: u64,
+) -> u64 {
+    let used: u64 = 0u64
+    while used < budget && s.state != .Done {
+        used += 1u64
+        match s.state {
+            .InitRead => {
+                if s.i == s.count {
+                    s.state = .Pass
+                } else if s.raw {
+                    s.state = .InitWrite
+                } else {
+                    let ilen = ids[s.i].len.to_u64()
+                    let .Some(next_total) = checked_add_u64(s.total, ilen) else {
+                        sort_finish(mut s, .Limit)
+                        continue
+                    }
+                    s.total = next_total
+                    if s.total > DOC_MAX_BYTES {
+                        sort_finish(mut s, .Limit)
+                    } else if ilen == 0u64 {
+                        sort_finish(mut s, .Invalid)
+                    } else {
+                        s.state = .InitWrite
+                    }
+                }
+            }
+            .InitWrite => {
+                a[s.i] = s.i.to_u32()
+                s.i += 1u64
+                s.state = .InitRead
+            }
+            .Pass => {
+                if s.width >= s.count {
+                    s.i = 1u64
+                    s.checking = true
+                    s.state = .Adjacent
+                } else {
+                    s.start = 0u64
+                    s.state = .Run
+                }
+            }
+            .Run => {
+                if s.start == s.count {
+                    s.source_a = !s.source_a
+                    s.width = s.width * 2u64
+                    s.state = .Pass
+                } else {
+                    s.left = s.start
+                    s.mid = min_u64(s.start + s.width, s.count)
+                    s.right = s.mid
+                    s.end = min_u64(s.mid + s.width, s.count)
+                    s.out = s.start
+                    s.state = .Pick
+                }
+            }
+            .Pick => {
+                if s.out == s.end {
+                    s.start = s.end
+                    s.state = .Run
+                } else if s.left == s.mid {
+                    s.take_left = false
+                    s.state = .RightIndex
+                } else if s.right == s.end {
+                    s.take_left = true
+                    s.state = .LeftIndex
+                } else {
+                    s.state = .LeftIndex
+                }
+            }
+            .LeftIndex => {
+                s.li = if s.source_a { a[s.left] } else { b[s.left] }
+                s.state = if s.right == s.end { .Write } else { .RightIndex }
+            }
+            .RightIndex => {
+                s.ri = if s.source_a { a[s.right] } else { b[s.right] }
+                s.state = if s.left == s.mid { .Write } else { .LeftDesc }
+            }
+            .LeftDesc => {
+                s.l_span = ids[s.li.to_u64()]
+                s.state = .RightDesc
+            }
+            .RightDesc => {
+                s.r_span = ids[s.ri.to_u64()]
+                s.pos = 0u64
+                s.state = .Compare
+            }
+            .Compare => {
+                let ll = s.l_span.len.to_u64()
+                let rl = s.r_span.len.to_u64()
+                if s.pos == ll || s.pos == rl {
+                    s.order = if ll < rl { .Less } else if ll > rl { .Greater } else { .Equal }
+                    s.state = .Decide
+                } else {
+                    s.state = .LeftByte
+                }
+            }
+            .LeftByte => {
+                s.byte = payload[s.l_span.off.to_u64() + s.pos]
+                s.state = .RightByte
+            }
+            .RightByte => {
+                let other = payload[s.r_span.off.to_u64() + s.pos]
+                if s.byte == other {
+                    s.pos += 1u64
+                    s.state = .Compare
+                } else {
+                    s.order = if s.byte < other { .Less } else { .Greater }
+                    s.state = .Decide
+                }
+            }
+            .Decide => {
+                if s.checking {
+                    if s.order == .Equal && !s.raw {
+                        sort_finish(mut s, .Duplicate)
+                    } else {
+                        if s.order == .Equal {
+                            if s.has_dup {
+                                s.dup_ordinal = min_u32(s.dup_ordinal, s.ri)
+                            } else {
+                                s.has_dup = true
+                                s.dup_ordinal = s.ri
+                            }
+                        }
+                        s.i += 1u64
+                        s.state = .Adjacent
+                    }
+                } else {
+                    s.take_left = s.order != .Greater
+                    s.state = .Write
+                }
+            }
+            .Write => {
+                let v = if s.take_left { s.li } else { s.ri }
+                if s.source_a {
+                    b[s.out] = v
+                } else {
+                    a[s.out] = v
+                }
+                if s.take_left { s.left += 1u64 } else { s.right += 1u64 }
+                s.out += 1u64
+                s.state = .Pick
+            }
+            .Adjacent => {
+                if s.i >= s.count {
+                    sort_finish(mut s, .Success)
+                } else {
+                    s.state = .AdjacentLeft
+                }
+            }
+            .AdjacentLeft => {
+                s.li = if s.source_a { a[s.i - 1u64] } else { b[s.i - 1u64] }
+                s.state = .AdjacentRight
+            }
+            .AdjacentRight => {
+                s.ri = if s.source_a { a[s.i] } else { b[s.i] }
+                s.state = .LeftDesc
+            }
+            .Done => { break }
+        }
+    }
+    used
+}
+
+// ---- text_id_lookup ----
+
+@derive(Copy, Eq, Show)
+pub enum IdLookupState {
+    Pick
+    Index
+    Descriptor
+    Compare
+    IdByte
+    QueryByte
+    Decide
+    Done
+}
+
+@derive(Copy)
+pub struct IdLookup {
+    pub state: IdLookupState
+    pub low: u64
+    pub high: u64
+    pub mid: u64
+    pub ordinal: u32
+    pub id_span: ByteSpan
+    pub pos: u64
+    pub byte: u8
+    pub order: Ordering
+    pub value: Option<u32>
+}
+
+pub fn IdLookup.init(sorted_len: u64) -> IdLookup {
+    IdLookup {
+        state: .Pick
+        low: 0u64
+        high: sorted_len
+        mid: 0u64
+        ordinal: 0u32
+        id_span: ByteSpan.empty()
+        pos: 0u64
+        byte: 0u8
+        order: .Equal
+        value: .None
+    }
+}
+
+pub fn IdLookup.done(l: IdLookup) -> bool {
+    l.state == .Done
+}
+
+pub fn IdLookup.result(l: IdLookup) -> Option<u32> {
+    assert l.done()
+    l.value
+}
+
+pub fn IdLookup.step(
+    mut l: IdLookup,
+    ids: [ByteSpan],
+    payload: [u8],
+    sorted: [u32],
+    query: [u8],
+    budget: u64,
+) -> u64 {
+    let used: u64 = 0u64
+    while used < budget && l.state != .Done {
+        used += 1u64
+        match l.state {
+            .Pick => {
+                if l.low == l.high {
+                    l.state = .Done
+                } else {
+                    l.mid = l.low + (l.high - l.low) / 2u64
+                    l.state = .Index
+                }
+            }
+            .Index => {
+                l.ordinal = sorted[l.mid]
+                l.state = .Descriptor
+            }
+            .Descriptor => {
+                l.id_span = ids[l.ordinal.to_u64()]
+                l.pos = 0u64
+                l.state = .Compare
+            }
+            .Compare => {
+                let il = l.id_span.len.to_u64()
+                let ql = query.len()
+                if l.pos == il || l.pos == ql {
+                    l.order = if il < ql { .Less } else if il > ql { .Greater } else { .Equal }
+                    l.state = .Decide
+                } else {
+                    l.state = .IdByte
+                }
+            }
+            .IdByte => {
+                l.byte = payload[l.id_span.off.to_u64() + l.pos]
+                l.state = .QueryByte
+            }
+            .QueryByte => {
+                let qb = query[l.pos]
+                if l.byte == qb {
+                    l.pos += 1u64
+                    l.state = .Compare
+                } else {
+                    l.order = if l.byte < qb { .Less } else { .Greater }
+                    l.state = .Decide
+                }
+            }
+            .Decide => {
+                match l.order {
+                    .Less => {
+                        l.low = l.mid + 1u64
+                        l.state = .Pick
+                    }
+                    .Greater => {
+                        l.high = l.mid
+                        l.state = .Pick
+                    }
+                    .Equal => {
+                        l.value = .Some(l.ordinal)
+                        l.state = .Done
+                    }
+                }
+            }
+            .Done => { break }
+        }
+    }
+    used
+}
+
+// ---- text_id_join ----
+
+pub const ID_JOIN_MISSING: u32 = std.u32.MAX
+
+@derive(Copy, Eq, Show)
+pub enum IdJoinState {
+    Pick
+    OldIndex
+    NewIndex
+    OldDesc
+    NewDesc
+    Compare
+    OldByte
+    NewByte
+    Decide
+    Write
+    Done
+}
+
+@derive(Copy)
+pub struct IdJoin {
+    pub state: IdJoinState
+    pub old_pos: u64
+    pub new_pos: u64
+    pub old_index: u32
+    pub new_index: u32
+    pub old_span: ByteSpan
+    pub new_span: ByteSpan
+    pub pos: u64
+    pub byte: u8
+    pub order: Ordering
+    pub value: u32
+}
+
+pub fn IdJoin.init(
+    old_len: u64,
+    old_sorted_len: u64,
+    new_len: u64,
+    new_sorted_len: u64,
+    out_len: u64,
+) -> IdJoin fails { DocError } {
+    if old_len > DOC_MAX_COUNT || new_len > DOC_MAX_COUNT { fail .Limit }
+    if old_sorted_len != old_len || new_sorted_len != new_len || out_len < old_len { fail .Invalid }
+    IdJoin {
+        state: .Pick
+        old_pos: 0u64
+        new_pos: 0u64
+        old_index: 0u32
+        new_index: 0u32
+        old_span: ByteSpan.empty()
+        new_span: ByteSpan.empty()
+        pos: 0u64
+        byte: 0u8
+        order: .Equal
+        value: ID_JOIN_MISSING
+    }
+}
+
+pub fn IdJoin.empty() -> IdJoin {
+    IdJoin {
+        state: .Done
+        old_pos: 0u64
+        new_pos: 0u64
+        old_index: 0u32
+        new_index: 0u32
+        old_span: ByteSpan.empty()
+        new_span: ByteSpan.empty()
+        pos: 0u64
+        byte: 0u8
+        order: .Equal
+        value: ID_JOIN_MISSING
+    }
+}
+
+pub fn IdJoin.done(j: IdJoin) -> bool {
+    j.state == .Done
+}
+
+pub fn IdJoin.step(
+    mut j: IdJoin,
+    old_ids: [ByteSpan],
+    old_payload: [u8],
+    old_sorted: [u32],
+    new_ids: [ByteSpan],
+    new_payload: [u8],
+    new_sorted: [u32],
+    mut output: [u32],
+    budget: u64,
+) -> u64 {
+    let used: u64 = 0u64
+    while used < budget && j.state != .Done {
+        used += 1u64
+        match j.state {
+            .Pick => {
+                j.state = if j.old_pos == old_ids.len() { .Done } else { .OldIndex }
+            }
+            .OldIndex => {
+                j.old_index = old_sorted[j.old_pos]
+                if j.new_pos == new_ids.len() {
+                    j.value = ID_JOIN_MISSING
+                    j.state = .Write
+                } else {
+                    j.state = .NewIndex
+                }
+            }
+            .NewIndex => {
+                j.new_index = new_sorted[j.new_pos]
+                j.state = .OldDesc
+            }
+            .OldDesc => {
+                j.old_span = old_ids[j.old_index.to_u64()]
+                j.state = .NewDesc
+            }
+            .NewDesc => {
+                j.new_span = new_ids[j.new_index.to_u64()]
+                j.pos = 0u64
+                j.state = .Compare
+            }
+            .Compare => {
+                let ol = j.old_span.len.to_u64()
+                let nl = j.new_span.len.to_u64()
+                if j.pos == ol || j.pos == nl {
+                    j.order = if ol < nl { .Less } else if ol > nl { .Greater } else { .Equal }
+                    j.state = .Decide
+                } else {
+                    j.state = .OldByte
+                }
+            }
+            .OldByte => {
+                j.byte = old_payload[j.old_span.off.to_u64() + j.pos]
+                j.state = .NewByte
+            }
+            .NewByte => {
+                let nb = new_payload[j.new_span.off.to_u64() + j.pos]
+                if j.byte == nb {
+                    j.pos += 1u64
+                    j.state = .Compare
+                } else {
+                    j.order = if j.byte < nb { .Less } else { .Greater }
+                    j.state = .Decide
+                }
+            }
+            .Decide => {
+                match j.order {
+                    .Greater => {
+                        j.new_pos += 1u64
+                        j.state = .Pick
+                    }
+                    .Less => {
+                        j.value = ID_JOIN_MISSING
+                        j.state = .Write
+                    }
+                    .Equal => {
+                        j.value = j.new_index
+                        j.new_pos += 1u64
+                        j.state = .Write
+                    }
+                }
+            }
+            .Write => {
+                output[j.old_index.to_u64()] = j.value
+                j.old_pos += 1u64
+                j.state = .Pick
+            }
+            .Done => { break }
+        }
+    }
+    used
+}
+
+// ---- text_rebase_plan & text_rebase_table ----
+
+@derive(Copy, Eq, Show)
+pub enum RebasePhase {
+    PrefixOld
+    PrefixNext
+    TrimPrefixOld
+    TrimPrefixNext
+    SuffixOld
+    SuffixNext
+    TrimSuffixOld
+    TrimSuffixNext
+    Ready
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct RebaseProgress {
+    pub examined: u64
+    pub ready: bool
+}
+
+/// Resumable prefix/suffix diff plan (stores lengths & present flag, zero borrowed slices).
+@derive(Copy, Eq, Show)
+pub struct RebasePlan {
+    pub present: bool
+    pub old_len: u64
+    pub next_len: u64
+    pub prefix: u64
+    pub suffix: u64
+    pub byte: u8
+    pub phase: RebasePhase
+    pub equal: bool
+}
+
+pub fn RebasePlan.empty() -> RebasePlan {
+    RebasePlan {
+        present: false
+        old_len: 0u64
+        next_len: 0u64
+        prefix: 0u64
+        suffix: 0u64
+        byte: 0u8
+        phase: .Ready
+        equal: false
+    }
+}
+
+pub fn RebasePlan.init(old_len: u64, next_len: u64) -> RebasePlan {
+    RebasePlan {
+        present: true
+        old_len: old_len
+        next_len: next_len
+        prefix: 0u64
+        suffix: 0u64
+        byte: 0u8
+        phase: .PrefixOld
+        equal: false
+    }
+}
+
+pub fn RebasePlan.advance(mut p: RebasePlan, old: [u8], next: [u8], budget: u64) -> RebaseProgress {
+    let examined: u64 = 0u64
+    while true {
+        match p.phase {
+            .PrefixOld => {
+                if p.prefix == min_u64(old.len(), next.len()) {
+                    if old.len() == next.len() {
+                        p.equal = true
+                        p.phase = .Ready
+                    } else {
+                        p.phase = .TrimPrefixOld
+                    }
+                    continue
+                }
+                if examined == budget { break }
+                p.byte = old[p.prefix]
+                examined += 1u64
+                p.phase = .PrefixNext
+            }
+            .PrefixNext => {
+                if examined == budget { break }
+                let same = p.byte == next[p.prefix]
+                examined += 1u64
+                if same {
+                    p.prefix += 1u64
+                    p.phase = .PrefixOld
+                } else {
+                    p.phase = .TrimPrefixOld
+                }
+            }
+            .TrimPrefixOld | .TrimPrefixNext => {
+                let is_old = p.phase == .TrimPrefixOld
+                let text = if is_old { old } else { next }
+                if p.prefix == 0u64 || p.prefix == text.len() {
+                    p.phase = if is_old { .TrimPrefixNext } else { .SuffixOld }
+                    continue
+                }
+                if examined == budget { break }
+                let cont = (text[p.prefix] & 0xC0u8) == 0x80u8
+                examined += 1u64
+                if cont {
+                    p.prefix -= 1u64
+                    p.phase = .TrimPrefixOld
+                } else {
+                    p.phase = if is_old { .TrimPrefixNext } else { .SuffixOld }
+                }
+            }
+            .SuffixOld => {
+                if p.suffix == min_u64(old.len(), next.len()) - p.prefix {
+                    p.phase = .TrimSuffixOld
+                    continue
+                }
+                if examined == budget { break }
+                p.byte = old[old.len() - p.suffix - 1u64]
+                examined += 1u64
+                p.phase = .SuffixNext
+            }
+            .SuffixNext => {
+                if examined == budget { break }
+                let same = p.byte == next[next.len() - p.suffix - 1u64]
+                examined += 1u64
+                if same {
+                    p.suffix += 1u64
+                    p.phase = .SuffixOld
+                } else {
+                    p.phase = .TrimSuffixOld
+                }
+            }
+            .TrimSuffixOld | .TrimSuffixNext => {
+                let is_old = p.phase == .TrimSuffixOld
+                let text = if is_old { old } else { next }
+                if p.suffix == 0u64 {
+                    p.phase = if is_old { .TrimSuffixNext } else { .Ready }
+                    continue
+                }
+                if examined == budget { break }
+                let cont = (text[text.len() - p.suffix] & 0xC0u8) == 0x80u8
+                examined += 1u64
+                if cont {
+                    p.suffix -= 1u64
+                    p.phase = .TrimSuffixOld
+                } else {
+                    p.phase = if is_old { .TrimSuffixNext } else { .Ready }
+                }
+            }
+            .Ready => { break }
+        }
+    }
+    RebaseProgress { examined: examined, ready: p.phase == .Ready }
+}
+
+pub fn RebasePlan.map(p: RebasePlan, offset: u64, affinity: DocAffinity) -> u64 {
+    assert p.present && p.phase == .Ready && offset <= p.old_len
+    if p.equal { return offset }
+    let old_end = p.old_len - p.suffix
+    let new_end = p.next_len - p.suffix
+    if p.prefix == 0u64 && p.suffix == 0u64 && p.old_len != 0u64 { return 0u64 }
+    if offset < p.prefix { return offset }
+    if offset > old_end { return new_end + (offset - old_end) }
+    if offset == old_end && old_end > p.prefix { return new_end }
+    if affinity == .After { new_end } else { p.prefix }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RebaseTableState {
+    Pick
+    Association
+    OldDesc
+    NewDesc
+    Plan
+    Write
+    Done
+    Invalid
+}
+
+pub struct RebaseTable {
+    pub state: RebaseTableState
+    pub index: u64
+    pub mapped: u32
+    pub old_span: ByteSpan
+    pub new_span: ByteSpan
+    pub plan: RebasePlan
+}
+
+pub fn RebaseTable.init(old_len: u64, new_len: u64, assoc_len: u64, out_len: u64) -> RebaseTable fails { DocError } {
+    if old_len > DOC_MAX_COUNT || new_len > DOC_MAX_COUNT { fail .Limit }
+    if assoc_len != old_len || out_len < old_len { fail .Invalid }
+    RebaseTable {
+        state: .Pick
+        index: 0u64
+        mapped: ID_JOIN_MISSING
+        old_span: ByteSpan.empty()
+        new_span: ByteSpan.empty()
+        plan: RebasePlan.empty()
+    }
+}
+
+pub fn RebaseTable.empty() -> RebaseTable {
+    RebaseTable {
+        state: .Done
+        index: 0u64
+        mapped: ID_JOIN_MISSING
+        old_span: ByteSpan.empty()
+        new_span: ByteSpan.empty()
+        plan: RebasePlan.empty()
+    }
+}
+
+pub fn RebaseTable.done(t: RebaseTable) -> bool {
+    t.state == .Done
+}
+
+pub fn RebaseTable.step(
+    mut t: RebaseTable,
+    old_segs: [DocSegmentDesc],
+    old_payload: [u8],
+    new_segs: [DocSegmentDesc],
+    new_payload: [u8],
+    associations: [u32],
+    mut output: [RebasePlan],
+    budget: u64,
+) -> u64 fails { DocError } {
+    if budget == 0u64 { return 0u64 }
+    if t.state == .Invalid { fail .Invalid }
+    let used: u64 = 0u64
+    while used < budget && t.state != .Done {
+        used += 1u64
+        match t.state {
+            .Pick => {
+                t.state = if t.index == old_segs.len() { .Done } else { .Association }
+            }
+            .Association => {
+                t.mapped = associations[t.index]
+                if t.mapped == ID_JOIN_MISSING {
+                    t.plan = RebasePlan.empty()
+                    t.state = .Write
+                } else if t.mapped.to_u64() >= new_segs.len() {
+                    t.state = .Invalid
+                    fail .Invalid
+                } else {
+                    t.state = .OldDesc
+                }
+            }
+            .OldDesc => {
+                t.old_span = old_segs[t.index].text
+                t.state = .NewDesc
+            }
+            .NewDesc => {
+                t.new_span = new_segs[t.mapped.to_u64()].text
+                t.plan = RebasePlan.init(t.old_span.len.to_u64(), t.new_span.len.to_u64())
+                t.state = .Plan
+            }
+            .Plan => {
+                let pr = t.plan.advance(t.old_span.slice_of(old_payload), t.new_span.slice_of(new_payload), 1u64)
+                if pr.ready { t.state = .Write }
+            }
+            .Write => {
+                output[t.index] = t.plan
+                t.index += 1u64
+                t.state = .Pick
+            }
+            _ => { break }
+        }
+    }
+    used
+}

@@ -1,0 +1,1318 @@
+// Shared half of a Vulkan device (ports zrowui packages/native/src/gpu/vulkan/core.zig).
+// Owns device handles, submission queue tracking, suballocator, graveyard,
+// pipelines, atlas pair, atlas sets, empty 1x1 picture set, picture cache, FX6a, and effect programs.
+namespace zrowui_gpu_vulkan
+
+/// Default bounded GPU wait (10 s).
+pub const WAIT_NS: u64 = 10u64 * 1_000_000_000u64
+
+/// Device-local 2D image with a single view and suballocator placement.
+@derive(Copy, Eq, Show, Default)
+pub struct VkImage {
+    pub image: u64
+    pub view: u64
+    pub has_alloc: bool
+    pub alloc: MemAllocation
+    pub w: u32
+    pub h: u32
+}
+
+pub fn VkImage.empty() -> VkImage {
+    VkImage {
+        image: 0u64,
+        view: 0u64,
+        has_alloc: false,
+        alloc: MemAllocation {
+            memory: 0u64,
+            offset: 0u64,
+            size: 0u64,
+            block: 0u32,
+        },
+        w: 0u32,
+        h: 0u32,
+    }
+}
+
+/// What the graveyard frees once the serial it was retired at completes.
+@derive(Copy, Eq, Show)
+pub enum DeadKind {
+    Image,
+    Buffer,
+    Framebuffer,
+    CmdPool,
+    PictureSet,
+    View,
+    Swapchain,
+    Semaphore,
+    Pipeline,
+}
+
+@derive(Copy, Eq, Show)
+pub struct DeadItem {
+    pub kind: DeadKind
+    pub handle: u64
+    pub view: u64
+    pub mapped: u64
+    pub size: u64
+    pub has_alloc: bool
+    pub alloc: MemAllocation
+}
+
+pub fn DeadItem.image(img: VkImage) -> DeadItem {
+    DeadItem {
+        kind: .Image,
+        handle: img.image,
+        view: img.view,
+        mapped: 0u64,
+        size: 0u64,
+        has_alloc: img.has_alloc,
+        alloc: img.alloc,
+    }
+}
+
+pub fn DeadItem.buffer(b: HostBuffer) -> DeadItem {
+    DeadItem {
+        kind: .Buffer,
+        handle: b.buffer,
+        view: b.memory,
+        mapped: b.mapped,
+        size: b.size,
+        has_alloc: false,
+        alloc: VkImage.empty().alloc,
+    }
+}
+
+pub fn DeadItem.simple(kind: DeadKind, handle: u64) -> DeadItem {
+    DeadItem {
+        kind: kind,
+        handle: handle,
+        view: 0u64,
+        mapped: 0u64,
+        size: 0u64,
+        has_alloc: false,
+        alloc: VkImage.empty().alloc,
+    }
+}
+
+pub fn DeadItem.from_swapchain_dead(item: SwapchainDead) -> DeadItem {
+    match item.kind {
+        .Framebuffer => DeadItem.simple(.Framebuffer, item.handle),
+        .View => DeadItem.simple(.View, item.handle),
+        .Semaphore => DeadItem.simple(.Semaphore, item.handle),
+        .Swapchain => DeadItem.simple(.Swapchain, item.handle),
+    }
+}
+
+/// One glyph atlas image (mask R8 or colour RGBA8), refcounted across recording frames.
+@derive(Copy, Eq, Show)
+pub struct AtlasImage {
+    pub image: VkImage
+    pub id: u64
+    pub users: u32
+    pub retired: bool
+}
+
+/// Pending upload command buffer, staging buffers, and images retired behind it.
+pub struct Uploads {
+    pub pool: u64
+    pub cb: u64
+    pub staging: Vec<HostBuffer>
+    pub dead: Vec<DeadItem>
+}
+
+pub fn Uploads.empty() -> Uploads {
+    Uploads {
+        pool: 0u64,
+        cb: 0u64,
+        staging: Vec.new(),
+        dead: Vec.new(),
+    }
+}
+
+pub fn Uploads.has_pending(u: Uploads) -> bool {
+    u.cb != 0u64
+}
+
+/// One submission handed to `Core.submit`.
+@derive(Copy, Eq, Show, Default)
+pub struct Submission {
+    pub cb: u64
+    pub fence: u64
+    pub queries: u64
+    pub slot_index: u32
+    pub has_report: bool
+    pub surface_id: u64
+    pub wait_sem: u64
+    pub signal_sem: u64
+    pub is_fx_frame: bool
+}
+
+/// A frame queued behind held frames (`submit_frame`), carrying the upload snapshot taken at record time.
+pub struct QueuedFrame {
+    pub sub: Submission
+    pub upload: Uploads
+    pub owner_id: u64
+    pub slot_index: u32
+}
+
+/// A parked pair of glyph atlases (`create_atlas_set` / `swap_atlas_set`).
+/// Stores indices into `Core.atlas_pool` so ownership stays unique with zero duplication.
+pub struct AtlasSet {
+    pub id: u64
+    pub mask_idx: i32
+    pub color_idx: i32
+    pub reset_mask: bool
+    pub reset_color: bool
+    pub is_in: bool
+    pub alive: bool
+}
+
+/// Active atlas snapshot held by a frame while recording.
+@derive(Copy, Eq, Show)
+pub struct AtlasUse {
+    pub mask_id: u64
+    pub mask_view: u64
+    pub color_id: u64
+    pub color_view: u64
+}
+
+/// Target format pipeline handles returned by `Core.format_pipes`.
+@derive(Copy, Eq, Show, Default)
+pub struct FormatPipes {
+    pub is_bgra: bool
+    pub clear_rp: u64
+    pub load_rp: u64
+    pub general_pipe: u64
+    pub copy_pipe: u64
+}
+
+/// Shared Vulkan device state. Owned explicitly (no mutable globals).
+pub struct Core {
+    pub inst: VkInstance
+    pub phys: u64
+    pub dev: u64
+    pub queue_family: u32
+    pub mem_type_count: u32
+    pub mem_type_flags: [u32; 32]
+    pub timestamp_period: f32
+    pub timestamp_mask: u64
+    pub non_coherent_atom: u64
+    pub instance_cap: u32
+    pub storage_cap: u32
+    pub max_side: u32
+    pub max_viewport_w: u32
+    pub max_viewport_h: u32
+    pub host_bytes: u64
+    pub live_surfaces: u32
+    pub next_surface_id: u64
+    pub leaked_devices: u32
+
+    pub info: DeviceInfo
+    pub lost: bool
+    pub generation: u32
+    pub rebuilt: bool
+    pub dead: bool
+    pub cache_control_ext: bool
+    pub atlas_reset: [bool; 2]
+
+    pub completion: CompletionTracker
+    pub mem: Suballocator
+    pub graveyard: Graveyard<DeadItem>
+
+    pub passes: RenderPasses
+    pub layouts: Layouts
+    pub programs: Programs
+    pub set: PipelineSet
+    pub cache: u64
+    pub probe: CompileProbe
+    pub has_store: bool
+    pub store: CacheStore
+    pub loaded: Vec<u8>
+    pub archive: zrowui_gpu_core.PrepArchive
+    pub archive_bytes: u64
+
+    pub variants: Variants
+    pub bgra_ready: bool
+    pub bgra_passes: TargetPasses
+    pub bgra_general: u64
+    pub bgra_copy: u64
+    pub bgra_variants: Variants
+    pub bgra_ns: u64
+
+    pub uploads: Uploads
+    pub queued: Vec<QueuedFrame>
+
+    pub atlas_pool: Vec<AtlasImage>
+    pub mask_idx: i32
+    pub color_idx: i32
+    pub atlas_sets: Vec<AtlasSet>
+    pub next_atlas_id: u64
+    pub next_atlas_set_id: u64
+
+    pub picture_pool: u64
+    pub empty_picture: VkImage
+    pub empty_set: u64
+    pub pics: Pictures
+    pub fx_ctx: zrowui_gpu_core.Fx6aContext
+    pub fx_textures: Vec<FxTex>
+    pub fx_free_textures: Vec<u64>
+    pub fx_inflight: u32
+    pub effects: EffectPrograms
+}
+
+pub fn Core.new_empty(
+    inst: VkInstance,
+    phys: u64,
+    dev: u64,
+    queue_family: u32,
+    move info: DeviceInfo,
+    timestamp_period: f32,
+    timestamp_mask: u64,
+    non_coherent_atom: u64,
+    storage_cap: u32,
+    max_side: u32,
+    max_viewport_w: u32,
+    max_viewport_h: u32,
+    cache_control_ext: bool,
+    mem_type_count: u32,
+    mem_type_flags: [u32; 32],
+) -> Core {
+    let first_use = builds_at_first_use(info.driver_id, info.driver_info)
+    Core {
+        inst: inst,
+        phys: phys,
+        dev: dev,
+        queue_family: queue_family,
+        mem_type_count: mem_type_count,
+        mem_type_flags: mem_type_flags,
+        timestamp_period: timestamp_period,
+        timestamp_mask: timestamp_mask,
+        non_coherent_atom: non_coherent_atom,
+        instance_cap: 0u32,
+        storage_cap: storage_cap,
+        max_side: max_side,
+        max_viewport_w: max_viewport_w,
+        max_viewport_h: max_viewport_h,
+        host_bytes: 0u64,
+        live_surfaces: 0u32,
+        next_surface_id: 1u64,
+        leaked_devices: 0u32,
+        info: info,
+        lost: false,
+        generation: 0u32,
+        rebuilt: false,
+        dead: false,
+        cache_control_ext: cache_control_ext,
+        atlas_reset: [false, false],
+        completion: CompletionTracker.new(dev, timestamp_mask, timestamp_period, WAIT_NS),
+        mem: Suballocator.new(),
+        graveyard: Graveyard.new(),
+        passes: RenderPasses { clear: 0u64, load: 0u64, scratch_clear: 0u64, scratch_load: 0u64 },
+        layouts: Layouts {
+            set0: 0u64,
+            set1: 0u64,
+            sampler: 0u64,
+            layout: 0u64,
+            image_pass: 0u64,
+            halve_layout: 0u64,
+            fx6a_layout: 0u64,
+            copy_sampler: 0u64,
+            copy_set: 0u64,
+            copy_layout: 0u64,
+            shade_set0: 0u64,
+            shade_set1: 0u64,
+            shade_layout: 0u64,
+        },
+        programs: Programs {
+            render_vert: 0u64,
+            render_frag: 0u64,
+            render_core: 0u64,
+            halve: 0u64,
+            fx6a_down: 0u64,
+            fx6a_gaussian: 0u64,
+            fx6a_vert: 0u64,
+            fx6a_copy: 0u64,
+            render_replace: 0u64,
+            effect_vert: 0u64,
+        },
+        set: PipelineSet {
+            general: 0u64,
+            replace: 0u64,
+            halve: 0u64,
+            fx6a_down: 0u64,
+            fx6a_gaussian: 0u64,
+            fx6a_copy: 0u64,
+            general_ns: 0u64,
+            total_ns: 0u64,
+        },
+        cache: 0u64,
+        probe: CompileProbe.new(info.cache_control),
+        has_store: false,
+        store: CacheStore {
+            dir_path: "",
+            name: "",
+            id: CacheIdentity { vendor_id: 0u32, device_id: 0u32, cache_uuid: [0u8; 16] },
+            written: Vec.new(),
+            writes: 0u32,
+            discards: 0u32,
+            temp_seq: 0u32,
+        },
+        loaded: Vec.new(),
+        archive: .None,
+        archive_bytes: 0u64,
+        variants: Variants.new(first_use),
+        bgra_ready: false,
+        bgra_passes: TargetPasses { clear: 0u64, load: 0u64 },
+        bgra_general: 0u64,
+        bgra_copy: 0u64,
+        bgra_variants: Variants.new(first_use),
+        bgra_ns: 0u64,
+        uploads: Uploads.empty(),
+        queued: Vec.new(),
+        atlas_pool: Vec.new(),
+        mask_idx: -1i32,
+        color_idx: -1i32,
+        atlas_sets: Vec.new(),
+        next_atlas_id: 1u64,
+        next_atlas_set_id: 1u64,
+        picture_pool: 0u64,
+        empty_picture: VkImage.empty(),
+        empty_set: 0u64,
+        pics: Pictures.new(),
+        fx_ctx: zrowui_gpu_core.Fx6aContext.new(),
+        fx_textures: Vec.new(),
+        fx_free_textures: Vec.new(),
+        fx_inflight: 0u32,
+        effects: EffectPrograms.new(),
+    }
+}
+
+pub fn Core.memory_type_for(c: Core, bits: u32, want: u32, prefer: u32) -> Option<u32> {
+    pick_memory_type(c.mem_type_count, c.mem_type_flags, bits, want, prefer)
+}
+
+pub fn Core.make_image(mut c: Core, w: u32, h: u32, format: i32, usage: u32) -> VkImage needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let image: u64 = 0u64
+    let req_size: u64 = 0u64
+    let req_align: u64 = 0u64
+    let type_bits: u32 = 0u32
+    let dedicated: i32 = 0i32
+    check_vk(
+        VkDlBridgeC.make_image(c.dev, w, h, format, usage, mut image, mut req_size, mut req_align, mut type_bits, mut dedicated),
+        .Resource,
+    )?
+    let dev_local = zrowui_vulkan_gen.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+    let type_opt = c.memory_type_for(type_bits, dev_local, 0u32)
+    let type_index = match type_opt {
+        .Some(t) => t,
+        .None => match c.memory_type_for(type_bits, 0u32, 0u32) {
+            .Some(t2) => t2,
+            .None => {
+                VkDlBridgeC.destroy_image(c.dev, image)
+                fail .Resource
+            },
+        },
+    }
+    let req = MemRequest {
+        size: req_size,
+        alignment: req_align,
+        type_index: type_index,
+        kind: .Image,
+        dedicated: dedicated != 0i32,
+        image: image,
+    }
+    let alloc = c.mem.alloc_vk(c.dev, req) catch {
+        MemError.OutOfMemory => {
+            VkDlBridgeC.destroy_image(c.dev, image)
+            fail .OutOfMemory
+        },
+        MemError.Resource => {
+            VkDlBridgeC.destroy_image(c.dev, image)
+            fail .Resource
+        },
+    }
+    let bind_r = VkDlBridgeC.bind_image_memory(c.dev, image, alloc.memory, alloc.offset)
+    if bind_r != 0i32 {
+        c.mem.free_vk(c.dev, alloc)
+        VkDlBridgeC.destroy_image(c.dev, image)
+        check_vk(bind_r, .Resource)?
+    }
+    let view: u64 = 0u64
+    let view_r = VkDlBridgeC.make_image_view(c.dev, image, format, mut view)
+    if view_r != 0i32 {
+        c.mem.free_vk(c.dev, alloc)
+        VkDlBridgeC.destroy_image(c.dev, image)
+        check_vk(view_r, .Resource)?
+    }
+    VkImage { image: image, view: view, has_alloc: true, alloc: alloc, w: w, h: h }
+}
+
+/// A picture that another part of the device writes, taken over without a copy: `buffer` is an `AHardwareBuffer *`.
+pub fn Core.import_live(mut c: Core, buffer: u64, w: u32, h: u32) -> VkImage needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let image: u64 = 0u64
+    let memory: u64 = 0u64
+    let size: u64 = 0u64
+    let format: i32 = 0i32
+    check_vk(VkDlBridgeC.import_live_fmt(c.dev, buffer, w, h, mut image, mut memory, mut size, mut format), .Resource)?
+    let alloc = MemAllocation { memory: memory, offset: 0u64, size: size, block: MEM_DEDICATED_BLOCK }
+    c.mem.allocations += 1u32
+    c.mem.bytes += size
+    let view: u64 = 0u64
+    let r = VkDlBridgeC.make_image_view(c.dev, image, format, mut view)
+    if r != 0i32 {
+        VkDlBridgeC.destroy_image(c.dev, image)
+        c.mem.free_vk(c.dev, alloc)
+        check_vk(r, .Resource)?
+    }
+    VkImage { image: image, view: view, has_alloc: true, alloc: alloc, w: w, h: h }
+}
+
+pub fn Core.free_image(mut c: Core, img: VkImage) needs { VkDlBridgeC } {
+    if img.view != 0u64 {
+        VkDlBridgeC.destroy_image_view(c.dev, img.view)
+    }
+    if img.image != 0u64 {
+        VkDlBridgeC.destroy_image(c.dev, img.image)
+    }
+    if img.has_alloc {
+        c.mem.free_vk(c.dev, img.alloc)
+    }
+}
+
+pub fn Core.make_host_buffer(mut c: Core, size: u64, usage: u32, prefer: u32) -> HostBuffer needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let buf: u64 = 0u64
+    let mem: u64 = 0u64
+    let mapped: u64 = 0u64
+    let coherent: i32 = 0i32
+    let flags_slice = c.mem_type_flags[0u64..c.mem_type_count.to_u64()]
+    check_vk(
+        VkDlBridgeC.make_host_buffer(c.dev, size, usage, flags_slice, prefer, mut buf, mut mem, mut mapped, mut coherent),
+        .Resource,
+    )?
+    c.host_bytes += size
+    HostBuffer { buffer: buf, memory: mem, mapped: mapped, size: size, coherent: coherent != 0i32 }
+}
+
+pub fn Core.free_host_buffer(mut c: Core, b: HostBuffer) needs { VkDlBridgeC } {
+    if b.size != 0u64 && c.host_bytes >= b.size {
+        c.host_bytes -= b.size
+    }
+    if b.buffer != 0u64 || b.memory != 0u64 {
+        VkDlBridgeC.free_host_buffer(c.dev, b.buffer, b.memory, b.mapped)
+    }
+}
+
+pub fn Core.flush_buffer(c: Core, b: HostBuffer) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if b.coherent {
+        return
+    }
+    check_vk(VkDlBridgeC.flush_memory(c.dev, b.memory), .Resource)?
+}
+
+pub fn Core.invalidate_buffer(c: Core, b: HostBuffer) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if b.coherent {
+        return
+    }
+    check_vk(VkDlBridgeC.invalidate_memory(c.dev, b.memory), .Resource)?
+}
+
+fn Core.free_dead_item(mut c: Core, item: DeadItem) needs { VkDlBridgeC } {
+    match item.kind {
+        .Image => c.free_image(VkImage {
+            image: item.handle,
+            view: item.view,
+            has_alloc: item.has_alloc,
+            alloc: item.alloc,
+            w: 0u32,
+            h: 0u32,
+        }),
+        .Buffer => c.free_host_buffer(HostBuffer {
+            buffer: item.handle,
+            memory: item.view,
+            mapped: item.mapped,
+            size: item.size,
+            coherent: false,
+        }),
+        .Framebuffer => VkDlBridgeC.destroy_framebuffer(c.dev, item.handle),
+        .CmdPool => VkDlBridgeC.destroy_cmd_pool(c.dev, item.handle),
+        .PictureSet => c.pics.recycle_set(item.handle),
+        .View => VkDlBridgeC.destroy_image_view(c.dev, item.handle),
+        .Swapchain => VkDlBridgeC.swapchain_destroy(c.dev, item.handle),
+        .Semaphore => VkDlBridgeC.destroy_semaphore(c.dev, item.handle),
+        .Pipeline => VkDlBridgeC.destroy_pipeline(c.dev, item.handle),
+    }
+}
+
+pub fn Core.retire_at(mut c: Core, serial: u64, item: DeadItem) {
+    c.graveyard.retire(serial, item)
+}
+
+pub fn Core.retire_now(mut c: Core, item: DeadItem) {
+    if !c.uploads.has_pending() && c.queued.len() == 0u64 {
+        c.graveyard.retire(c.completion.submitted, item)
+    } else {
+        c.uploads.dead.push(item)
+    }
+}
+
+pub fn Core.collect(mut c: Core) needs { VkDlBridgeC } {
+    if c.lost {
+        return
+    }
+    let ready = c.graveyard.collect_ready(c.completion.completed)
+    for item in ready {
+        c.free_dead_item(item)
+    }
+}
+
+pub fn Core.collect_idle(mut c: Core) needs { VkDlBridgeC } {
+    let ready = c.graveyard.collect_ready(std.u64.MAX)
+    for item in ready {
+        c.free_dead_item(item)
+    }
+}
+
+fn Core.abandon_upload(mut c: Core, mut up: Uploads) needs { VkDlBridgeC } {
+    if up.pool != 0u64 {
+        VkDlBridgeC.destroy_cmd_pool(c.dev, up.pool)
+    }
+    for b in up.staging {
+        c.free_host_buffer(b)
+    }
+    up.staging.clear()
+    let serial = c.completion.submitted
+    for d in up.dead {
+        c.retire_at(serial, d)
+    }
+    up.dead.clear()
+    up.pool = 0u64
+    up.cb = 0u64
+}
+
+fn Core.ensure_upload_cb(mut c: Core) -> u64 needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if c.uploads.cb != 0u64 {
+        return c.uploads.cb
+    }
+    let pool: u64 = 0u64
+    check_vk(VkDlBridgeC.make_cmd_pool(c.dev, c.queue_family, mut pool), .Resource)?
+    let cb: u64 = 0u64
+    if VkDlBridgeC.alloc_cmd_buf(c.dev, pool, mut cb) != 0i32 || VkDlBridgeC.begin_cmd_buf(c.dev, cb) != 0i32 {
+        VkDlBridgeC.destroy_cmd_pool(c.dev, pool)
+        fail .Resource
+    }
+    c.uploads.pool = pool
+    c.uploads.cb = cb
+    cb
+}
+
+pub fn Core.record_upload(
+    mut c: Core,
+    img: VkImage,
+    fresh: bool,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    bpp: u32,
+    src: [u8],
+    src_stride: u64,
+) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let row_bytes = w.to_u64() * bpp.to_u64()
+    let total = row_bytes * h.to_u64()
+    let alloc_sz = if total < 4u64 { 4u64 } else { total }
+    let staging = c.make_host_buffer(
+        alloc_sz,
+        zrowui_vulkan_gen.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        zrowui_vulkan_gen.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    )?
+    for row in 0u64..h.to_u64() {
+        let from = (y.to_u64() + row) * src_stride + x.to_u64() * bpp.to_u64()
+        let wr = VkDlBridgeC.mapped_write(staging.mapped, row * row_bytes, src[from..(from + row_bytes)])
+        if wr != 0i32 {
+            c.free_host_buffer(staging)
+            fail .Resource
+        }
+    }
+    c.flush_buffer(staging) catch {
+        e => {
+            c.free_host_buffer(staging)
+            fail e
+        },
+    }
+    c.uploads.staging.push(staging)
+    let cb = c.ensure_upload_cb()?
+    let old_layout = if fresh {
+        zrowui_vulkan_gen.VK_IMAGE_LAYOUT_UNDEFINED.raw
+    } else {
+        zrowui_vulkan_gen.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL.raw
+    }
+    let src_stage = if fresh {
+        zrowui_vulkan_gen.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+    } else {
+        zrowui_vulkan_gen.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+    }
+    let src_access = if fresh { 0u32 } else { zrowui_vulkan_gen.VK_ACCESS_SHADER_READ_BIT }
+    VkDlBridgeC.cmd_image_barrier(
+        c.dev,
+        cb,
+        src_stage,
+        zrowui_vulkan_gen.VK_PIPELINE_STAGE_TRANSFER_BIT,
+        src_access,
+        zrowui_vulkan_gen.VK_ACCESS_TRANSFER_WRITE_BIT,
+        old_layout,
+        zrowui_vulkan_gen.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL.raw,
+        img.image,
+    )
+    VkDlBridgeC.cmd_copy_buf_to_image(c.dev, cb, staging.buffer, img.image, x.to_i32(), y.to_i32(), w, h)
+    VkDlBridgeC.cmd_image_barrier(
+        c.dev,
+        cb,
+        zrowui_vulkan_gen.VK_PIPELINE_STAGE_TRANSFER_BIT,
+        zrowui_vulkan_gen.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | zrowui_vulkan_gen.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        zrowui_vulkan_gen.VK_ACCESS_TRANSFER_WRITE_BIT,
+        zrowui_vulkan_gen.VK_ACCESS_SHADER_READ_BIT,
+        zrowui_vulkan_gen.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL.raw,
+        zrowui_vulkan_gen.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL.raw,
+        img.image,
+    )
+}
+
+pub fn Core.upload_image(mut c: Core, img: VkImage, w: u32, h: u32, bpp: u32, pixels: [u8]) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    c.record_upload(img, true, 0u32, 0u32, w, h, bpp, pixels, w.to_u64() * bpp.to_u64())?
+}
+
+/// Stages tightly packed pixels from a raw host pointer (`ImageRef.pixels`) into `img`.
+pub fn Core.record_upload_from_ptr(
+    mut c: Core,
+    img: VkImage,
+    w: u32,
+    h: u32,
+    bpp: u32,
+    src_ptr: u64,
+) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let total = w.to_u64() * h.to_u64() * bpp.to_u64()
+    if src_ptr == 0u64 || total == 0u64 {
+        fail .Invalid
+    }
+    let alloc_sz = if total < 4u64 { 4u64 } else { total }
+    let staging = c.make_host_buffer(
+        alloc_sz,
+        zrowui_vulkan_gen.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        zrowui_vulkan_gen.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    )?
+    let wr = VkDlBridgeC.mapped_write_from_ptr(staging.mapped, 0u64, src_ptr, total)
+    if wr != 0i32 {
+        c.free_host_buffer(staging)
+        fail .Resource
+    }
+    c.flush_buffer(staging) catch {
+        e => {
+            c.free_host_buffer(staging)
+            fail e
+        },
+    }
+    c.uploads.staging.push(staging)
+    let cb = c.ensure_upload_cb()?
+    VkDlBridgeC.cmd_image_barrier(
+        c.dev,
+        cb,
+        zrowui_vulkan_gen.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        zrowui_vulkan_gen.VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0u32,
+        zrowui_vulkan_gen.VK_ACCESS_TRANSFER_WRITE_BIT,
+        zrowui_vulkan_gen.VK_IMAGE_LAYOUT_UNDEFINED.raw,
+        zrowui_vulkan_gen.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL.raw,
+        img.image,
+    )
+    VkDlBridgeC.cmd_copy_buf_to_image(c.dev, cb, staging.buffer, img.image, 0i32, 0i32, w, h)
+    VkDlBridgeC.cmd_image_barrier(
+        c.dev,
+        cb,
+        zrowui_vulkan_gen.VK_PIPELINE_STAGE_TRANSFER_BIT,
+        zrowui_vulkan_gen.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | zrowui_vulkan_gen.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        zrowui_vulkan_gen.VK_ACCESS_TRANSFER_WRITE_BIT,
+        zrowui_vulkan_gen.VK_ACCESS_SHADER_READ_BIT,
+        zrowui_vulkan_gen.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL.raw,
+        zrowui_vulkan_gen.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL.raw,
+        img.image,
+    )
+}
+
+pub fn atlas_vk_format(color: bool) -> i32 {
+    if color {
+        zrowui_vulkan_gen.VK_FORMAT_R8G8B8A8_UNORM.raw
+    } else {
+        zrowui_vulkan_gen.VK_FORMAT_R8_UNORM.raw
+    }
+}
+
+fn Core.drop_atlas_slot(mut c: Core, idx: i32) {
+    if idx < 0i32 || idx.to_u64() >= c.atlas_pool.len() {
+        return
+    }
+    let i = idx.to_u64()
+    c.atlas_pool[i].retired = true
+    if c.atlas_pool[i].users == 0u32 {
+        let img = c.atlas_pool[i].image
+        c.atlas_pool[i].image = VkImage.empty()
+        if img.image != 0u64 {
+            c.retire_now(DeadItem.image(img))
+        }
+    }
+}
+
+fn Core.store_atlas_slot(mut c: Core, entry: AtlasImage) -> i32 {
+    for i in 0u64..c.atlas_pool.len() {
+        if c.atlas_pool[i].image.image == 0u64 && c.atlas_pool[i].users == 0u32 {
+            c.atlas_pool[i] = entry
+            return i.to_i32()
+        }
+    }
+    let new_idx = c.atlas_pool.len().to_i32()
+    c.atlas_pool.push(entry)
+    new_idx
+}
+
+pub fn Core.set_atlas(mut c: Core, color: bool, w: u32, h: u32, pixels: [u8]) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let bpp: u32 = if color { 4u32 } else { 1u32 }
+    if w == 0u32 || h == 0u32 || w > c.max_side || h > c.max_side || pixels.len() != w.to_u64() * h.to_u64() * bpp.to_u64() {
+        fail .Invalid
+    }
+    let usage = zrowui_vulkan_gen.VK_IMAGE_USAGE_SAMPLED_BIT | zrowui_vulkan_gen.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    let img = c.make_image(w, h, atlas_vk_format(color), usage)?
+    c.record_upload(img, true, 0u32, 0u32, w, h, bpp, pixels, w.to_u64() * bpp.to_u64()) catch {
+        e => {
+            c.free_image(img)
+            fail e
+        },
+    }
+    let id = c.next_atlas_id
+    c.next_atlas_id += 1u64
+    let new_idx = c.store_atlas_slot(AtlasImage { image: img, id: id, users: 0u32, retired: false })
+    if color {
+        c.drop_atlas_slot(c.color_idx)
+        c.color_idx = new_idx
+    } else {
+        c.drop_atlas_slot(c.mask_idx)
+        c.mask_idx = new_idx
+    }
+}
+
+pub fn Core.update_atlas(mut c: Core, color: bool, x: u32, y: u32, w: u32, h: u32, stride_w: u32, pixels: [u8]) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let bpp: u32 = if color { 4u32 } else { 1u32 }
+    let idx = if color { c.color_idx } else { c.mask_idx }
+    if idx < 0i32 || idx.to_u64() >= c.atlas_pool.len() {
+        fail .Invalid
+    }
+    if w == 0u32 || h == 0u32 {
+        return
+    }
+    let img = c.atlas_pool[idx.to_u64()].image
+    if x.to_u64() + w.to_u64() > img.w.to_u64() || y.to_u64() + h.to_u64() > img.h.to_u64() || stride_w < img.w {
+        fail .Invalid
+    }
+    if pixels.len() < (y.to_u64() + h.to_u64()) * stride_w.to_u64() * bpp.to_u64() {
+        fail .Invalid
+    }
+    c.record_upload(img, false, x, y, w, h, bpp, pixels, stride_w.to_u64() * bpp.to_u64())?
+}
+
+pub fn Core.atlas_size(c: Core, color: bool) -> [u32; 2] {
+    let idx = if color { c.color_idx } else { c.mask_idx }
+    if idx < 0i32 || idx.to_u64() >= c.atlas_pool.len() {
+        return [0u32, 0u32]
+    }
+    let img = c.atlas_pool[idx.to_u64()].image
+    [img.w, img.h]
+}
+
+pub fn Core.use_atlases(mut c: Core) -> Option<AtlasUse> {
+    if c.mask_idx < 0i32 || c.color_idx < 0i32 {
+        return .None
+    }
+    let mi = c.mask_idx.to_u64()
+    let ci = c.color_idx.to_u64()
+    c.atlas_pool[mi].users += 1u32
+    c.atlas_pool[ci].users += 1u32
+    .Some(AtlasUse {
+        mask_id: c.atlas_pool[mi].id,
+        mask_view: c.atlas_pool[mi].image.view,
+        color_id: c.atlas_pool[ci].id,
+        color_view: c.atlas_pool[ci].image.view,
+    })
+}
+
+pub fn Core.release_atlases(mut c: Core, use: AtlasUse) {
+    for i in 0u64..c.atlas_pool.len() {
+        if c.atlas_pool[i].id == use.mask_id || c.atlas_pool[i].id == use.color_id {
+            if c.atlas_pool[i].users > 0u32 {
+                c.atlas_pool[i].users -= 1u32
+            }
+            if c.atlas_pool[i].retired && c.atlas_pool[i].users == 0u32 && c.atlas_pool[i].image.image != 0u64 {
+                let img = c.atlas_pool[i].image
+                c.atlas_pool[i].image = VkImage.empty()
+                c.retire_now(DeadItem.image(img))
+            }
+        }
+    }
+}
+
+pub fn Core.make_empty_picture(mut c: Core) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let types: [u32; 2] = [
+        zrowui_vulkan_gen.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE.raw.to_u32(),
+        zrowui_vulkan_gen.VK_DESCRIPTOR_TYPE_SAMPLER.raw.to_u32(),
+    ]
+    let counts: [u32; 2] = [IMAGE_LEVELS, 1u32]
+    let pool: u64 = 0u64
+    check_vk(VkDlBridgeC.make_desc_pool(c.dev, 1u32, types[0u64..2u64], counts[0u64..2u64], 2u32, mut pool), .Resource)?
+    c.picture_pool = pool
+    let layouts: [u64; 1] = [c.layouts.set1]
+    let sets: [u64; 1] = [0u64]
+    check_vk(VkDlBridgeC.alloc_desc_sets(c.dev, pool, layouts[0u64..1u64], 1u32, mut sets[0u64..1u64]), .Resource)?
+    c.empty_set = sets[0]
+    let usage = zrowui_vulkan_gen.VK_IMAGE_USAGE_SAMPLED_BIT | zrowui_vulkan_gen.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    c.empty_picture = c.make_image(1u32, 1u32, zrowui_vulkan_gen.VK_FORMAT_R8G8B8A8_UNORM.raw, usage)?
+    let zero: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    c.record_upload(c.empty_picture, true, 0u32, 0u32, 1u32, 1u32, 4u32, zero[0u64..4u64], 4u64)?
+    let views: Vec<u64> = Vec.with_capacity(IMAGE_LEVELS.to_u64())
+    for _i in 0u32..IMAGE_LEVELS {
+        views.push(c.empty_picture.view)
+    }
+    VkDlBridgeC.update_desc_set1_levels(
+        c.dev,
+        c.empty_set,
+        views.view_of(),
+        zrowui_vulkan_gen.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL.raw,
+    )
+}
+
+pub fn Core.create_atlas_set(mut c: Core) -> u64 needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let id = c.next_atlas_set_id
+    c.next_atlas_set_id += 1u64
+    let placed = false
+    for i in 0u64..c.atlas_sets.len() {
+        if !c.atlas_sets[i].alive {
+            c.atlas_sets[i] = AtlasSet {
+                id: id,
+                mask_idx: -1i32,
+                color_idx: -1i32,
+                reset_mask: true,
+                reset_color: true,
+                is_in: false,
+                alive: true,
+            }
+            placed = true
+            break
+        }
+    }
+    if !placed {
+        c.atlas_sets.push(AtlasSet {
+            id: id,
+            mask_idx: -1i32,
+            color_idx: -1i32,
+            reset_mask: true,
+            reset_color: true,
+            is_in: false,
+            alive: true,
+        })
+    }
+    c.swap_atlas_set(id)
+    let mask_px: [u8; 1] = [0u8]
+    let col_px: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let r1: Result<(), zrowui_gpu_core.GpuError> = try {
+        c.set_atlas(false, 1u32, 1u32, mask_px[0u64..1u64])?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    let r2: Result<(), zrowui_gpu_core.GpuError> = try {
+        c.set_atlas(true, 1u32, 1u32, col_px[0u64..4u64])?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    c.atlas_reset = [true, true]
+    c.swap_atlas_set(id)
+    match r1 {
+        .Ok(()) => {},
+        .Err(e) => {
+            c.destroy_atlas_set(id)
+            fail e
+        },
+    }
+    match r2 {
+        .Ok(()) => {},
+        .Err(e) => {
+            c.destroy_atlas_set(id)
+            fail e
+        },
+    }
+    id
+}
+
+pub fn Core.swap_atlas_set(mut c: Core, id: u64) {
+    let found: i32 = -1i32
+    for i in 0u64..c.atlas_sets.len() {
+        if c.atlas_sets[i].alive && c.atlas_sets[i].id == id {
+            found = i.to_i32()
+            break
+        }
+    }
+    if found < 0i32 {
+        return
+    }
+    let idx = found.to_u64()
+    let old_mask_idx = c.mask_idx
+    let old_color_idx = c.color_idx
+    let old_rm = c.atlas_reset[0]
+    let old_rc = c.atlas_reset[1]
+
+    c.mask_idx = c.atlas_sets[idx].mask_idx
+    c.color_idx = c.atlas_sets[idx].color_idx
+    c.atlas_reset = [c.atlas_sets[idx].reset_mask, c.atlas_sets[idx].reset_color]
+
+    c.atlas_sets[idx].mask_idx = old_mask_idx
+    c.atlas_sets[idx].color_idx = old_color_idx
+    c.atlas_sets[idx].reset_mask = old_rm
+    c.atlas_sets[idx].reset_color = old_rc
+    c.atlas_sets[idx].is_in = !c.atlas_sets[idx].is_in
+}
+
+pub fn Core.destroy_atlas_set(mut c: Core, id: u64) {
+    let found: i32 = -1i32
+    for i in 0u64..c.atlas_sets.len() {
+        if c.atlas_sets[i].alive && c.atlas_sets[i].id == id {
+            found = i.to_i32()
+            break
+        }
+    }
+    if found < 0i32 {
+        return
+    }
+    let idx = found.to_u64()
+    if c.atlas_sets[idx].is_in {
+        c.swap_atlas_set(id)
+    }
+    if c.atlas_sets[idx].mask_idx >= 0i32 {
+        c.drop_atlas_slot(c.atlas_sets[idx].mask_idx)
+        c.atlas_sets[idx].mask_idx = -1i32
+    }
+    if c.atlas_sets[idx].color_idx >= 0i32 {
+        c.drop_atlas_slot(c.atlas_sets[idx].color_idx)
+        c.atlas_sets[idx].color_idx = -1i32
+    }
+    c.atlas_sets[idx].alive = false
+}
+
+pub fn Core.submit_with_upload(mut c: Core, sub: Submission, mut up: Uploads, is_snapshot: bool) -> u64 needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if c.lost {
+        c.abandon_upload(mut up)
+        fail .FrameFailed
+    }
+    let upload_cb: u64 = 0u64
+    if up.cb != 0u64 {
+        let er = VkDlBridgeC.end_cmd_buf(c.dev, up.cb)
+        if er != 0i32 {
+            c.lost = true
+            c.abandon_upload(mut up)
+            fail .FrameFailed
+        }
+        upload_cb = up.cb
+    }
+    let sr = VkDlBridgeC.queue_submit(c.dev, upload_cb, sub.cb, sub.wait_sem, sub.signal_sem, sub.fence)
+    if sr != 0i32 {
+        c.lost = true
+        c.abandon_upload(mut up)
+        fail .FrameFailed
+    }
+    if sub.is_fx_frame {
+        c.fx_inflight += 1u32
+    }
+    let serial = c.completion.push(sub.fence, sub.queries, sub.slot_index, sub.has_report, sub.surface_id)
+    if up.pool != 0u64 {
+        c.retire_at(serial, DeadItem.simple(.CmdPool, up.pool))
+        for b in up.staging {
+            c.retire_at(serial, DeadItem.buffer(b))
+        }
+        up.staging.clear()
+    }
+    for d in up.dead {
+        c.retire_at(serial, d)
+    }
+    up.dead.clear()
+    if is_snapshot {
+        let _keep = true
+    }
+    serial
+}
+
+pub fn Core.submit(mut c: Core, sub: Submission) -> u64 needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let empty_up = Uploads.empty()
+    c.submit_with_upload(sub, mut empty_up, false)?
+}
+
+pub fn Core.submit_alone(mut c: Core, sub: Submission) -> u64 needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if c.queued.len() != 0u64 {
+        fail .Busy
+    }
+    let up = c.uploads
+    c.uploads = Uploads.empty()
+    c.submit_with_upload(sub, mut up, false)?
+}
+
+pub fn Core.submit_frame(mut c: Core, sub: Submission, owner_id: u64, slot_index: u32, hold: bool) -> Option<u64> needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    if !hold && c.queued.len() == 0u64 {
+        let up = c.uploads
+        c.uploads = Uploads.empty()
+        return .Some(c.submit_with_upload(sub, mut up, false)?)
+    }
+    if c.lost {
+        fail .FrameFailed
+    }
+    let up = std.mem.replace(mut c.uploads, Uploads.empty())
+    c.queued.push(QueuedFrame { sub: sub, upload: up, owner_id: owner_id, slot_index: slot_index })
+    .None
+}
+
+pub fn Core.flush_queued(mut c: Core) -> Vec<(u64, u32, Option<u64>)> needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let results: Vec<(u64, u32, Option<u64>)> = Vec.new()
+    let pending = std.mem.replace(mut c.queued, Vec.new())
+    let had_err = false
+    let first_err: zrowui_gpu_core.GpuError = .FrameFailed
+    for q in mut pending {
+        if !had_err {
+            let q_up = std.mem.replace(mut q.upload, Uploads.empty())
+            let r = c.submit_with_upload(q.sub, mut q_up, true) catch {
+                e => {
+                    had_err = true
+                    first_err = e
+                    results.push((q.owner_id, q.slot_index, .None))
+                    continue
+                },
+            }
+            results.push((q.owner_id, q.slot_index, .Some(r)))
+        } else {
+            let q_up2 = std.mem.replace(mut q.upload, Uploads.empty())
+            c.abandon_upload(mut q_up2)
+            results.push((q.owner_id, q.slot_index, .None))
+        }
+    }
+    if had_err {
+        fail first_err
+    }
+    results
+}
+
+pub fn Core.rgba_pipes(c: Core) -> FormatPipes {
+    FormatPipes {
+        is_bgra: false,
+        clear_rp: c.passes.clear,
+        load_rp: c.passes.load,
+        general_pipe: c.set.general,
+        copy_pipe: c.set.fx6a_copy,
+    }
+}
+
+pub fn sub_sat_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+pub fn Core.format_pipes(mut c: Core, format: TargetFormat) -> FormatPipes needs { VkDlBridgeC, zrowui_ffi_shims.ThreadShimC } fails { zrowui_gpu_core.GpuError } {
+    match format {
+        .Rgba8 => c.rgba_pipes(),
+        .Bgra8 => {
+            if !c.bgra_ready {
+                let t0 = zrowui_ffi_shims.ThreadShimC.monotonic_ns()
+                let passes = TargetPasses.create(c.dev, TargetFormat.Bgra8.vk_format())?
+                let general = create_general_pipeline(c.dev, c.cache, mut c.probe, c.layouts, passes.clear, c.programs) catch {
+                    e => {
+                        passes.destroy(c.dev)
+                        fail e
+                    },
+                }
+                let copy = create_copy_pipeline(c.dev, c.cache, mut c.probe, c.layouts, passes.clear, c.programs) catch {
+                    e => {
+                        VkDlBridgeC.destroy_pipeline(c.dev, general)
+                        passes.destroy(c.dev)
+                        fail e
+                    },
+                }
+                c.bgra_passes = passes
+                c.bgra_general = general
+                c.bgra_copy = copy
+                c.bgra_ns = sub_sat_u64(zrowui_ffi_shims.ThreadShimC.monotonic_ns(), t0)
+                c.bgra_ready = true
+            }
+            FormatPipes {
+                is_bgra: true,
+                clear_rp: c.bgra_passes.clear,
+                load_rp: c.bgra_passes.load,
+                general_pipe: c.bgra_general,
+                copy_pipe: c.bgra_copy,
+            }
+        },
+    }
+}
+
+pub fn Core.cache_data(c: Core) -> Vec<u8> needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    for _attempt in 0u32..4u32 {
+        let size: u64 = 0u64
+        let empty: [u8; 0] = []
+        check_vk(VkDlBridgeC.get_pipeline_cache_data(c.dev, c.cache, mut empty[0u64..0u64], mut size), .Resource)?
+        let buf: Vec<u8> = Vec.with_capacity(size)
+        for _i in 0u64..size {
+            buf.push(0u8)
+        }
+        let got = size
+        let r = VkDlBridgeC.get_pipeline_cache_data(c.dev, c.cache, mut buf.items.slice_mut(0u64, size), mut got)
+        if r == 0i32 {
+            if got < size {
+                return buf.slice(0u64, got)
+            }
+            return buf
+        }
+        if r != zrowui_vulkan_gen.VK_INCOMPLETE.raw {
+            check_vk(r, .Resource)?
+        }
+    }
+    fail .Resource
+}
+
+pub fn Core.save_cache(mut c: Core) needs { VkDlBridgeC, std.sys.Fs } {
+    if !c.has_store || c.cache == 0u64 {
+        return
+    }
+    let data = c.cache_data() catch {
+        _ => { return },
+    }
+    c.store.save(data.view_of())
+}
+
+fn Core.drop_pre_cache(mut c: Core, is_final: bool) needs { VkDlBridgeC } {
+    c.effects.finish()
+    c.effects.drop_device(c.dev)
+    c.pics_deinit_vk()
+    c.fx_deinit_vk()
+    let pending_q = std.mem.replace(mut c.queued, Vec.new())
+    for q in mut pending_q {
+        let q_up = std.mem.replace(mut q.upload, Uploads.empty())
+        c.abandon_upload(mut q_up)
+    }
+    let pending_up = c.uploads
+    c.uploads = Uploads.empty()
+    c.abandon_upload(mut pending_up)
+    c.collect_idle()
+    c.pics.destroy_pools(c.dev)
+    for i in 0u64..c.atlas_pool.len() {
+        if c.atlas_pool[i].image.image != 0u64 {
+            let img = c.atlas_pool[i].image
+            c.atlas_pool[i].image = VkImage.empty()
+            c.atlas_pool[i].users = 0u32
+            c.free_image(img)
+        }
+    }
+    c.mask_idx = -1i32
+    c.color_idx = -1i32
+    if is_final {
+        c.atlas_sets.clear()
+    }
+    if c.empty_picture.image != 0u64 {
+        let ep = c.empty_picture
+        c.empty_picture = VkImage.empty()
+        c.free_image(ep)
+    }
+    if c.picture_pool != 0u64 {
+        VkDlBridgeC.destroy_desc_pool(c.dev, c.picture_pool)
+        c.picture_pool = 0u64
+        c.empty_set = 0u64
+    }
+    let v_pipes = c.variants.take_ready_pipelines()
+    for p in v_pipes {
+        VkDlBridgeC.destroy_pipeline(c.dev, p)
+    }
+    let bv_pipes = c.bgra_variants.take_ready_pipelines()
+    for p in bv_pipes {
+        VkDlBridgeC.destroy_pipeline(c.dev, p)
+    }
+    if c.bgra_general != 0u64 {
+        VkDlBridgeC.destroy_pipeline(c.dev, c.bgra_general)
+        c.bgra_general = 0u64
+    }
+    if c.bgra_copy != 0u64 {
+        VkDlBridgeC.destroy_pipeline(c.dev, c.bgra_copy)
+        c.bgra_copy = 0u64
+    }
+    c.bgra_passes.destroy(c.dev)
+    c.bgra_ready = false
+}
+
+fn Core.drop_post_cache(mut c: Core) needs { VkDlBridgeC } {
+    c.set.destroy(c.dev)
+    c.programs.destroy(c.dev)
+    if c.cache != 0u64 {
+        VkDlBridgeC.destroy_pipeline_cache(c.dev, c.cache)
+        c.cache = 0u64
+    }
+    c.layouts.destroy(c.dev)
+    c.passes.destroy(c.dev)
+    let _clean = c.mem.deinit_vk(c.dev)
+}
+
+pub fn Core.drop_device_objects(mut c: Core, is_final: bool) needs { VkDlBridgeC, std.sys.Fs } {
+    c.drop_pre_cache(is_final)
+    if is_final {
+        c.save_cache()
+    }
+    c.drop_post_cache()
+}
+
+pub fn Core.drop_device_objects_no_fs(mut c: Core, is_final: bool) needs { VkDlBridgeC } {
+    c.drop_pre_cache(is_final)
+    c.drop_post_cache()
+}
+
+fn Core.retire_preflight(mut c: Core) -> bool needs { VkDlBridgeC } {
+    if c.dead {
+        c.leaked_devices += 1u32
+        return false
+    }
+    c.variants.finish()
+    c.bgra_variants.finish()
+    c.effects.finish()
+    if c.live_surfaces != 0u32 {
+        let _ok = c.completion.finish()
+        c.leaked_devices += 1u32
+        return false
+    }
+    if !c.completion.finish() {
+        c.leaked_devices += 1u32
+        return false
+    }
+    if VkDlBridgeC.dev_wait_idle(c.dev) != 0i32 {
+        c.leaked_devices += 1u32
+        return false
+    }
+    true
+}
+
+pub fn Core.retire(mut c: Core) -> bool needs { VkDlBridgeC, std.sys.Fs } {
+    if !c.retire_preflight() {
+        return false
+    }
+    c.drop_device_objects(true)
+    VkDlBridgeC.dev_destroy(c.dev)
+    c.dev = 0u64
+    c.inst.destroy()
+    true
+}
+
+pub fn Core.retire_no_fs(mut c: Core) -> bool needs { VkDlBridgeC } {
+    if !c.retire_preflight() {
+        return false
+    }
+    c.drop_device_objects_no_fs(true)
+    VkDlBridgeC.dev_destroy(c.dev)
+    c.dev = 0u64
+    c.inst.destroy()
+    true
+}

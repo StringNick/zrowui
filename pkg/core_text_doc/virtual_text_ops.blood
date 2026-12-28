@@ -1,0 +1,1653 @@
+namespace zrowui_core_text_doc
+
+// Virtual text control FIFO queue, keyboard navigation through unrealized rows,
+// copy assembly kernel & paging session, scope registry, and window coordinator.
+// Ported from core/virtual_text_{control,nav,copy,copy_session,registry,window}.zig.
+
+pub const VCTRL_CAPACITY: u64 = zrowui_abi.TEXT_VIRTUAL_CONTROL_CAPACITY.to_u64()
+pub const VCTRL_BYTE_CAPACITY: u64 = zrowui_abi.TEXT_VIRTUAL_CONTROL_MAX_BYTES.to_u64()
+pub const VCTRL_KEY_CAPACITY: u64 = zrowui_abi.TEXT_VIRTUAL_CONTROL_KEY_BYTES.to_u64()
+pub const VCTRL_SELECTION_CAPACITY: u64 = 80u64 + 2u64 * VCTRL_KEY_CAPACITY
+pub const VCTRL_HEADER_BYTES: u64 = 80u64
+
+@derive(Copy, Eq, Show)
+pub enum ControlKind {
+    Selection
+    CopyRequest
+    CopyResult
+    ReleaseRevision
+    CommandPending
+    Reveal
+}
+
+pub fn ControlKind.code(k: ControlKind) -> u32 {
+    match k {
+        .Selection => 1u32
+        .CopyRequest => 2u32
+        .CopyResult => 3u32
+        .ReleaseRevision => 4u32
+        .CommandPending => 5u32
+        .Reveal => 6u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ControlReason {
+    None
+    EndpointRemoved
+    ScopeDisposed
+    OutsideReset
+    ReplacedByOrdinary
+}
+
+pub fn ControlReason.code(r: ControlReason) -> u32 {
+    match r {
+        .None => 0u32
+        .EndpointRemoved => 1u32
+        .ScopeDisposed => 2u32
+        .OutsideReset => 3u32
+        .ReplacedByOrdinary => 4u32
+    }
+}
+
+/// Sink port for flushing ordered control records (implemented by `Events` report lane or tests).
+pub trait ControlSink {
+    fn emit_ordered(mut s: Self, kind: u16, body: [u8]) -> u8 // 0 = ok, 1 = no_room, 2 = failed
+    fn commit_ordered(mut s: Self) -> u8 // 0 = ok, 1 = full, 2 = shutdown
+}
+
+pub struct ControlRecord {
+    pub id: u64
+    pub body: Vec<u8>
+    pub len: u64
+    pub kind: ControlKind
+    pub committed: bool
+}
+
+fn write_ctrl_key(mut b: [u8], header: u64, start: u64, k: VKey) -> u64 {
+    match k {
+        .Str { bytes } => {
+            wr_u32_le(mut b, header, 1u32)
+            wr_u32_le(mut b, header + 4u64, bytes.len().to_u32())
+            copy_slice(mut b, start, bytes.view_of())
+            start + bytes.len()
+        }
+        .Num { value } => {
+            wr_u32_le(mut b, header, 2u32)
+            wr_u32_le(mut b, header + 4u64, 8u32)
+            wr_u64_le(mut b, start, std.f64.to_bits(value))
+            start + 8u64
+        }
+    }
+}
+
+pub struct ControlQueue {
+    slots: Vec<ControlRecord>
+    pub used: u64
+    pub bytes: u64
+    pub operation: u64
+    next_id: u64
+}
+
+pub fn ControlQueue.new() -> ControlQueue {
+    ControlQueue {
+        slots: []
+        used: 0u64
+        bytes: 0u64
+        operation: 0u64
+        next_id: 1u64
+    }
+}
+
+pub fn ControlQueue.has_pending(q: ControlQueue) -> bool {
+    for i in 0u64..q.slots.len() {
+        if q.slots[i].committed { return true }
+    }
+    false
+}
+
+pub fn ControlQueue.reserve(mut q: ControlQueue, size: u64) -> u64 fails { VError } {
+    if q.used >= VCTRL_CAPACITY
+        || size > VCTRL_BYTE_CAPACITY - q.bytes
+        || q.operation >= std.u64.MAX - q.used
+    {
+        fail .Busy
+    }
+    let id = q.next_id
+    q.next_id += 1u64
+    let body: Vec<u8> = Vec.with_capacity(size)
+    for _ in 0u64..size {
+        body.push(0u8)
+    }
+    q.slots.push(ControlRecord { id: id, body: move body, len: 0u64, kind: .Selection, committed: false })
+    q.used += 1u64
+    q.bytes += size
+    id
+}
+
+fn ControlQueue.find_slot(q: ControlQueue, id: u64) -> Option<u64> {
+    for i in 0u64..q.slots.len() {
+        if q.slots[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn ControlQueue.cancel(mut q: ControlQueue, id: u64) {
+    let .Some(idx) = q.find_slot(id) else { return }
+    let sz = q.slots[idx].body.len()
+    let next: Vec<ControlRecord> = Vec.with_capacity(q.slots.len() - 1u64)
+    for i in 0u64..q.slots.len() {
+        if i == idx { continue }
+        next.push(q.slots[i].clone())
+    }
+    q.slots = move next
+    q.used -= 1u64
+    q.bytes -= sz
+}
+
+fn ControlQueue.finalize_record(mut q: ControlQueue, id: u64, kind: ControlKind, len: u64) {
+    let .Some(idx) = q.find_slot(id) else { return }
+    q.slots[idx].kind = kind
+    q.slots[idx].len = len
+    q.slots[idx].committed = true
+}
+
+pub fn ControlQueue.write_selection(
+    mut q: ControlQueue,
+    id: u64,
+    window: zrowui_core_wire.Handle,
+    scope: zrowui_core_wire.Handle,
+    revision: u64,
+    selection_revision: u64,
+    activation: u64,
+    selected: Option<VSelection>,
+    dragging: bool,
+    reason: ControlReason,
+) {
+    let .Some(idx) = q.find_slot(id) else { return }
+    q.operation += 1u64
+    let op_id = q.operation
+    let cap = q.slots[idx].body.len()
+    let b = q.slots[idx].body.items.slice_mut(0u64, cap)
+    zero_slice(mut b, 0u64, cap)
+    wr_u32_le(mut b, 0u64, window.index)
+    wr_u32_le(mut b, 4u64, window.generation)
+    wr_u32_le(mut b, 8u64, scope.index)
+    wr_u32_le(mut b, 12u64, scope.generation)
+    wr_u64_le(mut b, 16u64, op_id)
+    wr_u64_le(mut b, 24u64, revision)
+    wr_u64_le(mut b, 32u64, selection_revision)
+    wr_u64_le(mut b, 40u64, activation)
+    wr_u32_le(mut b, 48u64, ControlKind.Selection.code())
+    let flags = (if dragging { 1u32 } else { 0u32 }) | (reason.code() << 1u32)
+    wr_u32_le(mut b, 52u64, flags)
+    let end = VCTRL_HEADER_BYTES
+    if selected is .Some(s) {
+        wr_u32_le(mut b, 56u64, s.anchor.at)
+        wr_u32_le(mut b, 60u64, s.focus.at)
+        end = write_ctrl_key(mut b, 64u64, end, s.anchor.key)
+        end = write_ctrl_key(mut b, 72u64, end, s.focus.key)
+    }
+    q.finalize_record(id, .Selection, end)
+}
+
+pub fn ControlQueue.write_release_revision(
+    mut q: ControlQueue,
+    id: u64,
+    window: zrowui_core_wire.Handle,
+    scope: zrowui_core_wire.Handle,
+    revision: u64,
+    activation: u64,
+) {
+    let .Some(idx) = q.find_slot(id) else { return }
+    q.operation += 1u64
+    let op_id = q.operation
+    let cap = q.slots[idx].body.len()
+    let b = q.slots[idx].body.items.slice_mut(0u64, cap)
+    zero_slice(mut b, 0u64, cap)
+    wr_u32_le(mut b, 0u64, window.index)
+    wr_u32_le(mut b, 4u64, window.generation)
+    wr_u32_le(mut b, 8u64, scope.index)
+    wr_u32_le(mut b, 12u64, scope.generation)
+    wr_u64_le(mut b, 16u64, op_id)
+    wr_u64_le(mut b, 24u64, revision)
+    wr_u64_le(mut b, 40u64, activation)
+    wr_u32_le(mut b, 48u64, ControlKind.ReleaseRevision.code())
+    q.finalize_record(id, .ReleaseRevision, VCTRL_HEADER_BYTES)
+}
+
+pub fn ControlQueue.write_command_pending(
+    mut q: ControlQueue,
+    id: u64,
+    window: zrowui_core_wire.Handle,
+    scope: zrowui_core_wire.Handle,
+    operation: u64,
+    command: u32,
+) {
+    let .Some(idx) = q.find_slot(id) else { return }
+    q.operation += 1u64
+    let op_id = q.operation
+    let cap = q.slots[idx].body.len()
+    let b = q.slots[idx].body.items.slice_mut(0u64, cap)
+    zero_slice(mut b, 0u64, cap)
+    wr_u32_le(mut b, 0u64, window.index)
+    wr_u32_le(mut b, 4u64, window.generation)
+    wr_u32_le(mut b, 8u64, scope.index)
+    wr_u32_le(mut b, 12u64, scope.generation)
+    wr_u64_le(mut b, 16u64, op_id)
+    wr_u64_le(mut b, 32u64, operation)
+    wr_u32_le(mut b, 48u64, ControlKind.CommandPending.code())
+    wr_u32_le(mut b, 52u64, command)
+    q.finalize_record(id, .CommandPending, VCTRL_HEADER_BYTES)
+}
+
+pub fn reveal_record_size(k: VKey) -> u64 {
+    VCTRL_HEADER_BYTES + k.byte_len()
+}
+
+pub fn ControlQueue.write_reveal(
+    mut q: ControlQueue,
+    id: u64,
+    window: zrowui_core_wire.Handle,
+    scope: zrowui_core_wire.Handle,
+    revision: u64,
+    sequence: u64,
+    focus: VPos,
+) {
+    let .Some(idx) = q.find_slot(id) else { return }
+    q.operation += 1u64
+    let op_id = q.operation
+    let cap = q.slots[idx].body.len()
+    let b = q.slots[idx].body.items.slice_mut(0u64, cap)
+    zero_slice(mut b, 0u64, cap)
+    wr_u32_le(mut b, 0u64, window.index)
+    wr_u32_le(mut b, 4u64, window.generation)
+    wr_u32_le(mut b, 8u64, scope.index)
+    wr_u32_le(mut b, 12u64, scope.generation)
+    wr_u64_le(mut b, 16u64, op_id)
+    wr_u64_le(mut b, 24u64, revision)
+    wr_u64_le(mut b, 32u64, sequence)
+    wr_u32_le(mut b, 48u64, ControlKind.Reveal.code())
+    wr_u32_le(mut b, 56u64, focus.at)
+    let end = write_ctrl_key(mut b, 64u64, VCTRL_HEADER_BYTES, focus.key)
+    q.finalize_record(id, .Reveal, end)
+}
+
+pub fn ControlQueue.write_copy_result(
+    mut q: ControlQueue,
+    id: u64,
+    window: zrowui_core_wire.Handle,
+    scope: zrowui_core_wire.Handle,
+    revision: u64,
+    operation: u64,
+    written: u64,
+    reason: CopyReason,
+) {
+    let .Some(idx) = q.find_slot(id) else { return }
+    q.operation += 1u64
+    let op_id = q.operation
+    let cap = q.slots[idx].body.len()
+    let b = q.slots[idx].body.items.slice_mut(0u64, cap)
+    zero_slice(mut b, 0u64, cap)
+    wr_u32_le(mut b, 0u64, window.index)
+    wr_u32_le(mut b, 4u64, window.generation)
+    wr_u32_le(mut b, 8u64, scope.index)
+    wr_u32_le(mut b, 12u64, scope.generation)
+    wr_u64_le(mut b, 16u64, op_id)
+    wr_u64_le(mut b, 24u64, revision)
+    wr_u64_le(mut b, 32u64, operation)
+    wr_u64_le(mut b, 40u64, written)
+    wr_u32_le(mut b, 48u64, ControlKind.CopyResult.code())
+    wr_u32_le(mut b, 52u64, reason.code())
+    q.finalize_record(id, .CopyResult, VCTRL_HEADER_BYTES)
+}
+
+/// Flushes committed FIFO records in order into `sink`. Returns `(owed, stalled)`.
+pub fn ControlQueue.flush<S: ControlSink>(mut q: ControlQueue, mut sink: S) -> (bool, bool) {
+    let accepted_ids: Vec<u64> = []
+    let stalled = false
+    let kind_u16 = zrowui_abi.TEXT_EVENT_TYPE_VIRTUAL_CONTROL.to_u16()
+    for i in 0u64..q.slots.len() {
+        let r = q.slots[i]
+        if !r.committed { continue }
+        let res = sink.emit_ordered(kind_u16, r.body.view_of()[0u64..r.len])
+        if res != 0u8 {
+            stalled = res == 1u8
+            break
+        }
+        accepted_ids.push(r.id)
+    }
+    let commit_res = sink.commit_ordered()
+    if commit_res == 2u8 {
+        q.slots.clear()
+        q.used = 0u64
+        q.bytes = 0u64
+        return (false, false)
+    }
+    if commit_res != 0u8 {
+        return (q.has_pending(), false)
+    }
+    if accepted_ids.len() > 0u64 {
+        if accepted_ids.len() == q.slots.len() {
+            q.slots.clear()
+            q.used = 0u64
+            q.bytes = 0u64
+        } else {
+            let old = std.mem.take(mut q.slots)
+            let next: Vec<ControlRecord> = Vec.with_capacity(old.len() - accepted_ids.len())
+            let ai: u64 = 0u64
+            for i in 0u64..old.len() {
+                if ai < accepted_ids.len() && old[i].id == accepted_ids[ai] {
+                    q.used -= 1u64
+                    q.bytes -= old[i].body.len()
+                    ai += 1u64
+                    continue
+                }
+                let body = std.mem.take(mut old[i].body)
+                next.push(ControlRecord {
+                    id: old[i].id,
+                    body: move body,
+                    len: old[i].len,
+                    kind: old[i].kind,
+                    committed: old[i].committed,
+                })
+            }
+            q.slots = move next
+        }
+    }
+    (q.has_pending(), stalled)
+}
+
+// ---- Keyboard navigation through unrealized rows ----
+
+pub struct VNavLeaf {
+    pub start: u32
+    pub len: u32
+    pub text: Vec<u8>
+}
+
+pub fn vnav_covering(leaves: [VNavLeaf], at: u32, forward: bool) -> Option<u64> {
+    for i in 0u64..leaves.len() {
+        let l = leaves[i]
+        if l.len == 0u32 { continue }
+        let end = l.start + l.len
+        if forward && l.start <= at && at < end { return .Some(i) }
+        if !forward && l.start < at && at <= end { return .Some(i) }
+    }
+    .None
+}
+
+pub fn vnav_doc_edge(mut cat: VirtualCatalog, end: bool) -> Option<VPos> {
+    let cnt = cat.row_count()
+    if cnt == 0u64 { return .None }
+    let nid = cat.index.node_at(if end { cnt - 1u64 } else { 0u64 })
+    if nid == VNODE_NONE { return .None }
+    let n = cat.index.nodes[nid.to_u64()]
+    .Some(VPos { key: n.key.clone_key(), at: if end { n.len } else { 0u32 } })
+}
+
+pub fn vnav_row_edge(mut cat: VirtualCatalog, from: VPos, end: bool) -> Option<VPos> {
+    let nid = cat.index.get_id(from.key)
+    if nid == VNODE_NONE { return .None }
+    let len = cat.index.nodes[nid.to_u64()].len
+    .Some(VPos { key: from.key.clone_key(), at: if end { len } else { 0u32 } })
+}
+
+pub fn vnav_step(mut cat: VirtualCatalog, from: VPos, leaves: [VNavLeaf], s: SelectStep) -> Option<VPos> {
+    let nid = cat.index.get_id(from.key)
+    if nid == VNODE_NONE { return .None }
+    let row_idx = cat.index.index_of_id(nid)
+    let row_len = cat.index.nodes[nid.to_u64()].len
+    let at = min_u32(from.at, row_len)
+    match s {
+        .DocStart => vnav_doc_edge(mut cat, false)
+        .DocEnd => vnav_doc_edge(mut cat, true)
+        .Right => {
+            if at < row_len {
+                if vnav_covering(leaves, at, true) is .Some(li) {
+                    let l = leaves[li]
+                    let moved = step_within(l.text.view_of(), at - l.start, .Right)
+                    return .Some(VPos { key: from.key.clone_key(), at: l.start + min_u32(moved, l.len) })
+                }
+                let next = row_len
+                for i in 0u64..leaves.len() {
+                    if leaves[i].start > at && leaves[i].start < next {
+                        next = leaves[i].start
+                    }
+                }
+                return .Some(VPos { key: from.key.clone_key(), at: next })
+            }
+            let nn = cat.index.node_at(row_idx + 1u64)
+            if nn == VNODE_NONE {
+                .Some(VPos { key: from.key.clone_key(), at: row_len })
+            } else {
+                .Some(VPos { key: cat.index.nodes[nn.to_u64()].key.clone_key(), at: 0u32 })
+            }
+        }
+        .WordRight => {
+            if at < row_len {
+                if vnav_covering(leaves, at, true) is .Some(li) {
+                    let l = leaves[li]
+                    let moved = step_within(l.text.view_of(), at - l.start, .WordRight)
+                    return .Some(VPos { key: from.key.clone_key(), at: l.start + min_u32(moved, l.len) })
+                }
+                let next = row_len
+                for i in 0u64..leaves.len() {
+                    if leaves[i].start > at && leaves[i].start < next {
+                        next = leaves[i].start
+                    }
+                }
+                return .Some(VPos { key: from.key.clone_key(), at: next })
+            }
+            let nn = cat.index.node_at(row_idx + 1u64)
+            if nn == VNODE_NONE {
+                .Some(VPos { key: from.key.clone_key(), at: row_len })
+            } else {
+                .Some(VPos { key: cat.index.nodes[nn.to_u64()].key.clone_key(), at: 0u32 })
+            }
+        }
+        .Left => {
+            if at > 0u32 {
+                if vnav_covering(leaves, at, false) is .Some(li) {
+                    let l = leaves[li]
+                    let moved = step_within(l.text.view_of(), at - l.start, .Left)
+                    return .Some(VPos { key: from.key.clone_key(), at: l.start + min_u32(moved, l.len) })
+                }
+                let prev: u32 = 0u32
+                for i in 0u64..leaves.len() {
+                    let end = leaves[i].start + leaves[i].len
+                    if end < at && end > prev { prev = end }
+                }
+                return .Some(VPos { key: from.key.clone_key(), at: prev })
+            }
+            if row_idx == 0u64 {
+                return .Some(VPos { key: from.key.clone_key(), at: 0u32 })
+            }
+            let pn = cat.index.node_at(row_idx - 1u64)
+            if pn == VNODE_NONE { return .None }
+            .Some(VPos { key: cat.index.nodes[pn.to_u64()].key.clone_key(), at: cat.index.nodes[pn.to_u64()].len })
+        }
+        .WordLeft => {
+            if at > 0u32 {
+                if vnav_covering(leaves, at, false) is .Some(li) {
+                    let l = leaves[li]
+                    let moved = step_within(l.text.view_of(), at - l.start, .WordLeft)
+                    return .Some(VPos { key: from.key.clone_key(), at: l.start + min_u32(moved, l.len) })
+                }
+                let prev: u32 = 0u32
+                for i in 0u64..leaves.len() {
+                    let end = leaves[i].start + leaves[i].len
+                    if end < at && end > prev { prev = end }
+                }
+                return .Some(VPos { key: from.key.clone_key(), at: prev })
+            }
+            if row_idx == 0u64 {
+                return .Some(VPos { key: from.key.clone_key(), at: 0u32 })
+            }
+            let pn = cat.index.node_at(row_idx - 1u64)
+            if pn == VNODE_NONE { return .None }
+            .Some(VPos { key: cat.index.nodes[pn.to_u64()].key.clone_key(), at: cat.index.nodes[pn.to_u64()].len })
+        }
+    }
+}
+
+pub fn vnav_line(mut cat: VirtualCatalog, from: VPos, dir: i32) -> Option<VPos> {
+    let nid = cat.index.get_id(from.key)
+    if nid == VNODE_NONE { return .None }
+    let row_idx = cat.index.index_of_id(nid)
+    let row_len = cat.index.nodes[nid.to_u64()].len
+    if dir < 0i32 {
+        if row_idx == 0u64 {
+            return .Some(VPos { key: from.key.clone_key(), at: 0u32 })
+        }
+        let pn = cat.index.node_at(row_idx - 1u64)
+        if pn == VNODE_NONE { return .None }
+        return .Some(VPos { key: cat.index.nodes[pn.to_u64()].key.clone_key(), at: 0u32 })
+    }
+    if row_idx + 1u64 >= cat.row_count() {
+        return .Some(VPos { key: from.key.clone_key(), at: row_len })
+    }
+    let nn = cat.index.node_at(row_idx + 1u64)
+    if nn == VNODE_NONE { return .None }
+    .Some(VPos { key: cat.index.nodes[nn.to_u64()].key.clone_key(), at: 0u32 })
+}
+
+pub fn vnav_row_index(mut cat: VirtualCatalog, p: VPos) -> Option<u64> {
+    cat.index.index_of(p.key)
+}
+
+// ---- Copy assembly kernel & paging session ----
+
+pub const COPY_PAGE_BYTES: u64 = 64u64 * 1024u64
+pub const COPY_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const COPY_CONTEXT_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+pub const COPY_BATCH_UNITS: u32 = (64u32 * 1024u32) / 4u32
+pub const COPY_SLICE_CHARGE: u64 = 64u64
+pub const COPY_MAX_PLAN_ROWS: u64 = COPY_CONTEXT_BYTES / COPY_SLICE_CHARGE
+
+@derive(Copy, Eq, Show)
+pub enum CopyReply {
+    Refused
+    More
+    Ready
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum CopyReason {
+    Success
+    Canceled
+    Superseded
+    InvalidUtf8
+    Sequence
+    NoProgress
+    Incomplete
+    PageTooLarge
+    TooLarge
+    ClipboardChanged
+    ClipboardFailed
+    ProviderFailed
+    ScopeDisposed
+    Timeout
+}
+
+pub fn CopyReason.code(r: CopyReason) -> u32 {
+    match r {
+        .Success => 0u32
+        .Canceled => 1u32
+        .Superseded => 2u32
+        .InvalidUtf8 => 3u32
+        .Sequence => 4u32
+        .NoProgress => 5u32
+        .Incomplete => 6u32
+        .PageTooLarge => 7u32
+        .TooLarge => 8u32
+        .ClipboardChanged => 9u32
+        .ClipboardFailed => 10u32
+        .ProviderFailed => 11u32
+        .ScopeDisposed => 12u32
+        .Timeout => 13u32
+    }
+}
+
+pub fn copy_reason_from_code(c: u32) -> CopyReason {
+    match c {
+        0u32 => .Success
+        1u32 => .Canceled
+        2u32 => .Superseded
+        3u32 => .InvalidUtf8
+        4u32 => .Sequence
+        5u32 => .NoProgress
+        6u32 => .Incomplete
+        7u32 => .PageTooLarge
+        8u32 => .TooLarge
+        9u32 => .ClipboardChanged
+        10u32 => .ClipboardFailed
+        11u32 => .ProviderFailed
+        12u32 => .ScopeDisposed
+        13u32 => .Timeout
+        _ => .Canceled
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CopyResult {
+    pub operation: u64
+    pub revision: u64
+    pub reason: CopyReason
+}
+
+@derive(Copy, Eq, Show)
+pub struct CopyRequest {
+    pub operation: u64
+    pub revision: u64
+    pub page: u32
+    pub offset: u64
+    pub remaining16: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum CopyOpState {
+    Idle
+    Pending
+    Ready
+    Failed
+}
+
+pub trait CopyBoardPort {
+    fn write_if_unchanged(mut b: Self, bytes: [u8], change_count: i64) -> bool fails { ClipboardError }
+}
+
+@derive(Copy)
+pub struct CopyBudget {
+    pub used: u64
+}
+
+pub fn CopyBudget.new() -> CopyBudget {
+    CopyBudget { used: 0u64 }
+}
+
+@derive(Copy, Eq, Show)
+struct CopyOpSnapshot {
+    state: CopyOpState
+    received16: u64
+    next_page: u32
+    outstanding: bool
+    len: u64
+    failure: Option<CopyReason>
+}
+
+pub struct CopyOp {
+    pub state: CopyOpState
+    pub operation: u64
+    pub revision: u64
+    pub change_count: i64
+    pub expected16: u64
+    pub received16: u64
+    pub next_page: u32
+    pub outstanding: bool
+    pub len: u64
+    pub capacity: u64
+    pub buffer: Vec<u8>
+    pub failure: Option<CopyReason>
+}
+
+pub fn CopyOp.new() -> CopyOp {
+    CopyOp {
+        state: .Idle
+        operation: 0u64
+        revision: 0u64
+        change_count: 0i64
+        expected16: 0u64
+        received16: 0u64
+        next_page: 0u32
+        outstanding: false
+        len: 0u64
+        capacity: 0u64
+        buffer: []
+        failure: .None
+    }
+}
+
+pub fn CopyOp.start(
+    mut op: CopyOp,
+    mut budget: CopyBudget,
+    operation: u64,
+    revision: u64,
+    expected16: u64,
+    change_count: i64,
+) fails { VError } {
+    if op.state != .Idle { fail .Busy }
+    if operation == 0u64 { fail .InvalidBinding }
+    if expected16 > COPY_MAX_BYTES { fail .TooLarge }
+    let cap = min_u64(expected16 * 3u64, COPY_MAX_BYTES)
+    if cap > COPY_CONTEXT_BYTES - budget.used { fail .Busy }
+    let buf: Vec<u8> = Vec.with_capacity(cap)
+    for _ in 0u64..cap {
+        buf.push(0u8)
+    }
+    budget.used += cap
+    op.state = .Pending
+    op.operation = operation
+    op.revision = revision
+    op.change_count = change_count
+    op.expected16 = expected16
+    op.received16 = 0u64
+    op.next_page = 0u32
+    op.outstanding = false
+    op.len = 0u64
+    op.capacity = cap
+    op.buffer = move buf
+    op.failure = .None
+}
+
+pub fn CopyOp.request(mut op: CopyOp) -> Option<CopyRequest> {
+    if op.state != .Pending || op.outstanding { return .None }
+    op.outstanding = true
+    .Some(CopyRequest {
+        operation: op.operation
+        revision: op.revision
+        page: op.next_page
+        offset: op.len
+        remaining16: op.expected16 - op.received16
+    })
+}
+
+fn CopyOp.fail_op(mut op: CopyOp, reason: CopyReason) -> CopyReply {
+    op.failure = .Some(reason)
+    op.state = .Failed
+    .Failed
+}
+
+pub fn CopyOp.reply(
+    mut op: CopyOp,
+    operation: u64,
+    page: u32,
+    offset: u64,
+    bytes: [u8],
+    final_page: bool,
+) -> CopyReply {
+    if op.state != .Pending || !op.outstanding || operation != op.operation || page < op.next_page {
+        return .Refused
+    }
+    if page != op.next_page || offset != op.len { return op.fail_op(.Sequence) }
+    if bytes.len() > COPY_PAGE_BYTES { return op.fail_op(.PageTooLarge) }
+    if bytes.len() > COPY_MAX_BYTES - op.len { return op.fail_op(.TooLarge) }
+    if !is_valid_utf8(bytes) { return op.fail_op(.InvalidUtf8) }
+    let units = utf16_len(bytes).to_u64()
+    if !final_page && bytes.len() == 0u64 { return op.fail_op(.NoProgress) }
+    if units > op.expected16 - op.received16 { return op.fail_op(.Incomplete) }
+    let received = op.received16 + units
+    if (final_page && received != op.expected16) || (!final_page && received == op.expected16) {
+        return op.fail_op(.Incomplete)
+    }
+    if bytes.len() > op.capacity - op.len { return op.fail_op(.TooLarge) }
+    for i in 0u64..bytes.len() {
+        op.buffer[op.len + i] = bytes[i]
+    }
+    op.len += bytes.len()
+    op.received16 = received
+    op.next_page += 1u32
+    op.outstanding = false
+    if final_page {
+        op.state = .Ready
+        return .Ready
+    }
+    .More
+}
+
+pub fn CopyOp.deinit_op(mut op: CopyOp, mut budget: CopyBudget) {
+    budget.used -= op.capacity
+    op.state = .Idle
+    op.capacity = 0u64
+    op.len = 0u64
+    op.buffer.clear()
+    op.failure = .None
+}
+
+pub fn CopyOp.cancel(mut op: CopyOp, mut budget: CopyBudget, reason: CopyReason) -> Option<CopyResult> {
+    if op.state == .Idle { return .None }
+    let res = CopyResult { operation: op.operation, revision: op.revision, reason: reason }
+    op.deinit_op(mut budget)
+    .Some(res)
+}
+
+pub fn CopyOp.commit<B: CopyBoardPort>(mut op: CopyOp, mut budget: CopyBudget, mut board: B) -> Option<CopyResult> {
+    let reason: CopyReason = match op.state {
+        .Idle => return .None
+        .Pending => return .None
+        .Failed => op.failure ?? .Canceled
+        .Ready => {
+            let written = board.write_if_unchanged(op.buffer.view_of()[0u64..op.len], op.change_count) catch {
+                _ => return op.cancel(mut budget, .ClipboardFailed)
+            }
+            if written { .Success } else { .ClipboardChanged }
+        }
+    }
+    op.cancel(mut budget, reason)
+}
+
+// ---- Copy paging session ----
+
+struct CopySlice {
+    key: VKey
+    start16: u32
+    len16: u32
+    separator: Vec<u8>
+    sep16: u32
+}
+
+pub struct CopySession {
+    pub window: zrowui_core_wire.Handle
+    pub scope: zrowui_core_wire.Handle
+    pub op: CopyOp
+    slices: Vec<CopySlice>
+    charge: u64
+    cursor: u64
+    within: u32
+    batch16: u32
+    batch_split: bool
+    request_id: Option<u64>
+    result_id: Option<u64>
+    staged: Option<CopyOpSnapshot>
+    staged_units: u32
+}
+
+pub fn CopySession.new(window: zrowui_core_wire.Handle, scope: zrowui_core_wire.Handle) -> CopySession {
+    CopySession {
+        window: window
+        scope: scope
+        op: CopyOp.new()
+        slices: []
+        charge: 0u64
+        cursor: 0u64
+        within: 0u32
+        batch16: 0u32
+        batch_split: false
+        request_id: .None
+        result_id: .None
+        staged: .None
+        staged_units: 0u32
+    }
+}
+
+pub fn CopySession.total16(s: CopySession) -> u64 {
+    s.op.expected16
+}
+
+fn copy_prefix(bytes: [u8], max_units: u32, max_bytes: u64) -> (u32, u64) {
+    let u: u32 = 0u32
+    let b: u64 = 0u64
+    while b < bytes.len() {
+        let raw = utf8_seq_len(bytes[b]).to_u64()
+        let n = if raw == 0u64 { 1u64 } else { min_u64(raw, bytes.len() - b) }
+        let step_u: u32 = if n == 4u64 { 2u32 } else { 1u32 }
+        if u + step_u > max_units || b + n > max_bytes { break }
+        u += step_u
+        b += n
+    }
+    (u, b)
+}
+
+fn copy_byte_offset(bytes: [u8], units: u32) -> u64 {
+    let at: u64 = 0u64
+    let u: u32 = 0u32
+    while u < units && at < bytes.len() {
+        let raw = utf8_seq_len(bytes[at]).to_u64()
+        let n = if raw == 0u64 { 1u64 } else { min_u64(raw, bytes.len() - at) }
+        u += if n == 4u64 { 2u32 } else { 1u32 }
+        at += n
+    }
+    at
+}
+
+pub fn CopySession.start(
+    mut s: CopySession,
+    mut budget: CopyBudget,
+    mut q: ControlQueue,
+    mut cat: VirtualCatalog,
+    operation: u64,
+    change_count: i64,
+) -> u64 fails { VError } {
+    let visits: u64 = 0u64
+    let .Some(sel) = cat.selection else { fail .NoSelection }
+    let forward = cat.order_pos(sel.anchor, sel.focus) != .Greater
+    let from = if forward { sel.anchor } else { sel.focus }
+    let to = if forward { sel.focus } else { sel.anchor }
+    let .Some(first) = cat.index.index_of(from.key) else { fail .NoSelection }
+    let .Some(last) = cat.index.index_of(to.key) else { fail .NoSelection }
+    let rows = last - first + 1u64
+    let .Some(off_lo) = cat.index.offset_of(from.key) else { fail .NoSelection }
+    let .Some(off_hi) = cat.index.offset_of(to.key) else { fail .NoSelection }
+    let lo = off_lo + from.at.to_u64()
+    let hi = off_hi + to.at.to_u64()
+    if hi <= lo { fail .NoSelection }
+    if hi - lo > COPY_MAX_BYTES { fail .TooLarge }
+    let expected = hi - lo
+    if rows > COPY_MAX_PLAN_ROWS { fail .TooLarge }
+    let buf_charge = min_u64(expected * 3u64, COPY_MAX_BYTES)
+    let room = COPY_CONTEXT_BYTES - budget.used
+    let fixed = rows * COPY_SLICE_CHARGE + buf_charge
+    if fixed > room { fail .Busy }
+    let bytes: u64 = 0u64
+    let nid = cat.index.node_at(first)
+    for i in 0u64..rows {
+        visits += 1u64
+        let n = cat.index.nodes[nid.to_u64()]
+        bytes += n.key.byte_len()
+        if i + 1u64 < rows {
+            bytes += n.separator_after.len()
+        }
+        if bytes > room - fixed { fail .Busy }
+        if i + 1u64 < rows {
+            nid = cat.index.successor(nid)
+        }
+    }
+    let charge = rows * COPY_SLICE_CHARGE + bytes
+    let req_id = q.reserve(VCTRL_SELECTION_CAPACITY)?
+    let res_id = q.reserve(VCTRL_HEADER_BYTES) catch {
+        e => {
+            q.cancel(req_id)
+            fail e
+        }
+    }
+    budget.used += charge
+    s.op.start(mut budget, operation, cat.revision, expected, change_count) catch {
+        e => {
+            budget.used -= charge
+            q.cancel(req_id)
+            q.cancel(res_id)
+            fail e
+        }
+    }
+    let slices: Vec<CopySlice> = Vec.with_capacity(rows)
+    nid = cat.index.node_at(first)
+    for i in 0u64..rows {
+        visits += 1u64
+        let n = cat.index.nodes[nid.to_u64()]
+        let row_lo = if i == 0u64 { from.at } else { 0u32 }
+        let row_hi = if i + 1u64 == rows { to.at } else { n.len }
+        let sep_copy: Vec<u8> = []
+        let sep16: u32 = 0u32
+        if i + 1u64 < rows {
+            for j in 0u64..n.separator_after.len() {
+                sep_copy.push(n.separator_after[j])
+            }
+            sep16 = n.separator
+            nid = cat.index.successor(nid)
+        }
+        slices.push(CopySlice {
+            key: n.key.clone_key()
+            start16: row_lo
+            len16: row_hi - row_lo
+            separator: move sep_copy
+            sep16: sep16
+        })
+    }
+    s.slices = move slices
+    s.charge = charge
+    s.request_id = .Some(req_id)
+    s.result_id = .Some(res_id)
+    visits
+}
+
+pub fn CopySession.pump(mut s: CopySession, mut q: ControlQueue) {
+    if s.request_id.is_none() {
+        s.request_id = try { .Some(q.reserve(VCTRL_SELECTION_CAPACITY)?) } catch { _ => return }
+    }
+    let .Some(req) = s.op.request() else { return }
+    let .Some(rid) = s.request_id else { return }
+    s.request_id = .None
+    let .Some(slot_idx) = q.find_slot(rid) else { return }
+    q.operation += 1u64
+    let op_id = q.operation
+    let cap = q.slots[slot_idx].body.len()
+    let b = q.slots[slot_idx].body.items.slice_mut(0u64, cap)
+    zero_slice(mut b, 0u64, cap)
+    wr_u32_le(mut b, 0u64, s.window.index)
+    wr_u32_le(mut b, 4u64, s.window.generation)
+    wr_u32_le(mut b, 8u64, s.scope.index)
+    wr_u32_le(mut b, 12u64, s.scope.generation)
+    wr_u64_le(mut b, 16u64, op_id)
+    wr_u64_le(mut b, 24u64, req.revision)
+    wr_u64_le(mut b, 32u64, req.operation)
+    wr_u64_le(mut b, 40u64, req.offset)
+    wr_u32_le(mut b, 48u64, ControlKind.CopyRequest.code())
+    wr_u32_le(mut b, 52u64, req.page)
+    let end = VCTRL_HEADER_BYTES
+    let items: u32 = 0u32
+    let units: u32 = 0u32
+    let cursor = s.cursor
+    let within = s.within
+    s.batch_split = false
+    while cursor < s.slices.len() {
+        let sl = s.slices[cursor]
+        if within >= sl.len16 + sl.sep16 {
+            cursor += 1u64
+            within = 0u32
+            continue
+        }
+        if units == COPY_BATCH_UNITS { break }
+        let klen = sl.key.byte_len()
+        let head = 20u64 + klen
+        if end + head > cap { break }
+        let text_left = sat_sub_u32(sl.len16, within)
+        let take = min_u32(text_left, COPY_BATCH_UNITS - units)
+        let sep_done = sat_sub_u32(within, sl.len16)
+        let sep_from: u64 = 0u64
+        let sep_u: u32 = 0u32
+        let sep_b: u64 = 0u64
+        if take == text_left && sep_done < sl.sep16 {
+            sep_from = copy_byte_offset(sl.separator.view_of(), sep_done)
+            let (pu, pb) = copy_prefix(sl.separator.view_of()[sep_from..sl.separator.len()], COPY_BATCH_UNITS - units - take, cap - end - head)
+            sep_u = pu
+            sep_b = pb
+        }
+        if take == 0u32 && sep_u == 0u32 { break }
+        let ktag: u32 = if sl.key is .Str { bytes: _ } { 1u32 } else { 2u32 }
+        wr_u32_le(mut b, end, ktag)
+        wr_u32_le(mut b, end + 4u64, klen.to_u32())
+        wr_u32_le(mut b, end + 8u64, sl.start16 + min_u32(within, sl.len16))
+        wr_u32_le(mut b, end + 12u64, take)
+        wr_u32_le(mut b, end + 16u64, sep_b.to_u32())
+        end += 20u64
+        match sl.key {
+            .Str { bytes } => {
+                copy_slice(mut b, end, bytes.view_of())
+            }
+            .Num { value } => {
+                wr_u64_le(mut b, end, std.f64.to_bits(value))
+            }
+        }
+        end += klen
+        copy_slice(mut b, end, sl.separator.view_of()[sep_from..(sep_from + sep_b)])
+        end += sep_b
+        items += 1u32
+        units += take + sep_u
+        if take < text_left {
+            s.batch_split = true
+            break
+        }
+        if sep_done + sep_u < sl.sep16 { break }
+        cursor += 1u64
+        within = 0u32
+    }
+    s.batch16 = units
+    wr_u32_le(mut b, 56u64, items)
+    wr_u32_le(mut b, 60u64, units)
+    wr_u32_le(mut b, 64u64, if cursor == s.slices.len() { 1u32 } else { 0u32 })
+    q.finalize_record(rid, .CopyRequest, end)
+}
+
+pub fn CopySession.stage(
+    mut s: CopySession,
+    operation: u64,
+    page: u32,
+    offset: u64,
+    bytes: [u8],
+    final_page: bool,
+) -> CopyReply {
+    let before = CopyOpSnapshot {
+        state: s.op.state
+        received16: s.op.received16
+        next_page: s.op.next_page
+        outstanding: s.op.outstanding
+        len: s.op.len
+        failure: s.op.failure
+    }
+    let units = utf16_len(bytes)
+    let reply = s.op.reply(operation, page, offset, bytes, final_page)
+    if reply == .Refused { return .Refused }
+    if reply != .Failed && !(units == s.batch16 || (s.batch_split && units + 1u32 == s.batch16)) {
+        s.op.failure = .Some(.Sequence)
+        s.op.state = .Failed
+    }
+    s.staged = .Some(before)
+    s.staged_units = units
+    if s.op.state == .Failed { .Failed } else { reply }
+}
+
+pub fn CopySession.stage_failure(mut s: CopySession, operation: u64, page: u32) {
+    if s.op.state != .Pending || !s.op.outstanding || operation != s.op.operation || page != s.op.next_page {
+        return
+    }
+    s.staged = .Some(CopyOpSnapshot {
+        state: s.op.state
+        received16: s.op.received16
+        next_page: s.op.next_page
+        outstanding: s.op.outstanding
+        len: s.op.len
+        failure: s.op.failure
+    })
+    s.staged_units = 0u32
+    s.op.failure = .Some(.ProviderFailed)
+    s.op.state = .Failed
+}
+
+pub fn CopySession.rollback(mut s: CopySession) {
+    let .Some(before) = s.staged else { return }
+    s.op.state = before.state
+    s.op.received16 = before.received16
+    s.op.next_page = before.next_page
+    s.op.outstanding = before.outstanding
+    s.op.len = before.len
+    s.op.failure = before.failure
+    s.staged = .None
+}
+
+pub fn CopySession.commit(mut s: CopySession) -> bool {
+    if s.staged.is_none() { return false }
+    s.staged = .None
+    if s.op.state == .Pending {
+        let left = s.staged_units
+        while left > 0u32 && s.cursor < s.slices.len() {
+            let sl = s.slices[s.cursor]
+            let room = sl.len16 + sl.sep16 - s.within
+            if left < room {
+                s.within += left
+                break
+            }
+            left -= room
+            s.cursor += 1u64
+            s.within = 0u32
+        }
+    }
+    s.op.state != .Pending
+}
+
+pub fn CopySession.finish<B: CopyBoardPort>(
+    mut s: CopySession,
+    mut budget: CopyBudget,
+    mut q: ControlQueue,
+    mut board: B,
+    cancel: Option<CopyReason>,
+) -> CopyResult {
+    let written = s.op.len
+    let res = match cancel {
+        .Some(reason) => s.op.cancel(mut budget, reason) ?? CopyResult { operation: s.op.operation, revision: s.op.revision, reason: reason }
+        .None => s.op.commit(mut budget, mut board) ?? (s.op.cancel(mut budget, .Canceled) ?? CopyResult { operation: s.op.operation, revision: s.op.revision, reason: .Canceled })
+    }
+    if s.result_id is .Some(rid) {
+        s.result_id = .None
+        q.write_copy_result(
+            rid,
+            s.window,
+            s.scope,
+            res.revision,
+            res.operation,
+            if res.reason == .Success { written } else { 0u64 },
+            res.reason,
+        )
+    }
+    s.deinit_session(mut budget, mut q)
+    res
+}
+
+pub fn CopySession.deinit_session(mut s: CopySession, mut budget: CopyBudget, mut q: ControlQueue) {
+    if s.op.state != .Idle {
+        s.op.deinit_op(mut budget)
+    }
+    if s.request_id is .Some(rid) {
+        q.cancel(rid)
+        s.request_id = .None
+    }
+    if s.result_id is .Some(rid) {
+        q.cancel(rid)
+        s.result_id = .None
+    }
+    budget.used -= s.charge
+    s.slices.clear()
+    s.charge = 0u64
+}
+
+// ---- Flat-Vec VirtualRegistry (scopes, deferred copies, completions, hooks) ----
+
+pub struct VirtualScopeEntry {
+    pub alive: bool
+    pub window: zrowui_core_wire.Handle
+    pub scope: zrowui_core_wire.Handle
+    pub cat: VirtualCatalog
+    pub terminal_id: Option<u64>
+    pub report_id: Option<u64>
+    pub revision_release_id: Option<u64>
+    pub candidate_release_id: Option<u64>
+    pub published_revision: u64
+    pub copy_pinned: bool
+    pub copy_revision: u64
+    pub deferred_release_id: Option<u64>
+    pub deferred_revision: u64
+    pub selection_revision: u64
+    pub activation: u64
+    pub dragging: bool
+    pub reporting: bool
+    pub created: bool
+    pub disposing: bool
+    pub activated: bool
+    pub staged: bool
+    pub journal: VirtualJournal
+    pub bound: BindingStore
+    pub candidate: Option<BindingStore>
+    pub has_completion_hook: bool
+    pub has_reveal_hook: bool
+    pub bind_commits: u64
+    pub force_validate: bool
+}
+
+@derive(Copy)
+pub struct PendingCompletion {
+    pub window: zrowui_core_wire.Handle
+    pub scope: zrowui_core_wire.Handle
+    pub command: u32
+    pub operation: u64
+    pub result_id: u64
+}
+
+pub struct VirtualRegistry {
+    pub controls: ControlQueue
+    pub entries: Vec<VirtualScopeEntry>
+    pub uploads: StageStore
+    pub completions: Vec<PendingCompletion>
+    pub copy_budget: CopyBudget
+    pub copy_operation: u64
+    pub binding_work: u64
+    generations: Vec<(zrowui_core_wire.Handle, u32, u32)>
+}
+
+pub fn VirtualRegistry.new() -> VirtualRegistry {
+    VirtualRegistry {
+        controls: ControlQueue.new()
+        entries: []
+        uploads: StageStore.new()
+        completions: []
+        copy_budget: CopyBudget.new()
+        copy_operation: 0u64
+        binding_work: 0u64
+        generations: []
+    }
+}
+
+fn VirtualRegistry.max_gen(r: VirtualRegistry, window: zrowui_core_wire.Handle, scope_idx: u32) -> u32 {
+    for i in 0u64..r.generations.len() {
+        let (w, s, g) = r.generations[i]
+        if handle_eq(w, window) && s == scope_idx { return g }
+    }
+    0u32
+}
+
+fn VirtualRegistry.record_gen(mut r: VirtualRegistry, window: zrowui_core_wire.Handle, scope_idx: u32, gen: u32) {
+    for i in 0u64..r.generations.len() {
+        let (w, s, g) = r.generations[i]
+        if handle_eq(w, window) && s == scope_idx {
+            if gen > g {
+                r.generations[i] = (w, s, gen)
+            }
+            return
+        }
+    }
+    r.generations.push((window, scope_idx, gen))
+}
+
+pub fn VirtualRegistry.find_index(r: VirtualRegistry, window: zrowui_core_wire.Handle, scope: zrowui_core_wire.Handle) -> Option<u64> {
+    for i in 0u64..r.entries.len() {
+        let e = r.entries[i]
+        if e.alive && handle_eq(e.window, window) && handle_eq(e.scope, scope) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn VirtualRegistry.is_scope_node(r: VirtualRegistry, index: u32, generation: u32) -> bool {
+    for i in 0u64..r.entries.len() {
+        let e = r.entries[i]
+        if e.alive && !e.disposing && e.scope.index == index && e.scope.generation == generation {
+            return true
+        }
+    }
+    false
+}
+
+pub fn VirtualRegistry.create_scope(
+    mut r: VirtualRegistry,
+    window: zrowui_core_wire.Handle,
+    scope: zrowui_core_wire.Handle,
+) fails { VError } {
+    if scope.generation == 0u32 || scope.generation <= r.max_gen(window, scope.index) {
+        fail .InvalidScope
+    }
+    let scope_cap = zrowui_abi.TEXT_VIRTUAL_SCOPE_CAPACITY
+    if scope.index >= scope_cap { fail .Busy }
+    let live_count: u32 = 0u32
+    for i in 0u64..r.entries.len() {
+        let e = r.entries[i]
+        if !e.alive { continue }
+        if handle_eq(e.window, window) && e.scope.index == scope.index {
+            if !(e.disposing && e.staged && e.scope.generation < scope.generation) {
+                fail .InvalidScope
+            }
+        } else {
+            live_count += 1u32
+        }
+    }
+    if live_count >= scope_cap { fail .Busy }
+    let term_id = r.controls.reserve(VCTRL_HEADER_BYTES)?
+    let rel_id = r.controls.reserve(VCTRL_HEADER_BYTES) catch {
+        e => {
+            r.controls.cancel(term_id)
+            fail e
+        }
+    }
+    r.entries.push(VirtualScopeEntry {
+        alive: true
+        window: window
+        scope: scope
+        cat: VirtualCatalog.new()
+        terminal_id: .Some(term_id)
+        report_id: .None
+        revision_release_id: .Some(rel_id)
+        candidate_release_id: .None
+        published_revision: 0u64
+        copy_pinned: false
+        copy_revision: 0u64
+        deferred_release_id: .None
+        deferred_revision: 0u64
+        selection_revision: 0u64
+        activation: 0u64
+        dragging: false
+        reporting: false
+        created: true
+        disposing: false
+        activated: false
+        staged: true
+        journal: VirtualJournal.new()
+        bound: BindingStore.new()
+        candidate: .None
+        has_completion_hook: false
+        has_reveal_hook: false
+        bind_commits: 0u64
+        force_validate: false
+    })
+}
+
+pub fn VirtualRegistry.dispose_scope(
+    mut r: VirtualRegistry,
+    window: zrowui_core_wire.Handle,
+    scope: zrowui_core_wire.Handle,
+) fails { VError } {
+    let .Some(i) = r.find_index(window, scope) else { fail .InvalidScope }
+    if r.entries[i].disposing { fail .InvalidScope }
+    r.entries[i].disposing = true
+    r.entries[i].staged = true
+}
+
+pub fn VirtualRegistry.set_hook(
+    mut r: VirtualRegistry,
+    window: zrowui_core_wire.Handle,
+    scope: zrowui_core_wire.Handle,
+    flags: u32,
+) fails { VError } {
+    let .Some(i) = r.find_index(window, scope) else { fail .InvalidScope }
+    if r.entries[i].disposing { fail .InvalidScope }
+    r.entries[i].has_completion_hook = (flags & zrowui_abi.TEXT_VIRTUAL_HOOK_COMPLETION) != 0u32
+    r.entries[i].has_reveal_hook = (flags & zrowui_abi.TEXT_VIRTUAL_HOOK_REVEAL) != 0u32
+}
+
+pub fn VirtualRegistry.has_completion_hook(r: VirtualRegistry, window: zrowui_core_wire.Handle, scope: zrowui_core_wire.Handle) -> bool {
+    let .Some(i) = r.find_index(window, scope) else { return false }
+    r.entries[i].has_completion_hook && !r.entries[i].disposing
+}
+
+pub fn VirtualRegistry.has_reveal_hook(r: VirtualRegistry, window: zrowui_core_wire.Handle, scope: zrowui_core_wire.Handle) -> bool {
+    let .Some(i) = r.find_index(window, scope) else { return false }
+    r.entries[i].has_reveal_hook && !r.entries[i].disposing
+}
+
+pub fn VirtualRegistry.request_reveal(
+    mut r: VirtualRegistry,
+    window: zrowui_core_wire.Handle,
+    scope: zrowui_core_wire.Handle,
+    sequence: u64,
+    focus: VPos,
+) fails { VError } {
+    let .Some(i) = r.find_index(window, scope) else { fail .InvalidScope }
+    if r.entries[i].disposing || r.entries[i].staged || !r.entries[i].has_reveal_hook {
+        fail .InvalidScope
+    }
+    let rev = r.entries[i].cat.revision
+    let rec_id = r.controls.reserve(reveal_record_size(focus.key))?
+    r.controls.write_reveal(rec_id, window, scope, rev, sequence, focus)
+}
+
+pub fn VirtualRegistry.start_completion(
+    mut r: VirtualRegistry,
+    window: zrowui_core_wire.Handle,
+    scope: zrowui_core_wire.Handle,
+    command: u32,
+) -> u64 fails { VError } {
+    let .Some(i) = r.find_index(window, scope) else { fail .InvalidScope }
+    if r.entries[i].disposing { fail .TransactionActive }
+    let res_id = r.controls.reserve(VCTRL_HEADER_BYTES)?
+    let notice_id = r.controls.reserve(VCTRL_HEADER_BYTES) catch {
+        e => {
+            r.controls.cancel(res_id)
+            fail e
+        }
+    }
+    r.cancel_completion(window, .Superseded)
+    r.copy_operation += 1u64
+    let op_id = r.copy_operation
+    r.completions.push(PendingCompletion {
+        window: window
+        scope: scope
+        command: command
+        operation: op_id
+        result_id: res_id
+    })
+    r.controls.write_command_pending(notice_id, window, scope, op_id, command)
+    op_id
+}
+
+pub fn VirtualRegistry.cancel_completion(mut r: VirtualRegistry, window: zrowui_core_wire.Handle, reason: CopyReason) {
+    let keep: Vec<PendingCompletion> = []
+    for i in 0u64..r.completions.len() {
+        let pc = r.completions[i]
+        if handle_eq(pc.window, window) {
+            r.controls.write_copy_result(pc.result_id, pc.window, pc.scope, 0u64, pc.operation, 0u64, reason)
+        } else {
+            keep.push(pc)
+        }
+    }
+    r.completions = move keep
+}
+
+pub fn VirtualRegistry.complete_select_all(
+    mut r: VirtualRegistry,
+    window: zrowui_core_wire.Handle,
+    scope: zrowui_core_wire.Handle,
+    operation: u64,
+    reason_code: u32,
+) {
+    let found: Option<u64> = .None
+    for i in 0u64..r.completions.len() {
+        let pc = r.completions[i]
+        if handle_eq(pc.window, window) && handle_eq(pc.scope, scope) && pc.operation == operation {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(ci) = found else { return }
+    let pc = r.completions[ci]
+    let next: Vec<PendingCompletion> = []
+    for i in 0u64..r.completions.len() {
+        if i != ci { next.push(r.completions[i]) }
+    }
+    r.completions = move next
+    if reason_code != 0u32 {
+        r.controls.write_copy_result(pc.result_id, pc.window, pc.scope, 0u64, pc.operation, 0u64, copy_reason_from_code(reason_code))
+        return
+    }
+    let .Some(ei) = r.find_index(window, scope) else {
+        r.controls.write_copy_result(pc.result_id, pc.window, pc.scope, 0u64, pc.operation, 0u64, .ScopeDisposed)
+        return
+    }
+    if r.entries[ei].disposing {
+        r.controls.write_copy_result(pc.result_id, pc.window, pc.scope, 0u64, pc.operation, 0u64, .ScopeDisposed)
+        return
+    }
+    let changed = r.entries[ei].cat.select_all() catch {
+        _ => {
+            r.controls.write_copy_result(pc.result_id, pc.window, pc.scope, 0u64, pc.operation, 0u64, .Canceled)
+            return
+        }
+    }
+    if changed {
+        r.entries[ei].force_validate = true
+        let rec_id = r.controls.reserve(VCTRL_SELECTION_CAPACITY) catch {
+            _ => {
+                r.controls.write_copy_result(pc.result_id, pc.window, pc.scope, 0u64, pc.operation, 0u64, .Canceled)
+                return
+            }
+        }
+        r.entries[ei].selection_revision += 1u64
+        r.entries[ei].reporting = true
+        let sel_copy: Option<VSelection> = match r.entries[ei].cat.selection {
+            .Some(s) => .Some(s.clone_sel())
+            .None => .None
+        }
+        r.controls.write_selection(
+            rec_id,
+            window,
+            scope,
+            r.entries[ei].cat.revision,
+            r.entries[ei].selection_revision,
+            r.entries[ei].activation,
+            sel_copy,
+            false,
+            .None,
+        )
+    }
+    r.controls.write_copy_result(
+        pc.result_id,
+        pc.window,
+        pc.scope,
+        r.entries[ei].cat.revision,
+        pc.operation,
+        0u64,
+        if changed { .Success } else { .Canceled },
+    )
+}
+
+fn VirtualRegistry.retire_entry(mut r: VirtualRegistry, idx: u64, rec_id: u64, revision: u64) {
+    if revision == 0u64 {
+        r.controls.cancel(rec_id)
+        return
+    }
+    if r.entries[idx].copy_pinned && r.entries[idx].copy_revision == revision {
+        r.entries[idx].deferred_release_id = .Some(rec_id)
+        r.entries[idx].deferred_revision = revision
+        return
+    }
+    let e = r.entries[idx]
+    r.controls.write_release_revision(rec_id, e.window, e.scope, revision, e.activation)
+}
+
+pub fn VirtualRegistry.stage_update(mut r: VirtualRegistry, u: VirtualUpdate) fails { VError } {
+    let .Some(i) = r.find_index(u.window, u.scope) else { fail .InvalidScope }
+    if r.entries[i].disposing || r.entries[i].activated || (r.entries[i].staged && !r.entries[i].created) {
+        fail .TransactionActive
+    }
+    if u.publication is .Some(pub_data) {
+        if r.entries[i].cat.selection.is_some() {
+            let rep = r.controls.reserve(VCTRL_SELECTION_CAPACITY)?
+            r.entries[i].report_id = .Some(rep)
+        }
+        let cand_rel = r.controls.reserve(VCTRL_HEADER_BYTES) catch {
+            e => {
+                if r.entries[i].report_id is .Some(rep) {
+                    r.controls.cancel(rep)
+                    r.entries[i].report_id = .None
+                }
+                fail e
+            }
+        }
+        r.entries[i].candidate_release_id = .Some(cand_rel)
+        r.entries[i].published_revision = r.entries[i].cat.revision
+        r.entries[i].cat.stage(pub_data, mut r.entries[i].journal) catch {
+            e => {
+                if r.entries[i].report_id is .Some(rep) {
+                    r.controls.cancel(rep)
+                    r.entries[i].report_id = .None
+                }
+                r.controls.cancel(cand_rel)
+                r.entries[i].candidate_release_id = .None
+                fail e
+            }
+        }
+    }
+    r.entries[i].activated = true
+    r.entries[i].staged = true
+}
+
+pub fn VirtualRegistry.finish(mut r: VirtualRegistry, success: bool, commits: u64) {
+    r.uploads.finish(success)
+    for i in 0u64..r.entries.len() {
+        if !r.entries[i].alive || !r.entries[i].staged { continue }
+        if success && r.entries[i].journal.active {
+            r.entries[i].activation = commits + 1u64
+        }
+        if r.entries[i].report_id is .Some(rep) {
+            r.entries[i].report_id = .None
+            if success {
+                r.entries[i].selection_revision += 1u64
+                r.entries[i].reporting = true
+                let has_sel = r.entries[i].cat.selection.is_some()
+                let dragging = r.entries[i].dragging && has_sel
+                let reason: ControlReason = if has_sel { .None } else { .EndpointRemoved }
+                let sel_copy: Option<VSelection> = match r.entries[i].cat.selection {
+                    .Some(s) => .Some(s.clone_sel())
+                    .None => .None
+                }
+                r.controls.write_selection(
+                    rep,
+                    r.entries[i].window,
+                    r.entries[i].scope,
+                    r.entries[i].cat.revision,
+                    r.entries[i].selection_revision,
+                    r.entries[i].activation,
+                    sel_copy,
+                    dragging,
+                    reason,
+                )
+            } else {
+                r.controls.cancel(rep)
+            }
+        }
+        if r.entries[i].candidate_release_id is .Some(crel) {
+            r.entries[i].candidate_release_id = .None
+            if success {
+                if r.entries[i].revision_release_id is .Some(old) {
+                    let prev_rev = r.entries[i].published_revision
+                    r.retire_entry(i, old, prev_rev)
+                }
+                r.entries[i].revision_release_id = .Some(crel)
+            } else {
+                r.controls.cancel(crel)
+            }
+        }
+        let j = std.mem.replace(mut r.entries[i].journal, VirtualJournal.new())
+        if success {
+            j.commit(mut r.entries[i].cat)
+        } else {
+            j.rollback(mut r.entries[i].cat)
+        }
+        r.entries[i].journal = j
+        if std.mem.take(mut r.entries[i].candidate) is .Some(cand) {
+            if success {
+                r.entries[i].bound = cand
+                r.entries[i].bind_commits += 1u64
+            }
+        }
+        if success && r.entries[i].created {
+            r.record_gen(r.entries[i].window, r.entries[i].scope.index, r.entries[i].scope.generation)
+        }
+        if (success && r.entries[i].disposing) || (!success && r.entries[i].created) {
+            if success {
+                r.cancel_completion(r.entries[i].window, .ScopeDisposed)
+                if r.entries[i].terminal_id is .Some(tid) {
+                    r.entries[i].terminal_id = .None
+                    r.entries[i].selection_revision += 1u64
+                    r.controls.write_selection(
+                        tid,
+                        r.entries[i].window,
+                        r.entries[i].scope,
+                        r.entries[i].cat.revision,
+                        r.entries[i].selection_revision,
+                        r.entries[i].activation,
+                        .None,
+                        false,
+                        .ScopeDisposed,
+                    )
+                }
+                if r.entries[i].revision_release_id is .Some(rel) {
+                    let rev = r.entries[i].cat.revision
+                    r.entries[i].revision_release_id = .None
+                    r.retire_entry(i, rel, rev)
+                }
+                r.uploads.drop_scope(r.entries[i].window, r.entries[i].scope)
+            } else {
+                if r.entries[i].terminal_id is .Some(tid) { r.controls.cancel(tid) }
+                if r.entries[i].revision_release_id is .Some(rel) { r.controls.cancel(rel) }
+                if r.entries[i].deferred_release_id is .Some(drel) { r.controls.cancel(drel) }
+            }
+            r.entries[i].alive = false
+            continue
+        }
+        r.entries[i].created = false
+        r.entries[i].disposing = false
+        r.entries[i].activated = false
+        r.entries[i].staged = false
+        if success {
+            r.entries[i].force_validate = false
+        }
+    }
+}

@@ -1,0 +1,316 @@
+// Android ALooper owner loop with eventfd wake, timerfd deadline/grace, and UI-thread handoff.
+// Ports zrowui packages/native/src/platform/android/loop.zig.
+namespace zrowui_platform_android
+
+@derive(Copy, Eq, Show)
+pub enum DeadlineKind {
+    None,
+    Deadline,
+    Grace,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TriggerEvent {
+    pub ctx_id: u64
+    pub reason: zrowui_core_wire.LoopReason
+    pub arg: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoopError {
+    Busy,
+    NotMain,
+    Unavailable,
+    Limit,
+}
+
+@derive(Copy, Eq, Show)
+pub struct LoopResult {
+    pub reason: zrowui_core_wire.LoopReason
+    pub signal: u32
+    pub worker_state: zrowui_core_wire.WorkerState
+    pub grace_expired: bool
+    pub wake_signals: u32
+    pub drain_runs: u32
+    pub off_main_calls: u32
+}
+
+pub struct AndroidLoop {
+    pub ctx_id: u64
+    pub grace_ms: u32
+    pub deadline_ms: u32
+    pub wake_fd: u64
+    pub deadline_fd: u64
+    pub after_fd: u64
+    pub deadline_kind: DeadlineKind
+    pub phase: zrowui_core_wire.LifecyclePhase
+    pub reason: zrowui_core_wire.LoopReason
+    pub signal: u32
+    pub grace_expired: bool
+    pub ui_registered: bool
+    pub serving: bool
+    pub ready_pending: bool
+    pub ready: bool
+    pub stopped: bool
+    pub done: bool
+    pub worker_state: zrowui_core_wire.WorkerState
+    pub wake_signals: u32
+    pub drain_runs: u32
+    pub off_main_calls: u32
+    pub reload_gen: u32
+    pub triggers: Vec<TriggerEvent>
+}
+
+pub fn AndroidLoop.new() -> AndroidLoop {
+    AndroidLoop {
+        ctx_id: 0u64,
+        grace_ms: 0u32,
+        deadline_ms: 0u32,
+        wake_fd: 0u64,
+        deadline_fd: 0u64,
+        after_fd: 0u64,
+        deadline_kind: .None,
+        phase: .Running,
+        reason: .None,
+        signal: 0u32,
+        grace_expired: false,
+        ui_registered: false,
+        serving: false,
+        ready_pending: false,
+        ready: false,
+        stopped: false,
+        done: false,
+        worker_state: .None,
+        wake_signals: 0u32,
+        drain_runs: 0u32,
+        off_main_calls: 0u32,
+        reload_gen: 0u32,
+        triggers: [],
+    }
+}
+
+pub fn AndroidLoop.set_main_thread(mut l: AndroidLoop) needs { AndroidC } {
+    let _ = AndroidC.looper_prepare()
+    l.ui_registered = true
+}
+
+pub fn AndroidLoop.prewarm(is_main: bool) -> u32 fails { LoopError } {
+    if !is_main { fail .NotMain }
+    0u32
+}
+
+pub fn AndroidLoop.start_run(mut l: AndroidLoop, ctx_id: u64, deadline_ms: u32, grace_ms: u32, handoff: bool) needs { AndroidC } fails { LoopError } {
+    if l.serving { fail .Busy }
+    if AndroidC.looper_prepare() != 0i32 { fail .Unavailable }
+    let wfd = AndroidC.eventfd_create()
+    if wfd == 0u64 { fail .Unavailable }
+    let dfd = AndroidC.timer_create(if deadline_ms > 0u32 { deadline_ms } else { 1000u32 }, 0i32)
+    if dfd == 0u64 {
+        AndroidC.fd_close(wfd)
+        fail .Unavailable
+    }
+    if deadline_ms == 0u32 {
+        AndroidC.timer_disarm(dfd)
+    }
+    l.ctx_id = ctx_id
+    l.deadline_ms = deadline_ms
+    l.grace_ms = grace_ms
+    l.wake_fd = wfd
+    l.deadline_fd = dfd
+    l.deadline_kind = if deadline_ms > 0u32 { .Deadline } else { .None }
+    l.phase = .Running
+    l.reason = .None
+    l.signal = 0u32
+    l.grace_expired = false
+    l.ready_pending = handoff
+    l.ready = false
+    l.stopped = false
+    l.done = false
+    l.serving = true
+    l.triggers.clear()
+    if handoff {
+        AndroidC.eventfd_signal(wfd)
+        let _ = AndroidC.looper_wake()
+    } else {
+        l.run_on_ready()
+    }
+}
+
+pub fn AndroidLoop.wake(mut l: AndroidLoop) -> bool needs { AndroidC } {
+    if !l.serving || l.stopped || l.done || l.wake_fd == 0u64 {
+        return false
+    }
+    l.wake_signals += 1u32
+    AndroidC.eventfd_signal(l.wake_fd)
+    let _ = AndroidC.looper_wake()
+    true
+}
+
+pub fn AndroidLoop.after(mut l: AndroidLoop, ms: u32, is_main: bool) -> bool needs { AndroidC } {
+    if !is_main { return false }
+    if l.after_fd == 0u64 {
+        l.after_fd = AndroidC.timer_create(if ms == 0u32 { 1u32 } else { ms }, 0i32)
+        if l.after_fd == 0u64 { return false }
+    }
+    AndroidC.timer_arm(l.after_fd, ms, if ms == 0u32 { 1i32 } else { 0i32 }) == 0i32
+}
+
+pub fn AndroidLoop.after_cancel(mut l: AndroidLoop, is_main: bool) needs { AndroidC } {
+    if !is_main || l.after_fd == 0u64 { return }
+    AndroidC.timer_disarm(l.after_fd)
+}
+
+pub fn AndroidLoop.request_reload(mut l: AndroidLoop, generation: u32) needs { AndroidC } {
+    l.reload_gen = generation
+    let _ = l.enqueue_trigger(0u64, .Reload, generation)
+}
+
+pub fn AndroidLoop.take_reload(mut l: AndroidLoop) -> u32 {
+    let g = l.reload_gen
+    l.reload_gen = 0u32
+    g
+}
+
+pub fn AndroidLoop.request_stop(mut l: AndroidLoop, ctx_id: u64) -> bool needs { AndroidC } {
+    l.enqueue_trigger(ctx_id, .StopRequested, 0u32)
+}
+
+pub fn AndroidLoop.enqueue_trigger(mut l: AndroidLoop, ctx_id: u64, reason: zrowui_core_wire.LoopReason, arg: u32) -> bool needs { AndroidC } {
+    if l.stopped || l.done { return false }
+    if ctx_id != 0u64 && l.ctx_id != 0u64 && ctx_id != l.ctx_id { return false }
+    l.triggers.push(TriggerEvent { ctx_id: ctx_id, reason: reason, arg: arg })
+    if l.wake_fd != 0u64 {
+        AndroidC.eventfd_signal(l.wake_fd)
+    }
+    let _ = AndroidC.looper_wake()
+    true
+}
+
+/// Dispatches handoff startup and immediately drains any transaction queued before the first wake.
+pub fn AndroidLoop.dispatch_wake(mut l: AndroidLoop, is_main: bool) -> bool needs { AndroidC } {
+    if !is_main {
+        l.off_main_calls += 1u32
+        return false
+    }
+    if l.ready_pending && !l.ready && !l.stopped && !l.done {
+        l.run_on_ready()
+    }
+    if !l.stopped && !l.done {
+        l.apply_pending_triggers()
+        if !l.stopped && !l.done {
+            l.drain_runs += 1u32
+            l.apply_pending_triggers()
+            return true
+        }
+    }
+    false
+}
+
+pub fn AndroidLoop.on_deadline_fired(mut l: AndroidLoop) needs { AndroidC } {
+    let kind = l.deadline_kind
+    l.deadline_kind = .None
+    if l.stopped || l.done { return }
+    match kind {
+        .None => {},
+        .Deadline => { let _ = l.enqueue_trigger(l.ctx_id, .Deadline, 0u32) },
+        .Grace => { let _ = l.enqueue_trigger(l.ctx_id, .GraceElapsed, 0u32) },
+    }
+    let _ = l.dispatch_wake(true)
+}
+
+pub fn AndroidLoop.run_on_ready(mut l: AndroidLoop) needs { AndroidC } {
+    if l.ready || l.stopped || l.done { return }
+    l.ready_pending = false
+    l.ready = true
+    if l.worker_state == .ExitedClean {
+        let _ = l.enqueue_trigger(l.ctx_id, .WorkerExitClean, 0u32)
+    } else if l.worker_state == .ExitedUnexpected {
+        let _ = l.enqueue_trigger(l.ctx_id, .WorkerExitUnexpected, 0u32)
+    }
+    if l.reload_gen != 0u32 {
+        let _ = l.enqueue_trigger(0u64, .Reload, l.reload_gen)
+    }
+    l.apply_pending_triggers()
+}
+
+@overflow(wrap)
+pub fn AndroidLoop.apply_pending_triggers(mut l: AndroidLoop) needs { AndroidC } {
+    while !l.done && l.triggers.len() > 0u64 {
+        let ev = l.triggers[0u64]
+        let rest: Vec<TriggerEvent> = Vec.with_capacity<TriggerEvent>(l.triggers.len() - 1u64)
+        for i in 1u64..l.triggers.len() {
+            rest.push(l.triggers[i])
+        }
+        l.triggers = move rest
+        if ev.ctx_id != 0u64 && ev.ctx_id != l.ctx_id { continue }
+        let action = l.step_lifecycle(ev.reason, ev.arg)
+        match action {
+            .None => {},
+            .Leave => {
+                let _ = l.finish_stop()
+                return
+            },
+            .BeginStop => {
+                l.phase = .Stopping
+                if l.grace_ms == 0u32 {
+                    let _ = l.finish_stop()
+                    return
+                }
+                l.deadline_kind = .Grace
+                if l.deadline_fd != 0u64 {
+                    let _ = AndroidC.timer_arm(l.deadline_fd, l.grace_ms, 0i32)
+                }
+            },
+        }
+    }
+}
+
+fn AndroidLoop.step_lifecycle(mut l: AndroidLoop, reason: zrowui_core_wire.LoopReason, arg: u32) -> zrowui_core_wire.LifecycleAction {
+    if l.phase == .Done { return .None }
+    if l.reason == .None {
+        l.reason = reason
+        l.signal = arg
+    }
+    if reason == .GraceElapsed {
+        l.grace_expired = true
+        return .Leave
+    }
+    if reason == .WorkerExitClean || reason == .WorkerExitUnexpected {
+        return .Leave
+    }
+    if l.phase == .Running {
+        if l.worker_state == .Running { return .BeginStop }
+        return .Leave
+    }
+    .None
+}
+
+pub fn AndroidLoop.finish_stop(mut l: AndroidLoop) -> LoopResult needs { AndroidC } {
+    if !l.done {
+        l.stopped = true
+        l.serving = false
+        if l.wake_fd != 0u64 {
+            AndroidC.fd_close(l.wake_fd)
+            l.wake_fd = 0u64
+        }
+        if l.deadline_fd != 0u64 {
+            AndroidC.timer_destroy(l.deadline_fd)
+            l.deadline_fd = 0u64
+        }
+        if l.after_fd != 0u64 {
+            AndroidC.timer_destroy(l.after_fd)
+            l.after_fd = 0u64
+        }
+        l.phase = .Done
+        l.done = true
+    }
+    LoopResult {
+        reason: l.reason,
+        signal: l.signal,
+        worker_state: l.worker_state,
+        grace_expired: l.grace_expired,
+        wake_signals: l.wake_signals,
+        drain_runs: l.drain_runs,
+        off_main_calls: l.off_main_calls,
+    }
+}

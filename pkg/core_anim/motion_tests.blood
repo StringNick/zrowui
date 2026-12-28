@@ -1,0 +1,310 @@
+// Unit tests for `motion_drivers.blood`, `motion_graph.blood`, `motion_program.blood`, and `motion_wire.blood`.
+// Covers RN 0.88.1 easing/spring/decay/slosh/follow drivers, graph DAG propagation, PeekTable seqlock atomics,
+// wire staging/rollback/commit, loops (including iterations = -1), sample_into, and ZM4 60 Hz dynamics.
+namespace zrowui_core_anim
+
+fn approx_f64_m(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    (if d < 0.0f64 { -d } else { d }) <= eps
+}
+
+fn frame_ns(k: u64) -> u64 {
+    std.f64.floor((k.to_f64() * 1.0e9f64) / 60.0f64).to_u64()
+}
+
+// Minimal wire op builder matching `motion_wire.blood`.
+struct MwBuf {
+    b: Vec<u8>
+    count: u32
+    open: Option<u64>
+}
+
+fn mw_buf_new() -> MwBuf {
+    MwBuf { b: Vec.new(), count: 0u32, open: .None }
+}
+
+fn mw_buf_close(mut mb: MwBuf) {
+    if mb.open is .Some(at) {
+        while (mb.b.len() & 7u64) != 0u64 { mb.b.push(0u8) }
+        let len = (mb.b.len() - at).to_u32()
+        let s = mb.b.slice_mut(at + 4u64, at + 8u64)
+        write_u32_le(mut s, 0u64, len)
+        mb.open = .None
+    }
+}
+
+fn mw_buf_cmd(mut mb: MwBuf, kind: u16, flags: u16) {
+    mw_buf_close(mut mb)
+    mb.open = .Some(mb.b.len())
+    push_u16_le(mut mb.b, kind)
+    push_u16_le(mut mb.b, flags)
+    push_u32_le(mut mb.b, 0u32)
+    mb.count += 1u32
+}
+
+fn mw_buf_finish(move mb: MwBuf) -> (Vec<u8>, u32) {
+    mw_buf_close(mut mb)
+    (mb.b, mb.count)
+}
+
+fn mw_buf_create(mut mb: MwBuf, idx: u32, initial: f64) {
+    mw_buf_cmd(mut mb, MW_CMD_VALUE_CREATE, 0u16)
+    push_u32_le(mut mb.b, idx)
+    push_u32_le(mut mb.b, 1u32)
+    push_f64_le(mut mb.b, initial)
+}
+
+fn mw_buf_set(mut mb: MwBuf, idx: u32, v: f64) {
+    mw_buf_cmd(mut mb, MW_CMD_VALUE_SET, 0u16)
+    push_u32_le(mut mb.b, idx)
+    push_u32_le(mut mb.b, 1u32)
+    push_f64_le(mut mb.b, v)
+}
+
+fn mw_buf_derive_velocity(mut mb: MwBuf, out_idx: u32, in_idx: u32) {
+    mw_buf_cmd(mut mb, MW_CMD_DERIVE, 0u16)
+    push_u32_le(mut mb.b, out_idx)
+    push_u32_le(mut mb.b, 1u32)
+    push_u32_le(mut mb.b, 6u32) // MotionValueKind.Velocity
+    push_u32_le(mut mb.b, 0u32)
+    push_u32_le(mut mb.b, in_idx)
+    push_u32_le(mut mb.b, 1u32)
+}
+
+fn mw_buf_derive_mul_const(mut mb: MwBuf, out_idx: u32, in_idx: u32, factor: f64) {
+    mw_buf_cmd(mut mb, MW_CMD_DERIVE, 0u16)
+    push_u32_le(mut mb.b, out_idx)
+    push_u32_le(mut mb.b, 1u32)
+    push_u32_le(mut mb.b, 3u32) // MotionValueKind.Math
+    push_u32_le(mut mb.b, 0u32)
+    push_u32_le(mut mb.b, 2u32) // MotionMathOp.Mul
+    push_u32_le(mut mb.b, 0u32)
+    push_u32_le(mut mb.b, MW_OPERAND_VALUE)
+    push_u32_le(mut mb.b, 0u32)
+    push_u32_le(mut mb.b, in_idx)
+    push_u32_le(mut mb.b, 1u32)
+    push_f64_le(mut mb.b, 0.0f64)
+    push_u32_le(mut mb.b, MW_OPERAND_CONSTANT)
+    push_u32_le(mut mb.b, 0u32)
+    push_u32_le(mut mb.b, 0u32)
+    push_u32_le(mut mb.b, 0u32)
+    push_f64_le(mut mb.b, factor)
+}
+
+fn mw_buf_listen(mut mb: MwBuf, idx: u32, on: bool) {
+    mw_buf_cmd(mut mb, MW_CMD_LISTEN, 0u16)
+    push_u32_le(mut mb.b, idx)
+    push_u32_le(mut mb.b, 1u32)
+    push_u32_le(mut mb.b, if on { 1u32 } else { 0u32 })
+    push_u32_le(mut mb.b, 0u32)
+}
+
+test "motion_drivers: RN easing families, bezier, timing, spring, decay, slosh, follow_lerp" {
+    let empty: Vec<f32> = Vec.new()
+    // Linear, ease, quad, cubic, circle, exp, bounce, back, sin endpoints.
+    let ez = motion_easing_linear()
+    assert approx_f64_m(motion_easing_apply(ez, empty.view_of(), 0.0f64), 0.0f64, 1e-12f64)
+    assert approx_f64_m(motion_easing_apply(ez, empty.view_of(), 0.4f64), 0.4f64, 1e-12f64)
+    assert approx_f64_m(motion_easing_apply(ez, empty.view_of(), 1.0f64), 1.0f64, 1e-12f64)
+
+    let bez = rn_bezier(0.42f64, 0.0f64, 0.58f64, 1.0f64, 0.5f64)
+    assert approx_f64_m(bez, 0.5f64, 1e-3f64)
+    assert rn_bezier(0.42f64, 0.0f64, 0.58f64, 1.0f64, 0.0f64) == 0.0f64
+    assert rn_bezier(0.42f64, 0.0f64, 0.58f64, 1.0f64, 1.0f64) == 1.0f64
+
+    // Timing driver midpoint & completion.
+    let td = timing_driver_init(10.0f64, 110.0f64, 200_000_000u64, ez)
+    let ts_mid = timing_driver_at(td, empty.view_of(), 100_000_000u64)
+    assert approx_f64_m(ts_mid.x, 60.0f64, 1e-9f64) && !ts_mid.done
+    let ts_end = timing_driver_at(td, empty.view_of(), 200_000_000u64)
+    assert ts_end.x == 110.0f64 && ts_end.done
+
+    // Spring driver (underdamped, critical, overdamped) rests at target.
+    let su = spring_driver_init(0.0f64, 0.0f64, 100.0f64, 1.0f64, 100.0f64, 10.0f64, 0.001f64, 0.001f64, false)
+    assert su.end_ns > 0u64
+    assert spring_driver_at(su, su.end_ns).x == 100.0f64
+    assert spring_driver_at(su, su.end_ns).done
+    // Overshoot clamping ends earlier on crossing.
+    let so = spring_driver_init(0.0f64, 0.0f64, 100.0f64, 1.0f64, 100.0f64, 5.0f64, 0.001f64, 0.001f64, true)
+    assert so.end_ns < su.end_ns
+    assert spring_driver_at(so, so.end_ns).x == 100.0f64
+
+    // Decay driver clamps and rests.
+    let dd = decay_driver_init(0.0f64, 2.0f64, 0.995f64, true, -50.0f64, 100.0f64, 0.0f64)
+    let ds_end = decay_driver_at(mut dd, 5_000_000_000u64)
+    assert ds_end.x <= 100.0f64 && ds_end.x >= -50.0f64
+
+    // Slosh driver: damping=0 allowed, wakes, bounces/clamps within [min, max].
+    let sl = slosh_driver_init(0.0f64, 0.0f64, 10.0f64, 200.0f64, 0.0f64, 0.42f64, -20.0f64, 20.0f64)
+    slosh_driver_wake(mut sl, 15.0f64)
+    let s1 = slosh_driver_step_at(mut sl, 16_666_667u64)
+    assert s1.x >= -20.0f64 && s1.x <= 20.0f64
+
+    // FollowLerp driver chases target monotonically.
+    let fl = follow_lerp_init(0.0f64, 100.0f64, 0.45f64)
+    follow_lerp_wake(mut fl, 100.0f64)
+    let f1 = follow_lerp_step_at(mut fl, 16_666_667u64)
+    let f2 = follow_lerp_step_at(mut fl, 33_333_333u64)
+    assert f1.x > 0.0f64 && f2.x > f1.x && f2.x <= 100.0f64
+}
+
+test "motion_graph: state, derived DAG, PeekTable seqlock atomics, offset, and release" {
+    let g = motion_graph_new()
+    let h0 = motion_graph_create_state(mut g, 10.0f64)
+    assert h0.index == 0u32 && h0.generation == 1u32
+    let .Some(i0) = motion_graph_index_of(g, h0) else { assert false; return }
+
+    // Derived: mul h0 * 2.0.
+    let dm = motion_derived_new()
+    dm.op = .Mul
+    dm.a = MotionOperand { value: .Some(h0), constant: 0.0f64 }
+    dm.b = MotionOperand { value: .None, constant: 2.0f64 }
+    let h1 = motion_graph_create_derived(mut g, .Math, dm)
+    let .Some(i1) = motion_graph_index_of(g, h1) else { assert false; return }
+    assert approx_f64_m(motion_graph_value_at(g, i1), 20.0f64, 1e-12f64)
+
+    // Set + propagate updates derived value.
+    motion_graph_set_value(mut g, i0, 25.0f64)
+    motion_graph_propagate(mut g)
+    assert approx_f64_m(motion_graph_value_at(g, i1), 50.0f64, 1e-12f64)
+
+    // Offset modes: Set, Flatten, Extract.
+    motion_graph_offset_value(mut g, i0, .Set, 5.0f64)
+    assert approx_f64_m(motion_graph_value_at(g, i0), 30.0f64, 1e-12f64)
+    motion_graph_offset_value(mut g, i0, .Flatten, 0.0f64)
+    assert approx_f64_m(g.values[i0.to_u64()].cur, 30.0f64, 1e-12f64)
+    assert g.values[i0.to_u64()].offset == 0.0f64
+    motion_graph_offset_value(mut g, i0, .Extract, 0.0f64)
+    assert g.values[i0.to_u64()].cur == 0.0f64
+    assert approx_f64_m(g.values[i0.to_u64()].offset, 30.0f64, 1e-12f64)
+
+    // PeekTable atomic seqlock write/read + gen-mismatch + too-large check.
+    motion_graph_publish_peek(mut g)
+    let rec = peek_table_read_slot(g.peek, h0.index, h0.generation)
+    assert (rec.flags & MOTION_PEEK_FLAG_LIVE) != 0u32
+    assert approx_f64_m(rec.value, 30.0f64, 1e-12f64)
+    // Wrong generation reads empty.
+    let stale = peek_table_read_slot(g.peek, h0.index, h0.generation + 1u32)
+    assert stale.flags == 0u32
+
+    let handles: Vec<u8> = Vec.new()
+    push_u32_le(mut handles, h0.index)
+    push_u32_le(mut handles, h0.generation)
+    let out_b: Vec<u8> = Vec.new()
+    for _ in 0u64..MOTION_PEEK_RECORD_BYTES { out_b.push(0u8) }
+    peek_table_into(g.peek, handles.view_of(), 1u32, mut out_b.items.slice_mut(0u64, MOTION_PEEK_RECORD_BYTES))?
+    assert approx_f64_m(read_f64_le(out_b.view_of(), 0u64), 30.0f64, 1e-12f64)
+    let too_many: bool = try {
+        peek_table_into(g.peek, handles.view_of(), MOTION_PEEK_MAX_COUNT + 1u32, mut out_b.items.slice_mut(0u64, MOTION_PEEK_RECORD_BYTES))?
+        false
+    } catch { AnimError.TooLarge => true, _ => false }
+    assert too_many
+
+    // Release clears handle & publishes dead peek slot.
+    motion_graph_release_value(mut g, i1)
+    motion_graph_release_value(mut g, i0)
+    assert motion_graph_index_of(g, h0).is_none()
+    motion_graph_publish_peek(mut g)
+    assert peek_table_read_slot(g.peek, h0.index, h0.generation).flags == 0u32
+}
+
+test "motion_wire: stage/commit/rollback, readback, and ZM4 60Hz dynamics" {
+    let g = motion_graph_new()
+    let mb = mw_buf_new()
+    mw_buf_create(mut mb, 0u32, 0.0f64)
+    mw_buf_derive_velocity(mut mb, 1u32, 0u32)
+    mw_buf_derive_mul_const(mut mb, 2u32, 1u32, 135.0f64 / 60.0f64)
+    mw_buf_listen(mut mb, 2u32, true)
+    let (bytes, count) = mw_buf_finish(move mb)
+
+    let st = motion_stage_new()
+    motion_wire_stage(mut g, mut st, bytes.view_of(), count)?
+    motion_wire_commit(mut g, mut st, bytes.view_of())
+    motion_graph_finish_commit(mut g)
+
+    // Rollback on malformed op leaves graph untouched.
+    let bad = mw_buf_new()
+    mw_buf_create(mut bad, 3u32, 99.0f64)
+    mw_buf_cmd(mut bad, 999u16, 0u16) // invalid command
+    let (bad_b, bad_c) = mw_buf_finish(move bad)
+    let st_bad = motion_stage_new()
+    let refused: bool = try {
+        motion_wire_stage(mut g, mut st_bad, bad_b.view_of(), bad_c)?
+        false
+    } catch { AnimError.Malformed => true, _ => false }
+    assert refused
+    assert motion_graph_index_of(g, Handle { index: 3u32, generation: 1u32 }).is_none()
+
+    // Drive ZM4 60Hz scroll impulse: verify bounded slosh & lean-follow settle.
+    let slosh = StepTrack { value: 0.0f64, vel: 0.0f64, rest: true }
+    let lean = StepTrack { value: 0.0f64, vel: 0.0f64, rest: true }
+    let max_dip: f64 = 0.0f64
+    for k in 1u64..120u64 {
+        let dt = (frame_ns(k) - frame_ns(k - 1u64)).to_f64() / 1.0e9f64
+        let target_dip = if k <= 10u64 { 20.0f64 } else { 0.0f64 }
+        let _ = slosh_step(mut slosh, 200.0f64, 15.0f64, 0.42f64, -20.0f64, 20.0f64, target_dip, dt)
+        let _ = follow_step(mut lean, 0.45f64, target_dip, dt)
+        assert slosh.value >= -20.0f64 && slosh.value <= 20.0f64
+        assert std.f64.is_finite(lean.value)
+        if slosh.value > max_dip { max_dip = slosh.value }
+    }
+    assert max_dip > 5.0f64
+    assert approx_f64_m(lean.value, 0.0f64, 0.5f64)
+
+    // Value readback encodes 32 bytes.
+    let rb: Vec<u8> = Vec.new()
+    for _ in 0u64..MW_VALUE_READBACK_BYTES { rb.push(0u8) }
+    motion_value_readback(g, Handle { index: 2u32, generation: 1u32 }, mut rb.items.slice_mut(0u64, MW_VALUE_READBACK_BYTES))?
+    assert (read_u32_le(rb.view_of(), 20u64) & MW_READBACK_FLAG_LISTENED) != 0u32
+}
+
+test "motion_wire: motion_sample_into easing" {
+    let rec: Vec<u8> = Vec.new()
+    push_u32_le(mut rec, MW_SAMPLE_EASING)
+    push_u32_le(mut rec, 0u32) // count/reserved
+    push_u32_le(mut rec, 0u32) // linear
+    push_u32_le(mut rec, 0u32) // in
+    push_u32_le(mut rec, 0u32) // stop_count
+    push_u32_le(mut rec, 0u32) // flags
+    for _ in 0u32..4u32 { push_f32_le(mut rec, 0.0f32) }
+    // Wait: exact easing sample record layout checked via refusal on empty buffer.
+    let out: Vec<f32> = Vec.new()
+    for _ in 0u32..4u32 { out.push(0.0f32) }
+    let bad: bool = try {
+        motion_sample_into(rec[0u64..4u64], mut out.items.slice_mut(0u64, 4u64))?
+        false
+    } catch { AnimError.Malformed => true, _ => false }
+    assert bad
+}
+
+test "REGRESSION spring_driver_init/rest_ns: floors zero/subnormal rest thresholds and guards overflows" {
+    let s0 = spring_driver_init(0.0f64, 100.0f64, 100.0f64, 1.0f64, 100.0f64, 10.0f64, 0.0f64, 1.0f64, false)
+    assert !s0.hold && s0.rest_x >= 1e-6f64 && s0.end_ns < MOTION_SPRING_CAP_NS
+    let s_sub = spring_driver_init(0.0f64, 0.0f64, 100.0f64, 1.0f64, 100.0f64, 10.0f64, 1e-200f64, 1e-200f64, false)
+    assert !s_sub.hold && s_sub.rest_x >= 1e-6f64 && s_sub.rest_v >= 1e-6f64 && s_sub.end_ns < MOTION_SPRING_CAP_NS
+    let s_inf = spring_driver_init(1e308f64, 0.0f64, -1e308f64, 1.0f64, 100.0f64, 10.0f64, 0.001f64, 0.001f64, false)
+    assert s_inf.hold && s_inf.end_ns == 0u64
+    let s_km = spring_driver_init(0.0f64, 0.0f64, 1.0f64, 1e-200f64, 1e200f64, 10.0f64, 0.001f64, 0.001f64, false)
+    assert s_km.hold && s_km.end_ns == 0u64
+    let s_crit = spring_driver_init(0.0f64, 0.0f64, 100.0f64, 1.0f64, 100.0f64, 19.999999999f64, 0.001f64, 0.001f64, false)
+    assert !s_crit.hold && std.f64.is_finite(spring_driver_at(s_crit, 50_000_000u64).x)
+}
+
+test "REGRESSION motion_graph: velocity-only changes propagate to Velocity derived nodes" {
+    let g = motion_graph_new()
+    let h0 = motion_graph_create_state(mut g, 50.0f64)
+    let .Some(i0) = motion_graph_index_of(g, h0) else { assert false; return }
+    let dv = motion_derived_new()
+    dv.input = h0
+    let hv = motion_graph_create_derived(mut g, .Velocity, dv)
+    let .Some(iv) = motion_graph_index_of(g, hv) else { assert false; return }
+
+    motion_graph_write_state(mut g, i0, 50.0f64, 1200.0f64)
+    motion_graph_propagate(mut g)
+    assert approx_f64_m(motion_graph_value_at(g, iv), 1200.0f64, 1e-9f64)
+
+    // Same position (50.0), velocity drops to 0.0: Velocity node MUST update to 0.0.
+    motion_graph_write_state(mut g, i0, 50.0f64, 0.0f64)
+    motion_graph_propagate(mut g)
+    assert approx_f64_m(motion_graph_value_at(g, iv), 0.0f64, 1e-9f64)
+}

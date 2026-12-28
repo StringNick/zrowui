@@ -1,0 +1,607 @@
+namespace zrowui_window
+
+// Keys, text routing, consumed-key pairing, edit chords, and pending paste hold
+// (`packages/native/src/window/keys.zig` + `packages/native/src/window/paste_hold.zig`).
+
+pub const PASTE_MAX_HELD: u64 = 64u64
+pub const PASTE_TIMEOUT_NS: u64 = 2u64 * NS_PER_S
+
+pub const TEST_WINDOW_STAGE_COMPOSITION: u32 = zrowui_abi.INPUT_TEST_WINDOW_STAGE_COMPOSITION
+pub const TEST_WINDOW_STAGE_EDIT_CHORD: u32 = zrowui_abi.INPUT_TEST_WINDOW_STAGE_EDIT_CHORD
+pub const TEST_WINDOW_STAGE_MENU: u32 = zrowui_abi.INPUT_TEST_WINDOW_STAGE_MENU
+pub const TEST_WINDOW_STAGE_BEFORE_TEXT: u32 = zrowui_abi.INPUT_TEST_WINDOW_STAGE_BEFORE_TEXT
+pub const TEST_WINDOW_STAGE_TEXT_KEY: u32 = zrowui_abi.INPUT_TEST_WINDOW_STAGE_TEXT_KEY
+pub const TEST_WINDOW_STAGE_IME: u32 = zrowui_abi.INPUT_TEST_WINDOW_STAGE_IME
+pub const TEST_WINDOW_STAGE_INPUT: u32 = zrowui_abi.INPUT_TEST_WINDOW_STAGE_INPUT
+pub const TEST_WINDOW_STAGE_REGISTRY: u32 = zrowui_abi.INPUT_TEST_WINDOW_STAGE_REGISTRY
+pub const TEST_WINDOW_STAGE_RELEASE: u32 = zrowui_abi.INPUT_TEST_WINDOW_STAGE_RELEASE
+
+pub const TEST_WINDOW_OUTCOME_NONE: u32 = zrowui_abi.INPUT_TEST_WINDOW_OUTCOME_NONE
+pub const TEST_WINDOW_OUTCOME_CONSUMED: u32 = zrowui_abi.INPUT_TEST_WINDOW_OUTCOME_CONSUMED
+pub const TEST_WINDOW_OUTCOME_FORWARD: u32 = zrowui_abi.INPUT_TEST_WINDOW_OUTCOME_FORWARD
+pub const TEST_WINDOW_OUTCOME_DECLINED: u32 = zrowui_abi.INPUT_TEST_WINDOW_OUTCOME_DECLINED
+pub const TEST_WINDOW_OUTCOME_DELIVERED: u32 = zrowui_abi.INPUT_TEST_WINDOW_OUTCOME_DELIVERED
+pub const TEST_WINDOW_OUTCOME_MATCHED: u32 = zrowui_abi.INPUT_TEST_WINDOW_OUTCOME_MATCHED
+pub const TEST_WINDOW_OUTCOME_SKIPPED: u32 = zrowui_abi.INPUT_TEST_WINDOW_OUTCOME_SKIPPED
+
+pub const TEST_WINDOW_TRACE_MAX_STAGES: u32 = zrowui_abi.INPUT_TEST_WINDOW_TRACE_MAX_STAGES
+pub const TEST_WINDOW_TRACE_WORDS: u64 = zrowui_abi.INPUT_TEST_WINDOW_TRACE_WORDS.to_u64()
+
+// ---- Pending paste hold (`window/paste_hold.zig`) ----
+
+@derive(Copy, Eq, Show)
+pub enum PasteCause {
+    Pointer,
+    Focus,
+    AppEdit,
+    FieldChanged,
+    Closed,
+    Overflow,
+    Timeout,
+    Failed,
+}
+
+pub fn PasteCause.index(c: PasteCause) -> u64 {
+    match c {
+        .Pointer => 0u64,
+        .Focus => 1u64,
+        .AppEdit => 2u64,
+        .FieldChanged => 3u64,
+        .Closed => 4u64,
+        .Overflow => 5u64,
+        .Timeout => 6u64,
+        .Failed => 7u64,
+    }
+}
+
+pub fn PasteCause.name(c: PasteCause) -> str {
+    match c {
+        .Pointer => "pointer",
+        .Focus => "focus",
+        .AppEdit => "app_edit",
+        .FieldChanged => "field_changed",
+        .Closed => "closed",
+        .Overflow => "overflow",
+        .Timeout => "timeout",
+        .Failed => "failed",
+    }
+}
+
+@derive(Copy)
+pub struct HeldKey {
+    pub phase: u32
+    pub input: ZwInput
+    pub plat: KeyPlatform
+}
+
+pub fn HeldKey.empty() -> HeldKey {
+    HeldKey { phase: 0u32, input: ZwInput.default(), plat: KeyPlatform.empty() }
+}
+
+/// Bounded queue holding key records typed while an asynchronous paste read is in flight.
+pub struct PasteHold {
+    pub active: bool
+    pub ticket: u64
+    pub field_index: u32
+    pub field_gen: u32
+    pub version: u64
+    pub started_ns: u64
+    pub held: [HeldKey; 64]
+    pub len: u32
+    pub begun: u32
+    pub completed: u32
+    pub canceled: [u32; 8]
+    pub keys_held: u32
+}
+
+pub fn PasteHold.new() -> PasteHold {
+    PasteHold {
+        active: false,
+        ticket: 0u64,
+        field_index: 0u32,
+        field_gen: 0u32,
+        version: 0u64,
+        started_ns: 0u64,
+        held: [HeldKey.empty(); 64],
+        len: 0u32,
+        begun: 0u32,
+        completed: 0u32,
+        canceled: [0u32; 8],
+        keys_held: 0u32,
+    }
+}
+
+@overflow(wrap)
+pub fn PasteHold.begin(mut h: PasteHold, ticket: u64, field_index: u32, field_gen: u32, version: u64, now_ns: u64) {
+    assert !h.active && h.len == 0u32
+    h.active = true
+    h.ticket = ticket
+    h.field_index = field_index
+    h.field_gen = field_gen
+    h.version = version
+    h.started_ns = now_ns
+    h.len = 0u32
+    h.begun += 1u32
+}
+
+@overflow(wrap)
+pub fn PasteHold.hold(mut h: PasteHold, phase: u32, input: ZwInput, plat: KeyPlatform) -> bool {
+    assert h.active
+    if h.len.to_u64() == PASTE_MAX_HELD {
+        return false
+    }
+    h.held[h.len.to_u64()] = HeldKey { phase: phase, input: input, plat: plat }
+    h.len += 1u32
+    h.keys_held += 1u32
+    true
+}
+
+pub fn PasteHold.expired(h: PasteHold, now_ns: u64) -> bool {
+    h.active && sat_sub_u64(now_ns, h.started_ns) >= PASTE_TIMEOUT_NS
+}
+
+@overflow(wrap)
+pub fn PasteHold.end(mut h: PasteHold, cause: Option<PasteCause>, mut out: Vec<HeldKey>) -> u32 {
+    assert h.active
+    if cause is .Some(c) {
+        let ci = c.index()
+        h.canceled[ci] += 1u32
+    } else {
+        h.completed += 1u32
+    }
+    let n = h.len
+    out.clear()
+    for i in 0u64..n.to_u64() {
+        out.push(h.held[i])
+    }
+    h.active = false
+    h.len = 0u32
+    h.ticket = 0u64
+    n
+}
+
+// ---- Consumed-key bitset (covers all neutral `zrowui_abi.KeyCode` IDs) ----
+
+@derive(Copy, Eq, Show)
+pub struct ConsumedKeys {
+    pub words: [u64; 8]
+}
+
+pub fn ConsumedKeys.empty() -> ConsumedKeys {
+    ConsumedKeys { words: [0u64; 8] }
+}
+
+pub fn ConsumedKeys.clear(mut b: ConsumedKeys) {
+    b.words = [0u64; 8]
+}
+
+pub fn ConsumedKeys.mark(mut b: ConsumedKeys, code_id: u32) {
+    if code_id == 0u32 || code_id >= zrowui_core_ax.KEY_CODE_COUNT || code_id >= 512u32 {
+        return
+    }
+    let w = (code_id >> 6u32).to_u64()
+    let bit = 1u64 << (code_id & 63u32).to_u64()
+    b.words[w] = b.words[w] | bit
+}
+
+pub fn ConsumedKeys.take(mut b: ConsumedKeys, code_id: u32) -> bool {
+    if code_id == 0u32 || code_id >= zrowui_core_ax.KEY_CODE_COUNT || code_id >= 512u32 {
+        return false
+    }
+    let w = (code_id >> 6u32).to_u64()
+    let bit = 1u64 << (code_id & 63u32).to_u64()
+    let had = (b.words[w] & bit) != 0u64
+    b.words[w] = b.words[w] & ~bit
+    had
+}
+
+// ---- Key routing trace (`wire.test_window_trace_words`) ----
+
+pub struct KeyTrace {
+    pub enabled: bool
+    pub count: u32
+    pub words: [u32; 65]
+}
+
+pub fn KeyTrace.disabled() -> KeyTrace {
+    KeyTrace { enabled: false, count: 0u32, words: [0u32; 65] }
+}
+
+pub fn KeyTrace.new() -> KeyTrace {
+    KeyTrace { enabled: true, count: 0u32, words: [0u32; 65] }
+}
+
+pub fn KeyTrace.add(mut t: KeyTrace, stage: u32, outcome: u32, a: u32, b: u32) {
+    if !t.enabled {
+        return
+    }
+    if t.count >= TEST_WINDOW_TRACE_MAX_STAGES {
+        return
+    }
+    let base = 1u64 + t.count.to_u64() * 4u64
+    if base + 3u64 >= 65u64 {
+        return
+    }
+    t.words[base] = stage
+    t.words[base + 1u64] = outcome
+    t.words[base + 2u64] = a
+    t.words[base + 3u64] = b
+    t.count += 1u32
+    t.words[0] = t.count
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeyResult {
+    pub consumed: bool
+    pub outcome: u8
+    pub handler: u8
+}
+
+pub fn KeyResult.pack(r: KeyResult) -> u32 {
+    pack_key_answer(r.consumed, r.outcome, r.handler)
+}
+
+// ---- Edit chords, dead keys, and accelerator matching ----
+
+@derive(Copy, Eq, Show)
+pub enum WindowEditCmd {
+    Copy,
+    Cut,
+    Paste,
+    SelectAll,
+    Undo,
+    Redo,
+}
+
+pub fn edit_command_of(cmd: u32) -> Option<WindowEditCmd> {
+    match cmd {
+        1u32 => .Some(.Copy),
+        2u32 => .Some(.Cut),
+        3u32 => .Some(.Paste),
+        4u32 => .Some(.SelectAll),
+        5u32 => .Some(.Undo),
+        6u32 => .Some(.Redo),
+        _ => .None,
+    }
+}
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8)
+}
+
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= 0x30u8 && b <= 0x39u8)
+}
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+pub fn edit_chord_letter(chars: str, latin: str) -> Option<u8> {
+    if chars.len() == 1u64 {
+        let b = chars.byte(0u64)
+        if is_ascii_alpha(b) {
+            return .Some(ascii_lower_byte(b))
+        }
+        if is_ascii_alnum(b) {
+            return .None
+        }
+    }
+    if latin.len() == 1u64 {
+        let lb = latin.byte(0u64)
+        if is_ascii_alpha(lb) {
+            return .Some(ascii_lower_byte(lb))
+        }
+    }
+    .None
+}
+
+/// Maps a key chord onto the profile's standard Edit command (`mac`: Cmd, `pc`: Ctrl + Ctrl+Y).
+pub fn edit_chord_command(profile: zrowui_core_ax.KeyProfile, chars: str, latin: str, mods: u32) -> Option<WindowEditCmd> {
+    let primary = zrowui_core_ax.primary_mod(profile).to_u32()
+    let allowed = primary | zrowui_core_wire.INPUT_MOD_SHIFT
+    if (mods & ~allowed) != 0u32 {
+        return .None
+    }
+    if (mods & primary) == 0u32 {
+        return .None
+    }
+    let .Some(letter) = edit_chord_letter(chars, latin) else {
+        return .None
+    }
+    let shift = (mods & zrowui_core_wire.INPUT_MOD_SHIFT) != 0u32
+    match letter {
+        0x63u8 => if shift { .None } else { .Some(.Copy) },      // 'c'
+        0x78u8 => if shift { .None } else { .Some(.Cut) },       // 'x'
+        0x76u8 => if shift { .None } else { .Some(.Paste) },     // 'v'
+        0x61u8 => if shift { .None } else { .Some(.SelectAll) }, // 'a'
+        0x7Au8 => if shift { .Some(.Redo) } else { .Some(.Undo) }, // 'z'
+        0x79u8 => if shift || !(profile is .Pc) { .None } else { .Some(.Redo) }, // 'y'
+        _ => .None,
+    }
+}
+
+/// Returns `true` when `chars` is empty or a single spacing accent starting a dead-key sequence.
+pub fn is_dead_key(chars: str) -> bool {
+    if chars.is_empty() {
+        return true
+    }
+    let d0 = std.text.decode_char(chars, 0u64)
+    if d0.len == 0u64 || d0.len != chars.len() {
+        return false
+    }
+    let cp = d0.c
+    cp == 0x60u32 || cp == 0x5Eu32 || cp == 0x7Eu32 || cp == 0xA8u32
+        || cp == 0xAFu32 || cp == 0xB4u32 || cp == 0xB8u32
+        || cp == 0x2C6u32 || cp == 0x2C7u32 || cp == 0x2D8u32
+        || cp == 0x2D9u32 || cp == 0x2DAu32 || cp == 0x2DBu32
+        || cp == 0x2DCu32 || cp == 0x2DDu32
+}
+
+pub fn standard_edit_accels(p: zrowui_core_ax.KeyProfile, cmd: u32) -> Vec<zrowui_core_ax.RoleAccel> {
+    let sel = match cmd {
+        1u32 => "copy:",
+        2u32 => "cut:",
+        3u32 => "paste:",
+        4u32 => "selectAll:",
+        5u32 => "undo:",
+        6u32 => "redo:",
+        _ => return [],
+    }
+    zrowui_core_ax.standard_accels(p, sel)
+}
+
+pub fn match_accelerator(t: zrowui_core_wire.CommandTable, mods: u32, key_name: [u8], latin: [u8]) -> Option<u32> {
+    let m = (mods & zrowui_core_wire.CMD_MOD_MASK.to_u32()).to_u8()
+    t.match_key(m, key_name, latin)
+}
+
+pub fn match_before_text(t: zrowui_core_wire.CommandTable, mods: u32, plain_norm: [u8], latin: [u8]) -> Option<u32> {
+    let m = (mods & zrowui_core_wire.CMD_MOD_MASK.to_u32()).to_u8()
+    t.match_before_text(m, plain_norm, latin)
+}
+
+pub fn edit_command_id_as(p: zrowui_core_ax.KeyProfile, t: zrowui_core_wire.CommandTable, cmd: u32, key: Option<ZwEditKey>) -> Option<u32> {
+    if key is .Some(k) {
+        let buf: Vec<u8> = []
+        for i in 0u64..8u64 {
+            if k.key[i] == 0u8 {
+                break
+            }
+            buf.push(k.key[i])
+        }
+        if !buf.is_empty() {
+            let m = (k.mods & zrowui_core_wire.CMD_MOD_MASK.to_u32()).to_u8()
+            return t.match_key(m, buf.view_of(), buf.view_of())
+        }
+    }
+    let accels = standard_edit_accels(p, cmd)
+    for i in 0u64..accels.len() {
+        let a = accels[i]
+        let kb = std.bytes.of_str(a.key)
+        if t.match_key(a.mods, kb.view_of(), kb.view_of()) is .Some(id) {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+pub fn range_of(loc: u32, len: u32) -> Option<(u32, u32)> {
+    if loc == NO_RANGE {
+        .None
+    } else {
+        .Some((loc, len))
+    }
+}
+
+/// Narrow pure callback environment driving `route_key` identically for real windows and headless tests.
+@derive(Copy, Eq, Show, Default)
+pub struct KeyRouteEnv {
+    pub text_state: u32
+    pub edit_chord_owned: bool
+    pub has_menu: bool
+    pub menu_handled: bool
+    pub has_ime: bool
+    pub ime_answer: i32
+    pub text_key_route: u32
+    pub text_key_after_ime_route: u32
+    pub before_text_cmd_id: u32
+    pub has_before_text_cmd: bool
+    pub selection_owns_chord: bool
+    pub is_dead: bool
+    pub in_key_equivalent: bool
+    pub in_command: bool
+    pub emitted_on_input: u32
+    pub matched_registry_id: u32
+    pub has_matched_registry: bool
+    pub focus_index: u32
+    pub code_id: u32
+    pub is_meta_key: bool
+}
+
+/// Runs the single canonical key routing order (`window/keys.zig` `routeKey`):
+/// equivalent phase (composition guard, Edit chord, menu bar) -> down phase (before-text,
+/// text owner, IME, application) -> up/flags phases.
+pub fn route_key_step(
+    mut key_marks: ConsumedKeys,
+    mut env: KeyRouteEnv,
+    phase: u32,
+    mut input: ZwInput,
+    mut trace: KeyTrace,
+) -> (KeyResult, u32) {
+    match phase {
+        0u32 => route_equivalent(mut key_marks, mut env, input, mut trace),
+        1u32 => route_down(mut key_marks, env, mut input, mut trace),
+        2u32 => route_up(mut key_marks, env, mut input, mut trace),
+        3u32 => route_flags(mut key_marks, env, mut input, mut trace),
+        4u32 => {
+            let (eq, eq_flags) = route_equivalent(mut key_marks, mut env, input, mut trace)
+            if eq.consumed {
+                return (eq, eq_flags)
+            }
+            route_down(mut key_marks, env, mut input, mut trace)
+        },
+        _ => (KeyResult { consumed: false, outcome: KR_OUTCOME_FORWARD, handler: KR_HANDLER_NONE }, input.flags),
+    }
+}
+
+fn route_equivalent(
+    mut key_marks: ConsumedKeys,
+    mut env: KeyRouteEnv,
+    input: ZwInput,
+    mut trace: KeyTrace,
+) -> (KeyResult, u32) {
+    let down = input.kind == IN_KEY_DOWN
+    let state = env.text_state
+    if (input.modifiers & zrowui_core_wire.INPUT_MOD_META) != 0u32 && (state & TS_COMPOSING) != 0u32 {
+        trace.add(TEST_WINDOW_STAGE_COMPOSITION, TEST_WINDOW_OUTCOME_CONSUMED, 0u32, 0u32)
+        if down {
+            key_marks.mark(env.code_id)
+        }
+        return (KeyResult { consumed: true, outcome: KR_OUTCOME_DONE, handler: KR_HANDLER_COMPOSITION }, input.flags)
+    }
+    if down && (state & TS_ACTIVE) == 0u32 && env.selection_owns_chord {
+        trace.add(TEST_WINDOW_STAGE_EDIT_CHORD, TEST_WINDOW_OUTCOME_CONSUMED, 0u32, 0u32)
+        key_marks.mark(env.code_id)
+        return (KeyResult { consumed: true, outcome: KR_OUTCOME_DONE, handler: KR_HANDLER_EDIT_CHORD }, input.flags)
+    }
+    if down && (state & TS_ACTIVE) != 0u32 {
+        let out_kind = if env.edit_chord_owned { TEST_WINDOW_OUTCOME_CONSUMED } else { TEST_WINDOW_OUTCOME_FORWARD }
+        trace.add(TEST_WINDOW_STAGE_EDIT_CHORD, out_kind, 0u32, 0u32)
+        if env.edit_chord_owned {
+            key_marks.mark(env.code_id)
+            return (KeyResult { consumed: true, outcome: KR_OUTCOME_DONE, handler: KR_HANDLER_EDIT_CHORD }, input.flags)
+        }
+    }
+    if env.in_key_equivalent {
+        return (KeyResult { consumed: false, outcome: KR_OUTCOME_FORWARD, handler: KR_HANDLER_NONE }, input.flags)
+    }
+    if !env.has_menu {
+        trace.add(TEST_WINDOW_STAGE_MENU, TEST_WINDOW_OUTCOME_SKIPPED, 0u32, 0u32)
+        return (KeyResult { consumed: false, outcome: KR_OUTCOME_FORWARD, handler: KR_HANDLER_NONE }, input.flags)
+    }
+    env.in_key_equivalent = true
+    let handled = env.menu_handled
+    env.in_key_equivalent = false
+    trace.add(TEST_WINDOW_STAGE_MENU, if handled { TEST_WINDOW_OUTCOME_CONSUMED } else { TEST_WINDOW_OUTCOME_FORWARD }, 0u32, 0u32)
+    if !handled {
+        return (KeyResult { consumed: false, outcome: KR_OUTCOME_FORWARD, handler: KR_HANDLER_NONE }, input.flags)
+    }
+    if down {
+        key_marks.mark(env.code_id)
+    }
+    (KeyResult { consumed: true, outcome: KR_OUTCOME_DONE, handler: KR_HANDLER_MENU }, input.flags)
+}
+
+fn route_down(
+    mut key_marks: ConsumedKeys,
+    env: KeyRouteEnv,
+    mut input: ZwInput,
+    mut trace: KeyTrace,
+) -> (KeyResult, u32) {
+    let state = env.text_state
+    if (state & TS_ACTIVE) == 0u32 {
+        let flags = deliver_key(env, mut input, 0u32, mut trace)
+        return (KeyResult { consumed: false, outcome: KR_OUTCOME_FORWARD, handler: KR_HANDLER_APPLICATION }, flags)
+    }
+    let _old = key_marks.take(env.code_id)
+    if (state & (TS_COMPOSING | TS_SURFACE)) == 0u32
+        && !env.in_command
+        && (input.modifiers & zrowui_core_wire.INPUT_MOD_ALT) != 0u32
+        && !env.is_dead
+        && env.has_before_text_cmd
+    {
+        trace.add(TEST_WINDOW_STAGE_BEFORE_TEXT, TEST_WINDOW_OUTCOME_MATCHED, env.before_text_cmd_id, 0u32)
+        let flags = deliver_key(env, mut input, INF_BEFORE_TEXT, mut trace)
+        key_marks.mark(env.code_id)
+        return (KeyResult { consumed: true, outcome: KR_OUTCOME_DONE, handler: KR_HANDLER_APPLICATION }, flags)
+    }
+    let route = if (state & TS_COMPOSING) != 0u32 { ROUTE_IME } else { env.text_key_route }
+    let tk_outcome = match route {
+        1u32 => TEST_WINDOW_OUTCOME_CONSUMED,
+        2u32 => TEST_WINDOW_OUTCOME_DECLINED,
+        _ => TEST_WINDOW_OUTCOME_NONE,
+    }
+    trace.add(TEST_WINDOW_STAGE_TEXT_KEY, tk_outcome, route, 0u32)
+    let by_ime = false
+    if route == ROUTE_IME {
+        let used = false
+        if env.has_ime {
+            used = env.ime_answer == IME_USED || (env.ime_answer == IME_DORMANT && input.provenance == INPUT_SCRIPTED)
+            trace.add(TEST_WINDOW_STAGE_IME, if used { TEST_WINDOW_OUTCOME_CONSUMED } else { TEST_WINDOW_OUTCOME_FORWARD }, 0u32, 0u32)
+        } else {
+            trace.add(TEST_WINDOW_STAGE_IME, TEST_WINDOW_OUTCOME_SKIPPED, 0u32, 0u32)
+        }
+        if used {
+            route = ROUTE_DONE
+            by_ime = true
+        } else if (state & TS_COMPOSING) != 0u32 {
+            route = env.text_key_after_ime_route
+        } else {
+            route = ROUTE_FORWARD
+        }
+        if route == ROUTE_IME {
+            route = ROUTE_FORWARD
+        }
+    }
+    if route == ROUTE_DONE {
+        key_marks.mark(env.code_id)
+        let owner = if (state & TS_SURFACE) != 0u32 { KR_HANDLER_SURFACE } else { KR_HANDLER_FIELD }
+        let handler = if by_ime { KR_HANDLER_INPUT_METHOD } else { owner }
+        return (KeyResult { consumed: true, outcome: KR_OUTCOME_DONE, handler: handler }, input.flags)
+    }
+    let fwd_flags = if route == ROUTE_FORWARD { INF_FROM_TEXT_FIELD } else { 0u32 }
+    let flags = deliver_key(env, mut input, fwd_flags, mut trace)
+    (KeyResult { consumed: false, outcome: KR_OUTCOME_FORWARD, handler: KR_HANDLER_APPLICATION }, flags)
+}
+
+fn route_up(
+    mut key_marks: ConsumedKeys,
+    env: KeyRouteEnv,
+    mut input: ZwInput,
+    mut trace: KeyTrace,
+) -> (KeyResult, u32) {
+    if (env.text_state & TS_SURFACE) != 0u32 && env.text_key_route == ROUTE_DONE {
+        let _old = key_marks.take(env.code_id)
+        trace.add(TEST_WINDOW_STAGE_RELEASE, TEST_WINDOW_OUTCOME_CONSUMED, 0u32, 0u32)
+        return (KeyResult { consumed: true, outcome: KR_OUTCOME_DONE, handler: KR_HANDLER_SURFACE }, input.flags)
+    }
+    if key_marks.take(env.code_id) {
+        trace.add(TEST_WINDOW_STAGE_RELEASE, TEST_WINDOW_OUTCOME_CONSUMED, 0u32, 0u32)
+        return (KeyResult { consumed: true, outcome: KR_OUTCOME_DONE, handler: KR_HANDLER_FIELD }, input.flags)
+    }
+    let flags = deliver_key(env, mut input, 0u32, mut trace)
+    (KeyResult { consumed: false, outcome: KR_OUTCOME_FORWARD, handler: KR_HANDLER_APPLICATION }, flags)
+}
+
+fn route_flags(
+    mut key_marks: ConsumedKeys,
+    env: KeyRouteEnv,
+    mut input: ZwInput,
+    mut trace: KeyTrace,
+) -> (KeyResult, u32) {
+    if input.kind == IN_KEY_UP && env.is_meta_key {
+        key_marks.clear()
+    }
+    let flags = deliver_key(env, mut input, 0u32, mut trace)
+    (KeyResult { consumed: false, outcome: KR_OUTCOME_FORWARD, handler: KR_HANDLER_APPLICATION }, flags)
+}
+
+fn deliver_key(env: KeyRouteEnv, mut input: ZwInput, flags: u32, mut trace: KeyTrace) -> u32 {
+    let out_flags = flags | (input.flags & INF_NO_KEY)
+    input.flags = out_flags
+    if input.kind == IN_KEY_UP {
+        let o = if env.emitted_on_input != 0u32 { TEST_WINDOW_OUTCOME_DELIVERED } else { TEST_WINDOW_OUTCOME_NONE }
+        trace.add(TEST_WINDOW_STAGE_RELEASE, o, env.emitted_on_input, 0u32)
+        return out_flags
+    }
+    if env.has_matched_registry {
+        trace.add(TEST_WINDOW_STAGE_REGISTRY, TEST_WINDOW_OUTCOME_MATCHED, env.matched_registry_id, env.focus_index)
+        trace.add(TEST_WINDOW_STAGE_INPUT, TEST_WINDOW_OUTCOME_CONSUMED, env.emitted_on_input, 0u32)
+        return out_flags
+    }
+    let o = if env.emitted_on_input != 0u32 { TEST_WINDOW_OUTCOME_DELIVERED } else { TEST_WINDOW_OUTCOME_NONE }
+    let from_flag: u32 = if out_flags != 0u32 { 1u32 } else { 0u32 }
+    trace.add(TEST_WINDOW_STAGE_INPUT, o, env.emitted_on_input, from_flag)
+    out_flags
+}

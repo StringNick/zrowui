@@ -1,0 +1,879 @@
+// SPIR-V safety validator for custom effect programs (CE2).
+// Allocation-free, portable, bounds-checked on every read, O(n) via stack bitsets.
+// Accepts SPIR-V 1.0-1.3, Shader capability only, GLSL.std.450 import only (exact NUL-terminated),
+// one Fragment entry point, structured CFG with no unguarded back-edges, and counted loops whose
+// rhs constant bound <= 1024, step in 1..=1024, no OpCopyMemory, and init dominates the header.
+namespace zrowui_core_anim
+
+pub const SPIRV_MAGIC: u32 = 0x07230203u32
+pub const SPIRV_MAX_BYTES: u64 = 1u64 << 20u64
+pub const SPIRV_MAX_BOUND: u32 = 1u32 << 16u32
+pub const SPIRV_MAX_CHAIN: u32 = 1024u32
+pub const SPIRV_MAX_LOOP_BOUND: u32 = 1024u32
+pub const SPIRV_MAX_LOOPS: u32 = 64u32
+pub const SPIRV_MAX_INDUCTION_STORES: u32 = 2u32
+
+@derive(Copy, Eq, Show)
+pub enum SpirvError {
+    Truncated
+    TooLarge
+    BadMagic
+    BadVersion
+    BadBound
+    BadSchema
+    BadLength
+    BadCapability
+    BadExtension
+    BadEntryPoint
+    UnboundedLoop
+    LoopBound
+    TooManyLoops
+}
+
+const SC_OP_EXTENSION: u16 = 10u16
+const SC_OP_EXT_INST_IMPORT: u16 = 11u16
+const SC_OP_ENTRY_POINT: u16 = 15u16
+const SC_OP_CAPABILITY: u16 = 17u16
+const SC_OP_TYPE_INT: u16 = 21u16
+const SC_OP_CONSTANT: u16 = 43u16
+const SC_OP_FUNCTION: u16 = 54u16
+const SC_OP_FUNCTION_END: u16 = 56u16
+const SC_OP_VARIABLE: u16 = 59u16
+const SC_OP_LOAD: u16 = 61u16
+const SC_OP_STORE: u16 = 62u16
+const SC_OP_COPY_MEMORY: u16 = 63u16
+const SC_OP_COPY_MEMORY_SIZED: u16 = 64u16
+const SC_OP_IADD: u16 = 128u16
+const SC_OP_U_LESS: u16 = 176u16
+const SC_OP_S_LESS: u16 = 177u16
+const SC_OP_U_LESS_EQ: u16 = 178u16
+const SC_OP_S_LESS_EQ: u16 = 179u16
+const SC_OP_LOOP_MERGE: u16 = 246u16
+const SC_OP_LABEL: u16 = 248u16
+const SC_OP_BRANCH: u16 = 249u16
+const SC_OP_BRANCH_CONDITIONAL: u16 = 250u16
+const SC_OP_SWITCH: u16 = 251u16
+const SC_OP_KILL: u16 = 252u16
+const SC_OP_RET: u16 = 253u16
+const SC_OP_RET_VALUE: u16 = 254u16
+const SC_OP_UNREACHABLE: u16 = 255u16
+
+const SC_STORAGE_FUNCTION: u32 = 7u32
+const SC_MODEL_FRAGMENT: u32 = 4u32
+const SC_CAPABILITY_SHADER: u32 = 1u32
+
+@derive(Copy)
+struct ScLoop {
+    merge_at: u64
+    header_at: u64
+    header_label: u32
+    merge_id: u32
+    continue_id: u32
+    fn_start_at: u64
+    fn_entry_label: u32
+    term_block_id: u32
+    term_at: u64
+    cmp_id: u32
+    lhs_id: u32
+    rhs_id: u32
+    bound_val: u32
+    bound_type: u32
+    var_id: u32
+    var_ok: bool
+    store_count: u32
+    store_obj0: u32
+    store_at0: u64
+    store_lbl0: u32
+    store_fn0: u64
+    store_obj1: u32
+    store_at1: u64
+    store_lbl1: u32
+    store_fn1: u64
+    init_val: u32
+    init_type: u32
+    init_at: u64
+    init_block: u32
+    init_ok: bool
+    update_lbl: u32
+    update_a: u32
+    update_b: u32
+    update_ok: bool
+    saw_load: bool
+    step_val: u32
+    step_type: u32
+    saw_step: bool
+    saw_back_edge: bool
+    has_fwd_pred: bool
+    bad_fwd_pred: bool
+    sole_fwd_pred: u32
+    has_merge_pos: bool
+    has_continue_pos: bool
+}
+
+fn sc_loop_empty() -> ScLoop {
+    ScLoop {
+        merge_at: 0u64, header_at: 0u64, header_label: 0u32, merge_id: 0u32, continue_id: 0u32
+        fn_start_at: 0u64, fn_entry_label: 0u32, term_block_id: 0u32, term_at: 0u64
+        cmp_id: 0u32, lhs_id: 0u32, rhs_id: 0u32, bound_val: 0u32, bound_type: 0u32
+        var_id: 0u32, var_ok: false, store_count: 0u32
+        store_obj0: 0u32, store_at0: 0u64, store_lbl0: 0u32, store_fn0: 0u64
+        store_obj1: 0u32, store_at1: 0u64, store_lbl1: 0u32, store_fn1: 0u64
+        init_val: 0u32, init_type: 0u32, init_at: 0u64, init_block: 0u32, init_ok: false
+        update_lbl: 0u32, update_a: 0u32, update_b: 0u32, update_ok: false
+        saw_load: false, step_val: 0u32, step_type: 0u32, saw_step: false
+        saw_back_edge: false, has_fwd_pred: false, bad_fwd_pred: false, sole_fwd_pred: 0u32
+        has_merge_pos: false, has_continue_pos: false
+    }
+}
+
+fn sc_word(bytes: [u8], idx: u64) -> u32 {
+    read_u32_le(bytes, idx * 4u64)
+}
+
+fn sc_bit_test(bits: [u64; 1024], id: u32) -> bool {
+    if id >= SPIRV_MAX_BOUND { return false }
+    let w = (id >> 6u32).to_u64()
+    let b = id & 63u32
+    ((bits[w] >> b.to_u64()) & 1u64) != 0u64
+}
+
+fn sc_bit_set(mut bits: [u64; 1024], id: u32) {
+    if id >= SPIRV_MAX_BOUND { return }
+    let w = (id >> 6u32).to_u64()
+    let b = id & 63u32
+    bits[w] = bits[w] | (1u64 << b.to_u64())
+}
+
+fn sc_bits_clear(mut bits: [u64; 1024]) {
+    for i in 0u64..1024u64 {
+        bits[i] = 0u64
+    }
+}
+
+fn sc_is_terminator(code: u16) -> bool {
+    match code {
+        SC_OP_BRANCH => true
+        SC_OP_BRANCH_CONDITIONAL => true
+        SC_OP_SWITCH => true
+        SC_OP_KILL => true
+        SC_OP_RET => true
+        SC_OP_RET_VALUE => true
+        SC_OP_UNREACHABLE => true
+        _ => false
+    }
+}
+
+/// Checks exact NUL-terminated `"GLSL.std.450\0"` (fixes upstream startsWith bypass allowing suffixes).
+fn sc_is_glsl_std(bytes: [u8], at: u64, count: u64) -> bool {
+    let want: [u8; 13] = [
+        0x47u8, 0x4cu8, 0x53u8, 0x4cu8, 0x2eu8, // "GLSL."
+        0x73u8, 0x74u8, 0x64u8, 0x2eu8,         // "std."
+        0x34u8, 0x35u8, 0x30u8, 0x00u8,         // "450\0"
+    ]
+    // 13 bytes need 4 words after result-id word (count >= 2 + 4 = 6).
+    if count < 6u64 {
+        return false
+    }
+    let start = (at + 2u64) * 4u64
+    let end = (at + count) * 4u64
+    if start + 16u64 > end {
+        return false
+    }
+    for i in 0u64..13u64 {
+        if bytes[start + i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn sc_check_edge(
+    tgt: u32,
+    bound: u32,
+    cur_label: u32,
+    cur_fn_start: u64,
+    seen_labels: [u64; 1024],
+    header_bits: [u64; 1024],
+    mut loops: [ScLoop; 64],
+    loops_len: u64,
+) fails { SpirvError } {
+    if tgt == 0u32 || tgt >= bound || tgt >= SPIRV_MAX_BOUND {
+        fail .UnboundedLoop
+    }
+    if sc_bit_test(seen_labels, tgt) {
+        // Back-edge: allowed ONLY from a loop's continue block back to that loop's header.
+        if !sc_bit_test(header_bits, tgt) {
+            fail .UnboundedLoop
+        }
+        let matched = false
+        for k in 0u64..loops_len {
+            if loops[k].header_label == tgt && loops[k].continue_id == cur_label && loops[k].fn_start_at == cur_fn_start {
+                loops[k].saw_back_edge = true
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            fail .UnboundedLoop
+        }
+        return
+    }
+    if sc_bit_test(header_bits, tgt) {
+        for k in 0u64..loops_len {
+            if loops[k].header_label == tgt {
+                if loops[k].fn_start_at != cur_fn_start {
+                    fail .UnboundedLoop
+                }
+                if !loops[k].has_fwd_pred {
+                    loops[k].has_fwd_pred = true
+                    loops[k].sole_fwd_pred = cur_label
+                } else if loops[k].sole_fwd_pred != cur_label {
+                    loops[k].bad_fwd_pred = true
+                }
+            }
+        }
+    }
+}
+
+/// Exact topological DAG bypass check on `[fn_start_at, header_at]`.
+/// Returns true iff every forward path from `fn_entry_label` to `header_label` passes through `init_block`.
+fn sc_dag_dominates(
+    bytes: [u8],
+    n: u64,
+    fn_start_at: u64,
+    fn_entry_label: u32,
+    header_at: u64,
+    header_label: u32,
+    init_block: u32,
+    has_int64: bool,
+    mut bypass: [u64; 1024],
+) -> bool {
+    if fn_entry_label == init_block {
+        return true
+    }
+    sc_bits_clear(mut bypass)
+    sc_bit_set(mut bypass, fn_entry_label)
+    let cur_active = false
+    let i = fn_start_at
+    while i < n && i < header_at {
+        let first = sc_word(bytes, i)
+        let count = (first >> 16u32).to_u64()
+        let code = (first & 0xffffu32).to_u16()
+        if count == 0u64 || count > n - i {
+            return false
+        }
+        match code {
+            SC_OP_FUNCTION_END => return false
+            SC_OP_LABEL => {
+                if count < 2u64 { return false }
+                let lbl = sc_word(bytes, i + 1u64)
+                cur_active = lbl != init_block && sc_bit_test(bypass, lbl)
+            }
+            SC_OP_BRANCH => {
+                if cur_active && count >= 2u64 {
+                    let tgt = sc_word(bytes, i + 1u64)
+                    if tgt == header_label { return false }
+                    sc_bit_set(mut bypass, tgt)
+                }
+            }
+            SC_OP_BRANCH_CONDITIONAL => {
+                if cur_active && count >= 4u64 {
+                    let t1 = sc_word(bytes, i + 2u64)
+                    let t2 = sc_word(bytes, i + 3u64)
+                    if t1 == header_label || t2 == header_label { return false }
+                    sc_bit_set(mut bypass, t1)
+                    sc_bit_set(mut bypass, t2)
+                }
+            }
+            SC_OP_SWITCH => {
+                if cur_active && count >= 3u64 {
+                    if has_int64 || ((count - 3u64) % 2u64) != 0u64 { return false }
+                    let def_lbl = sc_word(bytes, i + 2u64)
+                    if def_lbl == header_label { return false }
+                    sc_bit_set(mut bypass, def_lbl)
+                    let k: u64 = 4u64
+                    while k < count {
+                        let lbl = sc_word(bytes, i + k)
+                        if lbl == header_label { return false }
+                        sc_bit_set(mut bypass, lbl)
+                        k += 2u64
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += count
+    }
+    !sc_bit_test(bypass, header_label)
+}
+
+/// Checks a little-endian SPIR-V binary program against the CE2 safety gate.
+pub fn spirv_check(bytes: [u8]) fails { SpirvError } {
+    let blen = bytes.len()
+    if blen > SPIRV_MAX_BYTES {
+        fail .TooLarge
+    }
+    if blen % 4u64 != 0u64 || blen < 20u64 {
+        fail .Truncated
+    }
+    let n = blen / 4u64
+    if sc_word(bytes, 0u64) != SPIRV_MAGIC {
+        fail .BadMagic
+    }
+    let version = sc_word(bytes, 1u64)
+    if version < 0x00010000u32 || version > 0x00010300u32 {
+        fail .BadVersion
+    }
+    let bound = sc_word(bytes, 3u64)
+    if bound == 0u32 || bound > SPIRV_MAX_BOUND {
+        fail .BadBound
+    }
+    if sc_word(bytes, 4u64) != 0u32 {
+        fail .BadSchema
+    }
+
+    let entries: u32 = 0u32
+    let loops_len: u64 = 0u64
+    let loops: [ScLoop; 64] = [sc_loop_empty(); 64]
+    let has_copy_memory = false
+    let has_int64 = false
+    let int32_types: [u64; 1024] = [0u64; 1024]
+    let header_bits: [u64; 1024] = [0u64; 1024]
+    let special_bits: [u64; 1024] = [0u64; 1024]
+    let in_fn = false
+    let cur_fn_start: u64 = 0u64
+    let cur_fn_entry: u32 = 0u32
+    let cur_label: u32 = 0u32
+    let cur_label_at: u64 = 0u64
+
+    // Pass 1: header items, capability/extension/entry checks, int32 types, OpCopyMemory, OpLoopMerge list.
+    let i: u64 = 5u64
+    while i < n {
+        let first = sc_word(bytes, i)
+        let count = (first >> 16u32).to_u64()
+        let code = (first & 0xffffu32).to_u16()
+        if count == 0u64 || count > n - i {
+            fail .BadLength
+        }
+        match code {
+            SC_OP_CAPABILITY => {
+                if count != 2u64 || sc_word(bytes, i + 1u64) != SC_CAPABILITY_SHADER {
+                    fail .BadCapability
+                }
+            }
+            SC_OP_EXTENSION => fail .BadExtension
+            SC_OP_EXT_INST_IMPORT => {
+                if !sc_is_glsl_std(bytes, i, count) {
+                    fail .BadExtension
+                }
+            }
+            SC_OP_ENTRY_POINT => {
+                entries += 1u32
+                if count < 4u64 || sc_word(bytes, i + 1u64) != SC_MODEL_FRAGMENT {
+                    fail .BadEntryPoint
+                }
+            }
+            SC_OP_TYPE_INT => {
+                if count == 4u64 {
+                    let tid = sc_word(bytes, i + 1u64)
+                    let width = sc_word(bytes, i + 2u64)
+                    if width == 32u32 {
+                        sc_bit_set(mut int32_types, tid)
+                    } else if width > 32u32 {
+                        has_int64 = true
+                    }
+                }
+            }
+            SC_OP_COPY_MEMORY => has_copy_memory = true
+            SC_OP_COPY_MEMORY_SIZED => has_copy_memory = true
+            SC_OP_FUNCTION => {
+                in_fn = true
+                cur_fn_start = i
+                cur_fn_entry = 0u32
+                cur_label = 0u32
+            }
+            SC_OP_FUNCTION_END => {
+                in_fn = false
+                cur_fn_start = 0u64
+                cur_fn_entry = 0u32
+                cur_label = 0u32
+            }
+            SC_OP_LABEL => {
+                if in_fn && count >= 2u64 {
+                    let lbl = sc_word(bytes, i + 1u64)
+                    if cur_fn_entry == 0u32 {
+                        cur_fn_entry = lbl
+                    }
+                    cur_label = lbl
+                    cur_label_at = i
+                }
+            }
+            SC_OP_LOOP_MERGE => {
+                if loops_len >= SPIRV_MAX_LOOPS.to_u64() {
+                    fail .TooManyLoops
+                }
+                if !in_fn || cur_label == 0u32 || count < 4u64 {
+                    fail .UnboundedLoop
+                }
+                let merge_id = sc_word(bytes, i + 1u64)
+                let continue_id = sc_word(bytes, i + 2u64)
+                if merge_id == 0u32 || continue_id == 0u32
+                    || merge_id >= bound || continue_id >= bound
+                    || merge_id == continue_id
+                    || merge_id == cur_label
+                    || continue_id == cur_label
+                    || sc_bit_test(header_bits, cur_label)
+                {
+                    fail .UnboundedLoop
+                }
+                let at = i + count
+                if at + 2u64 > n {
+                    fail .UnboundedLoop
+                }
+                let lp = sc_loop_empty()
+                lp.merge_at = i
+                lp.header_at = cur_label_at
+                lp.header_label = cur_label
+                lp.merge_id = merge_id
+                lp.continue_id = continue_id
+                lp.fn_start_at = cur_fn_start
+                lp.fn_entry_label = cur_fn_entry
+                let next_first = sc_word(bytes, at)
+                let next_code = (next_first & 0xffffu32).to_u16()
+                let next_count = (next_first >> 16u32).to_u64()
+                if next_count == 0u64 || next_count > n - at {
+                    fail .UnboundedLoop
+                }
+                if next_code == SC_OP_BRANCH {
+                    let tgt = sc_word(bytes, at + 1u64)
+                    if tgt == 0u32 || tgt >= bound {
+                        fail .UnboundedLoop
+                    }
+                    lp.term_block_id = tgt
+                    sc_bit_set(mut special_bits, tgt)
+                } else {
+                    lp.term_at = at
+                }
+                loops[loops_len] = lp
+                loops_len += 1u64
+                sc_bit_set(mut header_bits, cur_label)
+                sc_bit_set(mut special_bits, merge_id)
+                sc_bit_set(mut special_bits, continue_id)
+            }
+            _ => {}
+        }
+        i += count
+    }
+    if entries != 1u32 {
+        fail .BadEntryPoint
+    }
+    if loops_len == 0u64 {
+        return
+    }
+    if has_copy_memory {
+        fail .UnboundedLoop
+    }
+
+    // Pass 2: verify structured CFG back-edges, loop label ordering, and resolve branch-forwarded terminators.
+    let seen_labels: [u64; 1024] = [0u64; 1024]
+    in_fn = false
+    cur_fn_start = 0u64
+    cur_label = 0u32
+    let active_term_block: u32 = 0u32
+    i = 5u64
+    while i < n {
+        let first = sc_word(bytes, i)
+        let count = (first >> 16u32).to_u64()
+        let code = (first & 0xffffu32).to_u16()
+        match code {
+            SC_OP_FUNCTION => {
+                in_fn = true
+                cur_fn_start = i
+                cur_label = 0u32
+                active_term_block = 0u32
+            }
+            SC_OP_FUNCTION_END => {
+                in_fn = false
+                cur_fn_start = 0u64
+                cur_label = 0u32
+                active_term_block = 0u32
+            }
+            SC_OP_LABEL => {
+                if count < 2u64 { fail .UnboundedLoop }
+                let lbl = sc_word(bytes, i + 1u64)
+                if lbl == 0u32 || lbl >= bound || lbl >= SPIRV_MAX_BOUND || sc_bit_test(seen_labels, lbl) {
+                    fail .UnboundedLoop
+                }
+                sc_bit_set(mut seen_labels, lbl)
+                cur_label = lbl
+                active_term_block = 0u32
+                if sc_bit_test(special_bits, lbl) {
+                    for k in 0u64..loops_len {
+                        if loops[k].merge_id == lbl {
+                            if loops[k].fn_start_at != cur_fn_start || i <= loops[k].header_at {
+                                fail .UnboundedLoop
+                            }
+                            loops[k].has_merge_pos = true
+                        }
+                        if loops[k].continue_id == lbl {
+                            if loops[k].fn_start_at != cur_fn_start || i <= loops[k].header_at {
+                                fail .UnboundedLoop
+                            }
+                            loops[k].has_continue_pos = true
+                        }
+                        if loops[k].term_block_id == lbl && loops[k].term_at == 0u64 {
+                            active_term_block = lbl
+                        }
+                    }
+                }
+            }
+            _ => {
+                if in_fn && sc_is_terminator(code) {
+                    if active_term_block != 0u32 {
+                        for k in 0u64..loops_len {
+                            if loops[k].term_block_id == active_term_block && loops[k].term_at == 0u64 {
+                                loops[k].term_at = i
+                            }
+                        }
+                        active_term_block = 0u32
+                    }
+                    match code {
+                        SC_OP_BRANCH => {
+                            if count < 2u64 { fail .UnboundedLoop }
+                            sc_check_edge(sc_word(bytes, i + 1u64), bound, cur_label, cur_fn_start, seen_labels, header_bits, mut loops, loops_len)?
+                        }
+                        SC_OP_BRANCH_CONDITIONAL => {
+                            if count < 4u64 { fail .UnboundedLoop }
+                            sc_check_edge(sc_word(bytes, i + 2u64), bound, cur_label, cur_fn_start, seen_labels, header_bits, mut loops, loops_len)?
+                            sc_check_edge(sc_word(bytes, i + 3u64), bound, cur_label, cur_fn_start, seen_labels, header_bits, mut loops, loops_len)?
+                        }
+                        SC_OP_SWITCH => {
+                            if count < 3u64 || has_int64 || ((count - 3u64) % 2u64) != 0u64 {
+                                fail .UnboundedLoop
+                            }
+                            sc_check_edge(sc_word(bytes, i + 2u64), bound, cur_label, cur_fn_start, seen_labels, header_bits, mut loops, loops_len)?
+                            let sw: u64 = 4u64
+                            while sw < count {
+                                sc_check_edge(sc_word(bytes, i + sw), bound, cur_label, cur_fn_start, seen_labels, header_bits, mut loops, loops_len)?
+                                sw += 2u64
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        i += count
+    }
+
+    // Validate loop headers' conditional branches and collect `cmp_id`s.
+    sc_bits_clear(mut special_bits)
+    for k in 0u64..loops_len {
+        let lp = loops[k]
+        if !lp.has_merge_pos || !lp.has_continue_pos || !lp.saw_back_edge || lp.term_at == 0u64 {
+            fail .UnboundedLoop
+        }
+        let tf = sc_word(bytes, lp.term_at)
+        let tc = (tf >> 16u32).to_u64()
+        let tcode = (tf & 0xffffu32).to_u16()
+        if tcode != SC_OP_BRANCH_CONDITIONAL || tc < 4u64 {
+            fail .UnboundedLoop
+        }
+        if sc_word(bytes, lp.term_at + 3u64) != lp.merge_id || sc_word(bytes, lp.term_at + 2u64) == lp.merge_id {
+            fail .UnboundedLoop
+        }
+        let cmp_id = sc_word(bytes, lp.term_at + 1u64)
+        if cmp_id == 0u32 || cmp_id >= bound {
+            fail .UnboundedLoop
+        }
+        loops[k].cmp_id = cmp_id
+        sc_bit_set(mut special_bits, cmp_id)
+    }
+
+    // Pass 3: resolve comparison instructions (constant bound MUST be on rhs: i < bound / i <= bound).
+    let next_bits: [u64; 1024] = [0u64; 1024]
+    i = 5u64
+    while i < n {
+        let first = sc_word(bytes, i)
+        let count = (first >> 16u32).to_u64()
+        let code = (first & 0xffffu32).to_u16()
+        if count >= 5u64 && (code == SC_OP_S_LESS || code == SC_OP_U_LESS || code == SC_OP_S_LESS_EQ || code == SC_OP_U_LESS_EQ) {
+            let id = sc_word(bytes, i + 2u64)
+            if sc_bit_test(special_bits, id) {
+                let lhs = sc_word(bytes, i + 3u64)
+                let rhs = sc_word(bytes, i + 4u64)
+                if lhs == 0u32 || lhs >= bound || rhs == 0u32 || rhs >= bound || lhs == rhs {
+                    fail .UnboundedLoop
+                }
+                for k in 0u64..loops_len {
+                    if loops[k].cmp_id == id {
+                        loops[k].lhs_id = lhs
+                        loops[k].rhs_id = rhs
+                    }
+                }
+                sc_bit_set(mut next_bits, lhs)
+                sc_bit_set(mut next_bits, rhs)
+            }
+        }
+        i += count
+    }
+    for k in 0u64..loops_len {
+        if loops[k].lhs_id == 0u32 || loops[k].rhs_id == 0u32 {
+            fail .UnboundedLoop
+        }
+    }
+
+    // Pass 4: resolve lhs (OpLoad) and rhs (32-bit int OpConstant <= SPIRV_MAX_LOOP_BOUND).
+    sc_bits_clear(mut special_bits)
+    i = 5u64
+    while i < n {
+        let first = sc_word(bytes, i)
+        let count = (first >> 16u32).to_u64()
+        let code = (first & 0xffffu32).to_u16()
+        if code == SC_OP_CONSTANT && count == 4u64 {
+            let id = sc_word(bytes, i + 2u64)
+            if sc_bit_test(next_bits, id) {
+                let tid = sc_word(bytes, i + 1u64)
+                let val = sc_word(bytes, i + 3u64)
+                if !sc_bit_test(int32_types, tid) {
+                    fail .UnboundedLoop
+                }
+                for k in 0u64..loops_len {
+                    if loops[k].rhs_id == id {
+                        if val > SPIRV_MAX_LOOP_BOUND {
+                            fail .LoopBound
+                        }
+                        loops[k].bound_type = tid
+                        loops[k].bound_val = val
+                    }
+                }
+            }
+        } else if code == SC_OP_LOAD && count >= 4u64 {
+            let id = sc_word(bytes, i + 2u64)
+            if sc_bit_test(next_bits, id) {
+                let vid = sc_word(bytes, i + 3u64)
+                if vid == 0u32 || vid >= bound {
+                    fail .UnboundedLoop
+                }
+                for k in 0u64..loops_len {
+                    if loops[k].lhs_id == id {
+                        loops[k].var_id = vid
+                    }
+                }
+                sc_bit_set(mut special_bits, vid)
+            }
+        }
+        i += count
+    }
+    for k in 0u64..loops_len {
+        if loops[k].bound_type == 0u32 || loops[k].var_id == 0u32 {
+            fail .UnboundedLoop
+        }
+        // Each loop must own a distinct induction variable so stores cannot interfere.
+        for j in (k + 1u64)..loops_len {
+            if loops[j].var_id == loops[k].var_id {
+                fail .UnboundedLoop
+            }
+        }
+    }
+
+    // Pass 5: verify induction OpVariable storage class is Function and collect all OpStores to it.
+    in_fn = false
+    cur_fn_start = 0u64
+    cur_label = 0u32
+    i = 5u64
+    while i < n {
+        let first = sc_word(bytes, i)
+        let count = (first >> 16u32).to_u64()
+        let code = (first & 0xffffu32).to_u16()
+        match code {
+            SC_OP_FUNCTION => { in_fn = true; cur_fn_start = i; cur_label = 0u32 }
+            SC_OP_FUNCTION_END => { in_fn = false; cur_fn_start = 0u64; cur_label = 0u32 }
+            SC_OP_LABEL => { if count >= 2u64 { cur_label = sc_word(bytes, i + 1u64) } }
+            SC_OP_VARIABLE => {
+                if count >= 4u64 {
+                    let vid = sc_word(bytes, i + 2u64)
+                    if sc_bit_test(special_bits, vid) {
+                        if sc_word(bytes, i + 3u64) != SC_STORAGE_FUNCTION {
+                            fail .UnboundedLoop
+                        }
+                        for k in 0u64..loops_len {
+                            if loops[k].var_id == vid {
+                                loops[k].var_ok = true
+                            }
+                        }
+                    }
+                }
+            }
+            SC_OP_STORE => {
+                if count >= 3u64 {
+                    let ptr = sc_word(bytes, i + 1u64)
+                    if sc_bit_test(special_bits, ptr) {
+                        if !in_fn || cur_label == 0u32 {
+                            fail .UnboundedLoop
+                        }
+                        let obj = sc_word(bytes, i + 2u64)
+                        for k in 0u64..loops_len {
+                            if loops[k].var_id == ptr {
+                                if loops[k].store_count == 0u32 {
+                                    loops[k].store_obj0 = obj
+                                    loops[k].store_at0 = i
+                                    loops[k].store_lbl0 = cur_label
+                                    loops[k].store_fn0 = cur_fn_start
+                                } else if loops[k].store_count == 1u32 {
+                                    loops[k].store_obj1 = obj
+                                    loops[k].store_at1 = i
+                                    loops[k].store_lbl1 = cur_label
+                                    loops[k].store_fn1 = cur_fn_start
+                                } else {
+                                    fail .UnboundedLoop
+                                }
+                                loops[k].store_count += 1u32
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += count
+    }
+    sc_bits_clear(mut next_bits)
+    for k in 0u64..loops_len {
+        if !loops[k].var_ok || loops[k].store_count != SPIRV_MAX_INDUCTION_STORES {
+            fail .UnboundedLoop
+        }
+        sc_bit_set(mut next_bits, loops[k].store_obj0)
+        sc_bit_set(mut next_bits, loops[k].store_obj1)
+    }
+
+    // Pass 6: classify the two stores per loop into exactly 1 constant init and 1 OpIAdd update.
+    i = 5u64
+    while i < n {
+        let first = sc_word(bytes, i)
+        let count = (first >> 16u32).to_u64()
+        let code = (first & 0xffffu32).to_u16()
+        if code == SC_OP_CONSTANT && count == 4u64 {
+            let id = sc_word(bytes, i + 2u64)
+            if sc_bit_test(next_bits, id) {
+                let tid = sc_word(bytes, i + 1u64)
+                let val = sc_word(bytes, i + 3u64)
+                if !sc_bit_test(int32_types, tid) {
+                    fail .UnboundedLoop
+                }
+                for k in 0u64..loops_len {
+                    if loops[k].store_obj0 == id {
+                        if loops[k].init_ok || val >= 0x80000000u32 || val > loops[k].bound_val
+                            || loops[k].store_at0 >= loops[k].header_at || loops[k].store_fn0 != loops[k].fn_start_at
+                        {
+                            fail .UnboundedLoop
+                        }
+                        loops[k].init_ok = true
+                        loops[k].init_val = val
+                        loops[k].init_type = tid
+                        loops[k].init_at = loops[k].store_at0
+                        loops[k].init_block = loops[k].store_lbl0
+                    } else if loops[k].store_obj1 == id {
+                        if loops[k].init_ok || val >= 0x80000000u32 || val > loops[k].bound_val
+                            || loops[k].store_at1 >= loops[k].header_at || loops[k].store_fn1 != loops[k].fn_start_at
+                        {
+                            fail .UnboundedLoop
+                        }
+                        loops[k].init_ok = true
+                        loops[k].init_val = val
+                        loops[k].init_type = tid
+                        loops[k].init_at = loops[k].store_at1
+                        loops[k].init_block = loops[k].store_lbl1
+                    }
+                }
+            }
+        } else if code == SC_OP_IADD && count == 5u64 {
+            let id = sc_word(bytes, i + 2u64)
+            if sc_bit_test(next_bits, id) {
+                let a = sc_word(bytes, i + 3u64)
+                let b = sc_word(bytes, i + 4u64)
+                for k in 0u64..loops_len {
+                    if loops[k].store_obj0 == id {
+                        if loops[k].update_ok || loops[k].store_lbl0 != loops[k].continue_id
+                            || loops[k].store_fn0 != loops[k].fn_start_at
+                        {
+                            fail .UnboundedLoop
+                        }
+                        loops[k].update_ok = true
+                        loops[k].update_lbl = loops[k].store_lbl0
+                        loops[k].update_a = a
+                        loops[k].update_b = b
+                    } else if loops[k].store_obj1 == id {
+                        if loops[k].update_ok || loops[k].store_lbl1 != loops[k].continue_id
+                            || loops[k].store_fn1 != loops[k].fn_start_at
+                        {
+                            fail .UnboundedLoop
+                        }
+                        loops[k].update_ok = true
+                        loops[k].update_lbl = loops[k].store_lbl1
+                        loops[k].update_a = a
+                        loops[k].update_b = b
+                    }
+                }
+            }
+        }
+        i += count
+    }
+    sc_bits_clear(mut special_bits)
+    for k in 0u64..loops_len {
+        if !loops[k].init_ok || !loops[k].update_ok {
+            fail .UnboundedLoop
+        }
+        sc_bit_set(mut special_bits, loops[k].update_a)
+        sc_bit_set(mut special_bits, loops[k].update_b)
+    }
+
+    // Pass 7: verify OpIAdd adds a load of var_id and a 32-bit int step in 1..=SPIRV_MAX_LOOP_BOUND.
+    i = 5u64
+    while i < n {
+        let first = sc_word(bytes, i)
+        let count = (first >> 16u32).to_u64()
+        let code = (first & 0xffffu32).to_u16()
+        if code == SC_OP_LOAD && count >= 4u64 {
+            let id = sc_word(bytes, i + 2u64)
+            if sc_bit_test(special_bits, id) {
+                let vid = sc_word(bytes, i + 3u64)
+                for k in 0u64..loops_len {
+                    if (loops[k].update_a == id || loops[k].update_b == id) && vid == loops[k].var_id {
+                        loops[k].saw_load = true
+                    }
+                }
+            }
+        } else if code == SC_OP_CONSTANT && count == 4u64 {
+            let id = sc_word(bytes, i + 2u64)
+            if sc_bit_test(special_bits, id) {
+                let tid = sc_word(bytes, i + 1u64)
+                let step = sc_word(bytes, i + 3u64)
+                if sc_bit_test(int32_types, tid) && step != 0u32 && step <= SPIRV_MAX_LOOP_BOUND {
+                    for k in 0u64..loops_len {
+                        if loops[k].update_a == id || loops[k].update_b == id {
+                            loops[k].saw_step = true
+                            loops[k].step_val = step
+                            loops[k].step_type = tid
+                        }
+                    }
+                }
+            }
+        }
+        i += count
+    }
+
+    // Final check: valid update step + init block dominates header (fast path for preheader, exact DAG bypass otherwise).
+    for k in 0u64..loops_len {
+        let lp = loops[k]
+        if !lp.saw_load || !lp.saw_step {
+            fail .UnboundedLoop
+        }
+        let is_preheader = lp.has_fwd_pred && !lp.bad_fwd_pred && lp.sole_fwd_pred == lp.init_block
+        if !is_preheader {
+            if !sc_dag_dominates(bytes, n, lp.fn_start_at, lp.fn_entry_label, lp.header_at, lp.header_label, lp.init_block, has_int64, mut seen_labels) {
+                fail .UnboundedLoop
+            }
+        }
+    }
+}

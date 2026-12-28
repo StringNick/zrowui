@@ -1,0 +1,716 @@
+namespace zrowui_engine
+
+// The one way host input enters the engine. The native window loop and the test driver both build a `HostInput` and call
+// `feed`, so routing (which scroll area a wheel moves, what a scroll bar takes, where a key goes) lives here and not in a host.
+// The frame half, `step_scrolls`, runs inside every render call.
+
+@derive(Copy, Eq, Show)
+pub enum HostInputKind {
+    PointerDown,
+    PointerUp,
+    PointerMove,
+    PointerExit,
+    /// The system took the gesture away: nothing is pressed any more and no click follows.
+    PointerCancel,
+    KeyDown,
+    KeyUp,
+    Wheel,
+    /// Two fingers on a trackpad move apart or together, `magnification`.
+    Magnify,
+    /// Text typed or composed, `text`. It goes to the focused node after the key that gave it.
+    TextInsert,
+}
+
+/// Fields that do not apply stay at their defaults. Points are window points, `dy > 0` scrolls down.
+pub struct HostInput {
+    pub kind: HostInputKind
+    pub x: f32
+    pub y: f32
+    /// 0 left, 1 right, 2 middle.
+    pub button: u32
+    pub click_count: u32
+    /// `zrowui_core_wire.INPUT_MOD_*`.
+    pub mods: u32
+    /// DOM key name: `"Enter"`, `"ArrowDown"`, `"a"`.
+    pub key: str
+    /// Portable physical key (`zrowui_abi.KeyCode`), `0` when unknown.
+    pub code: u32
+    pub keycode: u32
+    pub repeat: bool
+    pub dx: f32
+    pub dy: f32
+    /// Trackpad pixels rather than wheel notches.
+    pub precise: bool
+    /// Platform wheel phase bits (`zrowui_core_ax.WHEEL_PHASE_*`).
+    pub phase: u32
+    pub momentum: u32
+    /// Of a wheel: a finger moves the content itself.
+    pub touch: bool
+    /// The press is not to move the focus: a finger on a button leaves the keyboard up.
+    pub keeps_focus: bool = false
+    /// Growth of this step: 0.1 is ten percent larger.
+    pub magnification: f32
+    pub text: str
+    /// The text of the key press just before: a handled key takes it back.
+    pub from_key: bool
+    pub ts_ns: u64
+}
+
+pub fn HostInput.new(kind: HostInputKind) -> HostInput {
+    HostInput {
+        kind: kind, x: 0.0f32, y: 0.0f32, button: 0u32, click_count: 1u32, mods: 0u32, key: "", code: 0u32, keycode: 0u32,
+        repeat: false, dx: 0.0f32, dy: 0.0f32, precise: false, phase: 0u32, momentum: 0u32, touch: false, magnification: 0.0f32, text: "", from_key: false, ts_ns: 0u64,
+    }
+}
+
+pub fn HostInput.pointer(kind: HostInputKind, x: f32, y: f32, button: u32, mods: u32, ts_ns: u64) -> HostInput {
+    let i = HostInput.new(kind)
+    i.x = x
+    i.y = y
+    i.button = button
+    i.mods = mods
+    i.ts_ns = ts_ns
+    i
+}
+
+pub fn HostInput.key_press(kind: HostInputKind, key: str, code: u32, mods: u32, ts_ns: u64) -> HostInput {
+    let i = HostInput.new(kind)
+    i.key = key.clone()
+    i.code = code
+    i.keycode = code
+    i.mods = mods
+    i.ts_ns = ts_ns
+    i
+}
+
+pub fn HostInput.text_insert(text: str, from_key: bool, ts_ns: u64) -> HostInput {
+    let i = HostInput.new(.TextInsert)
+    i.text = text.clone()
+    i.from_key = from_key
+    i.ts_ns = ts_ns
+    i
+}
+
+pub fn HostInput.wheel(x: f32, y: f32, dx: f32, dy: f32, ts_ns: u64) -> HostInput {
+    let i = HostInput.pointer(.Wheel, x, y, 0u32, 0u32, ts_ns)
+    i.dx = dx
+    i.dy = dy
+    i.precise = true
+    i
+}
+
+/// One step of a pinch. `phase` as for a wheel.
+pub fn HostInput.pinch(x: f32, y: f32, magnification: f32, phase: u32, ts_ns: u64) -> HostInput {
+    let i = HostInput.pointer(.Magnify, x, y, 0u32, 0u32, ts_ns)
+    i.magnification = magnification
+    i.phase = phase
+    i
+}
+
+/// Event type of a record that stands for `InputPump.texts[n]`: node, then `n`. Local to the process, never on the wire.
+pub const EVT_LOCAL_TEXT: u16 = 0xFFF0u16
+
+/// Text for a node, in the order of the other records.
+@derive(Eq, Show)
+pub struct TextArrival {
+    pub text: str
+    pub from_key: bool
+}
+
+/// Scroll and pointer state that belongs to the pump.
+pub struct InputPump {
+    /// Node of every scroll slot.
+    pub scroll_nodes: Vec<zrowui_core_wire.Handle>
+    pub wheel: zrowui_core_ax.WheelGesture
+    /// The last wheel moved something here, see `AppSession.wheel_taken`.
+    pub wheel_taken: bool
+    /// Scroll slot whose thumb is being dragged, `NONE_INDEX` when none is.
+    pub bar_drag: u32
+    /// A window presents frames: scrolls glide on the machine's clock. Offscreen frames without a set clock land at once.
+    pub presents: bool
+    /// The last `step_scrolls` moved a scroller past its view, or near what its layout put off.
+    pub jumped: bool
+    /// Scroll slots whose offset the app set since the last frame.
+    pub set_since: Vec<u32>
+    /// Raises when a scroll offset moved in a frame.
+    pub scroll_epoch: u64
+    /// Raises with every frame.
+    pub frame_epoch: u64
+    /// Tracks repeated hit queries at the same `(scroll_epoch, laid)` to build `HitGrid` lazily on steady trees.
+    pub hit_grid_scroll_epoch: u64
+    pub hit_grid_laid: u64
+    pub hit_grid_queries: u32
+    /// True when the host/UI layer has features that observe `InputState.deepest` on idle scrolls (selectable text, tooltips).
+    pub has_deepest_observers: bool
+    pub texts: Vec<TextArrival>
+    pub zoom: PanZoomHost
+}
+
+pub fn InputPump.new() -> InputPump {
+    InputPump {
+        scroll_nodes: [], wheel: zrowui_core_ax.WheelGesture.new(), wheel_taken: false, bar_drag: zrowui_core_wire.NONE_INDEX,
+        presents: false, jumped: false, set_since: [], scroll_epoch: 0u64, frame_epoch: 0u64,
+        hit_grid_scroll_epoch: 0u64, hit_grid_laid: 0u64, hit_grid_queries: 0u32,
+        has_deepest_observers: true,
+        texts: [], zoom: PanZoomHost.new(),
+    }
+}
+
+fn InputPump.bind(mut p: InputPump, slot: u32, h: zrowui_core_wire.Handle) {
+    while p.scroll_nodes.len() <= slot.to_u64() { p.scroll_nodes.push(zrowui_core_wire.Handle.null()) }
+    p.scroll_nodes[slot.to_u64()] = h
+}
+
+fn scroll_clock(e: EngineContext, scale: f32) -> zrowui_core_ax.ScrollClock needs { zrowui_ffi_shims.ThreadShimC } {
+    let set = e.motion_host.fixed_ns.is_some() || e.ctx.clock.is_virtual()
+    let now = e.motion_host.fixed_ns ?? e.ctx.clock.now()
+    zrowui_core_ax.ScrollClock { now: now.to_i64(), snap: !set && !e.pump.presents, reduce: e.is_reduced_motion(), scale: scale }
+}
+
+/// Window rectangle of a node as drawn: layout boxes less the scroll offsets above it, through the pan-zoom areas around it. Other transforms
+/// (an enter, a press) do not count: they pass.
+pub fn EngineContext.window_rect(e: EngineContext, h: zrowui_core_wire.Handle) -> Option<zrowui_core_wire.Rect> {
+    if !e.ctx.tree.is_live(h) || h.index.to_u64() >= e.ctx.tree.layout.boxes.len() { return .None }
+    let none = zrowui_core_wire.NONE_INDEX
+    let b = e.ctx.tree.layout.boxes[h.index.to_u64()]
+    let own = stuck_by(e, h.index)
+    let x = b.x + own[0]
+    let y = b.y + own[1]
+    let k = 1.0f32
+    if !e.pump.zoom.areas.is_empty() { zoom_box(e, h.index, mut x, mut y, mut k) }
+    let cur = e.ctx.tree.nodes[h.index.to_u64()].parent
+    while cur != none {
+        let c = cur.to_u64()
+        let at = stuck_by(e, cur)
+        x += e.ctx.tree.layout.boxes[c].x + at[0]
+        y += e.ctx.tree.layout.boxes[c].y + at[1]
+        let ps = e.ctx.tree.nodes[c].paint_slot
+        if ps != none {
+            let s = e.ctx.tree.paints[ps.to_u64()].scroll_slot
+            if s != none && s.to_u64() < e.scrolls.len() {
+                x -= e.scrolls[s.to_u64()].tx.to_f32()
+                y -= e.scrolls[s.to_u64()].ty.to_f32()
+            }
+        }
+        if !e.pump.zoom.areas.is_empty() { zoom_box(e, cur, mut x, mut y, mut k) }
+        cur = e.ctx.tree.nodes[c].parent
+    }
+    .Some(zrowui_core_wire.Rect.new(x, y, b.w * k, b.h * k))
+}
+
+/// Brings the published boxes' scroll spaces in line with the scroll states, so that a hit lands on what is drawn.
+fn sync_scroll_spaces(mut e: EngineContext, pub_slot: u64) {
+    let none = zrowui_core_wire.NONE_INDEX
+    let moved = false
+    for s in 1u64..e.ctx.published[pub_slot].space_node.len() {
+        let n = e.ctx.published[pub_slot].space_node[s]
+        let ps = e.ctx.tree.nodes[n.to_u64()].paint_slot
+        if ps == none { continue }
+        let at = if e.ctx.published[pub_slot].space_sticky[s] {
+            let by = e.ctx.tree.paints[ps.to_u64()].stuck
+            zrowui_core_wire.Point.new(by[0], by[1])
+        } else {
+            let slot = e.ctx.tree.paints[ps.to_u64()].scroll_slot
+            if slot == none || slot.to_u64() >= e.scrolls.len() { continue }
+            zrowui_core_wire.Point.new(-e.scrolls[slot.to_u64()].tx.to_f32(), -e.scrolls[slot.to_u64()].ty.to_f32())
+        }
+        let was = e.ctx.published[pub_slot].space_at[s]
+        if was.x != at.x || was.y != at.y {
+            e.ctx.published[pub_slot].space_at[s] = at
+            moved = true
+        }
+    }
+    if moved {
+        e.ctx.published[pub_slot].recompute_space_offsets()
+        e.ctx.published[pub_slot].hit_grid.invalidate()
+        e.ctx.published_stats.scroll_writes += 1u64
+    }
+}
+
+/// Deepest node under a point, not looking outside an open modal.
+fn maybe_build_hit_grid(mut e: EngineContext, pub_slot: u64) {
+    if e.ctx.published[pub_slot].hit_grid.valid { return }
+    if e.ctx.published[pub_slot].order.len() < zrowui_core_tree.HIT_GRID_MIN_NODES { return }
+    let se = e.pump.scroll_epoch
+    let laid = e.layout.stats.laid
+    if se == e.pump.hit_grid_scroll_epoch && laid == e.pump.hit_grid_laid {
+        e.pump.hit_grid_queries += 1u32
+        if e.pump.hit_grid_queries >= 2u32 {
+            e.ctx.published[pub_slot].rebuild_hit_grid_with_resources(e.ctx.tree, e.ctx.resources)
+        }
+    } else {
+        e.pump.hit_grid_scroll_epoch = se
+        e.pump.hit_grid_laid = laid
+        e.pump.hit_grid_queries = 1u32
+    }
+}
+
+fn deepest_at(mut e: EngineContext, win: zrowui_core_wire.Handle, x: f32, y: f32) -> Option<u32> {
+    let p = e.ensure_published(win)
+    maybe_build_hit_grid(mut e, p)
+    let top = zrowui_core_input.top_modal(e.ctx.tree, e.ctx.published[p], win)
+    let def_cont = match e.find_input_slot(win) {
+        .Some(in_slot) => e.inputs[in_slot].state.default_continuous,
+        .None => true,
+    }
+    let pins: [zrowui_core_input.ScrollPinPair; 0] = []
+    zrowui_core_input.hit_scoped(e.ctx.tree, e.ctx.published[p], win, top, x, y, def_cont, pins).deepest
+}
+
+fn scroll_slot_of(e: EngineContext, idx: u32) -> Option<u32> {
+    let ps = e.ctx.tree.nodes[idx.to_u64()].paint_slot
+    if ps == zrowui_core_wire.NONE_INDEX { return .None }
+    let s = e.ctx.tree.paints[ps.to_u64()].scroll_slot
+    if s == zrowui_core_wire.NONE_INDEX || s.to_u64() >= e.scrolls.len() { .None } else { .Some(s) }
+}
+
+/// Sends one host input through the engine. Read what came of it with `drain_input_records` (or `drain_semantic_events`).
+pub fn EngineContext.feed(mut e: EngineContext, win: zrowui_core_wire.Handle, ev: HostInput) needs { zrowui_ffi_shims.ThreadShimC } {
+    let clock = scroll_clock(e, e.scale)
+    match ev.kind {
+        .Wheel => {
+            e.pump.wheel_taken = zoom_wheel(mut e, win, ev, clock)
+            if !e.pump.wheel_taken { e.pump.wheel_taken = feed_wheel(mut e, win, ev, clock) }
+        },
+        .Magnify => {
+            if !zoom_pinch(mut e, win, ev, clock) {
+                feed_magnify(mut e, win, ev)
+            }
+        },
+        .TextInsert => {
+            // Text with no focused node has nowhere to go.
+            let _ = e.ensure_published(win)
+            let .Some(f) = e.live_focus(win) else { return }
+            if !e.ctx.tree.is_live(f) || ev.text.len() == 0u64 { return }
+            let rec = zrowui_core_input.InputEventRecord.empty()
+            rec.event_type = EVT_LOCAL_TEXT
+            rec.len = 12u32
+            let buf: Vec<u8> = std.Vec.zeroed_u8(12u64)
+            let b = buf.slice_mut(0u64, 12u64)
+            zrowui_core_input.put_u32_le(mut b, 0u64, f.index)
+            zrowui_core_input.put_u32_le(mut b, 4u64, f.generation)
+            zrowui_core_input.put_u32_le(mut b, 8u64, e.pump.texts.len().to_u32())
+            for k in 0u64..12u64 { rec.bytes[k] = buf[k] }
+            e.pump.texts.push(TextArrival { text: ev.text.clone(), from_key: ev.from_key })
+            e.input_records.push(rec)
+        },
+        .KeyDown | .KeyUp => {
+            zoom_space(mut e, win, ev)
+            let kind: zrowui_core_input.InputKind = if ev.kind is .KeyDown { .KeyDown } else { .KeyUp }
+            e.dispatch_raw_local(win, zrowui_core_input.RawInput.key_ev(kind, ev.key, ev.keycode, ev.code, ev.mods, ev.repeat, ev.ts_ns))
+        },
+        _ => {
+            if feed_scroll_bars(mut e, win, ev) || zoom_pointer(mut e, win, ev, clock) { return }
+            let kind: zrowui_core_input.InputKind = match ev.kind {
+                .PointerDown => .ButtonDown,
+                .PointerUp => .ButtonUp,
+                .PointerMove => .Move,
+                .PointerExit => .Exit,
+                _ => .Cancel,
+            }
+            let raw = zrowui_core_input.RawInput.pointer(kind, ev.x, ev.y, ev.button, ev.mods, ev.ts_ns)
+            raw.click_count = ev.click_count
+            raw.keeps_focus = ev.keeps_focus
+            e.dispatch_raw_local(win, raw)
+        },
+    }
+}
+
+fn wheel_delta(ev: HostInput) -> (f32, f32) {
+    let shift = (ev.mods & zrowui_core_wire.INPUT_MOD_SHIFT) != 0u32
+    zrowui_core_ax.scroll_sideways(ev.dx, ev.dy, shift && !ev.precise)
+}
+
+fn wheel_link(e: EngineContext, c: u32, dx: f32, dy: f32) -> Option<zrowui_core_ax.WheelLink> {
+    let .Some(s) = scroll_slot_of(e, c) else { return .None }
+    .Some(zrowui_core_ax.WheelLink {
+        handle: zrowui_core_wire.Handle.new(c, e.ctx.tree.nodes[c.to_u64()].generation),
+        dx: dx, dy: dy, live: true, is_window: false, is_scroll: true, in_tree: true,
+        policy: if e.scrolls[s.to_u64()].sideways { zrowui_core_ax.WHEEL_POLICY_HORIZONTAL } else { zrowui_core_ax.WHEEL_POLICY_DEFAULT }, scroller_idx: s,
+    })
+}
+
+/// The host moves its own list when no scroll area below it can take this delta, even during momentum.
+pub fn EngineContext.take_wheel(mut e: EngineContext, win: zrowui_core_wire.Handle, host: zrowui_core_wire.Handle, ev: HostInput) -> bool needs { zrowui_ffi_shims.ThreadShimC } {
+    if ev.kind != .Wheel || (ev.dx == 0.0f32 && ev.dy == 0.0f32) || !e.ctx.tree.is_live(host) { return false }
+    let .Some(deep) = deepest_at(mut e, win, ev.x, ev.y) else { return false }
+    let (dx, dy) = wheel_delta(ev)
+    let clock = scroll_clock(e, e.scale)
+    let owner = host
+    let c = deep
+    while c != host.index {
+        if c == zrowui_core_wire.NONE_INDEX { return false }
+        if owner == host && wheel_link(e, c, dx, dy) is .Some(link) {
+            if zrowui_core_ax.wheel_can_move(link, e.scrolls.view_of(), ev.precise, clock) { owner = link.handle }
+        }
+        c = e.ctx.tree.nodes[c.to_u64()].parent
+    }
+    if owner == host || e.pump.wheel.latch.held_id() != .Some(owner.index) || e.pump.wheel.gen != owner.generation {
+        let _ = e.pump.wheel.reset(mut e.scrolls)
+    }
+    owner == host
+}
+
+/// The innermost scroll area under the pointer that can still move takes the wheel; at its end the next one out does.
+/// A trackpad gesture stays with the area it began in until it is over, momentum included. Returns whether anything here took it.
+fn feed_wheel(mut e: EngineContext, win: zrowui_core_wire.Handle, ev: HostInput, clock: zrowui_core_ax.ScrollClock) -> bool {
+    let (dx, dy) = wheel_delta(ev)
+    let .Some(deep) = deepest_at(mut e, win, ev.x, ev.y) else { return false }
+    let chain: Vec<zrowui_core_ax.WheelLink> = []
+    let c = deep
+    while c != zrowui_core_wire.NONE_INDEX {
+        if wheel_link(e, c, dx, dy) is .Some(link) { chain.push(link) }
+        c = e.ctx.tree.nodes[c.to_u64()].parent
+    }
+    e.pump.wheel.touch = ev.touch
+    let routed = e.pump.wheel.route(
+        mut e.scrolls, chain.view_of(), ev.precise,
+        zrowui_core_ax.wheel_phase_of(ev.phase), zrowui_core_ax.wheel_phase_of(ev.momentum), clock,
+    )
+    let i = e.ensure_input_slot(win)
+    let p = e.ensure_published(win)
+    let wphase = zrowui_core_ax.wheel_phase_of(ev.phase)
+    if wphase == .Began || wphase == .MayBegin {
+        zrowui_core_input.swipe_wheel_begin(
+            mut e.inputs[i].state, e.ctx.tree, e.ctx.published[p], win, .Some(deep), ev.x, ev.y,
+        )
+    }
+    let used = !(routed.outcome is .Passed)
+    e.inputs[i].state.events.clear()
+    if !used || e.inputs[i].state.swipe.wheel_consuming_momentum {
+        if zrowui_core_input.swipe_wheel_route(
+            mut e.inputs[i].state, e.ctx.tree, e.ctx.published[p], win,
+            ev.x, ev.y, dx, dy, ev.mods, ev.phase, ev.momentum, ev.ts_ns,
+        ) {
+            used = true
+        }
+    }
+    if used { zrowui_core_input.note_wheel(mut e.inputs[i].state, clock.now.to_u64()) }
+    let local: [f32; 2] = match e.ctx.published[p].rect_of(deep, e.ctx.tree.nodes[deep.to_u64()].generation) {
+        .Some(r) => [ev.x - r.x, ev.y - r.y],
+        .None => [0.0f32, 0.0f32],
+    }
+    zrowui_core_input.wheel_event(
+        mut e.inputs[i].state, mut e.ctx.tree, e.ctx.published[p], deep, local, ev.x, ev.y, dx, dy, ev.mods,
+        ev.precise, used, ev.phase, ev.momentum, ev.ts_ns,
+    )
+    take_records(mut e, i)
+    used
+}
+
+/// Routes unhandled trackpad magnify gestures to `zrowui_core_input.magnify_event`.
+fn feed_magnify(mut e: EngineContext, win: zrowui_core_wire.Handle, ev: HostInput) {
+    let .Some(deep) = deepest_at(mut e, win, ev.x, ev.y) else { return }
+    let i = e.ensure_input_slot(win)
+    let p = e.ensure_published(win)
+    e.inputs[i].state.events.clear()
+    let local: [f32; 2] = match e.ctx.published[p].rect_of(deep, e.ctx.tree.nodes[deep.to_u64()].generation) {
+        .Some(r) => [ev.x - r.x, ev.y - r.y],
+        .None => [0.0f32, 0.0f32],
+    }
+    zrowui_core_input.magnify_event(
+        mut e.inputs[i].state, mut e.ctx.tree, e.ctx.published[p], deep, local,
+        ev.x, ev.y, ev.magnification, ev.mods, ev.phase, ev.ts_ns,
+    )
+    take_records(mut e, i)
+}
+
+/// Presses, drags and hovers of scroll bars. Returns whether the bar took the event.
+fn feed_scroll_bars(mut e: EngineContext, win: zrowui_core_wire.Handle, ev: HostInput) -> bool {
+    let none = zrowui_core_wire.NONE_INDEX
+    if e.pump.bar_drag != none {
+        let s = e.pump.bar_drag.to_u64()
+        if ev.kind is .PointerMove {
+            let _ = zrowui_core_ax.scroll_drag_thumb(mut e.scrolls[s], ev.x, ev.y)
+            return true
+        }
+        e.scrolls[s].drag = 0u8
+        e.pump.bar_drag = none
+        // The frame after it gives the rows their hover back.
+        e.renderer.needs_frame = true
+        return ev.kind is .PointerUp
+    }
+    if !(ev.kind is .PointerMove) && !(ev.kind is .PointerDown) && !(ev.kind is .PointerExit) { return false }
+    if e.scrolls.is_empty() { return false }
+    let c = if ev.kind is .PointerExit { none } else { deepest_at(mut e, win, ev.x, ev.y) ?? none }
+    let press = ev.kind is .PointerDown
+    if !press { for s in 0u64..e.scrolls.len() { e.scrolls[s].hover = false; e.scrolls[s].bar.over = false } }
+    while c != none {
+        if scroll_slot_of(e, c) is .Some(s) {
+            if e.window_rect(zrowui_core_wire.Handle.new(c, e.ctx.tree.nodes[c.to_u64()].generation)) is .Some(r) {
+                let bx = zrowui_core_ax.ScrollRect { x: r.x, y: r.y, w: r.w, h: r.h }
+                if !press {
+                    // Every list around the pointer shows its bars; the one whose track it is on widens them.
+                    e.scrolls[s.to_u64()].hover = true
+                    e.scrolls[s.to_u64()].bar.over = zrowui_core_ax.scroll_over_track(e.scrolls[s.to_u64()], bx, ev.x, ev.y)
+                } else if ev.button == 0u32 && zrowui_core_ax.scroll_press_bars(mut e.scrolls[s.to_u64()], bx, ev.x, ev.y) {
+                    if e.scrolls[s.to_u64()].drag != 0u8 { e.pump.bar_drag = s }
+                    return true
+                }
+            }
+        }
+        c = e.ctx.tree.nodes[c.to_u64()].parent
+    }
+    false
+}
+
+fn set_extent(mut ss: zrowui_core_ax.ScrollState, x: [f64; 4]) {
+    ss.content_w = x[0]
+    ss.content_h = x[1]
+    ss.occupied_w = x[2]
+    ss.occupied_h = x[3]
+}
+
+/// The outermost of the scrollers `by_hand` under the pointer. Between two notches of a wheel it is still the one of the last frame.
+fn passing_under(mut e: EngineContext, win: zrowui_core_wire.Handle, i: u64, by_hand: Vec<u32>, held_wheel: bool) -> zrowui_core_wire.Handle {
+    let none = zrowui_core_wire.Handle.null()
+    let was = e.inputs[i].state.passing
+    if by_hand.is_empty() && was.generation == 0u32 { return none }
+    if !e.inputs[i].state.have_pos || e.inputs[i].state.capture.generation != 0u32 { return none }
+    let c = deepest_at(mut e, win, e.inputs[i].state.last_x, e.inputs[i].state.last_y) ?? zrowui_core_wire.NONE_INDEX
+    let found = none
+    while c != zrowui_core_wire.NONE_INDEX {
+        let h = zrowui_core_wire.Handle.new(c, e.ctx.tree.nodes[c.to_u64()].generation)
+        if scroll_slot_of(e, c) is .Some(s) && (by_hand.contains(s) || (held_wheel && h == was)) { found = h }
+        c = e.ctx.tree.nodes[c.to_u64()].parent
+    }
+    found
+}
+
+/// The app moved a list with the wheel itself, without `feed`: its rows light up again when it rests, as those of any other list.
+pub fn EngineContext.note_wheel(mut e: EngineContext, win: zrowui_core_wire.Handle) needs { zrowui_ffi_shims.ThreadShimC } {
+    let now = scroll_clock(e, e.scale).now.to_u64()
+    let i = e.ensure_input_slot(win)
+    zrowui_core_input.note_wheel(mut e.inputs[i].state, now)
+}
+
+/// Moves every scroll area on by one frame: gliding wheels, momentum, following a growing end, bar fades.
+/// Runs after layout and before paint; returns whether one of them wants another frame.
+fn step_scrolls(mut e: EngineContext, win: zrowui_core_wire.Handle, scale: f32) -> bool needs { zrowui_ffi_shims.ThreadShimC } {
+    e.pump.frame_epoch += 1u64
+    if e.scrolls.is_empty() && e.pump.zoom.areas.is_empty() { return false }
+    let clock = scroll_clock(e, scale)
+    let (wants, moved) = step_pan_zooms(mut e, clock)
+    let i = e.ensure_input_slot(win)
+    let held_wheel = !clock.snap && zrowui_core_input.wheel_held(e.inputs[i].state, clock.now.to_u64())
+    let by_hand: Vec<u32> = []
+    let was_set = std.mem.replace(mut e.pump.set_since, [])
+    for s in 0u64..e.scrolls.len() {
+        if !e.scrolls[s].laid { continue }
+        let vw = e.scrolls[s].view_w
+        let vh = e.scrolls[s].view_h
+        let rtl = e.scrolls[s].rtl
+        let was = e.scrolls[s].motion
+        // While a size is on its way a scroller goes as far as what it shows, not as what it will hold.
+        let held: [f64; 4] = [e.scrolls[s].content_w, e.scrolls[s].content_h, e.scrolls[s].occupied_w, e.scrolls[s].occupied_h]
+        let shows = e.renderer.anim_store.displayed_lay_active && s < e.layout.displayed.extents.len() && !e.scrolls[s].virtual_rows()
+        if shows { set_extent(mut e.scrolls[s], e.layout.displayed.extents[s]) }
+        let r = zrowui_core_ax.scroll_container_step(mut e.scrolls[s], vw, vh, rtl, false, clock)
+        if shows { set_extent(mut e.scrolls[s], held) }
+        if zrowui_core_ax.scroll_bars_step(mut e.scrolls[s], false, clock) { wants = true }
+        if r.animating || r.gliding { wants = true }
+        let glides = was.wheel_moving() || e.scrolls[s].motion.wheel_moving() || e.scrolls[s].band[0].s != 0.0f64 || e.scrolls[s].band[1].s != 0.0f64
+        let shifted = r.moved || was_set.contains(s.to_u32())
+        if e.pump.bar_drag == s.to_u32() || (shifted && !clock.snap && (held_wheel || glides)) { by_hand.push(s.to_u32()) }
+        if r.moved {
+            moved = true
+            let far = std.f64.abs(e.scrolls[s].motion.x - was.x) > vw.to_f64() || std.f64.abs(e.scrolls[s].motion.y - was.y) > vh.to_f64()
+            if far || deferred_near(e.scrolls[s]) { e.pump.jumped = true }
+        }
+    }
+    if moved { e.pump.scroll_epoch += 1u64 }
+    let was_passing = e.inputs[i].state.passing
+    let passing = passing_under(mut e, win, i, by_hand, held_wheel)
+    // Without another notch no input comes to say that it is over.
+    if held_wheel && passing.generation != 0u32 { wants = true }
+    if (moved || !was_set.is_empty() || passing != was_passing) && !e.ctx.events.has_transport() {
+        let has_scroll_hit_need = e.inputs[i].state.have_pos && (
+            e.ctx.tree.has_pointer_targets
+            || e.pump.has_deepest_observers
+            || !e.ctx.tree.node_states.is_empty()
+            || e.ctx.tree.text_runs.len() > 1u64
+            || e.ctx.tree.has_cursor_prop
+            || e.inputs[i].state.capture.generation != 0u32
+            || e.inputs[i].state.hover_len != 0u32
+            || e.inputs[i].state.hover.generation != 0u32
+        )
+        let need_hit = has_scroll_hit_need
+            || !e.inputs[i].state.lit.is_empty()
+            || !e.ctx.tree.node_states.is_empty()
+            || passing != was_passing
+        if need_hit {
+            let p = e.ensure_published(win)
+            // What is under a still pointer changed.
+            e.inputs[i].state.passing = passing
+            e.inputs[i].state.events.clear()
+            zrowui_core_input.retest(mut e.inputs[i].state, mut e.ctx.tree, e.ctx.published[p], clock.now.to_u64())
+            // The looks of a hover are put on before the layout: the next frame shows them.
+            if zrowui_core_input.sync_states(mut e.inputs[i].state, mut e.ctx.tree, e.ctx.published[p], false) { wants = true }
+            take_records(mut e, i)
+        }
+    }
+    // The painter reads bars and offsets that no property change announces.
+    e.renderer.patch.invalidate()
+    wants
+}
+
+/// `step_scrolls`, and a layout of what a scroller jumped to, so that this frame already shows it: a list that opens at its end, or one
+/// whose content became much shorter.
+fn frame_scrolls(mut e: EngineContext, win: zrowui_core_wire.Handle, scale: f32) -> bool needs { zrowui_ffi_shims.ThreadShimC, zrowui_text_engine.HbC } {
+    e.pump.jumped = false
+    let wants = step_scrolls(mut e, win, scale)
+    if e.pump.jumped && e.motion_host.laid[0] >= 0.0f32 {
+        jump_layout(mut e, win)
+    }
+    if e.hold_sticky(win) {
+        // A section that closed took the page along: what stands there now may not be laid out yet.
+        jump_layout(mut e, win)
+        let _ = e.hold_sticky(win)
+    }
+    wants
+}
+
+/// Where the scrollers of `win` are going, at once: what a frame would do to the places, for a test or a runner that draws none.
+pub fn EngineContext.settle_scrolls(mut e: EngineContext, win: zrowui_core_wire.Handle) {
+    for s in 0u64..e.scrolls.len() {
+        let x = if e.scrolls[s].rtl && (e.scrolls[s].axes & zrowui_core_ax.SCROLL_AXIS_X) != 0u8 { zrowui_core_ax.max_scroll(e.scrolls[s].view()).x - e.scrolls[s].motion.x } else { e.scrolls[s].motion.x }
+        let y = e.scrolls[s].motion.y - e.scrolls[s].base_y
+        e.scrolls[s].tx = x
+        e.scrolls[s].dx = x
+        e.scrolls[s].ty = y
+        e.scrolls[s].dy = y
+    }
+    if e.hold_sticky(win) { let _ = e.hold_sticky(win) }
+}
+
+fn jump_layout(mut e: EngineContext, win: zrowui_core_wire.Handle) needs { zrowui_ffi_shims.ThreadShimC, zrowui_text_engine.HbC } {
+    let reflowed = e.renderer.anim_store.displayed_lay_active
+    let (w, h) = (e.motion_host.laid[0], e.motion_host.laid[1])
+    if e.layout.scroll_culled { e.compute_layout_hb(win, w, h) catch { _ => { return } } }
+    if reflowed { reflow_motion(mut e, win) }
+}
+
+/// The painter reads scroll states from its own store; it gets the engine's for the length of a frame.
+fn lend_scrolls(mut e: EngineContext) {
+    e.renderer.anim_store.scrolls = std.mem.replace(mut e.scrolls, [])
+}
+
+fn return_scrolls(mut e: EngineContext) {
+    e.scrolls = std.mem.replace(mut e.renderer.anim_store.scrolls, [])
+}
+
+fn take_records(mut e: EngineContext, in_slot: u64) {
+    decode_semantic_events(e.inputs[in_slot].state.events, mut e.semantic_events)
+    for k in 0u64..e.inputs[in_slot].state.events.items.len() {
+        e.input_records.push(e.inputs[in_slot].state.events.items[k])
+    }
+    e.inputs[in_slot].state.events.clear()
+}
+
+/// Everything input produced since the last call, with full payloads (`zrowui_core_input.EVT_*`), oldest first.
+pub fn EngineContext.drain_input_records(mut e: EngineContext) -> Vec<zrowui_core_input.InputEventRecord> {
+    e.semantic_events.clear()
+    std.mem.replace(mut e.input_records, [])
+}
+
+/// Takes the texts that `EVT_LOCAL_TEXT` records count into. Call it together with `drain_input_records`.
+pub fn EngineContext.drain_texts(mut e: EngineContext) -> Vec<TextArrival> { std.mem.replace(mut e.pump.texts, []) }
+
+/// Moves the focus to `to`, or nowhere. Dialog scopes and nodes that cannot take the focus are respected.
+pub fn EngineContext.request_focus(mut e: EngineContext, win: zrowui_core_wire.Handle, to: Option<zrowui_core_wire.Handle>) {
+    let p = e.ensure_published(win)
+    let i = e.ensure_input_slot(win)
+    e.inputs[i].state.events.clear()
+    e.inputs[i].state.focus_request = to ?? win
+    e.inputs[i].state.focus_request_clear = to.is_none()
+    e.inputs[i].state.focus_request_js = false
+    e.inputs[i].state.focus_request_gen = e.inputs[i].state.focus_gen
+    zrowui_core_input.apply_focus_and_scope(mut e.inputs[i].state, mut e.ctx.tree, e.ctx.published[p])
+    let _ = zrowui_core_input.sync_states(mut e.inputs[i].state, mut e.ctx.tree, e.ctx.published[p], false)
+    take_records(mut e, i)
+}
+
+/// Cursor for where the pointer is, in the numbers of `ZROWUI_CURSOR_*`. A held drag keeps the cursor of the node it began on.
+pub fn EngineContext.cursor_kind(mut e: EngineContext, win: zrowui_core_wire.Handle) -> u8 {
+    let i = e.ensure_input_slot(win)
+    if zrowui_core_input.split_cursor(e.inputs[i].state) is .Some(sc) { return sc }
+    if e.pump.zoom.is_dragging() { return CURSOR_GRABBING }
+    if !e.inputs[i].state.have_pos { return 0u8 }
+    if !e.ctx.tree.has_cursor_prop && e.fields.is_empty() && e.pump.zoom.areas.is_empty() { return 0u8 }
+    let cap = e.inputs[i].state.capture
+    let x = e.inputs[i].state.last_x
+    let y = e.inputs[i].state.last_y
+    if cap.generation == 0u32 && zoom_would_drag(mut e, win, x, y) { return CURSOR_GRAB }
+    if e.ctx.tree.cursor_count == 0u32 && e.fields.is_empty() { return 0u8 }
+    let from = if cap.generation != 0u32 && e.ctx.tree.is_live(cap) { cap.index } else { deepest_at(mut e, win, x, y) ?? zrowui_core_wire.NONE_INDEX }
+    zrowui_core_tree.cursor_of_chain(e.ctx.tree, from, win.index, false)
+}
+
+/// Where a scroll area stands.
+@derive(Copy, Eq, Show)
+pub struct ScrollInfo {
+    pub x: f64
+    pub y: f64
+    pub max_x: f64
+    pub max_y: f64
+    pub view_w: f32
+    pub view_h: f32
+    /// On the axis the area scrolls, the vertical one when it scrolls both.
+    pub at_start: bool
+    pub at_end: bool
+}
+
+pub fn EngineContext.scroll_info(e: EngineContext, h: zrowui_core_wire.Handle) -> Option<ScrollInfo> {
+    if !e.ctx.tree.is_live(h) { return .None }
+    let .Some(slot) = scroll_slot_of(e, h.index) else { return .None }
+    let ss = e.scrolls[slot.to_u64()]
+    if !ss.laid { return .None }
+    let r = zrowui_core_ax.scroll_range(ss.view())
+    let vertical = ss.scrolls(zrowui_core_ax.SCROLL_AXIS_Y)
+    let at = if vertical { ss.motion.y } else { ss.motion.x }
+    let ar = if vertical { r.y } else { r.x }
+    .Some(ScrollInfo {
+        x: ss.motion.x, y: ss.motion.y, max_x: r.x.max, max_y: r.y.max, view_w: ss.view_w, view_h: ss.view_h,
+        at_start: at <= ar.min + 0.5f64, at_end: at >= ar.max - 0.5f64,
+    })
+}
+
+/// The area says that it is pulled down for something new, also when all of it fits in.
+pub fn EngineContext.pulls_to_refresh(e: EngineContext, h: zrowui_core_wire.Handle) -> bool {
+    if !e.ctx.tree.is_live(h) { return false }
+    if scroll_slot_of(e, h.index) is .Some(s) { e.scrolls[s.to_u64()].refresh_on } else { false }
+}
+
+/// Lets a list be pulled past its start to load it anew. `busy` holds it open with the ring turning. An ask that came with
+/// `take_refresh` counts as heard here, so without `busy` the list closes.
+pub fn EngineContext.set_refresh(mut e: EngineContext, h: zrowui_core_wire.Handle, on: bool, busy: bool) {
+    let .Some(slot) = scroll_slot_of(e, h.index) else { return }
+    if !on { let _ = e.unset_style_prop(h, zrowui_core_tree.PROP_SCROLL_REFRESH); return }
+    let hi = zrowui_abi.SCROLL_SCROLL_REFRESH_ON | (if busy { zrowui_abi.SCROLL_SCROLL_REFRESHING } else { 0u32 })
+        | (e.scrolls[slot.to_u64()].refresh_asked.to_u32() << zrowui_abi.SCROLL_SCROLL_REFRESH_ACK_SHIFT)
+    let word = hi.to_u64() << 32u64
+    if e.style_prop(h, zrowui_core_tree.PROP_SCROLL_REFRESH) == .Some(word) { return }
+    let _ = e.set_style_prop(h, zrowui_core_tree.PROP_SCROLL_REFRESH, word)
+}
+
+/// The person pulled the list and let go; true once for each time.
+pub fn EngineContext.take_refresh(mut e: EngineContext, h: zrowui_core_wire.Handle) -> bool {
+    if !e.ctx.tree.is_live(h) { return false }
+    let .Some(slot) = scroll_slot_of(e, h.index) else { return false }
+    let owed = e.scrolls[slot.to_u64()].refresh_owed
+    e.scrolls[slot.to_u64()].refresh_owed = false
+    owed
+}
+
+/// Where the pointer is in the window, `.None` before it was seen there.
+pub fn EngineContext.pointer_at(mut e: EngineContext, win: zrowui_core_wire.Handle) -> Option<[f32; 2]> {
+    let i = e.ensure_input_slot(win)
+    if e.inputs[i].state.have_pos { .Some([e.inputs[i].state.last_x, e.inputs[i].state.last_y]) } else { .None }
+}
+
+/// `scroll_glide_to` is still on its way.
+pub fn EngineContext.scroll_glides(e: EngineContext, area: zrowui_core_wire.Handle) -> bool {
+    if !e.ctx.tree.is_live(area) { return false }
+    let .Some(s) = scroll_slot_of(e, area.index) else { return false }
+    e.scrolls[s.to_u64()].motion.to_moving()
+}

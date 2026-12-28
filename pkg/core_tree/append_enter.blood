@@ -1,0 +1,228 @@
+namespace zrowui_core_tree
+
+// Appended text that appears (`core/append_enter.zig`): when a text's new content keeps the old one as its start, the glyphs past the old
+// end start at a pose (opacity and offset) and reach their place on a transition, per batch, word or glyph with an optional stagger. Only the
+// painting shows it: layout, selection and hit testing have the final text at once. Any other change shows at once.
+// `Tree.append_nodes` lists the leaves with running appends, `Tree.append_now` is the time of the frame (0: an untimed frame, at rest).
+
+pub const APPEND_BY_BATCH: u8 = 0u8
+pub const APPEND_BY_WORD: u8 = 1u8
+pub const APPEND_BY_GLYPH: u8 = 2u8
+
+@derive(Copy, Show)
+pub struct AppendEnterSpec {
+    pub opacity: f32
+    /// Points.
+    pub offset: [f32; 2]
+    pub timing: zrowui_core_anim.AnimTiming
+    pub by: u8
+    pub stagger_ms: u32
+}
+
+/// The spec a store carries: none without a look, or with a curve of zero length.
+pub fn append_enter_decode(store: GroupTable) -> Option<AppendEnterSpec> {
+    let .Some(look) = store.get(PROP_APPEND_LOOK) else { return .None }
+    let mv = store.get(PROP_APPEND_MOVE) ?? 0u64
+    let spec = zrowui_core_anim.anim_decode(store.get(PROP_APPEND_TRANSITION) ?? 0u64)
+    let stagger = store.get(PROP_APPEND_STAGGER) ?? 0u64
+    if !zrowui_core_anim.easing_is_spring(spec.easing) && spec.duration_ms == 0u16 { return .None }
+    let props = zrowui_core_anim.AnimCurveProps.none()
+    props.spring_duration = store.get(PROP_APPEND_SPRING_DURATION)
+    props.spring_bounce = store.get(PROP_APPEND_SPRING_BOUNCE)
+    .Some(AppendEnterSpec {
+        opacity: lo_f32(look),
+        offset: [lo_f32(mv), hi_f32(mv)],
+        timing: zrowui_core_anim.anim_timing_of_props(spec, props),
+        by: (stagger & 0xFFu64).to_u8(),
+        stagger_ms: (stagger >> 32u64).to_u32(),
+    })
+}
+
+/// Progress 0 (the pose) to 1 (at rest) `elapsed_ns` after a unit started, and whether it is at rest for good.
+pub fn AppendEnterSpec.progress(s: AppendEnterSpec, elapsed_ns: i64) -> (f32, bool) {
+    if elapsed_ns <= 0i64 { return (0.0f32, false) }
+    let t = elapsed_ns.to_f64()
+    if zrowui_core_anim.easing_is_spring(s.timing.spec.easing) {
+        match s.timing.curve {
+            .Spring(sp) => {
+                let (x, v) = zrowui_core_anim.solve_spring(-1.0f64, 0.0f64, sp.m, sp.k, sp.c, t / 1.0e9f64)
+                if std.f64.abs(x) < sp.eps && std.f64.abs(v) < sp.eps { return (1.0f32, true) }
+                return ((1.0f64 + x).to_f32(), false)
+            },
+            _ => { return (1.0f32, true) },
+        }
+    }
+    let d = s.timing.spec.duration_ms.to_f64() * 1.0e6f64
+    if t >= d { return (1.0f32, true) }
+    (zrowui_core_anim.curve_progress(s.timing.spec.easing, s.timing.curve, (t / d).to_f32()), false)
+}
+
+fn append_is_space(cp: u32) -> bool {
+    cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x3000u32 || cp == 0xA0u32
+}
+
+/// A code point that stays with the glyph before it: combining marks, the joiner, variation selectors, skin tones.
+fn append_joins(cp: u32) -> bool {
+    (cp >= 0x300u32 && cp <= 0x36Fu32) || cp == 0x200Du32 || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32) || (cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32)
+}
+
+/// The code point at byte `at` of valid UTF-8, and its length in bytes.
+fn append_code_point(s: [u8], at: u64) -> (u32, u64) {
+    let b = s[at].to_u32()
+    let n: u64 = if b < 0x80u32 { 1u64 } else if b < 0xE0u32 { 2u64 } else if b < 0xF0u32 { 3u64 } else { 4u64 }
+    if n == 1u64 || at + n > s.len() { return (b, 1u64) }
+    let cp = b & (0xFFu32 >> (n + 1u64).to_u32())
+    for k in 1u64..n { cp = (cp << 6u32) | (s[at + k].to_u32() & 0x3Fu32) }
+    (cp, n)
+}
+
+fn append_utf16_len(s: [u8]) -> u32 {
+    let n = 0u32
+    for i in 0u64..s.len() {
+        let b = s[i]
+        if (b & 0xC0u8) != 0x80u8 { n += if b >= 0xF0u8 { 2u32 } else { 1u32 } }
+    }
+    n
+}
+
+/// Writes the unit (batch 0, word or glyph index) of each UTF-16 offset from the oldest running append to the end of `s` into `out`.
+pub fn append_units(s: [u8], st: AppendEnterState, by: u8, mut out: Vec<u32>) {
+    out.clear()
+    if st.entries.is_empty() { return }
+    let off16 = st.entries[0].from16
+    let at = st.entries[0].from_byte.to_u64()
+    let next = 0u64
+    let unit = 0u32
+    let in_space = true
+    let started = false
+    while at < s.len() {
+        let (cp, n) = append_code_point(s, at)
+        if next < st.entries.len() && off16 >= st.entries[next].from16 {
+            next += 1u64
+            unit = 0u32
+            in_space = true
+            started = false
+        }
+        let space = append_is_space(cp)
+        let begins = if by == APPEND_BY_WORD { !space && in_space } else { by == APPEND_BY_GLYPH && !append_joins(cp) }
+        if begins {
+            if started { unit += 1u32 }
+            started = true
+        }
+        in_space = space
+        out.push(unit)
+        if cp >= 0x10000u32 { out.push(unit) }
+        off16 += if cp >= 0x10000u32 { 2u32 } else { 1u32 }
+        at += n
+    }
+}
+
+/// The node whose append enter applies to leaf `i`: itself or its parent.
+pub fn Tree.append_owner(t: Tree, i: u32) -> u32 {
+    let none = zrowui_core_wire.NONE_INDEX
+    let c = i
+    for _k in 0u32..2u32 {
+        if c == none { return none }
+        let ps = t.nodes[c.to_u64()].paint_slot
+        if ps != none && t.paints[ps.to_u64()].groups.get(PROP_APPEND_LOOK).is_some() { return c }
+        c = t.nodes[c.to_u64()].parent
+    }
+    none
+}
+
+/// What replacing `del` bytes at `off` of leaf `node` by `ins` means for its appended text: .Some((utf16, bytes) of the old text) when the
+/// old text stays as the start of the new one, .None for any other change. Call before the text changes.
+pub fn Tree.append_place(t: Tree, node: u32, off: u64, del: u64, ins: [u8]) -> Option<(u32, u32)> {
+    let ts = t.nodes[node.to_u64()].text_slot
+    if ts == zrowui_core_wire.NONE_INDEX { return if off == 0u64 && del == 0u64 && ins.len() > 0u64 { .Some((0u32, 0u32)) } else { .None } }
+    let cur = t.texts[ts.to_u64()].bytes.view_of()
+    if off + del != cur.len() || ins.len() <= del { return .None }
+    for k in 0u64..del {
+        if ins[k] != cur[off + k] { return .None }
+    }
+    .Some((append_utf16_len(cur), cur.len().to_u32()))
+}
+
+/// The text of `node` changed (`append_place` told how): its new glyphs start at their pose, or its running appends show at once.
+pub fn Tree.append_note(mut t: Tree, node: u32, place: Option<(u32, u32)>) {
+    let none = zrowui_core_wire.NONE_INDEX
+    let ps_raw = t.nodes[node.to_u64()].paint_slot
+    match place {
+        .Some(p) => {
+            if t.append_owner(node) == none { return }
+            let ps = t.ensure_paint(node).to_u64()
+            if t.paints[ps].append_slot == none {
+                let slot = t.append_freed.pop() catch { NotFound => none }
+                if slot == none {
+                    slot = t.appends.len().to_u32()
+                    t.appends.push(AppendEnterState.new())
+                }
+                t.paints[ps].append_slot = slot
+                t.append_nodes.push(node)
+            }
+            t.appends[t.paints[ps].append_slot.to_u64()].push(p.0, p.1)
+        },
+        .None => { if ps_raw != none { t.append_drop(node) } },
+    }
+}
+
+/// The text of `node` is at rest.
+pub fn Tree.append_drop(mut t: Tree, node: u32) {
+    let none = zrowui_core_wire.NONE_INDEX
+    let ps = t.nodes[node.to_u64()].paint_slot
+    if ps == none { return }
+    let slot = t.paints[ps.to_u64()].append_slot
+    if slot == none { return }
+    t.appends[slot.to_u64()].clear()
+    t.append_freed.push(slot)
+    t.paints[ps.to_u64()].append_slot = none
+    for i in 0u64..t.append_nodes.len() {
+        if t.append_nodes[i] != node { continue }
+        let last = t.append_nodes.pop() catch { NotFound => node }
+        if i < t.append_nodes.len() { t.append_nodes[i] = last }
+        return
+    }
+}
+
+/// Before a frame at `now_ns` is painted: new appends start, those at rest go. Returns whether one is still on its way.
+pub fn Tree.append_step(mut t: Tree, now_ns: u64, still: bool, mut units: Vec<u32>) -> bool {
+    t.append_now = now_ns
+    t.append_still = still
+    let i = 0u64
+    while i < t.append_nodes.len() {
+        let node = t.append_nodes[i]
+        let slot = t.paints[t.nodes[node.to_u64()].paint_slot.to_u64()].append_slot.to_u64()
+        let owner = t.append_owner(node)
+        let spec: Option<AppendEnterSpec> = if owner == zrowui_core_wire.NONE_INDEX {
+            .None
+        } else {
+            append_enter_decode(t.paints[t.nodes[owner.to_u64()].paint_slot.to_u64()].groups)
+        }
+        let left = false
+        if spec is .Some(sp) {
+            let ts = t.nodes[node.to_u64()].text_slot
+            if ts != zrowui_core_wire.NONE_INDEX {
+                if sp.by != APPEND_BY_BATCH && sp.stagger_ms != 0u32 { append_units(t.texts[ts.to_u64()].bytes.view_of(), t.appends[slot], sp.by, mut units) } else { units.clear() }
+                let base = if t.appends[slot].entries.is_empty() { 0u32 } else { t.appends[slot].entries[0].from16 }
+                let k = 0u64
+                let n = t.appends[slot].entries.len()
+                // An older batch goes only when everything before it has gone, so the places of the others stay.
+                for j in 0u64..n {
+                    if t.appends[slot].entries[j].start_ns == 0u64 { t.appends[slot].entries[j].start_ns = if now_ns == 0u64 { 1u64 } else { now_ns } }
+                    let end = if j + 1u64 < n { (t.appends[slot].entries[j + 1u64].from16 - base).to_u64() } else { units.len() }
+                    let last = if end > 0u64 && end <= units.len() { units[end - 1u64].to_u64() } else { 0u64 }
+                    let start = t.appends[slot].entries[j].start_ns + last * sp.stagger_ms.to_u64() * 1_000_000u64
+                    let (_p, done) = sp.progress(if now_ns >= start { (now_ns - start).to_i64() } else { 0i64 })
+                    if done && k == j { k += 1u64 }
+                }
+                left = k < n
+                if left && k > 0u64 {
+                    for j in k..n { t.appends[slot].entries[j - k] = t.appends[slot].entries[j] }
+                    for _j in 0u64..k { let _ = t.appends[slot].entries.pop() catch { NotFound => AppendEntry.default() } }
+                }
+            }
+        }
+        if left { i += 1u64 } else { t.append_drop(node) }
+    }
+    !t.append_nodes.is_empty()
+}

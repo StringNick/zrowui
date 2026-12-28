@@ -1,0 +1,244 @@
+namespace zrowui_update
+
+// Bounded, in-memory D7 replay verifier.
+// All parsing, base/output hashes, zstd decoding, and D5 checks complete BEFORE the first sink event.
+
+@derive(Copy, Eq, Show)
+pub enum DeltaReplayError {
+    DeltaErr(DeltaError)
+    TreeErr(TreeError)
+    ZstdErr(ZstdError)
+    InvalidConfig
+    InvalidReplayState
+    ArtifactSizeMismatch
+    ArtifactHashMismatch
+    UnpackedSizeMismatch
+    TreeHashMismatch
+    BaseReadFailed
+    BaseSizeMismatch
+    BaseHashMismatch
+    OutputHashMismatch
+    MemoryPolicyExceeded
+    WorkPolicyExceeded
+    SinkFailed
+}
+
+@derive(Copy, Eq, Show)
+pub struct DeltaBaseResult {
+    pub bytes_read: u64
+    pub eof: bool
+}
+
+pub trait DeltaBaseProvider {
+    fn read(mut b: Self, path: str, mut dst: [u8]) -> DeltaBaseResult fails { DeltaReplayError }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DeltaReplayConfig {
+    pub edge: DeltaEdge
+    pub artifact_sha256: [u8; 32]
+    pub artifact_size: u64
+    pub unpacked_size: u64
+    pub max_memory_bytes: u64
+    pub max_work_bytes: u64
+}
+
+@derive(Copy, Eq, Show)
+enum ReplayState {
+    Ready
+    Running
+    Failed
+    Finished
+}
+
+pub struct DeltaReplay {
+    pub config: DeltaReplayConfig
+    state: ReplayState
+}
+
+pub fn delta_replay_new(config: DeltaReplayConfig) -> DeltaReplay fails { DeltaReplayError } {
+    if (config.artifact_size == 0u64 ||
+        config.artifact_size > DELTA_MAX_ARTIFACT_BYTES ||
+        config.unpacked_size > TREE_MAX_TREE_BYTES ||
+        config.max_memory_bytes == 0u64 ||
+        config.max_work_bytes == 0u64) {
+        fail .InvalidConfig
+    }
+    DeltaReplay { config: config, state: .Ready }
+}
+
+pub fn delta_replay_run<B: DeltaBaseProvider, S: TarSink>(
+    mut r: DeltaReplay,
+    source: [u8],
+    mut base: B,
+    mut sink: S
+) fails { DeltaReplayError } {
+    if (r.state != .Ready) { fail .InvalidReplayState }
+    r.state = .Running
+    let res = try {
+        if (source.len() != r.config.artifact_size) { fail .ArtifactSizeMismatch }
+        let budget = ResourceBudget {
+            work: 0u64
+            max_work: r.config.max_work_bytes
+            mem_used: 0u64
+            max_mem: r.config.max_memory_bytes
+        }
+        if (!budget_charge_mem(mut budget, source.len())) { fail .MemoryPolicyExceeded }
+        if (!budget_charge_work(mut budget, source.len())) { fail .WorkPolicyExceeded }
+        // Snapshot caller-owned bytes before hashing or invoking callbacks.
+        let bytes = copy_bytes_vec(source)
+        if (!bytes_eq_32(std.crypto.sha256(bytes.view_of()), r.config.artifact_sha256)) {
+            fail .ArtifactHashMismatch
+        }
+        let parsed = delta_parse(bytes.view_of(), r.config.edge) catch { de => { fail .DeltaErr(de) } }
+        let count = parsed.entries.len()
+        if (!budget_charge_mem(mut budget, count * 96u64)) { fail .MemoryPolicyExceeded }
+
+        let tree_entries: Vec<TreeEntry> = Vec.with_capacity(count)
+        let unpacked: u64 = 0u64
+        for i in 0u64..count {
+            let e = parsed.entries[i]
+            let body: TreeBody = match e.op {
+                .Dir => .Dir
+                .Symlink => .Symlink(e.from.clone())
+                _ => .File(TreeFile { exec: e.exec, size: e.size, sha256: e.to_sha256 })
+            }
+            tree_entries.push(TreeEntry { path: e.path.clone(), body: body })
+            if (e.size > std.u64.MAX - unpacked) { fail .UnpackedSizeMismatch }
+            unpacked += e.size
+            if (e.op == .Keep || e.op == .Patch) {
+                if (e.from_size == std.u64.MAX || !budget_charge_work(mut budget, e.from_size + 1u64)) {
+                    fail .WorkPolicyExceeded
+                }
+            }
+            if (e.op == .Keep || e.op == .Patch || e.op == .Full) {
+                if (!budget_charge_work(mut budget, e.size)) { fail .WorkPolicyExceeded }
+            }
+        }
+        if (unpacked != r.config.unpacked_size) { fail .UnpackedSizeMismatch }
+        let tree_hash = tree_digest(tree_entries.view_of()) catch { te => { fail .TreeErr(te) } }
+        if (!bytes_eq_32(tree_hash, r.config.edge.to_tree)) { fail .TreeHashMismatch }
+
+        let outputs: Vec<Vec<u8>> = Vec.with_capacity(count)
+        let has_output: Vec<bool> = Vec.with_capacity(count)
+        for i in 0u64..count {
+            let e = parsed.entries[i]
+            match e.op {
+                .Dir => {
+                    outputs.push([])
+                    has_output.push(false)
+                }
+                .Symlink => {
+                    outputs.push([])
+                    has_output.push(false)
+                }
+                .Full => {
+                    if (!budget_charge_mem(mut budget, e.size)) { fail .MemoryPolicyExceeded }
+                    if (e.window_log > ZSTD_MAX_ENCODE_WINDOW_LOG) { fail .ZstdErr(.WindowTooLarge) }
+                    let zwin = 1u64 << e.window_log.to_u64()
+                    if (!budget_charge_mem(mut budget, zwin)) { fail .MemoryPolicyExceeded }
+                    let frame = bytes.view_of()[(parsed.payload_base + e.payload_off)..(parsed.payload_base + e.payload_off + e.payload_len)]
+                    let out = zstd_decode_frame(frame, e.size, [], e.window_log) catch {
+                        ze => {
+                            budget_release_mem(mut budget, zwin)
+                            fail .ZstdErr(ze)
+                        }
+                    }
+                    budget_release_mem(mut budget, zwin)
+                    if (!bytes_eq_32(std.crypto.sha256(out.view_of()), e.to_sha256)) { fail .OutputHashMismatch }
+                    outputs.push(move out)
+                    has_output.push(true)
+                }
+                .Keep => {
+                    if (!budget_charge_mem(mut budget, e.size)) { fail .MemoryPolicyExceeded }
+                    let n = e.from_size + 1u64
+                    if (!budget_charge_mem(mut budget, 1u64)) { fail .MemoryPolicyExceeded }
+                    let storage: Vec<u8> = Vec.with_capacity(n)
+                    for _ in 0u64..n { storage.push(0u8) }
+                    let dst = storage.slice_mut(0u64, n)
+                    let br = DeltaBaseProvider.read(mut base, e.from, mut dst)?
+                    if (!br.eof || br.bytes_read != e.from_size || br.bytes_read > n) { fail .BaseSizeMismatch }
+                    let prefix = storage.view_of()[0u64..br.bytes_read]
+                    if (!bytes_eq_32(std.crypto.sha256(prefix), e.from_sha256)) { fail .BaseHashMismatch }
+                    let _ = storage.pop() catch { _ => 0u8 }
+                    budget_release_mem(mut budget, 1u64)
+                    outputs.push(move storage)
+                    has_output.push(true)
+                }
+                .Patch => {
+                    if (!budget_charge_mem(mut budget, e.size)) { fail .MemoryPolicyExceeded }
+                    if (e.window_log > ZSTD_MAX_ENCODE_WINDOW_LOG) { fail .ZstdErr(.WindowTooLarge) }
+                    let n = e.from_size + 1u64
+                    let zwin = 1u64 << e.window_log.to_u64()
+                    if (!budget_charge_mem(mut budget, n)) { fail .MemoryPolicyExceeded }
+                    if (!budget_charge_mem(mut budget, zwin)) {
+                        budget_release_mem(mut budget, n)
+                        fail .MemoryPolicyExceeded
+                    }
+                    let storage: Vec<u8> = Vec.with_capacity(n)
+                    for _ in 0u64..n { storage.push(0u8) }
+                    let dst = storage.slice_mut(0u64, n)
+                    let br = DeltaBaseProvider.read(mut base, e.from, mut dst) catch {
+                        err => {
+                            budget_release_mem(mut budget, zwin)
+                            budget_release_mem(mut budget, n)
+                            fail err
+                        }
+                    }
+                    if (!br.eof || br.bytes_read != e.from_size || br.bytes_read > n) {
+                        budget_release_mem(mut budget, zwin)
+                        budget_release_mem(mut budget, n)
+                        fail .BaseSizeMismatch
+                    }
+                    let prefix = storage.view_of()[0u64..br.bytes_read]
+                    if (!bytes_eq_32(std.crypto.sha256(prefix), e.from_sha256)) {
+                        budget_release_mem(mut budget, zwin)
+                        budget_release_mem(mut budget, n)
+                        fail .BaseHashMismatch
+                    }
+                    let frame = bytes.view_of()[(parsed.payload_base + e.payload_off)..(parsed.payload_base + e.payload_off + e.payload_len)]
+                    let out = zstd_decode_frame(frame, e.size, prefix, e.window_log) catch {
+                        ze => {
+                            budget_release_mem(mut budget, zwin)
+                            budget_release_mem(mut budget, n)
+                            fail .ZstdErr(ze)
+                        }
+                    }
+                    budget_release_mem(mut budget, zwin)
+                    budget_release_mem(mut budget, n)
+                    if (!bytes_eq_32(std.crypto.sha256(out.view_of()), e.to_sha256)) { fail .OutputHashMismatch }
+                    outputs.push(move out)
+                    has_output.push(true)
+                }
+            }
+        }
+
+        // All validation passed; emit bounded (<=64 KiB) provisional events.
+        for i in 0u64..count {
+            let e = parsed.entries[i]
+            let body: TarEntryBody = match e.op {
+                .Dir => .Dir
+                .Symlink => .Symlink(e.from.clone())
+                _ => .File(e.exec, e.size)
+            }
+            sink.begin(TarEntryStart { path: e.path.clone(), body: body }) catch { _ => { fail .SinkFailed } }
+            if (has_output[i]) {
+                let ov = outputs[i].view_of()
+                let pos: u64 = 0u64
+                while (pos < ov.len()) {
+                    let n = std.num.min(ov.len() - pos, 65_536u64)
+                    sink.data(ov[pos..(pos + n)]) catch { _ => { fail .SinkFailed } }
+                    pos += n
+                }
+            }
+            sink.end() catch { _ => { fail .SinkFailed } }
+        }
+    } catch {
+        e => {
+            r.state = .Failed
+            fail e
+        }
+    }
+    r.state = .Finished
+    res
+}

@@ -1,0 +1,858 @@
+namespace zrowui_core_text_doc
+
+// Virtual text wire framing/decoding, bounded staged uploads (flat Vec, no Vec<Option<Struct>>),
+// and persistent realized binding store.
+// Ported from core/virtual_text_wire.zig, virtual_text_staging.zig, virtual_text_bindings.zig.
+
+pub const VIRTUAL_TEXT_VERSION: u32 = zrowui_abi.TEXT_VIRTUAL_TEXT_VERSION
+pub const VIRTUAL_MAX_ITEMS: u32 = 65536u32
+
+// ---- Staged uploads ----
+
+@derive(Copy, Eq, Show, Default)
+pub struct StageRef {
+    pub window: zrowui_core_wire.Handle
+    pub scope: zrowui_core_wire.Handle
+    pub id: u32
+    pub base: u64
+    pub revision: u64
+}
+
+fn handle_eq(a: zrowui_core_wire.Handle, b: zrowui_core_wire.Handle) -> bool {
+    a.index == b.index && a.generation == b.generation
+}
+
+fn stage_ref_eq(a: StageRef, b: StageRef) -> bool {
+    handle_eq(a.window, b.window)
+        && handle_eq(a.scope, b.scope)
+        && a.id == b.id
+        && a.base == b.base
+        && a.revision == b.revision
+}
+
+struct StageSlot {
+    occupied: bool
+    sref: StageRef
+    data: Vec<u8>
+    len: u64
+    old_len: u64
+    dirty: bool
+    created: bool
+    removed: bool
+}
+
+fn empty_stage_slot() -> StageSlot {
+    StageSlot {
+        occupied: false
+        sref: StageRef.default()
+        data: []
+        len: 0u64
+        old_len: 0u64
+        dirty: false
+        created: false
+        removed: false
+    }
+}
+
+pub struct StageStore {
+    slots: Vec<StageSlot>
+    pub bytes: u64
+}
+
+pub fn StageStore.new() -> StageStore {
+    let cap = zrowui_abi.TEXT_VIRTUAL_STAGE_CAPACITY.to_u64()
+    let slots: Vec<StageSlot> = Vec.with_capacity(cap)
+    for _ in 0u64..cap {
+        slots.push(empty_stage_slot())
+    }
+    StageStore { slots: move slots, bytes: 0u64 }
+}
+
+fn StageStore.find_idx(st: StageStore, sref: StageRef) -> u64 fails { VError } {
+    for i in 0u64..st.slots.len() {
+        let sl = st.slots[i]
+        if !sl.occupied { continue }
+        if handle_eq(sl.sref.window, sref.window) && handle_eq(sl.sref.scope, sref.scope) && sl.sref.id == sref.id {
+            if sl.sref.base != sref.base || sl.sref.revision != sref.revision {
+                fail .Malformed
+            }
+            return i
+        }
+    }
+    fail .Malformed
+}
+
+pub fn StageStore.chunk(
+    mut st: StageStore,
+    sref: StageRef,
+    total: u32,
+    offset: u32,
+    part: [u8],
+) fails { VError } {
+    let total_u = total.to_u64()
+    let hdr_min = zrowui_abi.TEXT_VIRTUAL_UPDATE_HEADER_BYTES.to_u64()
+    let max_bytes = zrowui_abi.TEXT_VIRTUAL_STAGE_MAX_BYTES.to_u64()
+    let max_chunk = zrowui_abi.TEXT_VIRTUAL_STAGE_CHUNK_BYTES.to_u64()
+    if sref.id == 0u32
+        || total_u < hdr_min
+        || total_u > max_bytes
+        || part.len() == 0u64
+        || part.len() > max_chunk
+        || offset.to_u64() + part.len() > total_u
+    {
+        fail .Malformed
+    }
+    let found: Option<u64> = .None
+    let empty: Option<u64> = .None
+    for i in 0u64..st.slots.len() {
+        if st.slots[i].occupied {
+            if handle_eq(st.slots[i].sref.window, sref.window) && handle_eq(st.slots[i].sref.scope, sref.scope) {
+                if !stage_ref_eq(st.slots[i].sref, sref) {
+                    fail .Malformed
+                }
+                found = .Some(i)
+            }
+        } else if empty.is_none() {
+            empty = .Some(i)
+        }
+    }
+    if found is .Some(fi) {
+        if st.slots[fi].dirty || st.slots[fi].data.len() != total_u || st.slots[fi].len != offset.to_u64() {
+            fail .Malformed
+        }
+        st.slots[fi].old_len = st.slots[fi].len
+        st.slots[fi].dirty = true
+        let base_off = st.slots[fi].len
+        for j in 0u64..part.len() {
+            st.slots[fi].data[base_off + j] = part[j]
+        }
+        st.slots[fi].len = base_off + part.len()
+        return
+    }
+    if offset != 0u32 { fail .Malformed }
+    let .Some(ei) = empty else { fail .Busy }
+    if total_u > max_bytes - st.bytes { fail .Busy }
+    let data: Vec<u8> = Vec.with_capacity(total_u)
+    for j in 0u64..part.len() {
+        data.push(part[j])
+    }
+    for _ in part.len()..total_u {
+        data.push(0u8)
+    }
+    st.slots[ei] = StageSlot {
+        occupied: true
+        sref: sref
+        data: move data
+        len: part.len()
+        old_len: 0u64
+        dirty: true
+        created: true
+        removed: false
+    }
+    st.bytes += total_u
+}
+
+pub fn StageStore.consume(mut st: StageStore, sref: StageRef, cancel: bool) -> Vec<u8> fails { VError } {
+    let i = st.find_idx(sref)?
+    if st.slots[i].dirty || (!cancel && st.slots[i].len != st.slots[i].data.len()) {
+        fail .Malformed
+    }
+    st.slots[i].old_len = st.slots[i].len
+    st.slots[i].dirty = true
+    st.slots[i].removed = true
+    let out: Vec<u8> = Vec.with_capacity(st.slots[i].len)
+    for j in 0u64..st.slots[i].len {
+        out.push(st.slots[i].data[j])
+    }
+    out
+}
+
+pub fn StageStore.finish(mut st: StageStore, success: bool) {
+    for i in 0u64..st.slots.len() {
+        if !st.slots[i].occupied || !st.slots[i].dirty { continue }
+        if (success && st.slots[i].removed) || (!success && st.slots[i].created) {
+            st.bytes -= st.slots[i].data.len()
+            st.slots[i] = empty_stage_slot()
+        } else {
+            if !success {
+                st.slots[i].len = st.slots[i].old_len
+            }
+            st.slots[i].dirty = false
+            st.slots[i].created = false
+            st.slots[i].removed = false
+        }
+    }
+}
+
+pub fn StageStore.drop_scope(mut st: StageStore, window: zrowui_core_wire.Handle, scope: zrowui_core_wire.Handle) {
+    for i in 0u64..st.slots.len() {
+        if st.slots[i].occupied && handle_eq(st.slots[i].sref.window, window) && handle_eq(st.slots[i].sref.scope, scope) {
+            st.bytes -= st.slots[i].data.len()
+            st.slots[i] = empty_stage_slot()
+        }
+    }
+}
+
+pub fn StageStore.reap(mut st: StageStore, tree: TreeSnapshot) {
+    for i in 0u64..st.slots.len() {
+        if st.slots[i].occupied && !tree.live(st.slots[i].sref.window) {
+            st.bytes -= st.slots[i].data.len()
+            st.slots[i] = empty_stage_slot()
+        }
+    }
+}
+
+// ---- Wire validation & decoding ----
+
+pub fn virtual_wire_map_error(e: VError) -> TextWireError {
+    match e {
+        .InvalidScope => .StaleHandle
+        .Busy => .Busy
+        .Version => .Version
+        .Malformed => .Malformed
+        .TooLarge => .TooLarge
+        _ => .BadProp
+    }
+}
+
+pub fn virtual_wire_check(
+    op: u32,
+    owner_gen: u32,
+    scope_gen: u32,
+    off: u64,
+    len: u64,
+    payload_len: u64,
+    payload: [u8],
+) fails { TextWireError } {
+    if owner_gen == 0u32 || scope_gen == 0u32 { fail .StaleHandle }
+    if op == zrowui_abi.TEXT_VIRTUAL_SCOPE_CREATE || op == zrowui_abi.TEXT_VIRTUAL_SCOPE_DISPOSE {
+        if off != 0u64 || len != 0u64 { fail .Malformed }
+        return
+    }
+    if op == zrowui_abi.TEXT_VIRTUAL_STAGE_CHUNK
+        || op == zrowui_abi.TEXT_VIRTUAL_STAGE_ACTIVATE
+        || op == zrowui_abi.TEXT_VIRTUAL_STAGE_CANCEL
+    {
+        let minimum = if op == zrowui_abi.TEXT_VIRTUAL_STAGE_CHUNK {
+            zrowui_abi.TEXT_VIRTUAL_STAGE_HEADER_BYTES.to_u64()
+        } else {
+            zrowui_abi.TEXT_VIRTUAL_STAGE_REFERENCE_BYTES.to_u64()
+        }
+        if len < minimum || off + len > payload_len { fail .Malformed }
+        if rd_u32_le(payload, off) != VIRTUAL_TEXT_VERSION { fail .Version }
+        if op != zrowui_abi.TEXT_VIRTUAL_STAGE_CHUNK && len != minimum { fail .Malformed }
+        return
+    }
+    if op == zrowui_abi.TEXT_VIRTUAL_COPY_PAGE {
+        let hdr = zrowui_abi.TEXT_VIRTUAL_COPY_PAGE_HEADER_BYTES.to_u64()
+        let max_p = zrowui_abi.TEXT_VIRTUAL_COPY_PAGE_BYTES.to_u64()
+        if len < hdr || len - hdr > max_p || off + len > payload_len { fail .Malformed }
+        if rd_u32_le(payload, off) != VIRTUAL_TEXT_VERSION { fail .Version }
+        return
+    }
+    if op == zrowui_abi.TEXT_VIRTUAL_SCOPE_HOOK {
+        if len != zrowui_abi.TEXT_VIRTUAL_SCOPE_HOOK_BYTES.to_u64() || off + len > payload_len {
+            fail .Malformed
+        }
+        if rd_u32_le(payload, off) != VIRTUAL_TEXT_VERSION { fail .Version }
+        return
+    }
+    if op == zrowui_abi.TEXT_VIRTUAL_COMMAND_COMPLETE {
+        if len != zrowui_abi.TEXT_VIRTUAL_COMMAND_HEADER_BYTES.to_u64() || off + len > payload_len {
+            fail .Malformed
+        }
+        if rd_u32_le(payload, off) != VIRTUAL_TEXT_VERSION { fail .Version }
+        return
+    }
+    if op == zrowui_abi.TEXT_VIRTUAL_SCOPE_UPDATE {
+        if len < zrowui_abi.TEXT_VIRTUAL_UPDATE_HEADER_BYTES.to_u64() || off + len > payload_len {
+            fail .Malformed
+        }
+        if rd_u32_le(payload, off) != VIRTUAL_TEXT_VERSION { fail .Version }
+        return
+    }
+    fail .Malformed
+}
+
+@derive(Copy)
+struct VWireCursor {
+    at: u64
+}
+
+fn VWireCursor.num(mut c: VWireCursor, bytes: [u8]) -> u32 fails { VError } {
+    if bytes.len() - c.at < 4u64 { fail .Malformed }
+    let n = rd_u32_le(bytes, c.at)
+    c.at += 4u64
+    n
+}
+
+fn VWireCursor.wide(mut c: VWireCursor, bytes: [u8]) -> u64 fails { VError } {
+    let lo = c.num(bytes)?.to_u64()
+    let hi = c.num(bytes)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+fn VWireCursor.count(mut c: VWireCursor, bytes: [u8]) -> u32 fails { VError } {
+    let n = c.num(bytes)?
+    if n > VIRTUAL_MAX_ITEMS { fail .TooLarge }
+    if n.to_u64() > (bytes.len() - c.at) / 4u64 { fail .Malformed }
+    n
+}
+
+fn VWireCursor.read_bytes(mut c: VWireCursor, bytes: [u8]) -> Vec<u8> fails { VError } {
+    let len = c.num(bytes)?.to_u64()
+    if len > bytes.len() - c.at { fail .Malformed }
+    let slice = bytes[c.at..(c.at + len)]
+    c.at += len
+    if !is_valid_utf8(slice) { fail .Malformed }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        out.push(slice[i])
+    }
+    out
+}
+
+fn VWireCursor.read_key(mut c: VWireCursor, bytes: [u8]) -> VKey fails { VError } {
+    let tag = c.num(bytes)?
+    if tag == zrowui_abi.TEXT_VIRTUAL_KEY_STRING {
+        return .Str { bytes: c.read_bytes(bytes)? }
+    }
+    if tag == zrowui_abi.TEXT_VIRTUAL_KEY_NUMBER {
+        let bits = c.wide(bytes)?
+        let n = std.f64.from_bits(bits)
+        if !std.f64.is_finite(n) { fail .Malformed }
+        return .Num { value: n }
+    }
+    fail .Malformed
+}
+
+fn VWireCursor.read_pos(mut c: VWireCursor, bytes: [u8]) -> VPos fails { VError } {
+    let k = c.read_key(bytes)?
+    let at = c.num(bytes)?
+    VPos { key: move k, at: at }
+}
+
+fn VWireCursor.read_handle(mut c: VWireCursor, bytes: [u8]) -> zrowui_core_wire.Handle fails { VError } {
+    let index = c.num(bytes)?
+    let generation = c.num(bytes)?
+    if generation == 0u32 { fail .Malformed }
+    zrowui_core_wire.Handle { index: index, generation: generation }
+}
+
+pub enum BindingOp {
+    Row { node: zrowui_core_wire.Handle, key: VKey }
+    Text { node: zrowui_core_wire.Handle, start16: u32 }
+    DetachRow { node: zrowui_core_wire.Handle }
+    DetachText { node: zrowui_core_wire.Handle }
+}
+
+pub struct VirtualUpdate {
+    pub window: zrowui_core_wire.Handle
+    pub scope: zrowui_core_wire.Handle
+    pub publication: Option<VPublication>
+    pub bindings: Vec<BindingOp>
+}
+
+pub fn virtual_wire_decode(
+    bytes: [u8],
+    owner: zrowui_core_wire.Handle,
+    scope: zrowui_core_wire.Handle,
+) -> VirtualUpdate fails { VError } {
+    let c = VWireCursor { at: 0u64 }
+    if c.num(bytes)? != VIRTUAL_TEXT_VERSION { fail .Version }
+    let flags = c.num(bytes)?
+    if (flags & (zrowui_abi.TEXT_VIRTUAL_HAS_PUBLICATION ^ std.u32.MAX)) != 0u32 {
+        fail .Malformed
+    }
+    let base = c.wide(bytes)?
+    let revision = c.wide(bytes)?
+    let edits_n = c.num(bytes)?
+    let bindings_n = c.count(bytes)?
+    if edits_n > VIRTUAL_MAX_ITEMS { fail .TooLarge }
+    if edits_n.to_u64() > (bytes.len() - c.at) / 4u64 { fail .Malformed }
+    if flags == 0u32 && (base != 0u64 || revision != 0u64 || edits_n != 0u32) {
+        fail .Malformed
+    }
+    let edits: Vec<VEdit> = Vec.with_capacity(edits_n.to_u64())
+    for _ in 0u32..edits_n {
+        let tag = c.num(bytes)?
+        if tag == zrowui_abi.TEXT_VIRTUAL_EDIT_ROWS {
+            let index = c.num(bytes)?.to_u64()
+            let del = c.num(bytes)?.to_u64()
+            let rn = c.count(bytes)?
+            let rows: Vec<VRowInput> = Vec.with_capacity(rn.to_u64())
+            for _ in 0u32..rn {
+                let k = c.read_key(bytes)?
+                let len16 = c.num(bytes)?
+                let sep = c.read_bytes(bytes)?
+                rows.push(VRowInput { key: move k, len16: len16, separator_after: move sep })
+            }
+            edits.push(.Rows { splice: VRowSplice { index: index, delete: del, insert: move rows } })
+        } else if tag == zrowui_abi.TEXT_VIRTUAL_EDIT_TEXT {
+            let k = c.read_key(bytes)?
+            let off = c.num(bytes)?
+            let del = c.num(bytes)?
+            let ins = c.num(bytes)?
+            edits.push(.Text { splice: VTextSplice { key: move k, offset: off, delete: del, insert: ins } })
+        } else if tag == zrowui_abi.TEXT_VIRTUAL_EDIT_REMAP {
+            let from = c.read_pos(bytes)?
+            let length = c.num(bytes)?
+            let to = c.read_pos(bytes)?
+            let include = c.num(bytes)?
+            if (include & (3u32 ^ std.u32.MAX)) != 0u32 { fail .Malformed }
+            edits.push(.Remap {
+                remap: VRemap {
+                    from: move from
+                    length: length
+                    to: move to
+                    include_start: (include & 1u32) != 0u32
+                    include_end: (include & 2u32) != 0u32
+                }
+            })
+        } else {
+            fail .Malformed
+        }
+    }
+    let bindings: Vec<BindingOp> = Vec.with_capacity(bindings_n.to_u64())
+    for _ in 0u32..bindings_n {
+        let tag = c.num(bytes)?
+        let node = c.read_handle(bytes)?
+        if tag == zrowui_abi.TEXT_VIRTUAL_BIND_ROW {
+            bindings.push(.Row { node: node, key: c.read_key(bytes)? })
+        } else if tag == zrowui_abi.TEXT_VIRTUAL_BIND_TEXT {
+            bindings.push(.Text { node: node, start16: c.num(bytes)? })
+        } else if tag == zrowui_abi.TEXT_VIRTUAL_DETACH_ROW {
+            bindings.push(.DetachRow { node: node })
+        } else if tag == zrowui_abi.TEXT_VIRTUAL_DETACH_TEXT {
+            bindings.push(.DetachText { node: node })
+        } else {
+            fail .Malformed
+        }
+    }
+    if c.at != bytes.len() { fail .Malformed }
+    let pub_opt: Option<VPublication> = if flags != 0u32 {
+        .Some(VPublication { base_revision: base, revision: revision, edits: move edits })
+    } else {
+        .None
+    }
+    VirtualUpdate { window: owner, scope: scope, publication: move pub_opt, bindings: move bindings }
+}
+
+// ---- Persistent realized bindings store ----
+
+pub struct BoundRow {
+    pub handle: zrowui_core_wire.Handle
+    pub key: VKey
+    pub revision: u64
+}
+
+@derive(Copy)
+pub struct BoundText {
+    pub handle: zrowui_core_wire.Handle
+    pub start16: u32
+    pub revision: u64
+    pub row: Option<zrowui_core_wire.Handle>
+}
+
+pub struct BindingStore {
+    pub rows: Vec<BoundRow>
+    pub texts: Vec<BoundText>
+    pub ancestors: Vec<zrowui_core_wire.Handle>
+    pub resolved: Vec<VBinding>
+    pub visible: Vec<VBinding>
+    pub projection: SelectState
+    pub revision: u64
+}
+
+pub fn BindingStore.new() -> BindingStore {
+    BindingStore {
+        rows: []
+        texts: []
+        ancestors: []
+        resolved: []
+        visible: []
+        projection: SelectState.new()
+        revision: 0u64
+    }
+}
+
+pub fn BindingStore.is_empty(s: BindingStore) -> bool {
+    s.rows.len() == 0u64 && s.texts.len() == 0u64
+}
+
+fn find_row_idx(rows: [BoundRow], h: zrowui_core_wire.Handle) -> Option<u64> {
+    for i in 0u64..rows.len() {
+        if handle_eq(rows[i].handle, h) { return .Some(i) }
+    }
+    .None
+}
+
+fn find_text_idx(texts: [BoundText], h: zrowui_core_wire.Handle) -> Option<u64> {
+    for i in 0u64..texts.len() {
+        if handle_eq(texts[i].handle, h) { return .Some(i) }
+    }
+    .None
+}
+
+fn has_handle(list: [zrowui_core_wire.Handle], h: zrowui_core_wire.Handle) -> bool {
+    for i in 0u64..list.len() {
+        if handle_eq(list[i], h) { return true }
+    }
+    false
+}
+
+fn push_unique_handle(mut list: Vec<zrowui_core_wire.Handle>, h: zrowui_core_wire.Handle) {
+    if !has_handle(list.view_of(), h) {
+        list.push(h)
+    }
+}
+
+fn excluded_node(tree: TreeSnapshot, i: u32) -> bool {
+    let st = tree.nodes[i.to_u64()].style
+    st.hidden || select_mode_of(tree, i) == .None || st.has_field
+}
+
+fn control_node(tree: TreeSnapshot, i: u32) -> bool {
+    let st = tree.nodes[i.to_u64()].style
+    st.focusable || st.gesture
+}
+
+pub fn BindingStore.clone_live(s: BindingStore, tree: TreeSnapshot) -> BindingStore {
+    let out = BindingStore.new()
+    out.revision = s.revision
+    for i in 0u64..s.rows.len() {
+        let r = s.rows[i]
+        if tree.live(r.handle) {
+            out.rows.push(BoundRow { handle: r.handle, key: r.key.clone_key(), revision: r.revision })
+        }
+    }
+    for i in 0u64..s.texts.len() {
+        let t = s.texts[i]
+        if tree.live(t.handle) {
+            if t.row is .Some(rh) && !tree.live(rh) { continue }
+            out.texts.push(t)
+        }
+    }
+    out
+}
+
+pub fn BindingStore.nearest_row(s: BindingStore, tree: TreeSnapshot, leaf: zrowui_core_wire.Handle) -> Option<zrowui_core_wire.Handle> {
+    let i = leaf.index
+    let depth: u32 = 0u32
+    while i != NODE_NONE && depth <= MAX_TREE_DEPTH && i.to_u64() < tree.nodes.len() {
+        let n = tree.nodes[i.to_u64()]
+        let h = zrowui_core_wire.Handle { index: i, generation: n.generation }
+        if find_row_idx(s.rows.view_of(), h).is_some() { return .Some(h) }
+        i = n.parent
+        depth += 1u32
+    }
+    .None
+}
+
+pub fn BindingStore.apply(mut s: BindingStore, tree: TreeSnapshot, ops: [BindingOp], revision: u64) fails { VError } {
+    for oi in 0u64..ops.len() {
+        match ops[oi] {
+            .Row { node, key } => {
+                if !tree.live(node) { fail .InvalidBinding }
+                if !key.valid() { fail .InvalidKey }
+                if find_row_idx(s.rows.view_of(), node) is .Some(idx) {
+                    s.rows[idx] = BoundRow { handle: node, key: key.clone_key(), revision: revision }
+                } else {
+                    s.rows.push(BoundRow { handle: node, key: key.clone_key(), revision: revision })
+                }
+            }
+            .Text { node, start16 } => {
+                if !tree.live(node) { fail .InvalidBinding }
+                if find_text_idx(s.texts.view_of(), node) is .Some(idx) {
+                    let old_row = s.texts[idx].row
+                    s.texts[idx] = BoundText { handle: node, start16: start16, revision: revision, row: old_row }
+                } else {
+                    s.texts.push(BoundText { handle: node, start16: start16, revision: revision, row: .None })
+                }
+            }
+            .DetachRow { node } => {
+                if !tree.known(node) { fail .InvalidBinding }
+                let keep_texts: Vec<BoundText> = []
+                for i in 0u64..s.texts.len() {
+                    let t = s.texts[i]
+                    let row: Option<zrowui_core_wire.Handle> = match t.row {
+                        .Some(rh) => .Some(rh)
+                        .None => s.nearest_row(tree, t.handle)
+                    }
+                    if row is .Some(rh) && handle_eq(rh, node) { continue }
+                    keep_texts.push(t)
+                }
+                s.texts = move keep_texts
+                let keep_rows: Vec<BoundRow> = []
+                for i in 0u64..s.rows.len() {
+                    if handle_eq(s.rows[i].handle, node) { continue }
+                    keep_rows.push(s.rows[i].clone())
+                }
+                s.rows = move keep_rows
+            }
+            .DetachText { node } => {
+                if !tree.known(node) { fail .InvalidBinding }
+                let keep_texts: Vec<BoundText> = []
+                for i in 0u64..s.texts.len() {
+                    if handle_eq(s.texts[i].handle, node) { continue }
+                    keep_texts.push(s.texts[i])
+                }
+                s.texts = move keep_texts
+            }
+        }
+    }
+    s.revision = revision
+}
+
+pub fn BindingStore.add_roots(s: BindingStore, mut roots: Vec<zrowui_core_wire.Handle>) fails { VError } {
+    for i in 0u64..s.rows.len() {
+        let h = s.rows[i].handle
+        if has_handle(roots.view_of(), h) { fail .DuplicateBinding }
+        roots.push(h)
+    }
+}
+
+pub fn BindingStore.add_resolved_leaves(s: BindingStore, mut out: Vec<zrowui_core_wire.Handle>) fails { VError } {
+    for i in 0u64..s.resolved.len() {
+        let b = s.resolved[i]
+        let h = zrowui_core_wire.Handle { index: b.node, generation: b.generation }
+        if has_handle(out.view_of(), h) { fail .DuplicateBinding }
+        out.push(h)
+    }
+}
+
+fn BindingStore.under_bound_row(s: BindingStore, tree: TreeSnapshot, start: u32, include_start: bool) -> bool {
+    let i = if include_start {
+        start
+    } else if start.to_u64() < tree.nodes.len() {
+        tree.nodes[start.to_u64()].parent
+    } else {
+        NODE_NONE
+    }
+    let depth: u32 = 0u32
+    while i != NODE_NONE && depth <= MAX_TREE_DEPTH && i.to_u64() < tree.nodes.len() {
+        let n = tree.nodes[i.to_u64()]
+        if n.kind == NODE_KIND_WINDOW { return false }
+        if find_row_idx(s.rows.view_of(), zrowui_core_wire.Handle { index: i, generation: n.generation }).is_some() {
+            return true
+        }
+        i = n.parent
+        depth += 1u32
+    }
+    false
+}
+
+/// Undo operation summary checked by `BindingStore.touches_undo`.
+@derive(Copy, Eq, Show)
+pub enum TreeUndoKind {
+    Move
+    Release
+    HierarchyProp
+    ControlProp
+    TextSplice
+    Other
+}
+
+@derive(Copy, Eq, Show)
+pub struct TreeUndoItem {
+    pub kind: TreeUndoKind
+    pub node: u32
+    pub prev_parent: u32
+}
+
+pub fn BindingStore.touches_undo(s: BindingStore, tree: TreeSnapshot, undo: [TreeUndoItem]) -> bool {
+    if s.is_empty() { return false }
+    for ui in 0u64..undo.len() {
+        let u = undo[ui]
+        if u.node.to_u64() >= tree.nodes.len() { return true }
+        let h = zrowui_core_wire.Handle { index: u.node, generation: tree.nodes[u.node.to_u64()].generation }
+        match u.kind {
+            .Move => {
+                let p = tree.nodes[u.node.to_u64()].parent
+                if has_handle(s.ancestors.view_of(), h)
+                    || s.under_bound_row(tree, p, true)
+                    || (u.prev_parent != NODE_NONE && s.under_bound_row(tree, u.prev_parent, true))
+                {
+                    return true
+                }
+            }
+            .Release => {
+                if has_handle(s.ancestors.view_of(), h) || s.under_bound_row(tree, u.node, true) {
+                    return true
+                }
+            }
+            .HierarchyProp => {
+                if has_handle(s.ancestors.view_of(), h) || s.under_bound_row(tree, u.node, true) {
+                    return true
+                }
+            }
+            .ControlProp => {
+                if s.under_bound_row(tree, u.node, false) { return true }
+            }
+            .TextSplice => {
+                if has_handle(s.ancestors.view_of(), h) || s.under_bound_row(tree, u.node, true) {
+                    return true
+                }
+            }
+            .Other => {}
+        }
+    }
+    false
+}
+
+fn check_attached(
+    tree: TreeSnapshot,
+    root: zrowui_core_wire.Handle,
+    owner: zrowui_core_wire.Handle,
+    mut ancestors: Vec<zrowui_core_wire.Handle>,
+    work_in: u64,
+) -> (bool, u64) fails { VError } {
+    let work = work_in
+    let i = root.index
+    let visible = true
+    let depth: u32 = 0u32
+    while i != NODE_NONE && depth <= MAX_TREE_DEPTH && i.to_u64() < tree.nodes.len() {
+        work += 1u64
+        let n = tree.nodes[i.to_u64()]
+        let h = zrowui_core_wire.Handle { index: i, generation: n.generation }
+        if n.kind == NODE_KIND_WINDOW {
+            if !handle_eq(h, owner) { fail .InvalidBinding }
+            push_unique_handle(mut ancestors, h)
+            return (visible && n.state == .Live, work)
+        }
+        push_unique_handle(mut ancestors, h)
+        if excluded_node(tree, i) {
+            visible = false
+        }
+        i = n.parent
+        depth += 1u32
+    }
+    (false, work)
+}
+
+fn collect_row_leaves(
+    tree: TreeSnapshot,
+    root: zrowui_core_wire.Handle,
+    i: u32,
+    roots: [zrowui_core_wire.Handle],
+    mut out: Vec<zrowui_core_wire.Handle>,
+    work: u64,
+    depth: u32,
+) -> u64 fails { VError } {
+    if depth > MAX_TREE_DEPTH { fail .InvalidBinding }
+    if i == NODE_NONE || i.to_u64() >= tree.nodes.len() { return work }
+    let w = work + 1u64
+    let n = tree.nodes[i.to_u64()]
+    let h = zrowui_core_wire.Handle { index: i, generation: n.generation }
+    if n.state != .Live || n.kind == NODE_KIND_WINDOW || select_mode_of(tree, i) == .None || n.style.has_field {
+        return w
+    }
+    if i != root.index && (control_node(tree, i) || has_handle(roots, h) || select_mode_of(tree, i) == .Text) {
+        return w
+    }
+    if n.kind == NODE_KIND_TEXT || n.text.len() != 0u64 {
+        out.push(h)
+    }
+    let child = n.first
+    while child != NODE_NONE && child.to_u64() < tree.nodes.len() {
+        w = collect_row_leaves(tree, root, child, roots, mut out, w, depth + 1u32)?
+        child = tree.nodes[child.to_u64()].next
+    }
+    w
+}
+
+pub fn BindingStore.validate(
+    mut s: BindingStore,
+    tree: TreeSnapshot,
+    owner: zrowui_core_wire.Handle,
+    mut cat: VirtualCatalog,
+    roots: [zrowui_core_wire.Handle],
+) -> u64 fails { VError } {
+    let work: u64 = 0u64
+    s.ancestors.clear()
+    s.resolved.clear()
+    s.visible.clear()
+    s.projection.parts.clear()
+    s.projection.by_node.clear()
+    s.revision = cat.revision
+    let visited: Vec<zrowui_core_wire.Handle> = []
+    let vis_handles: Vec<zrowui_core_wire.Handle> = []
+    let idx_before = cat.index.work
+    let part_before = cat.binding_work
+
+    for ri in 0u64..s.rows.len() {
+        work += 1u64
+        let rh = s.rows[ri].handle
+        let rid = cat.index.get_id(s.rows[ri].key)
+        if rid == VNODE_NONE { fail .UnknownKey }
+        let row_len = cat.index.nodes[rid.to_u64()].len
+        let (_, w1) = check_attached(tree, rh, owner, mut s.ancestors, work)?
+        work = w1
+        let found: Vec<zrowui_core_wire.Handle> = []
+        work = collect_row_leaves(tree, rh, rh.index, roots, mut found, work, 0u32)?
+        let lens: Vec<u32> = Vec.with_capacity(found.len())
+        let real: u64 = 0u64
+        for fi in 0u64..found.len() {
+            let bytes = tree.nodes[found[fi].index.to_u64()].text.view_of()
+            work += 1u64 + bytes.len()
+            let l = utf16_len(bytes)
+            lens.push(l)
+            if l != 0u32 { real += 1u64 }
+        }
+        for fi in 0u64..found.len() {
+            let h = found[fi]
+            let len = lens[fi]
+            let exp_idx = find_text_idx(s.texts.view_of(), h)
+            if exp_idx.is_none() && len == 0u32 { continue }
+            let start: u32 = match exp_idx {
+                .Some(ti) => {
+                    s.texts[ti].row = .Some(rh)
+                    s.texts[ti].start16
+                }
+                .None => {
+                    if real != 1u64 { fail .AmbiguousBinding }
+                    if len != row_len { fail .InvalidBounds }
+                    0u32
+                }
+            }
+            let b = VBinding {
+                key: s.rows[ri].key.clone_key()
+                node: h.index
+                generation: h.generation
+                start: start
+                len: len
+            }
+            s.resolved.push(b.clone_b())
+            push_unique_handle(mut visited, h)
+            let (is_vis, w2) = check_attached(tree, h, owner, mut s.ancestors, work)?
+            work = w2
+            if is_vis {
+                push_unique_handle(mut vis_handles, h)
+                s.visible.push(b)
+            }
+        }
+    }
+
+    for ti in 0u64..s.texts.len() {
+        work += 1u64
+        if !has_handle(visited.view_of(), s.texts[ti].handle) {
+            fail .InvalidBinding
+        }
+    }
+
+    cat.parts(s.resolved.view_of(), mut s.projection.parts)?
+    let kept: Vec<SelectPart> = []
+    for i in 0u64..s.projection.parts.len() {
+        let p = s.projection.parts[i]
+        if has_handle(vis_handles.view_of(), zrowui_core_wire.Handle { index: p.node, generation: p.generation }) {
+            kept.push(p)
+        }
+    }
+    s.projection.parts = move kept
+    for i in 0u64..s.projection.parts.len() {
+        s.projection.by_node.push(s.projection.parts[i])
+    }
+    s.projection.by_node.sort_by(cmp_select_part)
+    work += (cat.index.work - idx_before) + (cat.binding_work - part_before)
+    work
+}
