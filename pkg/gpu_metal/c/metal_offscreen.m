@@ -893,6 +893,35 @@ static NSArray<NSNumber *> *copy_change_keys(NSArray<ZrChange *> *changes) {
     return keys;
 }
 
+static const uint32_t ZR_EXT_FLAG = 0x80000000u;
+static const uint32_t ZR_WORLD_FLAG = 0x40000000u;
+static const uint32_t ZR_ROW_MASK = ~(0x80000000u | 0x40000000u);
+
+typedef struct {
+    float rect[4];
+    float radii[4];
+    float color[4];
+    float kind;
+    float extra;
+    uint32_t border;
+    uint32_t clip;
+} zr_mtl_inst;
+_Static_assert(sizeof(zr_mtl_inst) == 64, "zr_mtl_inst must be 64 bytes");
+
+static inline bool can_coalesce_proj(const zr_mtl_inst *insts, uint32_t count, const zr_mtl_batch *x) {
+    if (x->image != 0 || x->count == 0 || x->w == 0 || x->h == 0) return false;
+    if (x->first >= count || x->count > count - x->first) return false;
+    const zr_mtl_inst *base = &insts[x->first];
+    if ((base->clip & ZR_WORLD_FLAG) == 0) return false;
+    const uint32_t row1 = base->clip & ZR_ROW_MASK;
+    if (row1 == 0 || row1 >= count) return false;
+    const zr_mtl_inst *desc = &insts[row1 - 1];
+    const zr_mtl_inst *cov = &insts[row1];
+    if (desc->radii[2] != 0.0f || desc->radii[3] != 0.0f || desc->color[0] != 1.0f) return false;
+    if (cov->extra != 0.0f || cov->border != 0 || cov->rect[2] != 0.0f || cov->rect[3] != 0.0f) return false;
+    return true;
+}
+
 #include "metal_fx6a.inc"
 
 void zr_mtl_fx6a_stats_get(zr_mtl *ctx, zr_mtl_fx6a_stats *out) {
@@ -933,35 +962,6 @@ void zr_mtl_surface_fx6a_stats_get(zr_mtl_surface *surface, zr_mtl_surface_fx6a_
     }
     out->bytes += out->canvas;
     os_unfair_lock_unlock(&s->c->fx6a_lock);
-}
-
-static const uint32_t ZR_EXT_FLAG = 0x80000000u;
-static const uint32_t ZR_WORLD_FLAG = 0x40000000u;
-static const uint32_t ZR_ROW_MASK = ~(0x80000000u | 0x40000000u);
-
-typedef struct {
-    float rect[4];
-    float radii[4];
-    float color[4];
-    float kind;
-    float extra;
-    uint32_t border;
-    uint32_t clip;
-} zr_mtl_inst;
-_Static_assert(sizeof(zr_mtl_inst) == 64, "zr_mtl_inst must be 64 bytes");
-
-static inline bool can_coalesce_proj(const zr_mtl_inst *insts, uint32_t count, const zr_mtl_batch *x) {
-    if (x->image != 0 || x->count == 0 || x->w == 0 || x->h == 0) return false;
-    if (x->first >= count || x->count > count - x->first) return false;
-    const zr_mtl_inst *base = &insts[x->first];
-    if ((base->clip & ZR_WORLD_FLAG) == 0) return false;
-    const uint32_t row1 = base->clip & ZR_ROW_MASK;
-    if (row1 == 0 || row1 >= count) return false;
-    const zr_mtl_inst *desc = &insts[row1 - 1];
-    const zr_mtl_inst *cov = &insts[row1];
-    if (desc->radii[2] != 0.0f || desc->radii[3] != 0.0f || desc->color[0] != 1.0f) return false;
-    if (cov->extra != 0.0f || cov->border != 0 || cov->rect[2] != 0.0f || cov->rect[3] != 0.0f) return false;
-    return true;
 }
 
 static int cmp_double(const void *a, const void *b) {

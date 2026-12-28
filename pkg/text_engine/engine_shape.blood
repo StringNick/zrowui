@@ -30,10 +30,14 @@ pub fn PortableEngine.decode_text(mut e: PortableEngine, s: str) fails { EngineE
     for bi in 0u64..bytes.len() {
         if (bytes[bi] & 0xC0u8) != 0x80u8 { n_cp += 1u64 }
     }
-    e.cps = Vec.with_capacity(n_cp)
-    e.cp_u8 = Vec.with_capacity(n_cp + 1u64)
-    e.cp_u16 = Vec.with_capacity(n_cp + 1u64)
-    e.gstart = Vec.with_capacity(n_cp + 1u64)
+    e.cps.clear()
+    e.cps.reserve(n_cp)
+    e.cp_u8.clear()
+    e.cp_u8.reserve(n_cp + 1u64)
+    e.cp_u16.clear()
+    e.cp_u16.reserve(n_cp + 1u64)
+    e.gstart.clear()
+    e.gstart.reserve(n_cp + 1u64)
     let gs = GraphemeStream.new()
     let units: u32 = 0
     let i: u64 = 0
@@ -650,9 +654,12 @@ pub fn PortableEngine.shape_range(
 
 pub fn PortableEngine.shape_runs(mut e: PortableEngine) needs { HbC } fails { EngineError } {
     let n = e.cps.len()
-    e.sg = Vec.with_capacity(n)
+    e.sg.clear()
+    e.sg.reserve(n)
     e.cp_adv.clear()
-    e.cp_unsafe = Vec.with_capacity(n)
+    e.cp_adv.reserve(n)
+    e.cp_unsafe.clear()
+    e.cp_unsafe.reserve(n)
     for _i in 0u64..n {
         e.cp_adv.push(0.0)
         e.cp_unsafe.push(1u8)
@@ -699,6 +706,207 @@ pub fn PortableEngine.shape_runs(mut e: PortableEngine) needs { HbC } fails { En
     e.runs_monotone = mono
 }
 
+/// True when `cp` is an ASCII letter `[A-Za-z]`.
+@inline
+fn is_ascii_alpha(cp: u32) -> bool {
+    (cp >= 0x41u32 && cp <= 0x5Au32) || (cp >= 0x61u32 && cp <= 0x7Au32)
+}
+
+/// Incremental suffix-append fast path for streaming/appended printable ASCII text.
+/// Reuses all prefix decoding, BiDi, face resolution, itemization, HarfBuzz shaping, UAX#14 breaks,
+/// and greedy `LineEnds` up to the last HarfBuzz-safe ASCII space boundary (`cp_unsafe[cut] == 0`),
+/// re-shaping only the tiny `[cut..new_n)` tail. Returns `false` whenever any precondition is unmet
+/// so callers fall back cleanly to full `analyze`.
+fn PortableEngine.try_append_ascii(
+    mut e: PortableEngine,
+    s: str,
+    key: [u8],
+    opts: ShapeOpts,
+) -> bool needs { HbC } fails { EngineError } {
+    if !e.an_valid || e.rich || !e.all_ltr || !e.runs_monotone || e.para.direction == .Rtl { return false }
+    if e.styles.len() != 1u64 || e.styles[0].inline_width >= 0.0f32 { return false }
+    if !e.tabs.is_empty() || !e.cp_lead.is_empty() || !e.cp_room.is_empty() { return false }
+    if e.para_rtl.len() != e.cps.len() + 1u64 || e.runs.is_empty() { return false }
+    if !bytes_eq(e.an_key.view_of(), key) { return false }
+    let plen = e.an_text.len()
+    let slen = s.len()
+    if plen < 4u64 || slen <= plen || slen - plen > 256u64 { return false }
+    if !str_strict_prefix(s, e.an_text) { return false }
+
+    // Every appended byte must be printable ASCII `0x20..=0x7E` (no BiDi, tabs, newlines, combining marks, or non-ASCII).
+    let sb = std.bytes.of_str(s)
+    for bi in plen..slen {
+        let b = sb[bi]
+        if b < 0x20u8 || b > 0x7Eu8 { return false }
+    }
+
+    let last_ri = e.runs.len() - 1u64
+    let lr = e.runs[last_ri]
+    let prev_n = e.cps.len()
+    if lr.level != 0u8 || lr.style != 0u16 || lr.face != 0u8 || lr.end.to_u64() != prev_n { return false }
+    let latn_scr = HbC.script_from_iso15924_tag(hb_tag4([0x4C, 0x61, 0x74, 0x6E]))
+    if lr.script != latn_scr { return false }
+
+    // Find the last HarfBuzz-safe ASCII space preceded by an ASCII letter (exact UAX#14 + HarfBuzz cut boundary).
+    let min_c = std.num.max(lr.start.to_u64() + 1u64, if prev_n > 128u64 { prev_n - 128u64 } else { 1u64 })
+    let cut: u64 = 0u64
+    let scan = prev_n
+    while scan > min_c {
+        scan -= 1u64
+        let cp = e.cps[scan]
+        if cp < 0x20u32 || cp > 0x7Eu32 { return false }
+        if cp == 0x20u32 && e.cp_unsafe[scan] == 0u8 && is_ascii_alpha(e.cps[scan - 1u64]) {
+            cut = scan
+            break
+        }
+    }
+    if cut == 0u64 { return false }
+
+    // Verify primary face 0 covers every appended codepoint; fall back cleanly if font fallback is needed.
+    let face0_id = e.styles[0].faces[0]
+    e.ensure_face(face0_id)?
+    let .Some(f0) = e.faces.remove(face0_id) else { return false }
+    let all_cov = true
+    for bi in plen..slen {
+        if f0.glyph(sb[bi].to_u32()).is_none() {
+            all_cov = false
+            break
+        }
+    }
+    e.faces.insert(face0_id, move f0)
+    if !all_cov { return false }
+
+    // Locate glyph boundary for `cut` inside the monotone LTR last run.
+    let g_cut = lr.g1.to_u64()
+    let g0_u = lr.g0.to_u64()
+    let cut_u32 = cut.to_u32()
+    while g_cut > g0_u && e.sg[g_cut - 1u64].cluster >= cut_u32 {
+        g_cut -= 1u64
+    }
+
+    // Extend decoded codepoint arrays in place.
+    let added = slen - plen
+    let new_n = prev_n + added
+    let units = e.cp_u16[prev_n]
+    let _ = e.cp_u8.pop() catch { NotFound => 0u32 }
+    let _ = e.cp_u16.pop() catch { NotFound => 0u32 }
+    let _ = e.gstart.pop() catch { NotFound => true }
+    e.cps.reserve(added)
+    e.cp_u8.reserve(added + 1u64)
+    e.cp_u16.reserve(added + 1u64)
+    e.gstart.reserve(added + 1u64)
+    e.levels.reserve(added)
+    e.para_rtl.reserve(added)
+    e.cp_adv.reserve(added)
+    e.cp_unsafe.reserve(added)
+    e.lb.reserve(added)
+    e.cp_x.reserve(added)
+    for bi in plen..slen {
+        e.cps.push(sb[bi].to_u32())
+        e.cp_u8.push(bi.to_u32())
+        e.cp_u16.push(units)
+        units += 1u32
+        e.gstart.push(true)
+        e.levels.push(0u8)
+        e.para_rtl.push(false)
+        e.cp_adv.push(0.0f32)
+        e.cp_unsafe.push(1u8)
+        e.lb.push(.None)
+        e.cp_x.push(0.0f32)
+    }
+    e.cp_u8.push(slen.to_u32())
+    e.cp_u16.push(units)
+    e.gstart.push(true)
+
+    // Recompute UAX#14 breaks only over the tail window `[cut - 1 .. new_n)` (starts at ASCII letter `Al`).
+    let win_start = cut - 1u64
+    let win_len = new_n - win_start
+    let tail_lb: Vec<Break> = Vec.with_capacity(win_len + 1u64)
+    for _i in 0u64..(win_len + 1u64) { tail_lb.push(.None) }
+    uax14_breaks(e.cps.view_of()[win_start..new_n], mut tail_lb.items.slice_mut(0u64, win_len + 1u64))
+    uax14_tailor(
+        e.cps.view_of()[win_start..new_n],
+        e.gstart.view_of()[win_start..new_n],
+        mut tail_lb.items.slice_mut(0u64, win_len + 1u64),
+        opts.paragraph.word_break,
+        opts.paragraph.break_spaces,
+    )
+    for k in 2u64..(win_len + 1u64) {
+        e.lb[win_start + k] = tail_lb[k]
+    }
+
+    // Truncate shaped glyphs at `g_cut`, reset tail advances/unsafe flags, and shape only `[cut .. new_n)`.
+    while e.sg.len() > g_cut {
+        let _ = e.sg.pop() catch { NotFound => break }
+    }
+    for ci in cut..new_n {
+        e.cp_adv[ci] = 0.0f32
+        e.cp_unsafe[ci] = 1u8
+    }
+    e.cp_unsafe[cut] = 0u8
+    let lr_new = ItemRun { end: new_n.to_u32(), ..lr }
+    let tmp = std.mem.take(mut e.line_sg)
+    tmp.clear()
+    let _ = try { e.shape_range(lr_new, cut_u32, new_n.to_u32(), mut tmp)?; true } catch { err => { e.line_sg = move tmp; e.an_valid = false; fail err } }
+    let prev_c: u32 = if g_cut > g0_u { e.sg[g_cut - 1u64].cluster } else { 0u32 }
+    let have_c = g_cut > g0_u
+    for k in 0u64..tmp.len() {
+        let g = tmp[k]
+        e.sg.push(g)
+        e.cp_adv[g.cluster.to_u64()] += g.adv
+        if have_c && g.cluster < prev_c { e.runs_monotone = false }
+        prev_c = g.cluster
+        have_c = true
+    }
+    let rk = tmp.len()
+    while rk > 0u64 {
+        rk -= 1u64
+        let g = tmp[rk]
+        if g.cluster != cut_u32 && g.cluster.to_u64() < new_n {
+            e.cp_unsafe[g.cluster.to_u64()] = if g.unsafe_to_break { 1u8 } else { 0u8 }
+        }
+    }
+    e.line_sg = move tmp
+    e.runs[last_ri] = ItemRun { g1: e.sg.len().to_u32(), ..lr_new }
+
+    // Update cumulative x advances from `cut` onwards and incrementally update greedy `LineEnds`.
+    let mono_x = true
+    for i in cut..new_n {
+        let next_x = e.cp_x[i] + e.cp_adv[i]
+        if !(next_x >= e.cp_x[i]) { mono_x = false }
+        e.cp_x[i + 1u64] = next_x
+    }
+    e.para = opts.paragraph
+    if mono_x && !e.para.break_spaces {
+        if std.mem.replace(mut e.an_ends, .None) is .Some(ends) {
+            while !ends.at.is_empty() && ends.at[ends.at.len() - 1u64] > cut_u32 {
+                let _ = ends.at.pop() catch { NotFound => 0u32 }
+                let _ = ends.ink.pop() catch { NotFound => 0u32 }
+            }
+            while !ends.must.is_empty() && ends.must[ends.must.len() - 1u64] > cut_u32 {
+                let _ = ends.must.pop() catch { NotFound => 0u32 }
+            }
+            for i in (cut + 1u64)..(new_n + 1u64) {
+                let p = i.to_u32()
+                if e.lb[i] == .Mandatory {
+                    ends.must.push(p)
+                } else if i < new_n && e.lb[i] == .Allowed && !te_after_icon(e, p) {
+                    ends.at.push(p)
+                    ends.ink.push(ink_end(e.cps.view_of(), p))
+                }
+            }
+            e.an_ends = .Some(move ends)
+        } else {
+            e.an_ends = LineEnds.of_greedy(e)
+        }
+    } else {
+        e.an_ends = LineEnds.of_greedy(e)
+    }
+    e.an_text = s.clone()
+    e.an_valid = true
+    true
+}
+
 pub fn PortableEngine.analyze(mut e: PortableEngine, s: str, font: Font, opts: ShapeOpts) needs { HbC } fails { EngineError } {
     e.sync_provider()
     let key = std.mem.take(mut e.key_scratch)
@@ -711,9 +919,19 @@ pub fn PortableEngine.analyze(mut e: PortableEngine, s: str, font: Font, opts: S
         return
     }
     e.result_valid = false
+    if e.an_valid && e.try_append_ascii(s, key.view_of(), opts)? {
+        e.key_scratch = move key
+        return
+    }
     if e.take_up(s, key.view_of()) {
         e.key_scratch = move key
         return
+    }
+    if e.take_up_prefix(s, key.view_of()) {
+        if e.try_append_ascii(s, key.view_of(), opts)? {
+            e.key_scratch = move key
+            return
+        }
     }
     e.an_valid = false
     std.mem.swap(mut e.an_key, mut key)
@@ -724,7 +942,8 @@ pub fn PortableEngine.analyze(mut e: PortableEngine, s: str, font: Font, opts: S
     e.resolve_styles(font, opts)?
     e.directions(s, opts.paragraph.direction)
     let n = e.cps.len()
-    e.lb = Vec.with_capacity(n + 1u64)
+    e.lb.clear()
+    e.lb.reserve(n + 1u64)
     for _i in 0u64..(n + 1) { e.lb.push(.None) }
     uax14_breaks(e.cps.view_of(), mut e.lb.items.slice_mut(0, n + 1))
     if std.mem.replace(mut e.thai, .None) is .Some(th) {
@@ -744,7 +963,8 @@ pub fn PortableEngine.analyze(mut e: PortableEngine, s: str, font: Font, opts: S
     e.choose_faces()?
     e.itemize()
     e.shape_runs()?
-    e.cp_x = Vec.with_capacity(n + 1u64)
+    e.cp_x.clear()
+    e.cp_x.reserve(n + 1u64)
     e.cp_x.push(0.0)
     for i in 0u64..n {
         let prev = e.cp_x[i]

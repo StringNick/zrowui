@@ -9,6 +9,26 @@ pub const COVERAGE_RECT_LIMIT: u64 = 8192u64
 pub const COVERAGE_AREA_FACTOR: u64 = 64u64
 pub const NONE_U32: u32 = 0xFFFFFFFFu32
 const JOIN_AREA: f32 = 128.0f32 * 128.0f32
+const JOIN_SIMPLE_AREA: f32 = 512.0f32 * 512.0f32
+const HEAVY_CLASS_MASK: u32 = zrowui_vulkan_gen.CLASS_SHADOW
+    | zrowui_vulkan_gen.CLASS_IMAGE
+    | zrowui_vulkan_gen.CLASS_CLIP
+    | zrowui_vulkan_gen.CLASS_CONT
+
+@inline
+fn join_area_limit(cls: u32) -> f32 {
+    if cls != 0u32 && (cls & HEAVY_CLASS_MASK) == 0u32 { JOIN_SIMPLE_AREA } else { JOIN_AREA }
+}
+
+@inline
+fn can_append_batch(open_cls: u32, cls: u32, inst_area: f32) -> bool {
+    if open_cls == cls { return true }
+    open_cls != 0u32
+        && cls != 0u32
+        && (open_cls & cls) == cls
+        && ((open_cls ^ cls) & zrowui_vulkan_gen.CLASS_OPAQUE) == 0u32
+        && inst_area <= join_area_limit(open_cls)
+}
 
 @derive(Copy)
 pub enum BatchError {
@@ -971,13 +991,16 @@ pub fn batch_join_last(mut out: BatchFrame, mut run: BatchRun) {
         return
     }
     let bt = out.batches[n - 1u64]
-    let fits = run.area <= JOIN_AREA
+    let bt_lim = join_area_limit(bt.class)
+    let fits = run.area <= bt_lim
     if n > 1u64 && (n - 2u64) >= run.fence && run.join_small && fits {
         let last = out.batches[n - 2u64]
+        let combined = last.class | bt.class
         if last.x == bt.x && last.y == bt.y && last.w == bt.w && last.h == bt.h
             && ((last.class ^ bt.class) & zrowui_vulkan_gen.CLASS_OPAQUE) == 0u32
-            && last.image == 0u32 && bt.image == 0u32 {
-            out.batches[n - 2u64].class = last.class | bt.class
+            && last.image == 0u32 && bt.image == 0u32
+            && run.area <= join_area_limit(combined) {
+            out.batches[n - 2u64].class = combined
             out.batches[n - 2u64].count = bt.first + bt.count - last.first
             let _ = out.batches.pop() catch { NotFound { .. } => return }
             if out.record_patch {
@@ -1000,18 +1023,37 @@ pub fn batch_emit(mut out: BatchFrame, mut run: BatchRun, sc: Scissor, cls: u32,
     if sc.empty() {
         return
     }
+    let inst_area = quad_area(insts[0])
     if run.has_open {
         let b = run.open
-        if out.batches[b].class == cls && same_image_ref(out.images.view_of(), out.batches[b].image, pic.img_ref) {
-            out.batches[b].levels = std.num.max(out.batches[b].levels, pic.levels)
-            out.batches[b].count += insts.len().to_u32()
-            if run.area <= JOIN_AREA {
-                run.area += quad_area(insts[0])
+        let bt = out.batches[b]
+        let same_sc = bt.x == sc.x0.to_u32() && bt.y == sc.y0.to_u32()
+            && bt.w == (sc.x1 - sc.x0).to_u32() && bt.h == (sc.y1 - sc.y0).to_u32()
+        if same_sc && same_image_ref(out.images.view_of(), bt.image, pic.img_ref) {
+            let merged_cls = bt.class | cls
+            let direct_ok = bt.class == cls || (bt.image == 0u32 && can_append_batch(bt.class, cls, inst_area))
+            let upgrade_ok = !direct_ok
+                && bt.image == 0u32 && pic.img_ref == 0u32
+                && bt.class != 0u32 && cls != 0u32
+                && !(out.unplanned_effects && !out.effects.is_empty())
+                && ((bt.class ^ cls) & zrowui_vulkan_gen.CLASS_OPAQUE) == 0u32
+                && run.area <= join_area_limit(merged_cls)
+                && inst_area <= join_area_limit(merged_cls)
+            if direct_ok || upgrade_ok {
+                if upgrade_ok {
+                    out.batches[b].class = merged_cls
+                }
+                out.batches[b].levels = std.num.max(bt.levels, pic.levels)
+                out.batches[b].count += insts.len().to_u32()
+                let lim = join_area_limit(out.batches[b].class)
+                if run.area <= lim {
+                    run.area += inst_area
+                }
+                for i in 0u64..insts.len() {
+                    out.instances.push(insts[i])
+                }
+                return
             }
-            for i in 0u64..insts.len() {
-                out.instances.push(insts[i])
-            }
-            return
         }
     }
     if run.has_open || !out.batches.is_empty() {
@@ -1031,7 +1073,7 @@ pub fn batch_emit(mut out: BatchFrame, mut run: BatchRun, sc: Scissor, cls: u32,
     })
     run.has_open = true
     run.open = out.batches.len() - 1u64
-    run.area = quad_area(insts[0])
+    run.area = inst_area
     for i in 0u64..insts.len() {
         out.instances.push(insts[i])
     }
@@ -1097,6 +1139,15 @@ fn abs_f64_b(v: f64) -> f64 { if v < 0.0f64 { -v } else { v } }
 pub fn projected_fringe(inst: zrowui_vulkan_gen.Instance, world: zrowui_core_anim.Mat) -> f32 fails { BatchError } {
     if !needs_fringe(inst, world) {
         return if inst.kind == zrowui_vulkan_gen.KIND_SHADOW.to_f32() { 3.0f32 * inst.extra + 1.0f32 } else { 0.0f32 }
+    }
+    if world.v[1] == 0.0f64 && world.v[3] == 0.0f64 && world.v[6] == 0.0f64 && world.v[7] == 0.0f64 && world.v[8] == 1.0f64 {
+        let sx = abs_f64_b(world.v[0])
+        let sy = abs_f64_b(world.v[4])
+        if sx == 0.0f64 || sy == 0.0f64 { fail .InvalidGeometry }
+        let ext = std.f64.max(1.0f64, std.f64.max(1.0f64 / sx, 1.0f64 / sy))
+        let e = (ext * 1.000001f64).to_f32()
+        if !std.f32.is_finite(e) { fail .InvalidGeometry }
+        return e
     }
     let .Some(inv) = world.inverse() else { fail .InvalidGeometry }
     let r = inst.rect
@@ -1658,10 +1709,18 @@ pub fn batch_build(scene: BatchScene, mut out: BatchFrame) -> u32 fails { BatchE
                         clip: 0u32
                     }
                     let cls = zrowui_vulkan_gen.SPEC_FLAG
-                    if run.has_open && out.batches[run.open].class == cls && out.batches[run.open].image == 0u32 {
+                    let inst_area = (op.rect[2] + 2.0f32) * (op.rect[3] + 2.0f32)
+                    if run.has_open && out.batches[run.open].image == 0u32
+                        && out.batches[run.open].x == cur.scissor.x0.to_u32()
+                        && out.batches[run.open].y == cur.scissor.y0.to_u32()
+                        && out.batches[run.open].w == (cur.scissor.x1 - cur.scissor.x0).to_u32()
+                        && out.batches[run.open].h == (cur.scissor.y1 - cur.scissor.y0).to_u32()
+                        && can_append_batch(out.batches[run.open].class, cls, inst_area)
+                    {
                         out.batches[run.open].count += 1u32
-                        if run.area <= JOIN_AREA {
-                            run.area += (op.rect[2] + 2.0f32) * (op.rect[3] + 2.0f32)
+                        let lim = join_area_limit(out.batches[run.open].class)
+                        if run.area <= lim {
+                            run.area += inst_area
                         }
                         out.instances.push(inst)
                     } else {
@@ -1714,7 +1773,14 @@ pub fn batch_build(scene: BatchScene, mut out: BatchFrame) -> u32 fails { BatchE
                         out.instances.reserve(end - gi0)
                         let shx = sh[0]
                         let shy = sh[1]
-                        let batch_open = run.has_open && out.batches[run.open].class == plain && out.batches[run.open].image == 0u32
+                        let batch_open = run.has_open
+                            && out.batches[run.open].image == 0u32
+                            && out.batches[run.open].x == cur.scissor.x0.to_u32()
+                            && out.batches[run.open].y == cur.scissor.y0.to_u32()
+                            && out.batches[run.open].w == (cur.scissor.x1 - cur.scissor.x0).to_u32()
+                            && out.batches[run.open].h == (cur.scissor.y1 - cur.scissor.y0).to_u32()
+                            && can_append_batch(out.batches[run.open].class, plain, 0.0f32)
+                        let open_lim = if batch_open { join_area_limit(out.batches[run.open].class) } else { JOIN_SIMPLE_AREA }
                         let added: u32 = 0u32
                         for gi in gi0..end {
                             let g = glyphs[gi]
@@ -1731,13 +1797,20 @@ pub fn batch_build(scene: BatchScene, mut out: BatchFrame) -> u32 fails { BatchE
                                 clip: 0u32
                             }
                             if batch_open {
-                                if run.area <= JOIN_AREA { run.area += dw * dh }
+                                if run.area <= open_lim { run.area += dw * dh }
                                 out.instances.push(inst)
                                 added += 1u32
                             } else {
                                 let one = [inst]
                                 batch_emit(mut out, mut run, cur.scissor, plain, one, PicRef { img_ref: 0u32, levels: 0u32 })
-                                batch_open = run.has_open && out.batches[run.open].class == plain && out.batches[run.open].image == 0u32
+                                batch_open = run.has_open
+                                    && out.batches[run.open].image == 0u32
+                                    && out.batches[run.open].x == cur.scissor.x0.to_u32()
+                                    && out.batches[run.open].y == cur.scissor.y0.to_u32()
+                                    && out.batches[run.open].w == (cur.scissor.x1 - cur.scissor.x0).to_u32()
+                                    && out.batches[run.open].h == (cur.scissor.y1 - cur.scissor.y0).to_u32()
+                                    && can_append_batch(out.batches[run.open].class, plain, 0.0f32)
+                                if batch_open { open_lim = join_area_limit(out.batches[run.open].class) }
                             }
                         }
                         if added > 0u32 {
@@ -1753,9 +1826,17 @@ pub fn batch_build(scene: BatchScene, mut out: BatchFrame) -> u32 fails { BatchE
                             inst.rect[1] += sh[1]
                             inst = with_clip_in(inst, cur, shape_buf, cur.scissor)
                             let cls = if zrowui_vulkan_gen.clip_row(inst.clip) != 0u32 { clipped } else { plain }
-                            if run.has_open && out.batches[run.open].class == cls && out.batches[run.open].image == 0u32 {
+                            let g_area = quad_area(inst)
+                            if run.has_open && out.batches[run.open].image == 0u32
+                                && out.batches[run.open].x == cur.scissor.x0.to_u32()
+                                && out.batches[run.open].y == cur.scissor.y0.to_u32()
+                                && out.batches[run.open].w == (cur.scissor.x1 - cur.scissor.x0).to_u32()
+                                && out.batches[run.open].h == (cur.scissor.y1 - cur.scissor.y0).to_u32()
+                                && can_append_batch(out.batches[run.open].class, cls, g_area)
+                            {
                                 out.batches[run.open].count += 1u32
-                                if run.area <= JOIN_AREA { run.area += quad_area(inst) }
+                                let lim = join_area_limit(out.batches[run.open].class)
+                                if run.area <= lim { run.area += g_area }
                                 out.instances.push(inst)
                             } else {
                                 let one = [inst]
@@ -1847,6 +1928,14 @@ pub fn batch_build(scene: BatchScene, mut out: BatchFrame) -> u32 fails { BatchE
         }
     }
     out.record_patch = false
-    effect_plan_build(mut out.fx_plan, out.effects.view_of(), out.batches.len().to_u32(), out.images.len().to_u32(), out.effect_pad, out.shades.view_of())
+    effect_plan_build_batched(
+        mut out.fx_plan,
+        out.effects.view_of(),
+        out.batches.view_of(),
+        out.instances.view_of(),
+        out.images.len().to_u32(),
+        out.effect_pad,
+        out.shades.view_of(),
+    )
     out.instances.len().to_u32()
 }

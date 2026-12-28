@@ -406,7 +406,104 @@ fn emit_close(mut em: PlanEmitter, eff: [RenderEffect], shades: [RenderShade]) {
     emit_pop(mut em, eff, c.i)
 }
 
+/// Computes the conservative union bounding box `[x0, y0, x1, y1]` of all drawn instances in
+/// `batches[b_first..b_end)`. Returns `.None` if any projected (`WORLD_FLAG`) or non-finite instance
+/// is encountered (caller falls back conservatively to non-hoisted sequential order).
+fn batches_drawn_bounds(batches: [Batch], instances: [zrowui_vulkan_gen.Instance], b_first: u32, b_end: u32) -> Option<[f32; 4]> {
+    let x0 = std.f32.INFINITY
+    let y0 = std.f32.INFINITY
+    let x1 = std.f32.NEG_INFINITY
+    let y1 = std.f32.NEG_INFINITY
+    let n_inst = instances.len()
+    let b0 = b_first.to_u64()
+    let b1 = std.num.min(b_end.to_u64(), batches.len())
+    for bi in b0..b1 {
+        let bt = batches[bi]
+        if bt.count == 0u32 { continue }
+        let sx0 = bt.x.to_f32()
+        let sy0 = bt.y.to_f32()
+        let sx1 = (bt.x + bt.w).to_f32()
+        let sy1 = (bt.y + bt.h).to_f32()
+        let i0 = bt.first.to_u64()
+        let i1 = std.num.min(i0 + bt.count.to_u64(), n_inst)
+        for ii in i0..i1 {
+            let inst = instances[ii]
+            if inst.kind > 3.5f32 && inst.kind < 5.5f32 { continue }
+            if (inst.clip & zrowui_vulkan_gen.WORLD_FLAG) != 0u32 { return .None }
+            let q = quad_of(inst)
+            if !finite_extent(q) { return .None }
+            let ix0 = std.f32.max(q[0], sx0)
+            let iy0 = std.f32.max(q[1], sy0)
+            let ix1 = std.f32.min(q[0] + q[2], sx1)
+            let iy1 = std.f32.min(q[1] + q[3], sy1)
+            if ix1 > ix0 && iy1 > iy0 {
+                if ix0 < x0 { x0 = ix0 }
+                if iy0 < y0 { y0 = iy0 }
+                if ix1 > x1 { x1 = ix1 }
+                if iy1 > y1 { y1 = iy1 }
+            }
+        }
+    }
+    .Some([x0, y0, x1, y1])
+}
+
+@inline
+fn bounds_disjoint_from_effect(b: [f32; 4], e: RenderEffect) -> bool {
+    if b[2] <= b[0] || b[3] <= b[1] { return true }
+    let ex0 = e.x.to_f32() - 1.0f32
+    let ey0 = e.y.to_f32() - 1.0f32
+    let ex1 = (e.x + e.w.to_i32()).to_f32() + 1.0f32
+    let ey1 = (e.y + e.h.to_i32()).to_f32() + 1.0f32
+    b[2] <= ex0 || b[3] <= ey0 || b[0] >= ex1 || b[1] >= ey1
+}
+
+fn emit_material_kernels(mut em: PlanEmitter, i: u32, e: RenderEffect, backdrop: u32, bx: i32, by: i32) {
+    let lw = (e.w + e.downsample - 1u32) / e.downsample
+    let lh = (e.h + e.downsample - 1u32) / e.downsample
+    let a = fx6a_args_default()
+    a.d = e.downsample
+    a.radius = e.radius
+    a.sigma = e.sigma / e.downsample.to_f32()
+    a.origin = [e.x - bx, e.y - by]
+    a.tint = 1u32
+    a.rgba = e.tint
+    emit_kernel(mut em, .Down, backdrop, effect_down_of(i), a, lw, lh)
+    a.origin = [0i32, 0i32]
+    emit_kernel(mut em, .Gaussian, effect_down_of(i), effect_horizontal_of(i), a, lw, lh)
+    a.vertical = 1u32
+    emit_kernel(mut em, .Gaussian, effect_horizontal_of(i), effect_vertical_of(i), a, lw, lh)
+    emit_publish(mut em, effect_vertical_of(i), e.image, lw, lh)
+}
+
 pub fn effect_plan_build(mut plan: EffectPlan, effects: [RenderEffect], batches: u32, images: u32, pad: u32, shades: [RenderShade]) {
+    let empty_b: [Batch; 0] = []
+    let empty_i: [zrowui_vulkan_gen.Instance; 0] = []
+    effect_plan_build_impl(mut plan, effects, batches, empty_b[0u64..0u64], empty_i[0u64..0u64], false, images, pad, shades)
+}
+
+pub fn effect_plan_build_batched(
+    mut plan: EffectPlan,
+    effects: [RenderEffect],
+    batches: [Batch],
+    instances: [zrowui_vulkan_gen.Instance],
+    images: u32,
+    pad: u32,
+    shades: [RenderShade],
+) {
+    effect_plan_build_impl(mut plan, effects, batches.len().to_u32(), batches, instances, true, images, pad, shades)
+}
+
+fn effect_plan_build_impl(
+    mut plan: EffectPlan,
+    effects: [RenderEffect],
+    batches: u32,
+    batch_slice: [Batch],
+    instances: [zrowui_vulkan_gen.Instance],
+    can_hoist: bool,
+    images: u32,
+    pad: u32,
+    shades: [RenderShade],
+) {
     plan.steps.clear()
     plan.refusal = effect_plan_check(effects, batches, images, pad, shades)
     if plan.refusal != .None || effects.len() == 0u64 {
@@ -427,7 +524,8 @@ pub fn effect_plan_build(mut plan: EffectPlan, effects: [RenderEffect], batches:
     }
     let pad_i = CANVAS_PAD.to_i32()
     emit_need(mut em, EFFECT_CANVAS, 0u32, 0u32, false)
-    for i_u64 in 0u64..effects.len() {
+    let i_u64: u64 = 0u64
+    while i_u64 < effects.len() {
         let i = i_u64.to_u32()
         let e = effects[i_u64]
         let lw = (e.w + e.downsample - 1u32) / e.downsample
@@ -501,26 +599,53 @@ pub fn effect_plan_build(mut plan: EffectPlan, effects: [RenderEffect], batches:
             st.args.origin = [ox, oy]
             em.steps.push(st)
             if !direct { emit_publish(mut em, effect_vertical_of(i), e.image, e.w, e.h) }
+            i_u64 += 1u64
         } else if e.kind == EFFECT_KIND_MATERIAL {
             let depth = em.open.len()
             let backdrop: u32 = if depth > 0u64 { effect_source_of(em.open[depth - 1u64].i) } else { EFFECT_CANVAS }
             let bx: i32 = if depth > 0u64 { effects[em.open[depth - 1u64].i.to_u64()].x } else { pad_i }
             let by: i32 = if depth > 0u64 { effects[em.open[depth - 1u64].i.to_u64()].y } else { pad_i }
-            let a = fx6a_args_default()
-            a.d = e.downsample
-            a.radius = e.radius
-            a.sigma = e.sigma / e.downsample.to_f32()
-            a.origin = [e.x - bx, e.y - by]
-            a.tint = 1u32
-            a.rgba = e.tint
-            emit_kernel(mut em, .Down, backdrop, effect_down_of(i), a, lw, lh)
-            a.origin = [0i32, 0i32]
-            emit_kernel(mut em, .Gaussian, effect_down_of(i), effect_horizontal_of(i), a, lw, lh)
-            a.vertical = 1u32
-            emit_kernel(mut em, .Gaussian, effect_horizontal_of(i), effect_vertical_of(i), a, lw, lh)
-            emit_publish(mut em, effect_vertical_of(i), e.image, lw, lh)
+            // Coalesce consecutive top-level backdrop materials whose source regions do not overlap
+            // any intervening drawn batches, letting the GPU execute all their blur kernels in one
+            // compute pass and composite all panels in one render pass with bit-identical pixels.
+            let run_end = i_u64 + 1u64
+            if can_hoist && depth == 0u64 {
+                let seg_bounds: [[f32; 4]; 16] = [[0.0f32; 4]; 16]
+                let n_segs: u64 = 0u64
+                while run_end < effects.len() && n_segs < 16u64 {
+                    let ek = effects[run_end]
+                    if ek.kind != EFFECT_KIND_MATERIAL { break }
+                    let prev_first = effects[run_end - 1u64].first
+                    let .Some(sb) = batches_drawn_bounds(batch_slice, instances, prev_first, ek.first) else { break }
+                    seg_bounds[n_segs] = sb
+                    let disjoint = true
+                    for si in 0u64..(n_segs + 1u64) {
+                        if !bounds_disjoint_from_effect(seg_bounds[si], ek) {
+                            disjoint = false
+                            break
+                        }
+                    }
+                    if !disjoint { break }
+                    n_segs += 1u64
+                    run_end += 1u64
+                }
+                for m in (i_u64 + 1u64)..run_end {
+                    let em_eff = effects[m]
+                    let mlw = (em_eff.w + em_eff.downsample - 1u32) / em_eff.downsample
+                    let mlh = (em_eff.h + em_eff.downsample - 1u32) / em_eff.downsample
+                    let mi = m.to_u32()
+                    emit_need(mut em, effect_down_of(mi), mlw, mlh, true)
+                    emit_need(mut em, effect_horizontal_of(mi), mlw, mlh, true)
+                    emit_need(mut em, effect_vertical_of(mi), mlw, mlh, true)
+                }
+            }
+            for m in i_u64..run_end {
+                emit_material_kernels(mut em, m.to_u32(), effects[m], backdrop, bx, by)
+            }
+            i_u64 = run_end
         } else {
             em.open.push(OpenLayer { i: i, cursor: e.first, holes: 0u32, fresh: true, hole_start: i_u64 * MAX_EFFECTS.to_u64() })
+            i_u64 += 1u64
         }
     }
     while !em.open.is_empty() {
