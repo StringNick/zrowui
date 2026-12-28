@@ -34,7 +34,7 @@ python3 tools/gen_kit_code.py --check
 
 if [ "$what" = publish ]; then
   [ "$(git branch --show-current)" = main ] || stop "publish from main"
-  ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null || stop "$tag is there already. A tag never moves: raise the version"
+  ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null || stop "$tag is there already. The tag of a version never moves: raise the version"
   repo=$(git remote get-url origin | sed -E 's#^(git@github.com:|https://github.com/)##; s#\.git$##')
   gh repo view "$repo" --json name >/dev/null || stop "gh cannot see $repo"
 fi
@@ -55,4 +55,7 @@ if [ "$what" = check ]; then
 fi
 git tag -a "$tag" -m "zrowui $tag"
 git push origin main "$tag"
+# Apps name `latest`, and their package.lock keeps the commit until `blood pkg update`.
+git tag -f -a latest "$tag^{}" -m "the newest release, moves with every one"
+git push -f origin refs/tags/latest
 gh release create "$tag" "$out/$archive" "$out/$archive.sha256" --repo "$repo" --title "$tag" --notes-file "$notes" --verify-tag

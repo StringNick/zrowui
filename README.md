@@ -68,7 +68,7 @@ The app I want:
 You need Blood 0.0.25 in `PATH`. In the folder of your package:
 
 ```sh
-blood pkg add github:StringNick/zrowui@v0.2.4 --name zrowui_ui --path pkg/zrowui_ui --caps Clock,Env,Fs,Random,Scheduler,Stdio --allow-ffi
+blood pkg add github:StringNick/zrowui@latest --name zrowui_ui --path pkg/zrowui_ui --caps Clock,Env,Fs,Random,Scheduler,Stdio --allow-ffi
 blood pkg lock
 zrowui install-skills --dir . --llms
 ```

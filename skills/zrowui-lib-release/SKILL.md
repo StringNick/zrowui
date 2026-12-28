@@ -62,7 +62,7 @@ cd /tmp/try && export BLOOD_PKG_ALLOW_LOCAL=1 && blood pkg lock && blood test
 Publishing needs the word of the person you work for. Write the notes for people into a file: what is new, what got faster, what to check before updating. Then, on `main`:
 
 ```sh
-tools/release.sh publish notes.md       # pushes main and the tag, makes the GitHub release with the tool in it
+tools/release.sh publish notes.md       # pushes main and the tag, moves `latest`, makes the GitHub release with the tool in it
 ```
 
 ### 5. The site
@@ -128,5 +128,5 @@ Verify:
 | Symlinks inside `pkg/` | Blood refuses to load any package containing a symlink (even relative). Never put `CLAUDE.md` symlinks inside `pkg/*`; place them in `pkg/` or repo root. |
 | Hand-editing generated files | Never hand-edit `pkg/ai_harness/skills_docs.blood` or `zrowui-web/public/docs/docs.json`. Always regenerate via `tools/gen_skills_docs.py` and `tools/gen_web_docs.py`. |
 | Stale `repoCommit` after tagging | Run `gen_web_docs.py` again **after** committing release files so `docs.json` pins the final commit SHA, then verify with `--check`. |
-| A tag that has to be corrected | A tag never moves: `package.lock` of every app pins its bytes. Raise the version instead. |
+| A tag that has to be corrected | The tag of a version never moves: `package.lock` of every app pins its bytes. Raise the version instead. Only `latest` moves, and `tools/release.sh publish` does it. |
 | Confusing library vs app releases | `zrowui-lib-release` cuts Git tags (`vX.Y.Z`), the ready tool and `UPGRADE.txt`. `zrowui-release` builds/signs/uploads macOS `.app`/`.dmg` channel releases and deltas. |
