@@ -20,7 +20,7 @@ impl zrowui_ui.App<Msg> for State {
 pub fn app_main() -> i32 { provide { zrowui_ui.Native, std.sys.Host } { zrowui_ui.run_of<State, Msg>(config, State.new()) } }
 ```
 
-- `desk` is all an app asks of the system: `after(ms)` for a timer (`forget(id)` stops it), `ask(HostAsk)`, `haptic(kind)`, `now_ms` for differences, `unix_ms` for the time the person reads. Take the time from it, never from a clock, or the app cannot be filmed.
+- `desk` is all an app asks of the system: `after(ms)` for a timer (`forget(id)` stops it), `ask(HostAsk)`, `haptic(kind)` (switches, tabs, sliders and pulls are felt without it, see zrowui-feel), `now_ms` for differences, `unix_ms` for the time the person reads. Take the time from it, never from a clock, or the app cannot be filmed.
 - A `virtual_list` has its `virtual_sync` in `settle`.
 - Keep `app_main` in a package of its own beside a `zrowui.pack.json` (`app/phone_demo_mobile`), and the state and views in a library, so that the stage can load them.
 - `zrowui run <ios|android> <package> --device <name> [--headless] [--logs] [--release]`.

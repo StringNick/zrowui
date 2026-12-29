@@ -95,7 +95,8 @@ let _ = desk.ask(.StopSound { keep: true })                                     
 
 - One at a time. Leaving the app ends it and keeps what there is.
 - During a call the file waits on iOS and has silence on Android. `Listen` ends with the words it has.
-- Words are found on the device where it can. Elsewhere the sound goes to Apple or Google: `device_only: true` answers `Unavailable` instead. iOS ends what goes to Apple after a minute.
+- **`device_only: false` may send the voice over the network, and nothing tells the person or the app.** The device is tried first. If it has no speech to text, or not in this language, the sound goes to Apple, or on Android to the speech service of the phone (often Google). `device_only: true` answers `Unavailable` instead: use it unless the app says beforehand where the voice goes.
+- Which one it was stands in the log on Android (`zrowui run android <package> --logs`): `speech to text: on the device`. iOS ends what goes to Apple after a minute.
 - Not every service of Android says how loud it is while it listens.
 - The simulator of iOS takes the microphone of the computer. Started with `SIMCTL_CHILD_ZROWUI_TEST_SPEECH=<sound file>` it hears that file.
 

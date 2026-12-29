@@ -13,6 +13,7 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.util.DisplayMetrics;
 import android.util.Log;
+import android.view.HapticFeedbackConstants;
 import android.view.Surface;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -91,14 +92,55 @@ final class Host {
 
     private static Vibrator vibrator;
 
-    /** `code` is that of `zrowui_haptics.Haptic`. Any thread. */
-    static void onFeel(int code, boolean quick) {
-        int[] effects = {VibrationEffect.EFFECT_TICK, VibrationEffect.EFFECT_TICK, VibrationEffect.EFFECT_TICK, VibrationEffect.EFFECT_CLICK, VibrationEffect.EFFECT_HEAVY_CLICK,
-            VibrationEffect.EFFECT_CLICK, VibrationEffect.EFFECT_DOUBLE_CLICK, VibrationEffect.EFFECT_DOUBLE_CLICK};
-        VibrationEffect e = VibrationEffect.createPredefined(quick ? VibrationEffect.EFFECT_TICK : effects[Math.max(0, Math.min(code - 1, effects.length - 1))]);
+    /**
+     * What `zrowui_haptics.Haptic` is to the system, by its code. The maker of a phone tunes each of these for its motor. A composition of our own at another
+     * strength differs in the log and not in the hand.
+     */
+    private static final int[] ACTIONS = {
+        HapticFeedbackConstants.NO_HAPTICS,
+        HapticFeedbackConstants.CLOCK_TICK,     // Selection
+        HapticFeedbackConstants.TOGGLE_ON,      // Level
+        HapticFeedbackConstants.CONTEXT_CLICK,  // Light
+        HapticFeedbackConstants.VIRTUAL_KEY,    // Medium
+        HapticFeedbackConstants.LONG_PRESS,     // Heavy
+        HapticFeedbackConstants.CONFIRM,        // Success
+        HapticFeedbackConstants.NO_HAPTICS,     // Warning: the system has none
+        HapticFeedbackConstants.REJECT,         // Failure
+    };
+    private static final int SUCCESS = 6, WARNING = 7;
+
+    /** Two beats, up or down. Many phones play `CONFIRM` as the click of any key, and there is no constant for a warning. */
+    private static void beats(boolean up) {
+        VibrationEffect e;
+        if (Build.VERSION.SDK_INT >= 30 && vibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_CLICK)) {
+            e = VibrationEffect.startComposition().addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, up ? 0.5f : 1f)
+                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, up ? 1f : 0.5f, up ? 100 : 140).compose();
+        } else if (up && Build.VERSION.SDK_INT >= 30) {
+            act(HapticFeedbackConstants.CONFIRM);
+            return;
+        } else {
+            // A motor that knows no parts tells the two apart by the time.
+            e = VibrationEffect.createWaveform(up ? new long[] {0, 14, 100, 28} : new long[] {0, 28, 140, 14}, -1);
+        }
         // As touch feedback: the switch for it in the settings of the system is obeyed.
         if (Build.VERSION.SDK_INT >= 33) vibrator.vibrate(e, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_TOUCH));
         else vibrator.vibrate(e, new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION).build());
+    }
+
+    /** It obeys the same switch. Without a window there is nothing a finger could be on. */
+    private static void act(int constant) { if (window != null) window.view.performHapticFeedback(constant); }
+
+    /** `code` is that of `zrowui_haptics.Haptic`. Any thread. */
+    static void onFeel(int code, boolean quick) {
+        MAIN.post(() -> {
+            if (code <= 0 || code >= ACTIONS.length) return;
+            if (quick) act(HapticFeedbackConstants.CLOCK_TICK);
+            else if (code == SUCCESS || code == WARNING) beats(code == SUCCESS);
+            else if (ACTIONS[code] == HapticFeedbackConstants.TOGGLE_ON && Build.VERSION.SDK_INT < 34) act(HapticFeedbackConstants.CLOCK_TICK);
+            else if (ACTIONS[code] == HapticFeedbackConstants.REJECT && Build.VERSION.SDK_INT < 30)
+                vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_DOUBLE_CLICK), new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION).build());
+            else act(ACTIONS[code]);
+        });
     }
 
     static byte[] utf8(String s) { return s.getBytes(StandardCharsets.UTF_8); }

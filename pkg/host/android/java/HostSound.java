@@ -175,6 +175,8 @@ abstract class HostSound {
 
         private void listen() {
             listener = local && Build.VERSION.SDK_INT >= 31 ? SpeechRecognizer.createOnDeviceSpeechRecognizer(Host.app) : SpeechRecognizer.createSpeechRecognizer(Host.app);
+            // Where the sound goes, for whoever builds the app.
+            android.util.Log.i("zrowui", local ? "speech to text: on the device" : "speech to text: the service of the system, which may use the network");
             listener.setRecognitionListener(this);
             Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true).putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, Host.app.getPackageName());
