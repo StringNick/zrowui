@@ -285,6 +285,8 @@ final class HostContacts {
         ArrayList<String> kinds = new ArrayList<>(Arrays.asList(KINDS));
         kinds.add(Photo.CONTENT_ITEM_TYPE);
         Intent own = new Intent("android.provider.action.PICK_CONTACTS").putStringArrayListExtra("android.provider.extra.PICK_CONTACTS_REQUESTED_DATA_FIELDS", kinds);
+        // Without this it serves only an app that targets Android 17 too, and any other one gets an empty chooser: no error, so no way to `row`.
+        own.putExtra("android.intent.extra.USE_SYSTEM_CONTACTS_PICKER", true);
         if (many) own.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true).putExtra("android.provider.extra.PICK_CONTACTS_SELECTION_LIMIT", 100);
         HostAsks.startFor(id, own, row, r);
     }
