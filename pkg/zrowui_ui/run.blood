@@ -371,7 +371,10 @@ struct HostLoop {
     gpu_ready: bool
     cpu_boot: bool
     vk_bg_started: bool
-    vk_bg_failed: bool
+    /// The generation of the surface that Vulkan did not take.
+    vk_refused: Option<u32>
+    /// There is no device, and none is asked for again.
+    no_gpu: bool
     pending_surface: u64
     pending_kind: u32
     surface: u64
@@ -392,7 +395,7 @@ struct HostLoop {
 
 fn HostLoop.new(win: u32) -> HostLoop {
     HostLoop {
-        win: win, ticked: false, closed: false, gpu_ready: false, cpu_boot: false, vk_bg_started: false, vk_bg_failed: false, pending_surface: 0u64, pending_kind: 0u32,
+        win: win, ticked: false, closed: false, gpu_ready: false, cpu_boot: false, vk_bg_started: false, vk_refused: .None, no_gpu: false, pending_surface: 0u64, pending_kind: 0u32,
         surface: 0u64, generation: 0u32, shown: false, frames_on: false, back_on: false, cursor_kind: -1i32, drawn_ns: 0u64, pasting: false,
         editor: EditorSync.new(), touch: Touch.new(), feel: PhoneFeel.new(), camera: zrowui_host.CameraWatch.new(),
     }
@@ -632,6 +635,7 @@ fn follow_surface<Msg>(mut sess: AppSession<Msg>, mut l: HostLoop) needs { Nativ
             l.pending_surface = 0u64
             l.pending_kind = 0u32
         } else {
+            zrowui_host.HostC.cpu_boot_resume()
             l.pending_surface = native
             l.pending_kind = kind
         }
@@ -647,34 +651,33 @@ fn follow_surface<Msg>(mut sess: AppSession<Msg>, mut l: HostLoop) needs { Nativ
     sess.engine.renderer.needs_frame = true
 }
 
-/// Completes the one-way handoff from Wayland `wl_shm` CPU boot to hardware Vulkan.
-/// Creates the Vulkan device first, retires `wl_shm` before creating `VkSurfaceKHR` (Wayland explicit sync rule), then binds Vulkan.
+/// Gives the window from the processor (`wl_shm`) to Vulkan. `wl_shm` lets go before there is a `VkSurfaceKHR`: with explicit synchronisation Wayland allows
+/// no other buffers beside it. Without a device or when Vulkan does not take the surface the processor keeps the window.
 fn handoff_cpu_boot_to_gpu<Msg>(mut sess: AppSession<Msg>, mut l: HostLoop) -> bool needs { Native, std.sys.Fs } {
     if !l.gpu_ready {
         if !sess.finish_gpu_kept() { return false }
         l.gpu_ready = true
     }
     zrowui_host.HostC.cpu_boot_retire()
-    l.cpu_boot = false
-    if l.pending_surface != 0u64 {
-        let native = l.pending_surface
-        let kind = l.pending_kind
-        l.pending_surface = 0u64
-        l.pending_kind = 0u32
-        if sess.bind_surface(native, kind) {
-            l.surface = native
-        } else {
-            return false
-        }
+    if l.pending_surface != 0u64 && !sess.bind_surface(l.pending_surface, l.pending_kind) {
+        sess.release_surface()
+        zrowui_host.HostC.cpu_boot_resume()
+        l.vk_refused = .Some(l.generation)
+        return false
     }
+    l.surface = l.pending_surface
+    l.pending_surface = 0u64
+    l.pending_kind = 0u32
+    l.cpu_boot = false
     sess.engine.renderer.needs_frame = true
     true
 }
 
-/// What the surface and the device need before a frame. False when nothing here can draw.
+/// What the surface and the device need before a frame. False when nothing here can draw, from then on in every turn.
 fn serve_surface<Msg>(mut sess: AppSession<Msg>, mut l: HostLoop) -> bool needs { Native, std.sys.Fs } {
-    if !l.cpu_boot && !l.gpu_ready {
-        if !sess.finish_gpu_kept() { return false }
+    if !l.gpu_ready && (!l.cpu_boot || (l.vk_bg_started && sess.poll_vk_bg_prep() != 0i32)) {
+        // Also while the processor draws: the first glass or picture would end the app in the middle of the work.
+        if l.no_gpu || !sess.finish_gpu_kept() { l.no_gpu = true; return false }
         l.gpu_ready = true
     }
     follow_surface(mut sess, mut l)
@@ -684,14 +687,9 @@ fn serve_surface<Msg>(mut sess: AppSession<Msg>, mut l: HostLoop) -> bool needs 
     if l.shown && !l.vk_bg_started {
         l.vk_bg_started = true
         sess.start_vk_bg_prep()
-    } else if l.vk_bg_started && !l.vk_bg_failed {
-        let bg = sess.poll_vk_bg_prep()
-        if bg == 1i32 || bg == 2i32 {
-            if !handoff_cpu_boot_to_gpu(mut sess, mut l) { l.vk_bg_failed = true }
-        } else if bg < 0i32 {
-            sess.cancel_vk_bg_prep()
-            l.vk_bg_failed = true
-        }
+    } else if l.gpu_ready && l.vk_refused != .Some(l.generation) && sess.gpu_can_take_over() {
+        // Until now the processor drew on, so that nothing stands still while the pipeline of the frame is made.
+        let _ = handoff_cpu_boot_to_gpu(mut sess, mut l)
     }
     true
 }
@@ -754,7 +752,6 @@ fn show_frame<Msg: std.Clone + std.Storable>(mut sess: AppSession<Msg>, mut l: H
     }
     let has_surface = l.surface != 0u64 || (l.cpu_boot && l.pending_surface != 0u64)
     want_frames(mut l, has_surface && (sess.engine.renderer.wants_another_frame() || l.touch.is_thrown()))
-    if drawn && l.gpu_ready && !l.frames_on && sess.has_dirty_vk_cache() { sess.flush_vk_cache() }
     true
 }
 
@@ -838,7 +835,6 @@ fn watched_loop<State: std.Storable, Msg: std.Clone + std.Storable>(
     defer zrowui_host.HostC.close(win)
     let l = HostLoop.new(win)
     l.cpu_boot = sess.can_cpu_boot(zrowui_host.HostC.cpu_boot_enabled() != 0i32)
-    defer sess.flush_vk_cache()
     let ev = HostEvent.new()
     defer end_surface(mut sess, mut l)
     let dirty = true

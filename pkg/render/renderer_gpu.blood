@@ -114,6 +114,8 @@ pub struct GpuState {
     pub own_effects: Vec<OwnEffect>
     /// Why the last shader of the application did not compile, "" when all did.
     pub effect_error: str
+    /// The last frame of the window drew a node without its shader, which is still being made.
+    pub effects_wait: bool
     /// Bytes of pictures one frame may upload, and all of them may hold; 0 leaves what the device has. See `GpuState.take_whole_pictures`.
     pub picture_bytes: u64
     pub applied_picture_bytes: u64
@@ -252,6 +254,7 @@ pub fn GpuState.new_with_backend(kind: GpuBackendKind) -> GpuState {
         picture_bytes: 0u64,
         applied_picture_bytes: 0u64,
         effect_error: "",
+        effects_wait: false,
         scratch: GpuFrameScratch.new(),
         vk_frame: zrowui_gpu_core.FrameData.empty(),
         seen_mask_version: 0u32,
@@ -365,7 +368,7 @@ pub fn GpuState.deinit(mut g: GpuState) needs { zrowui_gpu_metal.MetalC, zrowui_
     match move std.mem.replace(mut g.vk_device, .None) {
         .Some(vd) => {
             if !(std.os.target() is .Wasm) {
-                vd.deinit_no_fs()
+                vd.deinit()
             }
             g.has_vk_device = false
         }
@@ -380,7 +383,7 @@ pub fn GpuState.deinit(mut g: GpuState) needs { zrowui_gpu_metal.MetalC, zrowui_
     match move std.mem.replace(mut g.vk_prep, .None) {
         .Some(vp) => {
             if !(std.os.target() is .Wasm) {
-                vp.deinit_no_fs()
+                vp.deinit()
             }
             g.has_vk_prep = false
         }
@@ -408,6 +411,7 @@ pub fn GpuState.set_backend(
     g.active_backend = resolved
 }
 
+/// Opens the graphics device. What the driver compiles is kept in `cache_dir`, "" for nowhere, so that the next start need not wait for it.
 pub fn GpuState.start_prep(
     mut g: GpuState,
     cache_dir: str,
@@ -455,12 +459,12 @@ pub fn GpuState.start_prep(
             }
             let now = zrowui_ffi_shims.ThreadShimC.monotonic_ns()
             let p = zrowui_gpu_vulkan.Prep.start(cache_dir, now)
-            p.step_no_fs(zrowui_gpu_vulkan.open_default_loader())
+            p.step(zrowui_gpu_vulkan.open_default_loader())
             let st = p.poll()
             if st != .Ready {
                 let info = p.info()
                 g.last_error = info.message
-                p.deinit_no_fs()
+                p.deinit()
                 g.phase = .Failed
                 fail info.failure
             }
@@ -472,33 +476,6 @@ pub fn GpuState.start_prep(
             g.phase = .Ready
         },
     }
-}
-
-/// `start_prep` that also keeps on disk what the driver has compiled, so that the next start need not wait for it. Metal does this by itself;
-/// Vulkan writes files from here.
-pub fn GpuState.start_prep_kept(mut g: GpuState, cache_dir: str) needs {
-    zrowui_gpu_metal.MetalC,
-    zrowui_gpu_metal.MetalShadersC,
-    zrowui_gpu_d3d12.D3D12C,
-    zrowui_gpu_d3d12.D3D12ShadersC,
-    zrowui_gpu_vulkan.VkDlBridgeC,
-    zrowui_gpu_vulkan.VkSpvC,
-    zrowui_ffi_shims.ThreadShimC,
-    std.sys.Fs,
-} fails { zrowui_gpu_core.GpuError } {
-    if g.active_backend.resolve() != .Vulkan || g.has_vk_prep || g.has_vk_device { return g.start_prep(cache_dir)? }
-    let p = zrowui_gpu_vulkan.Prep.start(cache_dir, zrowui_ffi_shims.ThreadShimC.monotonic_ns())
-    p.step(zrowui_gpu_vulkan.open_default_loader())
-    if p.poll() != .Ready {
-        let info = p.info()
-        g.last_error = info.message
-        p.deinit_no_fs()
-        g.phase = .Failed
-        fail info.failure
-    }
-    g.vk_prep = .Some(move p)
-    g.has_vk_prep = true
-    g.phase = .Preparing
 }
 
 /// Starts Vulkan loader/instance/device creation on a background OS thread.
@@ -528,15 +505,17 @@ pub fn GpuState.poll_vk_bg_prep(g: GpuState) -> i32 needs { zrowui_gpu_vulkan.Vk
     zrowui_gpu_vulkan.VkDlBridgeC.bg_prep_poll(g.vk_bg_job)
 }
 
-/// Joins and frees any pending or failed background Vulkan prep handle immediately.
-pub fn GpuState.cancel_vk_bg_prep(mut g: GpuState) needs { zrowui_gpu_vulkan.VkDlBridgeC } {
-    if g.vk_bg_job != 0u64 {
-        zrowui_gpu_vulkan.VkDlBridgeC.bg_prep_cancel(g.vk_bg_job)
-        g.vk_bg_job = 0u64
-    }
+/// Whether the device can draw these batches at once, see `zrowui_gpu_vulkan.Core.has_pipes`.
+pub fn GpuState.has_vk_pipes(mut g: GpuState, batches: [zrowui_render_raster.Batch], wake_fn_ptr: u64) -> bool needs { zrowui_gpu_vulkan.VkDlBridgeC } {
+    let .Some(vd) = std.mem.replace(mut g.vk_device, .None) else { return false }
+    let need: Vec<zrowui_gpu_core.Batch> = []
+    for b in batches { need.push(zrowui_gpu_core.Batch { first: b.first, count: b.count, x: b.x, y: b.y, w: b.w, h: b.h, pclass: b.class, image: b.image, levels: b.levels }) }
+    let ready = vd.core.has_pipes(zrowui_gpu_vulkan.frame_need_vk(need.view_of()), wake_fn_ptr)
+    g.vk_device = .Some(move vd)
+    ready
 }
 
-/// Joins background Vulkan prep (if started) and completes Vulkan `Core` + `Device` setup with disk pipeline cache.
+/// Joins background Vulkan prep (if started) and completes Vulkan `Core` + `Device` setup with the pipelines kept on disk.
 pub fn GpuState.finish_vk_bg_prep(
     mut g: GpuState,
     w: u32,
@@ -546,7 +525,6 @@ pub fn GpuState.finish_vk_bg_prep(
     zrowui_gpu_vulkan.VkDlBridgeC,
     zrowui_gpu_vulkan.VkSpvC,
     zrowui_ffi_shims.ThreadShimC,
-    std.sys.Fs,
 } fails { zrowui_gpu_core.GpuError } {
     if g.has_vk_device {
         return
@@ -557,18 +535,13 @@ pub fn GpuState.finish_vk_bg_prep(
         g.phase = .Failed
         fail .NoDevice
     }
-    let db = zrowui_gpu_vulkan.DeviceBuild.default()
-    if !g.vk_bg_cache_dir.is_empty() {
-        db.has_cache_dir = true
-        db.cache_dir = g.vk_bg_cache_dir.clone()
-    }
-    let built = zrowui_gpu_vulkan.build_core_from_bg(job, move db) catch {
+    let built = zrowui_gpu_vulkan.build_core_from_bg(job, g.vk_bg_cache_dir) catch {
         e => {
             g.phase = .Failed
             fail e
         },
     }
-    let dev = zrowui_gpu_vulkan.Device.finish_no_fs(move built.core, w, h, max_instances) catch {
+    let dev = zrowui_gpu_vulkan.Device.finish(move built.core, w, h, max_instances) catch {
         e => {
             g.phase = .Failed
             fail e
@@ -586,23 +559,7 @@ pub fn GpuState.finish_vk_bg_prep(
     g.seen_color_reclaims = 0u32
 }
 
-/// True when the active Vulkan device has compiled new pipelines not yet persisted to disk.
-pub fn GpuState.has_dirty_vk_cache(g: GpuState) -> bool {
-    if g.vk_device is .Some(vd) {
-        return vd.core.has_dirty_cache()
-    }
-    false
-}
-
-/// Saves the Vulkan pipeline cache to disk if new pipelines were compiled since the last save.
-pub fn GpuState.flush_vk_cache_if_dirty(mut g: GpuState) needs { zrowui_gpu_vulkan.VkDlBridgeC, std.sys.Fs } {
-    if std.mem.replace(mut g.vk_device, .None) is .Some(vd) {
-        vd.core.flush_cache_if_dirty()
-        g.vk_device = .Some(move vd)
-    }
-}
-
-/// Like `start_prep_kept`, but on macOS Metal defers opening the binary archive until specialized variants or `halve` run.
+/// Like `start_prep`, but on macOS Metal defers opening the binary archive until specialized variants or `halve` run.
 pub fn GpuState.start_prep_fast(mut g: GpuState, cache_dir: str) needs {
     zrowui_gpu_metal.MetalC,
     zrowui_gpu_metal.MetalShadersC,
@@ -611,7 +568,6 @@ pub fn GpuState.start_prep_fast(mut g: GpuState, cache_dir: str) needs {
     zrowui_gpu_vulkan.VkDlBridgeC,
     zrowui_gpu_vulkan.VkSpvC,
     zrowui_ffi_shims.ThreadShimC,
-    std.sys.Fs,
 } fails { zrowui_gpu_core.GpuError } {
     match g.active_backend.resolve() {
         .Metal | .Auto => {
@@ -628,7 +584,7 @@ pub fn GpuState.start_prep_fast(mut g: GpuState, cache_dir: str) needs {
             g.phase = .Failed
             fail .Unavailable
         },
-        _ => g.start_prep_kept(cache_dir)?,
+        _ => g.start_prep(cache_dir)?,
     }
 }
 
@@ -795,22 +751,22 @@ pub fn GpuState.ensure_device(
                 return
             }
             if !g.has_vk_prep {
-                g.start_prep("")?
+                g.start_prep(zrowui_gpu_vulkan.default_pipeline_cache_dir())?
             }
             if std.mem.replace(mut g.vk_prep, .None) is .Some(vp) {
-                let core = vp.take_no_fs() catch {
+                let core = vp.take() catch {
                     e => {
                         let info = vp.info()
                         g.last_error = info.message
-                        vp.deinit_no_fs()
+                        vp.deinit()
                         g.has_vk_prep = false
                         g.phase = .Failed
                         fail e
                     },
                 }
-                vp.deinit_no_fs()
+                vp.deinit()
                 g.has_vk_prep = false
-                let dev = zrowui_gpu_vulkan.Device.finish_no_fs(move core, w, h, max_instances) catch {
+                let dev = zrowui_gpu_vulkan.Device.finish(move core, w, h, max_instances) catch {
                     e => {
                         g.phase = .Failed
                         fail e
@@ -1453,22 +1409,45 @@ fn resolve_d3d12_shades(
     }
 }
 
-fn resolve_vulkan_shades(
+/// Has the shaders of a frame made, before it is drawn. Drawing it waits for them, except in a later frame of a window: there the node of one that is not
+/// ready is plain.
+fn ask_vulkan_shades(
     mut c: zrowui_gpu_vulkan.Core, shades: [zrowui_gpu_core.Shade], own: [OwnEffect], mut effect_error: str,
-) needs { zrowui_gpu_vulkan.VkDlBridgeC, zrowui_gpu_vulkan.VkSpvC, zrowui_ffi_shims.ThreadShimC } {
+) needs { zrowui_gpu_vulkan.VkDlBridgeC, zrowui_gpu_vulkan.VkSpvC } {
     let builtins = zrowui_gpu_core.BUILTIN_EFFECTS.len()
     for sh in shades {
-        if sh.generation != zrowui_core_anim.BUILTIN_EFFECT_GEN { continue }
         let slot = sh.slot.to_u64()
-        if slot >= builtins {
-            let at = slot - builtins
-            if at >= own.len() || c.app_effect_done(at) { continue }
-            let why = c.app_effect(at, built_bytes(own[at].spirv).view_of())
-            if !why.is_empty() { effect_error = "shader ${own[at].name}: $why" }
-        } else if !c.builtin_effect(sh.slot) {
-            effect_error = "builtin shader ${zrowui_gpu_core.BUILTIN_EFFECTS[slot]}: the driver refused it"
+        if sh.generation != zrowui_core_anim.BUILTIN_EFFECT_GEN || slot >= builtins + own.len() || !(c.effect_state(slot) is .New) { continue }
+        let spirv: Vec<u8> = []
+        if slot < builtins { spirv = zrowui_gpu_vulkan.effect_spv_bytes(sh.slot) } else {
+            match zrowui_gpu_vulkan.spirv_unpacked(built_bytes(own[slot - builtins].spirv).view_of()) {
+                .Some(s) => { spirv = s },
+                .None => { effect_error = "shader ${own[slot - builtins].name}: its SPIR-V is damaged, run `zrowui shaders` again" },
+            }
+        }
+        c.ask_effect(slot, spirv.view_of())
+    }
+}
+
+/// After the frame: whether one of its shaders is still being made, so that another frame has to come. Says which one the driver refused.
+fn vulkan_shades_wait(
+    mut c: zrowui_gpu_vulkan.Core, shades: [zrowui_gpu_core.Shade], own: [OwnEffect], mut effect_error: str,
+) -> bool needs { zrowui_gpu_vulkan.VkDlBridgeC } {
+    let builtins = zrowui_gpu_core.BUILTIN_EFFECTS.len()
+    let waits = false
+    for sh in shades {
+        let slot = sh.slot.to_u64()
+        if sh.generation != zrowui_core_anim.BUILTIN_EFFECT_GEN || slot >= builtins + own.len() { continue }
+        match c.effect_state(slot) {
+            .Made => { waits = true },
+            .Refused if effect_error.is_empty() => {
+                effect_error = if slot < builtins { "builtin shader ${zrowui_gpu_core.BUILTIN_EFFECTS[slot]}: the driver refused it" }
+                    else { "shader ${own[slot - builtins].name}: the driver refused it" }
+            },
+            _ => {},
         }
     }
+    waits
 }
 
 pub fn submit_offscreen(
@@ -1581,9 +1560,10 @@ pub fn submit_offscreen(
                 fail .Unavailable
             }
             let r: Result<zrowui_gpu_core.FrameTimes, zrowui_gpu_core.GpuError> = try {
-                resolve_vulkan_shades(mut vd.core, frame.shades.view_of(), g.own_effects.view_of(), mut g.effect_error)
+                ask_vulkan_shades(mut vd.core, frame.shades.view_of(), g.own_effects.view_of(), mut g.effect_error)
                 .Ok(vd.main.render_frame(mut vd.core, frame, gpu_clear)?)
             } catch { e => .Err(e) }
+            let _ = vulkan_shades_wait(mut vd.core, frame.shades.view_of(), g.own_effects.view_of(), mut g.effect_error)
             let _keep_imgs: u64 = 0u64
             for i in 0u64..image_payloads.len() {
                 _keep_imgs += image_payloads[i].pixels.len()
@@ -1635,9 +1615,10 @@ fn submit_vulkan_present(
         fail .Unavailable
     }
     let r: Result<zrowui_gpu_core.FrameTimes, zrowui_gpu_core.GpuError> = try {
-        resolve_vulkan_shades(mut vd.core, frame.shades.view_of(), g.own_effects.view_of(), mut g.effect_error)
+        ask_vulkan_shades(mut vd.core, frame.shades.view_of(), g.own_effects.view_of(), mut g.effect_error)
         .Ok(vd.main.render_frame_present(mut vd.core, frame, gpu_clear)?)
     } catch { e => .Err(e) }
+    g.effects_wait = vulkan_shades_wait(mut vd.core, frame.shades.view_of(), g.own_effects.view_of(), mut g.effect_error)
     let _keep_imgs: u64 = 0u64
     for i in 0u64..image_payloads.len() {
         _keep_imgs += image_payloads[i].pixels.len()
@@ -1795,9 +1776,10 @@ pub fn submit_and_read_offscreen_ptr(
                 fail .Unavailable
             }
             let r: Result<zrowui_gpu_core.FrameTimes, zrowui_gpu_core.GpuError> = try {
-                resolve_vulkan_shades(mut vd.core, frame.shades.view_of(), g.own_effects.view_of(), mut g.effect_error)
+                ask_vulkan_shades(mut vd.core, frame.shades.view_of(), g.own_effects.view_of(), mut g.effect_error)
                 .Ok(vd.main.render_frame(mut vd.core, frame, gpu_clear)?)
             } catch { e => .Err(e) }
+            let _ = vulkan_shades_wait(mut vd.core, frame.shades.view_of(), g.own_effects.view_of(), mut g.effect_error)
             let _keep_imgs: u64 = 0u64
             for i in 0u64..image_payloads.len() {
                 _keep_imgs += image_payloads[i].pixels.len()
@@ -1957,9 +1939,10 @@ pub fn submit_and_read_offscreen(
                 fail .Unavailable
             }
             let r: Result<zrowui_gpu_core.FrameTimes, zrowui_gpu_core.GpuError> = try {
-                resolve_vulkan_shades(mut vd.core, frame.shades.view_of(), g.own_effects.view_of(), mut g.effect_error)
+                ask_vulkan_shades(mut vd.core, frame.shades.view_of(), g.own_effects.view_of(), mut g.effect_error)
                 .Ok(vd.main.render_frame(mut vd.core, frame, gpu_clear)?)
             } catch { e => .Err(e) }
+            let _ = vulkan_shades_wait(mut vd.core, frame.shades.view_of(), g.own_effects.view_of(), mut g.effect_error)
             let _keep_imgs: u64 = 0u64
             for i in 0u64..image_payloads.len() {
                 _keep_imgs += image_payloads[i].pixels.len()

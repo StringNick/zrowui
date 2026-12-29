@@ -1,0 +1,250 @@
+// Which pipelines a frame is drawn with, and when they are made. The driver compiles a pipeline for up to a second, so no frame does that:
+// threads make them (c/vk_builder.c), and the last one writes the cache to disk.
+//
+// The first frame asks for one pipeline for just what it draws, which is quickest, and waits for it. It also waits a moment for its shaders, so that a node
+// with one does not start plain. After it a window has `general` made, which draws everything, and those of the effects. A later frame takes one that is
+// ready and covers it. While there is none it is not drawn: it fails with `.Busy`, the window keeps its picture, the program goes on, and the frame comes
+// again. A frame without a window has no later one, so it waits.
+namespace zrowui_gpu_vulkan
+
+const LANE_GENERAL: u32 = 0u32
+const LANE_EFFECTS: u32 = 1u32
+const LANE_EXACT: u32 = 2u32
+const LANE_SHADERS: u32 = 3u32
+/// So long the first frame of a window waits for its shaders, once it has everything else. With a full cache they take a few milliseconds.
+const SHADERS_PATIENCE_NS: u64 = 250_000_000u64
+/// So many frames of a window that something wider drew are worth a pipeline of their own, up to a fifth faster.
+const FRAMES_FOR_EXACT: u8 = 30u8
+const EXACT_MAX: u64 = 24u64
+
+/// A pipeline that was asked for. Without a ticket nobody has asked.
+@derive(Copy, Eq, Show, Default)
+pub struct Build {
+    pub ticket: u32
+    pub pipe: u64
+    pub refused: bool
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct PipelineSet {
+    pub general: Build
+    pub replace: Build
+    pub halve: Build
+    pub fx6a_down: Build
+    pub fx6a_gaussian: Build
+    pub fx6a_copy: Build
+}
+
+/// The pipelines for only what a frame draws.
+pub struct ExactPipelines {
+    pub of_class: [Build; 256]
+    pub frames: [u8; 256]
+    pub asked: Vec<u32>
+}
+
+pub fn ExactPipelines.new() -> ExactPipelines { ExactPipelines { of_class: [Build.default(); 256], frames: [0u8; 256], asked: [] } }
+
+/// What one frame has to be drawn with.
+@derive(Copy, Eq, Show, Default)
+pub struct FrameNeed {
+    /// It has batches that are not `CLASS_REPLACE`.
+    pub draws: bool
+    /// Every one of them says what it draws. Else only `general` will do.
+    pub classed: bool
+    /// The class of the pipeline that draws them all and nothing more.
+    pub exact: u32
+    /// The features they use together.
+    pub features: u32
+    pub replace: bool
+}
+
+/// One pipeline for the whole frame: to change it between two batches costs more than what it could leave out.
+pub fn frame_need_vk(batches: [zrowui_gpu_core.Batch]) -> FrameNeed {
+    let need = FrameNeed { draws: false, classed: true, exact: 0u32, features: 0u32, replace: false }
+    let all_opaque = true
+    for b in batches {
+        if b.count == 0u32 { continue }
+        if (b.pclass & zrowui_vulkan_gen.CLASS_REPLACE) != 0u32 { need.replace = true; continue }
+        need.draws = true
+        if (b.pclass & zrowui_vulkan_gen.SPEC_FLAG) == 0u32 { need.classed = false }
+        if (b.pclass & zrowui_vulkan_gen.CLASS_OPAQUE) == 0u32 { all_opaque = false }
+        need.features |= b.pclass & (0xffu32 ^ zrowui_vulkan_gen.CLASS_OPAQUE)
+    }
+    need.exact = if need.draws && all_opaque { canon_class(need.features | zrowui_vulkan_gen.CLASS_OPAQUE) } else { need.features }
+    need
+}
+
+/// Whether the pipeline of `class` draws the frame. That of an opaque class does not blend, so it draws nothing but its own.
+pub fn FrameNeed.covered_by(n: FrameNeed, class: u32) -> bool {
+    n.classed && (class == n.exact || ((class & zrowui_vulkan_gen.CLASS_OPAQUE) == 0u32 && (n.features & ~class) == 0u32))
+}
+
+/// The pipelines of one frame. 0 is one that it does not need.
+@derive(Copy, Eq, Show, Default)
+pub struct FramePipes {
+    pub draw: u64
+    pub replace: u64
+}
+
+fn Core.ask(
+    mut c: Core, lane: u32, layout: u64, rp: u64, vert: u64, frag: u64, owns: bool, spec: [u32], blend: BlendMode,
+) -> Build needs { VkDlBridgeC } {
+    if c.builder == 0u64 {
+        c.builder = VkDlBridgeC.builder_new(c.dev, c.cache, std.bytes.of_str(c.cache_path).view_of())
+    }
+    let ticket = VkDlBridgeC.builder_add(c.builder, lane, layout, rp, vert, frag, if owns { 1i32 } else { 0i32 }, spec, blend.to_u32())
+    Build { ticket: ticket, pipe: 0u64, refused: ticket == 0u32 }
+}
+
+fn Core.look(c: Core, b: Build) -> Build needs { VkDlBridgeC } {
+    if b.ticket == 0u32 || b.pipe != 0u64 || b.refused { return b }
+    let pipe: u64 = 0u64
+    let r = VkDlBridgeC.builder_look(c.builder, b.ticket, mut pipe)
+    Build { ticket: b.ticket, pipe: if r > 0i32 { pipe } else { 0u64 }, refused: r < 0i32 }
+}
+
+fn Core.ask_general(mut c: Core) needs { VkDlBridgeC } {
+    let none: [u32; 0] = []
+    if c.set.general.ticket == 0u32 {
+        c.set.general = c.ask(LANE_GENERAL, c.layouts.layout, c.passes.clear, c.programs.render_vert, c.programs.render_frag, false, none, .Over)
+    }
+}
+
+fn Core.ask_halve(mut c: Core) needs { VkDlBridgeC } {
+    let none: [u32; 0] = []
+    if c.set.halve.ticket == 0u32 { c.set.halve = c.ask(LANE_EFFECTS, c.layouts.halve_layout, 0u64, 0u64, c.programs.halve, false, none, .None) }
+}
+
+fn Core.ask_effects(mut c: Core) needs { VkDlBridgeC } {
+    let none: [u32; 0] = []
+    if c.set.fx6a_down.ticket != 0u32 { return }
+    c.set.fx6a_down = c.ask(LANE_EFFECTS, c.layouts.fx6a_layout, 0u64, 0u64, c.programs.fx6a_down, false, none, .None)
+    c.set.fx6a_gaussian = c.ask(LANE_EFFECTS, c.layouts.fx6a_layout, 0u64, 0u64, c.programs.fx6a_gaussian, false, none, .None)
+    c.set.fx6a_copy = c.ask(LANE_EFFECTS, c.layouts.copy_layout, c.passes.clear, c.programs.fx6a_vert, c.programs.fx6a_copy, false, none, .None)
+}
+
+fn Core.ask_replace(mut c: Core) needs { VkDlBridgeC } {
+    let none: [u32; 0] = []
+    if c.set.replace.ticket == 0u32 && c.info.dual_src_blend {
+        c.set.replace = c.ask(LANE_EFFECTS, c.layouts.layout, c.passes.clear, c.programs.render_vert, c.programs.render_replace, false, none, .Replace)
+    }
+}
+
+fn Core.ask_exact(mut c: Core, class: u32) needs { VkDlBridgeC } {
+    let i = class.to_u64()
+    if c.exact.of_class[i].ticket != 0u32 || c.exact.asked.len() >= EXACT_MAX { return }
+    let s = variant_shape(class)
+    let none: [u32; 0] = []
+    let spec: [u32] = if s.core { none } else { s.spec }
+    let frag = if s.core { c.programs.render_core } else { c.programs.render_frag }
+    c.exact.of_class[i] = c.ask(LANE_EXACT, c.layouts.layout, c.passes.clear, c.programs.render_vert, frag, false, spec, if s.blend { .Over } else { .None })
+    c.exact.asked.push(class)
+}
+
+fn bits_of(v: u32) -> u32 {
+    let left = v
+    let n = 0u32
+    while left != 0u32 { left &= left - 1u32; n += 1u32 }
+    n
+}
+
+/// What is ready and draws the frame with the least that it does not need.
+fn Core.pick_draw(mut c: Core, need: FrameNeed) -> u64 needs { VkDlBridgeC } {
+    let best: u64 = 0u64
+    let spare = 99u32
+    for class in c.exact.asked {
+        let i = class.to_u64()
+        c.exact.of_class[i] = c.look(c.exact.of_class[i])
+        let over = if class == need.exact { 0u32 } else { 1u32 + bits_of(class & ~need.features) }
+        if c.exact.of_class[i].pipe != 0u64 && over < spare && need.covered_by(class) { best = c.exact.of_class[i].pipe; spare = over }
+    }
+    c.set.general = c.look(c.set.general)
+    if best != 0u64 { best } else { c.set.general.pipe }
+}
+
+/// A device in software compiles a pipeline once more when it first draws with it, on the thread that shows the frames. So its window keeps to `general`.
+fn Core.keeps_to_one(c: Core) -> bool { c.info.device_type == zrowui_vulkan_gen.VK_PHYSICAL_DEVICE_TYPE_CPU.raw }
+
+/// Whether a window can draw `need` at once. If not, a pipeline for it is asked for, and `wake_fn` (`void (*)(void)`) is called when one is there. For a
+/// window that something else draws until then. Also true when the driver refuses: the frame says it.
+pub fn Core.has_pipes(mut c: Core, need: FrameNeed, wake_fn: u64) -> bool needs { VkDlBridgeC } {
+    let seen = if c.builder == 0u64 { 0u32 } else { VkDlBridgeC.builder_over(c.builder) }
+    if !need.draws || c.pick_draw(need) != 0u64 || c.set.general.refused { return true }
+    let exact = c.exact.of_class[need.exact.to_u64()]
+    if need.classed && !c.keeps_to_one() && !exact.refused && (exact.ticket != 0u32 || c.exact.asked.is_empty()) { c.ask_exact(need.exact) } else { c.ask_general() }
+    VkDlBridgeC.builder_wake(c.builder, seen, wake_fn)
+    false
+}
+
+/// The pipelines of a frame, or `.Busy` while a later frame of a window has none that covers it. `effects`: it has steps of effects, `pictures`: it may
+/// make a picture smaller. A shader of `shades` that a window does not have yet is left out of the frame.
+pub fn Core.frame_pipes(mut c: Core, need: FrameNeed, shades: [zrowui_gpu_core.Shade], effects: bool, pictures: bool, window: bool) -> FramePipes needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let one = window && c.keeps_to_one()
+    let known = !need.draws || c.pick_draw(need) != 0u64
+    if !known {
+        if need.classed && !one && (window || c.exact.asked.is_empty()) { c.ask_exact(need.exact) } else { c.ask_general() }
+    }
+    if pictures { c.ask_halve() }
+    if effects { c.ask_effects() }
+    if need.replace { c.ask_replace() }
+    let pipes = FramePipes { draw: 0u64, replace: 0u64 }
+    let waits = false
+    let patience = if !window { std.u64.MAX } else if c.drew { 0u64 } else { SHADERS_PATIENCE_NS }
+    loop {
+        let seen = if c.builder == 0u64 { 0u32 } else { VkDlBridgeC.builder_over(c.builder) }
+        if need.draws { pipes.draw = c.pick_draw(need) }
+        c.set.replace = c.look(c.set.replace)
+        c.set.halve = c.look(c.set.halve)
+        c.set.fx6a_down = c.look(c.set.fx6a_down)
+        c.set.fx6a_gaussian = c.look(c.set.fx6a_gaussian)
+        c.set.fx6a_copy = c.look(c.set.fx6a_copy)
+        pipes.replace = c.set.replace.pipe
+        let missing = need.draws && pipes.draw == 0u64
+        let exact = c.exact.of_class[need.exact.to_u64()]
+        if missing && exact.refused && c.set.general == Build.default() { c.ask_general(); continue }
+        let refused = missing && c.set.general.refused && (exact.refused || exact.ticket == 0u32)
+        if need.replace && pipes.replace == 0u64 { missing = true; refused = refused || c.set.replace.refused || !c.info.dual_src_blend }
+        if pictures && c.set.halve.pipe == 0u64 { missing = true; refused = refused || c.set.halve.refused }
+        if effects {
+            for b in [c.set.fx6a_down, c.set.fx6a_gaussian, c.set.fx6a_copy] { if b.pipe == 0u64 { missing = true; refused = refused || b.refused } }
+        }
+        if !missing {
+            if !c.shades_made(shades) || patience == 0u64 { break }
+            if !waits { waits = true; c.waited += 1u32 }
+            patience = VkDlBridgeC.builder_wait(c.builder, seen, patience)
+            continue
+        }
+        if refused { fail .ShaderCompile }
+        if window && c.drew { fail .Busy }
+        if !waits { waits = true; c.waited += 1u32 }
+        let _ = VkDlBridgeC.builder_wait(c.builder, seen, std.u64.MAX)
+    }
+    // Not beside those of the first frame: some drivers compile one after the other, and the first picture would come later.
+    if window && !c.asked_all {
+        c.asked_all = true
+        c.ask_general()
+        c.ask_halve()
+        c.ask_effects()
+        c.ask_replace()
+    }
+    if window && need.draws && need.classed && !one && c.exact.of_class[need.exact.to_u64()].ticket == 0u32 {
+        let i = need.exact.to_u64()
+        c.exact.frames[i] += 1u8
+        if c.exact.frames[i] >= FRAMES_FOR_EXACT { c.exact.frames[i] = 0u8; c.ask_exact(need.exact) }
+    }
+    pipes
+}
+
+/// Ends the threads. The one that compiles ends first, for no driver can break that off, and what it made is kept on disk.
+pub fn Core.stop_builds(c: Core) needs { VkDlBridgeC } { VkDlBridgeC.builder_stop(c.builder) }
+
+/// Destroys the pipelines. The device must not use them any more.
+fn Core.end_builds(mut c: Core) needs { VkDlBridgeC } {
+    VkDlBridgeC.builder_end(c.builder)
+    c.builder = 0u64
+    c.asked_all = false
+    c.drew = false
+    c.set = PipelineSet.default()
+    c.exact = ExactPipelines.new()
+    c.effects = EffectPrograms.new()
+}

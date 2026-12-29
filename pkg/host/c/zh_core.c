@@ -625,6 +625,10 @@ void zh_cpu_boot_retire(void) {
     if (g_system && g_system->cpu_boot_retire) g_system->cpu_boot_retire();
 }
 
+void zh_cpu_boot_resume(void) {
+    if (g_system && g_system->cpu_boot_resume) g_system->cpu_boot_resume();
+}
+
 int32_t zh_cpu_boot_raster_rgba(uint8_t *out_rgba, size_t out_len, uint32_t w, uint32_t h,
                                 const float *clear_4, size_t clear_len,
                                 uint64_t instances_ptr, uint32_t instance_count,

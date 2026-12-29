@@ -64,7 +64,7 @@ The answer is a premultiplied color that replaces what was there. Mix a transluc
 
 - `zrowui shaders` needs `glslang` and `spirv-cross`; it prints how to get them. `--tools DIR` names their folder. The two Metal libraries need `xcrun metal`, so make them on a Mac. Elsewhere the command keeps a library that still fits the body, else it leaves it out and says so.
 - A `--release` program carries only the bytes for its own system (for Apple those of macOS and iOS). A `--dev` one carries all.
-- The driver compiles a shader in the first frame that draws it, and that frame waits. The driver keeps the result on disk until it is updated or the card changes. Nobody can ship this machine code ahead.
+- The driver compiles a shader when it is first drawn. On macOS, iOS and Windows that frame waits. In a window on Linux and Android a thread does it: the first frame waits for it for at most 0.25 s, and in a later one the node is plain until the shader is there. The rest is drawn, and the layout does not change. A frame without a window (`shot`, a test, a film) waits everywhere. The driver keeps the result on disk until it is updated or the card changes. Nobody can ship this machine code ahead.
 - To measure a first start on Linux, run the app with `XDG_CACHE_HOME=$(mktemp -d)`. That empties the cache of the driver (NVIDIA or Mesa) and the one zrowui keeps itself, `zrowui-pipelines`.
 
 ## Which way to register

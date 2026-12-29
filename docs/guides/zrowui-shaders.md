@@ -59,13 +59,13 @@ First its text becomes bytecode. `zrowui shaders` does that on your computer, fo
 
 Then the bytecode becomes machine code. Only the driver on the computer of the user can do this, because the machine code depends on the graphics card and on the version of the driver. There are too many pairs of them, so nobody can ship it, neither you nor we.
 
-The driver does its part when the shader is first drawn, and that frame waits for it. The driver then keeps the result on the disk, so the next start is faster. On Linux with an RTX 3070 Ti the example with the drop of water opened after 1.15 s with empty caches, and after 0.33 to 0.39 s with full ones (2 starts each). Most of the first number are the shaders of zrowui itself: a small window without the drop took 1.04 s. After an update of the driver, or with another card, the first start is slow once more.
+The driver does its part when the shader is first drawn. On macOS, iOS and Windows that frame waits for it. In a window on Linux and Android a thread does the work, and only the first frame waits for it, for at most 0.25 s. In a later one the node is plain until the shader is there, and the rest of the window goes on. The driver then keeps the result on the disk, so the next start is faster. On Linux with an RTX 3070 Ti the example with the drop of water opened after 1.15 s with empty caches, and after 0.33 to 0.39 s with full ones (2 starts each). Most of the first number are the shaders of zrowui itself: a small window without the drop took 1.04 s. After an update of the driver, or with another card, the first start is slow once more.
 
 Three habits keep this small:
 
 - Change numbers, not the text. A new text is compiled again, a new number costs nothing.
 - Register each shader before the first frame that needs it.
-- Look at `shader_error()` after that frame. It says why a shader is missing.
+- Look at `shader_error()` a moment after that frame. It says why a shader is missing.
 
 ## Measure a first start
 

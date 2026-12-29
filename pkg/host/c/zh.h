@@ -185,6 +185,7 @@ int32_t zh_cpu_boot_present(uint32_t w, uint32_t h, const float *clear_4, size_t
                             const uint8_t *mask_px, size_t mask_len, uint32_t mask_w, uint32_t mask_h,
                             const uint8_t *color_px, size_t color_len, uint32_t color_w, uint32_t color_h);
 void zh_cpu_boot_retire(void);
+void zh_cpu_boot_resume(void);  // after a retire: no Vulkan surface came of it, or there is a new one
 int32_t zh_cpu_boot_raster_rgba(uint8_t *out_rgba, size_t out_len, uint32_t w, uint32_t h,
                                 const float *clear_4, size_t clear_len,
                                 uint64_t instances_ptr, uint32_t instance_count,
@@ -260,6 +261,7 @@ typedef struct zh_system {
                                 const uint8_t *mask_px, size_t mask_len, uint32_t mask_w, uint32_t mask_h,
                                 const uint8_t *color_px, size_t color_len, uint32_t color_w, uint32_t color_h);
     void (*cpu_boot_retire)(void);
+    void (*cpu_boot_resume)(void);
     const zh_tray *tray;
 } zh_system;
 

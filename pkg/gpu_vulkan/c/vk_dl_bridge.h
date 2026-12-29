@@ -158,13 +158,26 @@ int32_t zr_vk_get_pipeline_cache_data(uint64_t dev, uint64_t cache, uint8_t *out
 int32_t zr_vk_make_graphics_pipeline(uint64_t dev, uint64_t cache, uint64_t layout, uint64_t rp,
                                      uint64_t vert_mod, uint64_t frag_mod,
                                      int32_t use_spec, const uint32_t *spec_7, size_t spec_len,
-                                     uint32_t blend_mode, uint32_t flags, uint64_t *out_pipe);
-uint64_t zr_vk_compile_job(uint64_t dev, uint64_t cache, uint64_t layout, uint64_t rp, uint64_t vert_mod, uint64_t frag_mod, uint32_t blend_mode);
-uint64_t zr_vk_compile_entry(void);
-int32_t zr_vk_compile_take(uint64_t job, uint64_t *out_pipe);
+                                     uint32_t blend_mode, uint64_t *out_pipe);
 int32_t zr_vk_make_compute_pipeline(uint64_t dev, uint64_t cache, uint64_t layout, uint64_t shader_mod,
-                                    uint32_t flags, uint64_t *out_pipe);
+                                    uint64_t *out_pipe);
 void zr_vk_destroy_pipeline(uint64_t dev, uint64_t pipe);
+uint32_t zr_vk_pipelines_asked(uint64_t dev);
+
+// Pipelines made on threads, vk_builder.c.
+uint64_t zr_vk_builder_new(uint64_t dev, uint64_t cache, const uint8_t *path, size_t path_len);
+uint32_t zr_vk_builder_add(uint64_t builder, uint32_t lane, uint64_t layout, uint64_t rp, uint64_t vert, uint64_t frag, int32_t owns,
+                           const uint32_t *spec, size_t spec_len, uint32_t blend);
+int32_t zr_vk_builder_look(uint64_t builder, uint32_t ticket, uint64_t *out_pipe);
+uint32_t zr_vk_builder_over(uint64_t builder);
+uint64_t zr_vk_builder_wait(uint64_t builder, uint32_t seen, uint64_t patience_ns);
+void zr_vk_builder_wake(uint64_t builder, uint32_t seen, uint64_t wake_fn);
+void zr_vk_builder_stop(uint64_t builder);
+void zr_vk_builder_end(uint64_t builder);
+int32_t zr_vk_write_cache_file(const uint8_t *path, size_t path_len, const uint8_t *data, size_t len);
+int64_t zr_vk_read_cache_file(const uint8_t *path, size_t path_len, uint8_t *out, size_t cap);
+void zr_vk_remove_cache_file(const uint8_t *path, size_t path_len);
+size_t zr_vk_default_cache_dir(uint8_t *out, size_t cap);
 
 // Command pools, buffers, sync, queries, queue submit.
 int32_t zr_vk_make_cmd_pool(uint64_t dev, uint32_t queue_family, uint64_t *out_pool);
@@ -206,7 +219,7 @@ void zr_vk_cmd_bind_desc_sets(uint64_t dev, uint64_t cb, int32_t bind_point, uin
                               uint32_t first_set, const uint64_t *sets, size_t sets_len, uint32_t count);
 void zr_vk_cmd_push_constants(uint64_t dev, uint64_t cb, uint64_t layout, uint32_t stage_flags,
                               uint32_t offset, const uint8_t *data, uint64_t len);
-void zr_vk_cmd_set_viewport(uint64_t dev, uint64_t cb, float w, float h);
+void zr_vk_cmd_set_viewport(uint64_t dev, uint64_t cb, float x, float y, float w, float h);
 void zr_vk_cmd_set_scissor(uint64_t dev, uint64_t cb, int32_t x, int32_t y, uint32_t w, uint32_t h);
 void zr_vk_cmd_draw(uint64_t dev, uint64_t cb, uint32_t vertex_count, uint32_t instance_count,
                     uint32_t first_vertex, uint32_t first_instance);

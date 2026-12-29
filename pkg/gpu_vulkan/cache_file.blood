@@ -1,5 +1,6 @@
-// Vulkan pipeline cache file format, hashing, pruning, and atomic storage (ports zrowui gpu/vulkan/cache_file.zig).
-// Uses std.crypto.Sha256 for both filename hashing and payload integrity checksum.
+// The file that keeps the pipelines between two starts: its name, its format and how it is read (ports zrowui gpu/vulkan/cache_file.zig).
+// vk_builder.c writes it.
+// The name is a SHA-256 of what the pipelines depend on.
 namespace zrowui_gpu_vulkan
 
 pub const CACHE_MAX_FILE_BYTES: u64 = 32u64 << 20u64
@@ -8,12 +9,8 @@ pub const CACHE_VK_HEADER_LEN: u64 = 32u64
 pub const CACHE_PREFIX: str = "pipelines-"
 pub const CACHE_SUFFIX: str = ".bin"
 pub const CACHE_NAME_LEN: u64 = 46u64 // "pipelines-" (10) + 32 hex + ".bin" (4)
-pub const CACHE_TEMP_ATTEMPTS: u32 = 16u32
-pub const CACHE_TEMP_STALE_NS: i64 = 10i64 * 60i64 * 1_000_000_000i64
-pub const CACHE_KEEP_OTHERS: u64 = 3u64
-pub const CACHE_OTHER_MAX_AGE_NS: i64 = 30i64 * 86_400i64 * 1_000_000_000i64
 
-const CACHE_MAGIC: [u8; 8] = [0x5au8, 0x52u8, 0x56u8, 0x4bu8, 0x50u8, 0x43u8, 0x30u8, 0x31u8] // "ZRVKPC01"
+const CACHE_MAGIC: [u8; 8] = [0x5au8, 0x52u8, 0x56u8, 0x4bu8, 0x50u8, 0x43u8, 0x30u8, 0x32u8] // "ZRVKPC02"
 const VK_HEADER_VERSION_ONE: u32 = 1u32
 
 @derive(Copy, Eq, Show)
@@ -94,41 +91,12 @@ pub fn embedded_cache_file_name(vendor_id: u32, device_id: u32, driver_version: 
     (try std.text.from_utf8_slice(buf[0u64..capped])).ok() ?? ""
 }
 
-/// 64-bit integrity checksum over the payload (SHA-256 first 8 bytes LE).
+/// FNV-1a over 64 bits, as `checksum` in c/vk_builder.c, which writes the file. It has to find a file that was damaged, not one that was forged.
+@overflow(wrap)
 pub fn cache_checksum(payload: [u8]) -> u64 {
-    let h = std.crypto.Sha256.new()
-    h.update(std.bytes.of_str("ZRVKPC01").view_of())
-    h.update(payload)
-    let d = h.finish()
-    read_u64_le(d, 0u64)
-}
-
-pub fn cache_encode_header(payload: [u8]) -> [u8; 32] {
-    let b = std.bytes.Bytes.new()
-    for i in 0u64..8u64 {
-        b.push_byte(CACHE_MAGIC[i])
-    }
-    push_u64_le(mut b, payload.len())
-    push_u64_le(mut b, cache_checksum(payload))
-    push_u64_le(mut b, 0u64)
-    let out: [u8; 32] = [0u8; 32]
-    let v = b.view_of()
-    for i in 0u64..32u64 {
-        out[i] = v[i]
-    }
-    out
-}
-
-pub fn cache_encode_file(payload: [u8]) -> Vec<u8> {
-    let hdr = cache_encode_header(payload)
-    let out: Vec<u8> = Vec.with_capacity(CACHE_HEADER_LEN + payload.len())
-    for i in 0u64..32u64 {
-        out.push(hdr[i])
-    }
-    for i in 0u64..payload.len() {
-        out.push(payload[i])
-    }
-    out
+    let h = 0xcbf2_9ce4_8422_2325u64
+    for b in payload { h = (h ^ b.to_u64()) * 0x0000_0100_0000_01b3u64 }
+    h
 }
 
 @derive(Copy, Eq, Show)
@@ -203,232 +171,32 @@ pub fn driver_header_matches(payload: [u8], id: CacheIdentity) -> bool {
     true
 }
 
-@derive(Copy, Eq, Show)
-pub struct CacheSeen {
-    pub mtime_ns: i64
-    pub is_temp: bool
-    pub delete: bool
-}
-
-/// Marks entries to prune: stale temp files, files older than 30 days, or beyond the 3 newest others.
-pub fn choose_prune(mut entries: [CacheSeen], now_ns: i64) {
-    let n = entries.len()
-    for i in 0u64..n {
-        let e = entries[i]
-        let age = now_ns - e.mtime_ns
-        if e.is_temp {
-            entries[i].delete = age > CACHE_TEMP_STALE_NS
-            continue
-        }
-        let newer: u64 = 0u64
-        for j in 0u64..n {
-            let o = entries[j]
-            if o.is_temp || j == i {
-                continue
-            }
-            if o.mtime_ns > e.mtime_ns || (o.mtime_ns == e.mtime_ns && j < i) {
-                newer += 1u64
-            }
-        }
-        entries[i].delete = age > CACHE_OTHER_MAX_AGE_NS || newer >= CACHE_KEEP_OTHERS
-    }
-}
-
-@derive(Copy, Eq, Show)
-pub enum CacheArchiveOutcome {
-    None,
-    Hit,
-    Miss,
-    Corrupt,
-}
-
-/// In-memory/FS pipeline cache store tracking written bytes, write counts, and discard counts.
-pub struct CacheStore {
-    pub dir_path: str
-    pub name: str
-    pub id: CacheIdentity
-    pub written: Vec<u8>
-    pub writes: u32
-    pub discards: u32
-    pub temp_seq: u32
-}
-
-pub fn CacheStore.full_path(s: CacheStore) -> str {
-    std.path.join(s.dir_path, s.name)
-}
-
-pub struct CacheStoreOpened {
-    pub store: CacheStore
-    pub archive: CacheArchiveOutcome
+/// What was found on disk. Without a file the path is where it will be written.
+pub struct CacheOpened {
+    pub path: str
+    pub payload: Vec<u8>
+    pub archive: zrowui_gpu_core.PrepArchive
     pub bytes: u64
-    pub corrupt: Option<CacheCorrupt>
 }
 
-fn empty_cache_store(dir_path: str, name: str, id: CacheIdentity) -> CacheStore {
-    CacheStore {
-        dir_path: dir_path.clone(),
-        name: name.clone(),
-        id: id,
-        written: [],
-        writes: 0u32,
-        discards: 0u32,
-        temp_seq: 0u32,
-    }
+/// `ZROWUI_PIPELINE_CACHE_DIR`, or `zrowui-pipelines` in the folder for caches of the user on Linux. "" for nowhere.
+pub fn default_pipeline_cache_dir() -> str needs { VkDlBridgeC } {
+    let buf: [u8; 1024] = [0u8; 1024]
+    let n = VkDlBridgeC.default_cache_dir(mut buf)
+    (try std.text.from_utf8_slice(buf[0u64..n])).ok() ?? ""
 }
 
-fn read_cache_bounded(full: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let fd = std.sys.Fs.open(full, .ReadNonBlockNoFollow) catch {
-        std.sys.IoError { .. } => { return .None },
+/// Reads the cache of this device. One that is damaged or of another driver is deleted.
+pub fn cache_open(dir_path: str, name: str, id: CacheIdentity) -> CacheOpened needs { VkDlBridgeC } {
+    let path = std.path.join(dir_path, name)
+    let at = std.bytes.of_str(path)
+    let none: [u8; 1] = [0u8]
+    let len = VkDlBridgeC.read_cache_file(at.view_of(), mut none[0u64..0u64])
+    if len < 0i64 { return CacheOpened { path: path, payload: [], archive: .Miss, bytes: 0u64 } }
+    let bytes: Vec<u8> = Vec.filled(len.to_u64(), 0u8)
+    if VkDlBridgeC.read_cache_file(at.view_of(), mut bytes.items.slice_mut(0u64, len.to_u64())) == len && cache_decode(bytes.view_of()) is .Ok { payload } {
+        if driver_header_matches(payload.view_of(), id) { return CacheOpened { path: path, payload: payload, archive: .Hit, bytes: len.to_u64() } }
     }
-    defer { let _cl = try std.sys.Fs.close(fd) }
-    let st = std.sys.Fs.stat_fd(fd) catch {
-        std.sys.IoError { .. } => { return .None },
-    }
-    if st.kind != .File || st.len > CACHE_MAX_FILE_BYTES {
-        return .None
-    }
-    let cap = if st.len < CACHE_MAX_FILE_BYTES { st.len } else { CACHE_MAX_FILE_BYTES }
-    let buf = std.bytes.Bytes.with_capacity(cap)
-    while buf.len() <= CACHE_MAX_FILE_BYTES {
-        let want = (CACHE_MAX_FILE_BYTES + 1u64) - buf.len()
-        let got = std.sys.Fs.read_some_max(fd, mut buf, want) catch {
-            std.sys.IoError { .. } => { return .None },
-        }
-        if got == 0u64 {
-            break
-        }
-    }
-    if buf.len() > CACHE_MAX_FILE_BYTES {
-        return .None
-    }
-    .Some(std.bytes.Bytes.into_vec(move buf))
-}
-
-pub fn CacheStore.open(dir_path: str, name: str, id: CacheIdentity) -> Option<CacheStoreOpened> needs { std.sys.Fs } {
-    std.sys.Fs.make_dir_all(dir_path) catch { std.sys.IoError { .. } => { return .None } }
-    let full = std.path.join(dir_path, name)
-    let exists = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
-    if !exists {
-        return .Some(CacheStoreOpened {
-            store: empty_cache_store(dir_path, name, id),
-            archive: .Miss,
-            bytes: 0u64,
-            corrupt: .None,
-        })
-    }
-    let .Some(bytes) = read_cache_bounded(full) else {
-        let _rm = try std.sys.Fs.remove(full)
-        return .Some(CacheStoreOpened {
-            store: empty_cache_store(dir_path, name, id),
-            archive: .Corrupt,
-            bytes: 0u64,
-            corrupt: .Some(.Length),
-        })
-    }
-    let total = bytes.len()
-    match cache_decode(bytes.view_of()) {
-        .Corrupt { why } => {
-            let _rm = try std.sys.Fs.remove(full)
-            .Some(CacheStoreOpened {
-                store: CacheStore {
-                    dir_path: dir_path.clone(),
-                    name: name.clone(),
-                    id: id,
-                    written: [],
-                    writes: 0u32,
-                    discards: 0u32,
-                    temp_seq: 0u32,
-                },
-                archive: .Corrupt,
-                bytes: 0u64,
-                corrupt: .Some(why),
-            })
-        }
-        .Ok { payload } => {
-            if !driver_header_matches(payload.view_of(), id) {
-                let _rm = try std.sys.Fs.remove(full)
-                return .Some(CacheStoreOpened {
-                    store: CacheStore {
-                        dir_path: dir_path.clone(),
-                        name: name.clone(),
-                        id: id,
-                        written: [],
-                        writes: 0u32,
-                        discards: 0u32,
-                        temp_seq: 0u32,
-                    },
-                    archive: .Corrupt,
-                    bytes: 0u64,
-                    corrupt: .Some(.DriverHeader),
-                })
-            }
-            .Some(CacheStoreOpened {
-                store: CacheStore {
-                    dir_path: dir_path.clone(),
-                    name: name.clone(),
-                    id: id,
-                    written: payload,
-                    writes: 0u32,
-                    discards: 0u32,
-                    temp_seq: 0u32,
-                },
-                archive: .Hit,
-                bytes: total,
-                corrupt: .None,
-            })
-        }
-    }
-}
-
-fn bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    for i in 0u64..a.len() {
-        if a[i] != b[i] {
-            return false
-        }
-    }
-    true
-}
-
-/// Saves `payload` only when it differs from what the store believes is on disk.
-/// Delegates to `std.sys.Fs.write`, which performs exclusive `(pid, nonce)` temp-file creation, fsync, and atomic rename.
-pub fn CacheStore.save_ok(mut s: CacheStore, payload: [u8]) -> bool needs { std.sys.Fs } {
-    if bytes_eq(payload, s.written.view_of()) {
-        return true
-    }
-    if CACHE_HEADER_LEN + payload.len() > CACHE_MAX_FILE_BYTES {
-        return false
-    }
-    let encoded = cache_encode_file(payload)
-    s.temp_seq += 1u32
-    let dst_path = s.full_path()
-    let wrote = try {
-        std.sys.Fs.write(dst_path, encoded)?
-        true
-    } catch {
-        _ => false,
-    }
-    if !wrote {
-        return false
-    }
-    let copy: Vec<u8> = Vec.with_capacity(payload.len())
-    for i in 0u64..payload.len() {
-        copy.push(payload[i])
-    }
-    s.written = copy
-    s.writes += 1u32
-    true
-}
-
-pub fn CacheStore.save(mut s: CacheStore, payload: [u8]) needs { std.sys.Fs } {
-    let _ = s.save_ok(payload)
-}
-
-/// Deletes the file the driver refused and forgets its cached payload so the next save writes anew.
-pub fn CacheStore.discard(mut s: CacheStore) needs { std.sys.Fs } {
-    let _rm = try std.sys.Fs.remove(s.full_path())
-    s.written.clear()
-    s.discards += 1u32
+    VkDlBridgeC.remove_cache_file(at.view_of())
+    CacheOpened { path: path, payload: [], archive: .Corrupt, bytes: 0u64 }
 }

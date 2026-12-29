@@ -44,7 +44,6 @@ pub enum DeadKind {
     View,
     Swapchain,
     Semaphore,
-    Pipeline,
 }
 
 @derive(Copy, Eq, Show)
@@ -176,16 +175,6 @@ pub struct AtlasUse {
     pub color_view: u64
 }
 
-/// Target format pipeline handles returned by `Core.format_pipes`.
-@derive(Copy, Eq, Show, Default)
-pub struct FormatPipes {
-    pub is_bgra: bool
-    pub clear_rp: u64
-    pub load_rp: u64
-    pub general_pipe: u64
-    pub copy_pipe: u64
-}
-
 /// Shared Vulkan device state. Owned explicitly (no mutable globals).
 pub struct Core {
     pub inst: VkInstance
@@ -223,22 +212,21 @@ pub struct Core {
     pub layouts: Layouts
     pub programs: Programs
     pub set: PipelineSet
+    pub exact: ExactPipelines
     pub cache: u64
-    pub probe: CompileProbe
-    pub saved_compiles: u32
-    pub has_store: bool
-    pub store: CacheStore
+    /// Of vk_builder.c. 0 until a pipeline is asked for.
+    pub builder: u64
+    /// The pipelines that a window may need were asked for.
+    pub asked_all: bool
+    /// A frame was drawn, so the next one may stay away for a moment.
+    pub drew: bool
+    /// Frames that waited for a pipeline.
+    pub waited: u32
+    /// Where the cache is kept, "" when nowhere.
+    pub cache_path: str
     pub loaded: Vec<u8>
     pub archive: zrowui_gpu_core.PrepArchive
     pub archive_bytes: u64
-
-    pub variants: Variants
-    pub bgra_ready: bool
-    pub bgra_passes: TargetPasses
-    pub bgra_general: u64
-    pub bgra_copy: u64
-    pub bgra_variants: Variants
-    pub bgra_ns: u64
 
     pub uploads: Uploads
     pub queued: Vec<QueuedFrame>
@@ -278,7 +266,6 @@ pub fn Core.new_empty(
     mem_type_count: u32,
     mem_type_flags: [u32; 32],
 ) -> Core {
-    let first_use = builds_at_first_use(info.driver_id, info.driver_info)
     Core {
         inst: inst,
         phys: phys,
@@ -336,39 +323,17 @@ pub fn Core.new_empty(
             render_replace: 0u64,
             effect_vert: 0u64,
         },
-        set: PipelineSet {
-            general: 0u64,
-            replace: 0u64,
-            halve: 0u64,
-            fx6a_down: 0u64,
-            fx6a_gaussian: 0u64,
-            fx6a_copy: 0u64,
-            general_ns: 0u64,
-            total_ns: 0u64,
-        },
+        set: PipelineSet.default(),
+        exact: ExactPipelines.new(),
         cache: 0u64,
-        probe: CompileProbe.new(info.cache_control),
-        saved_compiles: 0u32,
-        has_store: false,
-        store: CacheStore {
-            dir_path: "",
-            name: "",
-            id: CacheIdentity { vendor_id: 0u32, device_id: 0u32, cache_uuid: [0u8; 16] },
-            written: Vec.new(),
-            writes: 0u32,
-            discards: 0u32,
-            temp_seq: 0u32,
-        },
+        builder: 0u64,
+        asked_all: false,
+        drew: false,
+        waited: 0u32,
+        cache_path: "",
         loaded: Vec.new(),
         archive: .None,
         archive_bytes: 0u64,
-        variants: Variants.new(first_use),
-        bgra_ready: false,
-        bgra_passes: TargetPasses { clear: 0u64, load: 0u64 },
-        bgra_general: 0u64,
-        bgra_copy: 0u64,
-        bgra_variants: Variants.new(first_use),
-        bgra_ns: 0u64,
         uploads: Uploads.empty(),
         queued: Vec.new(),
         atlas_pool: Vec.new(),
@@ -541,7 +506,6 @@ fn Core.free_dead_item(mut c: Core, item: DeadItem) needs { VkDlBridgeC } {
         .View => VkDlBridgeC.destroy_image_view(c.dev, item.handle),
         .Swapchain => VkDlBridgeC.swapchain_destroy(c.dev, item.handle),
         .Semaphore => VkDlBridgeC.destroy_semaphore(c.dev, item.handle),
-        .Pipeline => VkDlBridgeC.destroy_pipeline(c.dev, item.handle),
     }
 }
 
@@ -1105,114 +1069,12 @@ pub fn Core.flush_queued(mut c: Core) -> Vec<(u64, u32, Option<u64>)> needs { Vk
     results
 }
 
-pub fn Core.rgba_pipes(c: Core) -> FormatPipes {
-    FormatPipes {
-        is_bgra: false,
-        clear_rp: c.passes.clear,
-        load_rp: c.passes.load,
-        general_pipe: c.set.general,
-        copy_pipe: c.set.fx6a_copy,
-    }
-}
-
 pub fn sub_sat_u64(a: u64, b: u64) -> u64 {
     if a > b { a - b } else { 0u64 }
 }
 
-pub fn Core.format_pipes(mut c: Core, format: TargetFormat) -> FormatPipes needs { VkDlBridgeC, zrowui_ffi_shims.ThreadShimC } fails { zrowui_gpu_core.GpuError } {
-    match format {
-        .Rgba8 => {
-            let _ = c.ensure_general_pipeline()?
-            c.ensure_fx6a_pipelines()?
-            c.rgba_pipes()
-        },
-        .Bgra8 => {
-            if !c.bgra_ready {
-                let t0 = zrowui_ffi_shims.ThreadShimC.monotonic_ns()
-                let passes = TargetPasses.create(c.dev, TargetFormat.Bgra8.vk_format())?
-                let general = create_general_pipeline(c.dev, c.cache, mut c.probe, c.layouts, passes.clear, c.programs) catch {
-                    e => {
-                        passes.destroy(c.dev)
-                        fail e
-                    },
-                }
-                let copy = create_copy_pipeline(c.dev, c.cache, mut c.probe, c.layouts, passes.clear, c.programs) catch {
-                    e => {
-                        VkDlBridgeC.destroy_pipeline(c.dev, general)
-                        passes.destroy(c.dev)
-                        fail e
-                    },
-                }
-                c.bgra_passes = passes
-                c.bgra_general = general
-                c.bgra_copy = copy
-                c.bgra_ns = sub_sat_u64(zrowui_ffi_shims.ThreadShimC.monotonic_ns(), t0)
-                c.bgra_ready = true
-            }
-            FormatPipes {
-                is_bgra: true,
-                clear_rp: c.bgra_passes.clear,
-                load_rp: c.bgra_passes.load,
-                general_pipe: c.bgra_general,
-                copy_pipe: c.bgra_copy,
-            }
-        },
-    }
-}
-
-pub fn Core.cache_data(c: Core) -> Vec<u8> needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
-    for _attempt in 0u32..4u32 {
-        let size: u64 = 0u64
-        let empty: [u8; 0] = []
-        check_vk(VkDlBridgeC.get_pipeline_cache_data(c.dev, c.cache, mut empty[0u64..0u64], mut size), .Resource)?
-        let buf: Vec<u8> = Vec.with_capacity(size)
-        for _i in 0u64..size {
-            buf.push(0u8)
-        }
-        let got = size
-        let r = VkDlBridgeC.get_pipeline_cache_data(c.dev, c.cache, mut buf.items.slice_mut(0u64, size), mut got)
-        if r == 0i32 {
-            if got < size {
-                return buf.slice(0u64, got)
-            }
-            return buf
-        }
-        if r != zrowui_vulkan_gen.VK_INCOMPLETE.raw {
-            check_vk(r, .Resource)?
-        }
-    }
-    fail .Resource
-}
-
-pub fn Core.has_dirty_cache(c: Core) -> bool {
-    c.has_store && c.cache != 0u64 && (c.probe.compiles + c.probe.unprobed) > c.saved_compiles
-}
-
-pub fn Core.flush_cache_if_dirty(mut c: Core) needs { VkDlBridgeC, std.sys.Fs } {
-    if !c.has_dirty_cache() {
-        return
-    }
-    let data = c.cache_data() catch {
-        _ => { return },
-    }
-    if c.store.save_ok(data.view_of()) {
-        c.saved_compiles = c.probe.compiles + c.probe.unprobed
-    }
-}
-
-pub fn Core.save_cache(mut c: Core) needs { VkDlBridgeC, std.sys.Fs } {
-    if !c.has_store || c.cache == 0u64 {
-        return
-    }
-    let data = c.cache_data() catch {
-        _ => { return },
-    }
-    c.store.save(data.view_of())
-}
-
 fn Core.drop_pre_cache(mut c: Core, is_final: bool) needs { VkDlBridgeC } {
-    c.effects.finish()
-    c.effects.drop_device(c.dev)
+    c.end_builds()
     c.pics_deinit_vk()
     c.fx_deinit_vk()
     let pending_q = std.mem.replace(mut c.queued, Vec.new())
@@ -1248,28 +1110,9 @@ fn Core.drop_pre_cache(mut c: Core, is_final: bool) needs { VkDlBridgeC } {
         c.picture_pool = 0u64
         c.empty_set = 0u64
     }
-    let v_pipes = c.variants.take_ready_pipelines()
-    for p in v_pipes {
-        VkDlBridgeC.destroy_pipeline(c.dev, p)
-    }
-    let bv_pipes = c.bgra_variants.take_ready_pipelines()
-    for p in bv_pipes {
-        VkDlBridgeC.destroy_pipeline(c.dev, p)
-    }
-    if c.bgra_general != 0u64 {
-        VkDlBridgeC.destroy_pipeline(c.dev, c.bgra_general)
-        c.bgra_general = 0u64
-    }
-    if c.bgra_copy != 0u64 {
-        VkDlBridgeC.destroy_pipeline(c.dev, c.bgra_copy)
-        c.bgra_copy = 0u64
-    }
-    c.bgra_passes.destroy(c.dev)
-    c.bgra_ready = false
 }
 
 fn Core.drop_post_cache(mut c: Core) needs { VkDlBridgeC } {
-    c.set.destroy(c.dev)
     c.programs.destroy(c.dev)
     if c.cache != 0u64 {
         VkDlBridgeC.destroy_pipeline_cache(c.dev, c.cache)
@@ -1280,28 +1123,17 @@ fn Core.drop_post_cache(mut c: Core) needs { VkDlBridgeC } {
     let _clean = c.mem.deinit_vk(c.dev)
 }
 
-pub fn Core.drop_device_objects(mut c: Core, is_final: bool) needs { VkDlBridgeC, std.sys.Fs } {
-    c.drop_pre_cache(is_final)
-    if is_final && (c.has_dirty_cache() || (c.has_store && c.cache != 0u64 && c.store.writes == 0u32 && (c.probe.compiles + c.probe.unprobed) > 0u32)) {
-        c.save_cache()
-        c.saved_compiles = c.probe.compiles + c.probe.unprobed
-    }
-    c.drop_post_cache()
-}
-
-pub fn Core.drop_device_objects_no_fs(mut c: Core, is_final: bool) needs { VkDlBridgeC } {
+pub fn Core.drop_device_objects(mut c: Core, is_final: bool) needs { VkDlBridgeC } {
     c.drop_pre_cache(is_final)
     c.drop_post_cache()
 }
 
 fn Core.retire_preflight(mut c: Core) -> bool needs { VkDlBridgeC } {
+    c.stop_builds()
     if c.dead {
         c.leaked_devices += 1u32
         return false
     }
-    c.variants.finish()
-    c.bgra_variants.finish()
-    c.effects.finish()
     if c.live_surfaces != 0u32 {
         let _ok = c.completion.finish()
         c.leaked_devices += 1u32
@@ -1318,22 +1150,11 @@ fn Core.retire_preflight(mut c: Core) -> bool needs { VkDlBridgeC } {
     true
 }
 
-pub fn Core.retire(mut c: Core) -> bool needs { VkDlBridgeC, std.sys.Fs } {
+pub fn Core.retire(mut c: Core) -> bool needs { VkDlBridgeC } {
     if !c.retire_preflight() {
         return false
     }
     c.drop_device_objects(true)
-    VkDlBridgeC.dev_destroy(c.dev)
-    c.dev = 0u64
-    c.inst.destroy()
-    true
-}
-
-pub fn Core.retire_no_fs(mut c: Core) -> bool needs { VkDlBridgeC } {
-    if !c.retire_preflight() {
-        return false
-    }
-    c.drop_device_objects_no_fs(true)
     VkDlBridgeC.dev_destroy(c.dev)
     c.dev = 0u64
     c.inst.destroy()

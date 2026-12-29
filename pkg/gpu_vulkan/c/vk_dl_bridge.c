@@ -417,6 +417,7 @@ typedef struct {
     VkResult (ZR_VK_CALL *vkGetSwapchainImagesKHR)(VkDevice, VkNonDispatchable, uint32_t *, VkNonDispatchable *);
     VkResult (ZR_VK_CALL *vkAcquireNextImageKHR)(VkDevice, VkNonDispatchable, uint64_t, VkNonDispatchable, VkNonDispatchable, uint32_t *);
     VkResult (ZR_VK_CALL *vkQueuePresentKHR)(VkQueue, const ZrVkPresentInfoKHR *);
+    atomic_uint pipelines; // that the driver was asked for
 } ZrVkDeviceObj;
 
 static void write_detail(uint8_t *buf, uint64_t cap, uint64_t *out_len, const char *s) {
@@ -2389,10 +2390,15 @@ int32_t zr_vk_get_pipeline_cache_data(uint64_t dev, uint64_t cache, uint8_t *out
     return r;
 }
 
+uint32_t zr_vk_pipelines_asked(uint64_t dev) {
+    ZrVkDeviceObj *d = (ZrVkDeviceObj *)(uintptr_t)dev;
+    return d ? atomic_load(&d->pipelines) : 0;
+}
+
 int32_t zr_vk_make_graphics_pipeline(uint64_t dev, uint64_t cache, uint64_t layout, uint64_t rp,
                                      uint64_t vert_mod, uint64_t frag_mod,
                                      int32_t use_spec, const uint32_t *spec_7, size_t spec_len,
-                                     uint32_t blend_mode, uint32_t flags, uint64_t *out_pipe) {
+                                     uint32_t blend_mode, uint64_t *out_pipe) {
     ZrVkDeviceObj *d = (ZrVkDeviceObj *)(uintptr_t)dev;
     if (!d || !out_pipe || (use_spec && (!spec_7 || spec_len < 7u))) return -1;
     ZrVkSpecializationMapEntry entries[7];
@@ -2420,51 +2426,26 @@ int32_t zr_vk_make_graphics_pipeline(uint64_t dev, uint64_t cache, uint64_t layo
     int32_t dyn[2] = { 0 /* VIEWPORT */, 1 /* SCISSOR */ };
     ZrVkPipelineDynamicStateCreateInfo ds = { VK_STYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 2, dyn };
     ZrVkGraphicsPipelineCreateInfo gpi = {
-        VK_STYPE_GRAPHICS_PIPELINE_CREATE_INFO, NULL, flags, 2, stages, &vi, &ia, NULL, &vp, &rs, &ms, NULL, &cb, &ds, layout, rp, 0, 0, -1
+        VK_STYPE_GRAPHICS_PIPELINE_CREATE_INFO, NULL, 0, 2, stages, &vi, &ia, NULL, &vp, &rs, &ms, NULL, &cb, &ds, layout, rp, 0, 0, -1
     };
     VkNonDispatchable p = 0;
+    atomic_fetch_add(&d->pipelines, 1u);
     VkResult r = d->vkCreateGraphicsPipelines(d->handle, cache, 1, &gpi, NULL, &p);
     if (r == VK_SUCCESS) *out_pipe = p;
     return r;
 }
 
-typedef struct { uint64_t dev, cache, layout, rp, vert, frag, pipe; uint32_t blend; int32_t result; } zr_vk_compile;
-
-uint64_t zr_vk_compile_job(uint64_t dev, uint64_t cache, uint64_t layout, uint64_t rp, uint64_t vert_mod, uint64_t frag_mod, uint32_t blend_mode) {
-    zr_vk_compile *j = malloc(sizeof *j);
-    if (!j) return 0;
-    *j = (zr_vk_compile){ dev, cache, layout, rp, vert_mod, frag_mod, 0, blend_mode, -1 };
-    return (uint64_t)(uintptr_t)j;
-}
-
-static uint64_t compile_run(uint64_t job) {
-    zr_vk_compile *j = (zr_vk_compile *)(uintptr_t)job;
-    j->result = zr_vk_make_graphics_pipeline(j->dev, j->cache, j->layout, j->rp, j->vert, j->frag, 0, NULL, 0, j->blend, 0, &j->pipe);
-    return 0;
-}
-
-uint64_t zr_vk_compile_entry(void) { return (uint64_t)(uintptr_t)compile_run; }
-
-// The thread has ended. A pipeline that it made is the caller's, also when the caller has no use for it any more.
-int32_t zr_vk_compile_take(uint64_t job, uint64_t *out_pipe) {
-    zr_vk_compile *j = (zr_vk_compile *)(uintptr_t)job;
-    if (!j || !out_pipe) return -1;
-    int32_t r = j->result;
-    *out_pipe = r == 0 ? j->pipe : 0;
-    free(j);
-    return r;
-}
-
 int32_t zr_vk_make_compute_pipeline(uint64_t dev, uint64_t cache, uint64_t layout, uint64_t shader_mod,
-                                    uint32_t flags, uint64_t *out_pipe) {
+                                    uint64_t *out_pipe) {
     ZrVkDeviceObj *d = (ZrVkDeviceObj *)(uintptr_t)dev;
     if (!d || !out_pipe) return -1;
     ZrVkComputePipelineCreateInfo cpi = {
-        VK_STYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, flags,
+        VK_STYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
         { VK_STYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, 0x20u, shader_mod, "main", NULL },
         layout, 0, -1
     };
     VkNonDispatchable p = 0;
+    atomic_fetch_add(&d->pipelines, 1u);
     VkResult r = d->vkCreateComputePipelines(d->handle, cache, 1, &cpi, NULL, &p);
     if (r == VK_SUCCESS) *out_pipe = p;
     return r;
@@ -2696,10 +2677,10 @@ void zr_vk_cmd_push_constants(uint64_t dev, uint64_t cb, uint64_t layout, uint32
     if (d && cb && data) d->vkCmdPushConstants((VkCommandBuffer)(uintptr_t)cb, layout, stage_flags, offset, (uint32_t)len, data);
 }
 
-void zr_vk_cmd_set_viewport(uint64_t dev, uint64_t cb, float w, float h) {
+void zr_vk_cmd_set_viewport(uint64_t dev, uint64_t cb, float x, float y, float w, float h) {
     ZrVkDeviceObj *d = (ZrVkDeviceObj *)(uintptr_t)dev;
     if (!d || !cb) return;
-    ZrVkViewport vp = { 0.0f, 0.0f, w, h, 0.0f, 1.0f };
+    ZrVkViewport vp = { x, y, w, h, 0.0f, 1.0f };
     d->vkCmdSetViewport((VkCommandBuffer)(uintptr_t)cb, 0, 1, &vp);
 }
 

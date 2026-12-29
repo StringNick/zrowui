@@ -737,6 +737,8 @@ static void linux_cpu_boot_retire(void) {
     }
 }
 
+static void linux_cpu_boot_resume(void) { if (boot_win()) g_shm_retired = false; }
+
 static int32_t linux_open(uint32_t win, const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device) {
     (void)flags; (void)gpu_device;
     if (!zlx_connect()) return ZH_UNAVAILABLE;
@@ -840,6 +842,7 @@ __attribute__((constructor)) static void linux_register(void) {
         .cpu_boot_enabled = linux_cpu_boot_enabled,
         .cpu_boot_present = linux_cpu_boot_present,
         .cpu_boot_retire = linux_cpu_boot_retire,
+        .cpu_boot_resume = linux_cpu_boot_resume,
     };
     s.uses = UINT64_MAX;  // nothing has to be declared
     s.caps = ZH_CAN_MANY_WINDOWS | 1ull << 2 | 1ull << 6;  // Clipboard, OpenUrl

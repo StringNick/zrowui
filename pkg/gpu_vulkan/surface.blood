@@ -51,45 +51,6 @@ pub fn scissor_of(b: zrowui_gpu_core.Batch, tw: u32, th: u32) -> Option<ScissorR
     .Some(ScissorRect { x: x0.to_i32(), y: y0.to_i32(), w: x1 - x0, h: y1 - y0 })
 }
 
-/// SwiftShader Android RGBA8 first-draw warm-up guard.
-pub fn warm_general(native_kind: u32, format: TargetFormat, driver_id: i32) -> bool {
-    native_kind == NATIVE_ANDROID
-        && format == .Rgba8
-        && driver_id == zrowui_vulkan_gen.VK_DRIVER_ID_GOOGLE_SWIFTSHADER.raw
-}
-
-@derive(Copy, Eq, Show)
-pub enum WarmupState {
-    Cold,
-    Pending { serial: u64, slot: u32, deadline_ns: u64 },
-    Ready,
-}
-
-pub fn WarmupState.poll(
-    mut w: WarmupState,
-    reported: u64,
-    slot_serial: u64,
-    slot_failed: bool,
-    now_ns: u64,
-) fails { zrowui_gpu_core.GpuError } {
-    match w {
-        .Pending { serial, slot: _, deadline_ns } => {
-            if reported < serial {
-                if now_ns < deadline_ns {
-                    fail .Busy
-                }
-                fail .FrameFailed
-            }
-            if slot_serial == serial && slot_failed {
-                w = .Cold
-                fail .FrameFailed
-            }
-            w = .Ready
-        },
-        _ => {},
-    }
-}
-
 /// In-place RGBA <-> BGRA swap for capture readbacks.
 pub fn swap_red_blue(mut px: [u8]) {
     let i: u64 = 0u64
@@ -208,25 +169,6 @@ pub fn Reports.new() -> Reports {
     }
 }
 
-@derive(Copy, Eq, Show)
-pub struct LayerDest {
-    pub image: u64
-    pub wait_sem: u64
-    pub signal_sem: u64
-    pub copy: bool
-    pub cseq: u32
-}
-
-@derive(Copy, Eq, Show)
-pub struct FrameDest {
-    pub framebuffer: u64
-    pub w: u32
-    pub h: u32
-    pub pipes: FormatPipes
-    pub has_layer: bool
-    pub layer: LayerDest
-}
-
 pub struct Surface {
     pub id: u64
     pub w: u32
@@ -255,7 +197,6 @@ pub struct Surface {
     pub last_drawable_ns: u64
     pub has_swap: bool
     pub swap: Swapchain
-    pub warmup: WarmupState
     pub generation: u32
     pub last_error: str
 }
@@ -400,7 +341,6 @@ pub fn Surface.create(mut c: Core, w: u32, h: u32) -> Surface needs { VkDlBridge
             test_acquire_result: 0i32,
             test_present_result: 0i32,
         },
-        warmup: .Cold,
         generation: c.generation,
         last_error: "",
     }
@@ -719,7 +659,6 @@ pub fn Surface.unbind_native(mut s: Surface, mut c: Core) -> bool needs { VkDlBr
     }
     s.swap.destroy_now(c.inst.handle, c.dev)
     s.has_swap = false
-    s.warmup = .Cold
     ok
 }
 
@@ -1104,6 +1043,8 @@ fn render_frame_impl(
     if s.holding || s.held_count != 0u32 || c.queued.len() != 0u64 {
         fail .Busy
     }
+    // Before anything of the frame is taken, so that one which is not drawn yet leaves nothing behind.
+    let pipes = c.frame_pipes(frame_need_vk(frame.batches.view_of()), frame.shades.view_of(), has_fx, needs_pics, present)?
     if present {
         s.swap.ensure(c.inst.handle, c.phys, c.dev, c.passes.clear, c.inst.android, s.w, s.h)?
         if s.swap.retired.len() > 0u64 {
@@ -1189,9 +1130,8 @@ fn render_frame_impl(
         if c.pics.cache.jobs.len() > 0u64 {
             let jobs_copy = c.pics.cache.jobs.slice(0u64, c.pics.cache.jobs.len())
             let halve_r: Result<(), zrowui_gpu_core.GpuError> = try {
-                let halve_pipe = c.ensure_halve_pipeline()?
                 record_halve_jobs(
-                    c.dev, c.layouts, halve_pipe, mut s.slots[slot_idx].compute, cb,
+                    c.dev, c.layouts, c.set.halve.pipe, mut s.slots[slot_idx].compute, cb,
                     jobs_copy.view_of(), c.pics.images.view_of(),
                 )?
                 .Ok(())
@@ -1269,12 +1209,11 @@ fn render_frame_impl(
     VkDlBridgeC.cmd_write_timestamp(c.dev, cb, zrowui_vulkan_gen.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries, 0u32)
     if has_fx {
         let fx_r: Result<(), zrowui_gpu_core.GpuError> = try {
-            c.ensure_fx6a_pipelines()?
-            let fx_target = FxTarget { framebuffer: s.target_fb, pass: c.passes.clear, copy_pipe: c.set.fx6a_copy }
+            let fx_target = FxTarget { framebuffer: s.target_fb, pass: c.passes.clear, copy_pipe: c.set.fx6a_copy.pipe }
             c.record_fx6a_vk(
                 s.fx_win_id, slot_i, cb, set0, mut s.slots[slot_idx].fx_sets, mut s.slots[slot_idx].compute,
                 mut pic_sets.items.slice_mut(0u64, pic_sets.len()),
-                frame, cc, tw, th, fx_target,
+                frame, cc, tw, th, fx_target, pipes,
             )?
             .Ok(())
         } catch { e => .Err(e) }
@@ -1302,17 +1241,12 @@ fn render_frame_impl(
             let push = encode_render_push(tw.to_f32(), th.to_f32(), 0.0f32, 0.0f32)
             let push_stages = zrowui_vulkan_gen.VK_SHADER_STAGE_VERTEX_BIT | zrowui_vulkan_gen.VK_SHADER_STAGE_FRAGMENT_BIT
             VkDlBridgeC.cmd_push_constants(c.dev, cb, c.layouts.layout, push_stages, 0u32, push[0u64..16u64])
-            VkDlBridgeC.cmd_set_viewport(c.dev, cb, tw.to_f32(), th.to_f32())
+            VkDlBridgeC.cmd_set_viewport(c.dev, cb, 0.0f32, 0.0f32, tw.to_f32(), th.to_f32())
             let bound: u64 = 0u64
             let bound_image: u32 = 0u32
             let draw_failed = false
             let insts_v = frame.instances.view_of()
             let batches_v = frame.batches.view_of()
-            let unified_pipe: u64 = match frame_spec_class_vk(batches_v) {
-                .Some(fc) => c.resolve_draw_pipeline(fc) ?? 0u64,
-                .None => c.ensure_general_pipeline() catch { _ => 0u64 },
-            }
-            let unified_spec = unified_pipe != 0u64
             let bi: u64 = 0u64
             let nb = batches_v.len()
             while bi < nb {
@@ -1322,7 +1256,7 @@ fn render_frame_impl(
                     continue
                 }
                 let (next_bi, run_first, run_count, bx0, by0, bx1, by1) =
-                    coalesce_proj_run_vk(insts_v, batches_v, bi, nb, unified_spec)
+                    coalesce_proj_run_vk(insts_v, batches_v, bi, nb, true)
                 bi = next_bi
                 let x0 = std.num.max(bx0, 0i64)
                 let y0 = std.num.max(by0, 0i64)
@@ -1342,15 +1276,7 @@ fn render_frame_impl(
                     VkDlBridgeC.cmd_bind_desc_sets(c.dev, cb, zrowui_vulkan_gen.VK_PIPELINE_BIND_POINT_GRAPHICS.raw, c.layouts.layout, 1u32, one_set[0u64..1u64], 1u32)
                     bound_image = b.image
                 }
-                let want_opt: Option<u64> = if (b.pclass & zrowui_vulkan_gen.CLASS_REPLACE) != 0u32 || !unified_spec {
-                    c.resolve_draw_pipeline(b.pclass)
-                } else {
-                    .Some(unified_pipe)
-                }
-                let .Some(want) = want_opt else {
-                    draw_failed = true
-                    break
-                }
+                let want = if (b.pclass & zrowui_vulkan_gen.CLASS_REPLACE) != 0u32 { pipes.replace } else { pipes.draw }
                 if want != bound {
                     VkDlBridgeC.cmd_bind_pipeline(c.dev, cb, zrowui_vulkan_gen.VK_PIPELINE_BIND_POINT_GRAPHICS.raw, want)
                     bound = want
@@ -1381,7 +1307,7 @@ fn render_frame_impl(
     let got_opt: Option<Acquired> = .None
     if present {
         let got_r: Result<Acquired, zrowui_gpu_core.GpuError> = try {
-            .Ok(take_image_synced(mut s, mut c)?)
+            .Ok(take_image(mut s, mut c)?)
         } catch { e => .Err(e) }
         match got_r {
             .Ok(got) => {
@@ -1475,6 +1401,7 @@ fn render_frame_impl(
     }
     s.sent_serial = serial
     if serial > s.last_serial { s.last_serial = serial }
+    if present { c.drew = true }
     if got_opt is .Some(got) {
         s.swap.submitted(got, serial)
         let shown = s.swap.images[got.index.to_u64()]
