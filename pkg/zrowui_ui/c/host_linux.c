@@ -12,12 +12,14 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -393,7 +395,6 @@ bool zlx_connect(void) {
     WL(wl_display_roundtrip)(zlx.display);
     if (!zlx.compositor || !zlx.wm || !zlx.shm) { complain("the Wayland compositor has no xdg_wm_base"); zlx_disconnect(); return false; }
     zlx_input_ready();
-    zlx_desktop_wait(120);
     return true;
 }
 
@@ -586,7 +587,128 @@ static uint64_t g_queue;         // zui_macos_host_*: events of input for the ap
 static zlx_win *g_host;
 static bool g_stopped;
 
+// ---- Triple-buffered wl_shm CPU boot presenter ----
+
+enum { ZLX_SHM_SLOTS = 3 };
+typedef struct zlx_shm_slot {
+    int fd;
+    void *map;
+    size_t size;
+    uint32_t w, h;
+    void *buffer;
+    bool busy;
+    bool retired;
+} zlx_shm_slot;
+
+static zlx_shm_slot g_shm_slots[ZLX_SHM_SLOTS] = { { .fd = -1 }, { .fd = -1 }, { .fd = -1 } };
+static bool g_shm_retired;
+
+static void shm_slot_free(zlx_shm_slot *s) {
+    if (s->buffer) {
+        REQ(s->buffer, wl_buffer_destroy);
+        WL(wl_proxy_destroy)(s->buffer);
+        s->buffer = NULL;
+    }
+    if (s->map && s->size > 0u) munmap(s->map, s->size);
+    if (s->fd >= 0) close(s->fd);
+    *s = (zlx_shm_slot){ .fd = -1 };
+}
+
+static int on_shm_buffer(const void *kind, void *target, uint32_t op, const struct wl_message *m, union wl_argument *a) {
+    (void)target; (void)m; (void)a;
+    if (op != wl_buffer_EV_release) return 0;
+    zlx_shm_slot *s = (zlx_shm_slot *)kind;
+    s->busy = false;
+    if (s->retired) shm_slot_free(s);
+    return 0;
+}
+
+static bool shm_slot_ensure(zlx_shm_slot *s, uint32_t w, uint32_t h) {
+    if (s->w == w && s->h == h && s->buffer && s->map) return true;
+    if ((uint64_t)w > (uint64_t)INT32_MAX / 4u || (uint64_t)w * (uint64_t)h > (uint64_t)INT32_MAX / 4u) return false;
+    shm_slot_free(s);
+    size_t size = (size_t)w * (size_t)h * 4u;
+    void *map = NULL;
+    int fd = zlx_memory(size, &map);
+    if (fd < 0) return false;
+    s->fd = fd;
+    s->map = map;
+    s->size = size;
+    s->w = w;
+    s->h = h;
+    void *pool = NEW(zlx.shm, wl_shm_create_pool, wl_shm_pool, NULL, fd, (int32_t)size);
+    if (!pool) { shm_slot_free(s); return false; }
+    void *buffer = NEW(pool, wl_shm_pool_create_buffer, wl_buffer, NULL, 0, (int32_t)w, (int32_t)h, (int32_t)(w * 4u), 0u /* WL_SHM_FORMAT_ARGB8888 */);
+    zlx_drop(&pool, wl_shm_pool_destroy);
+    close(fd);
+    s->fd = -1;
+    if (!buffer) { shm_slot_free(s); return false; }
+    WL(wl_proxy_add_dispatcher)(buffer, on_shm_buffer, s, NULL);
+    s->buffer = buffer;
+    return true;
+}
+
+static int32_t linux_cpu_boot_enabled(void) {
+    const char *env = getenv("ZROWUI_CPU_BOOT");
+    if (env && (strcasecmp(env, "0") == 0 || strcasecmp(env, "off") == 0 ||
+                strcasecmp(env, "false") == 0 || strcasecmp(env, "no") == 0)) {
+        return 0;
+    }
+    return (g_host && zlx.shm && !g_shm_retired) ? 1 : 0;
+}
+
+static int32_t linux_cpu_boot_present(uint32_t w, uint32_t h, const float *clear_4, size_t clear_len,
+                                      uint64_t instances_ptr, uint32_t instance_count,
+                                      const uint32_t *batches_7, size_t batches_len,
+                                      const uint8_t *mask_px, size_t mask_len, uint32_t mask_w, uint32_t mask_h,
+                                      const uint8_t *color_px, size_t color_len, uint32_t color_w, uint32_t color_h) {
+    if (!g_host || !g_host->surface || !zlx.shm || g_shm_retired) return 0;
+    if (w == 0u || h == 0u || !clear_4 || clear_len < 4u || (batches_len % 7u) != 0u) return 0;
+    if (instance_count > 0u && instances_ptr == 0u) return 0;
+    if (batches_len / 7u > (size_t)UINT32_MAX) return 0;
+    const void *insts = (const void *)(uintptr_t)instances_ptr;
+    uint32_t batch_count = (uint32_t)(batches_len / 7u);
+    if (!zh_cpu_boot_can_raster(insts, instance_count, batches_7, batch_count)) return 0;
+
+    zlx_shm_slot *slot = NULL;
+    for (int attempt = 0; attempt < 2 && !slot; attempt++) {
+        if (attempt == 1) (void)WL(wl_display_dispatch_pending)(zlx.display);
+        for (int i = 0; i < ZLX_SHM_SLOTS; i++) {
+            zlx_shm_slot *s = &g_shm_slots[i];
+            if (s->busy || s->retired) continue;
+            if (s->w == w && s->h == h && s->buffer) { slot = s; break; }
+            if (!slot) slot = s;
+        }
+    }
+    if (!slot || !shm_slot_ensure(slot, w, h)) return 0;
+    if (!zh_cpu_boot_raster((uint8_t *)slot->map, w * 4u, w, h, 0 /* ARGB8888 BGRA */,
+                            clear_4[0], clear_4[1], clear_4[2], clear_4[3],
+                            insts, instance_count, batches_7, batch_count,
+                            mask_px, mask_len, mask_w, mask_h,
+                            color_px, color_len, color_w, color_h)) {
+        return 0;
+    }
+    slot->busy = true;
+    REQ(g_host->surface, wl_surface_attach, slot->buffer, 0, 0);
+    REQ(g_host->surface, wl_surface_damage, 0, 0, 0x7FFFFFFF, 0x7FFFFFFF);
+    REQ(g_host->surface, wl_surface_commit);
+    WL(wl_display_flush)(zlx.display);
+    return 1;
+}
+
+static void linux_cpu_boot_retire(void) {
+    g_shm_retired = true;
+    for (int i = 0; i < ZLX_SHM_SLOTS; i++) {
+        zlx_shm_slot *s = &g_shm_slots[i];
+        if (!s->buffer && !s->map && s->fd < 0) continue;
+        if (!s->busy) shm_slot_free(s);
+        else s->retired = true;
+    }
+}
+
 static void linux_close(void) {
+    for (int i = 0; i < ZLX_SHM_SLOTS; i++) shm_slot_free(&g_shm_slots[i]);
+    g_shm_retired = false;
     if (g_host) {
         zlx_destroy(g_host);
         zlx_signals(false);
@@ -600,6 +722,7 @@ static void linux_close(void) {
 static int32_t linux_open(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device) {
     (void)flags; (void)gpu_device;
     if (g_host || !zlx_connect()) return ZH_UNAVAILABLE;
+    g_shm_retired = false;
     g_queue = zui_macos_host_create();
     const zlx_wish wish = { .title = title, .w = w, .h = h, .bg = bg_rgb };
     g_host = g_queue ? zlx_open((const zlx_calls *)(uintptr_t)zui_macos_host_ptr(g_queue), true, &wish) : NULL;
@@ -642,6 +765,9 @@ __attribute__((constructor)) static void linux_register(void) {
         .open = linux_open, .show = linux_show, .close = linux_close, .wait = linux_wait, .poll = linux_poll, .text = linux_text, .frames = linux_frames,
         .editor = linux_editor, .cursor = linux_cursor, .ground = linux_ground, .ask = zlx_desktop_ask, .info = zlx_desktop_info, .wake = zlx_wake,
         .display = linux_display,
+        .cpu_boot_enabled = linux_cpu_boot_enabled,
+        .cpu_boot_present = linux_cpu_boot_present,
+        .cpu_boot_retire = linux_cpu_boot_retire,
     };
     s.uses = UINT64_MAX;  // nothing has to be declared
     s.caps = 1ull << 2 | 1ull << 6;  // Clipboard, OpenUrl

@@ -334,6 +334,11 @@ struct HostLoop {
     ticked: bool
     closed: bool
     gpu_ready: bool
+    cpu_boot: bool
+    vk_bg_started: bool
+    vk_bg_failed: bool
+    pending_surface: u64
+    pending_kind: u32
     surface: u64
     generation: u32
     shown: bool
@@ -547,17 +552,56 @@ fn ring<State: std.Storable>(mut state: State, mut desk: zrowui_host.Desk, syste
 }
 
 /// Binds the surface the system gives now, or lets go of the one it takes away.
+/// While `l.cpu_boot` is active on Linux Wayland, records the surface without creating a Vulkan swapchain yet.
 fn follow_surface<Msg>(mut sess: AppSession<Msg>, mut l: HostLoop) needs { Native } {
     let kind: u32 = 0u32
     let generation: u32 = 0u32
     let native = zrowui_host.HostC.surface(mut kind, mut generation)
     if generation == l.generation { return }
+    if l.cpu_boot {
+        l.generation = generation
+        if native == 0u64 {
+            zrowui_host.HostC.cpu_boot_retire()
+            l.pending_surface = 0u64
+            l.pending_kind = 0u32
+        } else {
+            l.pending_surface = native
+            l.pending_kind = kind
+        }
+        zrowui_host.HostC.surface_done(generation)
+        sess.engine.renderer.needs_frame = true
+        return
+    }
     if l.surface != 0u64 { sess.release_surface() }
     l.surface = 0u64
     l.generation = generation
     zrowui_host.HostC.surface_done(generation)
     if native != 0u64 && sess.bind_surface(native, kind) { l.surface = native }
     sess.engine.renderer.needs_frame = true
+}
+
+/// Completes the one-way handoff from Wayland `wl_shm` CPU boot to hardware Vulkan.
+/// Creates the Vulkan device first, retires `wl_shm` before creating `VkSurfaceKHR` (Wayland explicit sync rule), then binds Vulkan.
+fn handoff_cpu_boot_to_gpu<Msg>(mut sess: AppSession<Msg>, mut l: HostLoop) -> bool needs { Native, std.sys.Fs } {
+    if !l.gpu_ready {
+        if !sess.finish_gpu_kept() { return false }
+        l.gpu_ready = true
+    }
+    zrowui_host.HostC.cpu_boot_retire()
+    l.cpu_boot = false
+    if l.pending_surface != 0u64 {
+        let native = l.pending_surface
+        let kind = l.pending_kind
+        l.pending_surface = 0u64
+        l.pending_kind = 0u32
+        if sess.bind_surface(native, kind) {
+            l.surface = native
+        } else {
+            return false
+        }
+    }
+    sess.engine.renderer.needs_frame = true
+    true
 }
 
 /// The color the system writes its clock and battery on, so that it takes words that can be read there.
@@ -632,9 +676,13 @@ fn watched_loop<State: std.Storable, Msg: std.Clone + std.Storable>(
     if rc != zrowui_host.OK { return rc }
     defer zrowui_host.HostC.close()
     let l = HostLoop {
-        bufs: NativeBuffers.new(), ticked: false, closed: false, gpu_ready: false, surface: 0u64, generation: 0u32, shown: false, frames_on: false, back_on: false, cursor_kind: -1i32, drawn_ns: 0u64, pasting: false,
+        bufs: NativeBuffers.new(), ticked: false, closed: false, gpu_ready: false,
+        cpu_boot: sess.can_cpu_boot(), vk_bg_started: false, vk_bg_failed: false,
+        pending_surface: 0u64, pending_kind: 0u32,
+        surface: 0u64, generation: 0u32, shown: false, frames_on: false, back_on: false, cursor_kind: -1i32, drawn_ns: 0u64, pasting: false,
         editor: EditorSync.new(), touch: Touch.new(), feel: PhoneFeel.new(), camera: zrowui_host.CameraWatch.new(),
     }
+    defer sess.flush_vk_cache()
     defer end_surface(mut sess, mut l)
     let no_cap: [u8; 0] = []
     let dirty = true
@@ -671,11 +719,29 @@ fn watched_loop<State: std.Storable, Msg: std.Clone + std.Storable>(
         }
         if send_asks(mut state[0], mut desk, system) { dirty = true }
         if serve_camera<State, Msg>(mut sess, mut state[0], mut desk, mut l, system) { dirty = true }
-        if !l.gpu_ready {
-            if !sess.finish_gpu() { say_no_gpu(); return -4i32 }
-            l.gpu_ready = true
+        if !l.cpu_boot {
+            if !l.gpu_ready {
+                if !sess.finish_gpu_kept() { say_no_gpu(); return -4i32 }
+                l.gpu_ready = true
+            }
+            follow_surface(mut sess, mut l)
+        } else {
+            follow_surface(mut sess, mut l)
+            // Start background Vulkan init strictly after Frame 0 has been shown (and observed by the pilot)
+            // so libwayland dlopen and Frame 0 paint never contend on glibc dl_load_lock or CPU.
+            if l.shown && !l.vk_bg_started {
+                l.vk_bg_started = true
+                sess.start_vk_bg_prep()
+            } else if l.vk_bg_started && !l.vk_bg_failed {
+                let bg = sess.poll_vk_bg_prep()
+                if bg == 1i32 || bg == 2i32 {
+                    if !handoff_cpu_boot_to_gpu(mut sess, mut l) { l.vk_bg_failed = true }
+                } else if bg < 0i32 {
+                    sess.cancel_vk_bg_prep()
+                    l.vk_bg_failed = true
+                }
+            }
         }
-        follow_surface(mut sess, mut l)
         if sess.wakes_now() { sess.engine.renderer.needs_frame = true }
         // While the display ticks it says when: more than one frame for a tick would only wait in a queue.
         let due = !l.frames_on || l.ticked || !l.shown || zrowui_ffi_shims.monotonic_ns() >= l.drawn_ns + TICK_LATE_MS.to_u64() * 1_000_000u64
@@ -718,15 +784,29 @@ fn watched_loop<State: std.Storable, Msg: std.Clone + std.Storable>(
             l.drawn_ns = zrowui_ffi_shims.monotonic_ns()
             let given = watch.before(sess.engine)
             let drawn = false
-            if l.surface != 0u64 {
-                drawn = try { let _ = sess.present_layer(did_layout, .Async, mut no_cap)?; true } catch { err => { sess.frame_failed(err); false } }
-                if drawn {
-                    let _ = sess.follow_selection(mut l.touch)
-                    serve_menu<Msg>(mut sess, mut l, desk.screen.caps)
-                    zrowui_host.HostC.presented(sess.config.width, sess.config.height)
-                    if sess.ground_under_bar(desk.screen) is .Some(rgb) { zrowui_host.HostC.set_ground(rgb) }
-                    if !l.shown { l.shown = true; zrowui_host.HostC.show() }
+            if l.cpu_boot && l.pending_surface != 0u64 {
+                drawn = sess.present_cpu_boot(did_layout)
+                if !drawn {
+                    // Frame requires a GPU-only feature (shadow, blur, image, gradient, squircle, etc.):
+                    // hand off synchronously to Vulkan now and render the frame honestly on GPU.
+                    if !l.vk_bg_started {
+                        l.vk_bg_started = true
+                        sess.start_vk_bg_prep()
+                    }
+                    if !handoff_cpu_boot_to_gpu(mut sess, mut l) { say_no_gpu(); return -4i32 }
+                    if l.surface != 0u64 {
+                        drawn = try { let _ = sess.present_layer(true, .Async, mut no_cap)?; true } catch { err => { sess.frame_failed(err); false } }
+                    }
                 }
+            } else if l.surface != 0u64 {
+                drawn = try { let _ = sess.present_layer(did_layout, .Async, mut no_cap)?; true } catch { err => { sess.frame_failed(err); false } }
+            }
+            if drawn {
+                let _ = sess.follow_selection(mut l.touch)
+                serve_menu<Msg>(mut sess, mut l, desk.screen.caps)
+                zrowui_host.HostC.presented(sess.config.width, sess.config.height)
+                if sess.ground_under_bar(desk.screen) is .Some(rgb) { zrowui_host.HostC.set_ground(rgb) }
+                if !l.shown { l.shown = true; zrowui_host.HostC.show() }
             }
             // Without a surface nothing was laid out or drawn: that is no frame, though the views may have been built.
             if drawn {
@@ -734,8 +814,12 @@ fn watched_loop<State: std.Storable, Msg: std.Clone + std.Storable>(
                 watch.after(sess.engine, given, l.drawn_ns, l.frames_on)
                 watch_grew = watch.frames.len() > prev_watch
             }
-            let more = l.surface != 0u64 && (sess.engine.renderer.wants_another_frame() || l.touch.is_thrown())
+            let has_surface = l.surface != 0u64 || (l.cpu_boot && l.pending_surface != 0u64)
+            let more = has_surface && (sess.engine.renderer.wants_another_frame() || l.touch.is_thrown())
             if more != l.frames_on { l.frames_on = more; zrowui_host.HostC.set_frames(if more { 1i32 } else { 0i32 }) }
+            if drawn && l.gpu_ready && !l.frames_on && sess.has_dirty_vk_cache() {
+                sess.flush_vk_cache()
+            }
         } else { watch.quiet(dirty || sess.engine.renderer.wants_another_frame()) }
         if (back || desk.back) != l.back_on { l.back_on = back || desk.back; zrowui_host.HostC.set_back(if l.back_on { 1i32 } else { 0i32 }) }
         l.editor.publish(mut sess)
@@ -749,8 +833,9 @@ fn watched_loop<State: std.Storable, Msg: std.Clone + std.Storable>(
         }
         // A frame may have made events of its own, as a list that was pulled does. They must not wait for the next one from outside.
         if deliver<State, Msg>(mut sess, mut state[0], mut desk, take) { dirty = true; continue }
-        // When a watched frame completed while the display link is off (e.g. Frame 0), let the pilot observe it immediately without waiting on an unrelated OS event.
-        if watch_grew && !l.frames_on { continue }
+        // When a watched frame completed while the display link is off (e.g. Frame 0), let the pilot observe it immediately;
+        // also kick off background Vulkan prep immediately on the turn after Frame 0 shows on non-watched static apps.
+        if (watch_grew && !l.frames_on) || (l.cpu_boot && l.shown && !l.vk_bg_started) { continue }
         // Closed by the events of this turn: nothing may come any more that would end a sleep.
         if l.closed { break }
         let rest = if l.frames_on { TICK_LATE_MS } else { sess.rest_ms(l.touch.next_wake_ns(), REST_MS) }

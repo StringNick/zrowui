@@ -477,6 +477,48 @@ void zh_wake(void) {
     zh_lock_release();
 }
 
+uint64_t zh_wake_fn_ptr(void) { return (uint64_t)(uintptr_t)&zh_wake; }
+uint64_t zh_u32_ptr(const uint32_t *buf, size_t len) { (void)len; return (uint64_t)(uintptr_t)buf; }
+
+int32_t zh_cpu_boot_enabled(void) {
+    return g_system && g_system->cpu_boot_enabled ? g_system->cpu_boot_enabled() : 0;
+}
+
+int32_t zh_cpu_boot_present(uint32_t w, uint32_t h, const float *clear_4, size_t clear_len,
+                            uint64_t instances_ptr, uint32_t instance_count,
+                            const uint32_t *batches_7, size_t batches_len,
+                            const uint8_t *mask_px, size_t mask_len, uint32_t mask_w, uint32_t mask_h,
+                            const uint8_t *color_px, size_t color_len, uint32_t color_w, uint32_t color_h) {
+    if (!g_system || !g_system->cpu_boot_present) return 0;
+    return g_system->cpu_boot_present(w, h, clear_4, clear_len, instances_ptr, instance_count,
+                                      batches_7, batches_len, mask_px, mask_len, mask_w, mask_h,
+                                      color_px, color_len, color_w, color_h);
+}
+
+void zh_cpu_boot_retire(void) {
+    if (g_system && g_system->cpu_boot_retire) g_system->cpu_boot_retire();
+}
+
+int32_t zh_cpu_boot_raster_rgba(uint8_t *out_rgba, size_t out_len, uint32_t w, uint32_t h,
+                                const float *clear_4, size_t clear_len,
+                                uint64_t instances_ptr, uint32_t instance_count,
+                                const uint32_t *batches_7, size_t batches_len,
+                                const uint8_t *mask_px, size_t mask_len, uint32_t mask_w, uint32_t mask_h,
+                                const uint8_t *color_px, size_t color_len, uint32_t color_w, uint32_t color_h) {
+    if (!out_rgba || !clear_4 || clear_len < 4u || (batches_len % 7u) != 0u) return 0;
+    if (w == 0u || h == 0u) return 0;
+    if ((uint64_t)w > UINT32_MAX / 4u || (uint64_t)w * (uint64_t)h > SIZE_MAX / 4u) return 0;
+    if (out_len < (size_t)w * (size_t)h * 4u) return 0;
+    if (instance_count > 0u && instances_ptr == 0u) return 0;
+    if (batches_len / 7u > (size_t)UINT32_MAX) return 0;
+    return zh_cpu_boot_raster(out_rgba, w * 4u, w, h, 1,
+                              clear_4[0], clear_4[1], clear_4[2], clear_4[3],
+                              (const void *)(uintptr_t)instances_ptr, instance_count,
+                              batches_7, (uint32_t)(batches_len / 7u),
+                              mask_px, mask_len, mask_w, mask_h,
+                              color_px, color_len, color_w, color_h);
+}
+
 // ---- The camera ----
 
 enum { PICTURES_KEPT = 3 };

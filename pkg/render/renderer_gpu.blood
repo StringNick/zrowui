@@ -102,6 +102,8 @@ pub struct GpuState {
     pub d3d12_device: Option<zrowui_gpu_d3d12.D3D12Device>
     pub has_vk_prep: bool
     pub vk_prep: Option<zrowui_gpu_vulkan.Prep>
+    pub vk_bg_job: u64
+    pub vk_bg_cache_dir: str
     pub has_vk_device: bool
     pub vk_device: Option<zrowui_gpu_vulkan.Device>
     pub builtin_pipelines: Vec<u64>
@@ -238,6 +240,8 @@ pub fn GpuState.new_with_backend(kind: GpuBackendKind) -> GpuState {
         d3d12_device: .None,
         has_vk_prep: false,
         vk_prep: .None,
+        vk_bg_job: 0u64,
+        vk_bg_cache_dir: "",
         has_vk_device: false,
         vk_device: .None,
         builtin_pipelines: [],
@@ -367,6 +371,12 @@ pub fn GpuState.deinit(mut g: GpuState) needs { zrowui_gpu_metal.MetalC, zrowui_
         }
         .None => ()
     }
+    if g.vk_bg_job != 0u64 {
+        if !(std.os.target() is .Wasm) {
+            zrowui_gpu_vulkan.VkDlBridgeC.bg_prep_cancel(g.vk_bg_job)
+        }
+        g.vk_bg_job = 0u64
+    }
     match move std.mem.replace(mut g.vk_prep, .None) {
         .Some(vp) => {
             if !(std.os.target() is .Wasm) {
@@ -489,6 +499,107 @@ pub fn GpuState.start_prep_kept(mut g: GpuState, cache_dir: str) needs {
     g.vk_prep = .Some(move p)
     g.has_vk_prep = true
     g.phase = .Preparing
+}
+
+/// Starts Vulkan loader/instance/device creation on a background OS thread.
+/// `wake_fn_ptr` (optional C `void (*)(void)` such as `zh_wake_fn_ptr()`) wakes the host loop once ready.
+pub fn GpuState.start_vk_bg_prep(
+    mut g: GpuState,
+    cache_dir: str,
+    wake_fn_ptr: u64,
+) needs { zrowui_gpu_vulkan.VkDlBridgeC } {
+    if g.active_backend.resolve() != .Vulkan || g.has_vk_device || g.has_vk_prep || g.vk_bg_job != 0u64 {
+        return
+    }
+    let api = zrowui_gpu_vulkan.vk_version(1u32, 3u32, 0u32)
+    g.vk_bg_cache_dir = cache_dir.clone()
+    g.vk_bg_job = zrowui_gpu_vulkan.VkDlBridgeC.bg_prep_start(api, 0i32, 1i32, wake_fn_ptr)
+    if g.vk_bg_job != 0u64 {
+        g.phase = .Preparing
+    } else {
+        g.phase = .Failed
+    }
+}
+
+/// Non-blocking poll of background Vulkan prep: 0 = pending, 1 = ready, -1 = failed, 2 = device already created.
+pub fn GpuState.poll_vk_bg_prep(g: GpuState) -> i32 needs { zrowui_gpu_vulkan.VkDlBridgeC } {
+    if g.has_vk_device { return 2i32 }
+    if g.vk_bg_job == 0u64 { return -1i32 }
+    zrowui_gpu_vulkan.VkDlBridgeC.bg_prep_poll(g.vk_bg_job)
+}
+
+/// Joins and frees any pending or failed background Vulkan prep handle immediately.
+pub fn GpuState.cancel_vk_bg_prep(mut g: GpuState) needs { zrowui_gpu_vulkan.VkDlBridgeC } {
+    if g.vk_bg_job != 0u64 {
+        zrowui_gpu_vulkan.VkDlBridgeC.bg_prep_cancel(g.vk_bg_job)
+        g.vk_bg_job = 0u64
+    }
+}
+
+/// Joins background Vulkan prep (if started) and completes Vulkan `Core` + `Device` setup with disk pipeline cache.
+pub fn GpuState.finish_vk_bg_prep(
+    mut g: GpuState,
+    w: u32,
+    h: u32,
+    max_instances: u32,
+) needs {
+    zrowui_gpu_vulkan.VkDlBridgeC,
+    zrowui_gpu_vulkan.VkSpvC,
+    zrowui_ffi_shims.ThreadShimC,
+    std.sys.Fs,
+} fails { zrowui_gpu_core.GpuError } {
+    if g.has_vk_device {
+        return
+    }
+    let job = g.vk_bg_job
+    g.vk_bg_job = 0u64
+    if job == 0u64 {
+        g.phase = .Failed
+        fail .NoDevice
+    }
+    let db = zrowui_gpu_vulkan.DeviceBuild.default()
+    if !g.vk_bg_cache_dir.is_empty() {
+        db.has_cache_dir = true
+        db.cache_dir = g.vk_bg_cache_dir.clone()
+    }
+    let built = zrowui_gpu_vulkan.build_core_from_bg(job, move db) catch {
+        e => {
+            g.phase = .Failed
+            fail e
+        },
+    }
+    let dev = zrowui_gpu_vulkan.Device.finish_no_fs(move built.core, w, h, max_instances) catch {
+        e => {
+            g.phase = .Failed
+            fail e
+        },
+    }
+    limit_vulkan_pictures(mut dev, g.picture_bytes)
+    g.vk_device = .Some(move dev)
+    g.has_vk_device = true
+    g.phase = .Ready
+    g.seen_mask_version = 0u32
+    g.seen_mask_epoch = 0u32
+    g.seen_mask_reclaims = 0u32
+    g.seen_color_version = 0u32
+    g.seen_color_epoch = 0u32
+    g.seen_color_reclaims = 0u32
+}
+
+/// True when the active Vulkan device has compiled new pipelines not yet persisted to disk.
+pub fn GpuState.has_dirty_vk_cache(g: GpuState) -> bool {
+    if g.vk_device is .Some(vd) {
+        return vd.core.has_dirty_cache()
+    }
+    false
+}
+
+/// Saves the Vulkan pipeline cache to disk if new pipelines were compiled since the last save.
+pub fn GpuState.flush_vk_cache_if_dirty(mut g: GpuState) needs { zrowui_gpu_vulkan.VkDlBridgeC, std.sys.Fs } {
+    if std.mem.replace(mut g.vk_device, .None) is .Some(vd) {
+        vd.core.flush_cache_if_dirty()
+        g.vk_device = .Some(move vd)
+    }
 }
 
 /// Like `start_prep_kept`, but on macOS Metal defers opening the binary archive until specialized variants or `halve` run.

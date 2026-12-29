@@ -2,6 +2,7 @@
 // Compiles cleanly on macOS, Linux, Android, and Windows (x86_64/arm64) without Vulkan SDK headers.
 #ifndef __wasm__
 #include "vk_dl_bridge.h"
+#include "vk_spv_embed.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -10,6 +11,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 #endif
 #include <stdatomic.h>
 #include <stddef.h>
@@ -667,6 +669,14 @@ int32_t zr_vk_loader_has_ext(uint64_t loader, const uint8_t *layer, uint64_t lay
     return r >= 0 ? VK_SUCCESS : r;
 }
 
+static int has_ext_in(const ZrVkExtensionProperties *exts, uint32_t n, const char *name) {
+    if (!exts || !name) return 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (strcmp(exts[i].extensionName, name) == 0) return 1;
+    }
+    return 0;
+}
+
 #define LOAD_INST(obj, fn) ((obj)->fn = (void *)(uintptr_t)gipa((obj)->handle, #fn))
 #define LOAD_DEV(obj, fn) ((obj)->fn = (void *)(uintptr_t)gdpa((obj)->handle, #fn))
 
@@ -688,6 +698,18 @@ int32_t zr_vk_inst_create(uint64_t loader, uint32_t api_version, int32_t want_va
     }
     uint32_t api = loader_ver < api_version ? loader_ver : api_version;
 
+    uint32_t n_inst_ext = 0;
+    ZrVkExtensionProperties *inst_exts = NULL;
+    if (l->vkEnumerateInstanceExtensionProperties(NULL, &n_inst_ext, NULL) >= 0 && n_inst_ext > 0) {
+        inst_exts = (ZrVkExtensionProperties *)calloc(n_inst_ext, sizeof(*inst_exts));
+        if (!inst_exts) return ZR_VK_BRIDGE_OOM;
+        if (l->vkEnumerateInstanceExtensionProperties(NULL, &n_inst_ext, inst_exts) < 0) {
+            free(inst_exts);
+            inst_exts = NULL;
+            n_inst_ext = 0;
+        }
+    }
+
     const char *layers[1] = { "VK_LAYER_KHRONOS_validation" };
     const char *exts[7];
     uint32_t n_ext = 0;
@@ -703,21 +725,21 @@ int32_t zr_vk_inst_create(uint64_t loader, uint32_t api_version, int32_t want_va
 #endif
     const char *k_du = "VK_EXT_debug_utils";
     const char *k_vf = "VK_EXT_validation_features";
-    (void)zr_vk_loader_has_ext(loader, NULL, 0, (const uint8_t *)k_surf, strlen(k_surf), &ext_surface);
+    ext_surface = has_ext_in(inst_exts, n_inst_ext, k_surf);
     if (ext_surface) {
         exts[n_ext++] = k_surf;
-        (void)zr_vk_loader_has_ext(loader, NULL, 0, (const uint8_t *)k_wl, strlen(k_wl), &ext_wayland);
+        ext_wayland = has_ext_in(inst_exts, n_inst_ext, k_wl);
         if (ext_wayland) exts[n_ext++] = k_wl;
         if (allow_headless) {
-            (void)zr_vk_loader_has_ext(loader, NULL, 0, (const uint8_t *)k_hl, strlen(k_hl), &ext_headless);
+            ext_headless = has_ext_in(inst_exts, n_inst_ext, k_hl);
             if (ext_headless) exts[n_ext++] = k_hl;
         }
 #if defined(__ANDROID__)
-        (void)zr_vk_loader_has_ext(loader, NULL, 0, (const uint8_t *)k_an, strlen(k_an), &ext_android);
+        ext_android = has_ext_in(inst_exts, n_inst_ext, k_an);
         if (ext_android) exts[n_ext++] = k_an;
 #endif
 #if defined(_WIN32)
-        (void)zr_vk_loader_has_ext(loader, NULL, 0, (const uint8_t *)k_w32, strlen(k_w32), &ext_win32);
+        ext_win32 = has_ext_in(inst_exts, n_inst_ext, k_w32);
         if (ext_win32) exts[n_ext++] = k_w32;
 #endif
     }
@@ -725,21 +747,25 @@ int32_t zr_vk_inst_create(uint64_t loader, uint32_t api_version, int32_t want_va
         int32_t has_layer = 0;
         (void)zr_vk_loader_has_layer(loader, (const uint8_t *)layers[0], strlen(layers[0]), &has_layer);
         if (!has_layer) {
+            free(inst_exts);
             write_detail(detail_buf, detail_cap, out_detail_len, layers[0]);
             return ZR_VK_BRIDGE_UNAVAILABLE;
         }
         const char *val_exts[2] = { k_du, k_vf };
         for (int i = 0; i < 2; ++i) {
-            int32_t h0 = 0, h1 = 0;
-            (void)zr_vk_loader_has_ext(loader, NULL, 0, (const uint8_t *)val_exts[i], strlen(val_exts[i]), &h0);
+            int32_t h0 = has_ext_in(inst_exts, n_inst_ext, val_exts[i]);
+            int32_t h1 = 0;
             if (!h0) (void)zr_vk_loader_has_ext(loader, (const uint8_t *)layers[0], strlen(layers[0]), (const uint8_t *)val_exts[i], strlen(val_exts[i]), &h1);
             if (!h0 && !h1) {
+                free(inst_exts);
                 write_detail(detail_buf, detail_cap, out_detail_len, val_exts[i]);
                 return ZR_VK_BRIDGE_UNAVAILABLE;
             }
             exts[n_ext++] = val_exts[i];
         }
     }
+    free(inst_exts);
+    inst_exts = NULL;
 
     int32_t sync_enable[1] = { 2 }; // VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
     ZrVkDebugUtilsMessengerCreateInfoEXT msg_info = {0};
@@ -889,11 +915,8 @@ int32_t zr_vk_inst_enum_phys(uint64_t inst, uint64_t *out_phys, uint64_t out_cap
     return r >= 0 ? VK_SUCCESS : r;
 }
 
-static int has_dev_ext(const ZrVkExtensionProperties *exts, uint32_t n, const char *name) {
-    for (uint32_t i = 0; i < n; ++i) {
-        if (strcmp(exts[i].extensionName, name) == 0) return 1;
-    }
-    return 0;
+static inline int has_dev_ext(const ZrVkExtensionProperties *exts, uint32_t n, const char *name) {
+    return has_ext_in(exts, n, name);
 }
 
 int32_t zr_vk_inst_inspect_phys(uint64_t inst, uint64_t phys,
@@ -1204,6 +1227,361 @@ void zr_vk_dev_destroy(uint64_t dev) {
     free(d);
 }
 
+// Pure-C background device preparation (mirrors select.blood + build_core device creation).
+#define ZR_RGBA8_FEATURES (0x00000080u | 0x00000100u | 0x00000001u | 0x00001000u | 0x00000002u | 0x00004000u | 0x00008000u)
+#define ZR_R8_FEATURES    (0x00000001u | 0x00001000u | 0x00000002u)
+#define ZR_MIN_IMAGE_2D   8192u
+
+static int zr_vk_device_rank(int32_t device_type) {
+    switch (device_type) {
+        case 2: return 0; // DISCRETE_GPU
+        case 1: return 1; // INTEGRATED_GPU
+        case 3: return 2; // VIRTUAL_GPU
+        case 4: return 3; // CPU
+        default: return 4;
+    }
+}
+
+typedef struct {
+    uint32_t api_version;
+    int32_t want_validation;
+    int32_t allow_headless;
+    uint64_t wake_fn_ptr;
+    atomic_int state; // 0 pending, 1 ready, -1 failed
+    int32_t status;
+    int thread_started;
+#ifdef _WIN32
+    HANDLE thread;
+#else
+    pthread_t thread;
+#endif
+    uint64_t loader;
+    uint64_t inst;
+    uint64_t phys;
+    uint64_t dev;
+    uint32_t qfam;
+    uint32_t inst_api;
+    uint32_t inst_caps;
+    int32_t sc_ok;
+    uint32_t u32_16[16];
+    uint8_t uuid_16[16];
+    uint8_t name_256[256];
+    uint8_t dname_256[256];
+    uint8_t dinfo_256[256];
+    uint32_t limits_4[4];
+    float ts_period;
+    uint64_t atom;
+    uint64_t max_ssbo;
+    uint32_t ts_bits;
+    uint32_t mem_count;
+    uint32_t mem_flags[32];
+} ZrVkBgPrepJob;
+
+static void bg_prep_destroy_handles(ZrVkBgPrepJob *j) {
+    if (j->dev) {
+        zr_vk_dev_destroy(j->dev);
+        j->dev = 0u;
+    }
+    if (j->inst) {
+        zr_vk_inst_destroy(j->inst);
+        j->inst = 0u;
+    }
+    if (j->loader) {
+        zr_vk_loader_close(j->loader);
+        j->loader = 0u;
+    }
+}
+
+static void bg_prep_join(ZrVkBgPrepJob *j) {
+    if (!j->thread_started) return;
+#ifdef _WIN32
+    WaitForSingleObject(j->thread, INFINITE);
+    CloseHandle(j->thread);
+    j->thread = NULL;
+#else
+    (void)pthread_join(j->thread, NULL);
+#endif
+    j->thread_started = 0;
+}
+
+static void bg_prep_worker_body(ZrVkBgPrepJob *j) {
+    int32_t final_state = -1;
+    uint8_t soname[64];
+    uint64_t soname_len = zr_vk_default_soname_copy(soname, sizeof(soname));
+    if (soname_len == 0u || soname_len > sizeof(soname)) {
+        j->status = ZR_VK_BRIDGE_UNAVAILABLE;
+        goto done;
+    }
+    uint8_t detail[256];
+    uint64_t detail_len = 0u;
+    int32_t rc = zr_vk_loader_open(soname, soname_len, &j->loader, detail, sizeof(detail), &detail_len);
+    if (rc != ZR_VK_BRIDGE_OK) {
+        j->status = rc;
+        goto done;
+    }
+    uint32_t req_api = j->api_version ? j->api_version : VK_VERSION_1_3;
+    uint32_t loader_ver = VK_VERSION_1_0;
+    if (zr_vk_loader_instance_version(j->loader, &loader_ver) < 0 || loader_ver < VK_VERSION_1_1) {
+        j->status = ZR_VK_BRIDGE_UNAVAILABLE;
+        goto done;
+    }
+    j->inst_api = loader_ver < req_api ? loader_ver : req_api;
+    int32_t vk_res = 0;
+    rc = zr_vk_inst_create(j->loader, req_api, j->want_validation, j->allow_headless,
+                           &j->inst, &j->inst_caps, &vk_res, detail, sizeof(detail), &detail_len);
+    if (rc != ZR_VK_BRIDGE_OK) {
+        j->status = rc;
+        goto done;
+    }
+    uint64_t phys_buf[32];
+    uint32_t n_phys = 0u;
+    if (zr_vk_inst_enum_phys(j->inst, phys_buf, 32u, &n_phys) < 0 || n_phys == 0u) {
+        j->status = ZR_VK_BRIDGE_UNAVAILABLE;
+        goto done;
+    }
+    uint32_t count = n_phys < 32u ? n_phys : 32u;
+
+    int has_best = 0;
+    int best_sc = 0;
+    int best_rank = 5;
+    uint64_t best_phys = 0u;
+    uint32_t best_qfam = 0u;
+    uint32_t best_u32_16[16];
+    uint8_t best_uuid_16[16];
+    uint8_t best_name_256[256];
+    uint8_t best_dname_256[256];
+    uint8_t best_dinfo_256[256];
+    uint32_t best_limits_4[4];
+    float best_ts_period = 0.0f;
+    uint64_t best_atom = 0u;
+    uint64_t best_max_ssbo = 0u;
+    uint32_t best_ts_bits = 0u;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t pd = phys_buf[i];
+        uint32_t u32_16[16];
+        uint8_t uuid_16[16];
+        uint8_t name_256[256];
+        uint8_t dname_256[256];
+        uint8_t dinfo_256[256];
+        uint32_t limits_4[4];
+        float ts_period = 0.0f;
+        uint64_t atom = 0u;
+        uint64_t max_ssbo = 0u;
+        uint32_t qcount = 0u;
+        if (zr_vk_inst_inspect_phys(j->inst, pd,
+                                    u32_16, 16u, uuid_16, 16u,
+                                    name_256, 256u, dname_256, 256u, dinfo_256, 256u,
+                                    limits_4, 4u, &ts_period, &atom, &max_ssbo, &qcount) < 0) {
+            continue;
+        }
+        uint32_t max_q = qcount < 32u ? qcount : 32u;
+        uint32_t qraw[96];
+        uint32_t qgot = 0u;
+        (void)zr_vk_inst_phys_queue_families(j->inst, pd, qraw, 96u, max_q, &qgot);
+        int has_fam = 0;
+        uint32_t fam = 0u;
+        uint32_t ts_bits = 0u;
+        for (uint32_t q = 0; q < qgot; ++q) {
+            uint32_t qflags = qraw[q * 3u + 0u];
+            uint32_t qc = qraw[q * 3u + 1u];
+            uint32_t qts = qraw[q * 3u + 2u];
+            if (qc > 0u && (qflags & 3u) == 3u && qts > 0u) {
+                has_fam = 1;
+                fam = q;
+                ts_bits = qts;
+                break;
+            }
+        }
+        uint32_t api = u32_16[1] < j->inst_api ? u32_16[1] : j->inst_api;
+        if (api < VK_VERSION_1_1 ||
+            u32_16[6] == 0u ||
+            u32_16[11] == 0u ||
+            !has_fam ||
+            (u32_16[12] & ZR_RGBA8_FEATURES) != ZR_RGBA8_FEATURES ||
+            (u32_16[13] & ZR_R8_FEATURES) != ZR_R8_FEATURES ||
+            u32_16[14] < ZR_MIN_IMAGE_2D) {
+            continue;
+        }
+        int sc = ((j->inst_caps & ZR_CAP_SURFACE) != 0u && u32_16[10] != 0u) ? 1 : 0;
+        int rank = zr_vk_device_rank((int32_t)u32_16[0]);
+        int take_it = 0;
+        if (!has_best) {
+            take_it = 1;
+        } else if (sc != best_sc) {
+            take_it = sc;
+        } else if (rank < best_rank) {
+            take_it = 1;
+        }
+        if (take_it) {
+            has_best = 1;
+            best_sc = sc;
+            best_rank = rank;
+            best_phys = pd;
+            best_qfam = fam;
+            memcpy(best_u32_16, u32_16, sizeof(best_u32_16));
+            memcpy(best_uuid_16, uuid_16, sizeof(best_uuid_16));
+            memcpy(best_name_256, name_256, sizeof(best_name_256));
+            memcpy(best_dname_256, dname_256, sizeof(best_dname_256));
+            memcpy(best_dinfo_256, dinfo_256, sizeof(best_dinfo_256));
+            memcpy(best_limits_4, limits_4, sizeof(best_limits_4));
+            best_ts_period = ts_period;
+            best_atom = atom;
+            best_max_ssbo = max_ssbo;
+            best_ts_bits = ts_bits;
+        }
+    }
+    if (!has_best) {
+        j->status = ZR_VK_BRIDGE_UNAVAILABLE;
+        goto done;
+    }
+    int32_t cc_feat = best_u32_16[8] != 0u ? 1 : 0;
+    int32_t cc_ext = (cc_feat && best_u32_16[9] != 0u) ? 1 : 0;
+    int32_t dual_src = best_u32_16[7] != 0u ? 1 : 0;
+    rc = zr_vk_dev_create(j->inst, best_phys, best_qfam, cc_feat, cc_ext, dual_src, best_sc,
+                          &j->dev, &j->sc_ok, &vk_res, detail, sizeof(detail), &detail_len);
+    if (rc != ZR_VK_BRIDGE_OK) {
+        j->status = rc;
+        goto done;
+    }
+    (void)zr_vk_inst_phys_memory_props(j->inst, best_phys, &j->mem_count, j->mem_flags, 32u);
+    j->phys = best_phys;
+    j->qfam = best_qfam;
+    memcpy(j->u32_16, best_u32_16, sizeof(j->u32_16));
+    memcpy(j->uuid_16, best_uuid_16, sizeof(j->uuid_16));
+    memcpy(j->name_256, best_name_256, sizeof(j->name_256));
+    memcpy(j->dname_256, best_dname_256, sizeof(j->dname_256));
+    memcpy(j->dinfo_256, best_dinfo_256, sizeof(j->dinfo_256));
+    memcpy(j->limits_4, best_limits_4, sizeof(j->limits_4));
+    j->ts_period = best_ts_period;
+    j->atom = best_atom;
+    j->max_ssbo = best_max_ssbo;
+    j->ts_bits = best_ts_bits;
+    j->status = ZR_VK_BRIDGE_OK;
+    final_state = 1;
+
+done:
+    if (final_state < 0) {
+        bg_prep_destroy_handles(j);
+    }
+    atomic_store_explicit(&j->state, final_state, memory_order_release);
+    if (j->wake_fn_ptr != 0u) {
+        void (*wake_fn)(void) = (void (*)(void))(uintptr_t)j->wake_fn_ptr;
+        wake_fn();
+    }
+}
+
+#ifdef _WIN32
+static DWORD WINAPI bg_prep_thread_main(LPVOID arg) {
+    bg_prep_worker_body((ZrVkBgPrepJob *)arg);
+    return 0;
+}
+#else
+static void *bg_prep_thread_main(void *arg) {
+    bg_prep_worker_body((ZrVkBgPrepJob *)arg);
+    return NULL;
+}
+#endif
+
+uint64_t zr_vk_bg_prep_start(uint32_t api_version, int32_t want_validation, int32_t allow_headless, uint64_t wake_fn_ptr) {
+    ZrVkBgPrepJob *j = (ZrVkBgPrepJob *)calloc(1, sizeof(*j));
+    if (!j) return 0u;
+    j->api_version = api_version;
+    j->want_validation = want_validation;
+    j->allow_headless = allow_headless;
+    j->wake_fn_ptr = wake_fn_ptr;
+    j->status = ZR_VK_BRIDGE_UNAVAILABLE;
+    atomic_init(&j->state, 0);
+#ifdef _WIN32
+    j->thread = CreateThread(NULL, 0, bg_prep_thread_main, j, 0, NULL);
+    if (!j->thread) {
+        free(j);
+        return 0u;
+    }
+#else
+    if (pthread_create(&j->thread, NULL, bg_prep_thread_main, j) != 0) {
+        free(j);
+        return 0u;
+    }
+#endif
+    j->thread_started = 1;
+    return (uint64_t)(uintptr_t)j;
+}
+
+int32_t zr_vk_bg_prep_poll(uint64_t job) {
+    if (!job) return -1;
+    ZrVkBgPrepJob *j = (ZrVkBgPrepJob *)(uintptr_t)job;
+    return (int32_t)atomic_load_explicit(&j->state, memory_order_acquire);
+}
+
+int32_t zr_vk_bg_prep_take(uint64_t job,
+                           uint64_t *out_inst, uint64_t *out_phys, uint64_t *out_dev,
+                           uint32_t *out_qfam, uint32_t *out_inst_api, uint32_t *out_inst_caps,
+                           int32_t *out_sc_ok,
+                           uint32_t *out_u32_16, size_t out_u32_len,
+                           uint8_t *out_uuid_16, size_t out_uuid_len,
+                           uint8_t *out_name_256, size_t out_name_len,
+                           uint8_t *out_dname_256, size_t out_dname_len,
+                           uint8_t *out_dinfo_256, size_t out_dinfo_len,
+                           uint32_t *out_limits_4, size_t out_limits_len,
+                           float *out_ts_period, uint64_t *out_atom, uint64_t *out_max_ssbo,
+                           uint32_t *out_ts_bits, uint32_t *out_mem_count,
+                           uint32_t *out_mem_flags_32, size_t out_mem_flags_len) {
+    if (!job) return ZR_VK_BRIDGE_INVALID_ARG;
+    ZrVkBgPrepJob *j = (ZrVkBgPrepJob *)(uintptr_t)job;
+    bg_prep_join(j);
+    int32_t st = (int32_t)atomic_load_explicit(&j->state, memory_order_acquire);
+    int32_t status = j->status;
+    if (st != 1 || status != ZR_VK_BRIDGE_OK) {
+        bg_prep_destroy_handles(j);
+        free(j);
+        return status != ZR_VK_BRIDGE_OK ? status : ZR_VK_BRIDGE_UNAVAILABLE;
+    }
+    if (!out_inst || !out_phys || !out_dev || !out_qfam || !out_inst_api || !out_inst_caps || !out_sc_ok ||
+        !out_u32_16 || out_u32_len < 16u || !out_uuid_16 || out_uuid_len < 16u ||
+        !out_name_256 || out_name_len < 256u || !out_dname_256 || out_dname_len < 256u ||
+        !out_dinfo_256 || out_dinfo_len < 256u || !out_limits_4 || out_limits_len < 4u ||
+        !out_ts_period || !out_atom || !out_max_ssbo || !out_ts_bits ||
+        !out_mem_count || !out_mem_flags_32 || out_mem_flags_len < 32u) {
+        bg_prep_destroy_handles(j);
+        free(j);
+        return ZR_VK_BRIDGE_INVALID_ARG;
+    }
+    *out_inst = j->inst;
+    *out_phys = j->phys;
+    *out_dev = j->dev;
+    *out_qfam = j->qfam;
+    *out_inst_api = j->inst_api;
+    *out_inst_caps = j->inst_caps;
+    *out_sc_ok = j->sc_ok;
+    memcpy(out_u32_16, j->u32_16, sizeof(j->u32_16));
+    memcpy(out_uuid_16, j->uuid_16, sizeof(j->uuid_16));
+    memcpy(out_name_256, j->name_256, sizeof(j->name_256));
+    memcpy(out_dname_256, j->dname_256, sizeof(j->dname_256));
+    memcpy(out_dinfo_256, j->dinfo_256, sizeof(j->dinfo_256));
+    memcpy(out_limits_4, j->limits_4, sizeof(j->limits_4));
+    *out_ts_period = j->ts_period;
+    *out_atom = j->atom;
+    *out_max_ssbo = j->max_ssbo;
+    *out_ts_bits = j->ts_bits;
+    *out_mem_count = j->mem_count;
+    memcpy(out_mem_flags_32, j->mem_flags, sizeof(j->mem_flags));
+    if (j->loader) {
+        zr_vk_loader_close(j->loader);
+        j->loader = 0u;
+    }
+    free(j);
+    return ZR_VK_BRIDGE_OK;
+}
+
+void zr_vk_bg_prep_cancel(uint64_t job) {
+    if (!job) return;
+    ZrVkBgPrepJob *j = (ZrVkBgPrepJob *)(uintptr_t)job;
+    bg_prep_join(j);
+    bg_prep_destroy_handles(j);
+    free(j);
+}
+
 int32_t zr_vk_dev_wait_idle(uint64_t dev) {
     ZrVkDeviceObj *d = (ZrVkDeviceObj *)(uintptr_t)dev;
     return d ? d->vkDeviceWaitIdle(d->handle) : -4;
@@ -1442,6 +1820,10 @@ int32_t zr_vk_mapped_write_instances(uint64_t mapped, const void *instances, uin
     if (!mapped || (!instances && count > 0)) return -1;
     if (count > 0) memcpy((void *)(uintptr_t)mapped, instances, (size_t)count * 64u);
     return 0;
+}
+
+uint64_t zr_vk_instances_ptr(const void *instances, uint64_t count) {
+    return (instances && count > 0u) ? (uint64_t)(uintptr_t)instances : 0u;
 }
 
 int32_t zr_vk_mapped_write_from_ptr(uint64_t mapped, uint64_t offset, uint64_t src_ptr, uint64_t src_len) {
@@ -1724,6 +2106,178 @@ void zr_vk_update_desc_shade(uint64_t dev, uint64_t set0, uint64_t set1, uint64_
     d->vkUpdateDescriptorSets(d->handle, n, writes, 0, NULL);
 }
 
+// Minimal FIPS-180-4 SHA-256 used to cache the embedded SPIR-V pipeline cache filename midstate.
+typedef struct {
+    uint32_t state[8];
+    uint64_t bitlen;
+    uint32_t buflen;
+    uint8_t buf[64];
+} ZrSha256Ctx;
+
+static const uint32_t k_sha256_k[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+};
+
+static inline uint32_t sha256_rotr(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static void sha256_transform(ZrSha256Ctx *ctx, const uint8_t block[64]) {
+    uint32_t w[64];
+    for (uint32_t i = 0; i < 16u; ++i) {
+        w[i] = ((uint32_t)block[i * 4u + 0u] << 24u) |
+               ((uint32_t)block[i * 4u + 1u] << 16u) |
+               ((uint32_t)block[i * 4u + 2u] << 8u) |
+               ((uint32_t)block[i * 4u + 3u]);
+    }
+    for (uint32_t i = 16u; i < 64u; ++i) {
+        uint32_t s0 = sha256_rotr(w[i - 15u], 7u) ^ sha256_rotr(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
+        uint32_t s1 = sha256_rotr(w[i - 2u], 17u) ^ sha256_rotr(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
+        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+    }
+    uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2], d = ctx->state[3];
+    uint32_t e = ctx->state[4], f = ctx->state[5], g = ctx->state[6], h = ctx->state[7];
+    for (uint32_t i = 0; i < 64u; ++i) {
+        uint32_t S1 = sha256_rotr(e, 6u) ^ sha256_rotr(e, 11u) ^ sha256_rotr(e, 25u);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + k_sha256_k[i] + w[i];
+        uint32_t S0 = sha256_rotr(a, 2u) ^ sha256_rotr(a, 13u) ^ sha256_rotr(a, 22u);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
+    ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
+}
+
+static void sha256_init(ZrSha256Ctx *ctx) {
+    ctx->state[0] = 0x6a09e667u; ctx->state[1] = 0xbb67ae85u;
+    ctx->state[2] = 0x3c6ef372u; ctx->state[3] = 0xa54ff53au;
+    ctx->state[4] = 0x510e527fu; ctx->state[5] = 0x9b05688cu;
+    ctx->state[6] = 0x1f83d9abu; ctx->state[7] = 0x5be0cd19u;
+    ctx->bitlen = 0u;
+    ctx->buflen = 0u;
+}
+
+static void sha256_update(ZrSha256Ctx *ctx, const uint8_t *data, size_t len) {
+    if (!data || len == 0u) return;
+    size_t pos = 0u;
+    if (ctx->buflen > 0u) {
+        size_t take = 64u - ctx->buflen;
+        if (take > len) take = len;
+        memcpy(ctx->buf + ctx->buflen, data, take);
+        ctx->buflen += (uint32_t)take;
+        pos += take;
+        if (ctx->buflen == 64u) {
+            sha256_transform(ctx, ctx->buf);
+            ctx->bitlen += 512u;
+            ctx->buflen = 0u;
+        }
+    }
+    while (pos + 64u <= len) {
+        sha256_transform(ctx, data + pos);
+        ctx->bitlen += 512u;
+        pos += 64u;
+    }
+    if (pos < len) {
+        size_t rem = len - pos;
+        memcpy(ctx->buf, data + pos, rem);
+        ctx->buflen = (uint32_t)rem;
+    }
+}
+
+static void sha256_final(ZrSha256Ctx *ctx, uint8_t out[32]) {
+    ctx->bitlen += (uint64_t)ctx->buflen * 8u;
+    ctx->buf[ctx->buflen++] = 0x80u;
+    if (ctx->buflen > 56u) {
+        memset(ctx->buf + ctx->buflen, 0, 64u - ctx->buflen);
+        sha256_transform(ctx, ctx->buf);
+        ctx->buflen = 0u;
+    }
+    memset(ctx->buf + ctx->buflen, 0, 56u - ctx->buflen);
+    for (uint32_t i = 0; i < 8u; ++i) {
+        ctx->buf[56u + i] = (uint8_t)(ctx->bitlen >> (56u - i * 8u));
+    }
+    sha256_transform(ctx, ctx->buf);
+    for (uint32_t i = 0; i < 8u; ++i) {
+        out[i * 4u + 0u] = (uint8_t)(ctx->state[i] >> 24u);
+        out[i * 4u + 1u] = (uint8_t)(ctx->state[i] >> 16u);
+        out[i * 4u + 2u] = (uint8_t)(ctx->state[i] >> 8u);
+        out[i * 4u + 3u] = (uint8_t)(ctx->state[i]);
+    }
+}
+
+static ZrSha256Ctx g_spv_midstate;
+
+static void build_spv_midstate(void) {
+    static const char k_tag[] = "zrowui-vulkan-pipelines-1";
+    sha256_init(&g_spv_midstate);
+    sha256_update(&g_spv_midstate, (const uint8_t *)k_tag, sizeof(k_tag) - 1u);
+    for (uint32_t i = 0; i < ZR_VK_PIPELINE_MODULE_COUNT; ++i) {
+        uint64_t len = zr_vk_spv_len(i);
+        uint64_t ptr = zr_vk_spv_ptr(i);
+        uint8_t len_le[8];
+        for (uint32_t b = 0; b < 8u; ++b) len_le[b] = (uint8_t)((len >> (b * 8u)) & 0xffu);
+        sha256_update(&g_spv_midstate, len_le, 8u);
+        if (len > 0u && ptr != 0u) {
+            sha256_update(&g_spv_midstate, (const uint8_t *)(uintptr_t)ptr, (size_t)len);
+        }
+    }
+}
+
+#ifdef _WIN32
+static INIT_ONCE g_spv_midstate_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK init_spv_midstate_win(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    build_spv_midstate();
+    return TRUE;
+}
+static void ensure_spv_midstate(void) {
+    InitOnceExecuteOnce(&g_spv_midstate_once, init_spv_midstate_win, NULL, NULL);
+}
+#else
+static pthread_once_t g_spv_midstate_once = PTHREAD_ONCE_INIT;
+static void ensure_spv_midstate(void) {
+    (void)pthread_once(&g_spv_midstate_once, build_spv_midstate);
+}
+#endif
+
+uint64_t zr_vk_embedded_cache_name(uint32_t vendor_id, uint32_t device_id, uint32_t driver_version,
+                                   const uint8_t *uuid_16, size_t uuid_len,
+                                   uint8_t *out_buf, size_t out_cap) {
+    static const char k_hex[] = "0123456789abcdef";
+    static const char k_prefix[] = "pipelines-";
+    static const char k_suffix[] = ".bin";
+    if (!uuid_16 || uuid_len < 16u || !out_buf || out_cap < 46u) return 0u;
+    ensure_spv_midstate();
+    ZrSha256Ctx ctx = g_spv_midstate;
+    uint8_t ids[12];
+    for (uint32_t b = 0; b < 4u; ++b) {
+        ids[0u + b] = (uint8_t)((vendor_id >> (b * 8u)) & 0xffu);
+        ids[4u + b] = (uint8_t)((device_id >> (b * 8u)) & 0xffu);
+        ids[8u + b] = (uint8_t)((driver_version >> (b * 8u)) & 0xffu);
+    }
+    sha256_update(&ctx, ids, 12u);
+    sha256_update(&ctx, uuid_16, 16u);
+    uint8_t digest[32];
+    sha256_final(&ctx, digest);
+    memcpy(out_buf, k_prefix, 10u);
+    for (uint32_t i = 0; i < 16u; ++i) {
+        out_buf[10u + i * 2u + 0u] = (uint8_t)k_hex[(digest[i] >> 4u) & 0xfu];
+        out_buf[10u + i * 2u + 1u] = (uint8_t)k_hex[digest[i] & 0xfu];
+    }
+    memcpy(out_buf + 42u, k_suffix, 4u);
+    return 46u;
+}
+
 int32_t zr_vk_make_shader_module(uint64_t dev, const uint8_t *code, uint64_t code_len, uint64_t *out_mod) {
     ZrVkDeviceObj *d = (ZrVkDeviceObj *)(uintptr_t)dev;
     if (!d || !code || code_len == 0 || (code_len % 4u) != 0u || !out_mod) return -1;
@@ -1734,6 +2288,21 @@ int32_t zr_vk_make_shader_module(uint64_t dev, const uint8_t *code, uint64_t cod
     VkNonDispatchable mod = 0;
     VkResult r = d->vkCreateShaderModule(d->handle, &si, NULL, &mod);
     free(words);
+    if (r == VK_SUCCESS) *out_mod = mod;
+    return r;
+}
+
+int32_t zr_vk_make_shader_module_ptr(uint64_t dev, uint64_t code_ptr, uint64_t code_len, uint64_t *out_mod) {
+    ZrVkDeviceObj *d = (ZrVkDeviceObj *)(uintptr_t)dev;
+    if (!d || !out_mod || code_ptr == 0u || (code_ptr % 4u) != 0u || code_len == 0u || (code_len % 4u) != 0u) {
+        return -1;
+    }
+    ZrVkShaderModuleCreateInfo si = {
+        VK_STYPE_SHADER_MODULE_CREATE_INFO, NULL, 0,
+        (size_t)code_len, (const uint32_t *)(uintptr_t)code_ptr
+    };
+    VkNonDispatchable mod = 0;
+    VkResult r = d->vkCreateShaderModule(d->handle, &si, NULL, &mod);
     if (r == VK_SUCCESS) *out_mod = mod;
     return r;
 }

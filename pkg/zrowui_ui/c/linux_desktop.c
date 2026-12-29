@@ -347,6 +347,7 @@ int32_t zui_lx_notify(const char *title, size_t title_len, const char *body, siz
 
 uint32_t zui_lx_look(void) {
     zlx_desktop_start();
+    zlx_desktop_wait(120);
     zlx_look l = zlx_desktop_look();
     return (l.dark ? 1u : 0u) | (l.contrast ? 2u : 0u) | (l.still ? 4u : 0u);
 }
