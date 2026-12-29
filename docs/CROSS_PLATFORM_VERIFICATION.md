@@ -10,7 +10,7 @@ All native unit tests across `pkg/platform_wasm`, `pkg/gpu_webgl2`, `pkg/platfor
 | --- | --- | --- | --- | --- |
 | **Windows x86_64 & arm64 (Win32 + D3D12 + Vulkan)** | `pkg/platform_windows`, `pkg/gpu_d3d12`, `pkg/gpu_vulkan`, `pkg/text_engine`, `pkg/ffi_shims`, `pkg/ext`, `pkg/measure`, `pkg/zrowui_ui`, `pkg/root_abi`, `app/*` | `blood check` (53/53 packages) -> **OK**; `blood build --target windows-x64 --emit ir` & `--target windows-arm64 --emit ir` (`counter_demo`, `jobs_demo`, `gallery_demo`, `zrowui_cli`) -> **OK** (0 `.m` files, 0 `zmb_*`/`zr_mtl_*`/`zl_*` leaks) | `zig cc -target {x86_64,aarch64}-windows-gnu`: all C shims across 10 FFI packages + HarfBuzz 15.1.0 -> **0 errors**, linked into combined PE32+ DLLs (`2.58 MB` x64, `2.40 MB` arm64) | **Window run on x86_64** (Windows 11, D3D12, RTX 3070 Ti) with programs built on a Mac: typing, clipboard, wheel, menu, live resize, maximize, minimize, Alt+F4. The tests of `text_engine`, `render`, `gpu_d3d12`, `gpu_vulkan`, `engine` and `zrowui_ui` pass there. arm64 is cross-compiled only |
 | **iOS arm64 (device)** | `pkg/platform_ios`, `pkg/gpu_metal` | `blood build pkg/platform_ios --target aarch64-apple-ios --emit staticlib` -> **OK** | `xcrun --sdk iphoneos clang -arch arm64 -fobjc-arc -c`: `platform_ios/c/*.c`, `uikit/*.m`, `gpu_metal/c/*.{c,m}` -> **0 errors** (11 deprecation warnings in `window_ios.m`) | **Verified** |
-| **iOS arm64 (simulator)** | `pkg/platform_ios`, `pkg/gpu_metal` | Blood `0.0.25` has no target for the simulator | `xcrun --sdk iphonesimulator clang -arch arm64 -fobjc-arc -c`: all shims -> **0 errors** (11 deprecation warnings in `window_ios.m`) | **Shims Verified** |
+| **iOS arm64 (simulator)** | `pkg/platform_ios`, `pkg/gpu_metal` | Target `ios-sim-arm64` (Blood `0.0.25`): `zrowui pack ios app/phone_demo_mobile --simulator` builds, links and starts on an iPad with iOS 26.0 | `xcrun --sdk iphonesimulator clang -arch arm64 -fobjc-arc -c`: all shims -> **0 errors** (11 deprecation warnings in `window_ios.m`) | **Shims Verified** |
 | **Android arm64 (API 28)** | `pkg/platform_android`, `pkg/gpu_vulkan` | `blood build pkg/root_abi --target aarch64-linux-android --emit cdylib` compiles. The link needs `pkg/text_engine/lib/android-arm64/libzrowui_harfbuzz.a`, which `zrowui run android` and `zrowui pack android` add | NDK 28 `aarch64-linux-android28-clang`: `android_bridge.c`, `vk_dl_bridge.c`, `vk_spv_embed.c` -> **0 errors, 0 warnings**; `javac -cp android-35/android.jar`: all 4 Java files -> **0 errors, 0 warnings** | **Run on a phone** (Xiaomi, Android 17, Adreno, 120 Hz), see [what ran there](#what-ran-on-an-android-phone). A shader of an application, the drop of water of `app/guide_examples`, was drawn there too |
 | **WASM32** | `app/web_demo` with `pkg/platform_wasm`, `pkg/gpu_webgl2` | `blood build app/web_demo --target wasm32-unknown-unknown --emit cdylib --opt z` -> **OK** | Pure Blood (no C shims) | **Runs in the browser**: the demos of https://ui.zrow.dev are this file |
 | **Linux x86_64 / arm64 (Wayland + Vulkan)** | `pkg/zrowui_ui` (`c/host_linux.c`), `pkg/platform_linux`, `pkg/gpu_vulkan` | `blood build` and `blood test` in Debian 13 arm64 and on Pop!_OS 26.04 x86_64 | Clang 19 on Debian, HarfBuzz from its source in `pkg/text_engine/c/harfbuzz` | **Window run on arm64** under sway and Weston with Vulkan in software: typing in two layouts, input method, key repeat, clipboard, touchpad, move, resize, maximize, close, pictures, glass, a moving built-in shader. The tests of `text_engine`, `render`, `gpu_vulkan`, `engine` and `zrowui_ui` pass there. **Window run on x86_64** with an NVIDIA card, see [below](#a-window-on-x86_64-with-an-nvidia-card) |
@@ -38,6 +38,31 @@ A Xiaomi phone with Android 17 (API 37), HyperOS, an Adreno GPU and a display of
 | Haptics | Success, warning and error were told apart by hand; `Select`, `Light`, `Medium` and `Heavy` were not. Nothing is played in the background or with touch feedback off in the system |
 
 Not tried: choosing something in the pickers, `TakePhoto` and `TakeVideo`, a finger for `Authenticate`, an NFC tag, a connection to a Bluetooth device, and steps that are counted. They need a person at the phone.
+
+### What ran in the simulator of an iPhone
+
+Simulators of iOS 26.0 (iPhone 17 Pro) and iOS 18.0 (iPhone 16), and one of an iPhone SE with iOS 18.0 for the safe edges, on a Mac in December 2026, with release builds of `zrowui pack ios --simulator`. Not a real iPhone. The same app [`app/phone_check`](../app/phone_check/main.blood) asked for each ability, mostly once, and its answer was read from the log. What is not told apart was the same on both systems.
+
+| What | Seen |
+| --- | --- |
+| Links | On iOS 26.0, 6 starts by a link and 15 links that came 0 to 2 s after the start: all arrived |
+| Window | Safe edges upright and in landscape, also of an iPhone without a notch. Dark and light, a text size of 1.82, more contrast and landscape follow while the app runs. The accessible tree is read and its buttons can be pressed. After its process was ended in the background the app starts again |
+| Drawing | Lists, text, five built-in shaders with glass, and a shader of an application that is compiled from its text (`app/guide_examples/lens_app`) |
+| Touch and keys | A tap, a slider, a sheet pulled down, a list pulled to load again, the back swipe, typing in Latin. The field stands above the keyboard, in landscape too. On an iPad with iOS 26.0 and Reduce Motion on, the key that puts the keyboard away does not call it again |
+| Clipboard, `OpenUrl`, `OpenSettings`, `Share` | Work. A share that is left answers `Cancelled` on iOS 26.0; on iOS 18.0 the sheet opened, and leaving it was not tried |
+| Notices | Now, after 5 s, taken back, tapped, the badge. A push from `simctl push` arrives in front. `PushRegister` answers `Unavailable` |
+| `Live`, widgets | On the lock screen while busy and while asking, and its button reaches the app. A widget was filled, but not placed on the home screen |
+| Secrets | Set, read after a new start, deleted. A guarded one opened without a question, so the guard is not proven on iOS |
+| `Authenticate` | iOS 26.0: a face that matches answers `Done`; after one that does not, `Cancel` answers `Cancelled`. iOS 18.0: the question of the simulator itself fails before a face is shown |
+| Permissions | The 9 that the simulator can ask for are allowed and refused. Refused, an ask answers `Blocked`. Motion and Bluetooth answer `Unavailable` |
+| Pickers | A photo is chosen, and left. The picker of files is left. `SavePhoto` saves |
+| Camera | `TakePhoto` opens the screen of the system and can be left. `TakeVideo` answers `Unavailable`, since that camera takes no video. The camera in a view, tried on iOS 26.0, ends with `Unavailable` |
+| Contacts, calendar | A search, a contact added and chosen, an event made and moved, one of a whole day made and deleted. `AddEvent` was left on both, and added on iOS 18.0 |
+| Location | About where it is, exact, and followed along a made-up way |
+
+Not run on an iPhone, and not to be learned from a simulator: speed, frames at 120 Hz, late frames, haptics in the hand, a picture of the camera, NFC, Bluetooth, motion and steps. Recording and speech to text were not run either, because the simulator would use the microphone of the Mac.
+
+The first keyboard of a simulator of iOS 18.0 that was just made drops short words while one types. A plain `UITextView` of UIKit does the same there, so it is the correction of that system.
 
 ## Reproducible Verification Commands
 
