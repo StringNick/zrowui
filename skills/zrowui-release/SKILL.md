@@ -20,12 +20,16 @@ Keep `stdout` for the JSON result. Follow `stderr` for timed stages, a reminder 
 
 | File of a channel | Has |
 | --- | --- |
-| `latest.json` | the newest build, the whole archive, the DMG, and one delta for each release from the one before (`"deltas": 1`, up to 32 releases back) |
+| `latest.json` | the newest build, the whole archive, the DMG, and up to 32 delta links (`chain_v2` when present, otherwise `chain`) |
 | `changelog.json` | version, build, day and `--notes` of every release (each at most 4 KB) |
 
 An app that is five releases behind loads five deltas and applies them in order. The tool needs the release before to make a delta: it is kept in
 `.zrowui-pack/` beside the config. On a machine without that folder the release has no delta and the changelog starts anew, so make all releases of a
 channel in one place.
+
+On Apple Silicon the CLI also tries HDiffPatch + Zstd for changed app files of 64 KiB to 64 MiB. No separate tools are needed. Use
+`parse_channel_app` and `way_from`, not a hand-parsed `chain`: the latter stops before a patch that needs the new decoder. Older clients get the
+whole archive instead. Component updates keep the original format.
 
 The disk image has one name in a channel (`…/canary/Zrow-Code-Canary.dmg`), so a link to it always gives the newest.
 Its window shows an arrow to Applications and "Drag to Applications to install". For a picture of your own set `"background": "path.png"` in `dmg`:

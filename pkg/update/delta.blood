@@ -4,6 +4,8 @@ namespace zrowui_update
 
 pub const DELTA_HEADER_BYTES: u64 = 128u64
 pub const DELTA_ENTRY_BYTES: u64 = 128u64
+priv const HDIFF_MAX_FILE: u64 = 64u64 * 1024u64 * 1024u64
+priv const HDIFF_WINDOW_LOG: u8 = 24u8
 pub const DELTA_MAX_STRINGS: u64 = 8u64 * 1024u64 * 1024u64
 pub const DELTA_MAX_ARTIFACT_BYTES: u64 = 20u64 * 1024u64 * 1024u64 * 1024u64
 
@@ -47,6 +49,7 @@ pub struct DeltaEdge {
 
 pub struct DeltaEntry {
     pub op: DeltaOp
+    pub hdiff: bool = false
     pub path: str
     pub from: str
     pub payload_off: u64
@@ -91,13 +94,24 @@ fn cmp_ranges(a: ByteRange, b: ByteRange) -> Ordering {
     if (a.start < b.start) { .Less } else if (a.start > b.start) { .Greater } else { .Equal }
 }
 
+fn hdiff_raw_size(frame: [u8], size: u64) -> u64 fails { ZstdError } {
+    let .Size(n) = zstd_frame_content_size(frame) else { fail .ContentSizeUnknown }
+    if size > HDIFF_MAX_FILE || n > size * 2u64 + 1024u64 { fail .OutputLimit }
+    n
+}
+
+fn hdiff_decode(frame: [u8], prefix: [u8], size: u64) -> Vec<u8> fails { ZstdError } {
+    let raw = zstd_decode_frame(frame, hdiff_raw_size(frame, size)?, [], HDIFF_WINDOW_LOG)?
+    hdiff_apply(raw.view_of(), prefix, size)?
+}
+
 /// Validates a `ZRWDELTA` container against the expected manifest edge.
 /// Payload offsets are relative to `bytes[parsed.payload_base..]`.
 pub fn delta_parse(bytes: [u8], edge: DeltaEdge) -> ParsedDelta fails { DeltaError } {
     if (bytes.len() < DELTA_HEADER_BYTES) { fail .LengthMismatch }
     let h = bytes[0u64..DELTA_HEADER_BYTES]
     if (!bytes_eq(h[0u64..8u64], std.bytes.of_str("ZRWDELTA").view_of()) ||
-        read_u32_le(h, 8u64) != 1u32 ||
+        (read_u32_le(h, 8u64) != 1u32 && read_u32_le(h, 8u64) != 2u32) ||
         read_u32_le(h, 12u64) != DELTA_HEADER_BYTES.to_u32() ||
         read_u32_le(h, 100u64) != 0u32 ||
         !all_zero(h[120u64..128u64])) {
@@ -128,13 +142,17 @@ pub fn delta_parse(bytes: [u8], edge: DeltaEdge) -> ParsedDelta fails { DeltaErr
         let off = DELTA_HEADER_BYTES + i * DELTA_ENTRY_BYTES
         let row = bytes[off..(off + DELTA_ENTRY_BYTES)]
         let .Some(op) = delta_op_from_byte(row[0]) else { fail .InvalidEntry }
-        if (row[1] > 1u8 || !all_zero(row[3u64..8u64]) || !all_zero(row[120u64..128u64])) {
+        // V2 reserves byte 3 for the Patch codec. Zero is always a raw-prefix zstd patch.
+        let hdiff = row[3] == 1u8
+        if (row[1] > 1u8 || row[3] > 1u8 || !all_zero(row[4u64..8u64]) || !all_zero(row[120u64..128u64]) ||
+            (hdiff && (op != .Patch || read_u32_le(h, 8u64) != 2u32 || row[2] != HDIFF_WINDOW_LOG))) {
             fail .InvalidEntry
         }
         let path_b = delta_section(strings, read_u32_le(row, 8u64).to_u64(), read_u32_le(row, 12u64).to_u64())?
         let from_b = delta_section(strings, read_u32_le(row, 16u64).to_u64(), read_u32_le(row, 20u64).to_u64())?
         let size = read_u64_le(row, 40u64)
         let from_size = read_u64_le(row, 48u64)
+        if hdiff && (size > HDIFF_MAX_FILE || from_size > HDIFF_MAX_FILE) { fail .InvalidEntry }
         let from_hash = copy_into_32(row, 56u64)
         let to_hash = copy_into_32(row, 88u64)
         let has_payload = op == .Patch || op == .Full
@@ -185,6 +203,7 @@ pub fn delta_parse(bytes: [u8], edge: DeltaEdge) -> ParsedDelta fails { DeltaErr
         tree_entries.push(TreeEntry { path: path_str.clone(), body: te_body })
         entries.push(DeltaEntry {
             op: op
+            hdiff: hdiff
             path: path_str
             from: from_str
             payload_off: p_off
@@ -209,7 +228,10 @@ pub fn delta_parse(bytes: [u8], edge: DeltaEdge) -> ParsedDelta fails { DeltaErr
         let e = entries[i]
         if (e.op == .Patch || e.op == .Full) {
             let frame = payload[e.payload_off..(e.payload_off + e.payload_len)]
-            zstd_validate_frame(frame, e.size, e.window_log) catch { ze => { fail .ZstdErr(ze) } }
+            let expected = if e.hdiff {
+                hdiff_raw_size(frame, e.size) catch { ze => { fail .ZstdErr(ze) } }
+            } else { e.size }
+            zstd_validate_frame(frame, expected, e.window_log) catch { ze => { fail .ZstdErr(ze) } }
         }
     }
     ParsedDelta { payload_base: strings_end, entries: entries }

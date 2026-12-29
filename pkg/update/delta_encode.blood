@@ -55,6 +55,7 @@ pub struct DeltaEncodeConfig {
 }
 
 pub struct DeltaEncodeResult {
+    pub hdiff: bool = false
     pub bytes: Vec<u8>
     pub edge: DeltaEdge
     pub sha256: [u8; 32]
@@ -134,6 +135,38 @@ pub fn delta_encode(
     target_contents: [Vec<u8>],
     config: DeltaEncodeConfig
 ) -> DeltaEncodeResult fails { DeltaEncodeError } {
+    delta_encode_with_hdiff(base_entries, base_contents, target_entries, target_contents, config) { _, _, _ => [] }?
+}
+
+// Only the release CLI supplies a native encoder. Never ship its output until the
+// same bounded decoder as the client has reconstructed the exact signed bytes.
+fn de_hdiff(old: [u8], fresh: [u8], limit: u64, mut b: ResourceBudget,
+    encode: ([u8], [u8], u64) -> Vec<u8>) -> Vec<u8> {
+    if old.len() < 65536u64 || fresh.len() < 65536u64 ||
+        old.len() > HDIFF_MAX_FILE || fresh.len() > HDIFF_MAX_FILE { return [] }
+    let work = (old.len() + fresh.len()) * 6u64
+    let mem = old.len() * 16u64 + fresh.len() * 8u64 + 128u64 * 1024u64 * 1024u64
+    if work > b.max_work - b.work || !budget_charge_mem(mut b, mem) { return [] }
+    defer budget_release_mem(mut b, mem)
+    let cap = std.num.min(limit, fresh.len())
+    let candidate = encode(old, fresh, cap)
+    if candidate.is_empty() { return [] }
+    b.work += work
+    if candidate.len() >= cap { return [] }
+    let recovered = hdiff_decode(candidate.view_of(), old, fresh.len()) catch { _ => { return [] } }
+    if !bytes_eq(recovered.view_of(), fresh) { return [] }
+    candidate
+}
+
+/// Also try a single Zstd frame of uncompressed HDIFF13. An empty frame declines a file.
+pub fn delta_encode_with_hdiff(
+    base_entries: [TreeEntry],
+    base_contents: [Vec<u8>],
+    target_entries: [TreeEntry],
+    target_contents: [Vec<u8>],
+    config: DeltaEncodeConfig,
+    encode: ([u8], [u8], u64) -> Vec<u8>,
+) -> DeltaEncodeResult fails { DeltaEncodeError } {
     if (config.max_memory_bytes == 0u64 ||
         config.max_work_bytes == 0u64 ||
         config.max_output_bytes == 0u64 ||
@@ -164,6 +197,7 @@ pub fn delta_encode(
     let strings: Vec<u8> = []
     let payload: Vec<u8> = []
     let unpacked: u64 = 0u64
+    let has_hdiff = false
 
     for i in 0u64..target_entries.len() {
         let entry = target_entries[i]
@@ -228,6 +262,7 @@ pub fn delta_encode(
                 } else {
                     let full = de_compress(bytes, [], config.window_log, mut b)?
                     let use_patch = false
+                    let use_hdiff = false
                     let window_log = config.window_log
                     let chosen = full
                     if (has_old_file) {
@@ -238,6 +273,14 @@ pub fn delta_encode(
                             window_log = reach
                             use_patch = true
                             chosen = patch
+                        }
+                        let hd = de_hdiff(old_bytes, bytes, chosen.len(), mut b, encode)
+                        if !hd.is_empty() {
+                            window_log = HDIFF_WINDOW_LOG
+                            use_patch = true
+                            use_hdiff = true
+                            has_hdiff = true
+                            chosen = hd
                         }
                     }
                     let clen = chosen.len()
@@ -251,6 +294,7 @@ pub fn delta_encode(
                     rs[0] = delta_op_byte(if (use_patch) { .Patch } else { .Full })
                     rs[1] = if (file.exec) { 1u8 } else { 0u8 }
                     rs[2] = window_log
+                    if use_hdiff { rs[3] = 1u8 }
                     write_u64_le(mut rs, 24u64, p_off)
                     write_u64_le(mut rs, 32u64, clen)
                     write_u64_le(mut rs, 40u64, file.size)
@@ -284,7 +328,7 @@ pub fn delta_encode(
     let hdr: [u8; 128] = [0u8; 128]
     let magic = std.bytes.of_str("ZRWDELTA")
     for i in 0u64..8u64 { hdr[i] = magic[i] }
-    write_u32_le(mut hdr, 8u64, 1u32)
+    write_u32_le(mut hdr, 8u64, if has_hdiff { 2u32 } else { 1u32 })
     write_u32_le(mut hdr, 12u64, DELTA_HEADER_BYTES.to_u32())
     write_u64_le(mut hdr, 16u64, edge.from_build)
     write_u64_le(mut hdr, 24u64, edge.to_build)
@@ -299,6 +343,7 @@ pub fn delta_encode(
     append_bytes(mut output, payload.view_of())
 
     DeltaEncodeResult {
+        hdiff: has_hdiff
         sha256: std.crypto.sha256(output.view_of())
         bytes: output
         edge: edge

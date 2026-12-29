@@ -35,6 +35,11 @@ For this you need a Developer ID certificate from Apple and a place for the file
 
 The tool keeps the last release beside the config to work out the next delta. So make all releases of a channel on the same machine.
 
+On Apple Silicon the release tool compares HDiffPatch + Zstd with the usual Zstd patches for changed app files from 64 KiB to 64 MiB.
+It keeps the smaller result after checking that the patch reproduces the signed file. There is nothing extra to install.
+`parse_channel_app` reads `chain_v2` when available. Older versions read `chain`, which stops before a patch they cannot apply,
+and download the whole archive if necessary.
+
 ## An app that updates itself
 
 You fetch the files, and `zrowui_pack` does the rest. This function makes the new version ready beside the old one:
