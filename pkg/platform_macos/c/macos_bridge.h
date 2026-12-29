@@ -246,7 +246,7 @@ int32_t zmb_pdf_open(const uint8_t *bytes, size_t len, uint32_t max_pages,
 int32_t zmb_pdf_render(uint64_t doc, uint32_t index, uint32_t w, uint32_t h, uint8_t *pixels, size_t len);
 void zmb_pdf_close(uint64_t doc);
 
-// ---- Services: Audio, Media, WebView, Desktop, OS/Keychain, Shell, Menu, App ----
+// ---- Services: Audio, Media, WebView, Desktop, OS, Shell, Menu, App ----
 int32_t zmb_audio_new(const uint8_t *bytes, size_t len, uint64_t *out_player);
 int32_t zmb_audio_play(uint64_t player, uint64_t handle, uint64_t gen, uint64_t sink_fn, uint64_t user);
 void zmb_audio_pause(uint64_t player);
@@ -324,12 +324,6 @@ int32_t zmb_url_reveal(const uint8_t *path, size_t len);
 void zmb_url_test_record_enable(int32_t on);
 uint32_t zmb_url_test_record_count(void);
 
-int32_t zmb_os_keychain_get(const uint8_t *svc, size_t slen, const uint8_t *acct, size_t alen,
-                            uint8_t *out, size_t out_cap, uint64_t *out_len);
-int32_t zmb_os_keychain_set(const uint8_t *svc, size_t slen, const uint8_t *acct, size_t alen,
-                            const uint8_t *label, size_t llen, const uint8_t *secret, size_t seclen,
-                            uint32_t accessible);
-int32_t zmb_os_keychain_delete(const uint8_t *svc, size_t slen, const uint8_t *acct, size_t alen);
 int32_t zmb_os_trash_move(const uint8_t *path, size_t plen, uint8_t *out, size_t out_cap, uint64_t *out_len);
 int32_t zmb_os_file_rename_exclusive(const uint8_t *from, size_t flen, const uint8_t *to, size_t tlen);
 int32_t zmb_os_file_open(const uint8_t *target, size_t tlen, int32_t is_path, const uint8_t *app, size_t alen);

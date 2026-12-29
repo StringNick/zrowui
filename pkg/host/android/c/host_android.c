@@ -8,6 +8,7 @@
 #include <android/native_window_jni.h>
 #include <jni.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -19,7 +20,7 @@ extern void zapp_thread_leave(void);
 
 static JavaVM *g_vm;
 static jclass g_host;
-static jmethodID g_picture_done, g_open, g_close, g_frames, g_editor, g_back, g_ground, g_ax, g_ask, g_info, g_ended, g_feel;
+static jmethodID g_picture_done, g_secret, g_open, g_close, g_frames, g_editor, g_back, g_ground, g_ax, g_ask, g_info, g_ended, g_feel;
 static ANativeWindow *g_window;
 
 static JNIEnv *env_here_flag(int *out_attached) {
@@ -114,6 +115,53 @@ static int32_t droid_info(uint32_t what, char *out, size_t cap) {
     (*e)->GetByteArrayRegion(e, a, 0, n, (jbyte *)out);
     (*e)->DeleteLocalRef(e, a);
     return (int32_t)n;
+}
+
+// ---- Secrets, for `zrowui_secrets` ----
+
+static void wipe_and_drop(JNIEnv *e, jbyteArray a) {
+    if (!a) return;
+    jsize n = (*e)->GetArrayLength(e, a);
+    jbyte *p = (*e)->GetByteArrayElements(e, a, NULL);
+    if (p) { memset(p, 0, (size_t)n); (*e)->ReleaseByteArrayElements(e, a, p, 0); }
+    (*e)->DeleteLocalRef(e, a);
+}
+
+// `op` and the answers are those of pkg/secrets/c/secrets_android.c, which finds this by its name. Any thread but that of the UI; needs no window.
+int32_t zh_android_secret(int32_t op, const uint8_t *app, size_t app_len, const uint8_t *name, size_t name_len, const uint8_t *value, size_t value_len, uint8_t *out, size_t cap,
+                          uint64_t *len, uint8_t *why, size_t why_cap) {
+    enum { UNAVAILABLE = 2, TOO_LARGE = 4, FAILED = 5 };
+    int attached = 0;
+    JNIEnv *e = env_here_flag(&attached);
+    if (!e) return UNAVAILABLE;
+    int32_t rc = FAILED;
+    if (why_cap) snprintf((char *)why, why_cap, "Java");
+    jbyteArray a = bytes_of(e, app, app_len), n = bytes_of(e, name, name_len), v = bytes_of(e, value, value_len), got = NULL;
+    if (a && n && v) got = (*e)->CallStaticObjectMethod(e, g_host, g_secret, (jint)op, a, n, v);
+    settle(e);
+    // One byte for the answer, then the secret or the code of what went wrong.
+    jsize size = got ? (*e)->GetArrayLength(e, got) : 0;
+    if (size > 0) {
+        jbyte first = 0;
+        (*e)->GetByteArrayRegion(e, got, 0, 1, &first);
+        rc = first;
+        size_t more = (size_t)size - 1u;
+        if (rc == FAILED && why_cap) {
+            size_t take = more < why_cap ? more : why_cap - 1u;
+            (*e)->GetByteArrayRegion(e, got, 1, (jsize)take, (jbyte *)why);
+            why[take] = 0;
+        } else if (rc == 0 && more > cap) rc = TOO_LARGE;
+        else if (rc == 0) {
+            if (more) (*e)->GetByteArrayRegion(e, got, 1, (jsize)more, (jbyte *)out);
+            *len = more;
+        }
+    }
+    wipe_and_drop(e, got);
+    wipe_and_drop(e, v);
+    wipe_and_drop(e, n);
+    wipe_and_drop(e, a);
+    detach_if_needed(attached);
+    return rc;
 }
 
 static zh_system g_droid = {
@@ -328,7 +376,7 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     const struct { jmethodID *to; const char *name, *sig; } calls[] = {
         { &g_open, "onOpen", "(I)V" }, { &g_close, "onClose", "()V" }, { &g_frames, "onFrames", "(Z)V" }, { &g_editor, "onEditor", "([I[B)V" }, { &g_back, "onBack", "(Z)V" },
         { &g_ground, "onGround", "(I)V" }, { &g_ax, "onAx", "([B)V" }, { &g_ask, "onAsk", "(J[B)V" }, { &g_info, "onInfo", "(I)[B" }, { &g_ended, "onEnded", "(I)V" },
-        { &g_feel, "onFeel", "(IZ)V" }, { &g_picture_done, "onPictureDone", "(Landroid/media/Image;)V" },
+        { &g_feel, "onFeel", "(IZ)V" }, { &g_picture_done, "onPictureDone", "(Landroid/media/Image;)V" }, { &g_secret, "onSecret", "(I[B[B[B)[B" },
     };
     for (size_t i = 0; i < sizeof calls / sizeof calls[0]; i++) {
         *calls[i].to = (*e)->GetStaticMethodID(e, g_host, calls[i].name, calls[i].sig);

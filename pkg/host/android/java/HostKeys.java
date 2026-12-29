@@ -7,7 +7,10 @@ import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
 import android.os.Build;
 import android.os.CancellationSignal;
+import android.os.Looper;
+import android.os.UserManager;
 import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import java.nio.charset.StandardCharsets;
@@ -17,8 +20,10 @@ import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.spec.MGF1ParameterSpec;
+import java.util.Arrays;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import javax.crypto.AEADBadTagException;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -77,8 +82,7 @@ final class HostKeys {
         return c.doFinal(data);
     }
 
-    private static String seal(String value, boolean guarded) throws Exception {
-        byte[] data = Host.utf8(value);
+    private static String seal(byte[] data, boolean guarded) throws Exception {
         if (!guarded) {
             Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
             c.init(Cipher.ENCRYPT_MODE, plainKey());
@@ -94,11 +98,72 @@ final class HostKeys {
         return "g:" + text(wrap.doFinal(once.getEncoded())) + ":" + text(gcm(Cipher.ENCRYPT_MODE, once, new byte[12], data));
     }
 
+    private static void write(String key, String sealed) throws Exception {
+        if (!file().edit().putString(key, sealed).commit()) throw new java.io.IOException();
+    }
+
+    /** What an unguarded entry holds. Null when it can never be read again: the key is gone, or a new one was made since, as after the files of the app
+     *  came to another phone. The entry stays until it is written again. Any other trouble of the Keystore is an exception and may pass. */
+    private static byte[] open(String sealed) throws Exception {
+        String[] p = sealed.split(":");
+        // Null means "not found" and nothing else; a Keystore that does not answer throws.
+        SecretKey k = (SecretKey) store().getKey(PLAIN, null);
+        if (k == null) return null;
+        try {
+            return gcm(Cipher.DECRYPT_MODE, k, bytes(p[1]), bytes(p[2]));
+        } catch (AEADBadTagException | KeyPermanentlyInvalidatedException e) {
+            return null;
+        }
+    }
+
+    // ---- For `zrowui_secrets`: on the thread of a worker, which waits ----
+
+    private static final int GET = 0, SET = 1;
+    private static final byte OK = 0, NONE = 1, UNAVAILABLE = 2, DENIED = 3, FAILED = 5;
+
+    /** The answer of `secrets.h` in the first byte, then the secret, or the code of what went wrong. */
+    static byte[] serve(int op, byte[] app, byte[] name, byte[] value) {
+        if (Looper.getMainLooper().isCurrentThread()) return said(FAILED, Host.utf8("called on the UI thread"));
+        if (Host.app == null) return said(UNAVAILABLE);
+        // The files of the app are closed until the phone was unlocked once.
+        if (!Host.app.getSystemService(UserManager.class).isUserUnlocked()) return said(UNAVAILABLE);
+        // Under its own name an app finds what `HostAsk.SecretSet` kept.
+        String key = new String(name, StandardCharsets.UTF_8), of = new String(app, StandardCharsets.UTF_8);
+        if (!of.equals(Host.app.getPackageName())) key = of + "/" + key;
+        synchronized (HostKeys.class) {
+            try {
+                String s = file().getString(key, null);
+                if (s != null && s.startsWith("g:")) return said(DENIED);
+                if (op == SET) { write(key, seal(value, false)); return said(OK); }
+                if (s == null) return said(NONE);
+                if (op != GET) return file().edit().remove(key).commit() ? said(OK) : said(FAILED, Host.utf8("file"));
+                byte[] b = open(s);
+                if (b == null) return said(NONE);
+                byte[] all = said(OK, b);
+                Arrays.fill(b, (byte) 0);
+                return all;
+            } catch (Exception e) {
+                // The names of classes only: a message may quote what is private.
+                Throwable from = e.getCause();
+                return said(FAILED, Host.utf8(e.getClass().getSimpleName() + (from == null ? "" : " of " + from.getClass().getSimpleName())));
+            }
+        }
+    }
+
+    private static byte[] said(byte answer, byte... more) {
+        byte[] b = new byte[more.length + 1];
+        b[0] = answer;
+        System.arraycopy(more, 0, b, 1, more.length);
+        return b;
+    }
+
+    // ---- For `HostAsk` ----
+
     static void set(long id, String key, String value, boolean guarded) {
         LINE.execute(() -> {
             try {
                 if (guarded && !Host.app.getSystemService(KeyguardManager.class).isDeviceSecure()) { HostAsks.fail(id, Host.UNAVAILABLE); return; }
-                file().edit().putString(key, seal(value, guarded)).commit();
+                synchronized (HostKeys.class) { write(key, seal(Host.utf8(value), guarded)); }
                 HostAsks.done(id);
             } catch (Exception e) {
                 HostAsks.fail(id, e);
@@ -108,8 +173,11 @@ final class HostKeys {
 
     static void delete(long id, String key) {
         LINE.execute(() -> {
-            boolean there = file().contains(key);
-            file().edit().remove(key).commit();
+            boolean there;
+            synchronized (HostKeys.class) {
+                there = file().contains(key);
+                file().edit().remove(key).commit();
+            }
             if (there) HostAsks.done(id);
             else HostAsks.missing(id);
         });
@@ -121,7 +189,13 @@ final class HostKeys {
             if (s == null) { HostAsks.missing(id); return; }
             try {
                 String[] p = s.split(":");
-                if (p[0].equals("p")) { read(id, gcm(Cipher.DECRYPT_MODE, plainKey(), bytes(p[1]), bytes(p[2]))); return; }
+                if (p[0].equals("p")) {
+                    byte[] b;
+                    synchronized (HostKeys.class) { b = open(s); }
+                    if (b == null) HostAsks.missing(id);
+                    else read(id, b);
+                    return;
+                }
                 Cipher c = Cipher.getInstance("RSA/ECB/OAEPPadding");
                 c.init(Cipher.DECRYPT_MODE, (PrivateKey) store().getKey(GUARDED, null), OAEP);
                 Host.MAIN.post(() -> ask(id, reason, new BiometricPrompt.CryptoObject(c), () -> LINE.execute(() -> {

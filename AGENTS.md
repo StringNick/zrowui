@@ -36,6 +36,7 @@ zrowui is a native UI library in Blood, for macOS, Windows, Linux, iOS, Android 
 | How it looks: layout, colors, themes / long lists, kept views / sounds, haptics | `skills/zrowui-style` / `zrowui-lists` / `zrowui-feel` |
 | Shaders of your own, compiled ahead for every system | `skills/zrowui-shaders` |
 | Slow work beside the main thread: files, network, long computation | `skills/zrowui-lane` |
+| Passwords, tokens and keys in the store of the system | `skills/zrowui-secrets` |
 | Tray icon, its window, badges on the icons | `skills/zrowui-tray` |
 | Camera, microphone, location, photos, notices of a phone, and permissions | `skills/zrowui-abilities` |
 | Tilt, turns, compass and steps of a phone | `skills/zrowui-sensors` |

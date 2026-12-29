@@ -1083,34 +1083,6 @@ int32_t zmb_url_reveal(const uint8_t *path, size_t len) {
     return zs_url_reveal(sp);
 }
 
-int32_t zmb_os_keychain_get(const uint8_t *svc, size_t slen, const uint8_t *acct, size_t alen,
-                            uint8_t *out, size_t out_cap, uint64_t *out_len) {
-    uint8_t *ptr = NULL;
-    uint32_t len = 0;
-    int32_t rc = zos_keychain_get(svc, (uint32_t)slen, acct, (uint32_t)alen, &ptr, &len);
-    if (out_len) *out_len = (uint64_t)len;
-    if (rc != ZOS_OK) {
-        if (ptr) zos_secure_free(ptr, len);
-        return rc;
-    }
-    if (len > out_cap) {
-        if (ptr) zos_secure_free(ptr, len);
-        return ZOS_TOO_LARGE;
-    }
-    if (len > 0 && ptr && out) memcpy(out, ptr, len);
-    if (ptr) zos_secure_free(ptr, len);
-    return ZOS_OK;
-}
-int32_t zmb_os_keychain_set(const uint8_t *svc, size_t slen, const uint8_t *acct, size_t alen,
-                            const uint8_t *label, size_t llen, const uint8_t *secret, size_t seclen,
-                            uint32_t accessible) {
-    return zos_keychain_set(svc, (uint32_t)slen, acct, (uint32_t)alen,
-                            llen > 0 ? label : NULL, (uint32_t)llen,
-                            seclen > 0 ? secret : NULL, (uint32_t)seclen, accessible);
-}
-int32_t zmb_os_keychain_delete(const uint8_t *svc, size_t slen, const uint8_t *acct, size_t alen) {
-    return zos_keychain_delete(svc, (uint32_t)slen, acct, (uint32_t)alen);
-}
 int32_t zmb_os_trash_move(const uint8_t *path, size_t plen, uint8_t *out, size_t out_cap, uint64_t *out_len) {
     uint8_t *ptr = NULL;
     uint32_t len = 0;
@@ -1120,7 +1092,7 @@ int32_t zmb_os_trash_move(const uint8_t *path, size_t plen, uint8_t *out, size_t
         if (len <= out_cap && out) memcpy(out, ptr, len);
         else rc = ZOS_TOO_LARGE;
     }
-    if (ptr) zos_secure_free(ptr, len);
+    free(ptr);
     return rc;
 }
 int32_t zmb_os_file_rename_exclusive(const uint8_t *from, size_t flen, const uint8_t *to, size_t tlen) {

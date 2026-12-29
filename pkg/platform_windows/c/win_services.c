@@ -4,7 +4,6 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
-#include <wincred.h>
 #include <winhttp.h>
 #include <dwmapi.h>
 #include <stdlib.h>
@@ -441,71 +440,6 @@ int32_t zwb_alert_error(const uint8_t *title, size_t title_len, const uint8_t *b
 
 void zwb_alert_error_test_hidden(int32_t on) { g_alert_hidden = on != 0; if (on) g_alert_hidden_count = 0; }
 uint32_t zwb_alert_error_test_count(void) { return g_alert_hidden_count; }
-
-// ---- Thread-safe Windows Credential Manager (Keychain) ----
-
-static wchar_t *cred_target(const uint8_t *svc, size_t svc_len, const uint8_t *acct, size_t acct_len) {
-    wchar_t *ws = zwb_utf8_to_wide(svc, svc_len, NULL);
-    wchar_t *wa = zwb_utf8_to_wide(acct, acct_len, NULL);
-    if (!ws || !wa) { free(ws); free(wa); return NULL; }
-    size_t cap = wcslen(ws) + wcslen(wa) + 16;
-    wchar_t *out = (wchar_t *)malloc(cap * sizeof(wchar_t));
-    if (out) snwprintf(out, cap, L"zrowui:%ls/%ls", ws, wa);
-    free(ws); free(wa);
-    return out;
-}
-
-int32_t zwb_os_keychain_get(const uint8_t *svc, size_t svc_len, const uint8_t *acct, size_t acct_len, uint8_t *out, size_t out_cap, uint64_t *out_len) {
-    if (out_len) *out_len = 0;
-    wchar_t *target = cred_target(svc, svc_len, acct, acct_len);
-    if (!target) return ZWB_ZOS_INVALID;
-    PCREDENTIALW cred = NULL;
-    BOOL ok = CredReadW(target, CRED_TYPE_GENERIC, 0, &cred);
-    DWORD err = ok ? 0 : GetLastError();
-    free(target);
-    if (!ok || !cred) {
-        return (err == ERROR_NOT_FOUND) ? ZWB_ZOS_NOT_FOUND : ZWB_ZOS_FAILED;
-    }
-    if (cred->CredentialBlobSize > out_cap) {
-        CredFree(cred);
-        return ZWB_ZOS_TOO_LARGE;
-    }
-    if (cred->CredentialBlobSize > 0 && out) {
-        memcpy(out, cred->CredentialBlob, cred->CredentialBlobSize);
-    }
-    if (out_len) *out_len = (uint64_t)cred->CredentialBlobSize;
-    CredFree(cred);
-    return ZWB_ZOS_OK;
-}
-
-int32_t zwb_os_keychain_set(const uint8_t *svc, size_t svc_len, const uint8_t *acct, size_t acct_len, const uint8_t *label, size_t label_len, const uint8_t *secret, size_t secret_len, uint32_t accessible) {
-    (void)accessible;
-    if (secret_len > CRED_MAX_CREDENTIAL_BLOB_SIZE) return ZWB_ZOS_TOO_LARGE;
-    wchar_t *target = cred_target(svc, svc_len, acct, acct_len);
-    wchar_t *wlabel = (label && label_len > 0) ? zwb_utf8_to_wide(label, label_len, NULL) : NULL;
-    if (!target) { free(wlabel); return ZWB_ZOS_INVALID; }
-    CREDENTIALW cred;
-    memset(&cred, 0, sizeof(cred));
-    cred.Type = CRED_TYPE_GENERIC;
-    cred.TargetName = target;
-    cred.Comment = wlabel;
-    cred.CredentialBlobSize = (DWORD)secret_len;
-    cred.CredentialBlob = (LPBYTE)secret;
-    cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
-    BOOL ok = CredWriteW(&cred, 0);
-    free(target); free(wlabel);
-    return ok ? ZWB_ZOS_OK : ZWB_ZOS_FAILED;
-}
-
-int32_t zwb_os_keychain_delete(const uint8_t *svc, size_t svc_len, const uint8_t *acct, size_t acct_len) {
-    wchar_t *target = cred_target(svc, svc_len, acct, acct_len);
-    if (!target) return ZWB_ZOS_INVALID;
-    BOOL ok = CredDeleteW(target, CRED_TYPE_GENERIC, 0);
-    DWORD err = ok ? 0 : GetLastError();
-    free(target);
-    if (ok) return ZWB_ZOS_OK;
-    return (err == ERROR_NOT_FOUND) ? ZWB_ZOS_NOT_FOUND : ZWB_ZOS_FAILED;
-}
 
 // ---- Appearance, Locale, Screens, Notifications, Hotkeys, Login Item, Power, HTTP ----
 

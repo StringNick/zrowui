@@ -52,6 +52,7 @@ PACKAGE_CATEGORIES: dict[str, str] = {
     "engine": "UI & Engine",
     "host": "UI & Engine",
     "lane": "UI & Engine",
+    "secrets": "UI & Engine",
     "feel": "UI & Engine",
     "haptics": "UI & Engine",
     # Layout & Text
@@ -118,6 +119,7 @@ SKILL_CATEGORIES: dict[str, str] = {
     "zrowui-shaders": "Core UI",
     "zrowui-tray": "Core UI",
     "zrowui-lane": "Concurrency & Perf",
+    "zrowui-secrets": "Core UI",
     "zrowui-measure": "Concurrency & Perf",
     "zrowui-diagnose": "Concurrency & Perf",
     "zrowui-ui-testing": "Testing & DevTools",
@@ -188,6 +190,7 @@ PACKAGE_FALLBACK_SUMMARIES: dict[str, str] = {
     "pack": "Cross-platform desktop and mobile packaging, signing, DMG, asset generation, and release tooling.",
     "host": "Shared host abstractions for camera, permissions, back gestures, and system events.",
     "lane": "Structured worker threads (Lane, serve, serve_each, ears) keeping slow work off the UI main thread.",
+    "secrets": "Passwords and tokens in the Keychain, the Credential Manager, the Secret Service or the Keystore, with one API.",
     "feel": "Synthesized interface sound recipes, cue table, renderer, and mixer.",
     "haptics": "Cross-platform haptic feedback cues for macOS trackpad, iOS, and custom hosts.",
     "film": "Pure-Blood video capture and promo film engine with shaders, camera, track, and synthesized audio.",

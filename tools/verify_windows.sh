@@ -81,6 +81,10 @@ check_c_arch() {
     compile_pkg haptics "-Ipkg/haptics/c" \
         pkg/haptics/c/haptics.c
 
+    compile_pkg secrets "-Ipkg/secrets/c" \
+        pkg/secrets/c/secrets_windows.c \
+        pkg/secrets/c/secrets_android.c
+
     compile_pkg text "-Ipkg/text_engine/c -Ipkg/text_engine/c/harfbuzz" \
         pkg/text_engine/c/hb_bridge.c \
         pkg/text_engine/c/dl_bridge.c \

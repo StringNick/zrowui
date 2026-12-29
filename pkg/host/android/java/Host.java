@@ -194,6 +194,9 @@ final class Host {
     /** Nobody looks at it any more. Any thread. */
     static void onPictureDone(Image i) { i.close(); }
 
+    /** On the thread of a worker, which waits for it: see {@code HostKeys.serve}. */
+    static byte[] onSecret(int op, byte[] app, byte[] name, byte[] value) { return HostKeys.serve(op, app, name, value); }
+
     static void onEnded(int code) {
         Log.i(TAG, "the app ended with " + code);
         MAIN.post(() -> {

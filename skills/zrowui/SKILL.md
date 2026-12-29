@@ -17,6 +17,7 @@ Use `pkg/zrowui_ui` (`zrowui_ui`) for declarative Elm/TEA native UI applications
 | Long lists, streams, views that are built too often | `zrowui-lists` |
 | Shaders of your own, on every system | `zrowui-shaders` |
 | Files, network, processes, anything that waits | `zrowui-lane`: nothing on the main thread may wait |
+| Passwords, tokens and keys in the store of the system | `zrowui-secrets` |
 | Sounds and haptics of controls | `zrowui-feel` |
 | Tray icon, its window, badges on the icons | `zrowui-tray` |
 | Camera, microphone, location, photos, notices of a phone, and permissions | `zrowui-abilities` |
@@ -70,7 +71,7 @@ View<Msg> (flat arena) -> Reconciler<Msg> (keyed diff) -> EngineContext -> Metal
 - **Runners**: `run<State, Msg>(config, move initial_state, view_fn, update_fn) -> i32`, `run_text` (delivers `text: str` to `update(mut state, move msg, move text)` for `text_input`), `run_events`, `run_jobs`, `run_with_worker` (1-line `Lane` + `HostWake`), `run_with_feel` (integrated `FeelPlayer`), `run_app`, `run_app_jobs`, `run_of` (optional `App.reset_kept(mut s)` for automatic `kept()` rebuild)
 - **Several windows**: `impl Windows<Win, Msg>` says as data which windows there are, `run_windows<State, Win, Msg>(state) -> i32` shows them (macOS; other systems open the first one), and `WindowStage` plays the same app in a test. `Windows.tray` is the icon in the menu bar, see the skill `zrowui-tray`. A whole app: `app/notes_demo`
 - `run_native<State, Msg>(config, move initial_state, view_fn, update_fn) -> i32` (and `run_native_text`, `run_native_jobs`, `run_native_events`, `run_native_gui_smoke`; `run_native_macos*` kept as aliases)
-- Cross-platform desktop primitives in `zrowui_ui`: `desktop_win_*`, `desktop_caption_insets`, `DesktopClipboard`, `desktop_appearance_read`, `desktop_os_*`, `desktop_keychain_*`, `desktop_primary_modifier` (`"Mod+..."` = Cmd on macOS, Ctrl on Windows/Linux), `DesktopLoopWake`. They run on macOS, Windows and Linux (Wayland); what Wayland leaves to the person answers `DESKTOP_WIN_UNAVAILABLE`, see the head of `pkg/zrowui_ui/desktop_linux.blood`. A function that opens windows needs `DesktopHostC`, or the bundle `Desktop`
+- Cross-platform desktop primitives in `zrowui_ui`: `desktop_win_*`, `desktop_caption_insets`, `DesktopClipboard`, `desktop_appearance_read`, `desktop_os_*`, `desktop_primary_modifier` (`"Mod+..."` = Cmd on macOS, Ctrl on Windows/Linux), `DesktopLoopWake`. They run on macOS, Windows and Linux (Wayland); what Wayland leaves to the person answers `DESKTOP_WIN_UNAVAILABLE`, see the head of `pkg/zrowui_ui/desktop_linux.blood`. A function that opens windows needs `DesktopHostC`, or the bundle `Desktop`
 
 ## Native <100ms Hot-Reload (`HotReloader`)
 

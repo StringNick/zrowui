@@ -1,4 +1,4 @@
-// Public C declarations for all zwb_* symbols exposed to Blood (Win32C, LoopWakeWinC, TrashWinC, KeychainWinC).
+// Public C declarations for all zwb_* symbols exposed to Blood (Win32C, LoopWakeWinC, TrashWinC).
 #ifndef ZROWUI_WIN_BRIDGE_H
 #define ZROWUI_WIN_BRIDGE_H
 
@@ -159,7 +159,7 @@ void zwb_menu_cancel_tracking(void);
 int32_t zwb_menu_popup(uint64_t menu, uint64_t hwnd, float x, float y, uint32_t flags, uint64_t token);
 int32_t zwb_popup_cancel(uint64_t token);
 
-// ---- Services: Panels, OS, Keychain, Appearance, Screens, Notifications, Hotkeys, Power, HTTP (win_services.c) ----
+// ---- Services: Panels, OS, Appearance, Screens, Notifications, Hotkeys, Power, HTTP (win_services.c) ----
 int32_t zwb_panel_open(uint64_t win, uint32_t kind, uint32_t flags, const uint8_t *packed, size_t len, uint32_t type_count, uint64_t *token);
 int32_t zwb_panel_poll(uint64_t token, uint8_t *out, size_t cap, int32_t *status, uint32_t *count, uint64_t *need);
 int32_t zwb_panel_cancel_token(uint64_t token);
@@ -172,9 +172,6 @@ int32_t zwb_os_trash_move(const uint8_t *path, size_t len, uint8_t *out, size_t 
 int32_t zwb_alert_error(const uint8_t *title, size_t title_len, const uint8_t *body, size_t body_len);
 void zwb_alert_error_test_hidden(int32_t on);
 uint32_t zwb_alert_error_test_count(void);
-int32_t zwb_os_keychain_get(const uint8_t *svc, size_t svc_len, const uint8_t *acct, size_t acct_len, uint8_t *out, size_t out_cap, uint64_t *out_len);
-int32_t zwb_os_keychain_set(const uint8_t *svc, size_t svc_len, const uint8_t *acct, size_t acct_len, const uint8_t *label, size_t label_len, const uint8_t *secret, size_t secret_len, uint32_t accessible);
-int32_t zwb_os_keychain_delete(const uint8_t *svc, size_t svc_len, const uint8_t *acct, size_t acct_len);
 int32_t zwb_appearance_read(void *out_raw_appearance);
 uint64_t zwb_locale_preferred(uint8_t *out, size_t cap);
 uint64_t zwb_locale_first(uint8_t *out, size_t cap);
