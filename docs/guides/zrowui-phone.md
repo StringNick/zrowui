@@ -23,6 +23,7 @@ A phone app implements `App`. It has the `view` and `update` that you know, and 
 - A target is at least 44 points high.
 - Use `min_height` for rows, never `height`. People can make the text much larger, and a fixed row would cut it.
 - Nothing may depend on hover. A finger has none.
+- Look at it upright and across. You can keep a phone in one orientation with `mobile.orientations` in `zrowui.pack.json`, but a tablet with Android 16 or later turns the app anyway.
 
 ## Try it on the Mac
 

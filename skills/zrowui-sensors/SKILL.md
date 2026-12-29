@@ -37,7 +37,7 @@ fn system(mut s: State, move e: zrowui_host.SystemEvent, mut _desk: zrowui_host.
 | `heading` | `Option`: degrees from magnetic north, clockwise. `.None` without a compass |
 | `at_ms` | a clock for differences, not the time of day |
 
-- `x` is to the right of the screen, `y` up, `z` out of it. The axes turn with the screen, so nothing is to be done for landscape. A game that is steered by tilting keeps one orientation (`mobile.orientations`), or its screen turns away under the hand.
+- `x` is to the right of the screen, `y` up, `z` out of it. The axes turn with the screen, so nothing is to be done for landscape. A game that is steered by tilting keeps one orientation (`mobile.orientations`, which large Android screens ignore), or its screen turns away under the hand.
 - `hz` is 1 to 100 and a limit, not a promise. 60 is enough for what is drawn, 10 for "which way up". Each reading builds the view again.
 - A slow app finds only the newest reading. Do not add up `push` or `spin` over readings without `at_ms`: some are missing.
 - It rests while the app is off the screen and goes on by itself. Stop it when the page is left: it costs power.

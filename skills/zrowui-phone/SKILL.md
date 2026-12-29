@@ -35,6 +35,7 @@ pub fn app_main() -> i32 { provide { zrowui_ui.Native, std.sys.Host } { zrowui_u
 | Pull to refresh | `.on_refresh(busy, msg)` on the scroll area |
 | By hand | `screen.safe`, `screen.keyboard`, `screen.bottom()` (the larger of the keyboard and the edge), `screen.narrow()` |
 
+- `mobile.orientations` (`portrait`, `landscape`) in `zrowui.pack.json` holds on phones only. From Android 16 on, a screen of 600dp and more turns and resizes the app all the same, so its views have to work in both.
 - What finishes a sheet with a field stands beside its title. Under the field, the keyboard and large text push it off the screen.
 - A target is at least 44 points in both directions. Nothing may be reachable by hover or by a right click alone; a long press comes as `on_context_menu`.
 - Every row takes `min_height`, never `height`: the person can set the text to 1.6 times its size and more.
