@@ -882,8 +882,9 @@ static int32_t inst_make(uint64_t loader, uint32_t api_version, int32_t want_val
     return ZR_VK_BRIDGE_OK;
 }
 
-// One instance for all windows: when the driver of NVIDIA loses one of two, the next frame of a window of the other jumps to 0 in it (seen with
-// 595.104 on Wayland). A thread that prepares a device may ask at the same time.
+// One instance for the whole process: when the driver of NVIDIA loses one of two, the next frame of a window of the other jumps to 0 in it (seen with
+// 595.104 on Wayland). A thread that prepares a device may ask at the same time. A device without a window has the same one, because every caller asks for
+// the same; one with another wish would make a second.
 #ifdef _WIN32
 static SRWLOCK g_inst_lock = SRWLOCK_INIT;
 static void inst_lock(void) { AcquireSRWLockExclusive(&g_inst_lock); }
@@ -929,20 +930,17 @@ int32_t zr_vk_inst_create(uint64_t loader, uint32_t api_version, int32_t want_va
 void zr_vk_inst_destroy(uint64_t inst) {
     ZrVkInstanceObj *obj = (ZrVkInstanceObj *)(uintptr_t)inst;
     if (!obj) return;
+    // The lock is held until the driver has let go: a thread that asks meanwhile would have the second one.
     inst_lock();
-    const int last = --obj->users == 0u;
-    if (last) {
+    if (--obj->users == 0u) {
         ZrVkInstanceObj **at = &g_insts;
         while (*at != obj) at = &(*at)->next;
         *at = obj->next;
+        if (obj->messenger && obj->vkDestroyDebugUtilsMessengerEXT) obj->vkDestroyDebugUtilsMessengerEXT(obj->handle, obj->messenger, NULL);
+        if (obj->vkDestroyInstance) obj->vkDestroyInstance(obj->handle, NULL);
+        free(obj);
     }
     inst_unlock();
-    if (!last) return;
-    if (obj->messenger && obj->vkDestroyDebugUtilsMessengerEXT) {
-        obj->vkDestroyDebugUtilsMessengerEXT(obj->handle, obj->messenger, NULL);
-    }
-    if (obj->vkDestroyInstance) obj->vkDestroyInstance(obj->handle, NULL);
-    free(obj);
 }
 
 uint32_t zr_vk_inst_caps(uint64_t inst) {
