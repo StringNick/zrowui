@@ -86,6 +86,7 @@ zrowui replay --repro bug.zrepro --frame 8 --out frame8.png          # the same 
 ## Traps
 
 - After `update` nothing changes on screen until `mount` and `step_frame`.
+- `set_time_ms` and `advance_time_ms` move the engine clock. For a delay the app owns, such as a hover card, run the app’s timer update at the same time before mounting. Check that the card is absent just before the delay and visible just after it.
 - `click_test_id` on a missing id returns no messages and does not fail: assert the box first.
 - `test_id` is for tests, `key` is for identity: a list without keys animates the wrong rows.
 - Points are not pixels: with `config.scale = 2` boxes are in points, `pixel_at` and `last_rgba` in pixels.

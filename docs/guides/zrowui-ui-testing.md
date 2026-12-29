@@ -28,7 +28,7 @@ For motion one picture is not enough. `build_filmstrip_png` puts many frames on 
 | What color is this pixel? | `pixel_at` |
 | What happens later? | `set_time_ms` before `step_frame` |
 
-The clock stands still until you move it, so an animation gives the same frames in every run.
+The engine clock stands still until you move it. If your app decides when to open a hover card, give its timer the same time before you mount the view. Draw a frame just before the delay and another just after it. Only the second should show the card.
 
 ## Check for common mistakes
 
