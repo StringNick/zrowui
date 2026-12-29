@@ -35,4 +35,4 @@ film.shaders.push(FilmShader { name: "curtain", msl: film_shader("", "return uv.
 - Measure in parts of `size`, not in pixels, so that a draft and the final look the same.
 - Join sources with an explicit newline: a Blood `"""` string has none at its end.
 - One that does not compile stops the film with the compiler's words. Look at it with `--still` in the middle of the transition.
-- A shader drawn as a `LiveEffect` over the whole canvas is left out, without a word, above 4096 pixels a side or 4,194,304 pixels in all (`FX6A_TEXTURE_PIXELS`): choose `--scale` so that width times height stays under it. `app/promo_film/sky.blood` is such a ground.
+- A shader drawn as a `LiveEffect` over the whole canvas is left out, without a word, above 4096 pixels a side or 4,194,304 pixels in all (`FX6A_TEXTURE_PIXELS`): choose `--scale` so that width times height stays under it.

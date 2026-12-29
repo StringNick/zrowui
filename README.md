@@ -297,7 +297,6 @@ macOS is the platform we run every day. The others are at different stages.
 ```sh
 blood run app/counter_demo      # opens a window
 blood test pkg/zrowui_ui        # tests of the UI package
-tools/readme_media.sh rows      # draws a picture of this page again
 ```
 
 | Folder | What is in it |
