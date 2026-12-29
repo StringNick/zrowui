@@ -44,4 +44,5 @@ The package that you run is a small one with a `zrowui.pack.json` and an exporte
 
 - **The field hides behind the keyboard.** It is in the body of the page. Put it into the foot.
 - **Rows overlap with large text.** A `height` stands where `min_height` belongs.
+- **The first touch after a pause does nothing.** The screen was dimmed, and the phone may use up that touch to brighten it. An app that must not dim, such as a player or a recipe, asks with `desk.ask(.KeepAwake { on: true })`, and with `on: false` when it is done.
 - **A list in a sheet closes the sheet.** The list cannot scroll. Give it `flex_shrink(1.0f32)` and `min_height(0.0f32)`.
