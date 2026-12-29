@@ -5,6 +5,7 @@
 
 enum {
     ZR_DMG_DRAW_CAP = 16384,
+    ZR_DMG_HASH_CAP = 2048,
     ZR_DMG_CHAIN_CAP = 16,
 };
 
@@ -665,12 +666,21 @@ static bool dmg_try_direct_shift(const zr_mtl_inst *pi, const zr_mtl_inst *ci, u
     return true;
 }
 
+static inline bool dmg_next_frame_skips_plan(const ZrComposition *p) {
+    // Predicts whether the next damage_plan call skips without reading the snapshot.
+    // On backoff frames, full_probe_skip increments before checking (& 15u) != 0u, so
+    // remember_plane saves a fresh snapshot right before the 16th-frame probe.
+    return p && p->consec_full >= 8u && ((p->full_probe_skip + 1u) & 15u) != 0u;
+}
+
 // Fast O(N) sliding-window shift path when prev and curr have the same batch list
-// structure and one scrolled batch added/dropped prefix/suffix draws (e.g., virtual
-// list row recycling frames). Falls back cleanly to the general hash-matched path.
+// structure and one batch added/dropped prefix/suffix draws (e.g., virtual list row
+// recycling frames, or a stationary tail with a mutating prefix/suffix). Falls back
+// cleanly to the general hash-matched path on any broken assumption.
 static bool dmg_try_sliding_shift(const zr_mtl_inst *pi, uint32_t pcount, const zr_mtl_batch *pb,
                                   const zr_mtl_inst *ci, uint32_t ccount, const zr_mtl_batch *cb,
-                                  uint32_t nbatches, uint32_t w, uint32_t h, int64_t mode_b_limit,
+                                  uint32_t nbatches, uint32_t w, uint32_t h,
+                                  int64_t mode_a_limit, int64_t mode_b_limit,
                                   ZrDamagePlan *out, int64_t *out_dirty_px) {
     uint32_t sb = UINT32_MAX;
     uint32_t largest_b = UINT32_MAX, largest_cnt = 0;
@@ -708,8 +718,8 @@ static bool dmg_try_sliding_shift(const zr_mtl_inst *pi, uint32_t pcount, const 
     if (!dmg_inst_plain_kind(&ci[a], &ak0) || !dmg_inst_plain_kind(&ci[a + 1], &ak1) || !dmg_inst_plain_kind(&ci[a + 2], &ak2)) return false;
 
     bool found = false;
+    bool is_scroll = false;
     int32_t di = 0, sdx = 0, sdy = 0;
-    float f_sdx = 0.0f, f_sdy = 0.0f;
     uint32_t lo = a, hi = a + 3;
     float ar0 = ci[a].radii[0], ar1 = ci[a].radii[1];
     uint32_t p_max = p0 + pn - 3;
@@ -728,6 +738,36 @@ static bool dmg_try_sliding_shift(const zr_mtl_inst *pi, uint32_t pcount, const 
                 p = center - dist;
             }
             if (pi[p].radii[0] != ar0 || pi[p].radii[1] != ar1) continue;
+            if (dmg_inst_eq(&pi[p], &ci[a]) && dmg_inst_eq(&pi[p + 1], &ci[a + 1]) && dmg_inst_eq(&pi[p + 2], &ci[a + 2])) {
+                int32_t cand_di = (int32_t)p - (int32_t)a;
+                uint32_t cand_lo = a;
+                while (cand_lo > c0 && (int32_t)(cand_lo - 1) + cand_di >= (int32_t)p0) {
+                    uint32_t ci_idx = cand_lo - 1;
+                    uint32_t pi_idx = (uint32_t)((int32_t)ci_idx + cand_di);
+                    int k;
+                    if (!dmg_inst_plain_kind(&ci[ci_idx], &k) || !dmg_inst_eq(&pi[pi_idx], &ci[ci_idx])) break;
+                    cand_lo--;
+                }
+                uint32_t cand_hi = a + 3;
+                while (cand_hi < c0 + cn && (int32_t)cand_hi + cand_di < (int32_t)(p0 + pn)) {
+                    uint32_t pi_idx = (uint32_t)((int32_t)cand_hi + cand_di);
+                    int k;
+                    if (!dmg_inst_plain_kind(&ci[cand_hi], &k) || !dmg_inst_eq(&pi[pi_idx], &ci[cand_hi])) break;
+                    cand_hi++;
+                }
+                if (cand_hi - cand_lo >= 12) {
+                    di = cand_di;
+                    sdx = 0;
+                    sdy = 0;
+                    is_scroll = false;
+                    lo = cand_lo;
+                    hi = cand_hi;
+                    found = true;
+                    break;
+                }
+                false_hits++;
+                continue;
+            }
             if (!dmg_inst_same_body(&pi[p], &ci[a])) continue;
             float fdx = ci[a].rect[0] - pi[p].rect[0];
             float fdy = ci[a].rect[1] - pi[p].rect[1];
@@ -756,8 +796,7 @@ static bool dmg_try_sliding_shift(const zr_mtl_inst *pi, uint32_t pcount, const 
                 di = cand_di;
                 sdx = dx;
                 sdy = dy;
-                f_sdx = fdx;
-                f_sdy = fdy;
+                is_scroll = true;
                 lo = cand_lo;
                 hi = cand_hi;
                 found = true;
@@ -768,10 +807,14 @@ static bool dmg_try_sliding_shift(const zr_mtl_inst *pi, uint32_t pcount, const 
     }
     if (!found) return false;
 
-    ZrDmgBox k_cand = dmg_box_and(scroll_sc, (ZrDmgBox){ scroll_sc.x0 + sdx, scroll_sc.y0 + sdy,
-                                                         scroll_sc.x1 + sdx, scroll_sc.y1 + sdy });
-    if (dmg_box_empty(k_cand) || dmg_box_area(k_cand) < 16384) return false;
-    ZrDmgBox src_k = { k_cand.x0 - sdx, k_cand.y0 - sdy, k_cand.x1 - sdx, k_cand.y1 - sdy };
+    ZrDmgBox k_cand = { 0, 0, 0, 0 };
+    ZrDmgBox src_k = { 0, 0, 0, 0 };
+    if (is_scroll) {
+        k_cand = dmg_box_and(scroll_sc, (ZrDmgBox){ scroll_sc.x0 + sdx, scroll_sc.y0 + sdy,
+                                                     scroll_sc.x1 + sdx, scroll_sc.y1 + sdy });
+        if (dmg_box_empty(k_cand) || dmg_box_area(k_cand) < 16384) return false;
+        src_k = (ZrDmgBox){ k_cand.x0 - sdx, k_cand.y0 - sdy, k_cand.x1 - sdx, k_cand.y1 - sdy };
+    }
 
     uint32_t stat_pre_i[16], stat_pre_b[16];
     uint32_t nstat_pre = 0;
@@ -784,14 +827,17 @@ static bool dmg_try_sliding_shift(const zr_mtl_inst *pi, uint32_t pcount, const 
             int ka, kc;
             if (!dmg_inst_plain_kind(&pi[pi_idx], &ka) || !dmg_inst_plain_kind(&ci[ci_idx], &kc)) return false;
             if (!dmg_inst_eq(&pi[pi_idx], &ci[ci_idx])) return false;
-            if (nstat_pre >= 16) return false;
-            stat_pre_i[nstat_pre] = ci_idx;
-            stat_pre_b[nstat_pre] = b;
-            nstat_pre++;
+            if (is_scroll) {
+                if (nstat_pre >= 16) return false;
+                stat_pre_i[nstat_pre] = ci_idx;
+                stat_pre_b[nstat_pre] = b;
+                nstat_pre++;
+            }
         }
     }
-    if (!dmg_check_stat_pre_invariant(ci, cb, stat_pre_i, stat_pre_b, nstat_pre, scroll_sc, w, h)) return false;
+    if (is_scroll && !dmg_check_stat_pre_invariant(ci, cb, stat_pre_i, stat_pre_b, nstat_pre, scroll_sc, w, h)) return false;
 
+    ZrDmgRects dr = { .n = 0, .area = 0, .limit = is_scroll ? mode_b_limit : mode_a_limit, .overflow = false };
     for (uint32_t b = sb + 1; b < nbatches; b++) {
         ZrDmgBox sc = dmg_box_and(
             (ZrDmgBox){ (int32_t)cb[b].x, (int32_t)cb[b].y, (int32_t)(cb[b].x + cb[b].w), (int32_t)(cb[b].y + cb[b].h) },
@@ -800,27 +846,32 @@ static bool dmg_try_sliding_shift(const zr_mtl_inst *pi, uint32_t pcount, const 
             uint32_t pi_idx = pb[b].first + k, ci_idx = cb[b].first + k;
             int ka, kc;
             if (!dmg_inst_plain_kind(&pi[pi_idx], &ka) || !dmg_inst_plain_kind(&ci[ci_idx], &kc)) return false;
-            if (dmg_inst_eq(&pi[pi_idx], &ci[ci_idx])) {
-                if (!dmg_box_empty(sc)) {
-                    ZrDmgBox bx = dmg_inst_box(&ci[ci_idx], kc, sc);
-                    if (!dmg_box_empty(dmg_box_and(bx, scroll_sc))) {
-                        if (ndiff >= 8) return false;
-                        diff_old[ndiff] = bx;
-                        diff_new[ndiff] = bx;
-                        ndiff++;
+            if (is_scroll) {
+                if (dmg_inst_eq(&pi[pi_idx], &ci[ci_idx])) {
+                    if (!dmg_box_empty(sc)) {
+                        ZrDmgBox bx = dmg_inst_box(&ci[ci_idx], kc, sc);
+                        if (!dmg_box_empty(dmg_box_and(bx, scroll_sc))) {
+                            if (ndiff >= 8) return false;
+                            diff_old[ndiff] = bx;
+                            diff_new[ndiff] = bx;
+                            ndiff++;
+                        }
                     }
+                } else {
+                    if (ndiff >= 8) return false;
+                    diff_old[ndiff] = dmg_inst_box(&pi[pi_idx], ka, sc);
+                    diff_new[ndiff] = dmg_inst_box(&ci[ci_idx], kc, sc);
+                    ndiff++;
                 }
-            } else {
-                if (ndiff >= 8) return false;
-                diff_old[ndiff] = dmg_inst_box(&pi[pi_idx], ka, sc);
-                diff_new[ndiff] = dmg_inst_box(&ci[ci_idx], kc, sc);
-                ndiff++;
+            } else if (!dmg_inst_eq(&pi[pi_idx], &ci[ci_idx])) {
+                dmg_add_rect(&dr, dmg_inst_box(&pi[pi_idx], ka, sc), w, h);
+                dmg_add_rect(&dr, dmg_inst_box(&ci[ci_idx], kc, sc), w, h);
+                if (dr.overflow) return false;
             }
         }
     }
 
-    ZrDmgRects dr = { .n = 0, .area = 0, .limit = mode_b_limit, .overflow = false };
-    dmg_add_diff_outside(&dr, scroll_sc, k_cand, w, h);
+    if (is_scroll) dmg_add_diff_outside(&dr, scroll_sc, k_cand, w, h);
 
     // Unmatched curr prefix and suffix in sb.
     for (uint32_t i = c0; i < lo; i++) {
@@ -835,16 +886,21 @@ static bool dmg_try_sliding_shift(const zr_mtl_inst *pi, uint32_t pcount, const 
         dmg_add_rect(&dr, dmg_inst_box(&ci[i], kc, scroll_sc), w, h);
         if (dr.overflow) return false;
     }
-    // Unmatched prev prefix and suffix in sb: dirty their blit destination inside k_cand.
+    // Unmatched prev prefix and suffix in sb: dirty their blit destination inside k_cand (or directly if stationary).
     uint32_t p_lo = (uint32_t)((int32_t)lo + di);
     uint32_t p_hi = (uint32_t)((int32_t)hi + di);
     for (uint32_t i = p0; i < p_lo; i++) {
         int ka;
         if (!dmg_inst_plain_kind(&pi[i], &ka)) return false;
         ZrDmgBox bx = dmg_inst_box(&pi[i], ka, scroll_sc);
-        ZrDmgBox in_sk = dmg_box_and(bx, src_k);
-        if (!dmg_box_empty(in_sk)) {
-            dmg_add_rect(&dr, (ZrDmgBox){ in_sk.x0 + sdx, in_sk.y0 + sdy, in_sk.x1 + sdx, in_sk.y1 + sdy }, w, h);
+        if (is_scroll) {
+            ZrDmgBox in_sk = dmg_box_and(bx, src_k);
+            if (!dmg_box_empty(in_sk)) {
+                dmg_add_rect(&dr, (ZrDmgBox){ in_sk.x0 + sdx, in_sk.y0 + sdy, in_sk.x1 + sdx, in_sk.y1 + sdy }, w, h);
+                if (dr.overflow) return false;
+            }
+        } else {
+            dmg_add_rect(&dr, bx, w, h);
             if (dr.overflow) return false;
         }
     }
@@ -852,9 +908,14 @@ static bool dmg_try_sliding_shift(const zr_mtl_inst *pi, uint32_t pcount, const 
         int ka;
         if (!dmg_inst_plain_kind(&pi[i], &ka)) return false;
         ZrDmgBox bx = dmg_inst_box(&pi[i], ka, scroll_sc);
-        ZrDmgBox in_sk = dmg_box_and(bx, src_k);
-        if (!dmg_box_empty(in_sk)) {
-            dmg_add_rect(&dr, (ZrDmgBox){ in_sk.x0 + sdx, in_sk.y0 + sdy, in_sk.x1 + sdx, in_sk.y1 + sdy }, w, h);
+        if (is_scroll) {
+            ZrDmgBox in_sk = dmg_box_and(bx, src_k);
+            if (!dmg_box_empty(in_sk)) {
+                dmg_add_rect(&dr, (ZrDmgBox){ in_sk.x0 + sdx, in_sk.y0 + sdy, in_sk.x1 + sdx, in_sk.y1 + sdy }, w, h);
+                if (dr.overflow) return false;
+            }
+        } else {
+            dmg_add_rect(&dr, bx, w, h);
             if (dr.overflow) return false;
         }
     }
@@ -870,14 +931,14 @@ static bool dmg_try_sliding_shift(const zr_mtl_inst *pi, uint32_t pcount, const 
     if (dr.area >= dr.limit) return false;
 
     out->active = true;
-    out->has_scroll = true;
+    out->has_scroll = is_scroll;
     out->verified_plain = true;
-    out->dx = sdx;
-    out->dy = sdy;
-    out->kx0 = (uint32_t)k_cand.x0;
-    out->ky0 = (uint32_t)k_cand.y0;
-    out->kx1 = (uint32_t)k_cand.x1;
-    out->ky1 = (uint32_t)k_cand.y1;
+    out->dx = is_scroll ? sdx : 0;
+    out->dy = is_scroll ? sdy : 0;
+    out->kx0 = is_scroll ? (uint32_t)k_cand.x0 : 0;
+    out->ky0 = is_scroll ? (uint32_t)k_cand.y0 : 0;
+    out->kx1 = is_scroll ? (uint32_t)k_cand.x1 : 0;
+    out->ky1 = is_scroll ? (uint32_t)k_cand.y1 : 0;
     out->ndirty = dr.n;
     for (uint32_t d = 0; d < dr.n; d++) {
         out->dirty[d] = (MTLScissorRect){
@@ -899,11 +960,42 @@ static bool damage_plan(ZrSurface *s, ZrPlane *dst, const void *instances, uint3
     ZrMtl *g = s->c;
     ZrComposition *p = s->composition;
     if (p) p->curr_draws_valid = false;
-    if (g->no_damage || !p || !p->snapshot_plane || p->snapshot_plane == dst || !p->count || !p->snapshot ||
-        s->effect_count || nimages || !count || count > ZR_DMG_DRAW_CAP || !nbatches ||
+    if (g->no_damage || !p || s->effect_count || nimages || !count || count > ZR_DMG_DRAW_CAP || !nbatches ||
+        dst->texture.pixelFormat != MTLPixelFormatBGRA8Unorm || g->stride != sizeof(zr_mtl_inst)) {
+        if (g->gpu_stats) {
+            os_unfair_lock_lock(&g->gpu_stats_lock);
+            g->gs_dmg_full++;
+            os_unfair_lock_unlock(&g->gpu_stats_lock);
+        }
+        return false;
+    }
+    if (p->snapshot_w && (w != p->snapshot_w || h != p->snapshot_h || memcmp(clear, p->clear, sizeof p->clear) != 0)) {
+        p->consec_full = 0;
+        p->full_probe_skip = 0;
+    }
+
+    // After repeated consecutive full redraws, skip fast scroll scans and hash planning
+    // regardless of whether `count` fluctuates (e.g. streaming text appending words or
+    // reflowing paragraphs). `remember_plane` leaves `snapshot_plane == nil` during skip
+    // frames 1..14 and saves a baseline snapshot on skip frame 15 so frame 16 re-probes.
+    if (p->consec_full >= 8u && ((++p->full_probe_skip) & 15u) != 0u) {
+        if (g->gpu_stats) {
+            os_unfair_lock_lock(&g->gpu_stats_lock);
+            g->gs_dmg_full++;
+            os_unfair_lock_unlock(&g->gpu_stats_lock);
+        }
+        return false;
+    }
+
+    if (!p->snapshot_plane || p->snapshot_plane == dst || !p->count || !p->snapshot ||
         w != p->snapshot_w || h != p->snapshot_h || p->atlas != atomic_load(&g->atlas_gen) ||
-        dst->texture.pixelFormat != MTLPixelFormatBGRA8Unorm ||
-        memcmp(clear, p->clear, sizeof p->clear) != 0 || g->stride != sizeof(zr_mtl_inst)) {
+        memcmp(clear, p->clear, sizeof p->clear) != 0) {
+        // If a scheduled 16th-frame re-probe missed its baseline (e.g. atlas_gen bumped or
+        // frame 15 transiently skipped saving), re-arm frame 15 so `remember_plane` captures
+        // a fresh baseline at the end of this frame and probes on the very next frame.
+        if (p->consec_full >= 8u && (p->full_probe_skip & 15u) == 0u) {
+            p->full_probe_skip = 15u;
+        }
         if (g->gpu_stats) {
             os_unfair_lock_lock(&g->gpu_stats_lock);
             g->gs_dmg_full++;
@@ -919,14 +1011,15 @@ static bool damage_plan(ZrSurface *s, ZrPlane *dst, const void *instances, uint3
 
     if (nbatches == p->nbatches) {
         int64_t total_px_fast = (int64_t)w * (int64_t)h;
-        int64_t fast_limit = (int64_t)((double)total_px_fast * 0.65);
+        int64_t fast_a_limit = (int64_t)((double)total_px_fast * 0.20);
+        int64_t fast_b_limit = (int64_t)((double)total_px_fast * 0.65);
         int64_t fast_dirty_px = 0;
         bool fast_ok = false;
         if (count == p->count && memcmp(batches, pb, (size_t)nbatches * sizeof(*batches)) == 0) {
-            fast_ok = dmg_try_direct_shift(pi, ci, count, batches, nbatches, w, h, fast_limit, out, &fast_dirty_px);
+            fast_ok = dmg_try_direct_shift(pi, ci, count, batches, nbatches, w, h, fast_b_limit, out, &fast_dirty_px);
         }
         if (!fast_ok) {
-            fast_ok = dmg_try_sliding_shift(pi, p->count, pb, ci, count, batches, nbatches, w, h, fast_limit, out, &fast_dirty_px);
+            fast_ok = dmg_try_sliding_shift(pi, p->count, pb, ci, count, batches, nbatches, w, h, fast_a_limit, fast_b_limit, out, &fast_dirty_px);
         }
         if (fast_ok) {
             p->consec_full = 0;
@@ -936,7 +1029,7 @@ static bool damage_plan(ZrSurface *s, ZrPlane *dst, const void *instances, uint3
             if (g->gpu_stats) {
                 os_unfair_lock_lock(&g->gpu_stats_lock);
                 g->gs_dmg_hits++;
-                g->gs_dmg_scrolls++;
+                if (out->has_scroll) g->gs_dmg_scrolls++;
                 g->gs_dmg_dirty_px += (double)fast_dirty_px;
                 g->gs_dmg_total_px += (double)total_px_fast;
                 os_unfair_lock_unlock(&g->gpu_stats_lock);
@@ -945,27 +1038,31 @@ static bool damage_plan(ZrSurface *s, ZrPlane *dst, const void *instances, uint3
         }
     }
 
-    // After repeated consecutive full redraws where fast scroll checks also missed, avoid
-    // keeping/allocating hash-planner scratch buffers on scenes where most instances mutate
-    // in place every frame (periodically re-probing every 16th frame to recover quickly).
-    if (p->consec_full >= 8u && count == p->count && nbatches == p->nbatches && count >= 128u &&
-        ((++p->full_probe_skip) & 15u) != 0u) {
-        uint32_t step = count / 32u;
+    // Above ZR_DMG_HASH_CAP instances, O(N) hash-table diffing costs ~3M CPU instructions on
+    // the main thread. Probe 32 evenly spaced instances (checking both `idx` and tail-aligned
+    // `idx + delta_c` so single insertions in a large document still pass): if < 75% (24/32)
+    // match, most draws changed/reflowed and redrawing directly is far cheaper than hashing.
+    if (count > ZR_DMG_HASH_CAP || p->count > ZR_DMG_HASH_CAP) {
+        uint32_t min_c = count < p->count ? count : p->count;
+        uint32_t max_c = count > p->count ? count : p->count;
+        if (min_c < 32u || (max_c - min_c) * 4u > max_c) goto full_redraw;
+        int32_t delta_c = (int32_t)count - (int32_t)p->count;
+        uint32_t step = min_c / 32u;
         uint32_t matched = 0u;
-        for (uint32_t s_i = 0u, idx = 0u; s_i < 32u && idx < count; s_i++, idx += step) {
-            if (dmg_inst_eq(&pi[idx], &ci[idx])) matched++;
-        }
-        if (matched < 16u) {
-            if (g->gpu_stats) {
-                os_unfair_lock_lock(&g->gpu_stats_lock);
-                g->gs_dmg_full++;
-                os_unfair_lock_unlock(&g->gpu_stats_lock);
+        for (uint32_t s_i = 0u, idx = 0u; s_i < 32u && idx < p->count; s_i++, idx += step) {
+            bool eq = (idx < count && dmg_inst_eq(&pi[idx], &ci[idx]));
+            if (!eq && delta_c != 0) {
+                int64_t shifted = (int64_t)idx + (int64_t)delta_c;
+                if (shifted >= 0 && shifted < (int64_t)count && dmg_inst_eq(&pi[idx], &ci[(uint32_t)shifted])) {
+                    eq = true;
+                }
             }
-            return false;
+            if (eq) matched++;
         }
+        if (matched < 24u) goto full_redraw;
     }
 
-    if (!dmg_ensure_scratch(p, p->count, count)) return false;
+    if (!dmg_ensure_scratch(p, p->count, count)) goto full_redraw;
 
     ZrDmgDraw *pdraws = (ZrDmgDraw *)p->prev_draws;
     ZrDmgDraw *cdraws = (ZrDmgDraw *)p->curr_draws;
@@ -973,11 +1070,11 @@ static bool damage_plan(ZrSurface *s, ZrPlane *dst, const void *instances, uint3
     if (p->prev_draws_valid) {
         P = p->prev_ndraws;
     } else {
-        if (!dmg_extract_draws(pi, p->count, pb, p->nbatches, w, h, pdraws, &P)) return false;
+        if (!dmg_extract_draws(pi, p->count, pb, p->nbatches, w, h, pdraws, &P)) goto full_redraw;
         p->prev_ndraws = P;
         p->prev_draws_valid = true;
     }
-    if (!dmg_extract_draws(ci, count, batches, nbatches, w, h, cdraws, &C)) return false;
+    if (!dmg_extract_draws(ci, count, batches, nbatches, w, h, cdraws, &C)) goto full_redraw;
     p->curr_ndraws = C;
     p->curr_w = w;
     p->curr_h = h;
@@ -1275,7 +1372,8 @@ static bool damage_plan(ZrSurface *s, ZrPlane *dst, const void *instances, uint3
 
     if (dr.area >= dr.limit) {
     full_redraw:
-        if (++p->consec_full >= 8u) dmg_release_scratch(p);
+        if (p->consec_full < UINT32_MAX) p->consec_full++;
+        if (p->consec_full >= 8u) dmg_release_scratch(p);
         if (g->gpu_stats) {
             os_unfair_lock_lock(&g->gpu_stats_lock);
             g->gs_dmg_full++;

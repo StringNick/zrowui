@@ -174,6 +174,16 @@ int32_t zr_mtl_b_damage_probe(uint64_t surface,
                               const void *curr_batches, uint64_t curr_nbatches,
                               uint32_t w, uint32_t h,
                               int32_t *out_has_scroll, int32_t *out_dx, int32_t *out_dy, uint64_t *out_dirty_px);
+int32_t zr_mtl_b_damage_seq_step(uint64_t surface,
+                                 const void *insts, uint64_t count,
+                                 const void *batches, uint64_t nbatches,
+                                 uint32_t w, uint32_t h,
+                                 float cr, float cg, float cb, float ca, int32_t mode,
+                                 uint32_t *out_consec_full, uint32_t *out_full_probe_skip, int32_t *out_has_snapshot);
+int32_t zr_mtl_b_clear_rect_probe(uint64_t surface, uint32_t w, uint32_t h,
+                                  float cr, float cg, float cb, float ca,
+                                  uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh,
+                                  uint8_t *out, uint64_t out_len);
 
 // Returns 0 = pending, 1 = completed (fills outputs and resets slot to idle).
 int32_t zr_mtl_b_effect_take_slot(uint64_t ctx, uint32_t slot, int32_t *out_status, uint64_t *out_pipeline,

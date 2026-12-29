@@ -706,6 +706,29 @@ int32_t zr_mtl_b_damage_probe(uint64_t surface,
                                         w, h, out_has_scroll, out_dx, out_dy, out_dirty_px);
 }
 
+int32_t zr_mtl_b_damage_seq_step(uint64_t surface,
+                                 const void *insts, uint64_t count,
+                                 const void *batches, uint64_t nbatches,
+                                 uint32_t w, uint32_t h,
+                                 float cr, float cg, float cb, float ca, int32_t mode,
+                                 uint32_t *out_consec_full, uint32_t *out_full_probe_skip, int32_t *out_has_snapshot) {
+    if (!surface) return 0;
+    const float clear[4] = { cr, cg, cb, ca };
+    return (int32_t)zr_mtl_damage_seq_step((zr_mtl_surface *)(uintptr_t)surface,
+                                           insts, (uint32_t)count, (const zr_mtl_batch *)batches, (uint32_t)nbatches,
+                                           w, h, clear, (int)mode,
+                                           out_consec_full, out_full_probe_skip, out_has_snapshot);
+}
+
+int32_t zr_mtl_b_clear_rect_probe(uint64_t surface, uint32_t w, uint32_t h,
+                                  float cr, float cg, float cb, float ca,
+                                  uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh,
+                                  uint8_t *out, uint64_t out_len) {
+    if (!surface) return ZR_MTL_NO_DEVICE;
+    const float clear[4] = { cr, cg, cb, ca };
+    return (int32_t)zr_mtl_clear_rect_probe((zr_mtl_surface *)(uintptr_t)surface, w, h, clear, sx, sy, sw, sh, out, (size_t)out_len);
+}
+
 int32_t zr_mtl_b_effect_compile_slot(uint64_t ctx, uint32_t slot, const uint8_t *msl, uint64_t msl_len) {
     if (!ctx || slot >= ZR_MTL_MAX_EFFECTS) return ZR_MTL_INVALID;
     return (int32_t)zr_mtl_effect_compile_slot((zr_mtl *)(uintptr_t)ctx, slot, (const char *)msl, (size_t)msl_len);

@@ -298,6 +298,7 @@ static void remember_plane(ZrSurface *s, ZrPlane *plane, const void *instances, 
     p->curr_draws_valid = false;
     if (!count || count > 16384 || !nbatches || nbatches > count || s->c->stride != sizeof(zr_mtl_inst) ||
         s->effect_count || nimages) return;
+    if (dmg_next_frame_skips_plan(p)) return;
     size_t rows = count * sizeof(zr_mtl_inst), bytes = rows + nbatches * sizeof(*batches);
     if (bytes > p->capacity) {
         void *grown = realloc(p->snapshot, bytes);

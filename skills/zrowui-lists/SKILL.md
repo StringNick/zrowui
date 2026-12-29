@@ -67,7 +67,7 @@ b.reset()
 let _ = b.begin_row(wrap)                                                // begin_col, begin_box, begin_scroll
 for i in 0u64..s.cells.len() {
     let c = b.begin_row(if s.cells[i].up { green } else { red })         // styles made once, before the loop
-    b.set_key_move(c, "cell-$i")
+    b.set_key_id(c, i)                                                   // zero-alloc u64 key (0u64 allowed; use set_key_move for str)
     let _ = b.text("${s.cells[i].value}", label)
     b.end()
 }
@@ -76,7 +76,8 @@ sess.mount_builder(mut b)                                                // a wi
 ```
 
 - Take `View` first and measure (`zrowui-measure`). The builder saves the allocations of building, not layout or paint. Rows nobody sees and parts that stay still belong to the lists and kept parts above.
-- Every `begin_*` has its `end`. The number it returns names the node for `set_key_move`, `set_translate`, `set_opacity`, `set_bg`, `on_click` and the other setters until the next `reset`.
+- Every `begin_*` has its `end`. The number it returns names the node for `set_key_id`, `set_key_move`, `set_translate`, `set_opacity`, `set_bg`, `on_click` and the other setters until the next `reset`.
+- Use `b.set_key_id(n, id)` (`u64`, with `KEY_ID_NONE` = `std.u64.MAX` as unset) instead of formatting `"card-$i"` strings for sibling keys; `b.kept(key)` / `b.kept_id(id)` emit `keep = true` placeholders directly inside the builder with zero `View` wrapper allocation.
 - `b.push_view(view)` puts a ready `View` inside: a button, a virtual list, any component.
 - A setter that is missing: put it into the `Style`, or build that part as a `View` and `push_view` it.
 

@@ -147,6 +147,151 @@ pub fn fx6a_storage_written_barrier() -> FxBarrierDesc {
     }
 }
 
+/// Execution/WAR barrier before a compute kernel overwrites a previously read `GENERAL` storage image
+/// (e.g., when a dead transient scratch slot from an earlier effect is aliased by a later effect).
+pub fn fx6a_storage_reuse_barrier() -> FxBarrierDesc {
+    FxBarrierDesc {
+        src_stage: zrowui_vulkan_gen.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | zrowui_vulkan_gen.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        dst_stage: zrowui_vulkan_gen.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        src_access: 0u32,
+        dst_access: zrowui_vulkan_gen.VK_ACCESS_SHADER_WRITE_BIT,
+        old_layout: zrowui_vulkan_gen.VK_IMAGE_LAYOUT_GENERAL.raw,
+        new_layout: zrowui_vulkan_gen.VK_IMAGE_LAYOUT_GENERAL.raw,
+    }
+}
+
+pub const FX6A_ALIAS_SLOTS: u64 = 320u64
+pub const FX6A_ALIAS_NONE: u32 = 0xFFFF_FFFFu32
+
+/// Pure cross-effect transient scratch alias plan for `record_fx6a_vk`.
+/// Maps logical scratch indices to physical slot indices so dead non-published, non-drawn
+/// `.Storage` transients from earlier effects are reused by later equal-sized effects.
+pub struct FxAliasPlan {
+    pub alias: [u32; 320]
+    pub drawn: [u64; 5]
+    pub physical_count: u32
+}
+
+pub fn plan_fx6a_transient_aliases(steps: [zrowui_gpu_core.EffectStep], tw: u32, th: u32) -> Option<FxAliasPlan> {
+    let drawn: [u64; 5] = [0u64; 5]
+    let need_w: [u32; 320] = [0u32; 320]
+    let need_h: [u32; 320] = [0u32; 320]
+    let need_budget: [u8; 320] = [0u8; 320]
+    let need_count: [u8; 320] = [0u8; 320]
+    let is_pub: [u8; 320] = [0u8; 320]
+    let last_use: [u32; 320] = [0u32; 320]
+    let nsteps = steps.len()
+    for k in 0u64..nsteps {
+        let st = steps[k]
+        if st.kind == zrowui_gpu_core.STEP_PRESENT {
+            last_use[0u64] = k.to_u32()
+            continue
+        }
+        if st.target >= zrowui_gpu_core.FX6A_INDICES || st.source >= zrowui_gpu_core.FX6A_INDICES {
+            return .None
+        }
+        let ti = st.target.to_u64()
+        let si = st.source.to_u64()
+        match st.kind {
+            zrowui_gpu_core.STEP_NEED => {
+                if need_count[ti] < 255u8 { need_count[ti] += 1u8 }
+                let nw = if st.target == zrowui_gpu_core.FX6A_CANVAS { tw } else { st.w }
+                let nh = if st.target == zrowui_gpu_core.FX6A_CANVAS { th } else { st.h }
+                need_w[ti] = nw
+                need_h[ti] = nh
+                need_budget[ti] = if st.flag != 0u32 { 1u8 } else { 0u8 }
+            },
+            zrowui_gpu_core.STEP_DRAW => {
+                fx_bit_set(mut drawn, st.target)
+                last_use[ti] = k.to_u32()
+            },
+            zrowui_gpu_core.STEP_KERNEL => {
+                last_use[si] = k.to_u32()
+                last_use[ti] = k.to_u32()
+            },
+            zrowui_gpu_core.STEP_PUBLISH => {
+                is_pub[ti] = 1u8
+                last_use[ti] = k.to_u32()
+            },
+            zrowui_gpu_core.STEP_SHADE => {
+                fx_bit_set(mut drawn, st.target)
+                last_use[si] = k.to_u32()
+                last_use[ti] = k.to_u32()
+                if st.end != 0u32 && st.end < zrowui_gpu_core.FX6A_INDICES { last_use[st.end.to_u64()] = k.to_u32() }
+                if st.image != 0u32 && st.image < zrowui_gpu_core.FX6A_INDICES { last_use[st.image.to_u64()] = k.to_u32() }
+            },
+            _ => {},
+        }
+    }
+
+    let alias: [u32; 320] = [FX6A_ALIAS_NONE; 320]
+    let phys_live: [u8; 320] = [0u8; 320]
+    let phys_owner: [u32; 320] = [0u32; 320]
+    let phys_free_after: [u32; 320] = [0u32; 320]
+    let phys_w: [u32; 320] = [0u32; 320]
+    let phys_h: [u32; 320] = [0u32; 320]
+    let phys_budget: [u8; 320] = [0u8; 320]
+    let phys_count: u32 = 0u32
+
+    for k in 0u64..nsteps {
+        let st = steps[k]
+        if st.kind == zrowui_gpu_core.STEP_NEED {
+            let t = st.target
+            let ti = t.to_u64()
+            let can_defer = t != zrowui_gpu_core.FX6A_CANVAS
+                && (t & 3u32) != 0u32
+                && !fx_bit_get(drawn, t)
+                && is_pub[ti] == 0u8
+                && need_count[ti] == 1u8
+            if !can_defer {
+                if alias[ti] == FX6A_ALIAS_NONE {
+                    alias[ti] = t
+                    phys_count += 1u32
+                }
+            }
+        } else if st.kind == zrowui_gpu_core.STEP_KERNEL {
+            let t = st.target
+            let ti = t.to_u64()
+            if alias[ti] == FX6A_ALIAS_NONE && need_count[ti] > 0u8 {
+                let t_owner = (t - 1u32) / 4u32
+                let tw_i = need_w[ti]
+                let th_i = need_h[ti]
+                let tb_i = need_budget[ti]
+                let found = FX6A_ALIAS_NONE
+                for p in 1u32..zrowui_gpu_core.FX6A_INDICES {
+                    let pu = p.to_u64()
+                    if phys_live[pu] != 0u8
+                        && phys_owner[pu] != t_owner
+                        && phys_free_after[pu] < k.to_u32()
+                        && phys_w[pu] == tw_i
+                        && phys_h[pu] == th_i
+                        && phys_budget[pu] == tb_i
+                    {
+                        found = p
+                        break
+                    }
+                }
+                if found != FX6A_ALIAS_NONE {
+                    let fu = found.to_u64()
+                    alias[ti] = found
+                    phys_owner[fu] = t_owner
+                    phys_free_after[fu] = last_use[ti]
+                } else {
+                    alias[ti] = t
+                    phys_live[ti] = 1u8
+                    phys_owner[ti] = t_owner
+                    phys_free_after[ti] = last_use[ti]
+                    phys_w[ti] = tw_i
+                    phys_h[ti] = th_i
+                    phys_budget[ti] = tb_i
+                    phys_count += 1u32
+                }
+            }
+        }
+    }
+    .Some(FxAliasPlan { alias: alias, drawn: drawn, physical_count: phys_count })
+}
+
 /// Rounded-up 8x8 compute dispatch group count for a `w x h` pass.
 pub fn fx6a_dispatch_groups(w: u32, h: u32) -> [u32; 2] {
     [(w + 7u32) / 8u32, (h + 7u32) / 8u32]
@@ -828,31 +973,30 @@ pub fn Core.record_fx6a_vk(
     if validate_fx6a_steps(c.set.replace != 0u64, frame.batches.view_of(), frame.steps.view_of(), frame.shades.len()).is_some() {
         fail .FrameFailed
     }
-    let drawn: [u64; 5] = [0u64; 5]
-    let started: [u64; 5] = [0u64; 5]
-    for st in frame.steps {
-        if st.kind == zrowui_gpu_core.STEP_PRESENT { continue }
-        if st.target >= zrowui_gpu_core.FX6A_INDICES {
-            fail .FrameFailed
-        }
-        if st.kind == zrowui_gpu_core.STEP_DRAW || st.kind == zrowui_gpu_core.STEP_SHADE {
-            fx_bit_set(mut drawn, st.target)
-        }
+    let .Some(aplan) = plan_fx6a_transient_aliases(frame.steps.view_of(), tw, th) else {
+        fail .FrameFailed
     }
+    let drawn = aplan.drawn
+    let started: [u64; 5] = [0u64; 5]
     c.fx_ctx.begin(win_id, slot)
     let res: Result<(), zrowui_gpu_core.GpuError> = try {
         for st in frame.steps {
             match st.kind {
                 zrowui_gpu_core.STEP_NEED => {
-                    let kind: zrowui_gpu_core.ScratchKind = if fx_bit_get(drawn, st.target) { .Target } else { .Storage }
                     let nw = if st.target == zrowui_gpu_core.FX6A_CANVAS { tw } else { st.w }
                     let nh = if st.target == zrowui_gpu_core.FX6A_CANVAS { th } else { st.h }
                     if nw == 0u32 || nh == 0u32 { fail .FrameFailed }
-                    let _t = c.fx_texture_of(win_id, slot, st.target, nw, nh, st.flag != 0u32, kind)?
+                    let phys = aplan.alias[st.target.to_u64()]
+                    if phys == st.target {
+                        let kind: zrowui_gpu_core.ScratchKind = if fx_bit_get(drawn, st.target) { .Target } else { .Storage }
+                        let _t = c.fx_texture_of(win_id, slot, phys, nw, nh, st.flag != 0u32, kind)?
+                    }
                 },
                 zrowui_gpu_core.STEP_DRAW => {
                     if st.first > st.end || st.end.to_u64() > frame.batches.len() { fail .FrameFailed }
-                    let t = c.fx_get_draw_tex(win_id, slot, st.target)?
+                    let phys_dst = aplan.alias[st.target.to_u64()]
+                    if phys_dst == FX6A_ALIAS_NONE { fail .FrameFailed }
+                    let t = c.fx_get_draw_tex(win_id, slot, phys_dst)?
                     if t.image.w > c.max_viewport_w || t.image.h > c.max_viewport_h { fail .FrameFailed }
                     let is_clear = (st.flag & 1u32) != 0u32
                     let rp = if is_clear { c.passes.scratch_clear } else { c.passes.scratch_load }
@@ -905,25 +1049,37 @@ pub fn Core.record_fx6a_vk(
                     if draw_err { fail .FrameFailed }
                 },
                 zrowui_gpu_core.STEP_KERNEL => {
-                    let src = c.fx_get_tex(win_id, slot, st.source)?
-                    let dst = c.fx_get_tex(win_id, slot, st.target)?
+                    let phys_src = aplan.alias[st.source.to_u64()]
+                    let phys_dst = aplan.alias[st.target.to_u64()]
+                    if phys_src == FX6A_ALIAS_NONE || phys_dst == FX6A_ALIAS_NONE || phys_src == phys_dst {
+                        fail .FrameFailed
+                    }
+                    let src = c.fx_get_tex(win_id, slot, phys_src)?
+                    let dst = c.fx_get_tex(win_id, slot, phys_dst)?
                     if dst.kind() != .Storage { fail .FrameFailed }
                     let pipe = match st.op {
                         zrowui_gpu_core.PASS_DOWN => c.set.fx6a_down,
                         zrowui_gpu_core.PASS_GAUSSIAN => c.set.fx6a_gaussian,
                         _ => fail .FrameFailed,
                     }
-                    if !fx_bit_get(started, st.target) {
-                        fx_bit_set(mut started, st.target)
+                    if !fx_bit_get(started, phys_dst) {
+                        fx_bit_set(mut started, phys_dst)
                         let sb = fx6a_storage_start_barrier()
                         VkDlBridgeC.cmd_image_barrier(
                             c.dev, cb, sb.src_stage, sb.dst_stage, sb.src_access, sb.dst_access, sb.old_layout, sb.new_layout, dst.image.image,
+                        )
+                    } else {
+                        let rb = fx6a_storage_reuse_barrier()
+                        VkDlBridgeC.cmd_image_barrier(
+                            c.dev, cb, rb.src_stage, rb.dst_stage, rb.src_access, rb.dst_access, rb.old_layout, rb.new_layout, dst.image.image,
                         )
                     }
                     record_fx6a_kernel(c.dev, c.layouts, pipe, cb, mut compute, src.image.view, src.sampled_layout(), dst, st.args, st.w, st.h)?
                 },
                 zrowui_gpu_core.STEP_PUBLISH => {
-                    let t = c.fx_get_tex(win_id, slot, st.target)?
+                    let phys_dst = aplan.alias[st.target.to_u64()]
+                    if phys_dst == FX6A_ALIAS_NONE { fail .FrameFailed }
+                    let t = c.fx_get_tex(win_id, slot, phys_dst)?
                     if st.image == 0u32 || st.image.to_u64() > pic_sets.len() { fail .FrameFailed }
                     let set = frame_sets.alloc(c.dev, c.layouts.set1)?
                     let views: Vec<u64> = Vec.with_capacity(IMAGE_LEVELS.to_u64())
@@ -940,8 +1096,11 @@ pub fn Core.record_fx6a_vk(
                     let .Some(bp) = plan_shade_bindings(st.first, st.flag, sh.words) else { fail .FrameFailed }
                     if st.end != 0u32 && (st.end == st.target || st.end == st.source) { fail .FrameFailed }
                     if st.image != 0u32 && (st.image == st.target || st.image == st.source || st.image == st.end) { fail .FrameFailed }
-                    let src = c.fx_get_draw_tex(win_id, slot, st.source)?
-                    let dst = c.fx_get_draw_tex(win_id, slot, st.target)?
+                    let phys_src = aplan.alias[st.source.to_u64()]
+                    let phys_dst = aplan.alias[st.target.to_u64()]
+                    if phys_src == FX6A_ALIAS_NONE || phys_dst == FX6A_ALIAS_NONE { fail .FrameFailed }
+                    let src = c.fx_get_draw_tex(win_id, slot, phys_src)?
+                    let dst = c.fx_get_draw_tex(win_id, slot, phys_dst)?
                     if dst.image.w > c.max_viewport_w || dst.image.h > c.max_viewport_h { fail .FrameFailed }
                     let program = c.effects.pipeline(zrowui_gpu_core.ProgramHandle { slot: sh.slot, generation: sh.generation })
                     let scale = if sh.scale > 0.0f32 { sh.scale } else { 1.0f32 }
@@ -989,13 +1148,17 @@ pub fn Core.record_fx6a_vk(
                                 views_6[0u64] = src.image.view
                                 layouts_6[0u64] = src.sampled_layout()
                             } else if k == 1u32 {
-                                if st.end == 0u32 { fail .FrameFailed }
-                                let ct = c.fx_get_tex(win_id, slot, st.end)?
+                                if st.end == 0u32 || st.end >= zrowui_gpu_core.FX6A_INDICES { fail .FrameFailed }
+                                let phys_end = aplan.alias[st.end.to_u64()]
+                                if phys_end == FX6A_ALIAS_NONE { fail .FrameFailed }
+                                let ct = c.fx_get_tex(win_id, slot, phys_end)?
                                 views_6[1u64] = ct.image.view
                                 layouts_6[1u64] = ct.sampled_layout()
                             } else if k == bp.blur_binding {
-                                if st.image == 0u32 { fail .FrameFailed }
-                                let bt = c.fx_get_tex(win_id, slot, st.image)?
+                                if st.image == 0u32 || st.image >= zrowui_gpu_core.FX6A_INDICES { fail .FrameFailed }
+                                let phys_img = aplan.alias[st.image.to_u64()]
+                                if phys_img == FX6A_ALIAS_NONE { fail .FrameFailed }
+                                let bt = c.fx_get_tex(win_id, slot, phys_img)?
                                 views_6[k.to_u64()] = bt.image.view
                                 layouts_6[k.to_u64()] = bt.sampled_layout()
                             } else {

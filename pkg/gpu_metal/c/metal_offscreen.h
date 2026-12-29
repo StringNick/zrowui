@@ -553,6 +553,13 @@ int zr_mtl_damage_probe(zr_mtl_surface *surface,
                         const void *prev_insts, uint32_t prev_count, const zr_mtl_batch *prev_batches, uint32_t prev_nbatches,
                         const void *curr_insts, uint32_t curr_count, const zr_mtl_batch *curr_batches, uint32_t curr_nbatches,
                         uint32_t w, uint32_t h, int32_t *out_has_scroll, int32_t *out_dx, int32_t *out_dy, uint64_t *out_dirty_px);
+int zr_mtl_damage_seq_step(zr_mtl_surface *surface,
+                           const void *insts, uint32_t count, const zr_mtl_batch *batches, uint32_t nbatches,
+                           uint32_t w, uint32_t h, const float clear[4], int mode,
+                           uint32_t *out_consec_full, uint32_t *out_full_probe_skip, int32_t *out_has_snapshot);
+int zr_mtl_clear_rect_probe(zr_mtl_surface *surface, uint32_t w, uint32_t h,
+                            const float clear[4], uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh,
+                            uint8_t *out_rgba, size_t out_len);
 
 // Waits (bounded, ~2 s) for the main surface's frames in flight, then releases the context; created surfaces keep it alive until
 // they are destroyed. NULL is ignored; destroy each context once.

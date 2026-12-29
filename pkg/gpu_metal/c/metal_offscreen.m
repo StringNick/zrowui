@@ -1096,30 +1096,62 @@ typedef struct {
 
 static bool ensure_clear_pipeline(ZrMtl *g) {
     if (g->clear_pipeline) return true;
+    // Fast path: reuse the already-compiled opaque-core pipeline (`vs` + `ps_core`, blendingEnabled = NO).
+    if (atomic_load_explicit(&g->vstate[64u], memory_order_acquire) == 2u) {
+        [g->pipe_lock lock];
+        if (!g->clear_pipeline && g->variants[64u]) g->clear_pipeline = g->variants[64u];
+        bool ok = g->clear_pipeline != nil;
+        [g->pipe_lock unlock];
+        if (ok) return true;
+    }
     [g->pipe_lock lock];
     if (!g->clear_pipeline && !g->clear_pipe_failed) {
-        static NSString *const clear_msl =
-            @"#include <metal_stdlib>\n"
-            @"using namespace metal;\n"
-            @"vertex float4 zr_clear_vs(uint vid [[vertex_id]]) {\n"
-            @"    return float4((vid & 1) ? 1.0f : -1.0f, (vid & 2) ? -1.0f : 1.0f, 0.0f, 1.0f);\n"
-            @"}\n"
-            @"fragment float4 zr_clear_ps(constant float4 &c [[buffer(0)]]) { return c; }\n";
-        NSError *err = nil;
-        id<MTLLibrary> lib = [g->device newLibraryWithSource:clear_msl options:nil error:&err];
-        if (lib) {
-            MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-            d.vertexFunction = [lib newFunctionWithName:@"zr_clear_vs"];
-            d.fragmentFunction = [lib newFunctionWithName:@"zr_clear_ps"];
+        // Zero runtime newLibraryWithSource: compile directly from the prebuilt library's `vs` + `ps_core`.
+        if (g->variants[64u]) {
+            g->clear_pipeline = g->variants[64u];
+        } else if (g->library && g->pipeline_desc) {
+            NSError *err = nil;
+            MTLRenderPipelineDescriptor *d = [g->pipeline_desc copy];
+            d.fragmentFunction = [g->library newFunctionWithName:@"ps_core"];
             d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
             d.colorAttachments[0].blendingEnabled = NO;
-            g->clear_pipeline = [g->device newRenderPipelineStateWithDescriptor:d error:&err];
+            if (d.vertexFunction && d.fragmentFunction) {
+                g->clear_pipeline = [g->device newRenderPipelineStateWithDescriptor:d error:&err];
+            }
         }
         if (!g->clear_pipeline) g->clear_pipe_failed = true;
     }
     bool ok = g->clear_pipeline != nil;
     [g->pipe_lock unlock];
     return ok;
+}
+
+static void encode_dmg_clear_rects(id<MTLRenderCommandEncoder> enc, ZrMtl *g, uint32_t tw, uint32_t th,
+                                   const float clear[4], const MTLScissorRect *rects, uint32_t nrects) {
+    if (!nrects) return;
+    // `clear` is premultiplied RGBA; `ps_core` outputs `premul(color)`, so un-premultiply RGB when alpha > 0.
+    const float ca = clear[3];
+    const float cr = ca > 0.0f ? (clear[0] / ca) : 0.0f;
+    const float cg = ca > 0.0f ? (clear[1] / ca) : 0.0f;
+    const float cb_col = ca > 0.0f ? (clear[2] / ca) : 0.0f;
+    const zr_mtl_inst clear_inst = {
+        .rect = { 0.0f, 0.0f, (float)tw, (float)th },
+        .radii = { 0.0f, 0.0f, 0.0f, 0.0f },
+        .color = { cr, cg, cb_col, ca },
+        .kind = 0.0f,
+        .extra = 0.0f,
+        .border = 0u,
+        .clip = 0u,
+    };
+    const float clear_push[4] = { (float)tw, (float)th, 0.0f, 0.0f };
+    [enc setRenderPipelineState:g->clear_pipeline];
+    [enc setVertexBytes:&clear_inst length:sizeof(clear_inst) atIndex:0];
+    [enc setVertexBytes:clear_push length:sizeof(clear_push) atIndex:1];
+    [enc setFragmentBytes:&clear_inst length:sizeof(clear_inst) atIndex:0];
+    for (uint32_t d = 0; d < nrects; d++) {
+        [enc setScissorRect:rects[d]];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    }
 }
 
 static inline void dmg_blit_rect(id<MTLBlitCommandEncoder> blit, id<MTLTexture> src, id<MTLTexture> dst,
@@ -1360,12 +1392,7 @@ static id<MTLCommandBuffer> encode_inner(ZrSurface *c, uint32_t slot, id<MTLText
             }
         }
         if (use_dmg && !full_opaque_bg) {
-            [enc setRenderPipelineState:g->clear_pipeline];
-            [enc setFragmentBytes:clear length:sizeof(float) * 4 atIndex:0];
-            for (uint32_t d = 0; d < eff_ndirty; d++) {
-                [enc setScissorRect:eff_dirty[d]];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
-            }
+            encode_dmg_clear_rects(enc, g, tw, th, clear, eff_dirty, eff_ndirty);
         }
         if (nbatches) {
             const float push[4] = {(float)tw, (float)th, 0, 0};
@@ -2530,6 +2557,81 @@ int zr_mtl_damage_probe(zr_mtl_surface *surface,
         if (out_dy) *out_dy = ok ? dmg.dy : 0;
         if (out_dirty_px) *out_dirty_px = area;
         return ok ? 1 : 0;
+    }
+}
+
+// Stateful multi-frame damage_plan + remember_plane driver for testing backoff & recovery.
+// mode: 0 = step, 1 = reset fresh composition & step, 2 = tear down test composition only.
+int zr_mtl_damage_seq_step(zr_mtl_surface *surface,
+                           const void *insts, uint32_t count, const zr_mtl_batch *batches, uint32_t nbatches,
+                           uint32_t w, uint32_t h, const float clear[4], int mode,
+                           uint32_t *out_consec_full, uint32_t *out_full_probe_skip, int32_t *out_has_snapshot) {
+    @autoreleasepool {
+        ZrSurface *s = (__bridge ZrSurface *)surface;
+        if (!s || !s->c) return 0;
+        if (mode == 2) {
+            s->composition = nil;
+            return 0;
+        }
+        if (!w || !h || !clear) return 0;
+        if (mode == 1 || !s->composition) {
+            s->composition = [ZrComposition new];
+        }
+        ZrComposition *p = s->composition;
+        if (!p->pool[0] || !p->pool[1] || p->pool[0]->texture.width != w || p->pool[0]->texture.height != h) {
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+            td.storageMode = MTLStorageModePrivate;
+            td.usage = MTLTextureUsageRenderTarget;
+            id<MTLTexture> t0 = [s->c->device newTextureWithDescriptor:td];
+            id<MTLTexture> t1 = [s->c->device newTextureWithDescriptor:td];
+            if (!t0 || !t1) return 0;
+            p->pool[0] = [ZrPlane new];
+            p->pool[1] = [ZrPlane new];
+            p->pool[0]->texture = t0;
+            p->pool[1]->texture = t1;
+        }
+        ZrPlane *dst = (p->snapshot_plane == p->pool[0]) ? p->pool[1] : p->pool[0];
+        ZrDamagePlan dmg = {0};
+        ZrPlane *src = nil;
+        bool ok = damage_plan(s, dst, insts, count, batches, nbatches, 0, clear, w, h, &dmg, &src);
+        remember_plane(s, dst, insts, count, batches, nbatches, 0, clear, w, h);
+        if (out_consec_full) *out_consec_full = p->consec_full;
+        if (out_full_probe_skip) *out_full_probe_skip = p->full_probe_skip;
+        if (out_has_snapshot) *out_has_snapshot = p->snapshot_plane != nil ? 1 : 0;
+        return ok ? 1 : 0;
+    }
+}
+
+// Exercises ensure_clear_pipeline + encode_dmg_clear_rects directly (zero newLibraryWithSource).
+int zr_mtl_clear_rect_probe(zr_mtl_surface *surface, uint32_t w, uint32_t h,
+                            const float clear[4], uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh,
+                            uint8_t *out_rgba, size_t out_len) {
+    @autoreleasepool {
+        ZrSurface *s = (__bridge ZrSurface *)surface;
+        if (!s || !s->c || !w || !h || w > 1024 || h > 1024 || !clear || !out_rgba || out_len != (size_t)w * h * 4u) return ZR_MTL_INVALID;
+        if (sx >= w || sy >= h || sw == 0 || sh == 0 || (uint64_t)sx + sw > w || (uint64_t)sy + sh > h) return ZR_MTL_INVALID;
+        if (!ensure_clear_pipeline(s->c)) return ZR_MTL_RESOURCE;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        td.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> tex = [s->c->device newTextureWithDescriptor:td];
+        id<MTLCommandBuffer> cb = [s->c->queue commandBuffer];
+        if (!tex || !cb) return ZR_MTL_RESOURCE;
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = tex;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(1.0, 1.0, 1.0, 1.0);
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        if (!enc) return ZR_MTL_RESOURCE;
+        MTLScissorRect rect = { sx, sy, sw, sh };
+        encode_dmg_clear_rects(enc, s->c, w, h, clear, &rect, 1u);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return ZR_MTL_FRAME;
+        [tex getBytes:out_rgba bytesPerRow:(NSUInteger)w * 4u fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+        return ZR_MTL_OK;
     }
 }
 

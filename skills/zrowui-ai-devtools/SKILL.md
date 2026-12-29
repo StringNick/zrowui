@@ -36,6 +36,10 @@ zrowui codegen --out-dir ./generated
 
 Emits: `abi.gen.ts`, `key-codes.gen.ts`, `style-values.gen.ts`, `ext-abi.gen.ts`, `zrowui_ext.h` (C11 with `_Static_assert`), `inst.gen.glsl`, `shader_layout.metal`, `shader_layout.wgsl`.
 
+## Precompiled Shaders vs Runtime Compilation
+
+When startup latency or first-frame p99 matters, prefer built-in effects / precompiled shader libraries (Metal `.metallib`, D3D12 DXBC, Vulkan SPIR-V) over runtime `register_shader_body` / `newLibraryWithSource` on the main thread. Custom runtime MSL/HLSL/GLSL compiles on first use; register and warm custom shaders early, and animate uniforms via `LiveEffect` words instead of recompiling per frame.
+
 ## Blood Plugin / Extension SDK (`ext-init` & `ext-codegen`)
 
 Scaffold a pure-Blood Extension ABI `1.5` (`EXT_ABI_HASH = 0x0f18d535`) plugin package and generate modular TypeScript (Bun + Solid) and C11 bindings (`--target ts|c|all`; Blisk AOT target intentionally omitted for now):

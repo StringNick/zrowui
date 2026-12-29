@@ -719,6 +719,47 @@ static void fx6a_keep_commit(ZrSurface *s, uint32_t slot, uint32_t eligible, uin
     os_unfair_lock_unlock(&s->c->fx6a_lock);
 }
 
+// Resolves a logical scratch index `t` on its first write, aliasing dead non-published
+// transient intermediates (`1+4i`, `2+4i`, `3+4i`, single NEED) from earlier effects with
+// identical (w, h, budgeted) so hoisted multi-panel effects (e.g. frosted glass panels)
+// reuse one transient pair instead of allocating one pair per panel.
+static bool fx6a_resolve_target(ZrSurface *s, uint32_t slot, uint32_t step_idx, uint32_t t,
+                                const uint32_t need_w[ZR_MTL_INDICES], const uint32_t need_h[ZR_MTL_INDICES],
+                                const uint8_t need_budget[ZR_MTL_INDICES], const uint32_t last_use[ZR_MTL_INDICES],
+                                uint16_t alias[ZR_MTL_INDICES], uint8_t phys_live[ZR_MTL_INDICES],
+                                uint32_t phys_owner[ZR_MTL_INDICES], uint32_t phys_free_after[ZR_MTL_INDICES],
+                                uint32_t phys_w[ZR_MTL_INDICES], uint32_t phys_h[ZR_MTL_INDICES],
+                                uint8_t phys_budget[ZR_MTL_INDICES], uint32_t *out_phys, int *rc) {
+    if (t >= ZR_MTL_INDICES) { *rc = ZR_MTL_INVALID; return false; }
+    if (alias[t] != UINT16_MAX) {
+        *out_phys = alias[t];
+        return s->scratch[slot][*out_phys] != nil;
+    }
+    uint32_t w = need_w[t], h = need_h[t];
+    if (w == 0 || h == 0) { *rc = ZR_MTL_INVALID; return false; }
+    bool budgeted = need_budget[t] != 0u;
+    uint32_t t_owner = (t - 1u) / 4u;
+    uint32_t chosen = t;
+    for (uint32_t p = 1u; p < ZR_MTL_INDICES; p++) {
+        if (!phys_live[p]) continue;
+        if (phys_owner[p] == t_owner) continue;
+        if (phys_free_after[p] >= step_idx) continue;
+        if (phys_w[p] != w || phys_h[p] != h || phys_budget[p] != need_budget[t]) continue;
+        chosen = p;
+        break;
+    }
+    if (!fx6a_texture(s, slot, chosen, w, h, budgeted, rc)) return false;
+    alias[t] = (uint16_t)chosen;
+    phys_live[chosen] = 1u;
+    phys_owner[chosen] = t_owner;
+    phys_free_after[chosen] = last_use[t];
+    phys_w[chosen] = w;
+    phys_h[chosen] = h;
+    phys_budget[chosen] = need_budget[t];
+    *out_phys = chosen;
+    return true;
+}
+
 // The steps of the frame, in order (render/effect_plan.zig): `need` allocates a scratch texture (the canvas is the target's padded size), `draw`
 // draws a batch range into one (the canvas clears to the frame's colour, a layer to transparent), `kernel` runs a compute pass, `publish` makes a
 // layer's result a picture for the batches after it, and `present` composites the canvas into the drawable. Each encoder is ended before the next
@@ -819,6 +860,55 @@ static id<MTLCommandBuffer> encode_fx6a(ZrSurface *s, uint32_t slot, id<MTLTextu
     if (s->gate) [cb encodeWaitForEvent:s->gate value:1];
     fx6a_unmark_all(s,slot);
     reuse = fx6a_keep_plan(s,tw,th,batches,nbatches,instances,count,pictures,clear,&eligible);
+    uint32_t last_use[ZR_MTL_INDICES];
+    uint32_t need_w[ZR_MTL_INDICES], need_h[ZR_MTL_INDICES];
+    uint8_t need_budget[ZR_MTL_INDICES], need_count[ZR_MTL_INDICES], is_pub[ZR_MTL_INDICES];
+    uint16_t alias[ZR_MTL_INDICES];
+    uint32_t phys_owner[ZR_MTL_INDICES], phys_free_after[ZR_MTL_INDICES];
+    uint32_t phys_w[ZR_MTL_INDICES], phys_h[ZR_MTL_INDICES];
+    uint8_t phys_budget[ZR_MTL_INDICES], phys_live[ZR_MTL_INDICES];
+    memset(last_use, 0, sizeof last_use);
+    memset(need_w, 0, sizeof need_w);
+    memset(need_h, 0, sizeof need_h);
+    memset(need_budget, 0, sizeof need_budget);
+    memset(need_count, 0, sizeof need_count);
+    memset(is_pub, 0, sizeof is_pub);
+    memset(phys_live, 0, sizeof phys_live);
+    for (uint32_t idx = 0; idx < ZR_MTL_INDICES; idx++) alias[idx] = UINT16_MAX;
+    for (uint32_t k = 0; k < s->nsteps; k++) {
+        const zr_mtl_step *st = &s->steps[k];
+        if (st->target >= ZR_MTL_INDICES || st->source >= ZR_MTL_INDICES) break;
+        const uint32_t owner = st->target ? (st->target - 1u) / 4u : ZR_MTL_KEEP;
+        const bool kept = owner < ZR_MTL_KEEP && ((reuse >> owner) & 1u) && st->kind != ZR_MTL_STEP_DRAW && st->kind != ZR_MTL_STEP_PRESENT;
+        if (kept) continue;
+        switch (st->kind) {
+            case ZR_MTL_STEP_NEED:
+                if (need_count[st->target] < 255u) need_count[st->target]++;
+                break;
+            case ZR_MTL_STEP_DRAW:
+                last_use[st->target] = k;
+                break;
+            case ZR_MTL_STEP_KERNEL:
+                last_use[st->source] = k;
+                last_use[st->target] = k;
+                break;
+            case ZR_MTL_STEP_PUBLISH:
+                is_pub[st->target] = 1u;
+                last_use[st->target] = k;
+                break;
+            case ZR_MTL_STEP_SHADE:
+                last_use[st->source] = k;
+                last_use[st->target] = k;
+                if (st->end && st->end < ZR_MTL_INDICES) last_use[st->end] = k;
+                if (st->image && st->image < ZR_MTL_INDICES) last_use[st->image] = k;
+                break;
+            case ZR_MTL_STEP_PRESENT:
+                last_use[0] = k;
+                break;
+            default:
+                break;
+        }
+    }
     bool steps_ok = true;
     @try {
         for (uint32_t k = 0; k < s->nsteps; k++) {
@@ -846,13 +936,29 @@ static id<MTLCommandBuffer> encode_fx6a(ZrSurface *s, uint32_t slot, id<MTLTextu
                     uint32_t w = st->target == 0 ? tw : st->w;
                     uint32_t h = st->target == 0 ? th : st->h;
                     if (w == 0 || h == 0 || w > 16384 || h > 16384) { *rc = ZR_MTL_INVALID; failure = @"FX6a invalid texture size"; steps_ok = false; break; }
-                    if (!fx6a_texture(s, slot, st->target, w, h, st->flag != 0, rc)) { steps_ok = false; break; }
+                    need_w[st->target] = w;
+                    need_h[st->target] = h;
+                    need_budget[st->target] = (st->flag != 0) ? 1u : 0u;
+                    bool can_defer = (st->target != 0u) && ((st->target & 3u) != 0u) && !is_pub[st->target] && (need_count[st->target] == 1u);
+                    if (!can_defer) {
+                        if (!fx6a_texture(s, slot, st->target, w, h, st->flag != 0, rc)) { steps_ok = false; break; }
+                        alias[st->target] = (uint16_t)st->target;
+                    } else {
+                        alias[st->target] = UINT16_MAX;
+                    }
                     break;
                 }
                 case ZR_MTL_STEP_DRAW: {
                     // flag bit 1: the composite (the canvas's last draw, before present); bit 0: clear the target first.
                     failure = (st->flag & 2) ? @"FX6a final render/composite encoder unavailable" : @"FX6a render encoder unavailable";
-                    id<MTLTexture> dst = s->scratch[slot][st->target];
+                    uint32_t phys_dst = 0;
+                    if (!fx6a_resolve_target(s, slot, k, st->target, need_w, need_h, need_budget, last_use,
+                                             alias, phys_live, phys_owner, phys_free_after, phys_w, phys_h, phys_budget, &phys_dst, rc)) {
+                        if (*rc == ZR_MTL_INVALID) failure = @"FX6a invalid draw step";
+                        steps_ok = false;
+                        break;
+                    }
+                    id<MTLTexture> dst = s->scratch[slot][phys_dst];
                     if (!dst || st->first > st->end || st->end > nbatches) { *rc = ZR_MTL_INVALID; failure = @"FX6a invalid draw step"; steps_ok = false; break; }
                     if (!fx6a_draw(s, cb, slot, dst, st->args.x, st->args.y, inst_rows, count, batches, st->first, st->end, pictures, (st->flag & 1) != 0, st->target == 0 ? clear : zero, &open, &draw_state)) { steps_ok = false; break; }
                     open_target = st->target; open_x = st->args.x; open_y = st->args.y;
@@ -860,9 +966,18 @@ static id<MTLCommandBuffer> encode_fx6a(ZrSurface *s, uint32_t slot, id<MTLTextu
                 }
                 case ZR_MTL_STEP_KERNEL: {
                     failure = @"FX6a compute encoder unavailable";
-                    id<MTLTexture> src_tex = s->scratch[slot][st->source];
-                    id<MTLTexture> dst_tex = s->scratch[slot][st->target];
-                    if (!src_tex || !dst_tex || st->w == 0 || st->h == 0) { *rc = ZR_MTL_INVALID; failure = @"FX6a invalid kernel textures"; steps_ok = false; break; }
+                    uint32_t phys_src = alias[st->source];
+                    uint32_t phys_dst = 0;
+                    if (phys_src == UINT16_MAX ||
+                        !fx6a_resolve_target(s, slot, k, st->target, need_w, need_h, need_budget, last_use,
+                                             alias, phys_live, phys_owner, phys_free_after, phys_w, phys_h, phys_budget, &phys_dst, rc)) {
+                        if (*rc == ZR_MTL_INVALID || phys_src == UINT16_MAX) { *rc = ZR_MTL_INVALID; failure = @"FX6a invalid kernel textures"; }
+                        steps_ok = false;
+                        break;
+                    }
+                    id<MTLTexture> src_tex = s->scratch[slot][phys_src];
+                    id<MTLTexture> dst_tex = s->scratch[slot][phys_dst];
+                    if (!src_tex || !dst_tex || phys_src == phys_dst || st->w == 0 || st->h == 0) { *rc = ZR_MTL_INVALID; failure = @"FX6a invalid kernel textures"; steps_ok = false; break; }
                     if (st->op == ZR_MTL_PASS_DOWN) {
                         if (st->args.d == 0 || st->args.d > 64) { *rc = ZR_MTL_INVALID; failure = @"FX6a invalid downsample factor"; steps_ok = false; break; }
                     } else if (st->op == ZR_MTL_PASS_GAUSSIAN) {
@@ -876,7 +991,8 @@ static id<MTLCommandBuffer> encode_fx6a(ZrSurface *s, uint32_t slot, id<MTLTextu
                 }
                 case ZR_MTL_STEP_PUBLISH: {
                     if (st->image == 0 || st->image > pictures.count) { *rc = ZR_MTL_INVALID; failure = @"FX6a publish image index out of bounds"; steps_ok = false; break; }
-                    id<MTLTexture> pub_tex = kept ? s->scratch[s->keep_slot[owner]][st->target] : s->scratch[slot][st->target];
+                    id<MTLTexture> pub_tex = kept ? s->scratch[s->keep_slot[owner]][st->target]
+                                                  : (alias[st->target] != UINT16_MAX ? s->scratch[slot][alias[st->target]] : nil);
                     if (!pub_tex) { *rc = ZR_MTL_INVALID; failure = @"FX6a publish texture missing"; steps_ok = false; break; }
                     ZrTexture *result = [ZrTexture new];
                     result->levels[0] = pub_tex; result->have = result->valid = result->total = 1; result->w = st->w; result->h = st->h;
@@ -888,10 +1004,31 @@ static id<MTLCommandBuffer> encode_fx6a(ZrSurface *s, uint32_t slot, id<MTLTextu
                     if (st->first >= s->nshades) { *rc = ZR_MTL_INVALID; steps_ok = false; break; }
                     if (st->end >= ZR_MTL_INDICES || (st->end && (st->end == st->target || st->end == st->source))) { *rc = ZR_MTL_INVALID; steps_ok = false; break; }
                     if (st->image >= ZR_MTL_INDICES || (st->image && (st->image == st->target || st->image == st->source || st->image == st->end))) { *rc = ZR_MTL_INVALID; steps_ok = false; break; }
-                    id<MTLTexture> src_tex = s->scratch[slot][st->source];
-                    id<MTLTexture> dst_tex = s->scratch[slot][st->target];
-                    id<MTLTexture> content_tex = st->end ? s->scratch[slot][st->end] : nil;
-                    id<MTLTexture> blur_tex = st->image ? s->scratch[slot][st->image] : nil;
+                    uint32_t phys_src = alias[st->source];
+                    uint32_t phys_dst = 0;
+                    uint32_t phys_end = st->end ? alias[st->end] : 0;
+                    uint32_t phys_img = st->image ? alias[st->image] : 0;
+                    if (phys_src == UINT16_MAX || (st->end && phys_end == UINT16_MAX) || (st->image && phys_img == UINT16_MAX) ||
+                        !fx6a_resolve_target(s, slot, k, st->target, need_w, need_h, need_budget, last_use,
+                                             alias, phys_live, phys_owner, phys_free_after, phys_w, phys_h, phys_budget, &phys_dst, rc)) {
+                        if (*rc == ZR_MTL_INVALID || phys_src == UINT16_MAX || (st->end && phys_end == UINT16_MAX) || (st->image && phys_img == UINT16_MAX)) {
+                            *rc = ZR_MTL_INVALID;
+                            failure = @"FX6a shade texture missing";
+                        }
+                        steps_ok = false;
+                        break;
+                    }
+                    if ((st->end && (phys_end == phys_dst || phys_end == phys_src)) ||
+                        (st->image && (phys_img == phys_dst || phys_img == phys_src || (st->end && phys_img == phys_end)))) {
+                        *rc = ZR_MTL_INVALID;
+                        failure = @"FX6a shade texture alias conflict";
+                        steps_ok = false;
+                        break;
+                    }
+                    id<MTLTexture> src_tex = s->scratch[slot][phys_src];
+                    id<MTLTexture> dst_tex = s->scratch[slot][phys_dst];
+                    id<MTLTexture> content_tex = st->end ? s->scratch[slot][phys_end] : nil;
+                    id<MTLTexture> blur_tex = st->image ? s->scratch[slot][phys_img] : nil;
                     if (!src_tex || !dst_tex || (st->end && !content_tex) || (st->image && !blur_tex)) { *rc = ZR_MTL_INVALID; failure = @"FX6a shade texture missing"; steps_ok = false; break; }
                     const zr_mtl_shade *shade = &s->shades[st->first];
                     id<MTLTexture> image[2] = {nil, nil};
