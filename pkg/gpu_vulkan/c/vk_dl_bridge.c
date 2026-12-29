@@ -1438,6 +1438,12 @@ int32_t zr_vk_mapped_write(uint64_t mapped, uint64_t offset, const uint8_t *src,
     return 0;
 }
 
+int32_t zr_vk_mapped_write_instances(uint64_t mapped, const void *instances, uint64_t count) {
+    if (!mapped || (!instances && count > 0)) return -1;
+    if (count > 0) memcpy((void *)(uintptr_t)mapped, instances, (size_t)count * 64u);
+    return 0;
+}
+
 int32_t zr_vk_mapped_write_from_ptr(uint64_t mapped, uint64_t offset, uint64_t src_ptr, uint64_t src_len) {
     if (!mapped || (!src_ptr && src_len > 0)) return -1;
     if (src_len > 0) memcpy((uint8_t *)(uintptr_t)mapped + offset, (const void *)(uintptr_t)src_ptr, (size_t)src_len);

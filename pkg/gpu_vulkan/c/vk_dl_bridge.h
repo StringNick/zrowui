@@ -90,6 +90,7 @@ void zr_vk_free_host_buffer(uint64_t dev, uint64_t buf, uint64_t mem, uint64_t m
 int32_t zr_vk_flush_memory(uint64_t dev, uint64_t mem);
 int32_t zr_vk_invalidate_memory(uint64_t dev, uint64_t mem);
 int32_t zr_vk_mapped_write(uint64_t mapped, uint64_t offset, const uint8_t *src, uint64_t src_len);
+int32_t zr_vk_mapped_write_instances(uint64_t mapped, const void *instances, uint64_t count);  // rows of 64 bytes, from the start
 int32_t zr_vk_mapped_write_from_ptr(uint64_t mapped, uint64_t offset, uint64_t src_ptr, uint64_t src_len);
 uint64_t zr_vk_bytes_ptr(const uint8_t *buf, uint64_t len);  // the address for `ImageRef.pixels`
 int32_t zr_vk_mapped_zero(uint64_t mapped, uint64_t offset, uint64_t len);
