@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE // F_DUPFD_CLOEXEC, which -std=c11 hides
+#endif
 // Bounded sender for inherited pending-update health capability (fds 3 & 4).
 // Uses F_SETNOSIGPIPE on Darwin and MSG_NOSIGNAL / safe handling on Linux.
 // All symbols prefixed zr_posix_* to avoid Wave 4 collisions.

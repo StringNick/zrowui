@@ -739,6 +739,41 @@ int32_t zrowui_shim_dl_open(const uint8_t *path, size_t path_len, uint32_t flags
     return 0;
 }
 
+#if defined(__linux__)
+// The first image of dl_iterate_phdr is the main program: is the anchor in it?
+static int anchor_in_first_image(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    uintptr_t at = (uintptr_t)&zrowui_dl_anchor;
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        uintptr_t start = (uintptr_t)info->dlpi_addr + (uintptr_t)ph->p_vaddr;
+        if (ph->p_type == PT_LOAD && at >= start && at - start < (uintptr_t)ph->p_memsz) {
+            *(int *)data = 1;
+            break;
+        }
+    }
+    return 1;
+}
+#endif
+
+// Opens the image this code is in. glibc refuses to open a program by its path, so when the engine is
+// linked into the program the handle is that of the program itself.
+static void *open_self_image(int mode) {
+#if defined(__linux__)
+    int in_program = 0;
+    (void)dl_iterate_phdr(anchor_in_first_image, &in_program);
+    if (in_program) {
+        return dlopen(NULL, mode);
+    }
+#endif
+    Dl_info info;
+    memset(&info, 0, sizeof(info));
+    if (dladdr((const void *)&zrowui_dl_anchor, &info) == 0 || info.dli_fname == NULL) {
+        return NULL;
+    }
+    return dlopen(info.dli_fname, mode);
+}
+
 int32_t zrowui_shim_dl_open_self(uint32_t flags, uint64_t *out_handle) {
     if (out_handle == NULL) {
         set_dl_err("invalid out_handle");
@@ -746,15 +781,8 @@ int32_t zrowui_shim_dl_open_self(uint32_t flags, uint64_t *out_handle) {
     }
     *out_handle = 0;
 
-    Dl_info info;
-    memset(&info, 0, sizeof(info));
-    if (dladdr((const void *)&zrowui_dl_anchor, &info) == 0 || info.dli_fname == NULL) {
-        set_dl_err("dladdr failed for self image");
-        return -1;
-    }
-
     (void)dlerror();
-    void *dl = dlopen(info.dli_fname, translate_flags(flags));
+    void *dl = open_self_image(translate_flags(flags));
     if (dl == NULL) {
         const char *err = dlerror();
         set_dl_err(err != NULL ? err : "dlopen self failed");
@@ -846,13 +874,7 @@ int32_t zrowui_shim_dl_pin_self(void) {
     if (atomic_load_explicit(&g_self_pinned, memory_order_acquire) != 0) {
         return 1;
     }
-    Dl_info info;
-    memset(&info, 0, sizeof(info));
-    if (dladdr((const void *)&zrowui_dl_anchor, &info) == 0 || info.dli_fname == NULL) {
-        return 0;
-    }
-    int mode = RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE;
-    void *h = dlopen(info.dli_fname, mode);
+    void *h = open_self_image(RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
     if (h == NULL) {
         return 0;
     }

@@ -695,7 +695,9 @@ int32_t zr_vk_inst_create(uint64_t loader, uint32_t api_version, int32_t want_va
     const char *k_surf = "VK_KHR_surface";
     const char *k_wl = "VK_KHR_wayland_surface";
     const char *k_hl = "VK_EXT_headless_surface";
+#if defined(__ANDROID__)
     const char *k_an = "VK_KHR_android_surface";
+#endif
 #if defined(_WIN32)
     const char *k_w32 = "VK_KHR_win32_surface";
 #endif
@@ -1571,7 +1573,8 @@ int32_t zr_vk_make_render_pass(uint64_t dev, int32_t format, int32_t load, int32
     ZrVkDeviceObj *d = (ZrVkDeviceObj *)(uintptr_t)dev;
     if (!d || !out_rp) return -1;
     VkImageLayout final_l = scratch ? 5 /* SHADER_READ_ONLY */ : 6 /* TRANSFER_SRC */;
-    ZrVkAttachmentDescription att = { 0, format, 1, load ? 0 : 1, 0, 2, 2, load ? final_l : 0, final_l };
+    // DONT_CARE is 2 for loading and 1 for storing.
+    ZrVkAttachmentDescription att = { 0, format, 1, load ? 0 : 1, 0, 2, 1, load ? final_l : 0, final_l };
     ZrVkAttachmentReference ref = { 0, 2 /* COLOR_ATTACHMENT_OPTIMAL */ };
     ZrVkSubpassDescription sub = { 0, 0, 0, NULL, 1, &ref, NULL, NULL, 0, NULL };
     const VkFlags readers = 0x1000u /* TRANSFER */ | 0x0800u /* COMPUTE */ | 0x0080u /* FRAGMENT */;

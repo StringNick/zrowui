@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE // clock_gettime and syscall, which -std=c11 hides
+#endif
 #ifndef __wasm__
 #include "abi_handles.h"
 

@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE // gid_t and getgroups, which -std=c11 hides
+#endif
 // Strict C11 without _DARWIN_C_SOURCE so getgroups() resolves to the kernel credential list.
 #include "install_app_parent.h"
 #include <sys/stat.h>
