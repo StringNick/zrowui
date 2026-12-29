@@ -131,6 +131,29 @@ int32_t zh_frame_read(uint64_t number, uint8_t *out, size_t cap);
 int32_t zh_info(uint32_t what, uint8_t *out, size_t cap, uint32_t *len);
 // Any thread.
 void zh_wake(void);
+uint64_t zh_wake_fn_ptr(void);
+uint64_t zh_u32_ptr(const uint32_t *buf, size_t len);
+int32_t zh_cpu_boot_enabled(void);
+int32_t zh_cpu_boot_present(uint32_t w, uint32_t h, const float *clear_4, size_t clear_len,
+                            uint64_t instances_ptr, uint32_t instance_count,
+                            const uint32_t *batches_7, size_t batches_len,
+                            const uint8_t *mask_px, size_t mask_len, uint32_t mask_w, uint32_t mask_h,
+                            const uint8_t *color_px, size_t color_len, uint32_t color_w, uint32_t color_h);
+void zh_cpu_boot_retire(void);
+int32_t zh_cpu_boot_raster_rgba(uint8_t *out_rgba, size_t out_len, uint32_t w, uint32_t h,
+                                const float *clear_4, size_t clear_len,
+                                uint64_t instances_ptr, uint32_t instance_count,
+                                const uint32_t *batches_7, size_t batches_len,
+                                const uint8_t *mask_px, size_t mask_len, uint32_t mask_w, uint32_t mask_h,
+                                const uint8_t *color_px, size_t color_len, uint32_t color_w, uint32_t color_h);
+int32_t zh_cpu_boot_can_raster(const void *instances, uint32_t inst_count,
+                               const uint32_t *batches_7, uint32_t batch_count);
+int32_t zh_cpu_boot_raster(uint8_t *dst, uint32_t dst_stride, uint32_t w, uint32_t h, int32_t out_rgba,
+                           float clear_r, float clear_g, float clear_b, float clear_a,
+                           const void *instances, uint32_t inst_count,
+                           const uint32_t *batches_7, uint32_t batch_count,
+                           const uint8_t *mask_px, size_t mask_len, uint32_t mask_w, uint32_t mask_h,
+                           const uint8_t *color_px, size_t color_len, uint32_t color_w, uint32_t color_h);
 
 enum {
     ZH_INFO_SYSTEM = 0,        // "ios 26.0"
@@ -165,6 +188,13 @@ typedef struct zh_system {
     int32_t (*info)(uint32_t what, char *out, size_t cap);  // bytes written
     void (*wake)(void);
     void *(*display)(void);    // `zh_surface_display`
+    int32_t (*cpu_boot_enabled)(void);
+    int32_t (*cpu_boot_present)(uint32_t w, uint32_t h, const float *clear_4, size_t clear_len,
+                                uint64_t instances_ptr, uint32_t instance_count,
+                                const uint32_t *batches_7, size_t batches_len,
+                                const uint8_t *mask_px, size_t mask_len, uint32_t mask_w, uint32_t mask_h,
+                                const uint8_t *color_px, size_t color_len, uint32_t color_w, uint32_t color_h);
+    void (*cpu_boot_retire)(void);
 } zh_system;
 
 void zh_register(const zh_system *system);

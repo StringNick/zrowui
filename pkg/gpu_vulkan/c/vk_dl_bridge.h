@@ -58,6 +58,24 @@ int32_t zr_vk_inst_phys_memory_props(uint64_t inst, uint64_t phys,
                                      uint32_t *out_type_count,
                                      uint32_t *out_type_flags_32, size_t out_type_flags_len);
 
+// Background device preparation thread (loader + instance + physical selection + logical device).
+uint64_t zr_vk_bg_prep_start(uint32_t api_version, int32_t want_validation, int32_t allow_headless, uint64_t wake_fn_ptr);
+int32_t zr_vk_bg_prep_poll(uint64_t job);
+int32_t zr_vk_bg_prep_take(uint64_t job,
+                           uint64_t *out_inst, uint64_t *out_phys, uint64_t *out_dev,
+                           uint32_t *out_qfam, uint32_t *out_inst_api, uint32_t *out_inst_caps,
+                           int32_t *out_sc_ok,
+                           uint32_t *out_u32_16, size_t out_u32_len,
+                           uint8_t *out_uuid_16, size_t out_uuid_len,
+                           uint8_t *out_name_256, size_t out_name_len,
+                           uint8_t *out_dname_256, size_t out_dname_len,
+                           uint8_t *out_dinfo_256, size_t out_dinfo_len,
+                           uint32_t *out_limits_4, size_t out_limits_len,
+                           float *out_ts_period, uint64_t *out_atom, uint64_t *out_max_ssbo,
+                           uint32_t *out_ts_bits, uint32_t *out_mem_count,
+                           uint32_t *out_mem_flags_32, size_t out_mem_flags_len);
+void zr_vk_bg_prep_cancel(uint64_t job);
+
 // Logical device creation & teardown.
 int32_t zr_vk_dev_create(uint64_t inst, uint64_t phys, uint32_t queue_family,
                          int32_t cache_control, int32_t cache_control_ext,
@@ -91,6 +109,7 @@ int32_t zr_vk_flush_memory(uint64_t dev, uint64_t mem);
 int32_t zr_vk_invalidate_memory(uint64_t dev, uint64_t mem);
 int32_t zr_vk_mapped_write(uint64_t mapped, uint64_t offset, const uint8_t *src, uint64_t src_len);
 int32_t zr_vk_mapped_write_instances(uint64_t mapped, const void *instances, uint64_t count);  // rows of 64 bytes, from the start
+uint64_t zr_vk_instances_ptr(const void *instances, uint64_t count);
 int32_t zr_vk_mapped_write_from_ptr(uint64_t mapped, uint64_t offset, uint64_t src_ptr, uint64_t src_len);
 uint64_t zr_vk_bytes_ptr(const uint8_t *buf, uint64_t len);  // the address for `ImageRef.pixels`
 int32_t zr_vk_mapped_zero(uint64_t mapped, uint64_t offset, uint64_t len);
@@ -127,7 +146,11 @@ void zr_vk_update_desc_shade(uint64_t dev, uint64_t set0, uint64_t set1, uint64_
                              const int32_t *layouts_6, size_t layouts_len);
 
 // Shader modules, pipeline cache & pipelines.
+uint64_t zr_vk_embedded_cache_name(uint32_t vendor_id, uint32_t device_id, uint32_t driver_version,
+                                   const uint8_t *uuid_16, size_t uuid_len,
+                                   uint8_t *out_buf, size_t out_cap);
 int32_t zr_vk_make_shader_module(uint64_t dev, const uint8_t *code, uint64_t code_len, uint64_t *out_mod);
+int32_t zr_vk_make_shader_module_ptr(uint64_t dev, uint64_t code_ptr, uint64_t code_len, uint64_t *out_mod);
 void zr_vk_destroy_shader_module(uint64_t dev, uint64_t mod);
 int32_t zr_vk_make_pipeline_cache(uint64_t dev, const uint8_t *initial, uint64_t initial_len, uint64_t *out_cache);
 void zr_vk_destroy_pipeline_cache(uint64_t dev, uint64_t cache);
