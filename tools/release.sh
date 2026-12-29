@@ -31,6 +31,13 @@ $other"
 python3 tools/as_dependency.py --check
 python3 tools/gen_skills_docs.py --check
 python3 tools/gen_kit_code.py --check
+# No test compiles for an iPhone or its simulator.
+if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
+  for sdk in iphoneos:arm64-apple-ios17.4 iphonesimulator:arm64-apple-ios17.4-simulator; do
+    xcrun --sdk "${sdk%%:*}" clang -target "${sdk##*:}" -fobjc-arc -fsyntax-only -DZH_BUILDER=1 -Ipkg/gpu_metal/c -Ipkg/host/c \
+      pkg/gpu_metal/c/metal_offscreen.m pkg/gpu_metal/c/metal_bridge.c pkg/host/c/*.m pkg/host/c/zh_core.c pkg/host/ios/*.m || stop "it does not compile for ${sdk%%:*}"
+  done
+fi
 
 if [ "$what" = publish ]; then
   [ "$(git branch --show-current)" = main ] || stop "publish from main"

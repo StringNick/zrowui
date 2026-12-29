@@ -52,6 +52,7 @@ static id<MTLFunction> ps_function_named(id<MTLLibrary> lib, NSString *name, uin
 
 static uint64_t prep_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
+#if !TARGET_OS_SIMULATOR
 static const uint8_t *prep_msl_bytes(ZrPrep *p, size_t *out_len) {
     if (p->msl_ptr && p->msl_len > 0) {
         *out_len = p->msl_len;
@@ -79,7 +80,6 @@ static const uint8_t *prep_lib_bytes(ZrPrep *p, size_t *out_len) {
     return NULL;
 }
 
-#if !TARGET_OS_SIMULATOR
 static NSString *archive_key(ZrPrep *p) {
     CC_SHA256_CTX h;
     CC_SHA256_Init(&h);
@@ -353,12 +353,14 @@ static void prep_finish(ZrPrep *p, int status, NSString *message) {
             p->msl_ptr = NULL;
             p->msl_len = 0;
         }
+#if !TARGET_OS_SIMULATOR
         NSString *prune_dir = (p->archive_writable && p->cache_dir) ? p->cache_dir : nil;
         NSString *prune_keep = (prune_dir && p->archive_path) ? p->archive_path.lastPathComponent : nil;
         dispatch_async(p->save_queue, ^{
             prep_save(p);
             if (prune_dir && prune_keep && !prep_closed(p)) prune_cache(prune_dir, prune_keep);
         });
+#endif
         [p->lock lock];
         prep_park_later_locked(p);
         [p->lock unlock];
