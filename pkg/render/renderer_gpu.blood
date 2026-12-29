@@ -130,13 +130,18 @@ pub struct GpuState {
     pub last_gpu_ns: u64
 }
 
-/// A fragment shader an application brings with it.
-@derive(Eq, Show)
+/// A fragment shader an application brings with it. `spirv` and the libraries are those of `BuiltShader`.
+@derive(Eq, Show, Default)
 pub struct OwnEffect {
     pub name: str
     pub msl: str
     pub hlsl: str
     pub glsl: str
+    pub spirv: str
+    pub metallib_macos: str
+    pub metallib_ios: str
+    /// Why this system cannot draw it, "" when it can. Its nodes then have no effect, and the rest of the frame is drawn.
+    pub unfit: str
 }
 
 /// The texts of one shader, "" for a backend it is not written for.
@@ -168,19 +173,46 @@ pub fn GpuState.add_effect_portable(mut g: GpuState, name: str, msl: str, hlsl: 
 
 /// Registers every text of `src` under `name`. A new text takes back what the compiler said about an older one.
 pub fn GpuState.add_effect_sources(mut g: GpuState, name: str, src: ShaderSources) {
+    g.put_effect(OwnEffect { name: name.clone(), msl: src.msl.clone(), hlsl: src.hlsl.clone(), glsl: src.glsl.clone(), spirv: "", metallib_macos: "", metallib_ios: "", unfit: "" })
+}
+
+/// Registers a shader that `zrowui shaders` compiled. The driver gets it with the first frame that draws it.
+pub fn GpuState.add_built_effect(mut g: GpuState, shader: BuiltShader) {
+    let os = std.os.target()
+    g.put_effect(OwnEffect {
+        name: shader.name.clone(),
+        msl: if os is .MacOs { shader_body_msl(shader.body) } else { "" },
+        hlsl: shader.hlsl.clone(),
+        glsl: if os is .Wasm { shader_body_glsl(shader.body) } else { "" },
+        spirv: shader.spirv.clone(),
+        metallib_macos: shader.metallib_macos.clone(),
+        metallib_ios: shader.metallib_ios.clone(),
+        unfit: "",
+    })
+}
+
+fn GpuState.put_effect(mut g: GpuState, move e: OwnEffect) {
+    e.unfit = match g.active_backend.resolve() {
+        .Vulkan => if e.spirv.is_empty() { NEEDS_BUILD.clone() } else if zrowui_gpu_vulkan.spirv_unpacked(built_bytes(e.spirv).view_of()).is_none() { "its SPIR-V is damaged, run `zrowui shaders` again" } else { "" },
+        .D3D12 => if e.hlsl.is_empty() { NEEDS_BUILD.clone() } else { "" },
+        _ => "",
+    }
     for i in 0u64..g.own_effects.len() {
-        if g.own_effects[i].name == name {
-            if g.own_effects[i].msl == src.msl && g.own_effects[i].hlsl == src.hlsl && g.own_effects[i].glsl == src.glsl { return }
+        if g.own_effects[i].name == e.name {
+            if g.own_effects[i] == e { return }
             // The old one keeps its slot: a frame may still name it.
             g.own_effects[i].name = ""
         }
     }
     g.effect_error = ""
-    g.own_effects.push(OwnEffect { name: name.clone(), msl: src.msl.clone(), hlsl: src.hlsl.clone(), glsl: src.glsl.clone() })
+    g.own_effects.push(move e)
 }
 
+/// What `effect_error` says on a system that takes no text of the kind that was registered.
+const NEEDS_BUILD: str = "it is not compiled for this system. Run `zrowui shaders` and give the result to `register_built_shader`"
+
 /// Every picture of a frame is uploaded with it, `bytes` of them at most. A window spreads large ones over a few frames to stay smooth; a
-/// frame drawn for a file has no next one. Metal; the others upload what they have.
+/// frame drawn for a file has no next one.
 pub fn GpuState.take_whole_pictures(mut g: GpuState, bytes: u64) { g.picture_bytes = bytes }
 
 pub fn GpuState.own_effect_index(g: GpuState, name: str) -> Option<u32> {
@@ -520,6 +552,12 @@ fn limit_d3d12_pictures(d: zrowui_gpu_d3d12.D3D12Device, bytes: u64) needs { zro
     }
 }
 
+fn limit_vulkan_pictures(mut d: zrowui_gpu_vulkan.Device, bytes: u64) {
+    if bytes == 0u64 { return }
+    d.set_image_limits(bytes, 0u32)
+    d.set_image_frame_budget(bytes)
+}
+
 pub fn GpuState.ensure_device(
     mut g: GpuState,
     w: u32,
@@ -631,6 +669,7 @@ pub fn GpuState.ensure_device(
         },
         .Vulkan => {
             if std.mem.replace(mut g.vk_device, .None) is .Some(vd) {
+                limit_vulkan_pictures(mut vd, g.picture_bytes)
                 if vd.main.w != w || vd.main.h != h {
                     let rc = try { vd.main.resize_target(mut vd.core, w, h)?; 0u32 } catch { _ => 1u32 }
                     g.vk_device = .Some(move vd)
@@ -662,6 +701,7 @@ pub fn GpuState.ensure_device(
                         fail e
                     },
                 }
+                limit_vulkan_pictures(mut dev, g.picture_bytes)
                 g.vk_device = .Some(move dev)
                 g.has_vk_device = true
                 g.phase = .Ready
@@ -1223,7 +1263,12 @@ fn resolve_metal_shades(
                 if sh.slot >= builtins {
                     let at = (sh.slot - builtins).to_u64()
                     if at < own.len() {
-                        let (p, why) = zrowui_gpu_metal.effect_compile_source(dev_ctx, std.bytes.of_str(own[at].msl).view_of())
+                        let library = match zrowui_gpu_metal.library_system() {
+                            .MacOs => built_bytes(own[at].metallib_macos),
+                            .Ios => built_bytes(own[at].metallib_ios),
+                            .Simulator => [],
+                        }
+                        let (p, why) = zrowui_gpu_metal.effect_build_own(dev_ctx, std.bytes.of_str(own[at].msl).view_of(), library.view_of())
                         cache[idx] = p
                         if p == 0u64 { effect_error = "shader ${own[at].name}: $why" }
                     }
@@ -1301,7 +1346,10 @@ fn resolve_vulkan_shades(
         if sh.generation != zrowui_core_anim.BUILTIN_EFFECT_GEN { continue }
         let slot = sh.slot.to_u64()
         if slot >= builtins {
-            if slot - builtins < own.len() { effect_error = "shader ${own[slot - builtins].name}: Vulkan compiles no shader texts" }
+            let at = slot - builtins
+            if at >= own.len() || c.app_effect_done(at) { continue }
+            let why = c.app_effect(at, built_bytes(own[at].spirv).view_of())
+            if !why.is_empty() { effect_error = "shader ${own[at].name}: $why" }
         } else if !c.builtin_effect(sh.slot) {
             effect_error = "builtin shader ${zrowui_gpu_core.BUILTIN_EFFECTS[slot]}: the driver refused it"
         }

@@ -1,0 +1,358 @@
+namespace zrowui_cli
+
+// `zrowui shaders`: compiles the shaders of an application for every system and writes them down as Blood, so that `blood build` alone is
+// enough to ship them. The texts around a body are in `pkg/render/shader_body.blood`, what a program does with the result in
+// `GpuState.add_built_effect`.
+
+const SHADERS_USAGE: str = "usage: zrowui shaders [DIR] [--out FILE] [--check] [--tools DIR]"
+const TOOLS_HELP: str = """
+Get glslang and spirv-cross, and put them in PATH, in ~/.cache/zrowui/shader-tools/bin or in a folder for --tools:
+  macOS    brew install glslang spirv-cross
+  Linux    apt install glslang-tools spirv-cross, or pacman -S glslang spirv-cross
+  Windows  the Vulkan SDK from vulkan.lunarg.com has both
+"""
+
+/// One `.glsl` file. `path` is how the person names it.
+struct ShaderSource { name: str, path: str, body: str }
+
+struct ShaderTools { glslang: str, cross: str }
+
+// ---- The generated file ----
+
+/// Somebody who had the texts by hand has a `NAME_HLSL` already, so ours begin with `BUILT_`.
+fn const_name(name: str) -> str { "BUILT_${name.replace("-", "_").upper()}" }
+
+/// A name that is also a word of Blood once `-` is `_`.
+fn is_shader_name(name: str) -> bool {
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        let letter = c >= 'a' && c <= 'z'
+        if !letter && (i == 0u64 || !((c >= '0' && c <= '9') || c == '_' || c == '-')) { return false }
+    }
+    !name.is_empty()
+}
+
+/// `text` between quotes in which nothing has a meaning.
+fn raw_literal(text: str) -> str {
+    let marks = "#"
+    while text.contains("\"$marks") { marks = "$marks#" }
+    "r$marks\"$text\"$marks"
+}
+
+/// Changes when the source, the text zrowui puts around it or a result does.
+fn built_digest(s: zrowui_render.BuiltShader) -> str {
+    let h = std.crypto.Sha256.new()
+    for part in [zrowui_render.shader_body_vulkan(s.body), zrowui_render.shader_body_msl(s.body), s.spirv.clone(), s.metallib_macos.clone(), s.metallib_ios.clone(), s.hlsl.clone()] {
+        h.update(std.crypto.sha256(std.bytes.of_str(part).view_of()))
+    }
+    std.enc.hex_32(h.finish())
+}
+
+fn shader_blood(s: zrowui_render.BuiltShader) -> str {
+    let (c, f) = (const_name(s.name), s.name.replace("-", "_"))
+    let b = std.bytes.Bytes.with_capacity(s.spirv.len() + s.metallib_macos.len() + s.metallib_ios.len() + s.hlsl.len() + s.body.len() + 2048u64)
+    // A release build folds each branch, which leaves the bytes of the other systems out of the program.
+    b.push_str("""
+
+/// `shaders/${s.name}.glsl`
+pub fn ${f}_shader() -> zrowui_render.BuiltShader {
+    zrowui_render.BuiltShader {
+        name: "${s.name}",
+        body: ${c}_BODY,
+        spirv: if std.os.target() is .MacOs || std.os.target() is .Wasm { "" } else { ${c}_SPIRV },
+        metallib_macos: if std.os.target() is .MacOs { ${c}_MACOS } else { "" },
+        metallib_ios: if std.os.target() is .MacOs { ${c}_IOS } else { "" },
+        hlsl: if std.os.target() is .Windows { ${c}_HLSL } else { "" },
+    }
+}
+
+""")
+    b.push_str("// digest ${built_digest(s)}\n")
+    b.push_str("const ${c}_BODY: str = ${raw_literal(s.body)}\n")
+    b.push_str("const ${c}_HLSL: str = ${raw_literal(s.hlsl)}\n")
+    b.push_str("const ${c}_SPIRV: str = \"${s.spirv}\"\n")
+    b.push_str("const ${c}_MACOS: str = \"${s.metallib_macos}\"\n")
+    b.push_str("const ${c}_IOS: str = \"${s.metallib_ios}\"\n")
+    b.to_str() ?? ""
+}
+
+fn shaders_blood(namespace_name: str, shaders: [zrowui_render.BuiltShader]) -> str {
+    let out = "// Made by `zrowui shaders` from the .glsl files. Do not edit: change a .glsl file and run the command again.\nnamespace $namespace_name\n"
+    for s in shaders { out.push(shader_blood(s)) }
+    out
+}
+
+/// The value of a constant that `shader_blood` wrote, "" when it is not there.
+fn read_const(text: str, name: str) -> str {
+    let head = "\nconst $name: str = "
+    let at = (text.find(head) ?? return "") + head.len()
+    let raw = text.byte(at) == 'r'
+    if raw { at += 1u64 }
+    let quote = at
+    while quote < text.len() && text.byte(quote) == '#' { quote += 1u64 }
+    let end = text.find_from("\"${text[at..quote]}\n", quote + 1u64) ?? return ""
+    text[(quote + 1u64)..end].clone()
+}
+
+fn read_namespace(text: str) -> str {
+    for line in text.lines() { if line.starts_with("namespace ") { return line[10u64..line.len()].trim().clone() } }
+    ""
+}
+
+/// The results in `text` for `source`, whatever body they were made from.
+fn read_built(text: str, source: ShaderSource) -> zrowui_render.BuiltShader {
+    let c = const_name(source.name)
+    zrowui_render.BuiltShader {
+        name: source.name.clone(),
+        body: source.body.clone(),
+        spirv: read_const(text, "${c}_SPIRV"),
+        metallib_macos: read_const(text, "${c}_MACOS"),
+        metallib_ios: read_const(text, "${c}_IOS"),
+        hlsl: read_const(text, "${c}_HLSL"),
+    }
+}
+
+/// The names of the shaders whose part of `text` is not what the command would write for their `.glsl` file.
+fn stale_shaders(text: str, sources: [ShaderSource]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in sources { if !text.contains(shader_blood(read_built(text, s))) { out.push(s.path.clone()) } }
+    out
+}
+
+// ---- The compilers ----
+
+/// The first of `names` in `dirs`.
+fn find_tool(dirs: [str], names: [str]) -> Option<str> needs { std.sys.Fs } {
+    let tail = if std.os.target() is .Windows { ".exe" } else { "" }
+    for d in dirs {
+        for n in names {
+            let at = std.path.join(d, "$n$tail")
+            if std.sys.Fs.exists(at) ?? false { return .Some(at) }
+        }
+    }
+    .None
+}
+
+fn find_tools(own: str) -> Option<ShaderTools> needs { std.sys.Fs, std.sys.Env } {
+    let dirs: Vec<str> = []
+    if !own.is_empty() { dirs.push(own.clone()) }
+    for d in (std.sys.Env.var("PATH") ?? "").split(if std.os.target() is .Windows { ";" } else { ":" }) { if !d.is_empty() { dirs.push(d.clone()) } }
+    let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+    if !home.is_empty() { dirs.push("$home/.cache/zrowui/shader-tools/bin") }
+    let glslang = find_tool(dirs.view_of(), ["glslang", "glslangValidator"])?
+    let cross = find_tool(dirs.view_of(), ["spirv-cross"])?
+    .Some(ShaderTools { glslang: glslang, cross: cross })
+}
+
+/// What a compiler said, with the name of the file of the person instead of ours (`shader.frag`, `shader.metal`). The compilers count lines from
+/// the start of the body already.
+fn compiler_words(said: str, ours: str, path: str) -> str {
+    let out: Vec<str> = []
+    for line in said.lines() {
+        // glslang says `0:5` for line 5 when it only checks a text, and the name of the file when it writes SPIR-V.
+        let name = if line.starts_with("ERROR: 0:") { "0" } else { ours }
+        let at = line.find("$name:") ?? continue
+        let rest = line[(at + name.len())..line.len()]
+        if rest.contains("compilation terminated") { continue }
+        out.push("$path$rest")
+    }
+    if out.is_empty() { "$path: ${said.trim()}" } else { std.text.join(out, "\n") }
+}
+
+/// FXC has no address for a component of a vector: `v[i] = x` in a loop is "forced to unroll loop, but unrolling failed". The same without one is
+/// a choice between the old and the new value for each component.
+fn without_indexed_writes(hlsl: str) -> str {
+    let vectors: Map<str, u8> = Map.new()
+    let out: Vec<str> = []
+    for line in hlsl.split("\n") {
+        let text = line.trim()
+        for (kind, n) in [("float2 ", 2u8), ("float3 ", 3u8), ("float4 ", 4u8)] {
+            if !text.starts_with(kind) { continue }
+            let rest = text[kind.len()..text.len()]
+            let end = 0u64
+            while end < rest.len() && is_word_byte(rest.byte(end)) { end += 1u64 }
+            // `float4 v[3]` is an array, and that one FXC can index.
+            if end < rest.len() && (rest.byte(end) == ';' || rest.byte(end) == ' ') { vectors.insert(rest[0u64..end].clone(), n) }
+        }
+        out.push(indexed_write(line, text, vectors) ?? line.clone())
+    }
+    std.text.join(out, "\n")
+}
+
+fn is_word_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+/// `    v[i] += x;` as `    v = (int3(0, 1, 2) == (i).xxx) ? (v + (x).xxx) : v;`, `.None` for any other line.
+fn indexed_write(line: str, text: str, vectors: Map<str, u8>) -> Option<str> {
+    let open = text.find("[") ?? return .None
+    let n = vectors.lookup(text[0u64..open])?
+    let (close, depth) = (open, 0u64)
+    while close < text.len() {
+        if text.byte(close) == '[' { depth += 1u64 }
+        if text.byte(close) == ']' { depth -= 1u64 }
+        if depth == 0u64 { break }
+        close += 1u64
+    }
+    if close + 2u64 >= text.len() || text.byte(close + 1u64) != ' ' { return .None }
+    let index = text[(open + 1u64)..close]
+    // `v[0]` and `v[1u]` are plain components.
+    if index.is_empty() || (index.byte(0u64) >= '0' && index.byte(0u64) <= '9') || !text.ends_with(";") { return .None }
+    let rest = text[(close + 2u64)..(text.len() - 1u64)]
+    let cut = rest.find("= ") ?? return .None
+    let op = rest[0u64..cut].trim()
+    if op.len() > 1u64 { return .None }
+    let name = text[0u64..open]
+    let (all, places) = match n { 2u8 => (".xx", "0, 1"), 3u8 => (".xxx", "0, 1, 2"), _ => (".xxxx", "0, 1, 2, 3") }
+    let value = "(${rest[(cut + 2u64)..rest.len()]})$all"
+    let new_value = if op.is_empty() { value } else { "($name $op $value)" }
+    let indent = line[0u64..(line.find(text) ?? 0u64)]
+    .Some("${indent}$name = (int$n($places) == ($index)$all) ? $new_value : $name;")
+}
+
+fn base64_text(bytes: [u8]) -> str {
+    let out: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(bytes.len(), .Standard), 0u8)
+    let n = std.enc.base64_encode_into(bytes, .Standard, mut out.items.slice_mut(0u64, out.len()))
+    std.text.from_utf8_slice(out.view_of()[0u64..n]) ?? ""
+}
+
+/// Runs a compiler in `work`. What it says about `ours` is said about the file of the person.
+fn compile_step(program: str, args: [str], work: str, ours: str, path: str) -> str needs { std.sys.Process } fails { zrowui_pack.PackError } {
+    let r = zrowui_pack.run_cmd(program, args, work)?
+    if r.exit_code != 0i32 { fail zrowui_pack.pack_err(.Validation, compiler_words("${r.stdout}\n${r.stderr}", ours, path)) }
+    r.stdout
+}
+
+fn put_text(path: str, text: str) needs { std.sys.Fs } fails { zrowui_pack.PackError } {
+    zrowui_pack.write_file_mode(path, std.bytes.of_str(text).view_of(), 0o644u32)?
+}
+
+/// A `.metallib` for one system of Apple in its container. "" where there is no compiler for that system.
+fn compile_metal(work: str, msl: str, sdk: str, flags: [str], path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { zrowui_pack.PackError } {
+    if !(std.os.target() is .MacOs) { return "" }
+    let there = zrowui_pack.run_cmd("xcrun", ["--sdk", sdk.clone(), "metal", "--version"], "") catch { _ => return "" }
+    if there.exit_code != 0i32 { return "" }
+    put_text("$work/shader.metal", msl)?
+    // The frame has helpers that not every body calls.
+    let args: Vec<str> = ["--sdk", sdk.clone(), "metal", "-Wno-unused-function"]
+    for f in flags { args.push(f.clone()) }
+    for a in ["-c", "shader.metal", "-o", "shader.air"] { args.push(a.clone()) }
+    let _ = compile_step("xcrun", args.view_of(), work, "shader.metal", path)?
+    let _ = compile_step("xcrun", ["--sdk", sdk.clone(), "metallib", "shader.air", "-o", "shader.metallib"], work, "shader.metal", path)?
+    let lib = std.sys.Fs.read("$work/shader.metallib") catch { e => fail zrowui_pack.io_err("read the library of $path", e) }
+    let packed = zrowui_gpu_metal.metallib_encode(std.bytes.of_str(msl).view_of(), lib.view_of()) catch { _ => fail zrowui_pack.pack_err(.Process, "$path: xcrun metallib wrote no library") }
+    base64_text(packed.view_of())
+}
+
+/// `old` when it is of this very text.
+fn fitting_library(old: str, msl: str) -> str {
+    match zrowui_gpu_metal.metallib_check(zrowui_render.built_bytes(old).view_of(), std.bytes.of_str(msl).view_of()) { .Ok { .. } => old.clone(), _ => "" }
+}
+
+fn compile_shader(tools: ShaderTools, work: str, s: ShaderSource, old: zrowui_render.BuiltShader) -> zrowui_render.BuiltShader needs { std.sys.Fs, std.sys.Process } fails { zrowui_pack.PackError } {
+    // First as the browser takes it. That is the language a body is written in, and nothing else checks it before the page is open.
+    put_text("$work/shader.frag", zrowui_render.shader_body_glsl(s.body))?
+    let _ = compile_step(tools.glslang, ["shader.frag"], work, "shader.frag", s.path)?
+    put_text("$work/shader.frag", zrowui_render.shader_body_vulkan(s.body))?
+    let _ = compile_step(tools.glslang, ["-V", "--target-env", "vulkan1.1", "-g0", "-o", "shader.spv", "shader.frag"], work, "shader.frag", s.path)?
+    let spirv = std.sys.Fs.read("$work/shader.spv") catch { e => fail zrowui_pack.io_err("read the SPIR-V of ${s.path}", e) }
+    let hlsl = compile_step(tools.cross, ["--hlsl", "--shader-model", "51", "--rename-entry-point", "main", "effect_main", "frag", "shader.spv"], work, "shader.spv", s.path)?
+    let msl = zrowui_render.shader_body_msl(s.body)
+    let macos = compile_metal(work, msl, "macosx", ["-std=macos-metal2.3", "-mmacosx-version-min=15.0"], s.path)?
+    let ios = compile_metal(work, msl, "iphoneos", ["-std=ios-metal2.4", "-mios-version-min=17.0"], s.path)?
+    zrowui_render.BuiltShader {
+        name: s.name.clone(),
+        body: s.body.clone(),
+        spirv: base64_text(zrowui_gpu_vulkan.spirv_packed(spirv.view_of()).view_of()),
+        metallib_macos: if macos.is_empty() { fitting_library(old.metallib_macos, msl) } else { macos },
+        metallib_ios: if ios.is_empty() { fitting_library(old.metallib_ios, msl) } else { ios },
+        hlsl: without_indexed_writes(hlsl.replace("\r\n", "\n")),
+    }
+}
+
+// ---- The command ----
+
+/// The shaders in `dir/shaders`, by name.
+fn shader_sources(dir: str) -> Vec<ShaderSource> needs { std.sys.Fs } fails { zrowui_pack.PackError } {
+    let folder = std.path.join(dir, "shaders")
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(folder) catch { e => fail zrowui_pack.io_err("read $folder", e) } { if e.name.ends_with(".glsl") { names.push(e.name.clone()) } }
+    if names.is_empty() { fail zrowui_pack.pack_err(.Validation, "there is no .glsl file in $folder") }
+    names.sort()
+    let out: Vec<ShaderSource> = []
+    for file in names {
+        let name = file[0u64..(file.len() - 5u64)]
+        let path = std.path.join(folder, file)
+        if !is_shader_name(name) { fail zrowui_pack.pack_err(.Validation, "$path: a shader is named with small letters, digits, - and _, a letter first") }
+        for s in out { if const_name(s.name) == const_name(name) { fail zrowui_pack.pack_err(.Validation, "$path and ${s.path} have one name in Blood") } }
+        let text = zrowui_ai_harness.read_file_text(path) catch { _ => fail zrowui_pack.pack_err(.Io, "cannot read $path as text") }
+        out.push(ShaderSource { name: name.clone(), path: path, body: text.replace("\r\n", "\n") })
+    }
+    out
+}
+
+/// The namespace for `out`: that of another file beside it, else the name of the package.
+fn namespace_for(out: str) -> str needs { std.sys.Fs } fails { zrowui_pack.PackError } {
+    let dir = zrowui_pack.path_dirname(out)
+    let entries = std.sys.Fs.list(if dir.is_empty() { "." } else { dir }) ?? []
+    for e in entries {
+        if !e.name.ends_with(".blood") || e.name == "package.blood" || e.name == "workspace.blood" || e.name == zrowui_pack.path_basename(out) { continue }
+        let found = read_namespace(zrowui_ai_harness.read_file_text(std.path.join(dir, e.name)) ?? "")
+        if !found.is_empty() { return found }
+    }
+    let package = zrowui_ai_harness.read_file_text(std.path.join(dir, "package.blood")) ?? ""
+    let at = package.find("name: \"") ?? fail zrowui_pack.pack_err(.Validation, "there is no Blood package at $dir")
+    let end = package.find_from("\"", at + 7u64) ?? package.len()
+    package[(at + 7u64)..end].clone()
+}
+
+struct ShadersAsk { dir: str, out: str, tools: str, check: bool }
+
+fn shaders_ask(args: [str]) -> Option<ShadersAsk> {
+    let own = args.len() > 1u64 && !args[1].starts_with("-")
+    let dir = if own { args[1].clone() } else { "." }
+    let flags: Vec<str> = []
+    for i in (if own { 1u64 } else { 0u64 })..args.len() { flags.push(args[i].clone()) }
+    if validate_flags(flags.view_of(), ["--out", "--tools"], ["--check"]).is_err() { return .None }
+    .Some(ShadersAsk { out: flag_str(args, "--out", std.path.join(dir, "shaders.gen.blood")), dir: dir, tools: flag_str(args, "--tools", ""), check: flag_has(args, "--check") })
+}
+
+fn build_shaders(ask: ShadersAsk, sources: [ShaderSource], old: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { zrowui_pack.PackError } {
+    let .Some(tools) = find_tools(ask.tools) else { print_err("glslang or spirv-cross is not here.\n$TOOLS_HELP"); return 1u8 }
+    let namespace_name = namespace_for(ask.out)?
+    let work = zrowui_pack.create_private_temp_dir("zrowui-shaders")?
+    let built: Result<Vec<zrowui_render.BuiltShader>, zrowui_pack.PackError> = try {
+        let all: Vec<zrowui_render.BuiltShader> = []
+        for s in sources { all.push(compile_shader(tools, work, s, read_built(old, s))?) }
+        move all
+    }
+    std.sys.Fs.remove_tree(work) catch { _ => {} }
+    let shaders = built?
+    for i in 0u64..shaders.len() {
+        let s = shaders[i]
+        print_out("${sources[i].path}: SPIR-V ${s.spirv.len()}, Metal ${s.metallib_macos.len()} for macOS and ${s.metallib_ios.len()} for iOS, HLSL ${s.hlsl.len()} characters\n")
+        for (system, lib) in [("macOS", s.metallib_macos.clone()), ("iOS", s.metallib_ios.clone())] {
+            if lib.is_empty() { print_out("  no Metal compiler for $system here: Metal compiles the text when the shader is first drawn\n") }
+        }
+    }
+    let text = shaders_blood(namespace_name, shaders.view_of())
+    if text != old { put_text(ask.out, text)? }
+    print_out("${ask.out}\n")
+    let package = zrowui_ai_harness.read_file_text(std.path.join(ask.dir, "package.blood")) ?? ""
+    if !package.is_empty() && !package.contains("zrowui_render") { print_out("The package needs zrowui_render in its deps, from where zrowui_ui comes.\n") }
+    0u8
+}
+
+fn run_shaders(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let .Some(ask) = shaders_ask(args) else { print_err(SHADERS_USAGE); return 2u8 }
+    try {
+        let sources = shader_sources(ask.dir)?
+        let old = zrowui_ai_harness.read_file_text(ask.out) ?? ""
+        if !ask.check { return build_shaders(ask, sources.view_of(), old)? }
+        let stale = stale_shaders(old, sources.view_of())
+        for path in stale { print_err("${ask.out} is not what $path gives now") }
+        // A file with nothing stale can still hold a shader that is gone.
+        let all: Vec<zrowui_render.BuiltShader> = []
+        for s in sources { all.push(read_built(old, s)) }
+        if shaders_blood(read_namespace(old), all.view_of()) != old { print_err("Run `zrowui shaders ${ask.dir}` and commit the result."); return 1u8 }
+        0u8
+    } catch { e => { print_err("shaders: ${e.message}"); 1u8 } }
+}

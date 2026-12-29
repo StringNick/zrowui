@@ -7,6 +7,8 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
 int32_t zr_mtl_b_prepare(const uint8_t *msl, uint64_t msl_len, const uint8_t *lib, uint64_t lib_len, uint32_t lib_state, const uint8_t *cache_dir, uint64_t cache_dir_len, int32_t held, uint64_t *out_prep) { return ZR_MTL_NO_DEVICE; }
+int32_t zr_mtl_b_prepare_embedded(const uint8_t *cache_dir, uint64_t cache_dir_len, int32_t held, int32_t defer_archive, uint64_t *out_prep) { return ZR_MTL_NO_DEVICE; }
+void zr_mtl_b_prewarm_embedded(const uint8_t *cache_dir, uint64_t cache_dir_len, int32_t defer_archive) { }
 void zr_mtl_b_prep_unhold(uint64_t prep) { }
 int32_t zr_mtl_b_prep_wait(uint64_t prep, uint32_t timeout_ms) { return 0; }
 uint64_t zr_mtl_b_prep_device(uint64_t prep) { return 0; }
@@ -70,6 +72,7 @@ int32_t zr_mtl_b_render_readback_ptr(uint64_t surface, const void *instances, ui
 int32_t zr_mtl_b_render_readback(uint64_t surface, const void *instances, uint64_t count, const void *batches, uint64_t nbatches, const void *images, uint64_t nimages, float cr, float cg, float cb, float ca, int32_t straight, uint8_t *out, uint64_t out_len, uint64_t *out_encode_ns, uint64_t *out_gpu_ns, uint8_t *err_buf, uint64_t err_cap, uint64_t *out_err_len) { return ZR_MTL_NO_DEVICE; }
 uint64_t zr_mtl_b_default_cache_dir(uint8_t *out, uint64_t cap) { return 0; }
 int32_t zr_mtl_b_effect_reflect(uint64_t ctx, const uint8_t *msl, uint64_t msl_len, uint32_t *out_types, uint64_t out_types_len, uint32_t *out_indices, uint64_t out_indices_len, uint32_t *out_sizes, uint64_t out_sizes_len, uint32_t cap, uint32_t *out_count, uint64_t *out_lib_ns, uint64_t *out_pipe_ns, uint8_t *err_buf, uint64_t err_cap, uint64_t *out_err_len) { return ZR_MTL_NO_DEVICE; }
+int32_t zr_mtl_b_library_system(void) { return ZR_MTL_NO_DEVICE; }
 int32_t zr_mtl_b_effect_build_prebuilt(uint64_t ctx, const uint8_t *lib, uint64_t lib_len, uint32_t *out_types, uint64_t out_types_len, uint32_t *out_indices, uint64_t out_indices_len, uint32_t *out_sizes, uint64_t out_sizes_len, uint32_t cap, uint32_t *out_count, uint64_t *out_lib_ns, uint64_t *out_pipe_ns, uint64_t *out_pipeline, uint8_t *err_buf, uint64_t err_cap, uint64_t *out_err_len) { return ZR_MTL_NO_DEVICE; }
 void zr_mtl_b_effect_pipeline_release(uint64_t pipeline) { }
 void zr_mtl_b_effect_pipeline_retain(uint64_t pipeline) { }

@@ -140,6 +140,8 @@ int32_t zr_mtl_b_effect_reflect(uint64_t ctx, const uint8_t *msl, uint64_t msl_l
                                 uint32_t cap, uint32_t *out_count,
                                 uint64_t *out_lib_ns, uint64_t *out_pipe_ns,
                                 uint8_t *err_buf, uint64_t err_cap, uint64_t *out_err_len);
+// The system a .metallib has to be made for: 0 macOS, 1 iOS, 2 the simulator of iOS.
+int32_t zr_mtl_b_library_system(void);
 int32_t zr_mtl_b_effect_build_prebuilt(uint64_t ctx, const uint8_t *lib, uint64_t lib_len,
                                        uint32_t *out_types, uint64_t out_types_len,
                                        uint32_t *out_indices, uint64_t out_indices_len,

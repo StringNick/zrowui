@@ -1,6 +1,7 @@
 #include "metal_bridge.h"
 #include "metal_offscreen.h"
 
+#include <TargetConditionals.h>
 #include <os/lock.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -619,6 +620,16 @@ int32_t zr_mtl_b_effect_reflect(uint64_t ctx, const uint8_t *msl, uint64_t msl_l
     if (rc == ZR_MTL_OK) unpack_bindings(tmp, count, out_types, out_indices, out_sizes, eff_cap);
     copy_err_out(err, err_buf, err_cap, out_err_len);
     return (int32_t)rc;
+}
+
+int32_t zr_mtl_b_library_system(void) {
+#if TARGET_OS_SIMULATOR
+    return 2;
+#elif TARGET_OS_IOS
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 int32_t zr_mtl_b_effect_build_prebuilt(uint64_t ctx, const uint8_t *lib, uint64_t lib_len,
