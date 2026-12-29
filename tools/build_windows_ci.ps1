@@ -2,7 +2,7 @@
 .SYNOPSIS
     Native Windows x64 / arm64 build & verification script for zrowui.
 .DESCRIPTION
-    Run inside a Visual Studio Developer PowerShell (x64 or ARM64 Build Tools + Windows SDK + Clang 16+ + lld-link + Blood 0.0.25+).
+    Run inside a Visual Studio Developer PowerShell (x64 or ARM64 Build Tools + Windows SDK + Clang 16+ + lld-link + Blood 0.0.26+).
     Compiles zrowui.dll (C ABI 0x9dd9a725) and all demo/CLI binaries, and runs native tests.
 .EXAMPLE
     .\tools\build_windows_ci.ps1 -Arch x64

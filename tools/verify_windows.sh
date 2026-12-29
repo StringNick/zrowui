@@ -1,6 +1,6 @@
 #!/bin/sh
 # Deterministic Windows x86_64 and arm64 cross-verification lever for zrowui.
-# Proves on a macOS/Linux host (with Zig 0.17+ and Blood 0.0.25+):
+# Proves on a macOS/Linux host (with Zig 0.17+ and Blood 0.0.26+):
 #   1. Every Windows C shim across all 10 FFI packages compiles cleanly (-Wall -Wextra)
 #      and links together into a single PE32+ DLL for BOTH x86_64 and aarch64 with
 #      zero duplicate symbols and zero unresolved Win32/D3D12/DXGI/DWrite/WASAPI/UIA/HarfBuzz symbols.

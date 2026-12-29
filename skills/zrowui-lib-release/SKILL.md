@@ -87,7 +87,7 @@ zrowui Upgrade Guide: v0.2.0
 ============================
 Version: v0.2.0
 From: v0.1.0
-Blood Toolchain: 0.0.25
+Blood Toolchain: 0.0.26
 ABI Hashes: ABI_HASH = 0x9dd9a725 (unchanged), EXT_ABI_HASH = 0x0f18d535 (unchanged)
 
 Breaking Changes:
@@ -122,7 +122,7 @@ Verify:
 
 | Trap | Rule |
 | --- | --- |
-| Missing `--name` in `blood pkg add` | Blood `0.0.25` requires `--name zrowui_ui` when adding a subfolder with `--path pkg/zrowui_ui` if the alias is not inferred; always pass `--name zrowui_ui` explicitly. |
+| Missing `--name` in `blood pkg add` | Blood `0.0.26` requires `--name zrowui_ui` when adding a subfolder with `--path pkg/zrowui_ui` if the alias is not inferred; always pass `--name zrowui_ui` explicitly. |
 | Missing `--caps` in `blood pkg add` | Without it the command ends with `exceeds own caps ceiling`. With it the command stops once and prints the `Grant` lines: put them in and run it again. |
 | Transitive `Grant` rules | `Grant` belongs in the consumer's `workspace.blood` (or `package.blood` without a workspace). Fetched packages' `grants` are ignored, and a direct `Dep` may not also have a `Grant`. Run `blood pkg lock` after edits. |
 | Symlinks inside `pkg/` | Blood refuses to load any package containing a symlink (even relative). Never put `CLAUDE.md` symlinks inside `pkg/*`; place them in `pkg/` or repo root. |

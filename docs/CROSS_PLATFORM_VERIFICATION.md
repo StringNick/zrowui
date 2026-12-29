@@ -74,7 +74,7 @@ tools/verify_windows.sh
 ```
 
 ```powershell
-# Native Windows 10/11 x64 or arm64 (VS Developer PowerShell + Clang 16+ + lld-link + Blood 0.0.25+):
+# Native Windows 10/11 x64 or arm64 (VS Developer PowerShell + Clang 16+ + lld-link + Blood 0.0.26+):
 .\tools\build_windows_ci.ps1 -Arch x64
 .\tools\build_windows_ci.ps1 -Arch arm64
 ```
