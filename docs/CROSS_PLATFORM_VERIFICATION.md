@@ -119,6 +119,8 @@ Run in December 2026 on Pop!_OS 26.04 with a GeForce RTX 3070 Ti and driver 595.
   and removed. During 30 seconds of resizing the memory grew by 6 MB and the number of open files stayed the same.
 - **Weston 14.0.2**, inside sway: the title bar that the app draws itself, with move, resize, maximize, restore, minimize and close.
 - **COSMIC**: windows open, rest without using the processor and close. Input and frame rate were not checked there.
+- **Windows of `desktop_*`** on sway: `python3 tools/linux/desktop_check.py` calls the C half without Blood (58 checks, 30 of them without a
+  compositor), and `app/counter_demo` opens with `run_native`.
 - Glass over a moving built-in shader, on the card and with Vulkan in software (llvmpipe, Mesa 26.2.3).
 - A shader of an application, `app/guide_examples/lens_app`, in a window under sway on the card and on llvmpipe. A test picture with its words, the
   time, the ground and two pictures differs from the one on a Mac by 1 of 255 at most, on both.

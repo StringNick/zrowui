@@ -7,22 +7,19 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-enum { TOP, LEFT, RIGHT, BOTTOM, PIECES, RADIUS = 10, BUTTON_STEP = 32, BUTTON_EDGE = 22, BUTTON_R = 11 };
+enum { TOP, LEFT, RIGHT, BOTTOM };
+enum { RADIUS = 10, BUTTON_STEP = 32, BUTTON_EDGE = 22, BUTTON_R = 11 };
 enum { EDGE_TOP = 1, EDGE_BOTTOM = 2, EDGE_LEFT = 4, EDGE_RIGHT = 8 };
 
-typedef struct piece { void *surface, *sub, *viewport; int32_t x, y, w, h; bool shown; } piece;
-static piece g_pieces[PIECES];
-static uint32_t g_hover;
-
-static bool has_bar(void) { return zlx.own_frame && zlx.subcompositor && !zlx.fullscreen; }
-static bool has_edges(void) { return has_bar() && !zlx.maximized && !zlx.tiled; }
-uint32_t zlx_frame_bar(void) { return has_bar() ? ZLX_BAR : 0u; }
+static bool has_bar(const zlx_win *o) { return o->own_frame && zlx.subcompositor && !o->fullscreen; }
+static bool has_edges(const zlx_win *o) { return has_bar(o) && !o->maximized && !o->tiled; }
+uint32_t zlx_frame_bar(const zlx_win *o) { return has_bar(o) ? ZLX_BAR : 0u; }
 
 static float clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
 
 // How far a point is outside of the window, whose upper corners are round.
-static float outside(float x, float y) {
-    float w = (float)zlx.w, top = -(float)ZLX_BAR, bottom = (float)zlx.h, r = has_edges() ? (float)RADIUS : 0.0f;
+static float outside(const zlx_win *o, float x, float y) {
+    float w = (float)o->w, top = -(float)ZLX_BAR, bottom = (float)o->h, r = has_edges(o) ? (float)RADIUS : 0.0f;
     float cx = w * 0.5f, dx = fabsf(x - cx) - w * 0.5f;
     float dy = y < (top + bottom) * 0.5f ? top - y : y - bottom;
     if (y >= (top + bottom) * 0.5f) r = 0.0f;
@@ -43,32 +40,32 @@ static float to_box(float x, float y, float r) {
     return fabsf(d);
 }
 
-static float button_x(uint32_t hit) { return (float)zlx.w - BUTTON_EDGE - (float)((ZLX_HIT_CLOSE - hit) * BUTTON_STEP); }
+static float button_x(const zlx_win *o, uint32_t hit) { return (float)o->w - BUTTON_EDGE - (float)((ZLX_HIT_CLOSE - hit) * BUTTON_STEP); }
 
 // How much of the ink of the buttons is at a point of the bar.
-static float ink(float x, float y, float px) {
+static float ink(const zlx_win *o, float x, float y, float px) {
     float most = 0.0f, cy = -(float)ZLX_BAR * 0.5f;
     for (uint32_t hit = ZLX_HIT_MIN; hit <= ZLX_HIT_CLOSE; hit++) {
-        float bx = x - button_x(hit), by = y - cy;
+        float bx = x - button_x(o, hit), by = y - cy;
         if (fabsf(bx) > BUTTON_R + 1.0f) continue;
         float d = hit == ZLX_HIT_MIN ? to_line(bx, by, -4.0f, 0.0f, 4.0f, 0.0f)
-                : hit == ZLX_HIT_MAX ? to_box(bx, by, zlx.maximized ? 3.0f : 4.0f)
+                : hit == ZLX_HIT_MAX ? to_box(bx, by, o->maximized ? 3.0f : 4.0f)
                 : fminf(to_line(bx, by, -4.0f, -4.0f, 4.0f, 4.0f), to_line(bx, by, -4.0f, 4.0f, 4.0f, -4.0f));
-        float a = clamp01((0.6f - d) * px + 0.5f) * (zlx.active ? 0.85f : 0.45f);
-        if (g_hover == hit) a = fmaxf(a, 0.13f * clamp01((BUTTON_R - hypotf(bx, by)) * px + 0.5f));
+        float a = clamp01((0.6f - d) * px + 0.5f) * (o->active ? 0.85f : 0.45f);
+        if (o->hover == hit) a = fmaxf(a, 0.13f * clamp01((BUTTON_R - hypotf(bx, by)) * px + 0.5f));
         most = fmaxf(most, a);
     }
     return most;
 }
 
-static uint32_t colour_at(float x, float y, float px, const float *bg, float light) {
-    float d = outside(x, y), cover = has_edges() ? clamp01(0.5f - d * px) : 1.0f, shade = 0.0f;
+static uint32_t colour_at(const zlx_win *o, float x, float y, float px, const float *bg, float light) {
+    float d = outside(o, x, y), cover = has_edges(o) ? clamp01(0.5f - d * px) : 1.0f, shade = 0.0f;
     if (cover < 1.0f && d < (float)ZLX_MARGIN) {
         float far = 1.0f - fmaxf(d, 0.0f) / (float)ZLX_MARGIN;
-        shade = far * far * (zlx.active ? 0.30f : 0.18f);
+        shade = far * far * (o->active ? 0.30f : 0.18f);
         if (d < 1.0f) shade = fmaxf(shade, 0.30f);  // a line, so that a dark window has an edge on a dark ground
     }
-    float a = cover + shade * (1.0f - cover), k = cover > 0.0f && y < 0.0f ? ink(x, y, px) : 0.0f;
+    float a = cover + shade * (1.0f - cover), k = cover > 0.0f && y < 0.0f ? ink(o, x, y, px) : 0.0f;
     uint32_t out = (uint32_t)(a * 255.0f + 0.5f) << 24;
     for (int c = 0; c < 3; c++) out |= (uint32_t)((bg[c] * (1.0f - k) + light * k) * cover * 255.0f + 0.5f) << (16 - 8 * c);
     return out;
@@ -80,18 +77,18 @@ static int on_buffer(const void *kind, void *target, uint32_t op, const struct w
     return 0;
 }
 
-static void draw(piece *p) {
-    float px = zlx.viewporter ? zlx.scale : ceilf(zlx.scale);
+static void draw(const zlx_win *o, zlx_piece *p) {
+    float px = zlx.viewporter ? o->scale : ceilf(o->scale);
     int32_t w = (int32_t)ceilf((float)p->w * px), h = (int32_t)ceilf((float)p->h * px);
     size_t size = (size_t)w * (size_t)h * 4u;
     void *map = NULL;
     int fd = zlx_memory(size, &map);
     if (fd < 0) return;
-    float bg[3] = { (float)(zlx.bg & 255u) / 255.0f, (float)(zlx.bg >> 8 & 255u) / 255.0f, (float)(zlx.bg >> 16 & 255u) / 255.0f };
+    float bg[3] = { (float)(o->bg & 255u) / 255.0f, (float)(o->bg >> 8 & 255u) / 255.0f, (float)(o->bg >> 16 & 255u) / 255.0f };
     float light = bg[0] * 0.30f + bg[1] * 0.59f + bg[2] * 0.11f > 0.5f ? 0.0f : 1.0f;
     uint32_t *out = map;
     for (int32_t y = 0; y < h; y++)
-        for (int32_t x = 0; x < w; x++) *out++ = colour_at((float)p->x + ((float)x + 0.5f) / px, (float)p->y + ((float)y + 0.5f) / px, px, bg, light);
+        for (int32_t x = 0; x < w; x++) *out++ = colour_at(o, (float)p->x + ((float)x + 0.5f) / px, (float)p->y + ((float)y + 0.5f) / px, px, bg, light);
     munmap(map, size);
     void *pool = NEW(zlx.shm, wl_shm_create_pool, wl_shm_pool, NULL, fd, (int32_t)size);
     void *buffer = NEW(pool, wl_shm_pool_create_buffer, wl_buffer, NULL, 0, w, h, w * 4, 0u /* ARGB8888 */);
@@ -111,7 +108,7 @@ static int on_nothing(const void *kind, void *target, uint32_t op, const struct 
     return 0;
 }
 
-static void place(piece *p, int32_t x, int32_t y, int32_t w, int32_t h) {
+static void place(zlx_win *o, zlx_piece *p, int32_t x, int32_t y, int32_t w, int32_t h) {
     if (w <= 0 || h <= 0) {
         if (!p->shown) return;
         REQ(p->surface, wl_surface_attach, NULL, 0, 0);
@@ -122,47 +119,47 @@ static void place(piece *p, int32_t x, int32_t y, int32_t w, int32_t h) {
     if (!p->surface) {
         p->surface = NEW(zlx.compositor, wl_compositor_create_surface, wl_surface, NULL);
         zlx_listen(p->surface, on_nothing);
-        p->sub = NEW(zlx.subcompositor, wl_subcompositor_get_subsurface, wl_subsurface, NULL, p->surface, zlx.surface);
+        p->sub = NEW(zlx.subcompositor, wl_subcompositor_get_subsurface, wl_subsurface, NULL, p->surface, o->surface);
         if (zlx.viewporter) p->viewport = NEW(zlx.viewporter, wp_viewporter_get_viewport, wp_viewport, NULL, p->surface);
     }
-    *p = (piece){ p->surface, p->sub, p->viewport, x, y, w, h, p->shown };
+    *p = (zlx_piece){ p->surface, p->sub, p->viewport, x, y, w, h, p->shown };
     REQ(p->sub, wl_subsurface_set_position, x, y);
-    draw(p);
+    draw(o, p);
 }
 
-void zlx_frame_put(void) {
-    int32_t m = has_edges() ? ZLX_MARGIN : 0, w = (int32_t)zlx.w, h = (int32_t)zlx.h;
-    if (!has_bar()) { m = 0; place(&g_pieces[TOP], 0, 0, 0, 0); }
-    else place(&g_pieces[TOP], -m, -ZLX_BAR - m, w + 2 * m, ZLX_BAR + m);
-    place(&g_pieces[LEFT], -m, 0, m, h);
-    place(&g_pieces[RIGHT], w, 0, m, h);
-    place(&g_pieces[BOTTOM], -m, h, w + 2 * m, m);
+void zlx_frame_put(zlx_win *o) {
+    int32_t m = has_edges(o) ? ZLX_MARGIN : 0, w = (int32_t)o->w, h = (int32_t)o->h;
+    if (!has_bar(o)) { m = 0; place(o, &o->pieces[TOP], 0, 0, 0, 0); }
+    else place(o, &o->pieces[TOP], -m, -ZLX_BAR - m, w + 2 * m, ZLX_BAR + m);
+    place(o, &o->pieces[LEFT], -m, 0, m, h);
+    place(o, &o->pieces[RIGHT], w, 0, m, h);
+    place(o, &o->pieces[BOTTOM], -m, h, w + 2 * m, m);
 }
 
 // The bar alone. The next commit of the window shows it.
-static void redraw(void) { if (g_pieces[TOP].shown) draw(&g_pieces[TOP]); }
+static void redraw(zlx_win *o) { if (o->pieces[TOP].shown) draw(o, &o->pieces[TOP]); }
 
-void zlx_frame_colour(uint32_t bg) {
-    if (bg == zlx.bg) return;
-    zlx.bg = bg;
-    redraw();
+void zlx_frame_colour(zlx_win *o, uint32_t bg) {
+    if (bg == o->bg) return;
+    o->bg = bg;
+    redraw(o);
 }
 
-void zlx_frame_hover(uint32_t hit) {
+void zlx_frame_hover(zlx_win *o, uint32_t hit) {
     if (hit < ZLX_HIT_MIN || hit > ZLX_HIT_CLOSE) hit = ZLX_HIT_NONE;
-    if (hit == g_hover) return;
-    g_hover = hit;
-    redraw();
-    if (zlx.mapped) REQ(zlx.surface, wl_surface_commit);
+    if (hit == o->hover) return;
+    o->hover = hit;
+    redraw(o);
+    if (o->mapped) REQ(o->surface, wl_surface_commit);
 }
 
-uint32_t zlx_frame_hit(void *surface, float x, float y) {
-    for (int i = 0; i < PIECES; i++) {
-        const piece *p = &g_pieces[i];
+uint32_t zlx_frame_hit(const zlx_win *o, void *surface, float x, float y) {
+    for (int i = 0; i < ZLX_PIECES; i++) {
+        const zlx_piece *p = &o->pieces[i];
         if (!surface || p->surface != surface) continue;
         enum { CORNER = 14 };
-        float wx = (float)p->x + x, wy = (float)p->y + y, w = (float)zlx.w, h = (float)zlx.h;
-        if (has_edges()) {
+        float wx = (float)p->x + x, wy = (float)p->y + y, w = (float)o->w, h = (float)o->h;
+        if (has_edges(o)) {
             uint32_t edge = 0;
             if (wy < -(float)ZLX_BAR + 3.0f) edge |= EDGE_TOP;
             else if (wy >= h) edge |= EDGE_BOTTOM;
@@ -172,19 +169,19 @@ uint32_t zlx_frame_hit(void *surface, float x, float y) {
             if ((edge & (EDGE_LEFT | EDGE_RIGHT)) && wy > h - CORNER) edge |= EDGE_BOTTOM;
             if (edge) return edge;
         }
-        for (uint32_t hit = ZLX_HIT_MIN; hit <= ZLX_HIT_CLOSE; hit++) if (fabsf(wx - button_x(hit)) <= BUTTON_STEP * 0.5f) return hit;
+        for (uint32_t hit = ZLX_HIT_MIN; hit <= ZLX_HIT_CLOSE; hit++) if (fabsf(wx - button_x(o, hit)) <= BUTTON_STEP * 0.5f) return hit;
         return ZLX_HIT_MOVE;
     }
     return ZLX_HIT_NONE;
 }
 
-void zlx_frame_close(void) {
-    for (int i = 0; i < PIECES; i++) {
-        zlx_drop(&g_pieces[i].viewport, wp_viewport_destroy);
-        zlx_drop(&g_pieces[i].sub, wl_subsurface_destroy);
-        zlx_drop(&g_pieces[i].surface, wl_surface_destroy);
-        g_pieces[i] = (piece){ 0 };
+void zlx_frame_close(zlx_win *o) {
+    for (int i = 0; i < ZLX_PIECES; i++) {
+        zlx_drop(&o->pieces[i].viewport, wp_viewport_destroy);
+        zlx_drop(&o->pieces[i].sub, wl_subsurface_destroy);
+        zlx_drop(&o->pieces[i].surface, wl_surface_destroy);
+        o->pieces[i] = (zlx_piece){ 0 };
     }
-    g_hover = 0;
+    o->hover = 0;
 }
 #endif

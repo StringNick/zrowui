@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Provided by pkg/platform_macos/c/loop.m or pkg/platform_windows/c/win_loop.c
+// Provided by pkg/platform_macos/c/loop.m, pkg/platform_windows/c/win_loop.c or linux_windows.c
 // (no-op returning -1 when no loop is running).
 #if defined(__APPLE__)
 extern int zl_wake(void);
@@ -13,6 +13,9 @@ static inline int zui_platform_wake(void) { return zl_wake(); }
 #elif defined(_WIN32)
 extern int32_t zwb_loop_wake(void);
 static inline int zui_platform_wake(void) { return (int)zwb_loop_wake(); }
+#elif defined(__linux__) && !defined(__ANDROID__)
+extern int32_t zui_lx_wake(void);
+static inline int zui_platform_wake(void) { return (int)zui_lx_wake(); }
 #else
 static inline int zui_platform_wake(void) { return 0; }
 #endif

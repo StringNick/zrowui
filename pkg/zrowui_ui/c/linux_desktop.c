@@ -42,7 +42,13 @@ typedef struct bus_iter { void *a[2]; uint32_t b; int c[8]; void *d[4]; } bus_it
     X(uint32_t, dbus_message_iter_next, (bus_iter *i)) \
     X(int, dbus_message_iter_get_arg_type, (bus_iter *i)) \
     X(void, dbus_message_iter_recurse, (bus_iter *i, bus_iter *sub)) \
-    X(void, dbus_message_iter_get_basic, (bus_iter *i, void *value))
+    X(void, dbus_message_iter_get_basic, (bus_iter *i, void *value)) \
+    X(void, dbus_message_iter_init_append, (void *m, bus_iter *i)) \
+    X(uint32_t, dbus_message_iter_append_basic, (bus_iter *i, int type, const void *value)) \
+    X(uint32_t, dbus_message_iter_open_container, (bus_iter *i, int type, const char *contained, bus_iter *sub)) \
+    X(uint32_t, dbus_message_iter_close_container, (bus_iter *i, bus_iter *sub)) \
+    X(void, dbus_connection_close, (void *c)) \
+    X(void, dbus_connection_unref, (void *c))
 static struct { BUS(ZLX_FIELD) } bus;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -99,15 +105,30 @@ static void answered(void) {
     zlx_wake();
 }
 
-static void *watch_settings(void *arg) {
-    (void)arg;
+static bool g_bus_there;
+
+static void load_bus(void) {
 #define ROW(ret, name, args) { #name, (void **)&bus.name },
     static const zlx_symbol rows[] = { BUS(ROW) };
 #undef ROW
-    void *c = NULL;
-    if (zlx_load("libdbus-1.so.3", rows, sizeof rows / sizeof rows[0]) && bus.dbus_threads_init_default()) c = bus.dbus_bus_get_private(0, NULL);
+    g_bus_there = zlx_load("libdbus-1.so.3", rows, sizeof rows / sizeof rows[0]) && bus.dbus_threads_init_default();
+}
+
+// A connection of its own to the bus of the session, NULL when there is none.
+static void *bus_connect(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, load_bus);
+    void *c = g_bus_there ? bus.dbus_bus_get_private(0, NULL) : NULL;
+    if (c) bus.dbus_connection_set_exit_on_disconnect(c, 0);
+    return c;
+}
+
+static void bus_leave(void *c) { bus.dbus_connection_close(c); bus.dbus_connection_unref(c); }
+
+static void *watch_settings(void *arg) {
+    (void)arg;
+    void *c = bus_connect();
     if (!c) { answered(); return NULL; }
-    bus.dbus_connection_set_exit_on_disconnect(c, 0);
     bus.dbus_bus_add_match(c, "type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged'", NULL);
     read_all(c);
     answered();
@@ -161,14 +182,22 @@ zlx_look zlx_desktop_look(void) {
 
 // ---- What an app asks for ----
 
+static void folder(char *out, size_t cap, const char *variable, const char *in_home) {
+    const char *set = getenv(variable), *home = getenv("HOME");
+    if (set && *set == '/') snprintf(out, cap, "%s", set);
+    else snprintf(out, cap, "%s/%s", home && *home ? home : "/tmp", in_home);
+    for (char *p = out + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(out, 0700); *p = '/'; }
+    mkdir(out, 0700);
+}
+
 // `xdg-open` of the desktop. It ends by itself, and a thread waits for it so that no zombie stays.
 static void *reap(void *pid) { waitpid((pid_t)(intptr_t)pid, NULL, 0); return NULL; }
 
-static bool open_url(char *url) {
-    if (!*url || *url == '-') return false;
-    char *argv[] = { "xdg-open", url, NULL };
+static bool open_with(char *program, char *what) {
+    if (!*what || *what == '-') return false;
+    char *argv[] = { program, what, NULL };
     pid_t pid;
-    if (posix_spawnp(&pid, "xdg-open", NULL, NULL, argv, environ)) return false;
+    if (posix_spawnp(&pid, program, NULL, NULL, argv, environ)) return false;
     pthread_t t;
     if (!pthread_create(&t, NULL, reap, (void *)(intptr_t)pid)) pthread_detach(t);
     return true;
@@ -181,7 +210,7 @@ int32_t zlx_desktop_ask(uint64_t id, const char *json, size_t len) {
     else if (ask.op && ask.text && !strcmp(ask.op, "Copy")) { rc = zlx_input_copy(ask.text, ask.text_len); if (rc == ZH_OK) zh_push_answer(id, ZH_ANSWER_OK, NULL, 0); }
     else if (ask.op && ask.text && !strcmp(ask.op, "OpenUrl")) {
         static const char why[] = "xdg-open is not installed, or this is no address";
-        bool ok = open_url(ask.text);
+        bool ok = open_with("xdg-open", ask.text);
         zh_push_answer(id, ok ? ZH_ANSWER_OK : ZH_ANSWER_FAILED, ok ? NULL : why, ok ? 0 : sizeof why - 1u);
         rc = ZH_OK;
     }
@@ -189,15 +218,221 @@ int32_t zlx_desktop_ask(uint64_t id, const char *json, size_t len) {
     return rc;
 }
 
-// ---- Folders and facts ----
+// `rc` of these, as `zos_map_status` of Blood reads them.
+enum { OS_OK = 0, OS_INVALID = 1, OS_NO_MEMORY = 3, OS_UNAVAILABLE = 5, OS_NOT_FOUND = 7, OS_DENIED = 9, OS_FAILED = 10 };
 
-static void folder(char *out, size_t cap, const char *variable, const char *in_home) {
-    const char *set = getenv(variable), *home = getenv("HOME");
-    if (set && *set == '/') snprintf(out, cap, "%s", set);
-    else snprintf(out, cap, "%s/%s", home && *home ? home : "/tmp", in_home);
-    for (char *p = out + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(out, 0700); *p = '/'; }
-    mkdir(out, 0700);
+// Opens a file or an address, with the program `with` or the one the desktop has for it.
+int32_t zui_lx_open(const char *what, size_t len, const char *with, size_t with_len) {
+    char *w = strndup(what, len), *p = strndup(with, with_len);
+    bool ok = w && p && open_with(*p ? p : "xdg-open", w);
+    free(w);
+    free(p);
+    return ok ? OS_OK : OS_UNAVAILABLE;
 }
+
+// The address `file://` of a path.
+static char *file_url(const char *path, size_t len) {
+    static const char HEX[] = "0123456789ABCDEF";
+    char *url = malloc(len * 3u + 8u), *to = url;
+    if (!url) return NULL;
+    memcpy(to, "file://", 7);
+    to += 7;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)path[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || strchr("/-_.~", c)) *to++ = (char)c;
+        else { *to++ = '%'; *to++ = HEX[c >> 4]; *to++ = HEX[c & 15]; }
+    }
+    *to = 0;
+    return url;
+}
+
+// Sends `m` and waits for the answer: false when nobody is there to answer.
+static bool bus_ask(void *c, void *m, int ms) {
+    void *reply = bus.dbus_connection_send_with_reply_and_block(c, m, ms, NULL);
+    bus.dbus_message_unref(m);
+    if (reply) bus.dbus_message_unref(reply);
+    return reply != NULL;
+}
+
+// Shows a file selected in the file manager; where none answers, its folder is opened.
+int32_t zui_lx_reveal(const char *path, size_t len) {
+    char *file = strndup(path, len), *url = file ? file_url(file, len) : NULL;
+    int32_t rc = OS_NO_MEMORY;
+    if (url && access(file, F_OK)) rc = OS_NOT_FOUND;
+    else if (url) {
+        void *c = bus_connect();
+        void *m = c ? bus.dbus_message_new_method_call("org.freedesktop.FileManager1", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1", "ShowItems") : NULL;
+        bool shown = false;
+        if (m) {
+            const char *none = "", *one = url;
+            bus_iter at, in;
+            bus.dbus_message_iter_init_append(m, &at);
+            bus.dbus_message_iter_open_container(&at, 'a', "s", &in);
+            bus.dbus_message_iter_append_basic(&in, 's', &one);
+            bus.dbus_message_iter_close_container(&at, &in);
+            bus.dbus_message_iter_append_basic(&at, 's', &none);
+            shown = bus_ask(c, m, 1500);
+        }
+        if (c) bus_leave(c);
+        char *slash = strrchr(file, '/');
+        if (!shown && slash) { slash[slash == file] = 0; shown = open_with("xdg-open", file); }
+        rc = shown ? OS_OK : OS_UNAVAILABLE;
+    }
+    free(url);
+    free(file);
+    return rc;
+}
+
+static void *notifier(const char *method) {
+    return bus.dbus_message_new_method_call("org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", method);
+}
+
+int32_t zui_lx_notifies(void) {
+    void *c = bus_connect();
+    void *m = c ? notifier("GetServerInformation") : NULL;
+    bool there = m && bus_ask(c, m, 500);
+    if (c) bus_leave(c);
+    return there;
+}
+
+// A desktop on Linux asks nobody for a permission: whether there is a service that shows notifications is the whole answer. It comes as an event
+// of the next turn, as where a person is asked. Of several questions before that turn the last one is answered.
+static struct { bool waits; uint32_t token, answer; } g_asked;  // of the main thread
+
+int32_t zui_lx_notify_ask(uint32_t token) {
+    enum { DENIED = 1, GRANTED = 2 };
+    g_asked.token = token;
+    g_asked.answer = zui_lx_notifies() ? GRANTED : DENIED;
+    g_asked.waits = true;
+    zlx_wake();
+    return 0;
+}
+
+int32_t zui_lx_notify_answer(uint32_t *token, uint32_t *answer) {
+    if (!g_asked.waits) return 0;
+    g_asked.waits = false;
+    *token = g_asked.token;
+    *answer = g_asked.answer;
+    return 1;
+}
+
+int32_t zui_lx_notify(const char *title, size_t title_len, const char *body, size_t body_len) {
+    void *c = bus_connect();
+    void *m = c ? notifier("Notify") : NULL;
+    bool said = false;
+    char *t = strndup(title, title_len), *b = strndup(body, body_len);
+    if (m && t && b) {
+        const char *name = program_invocation_short_name, *icon = "", *words = t, *more = b;
+        uint32_t replaces = 0;
+        int32_t stays = -1;  // as long as the desktop thinks right
+        bus_iter at, in;
+        bus.dbus_message_iter_init_append(m, &at);
+        bus.dbus_message_iter_append_basic(&at, 's', &name);
+        bus.dbus_message_iter_append_basic(&at, 'u', &replaces);
+        bus.dbus_message_iter_append_basic(&at, 's', &icon);
+        bus.dbus_message_iter_append_basic(&at, 's', &words);
+        bus.dbus_message_iter_append_basic(&at, 's', &more);
+        bus.dbus_message_iter_open_container(&at, 'a', "s", &in);
+        bus.dbus_message_iter_close_container(&at, &in);
+        bus.dbus_message_iter_open_container(&at, 'a', "{sv}", &in);
+        bus.dbus_message_iter_close_container(&at, &in);
+        bus.dbus_message_iter_append_basic(&at, 'i', &stays);
+        said = bus_ask(c, m, 1000);
+    } else if (m) bus.dbus_message_unref(m);
+    free(t);
+    free(b);
+    if (c) bus_leave(c);
+    return said ? 0 : -2;
+}
+
+uint32_t zui_lx_look(void) {
+    zlx_desktop_start();
+    zlx_look l = zlx_desktop_look();
+    return (l.dark ? 1u : 0u) | (l.contrast ? 2u : 0u) | (l.still ? 4u : 0u);
+}
+
+// ---- Trash (the specification of freedesktop.org) ----
+
+// The bin a file of this volume belongs to: of the home folder, or `.Trash-UID` at the top of another volume.
+static bool find_bin(const char *file, char *bin, size_t cap, const char **listed) {
+    struct stat of_file, of_bin;
+    char parent[4096];
+    snprintf(parent, sizeof parent, "%s", file);
+    char *slash = strrchr(parent, '/');
+    slash[slash == parent] = 0;
+    if (lstat(file, &of_file)) return false;
+    char data[4096];
+    folder(data, sizeof data, "XDG_DATA_HOME", ".local/share");
+    snprintf(bin, cap, "%s/Trash", data);
+    mkdir(bin, 0700);
+    *listed = file;
+    if (!stat(bin, &of_bin) && of_bin.st_dev == of_file.st_dev) return true;
+    // The top is the last folder upward that is still on the volume.
+    char top[4096];
+    snprintf(top, sizeof top, "%s", parent);
+    while (top[1]) {
+        char up[4096];
+        struct stat s;
+        snprintf(up, sizeof up, "%s", top);
+        char *cut = strrchr(up, '/');
+        cut[cut == up] = 0;
+        if (stat(up, &s) || s.st_dev != of_file.st_dev) break;
+        memcpy(top, up, strlen(up) + 1u);
+    }
+    if ((size_t)snprintf(bin, cap, "%s/.Trash-%u", top[1] ? top : "", (unsigned)getuid()) >= cap) return false;
+    mkdir(bin, 0700);
+    // In the bin of a volume a place is told from the top of the volume.
+    *listed = file + (top[1] ? strlen(top) + 1u : 1u);
+    return !lstat(bin, &of_bin) && S_ISDIR(of_bin.st_mode) && of_bin.st_uid == getuid() && of_bin.st_dev == of_file.st_dev;
+}
+
+int32_t zui_lx_trash(const char *path, size_t len, char *out, size_t cap, uint64_t *out_len) {
+    *out_len = 0;
+    char file[4096], bin[4400], to[5000], note[5000];
+    if (len < 2u || len >= sizeof file || *path != '/') return OS_INVALID;
+    memcpy(file, path, len);
+    file[len] = 0;
+    while (len > 1u && file[len - 1u] == '/') file[--len] = 0;
+    struct stat s;
+    if (lstat(file, &s)) return errno == ENOENT || errno == ENOTDIR ? OS_NOT_FOUND : OS_DENIED;
+    const char *listed;
+    if (!find_bin(file, bin, sizeof bin, &listed)) return OS_UNAVAILABLE;
+    snprintf(to, sizeof to, "%s/files", bin);
+    mkdir(to, 0700);
+    snprintf(to, sizeof to, "%s/info", bin);
+    mkdir(to, 0700);
+    const char *name = strrchr(file, '/') + 1;
+    char *place = file_url(listed, strlen(listed));
+    if (!place) return OS_NO_MEMORY;
+    int32_t rc = OS_FAILED;
+    for (int n = 1; n < 10000; n++) {
+        char number[16] = "";
+        if (n > 1) snprintf(number, sizeof number, ".%d", n);
+        // Who makes the note has the name.
+        snprintf(note, sizeof note, "%s/info/%.200s%s.trashinfo", bin, name, number);
+        snprintf(to, sizeof to, "%s/files/%.200s%s", bin, name, number);
+        FILE *f = fopen(note, "wx");
+        if (!f && errno == EEXIST) continue;
+        if (!f) { rc = OS_DENIED; break; }
+        time_t now = time(NULL);
+        struct tm local;
+        char when[32];
+        strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%S", localtime_r(&now, &local));
+        fprintf(f, "[Trash Info]\nPath=%s\nDeletionDate=%s\n", place + 7, when);
+        bool written = !fclose(f);
+        if (written && !access(to, F_OK)) { unlink(note); continue; }  // a file without a note has it
+        if (written && !rename(file, to)) { rc = OS_OK; break; }
+        rc = errno == EACCES || errno == EPERM ? OS_DENIED : OS_FAILED;
+        unlink(note);
+        break;
+    }
+    free(place);
+    size_t n = strlen(to);
+    if (rc == OS_OK && n <= cap) { memcpy(out, to, n); *out_len = n; }
+    return rc;
+}
+
+// ---- Folders and facts ----
 
 static void arguments(char *out, size_t cap) {
     FILE *f = fopen("/proc/self/cmdline", "r");

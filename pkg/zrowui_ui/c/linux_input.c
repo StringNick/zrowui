@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <locale.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -19,7 +20,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-// `zw_input`, `zw_wheel` and the first slots of `zw_host` (pkg/platform_macos/c/window_abi.h): what ui_host_shim.c takes.
+// `zw_input` and `zw_wheel` (pkg/platform_macos/c/window_abi.h): what ui_host_shim.c takes.
 typedef struct in_event {
     uint32_t kind, button;
     float x, y;
@@ -31,21 +32,9 @@ typedef struct in_event {
 typedef struct in_wheel { float x, y, dx, dy; uint32_t modifiers, flags; uint64_t timestamp_ns; uint32_t phase, momentum_phase; } in_wheel;
 _Static_assert(sizeof(in_event) == 88 && sizeof(in_wheel) == 40, "the layouts of window_abi.h");
 typedef struct key_platform { void *user; int (*menu)(void *, const in_event *); int (*ime)(void *, const in_event *); } key_platform;
-typedef struct calls {
-    void *user, *on_frame, *on_resize, *on_close, *on_visibility;
-    void (*on_input)(void *user, const in_event *e);
-    void (*on_wheel)(void *user, const in_wheel *e);
-    void *slots_7_14[8];
-    int (*text_insert)(void *user, const char *utf8, uint32_t bytes, uint32_t rloc, uint32_t rlen);
-    int (*text_mark)(void *user, const char *utf8, uint32_t bytes, uint32_t sloc, uint32_t slen, uint32_t rloc, uint32_t rlen);
-    void (*text_unmark)(void *user);
-    void *slots_18_26[9];
-    uint32_t (*key_route)(void *user, uint32_t phase, in_event *e, const key_platform *p, const void *host);
-} calls;
-_Static_assert(offsetof(calls, text_insert) == 15 * sizeof(void *) && offsetof(calls, key_route) == 27 * sizeof(void *), "the slots of window_abi.h");
 enum { DOWN = 1, UP = 2, MOVE = 3, EXIT = 4, KEY_DOWN = 5, KEY_UP = 6, NO_RANGE = -1, IME_DORMANT = 2 };
 enum { PRECISE = 1, BEGAN = 1, CHANGED = 4, ENDED = 8 };
-static calls *app(void) { return (calls *)(uintptr_t)zui_macos_host_ptr(zlx.queue); }
+enum { NO_KEY = 0xFFFF, FLAG_NO_KEY = 4, SCRIPTED = 1 };  // of window_abi.h
 
 // Of libxkbcommon.so.0
 #define XKB(X) \
@@ -91,7 +80,6 @@ static uint64_t g_repeat_at;
 static void *g_pointer, *g_keyboard, *g_touch, *g_shape_device;
 static float g_x, g_y;
 static uint32_t g_hit;             // on the frame around the window
-static int g_cursor;
 static void *g_theme, *g_cursor_surface;
 static int g_theme_size;
 static uint32_t g_clicks, g_click_button, g_pressed;
@@ -101,21 +89,29 @@ static struct { float dx, dy; int32_t steps_x, steps_y; uint32_t source; bool an
 static bool g_scrolling;           // two fingers are on the pad
 static float g_speed_x, g_speed_y; // points a second
 static uint64_t g_scroll_at, g_glide_at;
+static zlx_win *g_rolled;           // the window the wheel turned over
+static zlx_win *g_press_win;        // of the last press of the left button, until somebody made something of it
 
 static void *g_text;               // zwp_text_input_v3
+static zlx_win *g_text_win;        // the window it writes into
 static bool g_text_here, g_text_on, g_text_enabled, g_secure, g_multiline, g_marked;
 static float g_caret[4];
 static char *g_preedit, *g_commit;
 static int32_t g_pre_from, g_pre_to;
 
-static void *g_data_device, *g_offer, *g_source;
-static uint32_t g_offer_mimes;     // of g_offer, bits of MIMES
+// What another application offers: the kinds of it are bits of MIMES.
+typedef struct offer { void *proxy; uint32_t mimes; } offer;
+static void *g_data_device, *g_source;
+static offer g_new, g_board, g_drag;  // just announced, on the clipboard, dragged over a window of ours
+static zlx_win *g_drag_win;
+static uint32_t g_drag_kinds, g_drag_serial;
+static float g_drag_x, g_drag_y;
 static char *g_copied;             // what this app offers to the others
 static size_t g_copied_len;
 enum { MAX_PASTES = 4, PASTE_MS = 3000 };
 static struct { int fd; uint64_t id, until; char *text; size_t len, cap; } g_pastes[MAX_PASTES] = { { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, { .fd = -1 } };
-static const char *const MIMES[] = { "text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING" };
-enum { MIME_COUNT = 5 };
+static const char *const MIMES[] = { "text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING", "text/uri-list", "image/png" };
+enum { TEXT_MIMES = 5, MIME_FILES = 5, MIME_PNG = 6, MIME_COUNT = 7 };
 
 // ---- Pointer ----
 
@@ -138,7 +134,7 @@ static void theme_cursor(int kind) {
     };
     if (!themes.wl_cursor_image_get_buffer && !zlx_load("libwayland-cursor.so.0", rows, 4)) return;
     const char *asked = getenv("XCURSOR_SIZE");
-    int size = asked ? atoi(asked) : 0, scale = (int)ceilf(zlx.scale);
+    int size = asked ? atoi(asked) : 0, scale = (int)ceilf(zlx.pointer_win->scale);
     size = (size > 0 && size < 256 ? size : 24) * scale;
     if (!g_theme || g_theme_size != size) {
         if (g_theme) themes.wl_cursor_theme_destroy(g_theme);
@@ -163,23 +159,30 @@ static void theme_cursor(int kind) {
 }
 
 static void show_cursor(void) {
-    if (!g_pointer || !zlx.pointer_on) return;
-    int kind = zlx.pointer_on == zlx.surface ? g_cursor : g_hit < 16u ? edge_cursor(g_hit) : 0;
+    if (!g_pointer || !zlx.pointer_win) return;
+    const zlx_win *w = zlx.pointer_win;
+    int kind = zlx.pointer_on == w->surface ? w->cursor : g_hit < 16u ? edge_cursor(g_hit) : 0;
     if (kind < 0 || kind >= (int)(sizeof SHAPES / sizeof SHAPES[0])) kind = 0;
     if (g_shape_device) REQ(g_shape_device, wp_cursor_shape_device_v1_set_shape, zlx.pointer_serial, SHAPES[kind].shape);
     else theme_cursor(kind);
 }
 
-void zlx_input_cursor(int kind) { g_cursor = kind; show_cursor(); }
+void zlx_input_cursor(zlx_win *w, int kind) {
+    if (w->cursor == kind) return;
+    w->cursor = kind;
+    if (w == zlx.pointer_win) show_cursor();
+}
 
-static void send_pointer(uint32_t kind, uint32_t button, uint32_t clicks) {
+static bool on_content(void) { return zlx.pointer_win && zlx.pointer_on == zlx.pointer_win->surface; }
+
+static void send_pointer(zlx_win *w, uint32_t kind, uint32_t button, uint32_t clicks) {
     in_event e = { .kind = kind, .button = button, .x = g_x, .y = g_y, .modifiers = g_mods, .click_count = clicks, .timestamp_ns = zlx_now() };
-    app()->on_input(app()->user, &e);
+    w->calls->on_input(w->calls->user, &e);
 }
 
 static void send_wheel(float dx, float dy, uint32_t flags, uint32_t phase, uint32_t momentum) {
     in_wheel e = { .x = g_x, .y = g_y, .dx = dx, .dy = dy, .modifiers = g_mods, .flags = flags, .timestamp_ns = zlx_now(), .phase = phase, .momentum_phase = momentum };
-    app()->on_wheel(app()->user, &e);
+    if (g_rolled) g_rolled->calls->on_wheel(g_rolled->calls->user, &e);
 }
 
 static void stop_glide(void) {
@@ -192,9 +195,10 @@ static void flush_axis(void) {
     if (!g_axis.any && !g_axis.stop) return;
     bool fingers = g_axis.source == 1u;
     uint64_t now = zlx_now();
-    if (zlx.pointer_on != zlx.surface) { memset(&g_axis, 0, sizeof g_axis); return; }
+    if (!on_content()) { memset(&g_axis, 0, sizeof g_axis); return; }
     if (g_axis.any) {
         stop_glide();
+        g_rolled = zlx.pointer_win;
         if (g_axis.has_steps) {
             uint32_t precise = g_axis.steps_x % 120 || g_axis.steps_y % 120 ? PRECISE : 0;
             send_wheel((float)g_axis.steps_x * 0.5f, (float)g_axis.steps_y * 0.5f, precise, 0, 0);
@@ -250,34 +254,50 @@ static uint32_t count_click(uint32_t button) {
     return g_clicks;
 }
 
-static void press_frame(uint32_t button, uint32_t serial, bool down) {
+static void zoom(zlx_win *w) { REQ(w->toplevel, w->maximized ? xdg_toplevel_unset_maximized : xdg_toplevel_set_maximized); }
+
+static void press_frame(zlx_win *w, uint32_t button, uint32_t serial, bool down) {
     if (button == 1u && down && g_hit == ZLX_HIT_MOVE) {
-        REQ(zlx.toplevel, xdg_toplevel_show_window_menu, zlx.seat, serial, (int32_t)g_x, (int32_t)g_y - (int32_t)zlx_frame_bar());
+        REQ(w->toplevel, xdg_toplevel_show_window_menu, zlx.seat, serial, (int32_t)g_x, (int32_t)g_y - (int32_t)zlx_frame_bar(w));
         return;
     }
     if (button != 0u) return;
-    if (down && g_hit < 16u && g_hit) { REQ(zlx.toplevel, xdg_toplevel_resize, zlx.seat, serial, g_hit); return; }
+    if (down && g_hit < 16u && g_hit) { REQ(w->toplevel, xdg_toplevel_resize, zlx.seat, serial, g_hit); return; }
     if (down && g_hit == ZLX_HIT_MOVE) {
-        if (count_click(button) == 2u) REQ(zlx.toplevel, zlx.maximized ? xdg_toplevel_unset_maximized : xdg_toplevel_set_maximized);
-        else REQ(zlx.toplevel, xdg_toplevel_move, zlx.seat, serial);
+        if (count_click(button) == 2u) zoom(w);
+        else REQ(w->toplevel, xdg_toplevel_move, zlx.seat, serial);
         return;
     }
     static uint32_t held;
     if (down) { held = g_hit; return; }
     if (held != g_hit) return;
-    if (g_hit == ZLX_HIT_MIN) REQ(zlx.toplevel, xdg_toplevel_set_minimized);
-    if (g_hit == ZLX_HIT_MAX) REQ(zlx.toplevel, zlx.maximized ? xdg_toplevel_unset_maximized : xdg_toplevel_set_maximized);
-    if (g_hit == ZLX_HIT_CLOSE) zlx_ask_close();
+    if (g_hit == ZLX_HIT_MIN) REQ(w->toplevel, xdg_toplevel_set_minimized);
+    if (g_hit == ZLX_HIT_MAX) zoom(w);
+    if (g_hit == ZLX_HIT_CLOSE) zlx_ask_close(w);
+}
+
+// What the last press of the left button becomes when the app says that the ground under it moves the window. 0: there was none. 1: the window goes with the
+// pointer, and the release stays with the compositor. 2: the second press of two, the window fills the screen or goes back. 3: a click, nothing moves.
+uint32_t zlx_input_carry(zlx_win *w) {
+    if (g_press_win != w) return 0u;
+    g_press_win = NULL;
+    if (g_clicks == 2u) { zoom(w); return 2u; }
+    if (!(g_pressed & 1u) || w->fullscreen) return 3u;
+    g_pressed &= ~1u;
+    REQ(w->toplevel, xdg_toplevel_move, zlx.seat, zlx.press_serial);
+    return 1u;
 }
 
 static void moved(int32_t fx, int32_t fy) {
     g_x = (float)fx / 256.0f;
     g_y = (float)fy / 256.0f;
-    if (zlx.pointer_on == zlx.surface) { send_pointer(MOVE, 0, 0); return; }
-    uint32_t hit = zlx_frame_hit(zlx.pointer_on, g_x, g_y);
+    zlx_win *w = zlx.pointer_win;
+    if (!w) return;
+    if (on_content()) { send_pointer(w, MOVE, 0, 0); return; }
+    uint32_t hit = zlx_frame_hit(w, zlx.pointer_on, g_x, g_y);
     if (hit == g_hit) return;
     g_hit = hit;
-    zlx_frame_hover(hit);
+    zlx_frame_hover(w, hit);
     show_cursor();
 }
 
@@ -287,15 +307,17 @@ static int on_pointer(const void *kind, void *target, uint32_t op, const struct 
         case wl_pointer_EV_enter:
             zlx.pointer_serial = a[0].u;
             zlx.pointer_on = a[1].o;
+            zlx.pointer_win = zlx_win_of(a[1].o);
             g_hit = ZLX_HIT_NONE;
             moved(a[2].f, a[3].f);
             show_cursor();
             break;
         case wl_pointer_EV_leave:
-            if (zlx.pointer_on == zlx.surface) send_pointer(EXIT, 0, 0);
+            if (on_content()) send_pointer(zlx.pointer_win, EXIT, 0, 0);
+            if (zlx.pointer_win) zlx_frame_hover(zlx.pointer_win, ZLX_HIT_NONE);
             zlx.pointer_on = NULL;
+            zlx.pointer_win = NULL;
             g_hit = ZLX_HIT_NONE;
-            zlx_frame_hover(ZLX_HIT_NONE);
             break;
         case wl_pointer_EV_motion: moved(a[1].f, a[2].f); break;
         case wl_pointer_EV_button: {
@@ -311,10 +333,15 @@ static int on_pointer(const void *kind, void *target, uint32_t op, const struct 
             }
             bool down = a[3].u != 0u;
             stop_glide();
-            if (down) zlx.serial = a[0].u;
-            if (zlx.pointer_on != zlx.surface) { press_frame(button, a[0].u, down); break; }
-            if (down) { g_pressed |= 1u << button; send_pointer(DOWN, button, count_click(button)); }
-            else if (g_pressed & 1u << button) { g_pressed &= ~(1u << button); send_pointer(UP, button, g_clicks); }
+            zlx_win *w = zlx.pointer_win;
+            if (down) zlx.serial = zlx.press_serial = a[0].u;
+            if (!w) break;
+            if (!on_content()) { press_frame(w, button, a[0].u, down); break; }
+            if (down) {
+                g_pressed |= 1u << button;
+                if (button == 0u) g_press_win = w;
+                send_pointer(w, DOWN, button, count_click(button));
+            } else if (g_pressed & 1u << button) { g_pressed &= ~(1u << button); send_pointer(w, UP, button, g_clicks); }
             break;
         }
         case wl_pointer_EV_axis:
@@ -336,12 +363,25 @@ static int on_pointer(const void *kind, void *target, uint32_t op, const struct 
     return 0;
 }
 
+// The host contract knows fingers. In a window of a desktop app one finger is the left button of a mouse.
+static void finger(zlx_win *w, uint32_t action, uint32_t id, float x, float y) {
+    static uint32_t first = UINT32_MAX;
+    if (w->hosted) { zh_push_touch(action, id, x, y, 0.0f, zlx_now()); return; }
+    if (action == ZH_TOUCH_DOWN && first == UINT32_MAX) first = id;
+    if (id != first) return;
+    g_x = x;
+    g_y = y;
+    send_pointer(w, action == ZH_TOUCH_DOWN ? DOWN : action == ZH_TOUCH_MOVE ? MOVE : UP, 0, action == ZH_TOUCH_DOWN ? count_click(0) : action == ZH_TOUCH_MOVE ? 0 : g_clicks);
+    if (action == ZH_TOUCH_UP || action == ZH_TOUCH_CANCEL) first = UINT32_MAX;
+}
+
 static int on_touch(const void *kind, void *target, uint32_t op, const struct wl_message *m, union wl_argument *a) {
     static uint32_t held;  // the fingers that are on the app
     static float at[32][2];
+    static zlx_win *on[32];
     (void)kind; (void)target; (void)m;
     if (op == wl_touch_EV_cancel) {
-        for (uint32_t i = 0; i < 32u; i++) if (held & 1u << i) zh_push_touch(ZH_TOUCH_CANCEL, i, at[i][0], at[i][1], 0.0f, zlx_now());
+        for (uint32_t i = 0; i < 32u; i++) if (held & 1u << i && on[i]->used) finger(on[i], ZH_TOUCH_CANCEL, i, at[i][0], at[i][1]);
         held = 0;
         return 0;
     }
@@ -349,14 +389,14 @@ static int on_touch(const void *kind, void *target, uint32_t op, const struct wl
     int32_t id = op == wl_touch_EV_down ? a[3].i : op == wl_touch_EV_up ? a[2].i : a[1].i;
     if (id < 0 || id >= 32) return 0;
     uint32_t bit = 1u << id;
-    if (op == wl_touch_EV_down) { if (a[2].o != zlx.surface) return 0; held |= bit; zlx.serial = a[0].u; }
+    if (op == wl_touch_EV_down) { on[id] = zlx_win_of(a[2].o); if (!on[id] || a[2].o != on[id]->surface) return 0; held |= bit; zlx.serial = a[0].u; }
     if (!(held & bit)) return 0;
     if (op != wl_touch_EV_up) {
         const union wl_argument *xy = a + (op == wl_touch_EV_down ? 4 : 2);
         at[id][0] = (float)xy[0].f / 256.0f;
         at[id][1] = (float)xy[1].f / 256.0f;
     } else held &= ~bit;
-    zh_push_touch(op == wl_touch_EV_down ? ZH_TOUCH_DOWN : op == wl_touch_EV_up ? ZH_TOUCH_UP : ZH_TOUCH_MOVE, (uint32_t)id, at[id][0], at[id][1], 0.0f, zlx_now());
+    if (on[id]->used) finger(on[id], op == wl_touch_EV_down ? ZH_TOUCH_DOWN : op == wl_touch_EV_up ? ZH_TOUCH_UP : ZH_TOUCH_MOVE, (uint32_t)id, at[id][0], at[id][1]);
     return 0;
 }
 
@@ -389,6 +429,7 @@ static uint32_t place_of(uint32_t sym, uint32_t code) {
 }
 
 static void send_key(uint32_t code, bool down, bool again) {
+    if (!zlx.keys) return;
     in_event e = { .kind = down ? KEY_DOWN : KEY_UP, .x = g_x, .y = g_y, .modifiers = g_mods, .keycode = code, .repeat = again, .timestamp_ns = zlx_now() };
     if (g_state) {
         uint32_t key = code + 8u, sym = xkb.xkb_state_key_get_one_sym(g_state, key);
@@ -411,7 +452,7 @@ static void send_key(uint32_t code, bool down, bool again) {
     }
     // With Alt a letter is a command and no text.
     const key_platform types = { .ime = g_mods & ZH_MOD_ALT ? NULL : dormant };
-    calls *c = app();
+    const zlx_calls *c = zlx.keys->calls;
     c->key_route(c->user, down ? 1u : 2u, &e, &types, c);
 }
 
@@ -444,10 +485,11 @@ static int on_keyboard(const void *kind, void *target, uint32_t op, const struct
     (void)kind; (void)target; (void)m;
     switch (op) {
         case wl_keyboard_EV_keymap: if (a[0].u == 1u) read_keymap(a[1].h, a[2].u); else close(a[1].h); break;
-        case wl_keyboard_EV_enter: zlx.serial = a[0].u; break;
+        case wl_keyboard_EV_enter: zlx.serial = a[0].u; zlx.keys = zlx_win_of(a[1].o); break;
         case wl_keyboard_EV_leave:
             g_held = 0;
             g_mods = 0;
+            zlx.keys = NULL;
             if (g_compose) xkb.xkb_compose_state_reset(g_compose);
             break;
         case wl_keyboard_EV_key: {
@@ -510,17 +552,28 @@ void zlx_input_editor(bool on, bool secure, bool multiline, const float *caret) 
     sync_text(same);
 }
 
+static void keep(char **at, const char *s) { free(*at); *at = s && *s ? strdup(s) : NULL; }
+
+// Throws away what the input method is still working on; it begins anew.
+void zlx_input_unmark(const zlx_win *w) {
+    if (g_text_win != w || !g_marked) return;
+    g_marked = false;
+    keep(&g_preedit, NULL);
+    keep(&g_commit, NULL);
+    sync_text(false);
+}
+
 static uint32_t units(const char *s, int32_t bytes) {
     uint32_t n = 0;
     for (int32_t i = 0; i < bytes && s[i]; i++) { unsigned char c = (unsigned char)s[i]; n += (c & 0xC0u) == 0x80u ? 0u : c >= 0xF0u ? 2u : 1u; }
     return n;
 }
 
-static void keep(char **at, const char *s) { free(*at); *at = s && *s ? strdup(s) : NULL; }
-
 static int on_text(const void *kind, void *target, uint32_t op, const struct wl_message *m, union wl_argument *a) {
     (void)kind; (void)target; (void)m;
-    calls *c = app();
+    if (op == zwp_text_input_v3_EV_enter) g_text_win = zlx_win_of(a[0].o);
+    if (!g_text_win) return 0;
+    const zlx_calls *c = g_text_win->calls;
     switch (op) {
         case zwp_text_input_v3_EV_enter: g_text_here = true; g_text_enabled = false; sync_text(false); break;
         case zwp_text_input_v3_EV_leave:
@@ -528,6 +581,7 @@ static int on_text(const void *kind, void *target, uint32_t op, const struct wl_
             g_text_here = g_text_enabled = false;
             if (g_marked) c->text_unmark(c->user);
             g_marked = false;
+            g_text_win = NULL;
             break;
         case zwp_text_input_v3_EV_preedit_string: keep(&g_preedit, a[0].s); g_pre_from = a[1].i; g_pre_to = a[2].i; break;
         case zwp_text_input_v3_EV_commit_string: keep(&g_commit, a[0].s); break;
@@ -553,33 +607,154 @@ static int on_text(const void *kind, void *target, uint32_t op, const struct wl_
 
 static int on_offer(const void *kind, void *target, uint32_t op, const struct wl_message *m, union wl_argument *a) {
     (void)kind; (void)m;
-    if (op != wl_data_offer_EV_offer || target != g_offer) return 0;
-    for (int i = 0; i < MIME_COUNT; i++) if (!strcmp(a[0].s, MIMES[i])) g_offer_mimes |= 1u << i;
+    if (op != wl_data_offer_EV_offer || target != g_new.proxy) return 0;
+    for (int i = 0; i < MIME_COUNT; i++) if (!strcmp(a[0].s, MIMES[i])) g_new.mimes |= 1u << i;
     return 0;
 }
 
-static int on_data_device(const void *kind, void *target, uint32_t op, const struct wl_message *m, union wl_argument *a) {
-    // An offer comes first, then what it is for: the clipboard or a drag.
-    static void *selected;
-    static uint32_t selected_mimes;
-    (void)kind; (void)target; (void)m;
-    if (op == wl_data_device_EV_data_offer) {
-        if (g_offer && g_offer != selected) zlx_drop(&g_offer, wl_data_offer_destroy);
-        if (g_offer) selected_mimes = g_offer_mimes;
-        g_offer = a[0].o;
-        g_offer_mimes = 0;
-        zlx_listen(g_offer, on_offer);
-    } else if (op == wl_data_device_EV_selection) {
-        if (selected && selected != a[0].o) {
-            void *old = selected;
-            zlx_drop(&old, wl_data_offer_destroy);
+static void drop_offer(offer *o) { zlx_drop(&o->proxy, wl_data_offer_destroy); o->mimes = 0; }
+
+static int text_mime(uint32_t mimes) { int i = 0; while (i < TEXT_MIMES && !(mimes & 1u << i)) i++; return i < TEXT_MIMES ? i : -1; }
+
+enum { READ_MS = 1000, READ_MAX = 256 << 20 };
+
+// All that an application gives for `mime`. Waits for it: `READ_MS` after its last word it counts as gone. To be freed by the caller, NULL when nothing came.
+static char *read_offer(const offer *o, int mime, size_t *len) {
+    int ends[2];
+    *len = 0;
+    if (!o->proxy || mime < 0 || !(o->mimes & 1u << mime) || pipe2(ends, O_CLOEXEC)) return NULL;
+    REQ(o->proxy, wl_data_offer_receive, MIMES[mime], ends[1]);
+    WL(wl_display_flush)(zlx.display);
+    close(ends[1]);
+    char *out = NULL;
+    size_t cap = 0;
+    bool whole = false;
+    struct pollfd p = { .fd = ends[0], .events = POLLIN };
+    while (*len < READ_MAX) {
+        if (cap - *len < 65536u) {
+            size_t wide = cap ? cap * 2u : 131072u;
+            char *more = realloc(out, wide);
+            if (!more) break;
+            out = more;
+            cap = wide;
         }
-        selected = a[0].o;
-        g_offer = selected;
-        if (!selected) g_offer_mimes = 0;
-    } else if (op == wl_data_device_EV_leave || op == wl_data_device_EV_drop) {
-        // Nothing is taken from a drag yet.
-        if (g_offer && g_offer != selected) { zlx_drop(&g_offer, wl_data_offer_destroy); g_offer = selected; g_offer_mimes = selected_mimes; }
+        int ready = poll(&p, 1, READ_MS);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) break;
+        ssize_t n = read(ends[0], out + *len, cap - *len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { whole = n == 0; break; }
+        *len += (size_t)n;
+    }
+    close(ends[0]);
+    if (whole && *len) return out;
+    free(out);
+    *len = 0;
+    return NULL;
+}
+
+static int hex(char c) { return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; }
+
+// The files of a `text/uri-list` as the items of a drop: a u32 kind (1), a u32 length and the path of each. What is no file of this machine is left out.
+char *zlx_input_files(const char *list, size_t len, size_t *out_len, uint32_t *count) {
+    char *out = malloc(len * 2u + 16u);  // a line that counts has 8 letters at least, `file:///`, and an item has 8 bytes more than its path
+    *out_len = 0;
+    *count = 0;
+    if (!out) return NULL;
+    for (size_t at = 0; at < len;) {
+        size_t end = at;
+        while (end < len && list[end] != '\n' && list[end] != '\r') end++;
+        const char *line = list + at;
+        size_t n = end - at;
+        at = end + 1u;
+        if (n < 8u || memcmp(line, "file://", 7)) continue;
+        const char *path = memchr(line + 7, '/', n - 7u);
+        if (!path || (path != line + 7 && (path - line != 16 || memcmp(line + 7, "localhost", 9)))) continue;
+        uint32_t head[2] = { 1u, 0u };
+        char *to = out + *out_len + sizeof head;
+        bool good = true;
+        for (const char *c = path; good && c < line + n; c++) {
+            char v = *c;
+            if (v == '%') {
+                int hi = c + 2 < line + n ? hex(c[1]) : -1, lo = hi < 0 ? -1 : hex(c[2]);
+                v = lo < 0 ? 0 : (char)(hi * 16 + lo);
+                c += 2;
+            }
+            good = v != 0;
+            to[head[1]++] = v;
+        }
+        if (!good) continue;
+        memcpy(out + *out_len, head, sizeof head);
+        *out_len += sizeof head + head[1];
+        ++*count;
+    }
+    return out;
+}
+
+static void drag_to(float x, float y) {
+    g_drag_x = x;
+    g_drag_y = y;
+    const zlx_calls *c = g_drag_win->calls;
+    bool takes = g_drag_kinds && c->drop_update(c->user, x, y, g_drag_kinds);
+    enum { COPY = 1 };
+    REQ(g_drag.proxy, wl_data_offer_accept, g_drag_serial, takes ? MIMES[g_drag_kinds & 1u ? MIME_FILES : MIME_PNG] : NULL);
+    if (WL(wl_proxy_get_version)(g_drag.proxy) >= 3) REQ(g_drag.proxy, wl_data_offer_set_actions, takes ? COPY : 0, takes ? COPY : 0);
+}
+
+static void end_drag(bool dropped) {
+    const zlx_calls *c = g_drag_win ? g_drag_win->calls : NULL;
+    size_t len = 0, n = 0;
+    uint32_t count = 0;
+    char *items = NULL;
+    if (dropped && c && g_drag_kinds) {
+        char *body = read_offer(&g_drag, g_drag_kinds & 1u ? MIME_FILES : MIME_PNG, &len);
+        if (body && g_drag_kinds & 1u) items = zlx_input_files(body, len, &n, &count);
+        else if (body && (items = malloc(len + 8u))) {
+            uint32_t head[2] = { 2u, (uint32_t)len };
+            memcpy(items, head, sizeof head);
+            memcpy(items + sizeof head, body, len);
+            n = len + sizeof head;
+            count = 1u;
+        }
+        free(body);
+        if (WL(wl_proxy_get_version)(g_drag.proxy) >= 3) REQ(g_drag.proxy, wl_data_offer_finish);
+    }
+    if (c && count) c->drop_perform(c->user, g_drag_x, g_drag_y, g_drag_kinds, count, (const uint8_t *)items, (uint32_t)n);
+    else if (c && g_drag_kinds) c->drop_leave(c->user);
+    free(items);
+    drop_offer(&g_drag);
+    g_drag_win = NULL;
+    g_drag_kinds = 0;
+}
+
+static int on_data_device(const void *kind, void *target, uint32_t op, const struct wl_message *m, union wl_argument *a) {
+    (void)kind; (void)target; (void)m;
+    switch (op) {
+        // An offer comes first, then what it is for: the clipboard or a drag.
+        case wl_data_device_EV_data_offer:
+            drop_offer(&g_new);
+            g_new.proxy = a[0].o;
+            zlx_listen(g_new.proxy, on_offer);
+            break;
+        case wl_data_device_EV_selection:
+            drop_offer(&g_board);
+            if (a[0].o && a[0].o == g_new.proxy) { g_board = g_new; g_new = (offer){ 0 }; }
+            break;
+        case wl_data_device_EV_enter: {
+            if (!a[4].o || a[4].o != g_new.proxy) break;
+            drop_offer(&g_drag);
+            g_drag = g_new;
+            g_new = (offer){ 0 };
+            g_drag_serial = a[0].u;
+            g_drag_win = zlx_win_of(a[1].o);
+            bool inside = g_drag_win && a[1].o == g_drag_win->surface;
+            g_drag_kinds = !inside ? 0u : g_drag.mimes & 1u << MIME_FILES ? 1u : g_drag.mimes & 1u << MIME_PNG ? 2u : 0u;
+            if (g_drag_win) drag_to((float)a[2].f / 256.0f, (float)a[3].f / 256.0f);
+            break;
+        }
+        case wl_data_device_EV_motion: if (g_drag.proxy && g_drag_win) drag_to((float)a[1].f / 256.0f, (float)a[2].f / 256.0f); break;
+        case wl_data_device_EV_drop: if (g_drag.proxy) end_drag(true); break;
+        case wl_data_device_EV_leave: if (g_drag.proxy) end_drag(false); break;
     }
     return 0;
 }
@@ -636,19 +811,39 @@ int32_t zlx_input_copy(const char *text, size_t len) {
     g_copied_len = len;
     g_source = NEW(zlx.data_devices, wl_data_device_manager_create_data_source, wl_data_source, NULL);
     zlx_listen(g_source, on_source);
-    for (int i = 0; i < MIME_COUNT; i++) REQ(g_source, wl_data_source_offer, MIMES[i]);
+    for (int i = 0; i < TEXT_MIMES; i++) REQ(g_source, wl_data_source_offer, MIMES[i]);
     REQ(g_data_device, wl_data_device_set_selection, g_source, zlx.serial);
     return ZH_OK;
 }
 
+// What is on the clipboard, `kind` 0 text, 1 the files as items of a drop, 2 a PNG. NULL when there is no such thing. To be freed.
+char *zlx_input_board(int kind, size_t *len) {
+    *len = 0;
+    if (g_source && g_copied) {
+        char *mine = kind == 0 ? malloc(g_copied_len + 1u) : NULL;
+        if (mine) { memcpy(mine, g_copied, g_copied_len); *len = g_copied_len; }
+        return mine;
+    }
+    char *body = read_offer(&g_board, kind == 0 ? text_mime(g_board.mimes) : kind == 1 ? MIME_FILES : MIME_PNG, len);
+    if (kind != 1 || !body) return body;
+    uint32_t count;
+    char *files = zlx_input_files(body, *len, len, &count);
+    free(body);
+    if (count) return files;
+    free(files);
+    *len = 0;
+    return NULL;
+}
+
+bool zlx_input_has_board(void) { return g_data_device != NULL; }
+
 int32_t zlx_input_paste(uint64_t id) {
     if (!g_data_device) return ZH_UNAVAILABLE;
     if (g_source && g_copied) { host_answer_text(id, g_copied, g_copied_len); return ZH_OK; }
-    int mime = 0, slot = 0, ends[2];
-    while (mime < MIME_COUNT && !(g_offer_mimes & 1u << mime)) mime++;
+    int mime = text_mime(g_board.mimes), slot = 0, ends[2];
     while (slot < MAX_PASTES && g_pastes[slot].fd >= 0) slot++;
-    if (!g_offer || mime == MIME_COUNT || slot == MAX_PASTES || pipe2(ends, O_CLOEXEC)) { host_answer_text(id, "", 0); return ZH_OK; }
-    REQ(g_offer, wl_data_offer_receive, MIMES[mime], ends[1]);
+    if (!g_board.proxy || mime < 0 || slot == MAX_PASTES || pipe2(ends, O_CLOEXEC)) { host_answer_text(id, "", 0); return ZH_OK; }
+    REQ(g_board.proxy, wl_data_offer_receive, MIMES[mime], ends[1]);
     WL(wl_display_flush)(zlx.display);
     close(ends[1]);
     fcntl(ends[0], F_SETFL, O_NONBLOCK);
@@ -732,11 +927,12 @@ void zlx_input_seat(uint32_t has) {
         zlx_drop(&g_shape_device, wp_cursor_shape_device_v1_destroy);
         zlx_drop(&g_pointer, old ? -1 : wl_pointer_release);
         zlx.pointer_on = NULL;
+        zlx.pointer_win = NULL;
     }
     if ((has & 2u) && !g_keyboard) {
         load_keys();
         zlx_listen(g_keyboard = NEW(zlx.seat, wl_seat_get_keyboard, wl_keyboard, NULL), on_keyboard);
-    } else if (!(has & 2u) && g_keyboard) { zlx_drop(&g_keyboard, old ? -1 : wl_keyboard_release); g_held = g_mods = 0; }
+    } else if (!(has & 2u) && g_keyboard) { zlx_drop(&g_keyboard, old ? -1 : wl_keyboard_release); g_held = g_mods = 0; zlx.keys = NULL; }
     if ((has & 4u) && !g_touch) zlx_listen(g_touch = NEW(zlx.seat, wl_seat_get_touch, wl_touch, NULL), on_touch);
     else if (!(has & 4u) && g_touch) zlx_drop(&g_touch, old ? -1 : wl_touch_release);
 }
@@ -747,11 +943,43 @@ void zlx_input_ready(void) {
     if (zlx.data_devices) zlx_listen(g_data_device = NEW(zlx.data_devices, wl_data_device_manager_get_data_device, wl_data_device, NULL, zlx.seat), on_data_device);
 }
 
+void zlx_input_gone(const zlx_win *w) {
+    if (zlx.pointer_win == w) { zlx.pointer_win = NULL; zlx.pointer_on = NULL; g_hit = ZLX_HIT_NONE; g_pressed = 0; }
+    if (zlx.keys == w) { zlx.keys = NULL; g_held = 0; }
+    if (g_rolled == w) { g_rolled = NULL; g_glide_at = 0; g_scrolling = false; }
+    if (g_press_win == w) g_press_win = NULL;
+    if (g_text_win == w) { g_text_win = NULL; g_text_here = g_text_enabled = g_marked = false; }
+    if (g_drag_win == w) { g_drag_win = NULL; g_drag_kinds = 0; }
+}
+
+// An event that a test makes up, on the way a real one takes behind the compositor.
+int32_t zlx_input_synth(zlx_win *w, const zlx_synth *s) {
+    if (s->kind < DOWN || s->kind > KEY_UP) return ZH_UNAVAILABLE;
+    in_event e = { .kind = s->kind, .button = s->button, .x = s->x, .y = s->y, .modifiers = s->modifiers, .timestamp_ns = zlx_now(), .provenance = SCRIPTED };
+    if (s->kind <= EXIT) {
+        g_x = s->x;
+        g_y = s->y;
+        if (s->kind == DOWN) e.click_count = s->repeat ? s->repeat : 1u;
+        w->calls->on_input(w->calls->user, &e);
+        return ZH_OK;
+    }
+    e.x = g_x;
+    e.y = g_y;
+    e.repeat = s->repeat;
+    e.keycode = s->keycode == NO_KEY ? 0u : s->keycode;
+    if (s->keycode == NO_KEY) e.flags = FLAG_NO_KEY;
+    memcpy(e.chars, s->chars, strnlen(s->chars, sizeof e.chars - 1u));
+    memcpy(e.plain, e.chars, sizeof e.plain);
+    const key_platform types = { .ime = s->modifiers & ZH_MOD_ALT ? NULL : dormant };
+    w->calls->key_route(w->calls->user, s->kind == KEY_DOWN ? 1u : 2u, &e, &types, w->calls);
+    return ZH_OK;
+}
+
 void zlx_input_close(void) {
     for (int i = 0; i < MAX_PASTES; i++) if (g_pastes[i].fd >= 0) end_paste(i);
     if (g_theme) themes.wl_cursor_theme_destroy(g_theme);
     if (zlx.display) {
-        void **proxies[] = { &g_shape_device, &g_pointer, &g_keyboard, &g_touch, &g_cursor_surface, &g_text, &g_source, &g_offer, &g_data_device };
+        void **proxies[] = { &g_shape_device, &g_pointer, &g_keyboard, &g_touch, &g_cursor_surface, &g_text, &g_source, &g_new.proxy, &g_board.proxy, &g_drag.proxy, &g_data_device };
         for (size_t i = 0; i < sizeof proxies / sizeof proxies[0]; i++) zlx_drop(proxies[i], -1);
     }
     if (g_compose) xkb.xkb_compose_state_unref(g_compose);
@@ -765,7 +993,9 @@ void zlx_input_close(void) {
     free(g_copied);
     g_copied = NULL;
     g_has_xkb = g_text_here = g_text_on = g_text_enabled = g_marked = g_scrolling = false;
-    g_held = g_mods = g_pressed = g_offer_mimes = 0;
+    g_held = g_mods = g_pressed = g_drag_kinds = 0;
+    g_new = g_board = g_drag = (offer){ 0 };
+    g_drag_win = g_rolled = g_press_win = g_text_win = NULL;
     g_glide_at = 0;
 }
 #endif
