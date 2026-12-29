@@ -221,12 +221,7 @@ static void tell_editor(void) {
     zlx_input_editor(w, &(zlx_editor){ .on = on, .multiline = true, .caret = { r.x, r.y, r.w, r.h } });
 }
 
-int32_t zui_lx_loop_step(uint32_t timeout_ms, uint32_t *out_events, uint32_t *out_woke) {
-    *out_events = *out_woke = 0u;
-    if (!on_main()) return LOOP_NOT_MAIN;
-    if (!g_loop.on) return LOOP_UNAVAILABLE;
-    if (g_loop.stopping) return LOOP_STOPPING;
-    tell_editor();
+int32_t zlx_turn_watching(uint32_t timeout_ms) {
     struct pollfd fds[SLOTS];
     uint32_t slot_of[SLOTS], n = 0;
     for (uint32_t i = 0; i < SLOTS; i++) {
@@ -234,18 +229,29 @@ int32_t zui_lx_loop_step(uint32_t timeout_ms, uint32_t *out_events, uint32_t *ou
         fds[n] = (struct pollfd){ .fd = g_watch[i].fd, .events = g_watch[i].events };
         slot_of[n++] = i;
     }
-    if (g_loop.deadline) {
-        uint64_t now = zlx_now(), left = g_loop.deadline > now ? (g_loop.deadline - now + 999999ull) / 1000000ull : 0u;
-        if (left < timeout_ms) timeout_ms = (uint32_t)left;
-    }
     int32_t turn = zlx_turn(timeout_ms, fds, n);
-    if (turn == ZLX_TURN_LOST) { g_loop.stopping = true; return LOOP_FAILED; }
+    if (turn == ZLX_TURN_LOST) return turn;
     for (uint32_t i = 0; i < n; i++) {
         if (!fds[i].revents) continue;
         g_watch[slot_of[i]].ready = true;
         g_watch[slot_of[i]].armed = false;
-        *out_woke = 1u;
     }
+    return turn;
+}
+
+int32_t zui_lx_loop_step(uint32_t timeout_ms, uint32_t *out_events, uint32_t *out_woke) {
+    *out_events = *out_woke = 0u;
+    if (!on_main()) return LOOP_NOT_MAIN;
+    if (!g_loop.on) return LOOP_UNAVAILABLE;
+    if (g_loop.stopping) return LOOP_STOPPING;
+    tell_editor();
+    if (g_loop.deadline) {
+        uint64_t now = zlx_now(), left = g_loop.deadline > now ? (g_loop.deadline - now + 999999ull) / 1000000ull : 0u;
+        if (left < timeout_ms) timeout_ms = (uint32_t)left;
+    }
+    int32_t turn = zlx_turn_watching(timeout_ms);
+    if (turn == ZLX_TURN_LOST) { g_loop.stopping = true; return LOOP_FAILED; }
+    if (zui_lx_watch_ready()) *out_woke = 1u;
     *out_events = (turn & ZLX_TURN_INPUT) != 0;
     if (turn & ZLX_TURN_WOKEN) {
         *out_woke = 1u;
@@ -284,7 +290,7 @@ int32_t zui_lx_wake(void) {
 }
 
 static int32_t put_watch(uint32_t slot, watch w) {
-    int32_t rc = !g_loop.on ? WATCH_NO_LOOP : slot >= SLOTS || w.fd < 0 ? WATCH_BAD_TARGET : g_watch[slot].used ? WATCH_BUSY : WATCH_OK;
+    int32_t rc = !zlx.display ? WATCH_NO_LOOP : slot >= SLOTS || w.fd < 0 ? WATCH_BAD_TARGET : g_watch[slot].used ? WATCH_BUSY : WATCH_OK;
     if (rc != WATCH_OK) { if (w.own && w.fd >= 0) close(w.fd); return rc; }
     g_watch[slot] = w;
     return WATCH_OK;

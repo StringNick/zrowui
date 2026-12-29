@@ -118,6 +118,14 @@ uint64_t zh_native(uint32_t win);
 void zh_close(uint32_t win);
 // Sleeps until any window has something to poll or `timeout_ms` is over. ZH_STOPPED: the app has to end.
 int32_t zh_wait(uint32_t timeout_ms);
+// Wakes `zh_wait` when a descriptor can be read or has come to its end (on Windows: when a handle is signalled), or when a process ends. `slot` is one of
+// ZH_WATCHES and free, and tells once. ZH_UNAVAILABLE: there is no loop yet, or none that can do it. Another error: there is nothing to watch. A watch goes
+// before its descriptor is closed.
+enum { ZH_WATCHES = 64, ZH_WATCH_READABLE = 0, ZH_WATCH_EXIT = 1 };
+int32_t zh_watch(uint32_t slot, uint32_t what, int32_t of);
+void zh_watch_stop(uint32_t slot);
+// A bit for each slot that has told since the last call.
+uint64_t zh_watched(void);
 // The app goes on although it was asked to end. A logout that waits for it is called off.
 void zh_stay(void);
 // The icon of the app in the menu bar or beside the clock, one at a time. While it is there `zh_wait` goes on without a window too. An error below 0.
@@ -227,6 +235,13 @@ typedef struct zh_tray {
     int32_t (*place)(float f[8]);
 } zh_tray;
 
+// NULL in `zh_system` where the loop cannot do it.
+typedef struct zh_watcher {
+    int32_t (*start)(uint32_t slot, uint32_t what, int32_t of);
+    void (*stop)(uint32_t slot);
+    uint64_t (*told)(void);
+} zh_watcher;
+
 typedef struct zh_system {
     uint64_t caps;             // bits of `Ability` (caps.blood), in its order
     uint64_t uses;             // bits of `Use` (permission.blood), in its order
@@ -263,6 +278,7 @@ typedef struct zh_system {
     void (*cpu_boot_retire)(void);
     void (*cpu_boot_resume)(void);
     const zh_tray *tray;
+    const zh_watcher *watcher;
 } zh_system;
 
 void zh_register(const zh_system *system);

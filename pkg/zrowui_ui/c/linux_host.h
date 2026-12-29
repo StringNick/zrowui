@@ -147,6 +147,13 @@ struct pollfd;
 enum { ZLX_TURN_LOST = -1, ZLX_TURN_INPUT = 1, ZLX_TURN_WOKEN = 2, ZLX_TURN_SIGNAL = 4 };
 // Sleeps until something comes, for `timeout_ms` at most, and hands it on. `more` are descriptors of the caller, looked at with the rest.
 int32_t zlx_turn(uint32_t timeout_ms, struct pollfd *more, uint32_t count);
+// linux_windows.c: `zlx_turn` with the watches, for the loop of the host and that of `desktop_*`.
+int32_t zlx_turn_watching(uint32_t timeout_ms);
+int32_t zui_lx_watch_fd(uint32_t slot, int32_t fd, uint32_t want_write);
+int32_t zui_lx_watch_proc(uint32_t slot, int32_t pid);
+int32_t zui_lx_watch_take(uint32_t slot);
+int32_t zui_lx_watch_cancel(uint32_t slot);
+uint64_t zui_lx_watch_ready(void);
 void zlx_signals(bool on);                            // SIGINT and SIGTERM end the turn; counted
 typedef struct zlx_display { uint32_t id; float x, y, w, h, scale; } zlx_display;
 uint32_t zlx_displays(zlx_display *out, uint32_t cap);

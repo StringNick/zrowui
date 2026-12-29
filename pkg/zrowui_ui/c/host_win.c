@@ -32,6 +32,11 @@ extern int32_t zwb_loop_pump_end(uint32_t *signals, uint32_t *runs, uint32_t *of
 extern int32_t zwb_loop_wake(void);
 extern int32_t zwb_loop_after(uint32_t ms);
 extern void zwb_loop_after_cancel(void);
+extern int32_t zwb_loop_watch_handle(uint32_t slot, uint64_t handle_val);
+extern int32_t zwb_loop_watch_proc(uint32_t slot, uint32_t pid);
+extern int32_t zwb_loop_watch_cancel_begin(uint32_t slot);
+extern uint64_t zwb_loop_watch_ready_mask(void);
+extern int32_t zwb_loop_watch_take(uint32_t slot);
 extern int32_t zwb_guard_start(uint32_t threshold_ms, uint32_t say);
 extern int32_t zwb_guard_stop(void);
 extern void zwb_guard_beat(void);
@@ -369,10 +374,26 @@ static int32_t win_info(uint32_t what, char *out, size_t cap) {
     return (int32_t)n;
 }
 
+static int32_t watch_start(uint32_t slot, uint32_t what, int32_t of) {
+    if (!g_queue) return ZH_UNAVAILABLE;
+    // A handle has 32 bits that count, and the sign goes on.
+    return (what == ZH_WATCH_EXIT ? zwb_loop_watch_proc(slot, (uint32_t)of) : zwb_loop_watch_handle(slot, (uint64_t)(int64_t)of)) ? ZH_STOPPED : ZH_OK;
+}
+
+static void watch_stop(uint32_t slot) { zwb_loop_watch_cancel_begin(slot); }
+
+static uint64_t watch_told(void) {
+    uint64_t told = zwb_loop_watch_ready_mask();
+    for (uint32_t slot = 0; slot < ZH_WATCHES; slot++) if (told >> slot & 1u) zwb_loop_watch_take(slot);
+    return told;
+}
+
 __attribute__((constructor)) static void win_register(void) {
+    static const zh_watcher watcher = { .start = watch_start, .stop = watch_stop, .told = watch_told };
     static zh_system s = {
         .open = win_open, .show = win_show, .close = win_close, .wait = win_wait, .poll = win_poll, .text = win_text, .frames = win_frames,
         .editor = win_editor, .cursor = win_cursor, .title = win_title, .ax = win_ax, .ask = win_ask, .info = win_info, .wake = win_wake,
+        .watcher = &watcher,
     };
     s.uses = UINT64_MAX;  // nothing has to be declared
     s.caps = 1ull << 2 | 1ull << 6;  // Clipboard, OpenUrl

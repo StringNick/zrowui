@@ -90,6 +90,10 @@ l.close()
 
 Several questions that belong together (create, upload, then send) are **one** request, done by the thread as a whole. Do not chain them through `update`: anything may happen between two messages.
 
+## With several windows
+
+`run_windows_jobs<State, Win, Msg, Job>(state, asks, jobs)` is `run_windows` with the lane; the threads and the end are as above. `update` of `Windows` has no lane, so the state keeps what it wants done: `asks: fn(mut State) -> Vec<Job>` takes it out once in each turn (`std.mem.replace(mut s.jobs, [])`). An answer comes to `Windows.update` with `from: .None` and an empty event. A descriptor or a process to wait for needs no worker: `run_windows_with`, see the skill `zrowui`.
+
 ## With a loop of your own
 
 An app that does not use `run_jobs` keeps the `LaneDesk` and asks it once a turn: `for a in move desk.poll() { apply(mut state, move a) }` (or `desk.poll_up_to(cap)` to bound work per frame). `desk.send_urgent(ask)` jumps ahead of queued normal asks. An answer wakes the loop (`LoopWake`). `desk.busy()` is true while something is on its way.

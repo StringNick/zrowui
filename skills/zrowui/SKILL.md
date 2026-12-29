@@ -72,6 +72,23 @@ View<Msg> (flat arena) -> Reconciler<Msg> (keyed diff) -> EngineContext -> Metal
 - **Several windows**: `impl Windows<Win, Msg>` says as data which windows there are, `run_windows<State, Win, Msg>(state) -> i32` shows them (macOS and Linux; other systems open the first one), and `WindowStage` plays the same app in a test. `Windows.tray` is the icon in the menu bar, see the skill `zrowui-tray`. A whole app: `app/notes_demo`
 - Cross-platform desktop primitives in `zrowui_ui`: `desktop_win_*`, `desktop_caption_insets`, `DesktopClipboard`, `desktop_appearance_read`, `desktop_os_*`, `desktop_primary_modifier` (`"Mod+..."` = Cmd on macOS, Ctrl on Windows/Linux), `DesktopLoopWake`. They run on macOS, Windows and Linux (Wayland); what Wayland leaves to the person answers `DESKTOP_WIN_UNAVAILABLE`, see the head of `pkg/zrowui_ui/desktop_linux.blood`. A function that opens windows needs `DesktopHostC`, or the bundle `Desktop`
 
+## Work beside the windows
+
+`run_windows_jobs<State, Win, Msg, Job>(state, asks, lane)` is `run_windows` with workers, see `zrowui-lane`. `run_windows_with<State, Win, Msg, Rt>(state, mut rt, work)` calls `work(mut rt, mut state, mut desk, mut wakes) -> bool` once a turn on the main thread, for what an app holds beside its state; true means the state changed. It must not wait: name a `Watch` instead, in every turn as long as you want it. One window needs it as well: there is no `run` with watches
+
+```blood
+fn Shells.step(mut r: Shells, mut s: State, mut wakes: zrowui_ui.Watches) -> bool {
+    let some = wakes.ready(.Readable(r.fd))
+    if some { r.read(mut s) }                              // until it would block; at its end set r.ended
+    if !r.ended { wakes.watch(.Readable(r.fd)) }           // not named = let go
+    if wakes.ready(.Exit(r.pid)) { r.reap(mut s); return true }   // told once; reap it yourself with waitpid
+    if !r.reaped { wakes.watch(.Exit(r.pid)) }
+    some
+}
+```
+
+Call `wakes.forget(.Readable(fd))` before you close a descriptor that is still named: its number may come again for another file. 64 watches at once. On Windows `Readable` takes a handle that can be waited for, which a pipe is not.
+
 ## Native <100ms Hot-Reload (`HotReloader`)
 
 `HotReloader` watches a compiled cdylib (`std.sys.Fs.lstat`), copies updates to a versioned staging path (`zrowui_hot_v<gen>.dylib`) so macOS `dyld` loads the new image, verifies `zrowui_hot_abi_version() == HOT_RELOAD_ABI_VERSION` (`1`), swaps handles, preserves `@derive(std.Json)` app state across reloads, and invokes `zrowui_hot_view_render`:

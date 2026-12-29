@@ -798,7 +798,7 @@ static void tell_life(void) {
 static int32_t linux_wait(uint32_t timeout_ms) {
     if (!g_open || g_stopped) return ZH_STOPPED;
     tell_life();
-    int32_t turn = zlx_turn(timeout_ms, NULL, 0);
+    int32_t turn = zlx_turn_watching(timeout_ms);
     bool again = turn != ZLX_TURN_LOST && turn & ZLX_TURN_SIGNAL && g_asked;
     if (turn == ZLX_TURN_LOST || again) { g_stopped = true; return ZH_STOPPED; }
     if (turn & ZLX_TURN_SIGNAL) { g_asked = true; zh_push(0, ZH_EV_QUIT, (uint32_t[]){ ZH_QUIT_SYSTEM }, 1, NULL, 0, 0, NULL, 0); }
@@ -833,7 +833,21 @@ static void linux_editor(uint32_t win, const zh_editor *e) {
     zlx_input_editor(g_wins[win].w, &at);
 }
 
+static int32_t watch_start(uint32_t slot, uint32_t what, int32_t of) {
+    if (!g_open) return ZH_UNAVAILABLE;
+    return (what == ZH_WATCH_EXIT ? zui_lx_watch_proc(slot, of) : zui_lx_watch_fd(slot, of, 0u)) ? ZH_STOPPED : ZH_OK;
+}
+
+static void watch_stop(uint32_t slot) { zui_lx_watch_cancel(slot); }
+
+static uint64_t watch_told(void) {
+    uint64_t told = zui_lx_watch_ready();
+    for (uint32_t slot = 0; slot < ZH_WATCHES; slot++) if (told >> slot & 1u) zui_lx_watch_take(slot);
+    return told;
+}
+
 __attribute__((constructor)) static void linux_register(void) {
+    static const zh_watcher watcher = { .start = watch_start, .stop = watch_stop, .told = watch_told };
     static zh_system s = {
         .open = linux_open, .show = linux_show, .close = linux_close, .wait = linux_wait, .poll = linux_poll, .text = linux_text, .frames = linux_frames,
         .editor = linux_editor, .cursor = linux_cursor, .ground = linux_ground, .title = linux_title, .front = linux_front,
@@ -843,6 +857,7 @@ __attribute__((constructor)) static void linux_register(void) {
         .cpu_boot_present = linux_cpu_boot_present,
         .cpu_boot_retire = linux_cpu_boot_retire,
         .cpu_boot_resume = linux_cpu_boot_resume,
+        .watcher = &watcher,
     };
     s.uses = UINT64_MAX;  // nothing has to be declared
     s.caps = ZH_CAN_MANY_WINDOWS | 1ull << 2 | 1ull << 6;  // Clipboard, OpenUrl

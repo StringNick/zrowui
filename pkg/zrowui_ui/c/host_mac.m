@@ -22,6 +22,13 @@ extern int32_t zmb_loop_pump_begin_deferred(uint64_t user, uint64_t on_ready, ui
 extern void zmb_register_launch_defaults(void);
 extern int32_t zmb_loop_pump_step(uint32_t timeout_ms, uint32_t *out_events, uint32_t *out_woke);
 extern int32_t zmb_loop_pump_end(uint32_t *signals, uint32_t *runs, uint32_t *off_main, uint32_t *teardown_failed);
+extern int32_t zmb_loop_watch_fd(uint32_t slot, int32_t fd, uint32_t want_write);
+extern int32_t zmb_loop_watch_proc(uint32_t slot, int32_t pid);
+extern int32_t zmb_loop_watch_arm(uint32_t slot);
+extern int32_t zmb_loop_watch_cancel_begin(uint32_t slot);
+extern uint64_t zmb_loop_watch_cancel_wait(uint64_t slots);
+extern uint64_t zmb_loop_watch_ready_mask(void);
+extern int32_t zmb_loop_watch_take(uint32_t slot);
 extern int32_t zmb_guard_start(uint32_t threshold_ms, uint32_t say);
 extern int32_t zmb_guard_stop(void);
 extern int zl_wake(void);
@@ -353,12 +360,31 @@ static void mac_ax(uint32_t win, const uint8_t *packed, size_t len, const uint32
 
 static void mac_wake(void) { zl_wake(); }
 
+static void watch_stop(uint32_t slot) {
+    zmb_loop_watch_cancel_begin(slot);
+    // The descriptor may be closed after this.
+    zmb_loop_watch_cancel_wait(1ull << slot);
+}
+
+static int32_t watch_start(uint32_t slot, uint32_t what, int32_t of) {
+    if (!g_running) return ZH_UNAVAILABLE;
+    int32_t rc = what == ZH_WATCH_EXIT ? zmb_loop_watch_proc(slot, of) : zmb_loop_watch_fd(slot, of, 0u);
+    return rc ? ZH_STOPPED : zmb_loop_watch_arm(slot);
+}
+
+static uint64_t watch_told(void) {
+    uint64_t told = zmb_loop_watch_ready_mask();
+    for (uint32_t slot = 0; slot < ZH_WATCHES; slot++) if (told >> slot & 1u) zmb_loop_watch_take(slot);
+    return told;
+}
+
 __attribute__((constructor)) static void mac_register(void) {
     static const zh_tray tray = { .open = tray_open, .close = tray_close, .icon = tray_icon, .text = tray_text, .menu = tray_menu, .place = tray_place };
+    static const zh_watcher watcher = { .start = watch_start, .stop = watch_stop, .told = watch_told };
     static zh_system s = {
         .open = mac_open, .show = mac_show, .close = mac_close, .front = mac_front, .title = mac_title, .stand = mac_stand,
         .place = mac_place, .displays = zmb_displays_room, .native = mac_native, .wait = mac_wait, .stay = mac_stay, .poll = mac_poll, .text = mac_text, .frames = mac_frames,
-        .editor = mac_editor, .cursor = mac_cursor, .ax = mac_ax, .ask = zh_apple_ask, .info = zh_apple_info, .wake = mac_wake, .tray = &tray,
+        .editor = mac_editor, .cursor = mac_cursor, .ax = mac_ax, .ask = zh_apple_ask, .info = zh_apple_info, .wake = mac_wake, .tray = &tray, .watcher = &watcher,
     };
     s.uses = zh_apple_uses();
     s.caps = zh_apple_caps();
