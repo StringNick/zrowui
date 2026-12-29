@@ -48,5 +48,6 @@ It is more to write than a normal view, and most screens never need it. Measure 
 ## If something is off
 
 - **The list is empty.** It has no height. Give it `flex_grow(1.0f32).flex_basis(0.0f32).min_height(0.0f32)`.
-- **Rows are missing after a fast scroll.** `virtual_sync` is not called, or its answer is dropped.
+- **Rows are missing after a scroll.** Call `virtual_sync` after layout. If it returns `true`, build the list again before drawing.
+- **Blank space appears as you scroll past a tall row.** `virtual_list_kept` can reuse rows even when `axis.range()` changes. If you cache the parent, use the bounds and spacers from `last_range` in its signature. Do not overwrite `last_range` with `axis.range()`.
 - **It jumps when rows arrive.** Call `sync_keys`, and check that the keys are ids.
