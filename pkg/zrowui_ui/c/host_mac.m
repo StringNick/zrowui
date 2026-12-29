@@ -8,6 +8,11 @@
 extern int32_t zmb_win_open_plain(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t capture, void *host, void *mtl_device,
                                   uint64_t *out_id, void **out_layer);
 extern void zmb_win_show(uint64_t id);
+extern int32_t zmb_win_focus(uint64_t id);
+extern void zmb_win_set_title(uint64_t id, const char *title);
+extern uint32_t zmb_win_stand(uint64_t id, float place[4]);
+extern void zmb_win_set_place(uint64_t id, const float place[4]);
+extern uint32_t zmb_displays_room(float *rows, uint32_t cap);
 extern void zmb_win_destroy(uint64_t id);
 extern void zmb_win_size(uint64_t id, uint32_t *w_px, uint32_t *h_px, float *scale);
 extern void zmb_win_set_paused(uint64_t id, int32_t paused);
@@ -21,110 +26,228 @@ extern int32_t zmb_guard_start(uint32_t threshold_ms, uint32_t say);
 extern int32_t zmb_guard_stop(void);
 extern int zl_wake(void);
 extern void zmb_promote_foreground(void);
+extern int32_t zmb_app_delegate_install(void);
+extern void zmb_app_delegate_uninstall(void);
+extern int32_t zmb_app_lifecycle_poll(uint32_t *out_words, size_t words, uint8_t *out_bytes, size_t bytes_cap, uint32_t *out_bytes_len);
+extern int32_t zmb_app_termination_pending(void);
+extern int32_t zmb_app_reply_terminate(int32_t accept);
 
 // A turn of the loop longer than this is told of on stderr, with the functions it was in.
 enum { STALL_SAID_MS = 250 };
 
-static uint64_t g_queue, g_window;
-static bool g_guarded;
-static bool g_ax_enabled;
-static int g_last_cursor = -1;
+typedef struct mac_win {
+    uint64_t queue, id;  // both 0 while no window has the number
+    int cursor;
+    bool ax_on;
+} mac_win;
+
+static mac_win g_wins[ZH_WINDOWS + 1u];  // by number
+static uint32_t g_open, g_heard;         // how many there are, and whose event was polled last
+static uint32_t g_reason;                // why the loop was asked to stop
+static bool g_guarded, g_signaled;
 static NSMutableArray *g_watching;
 
-static void put_screen(void) {
-    if (!g_window) return;
+static void put_screen(uint32_t win) {
+    mac_win *w = &g_wins[win];
+    if (!w->id) return;
     zh_screen_info s = { .text_scale = 1.0f, .flags = 0u };
-    zmb_win_size(g_window, &s.w_px, &s.h_px, &s.scale);
+    zmb_win_size(w->id, &s.w_px, &s.h_px, &s.scale);
     NSAppearanceName look = [NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[ NSAppearanceNameAqua, NSAppearanceNameDarkAqua ]];
     if ([look isEqualToString:NSAppearanceNameDarkAqua]) s.flags |= ZH_SCREEN_DARK;
     NSWorkspace *ws = NSWorkspace.sharedWorkspace;
     if (ws.accessibilityDisplayShouldReduceMotion) s.flags |= ZH_SCREEN_REDUCED_MOTION;
     if (ws.accessibilityDisplayShouldIncreaseContrast) s.flags |= ZH_SCREEN_CONTRAST;
     if (NSApp.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft) s.flags |= ZH_SCREEN_RTL;
-    bool ax_on = ws.isVoiceOverEnabled || (g_queue && zui_macos_host_ax_queried(g_queue) != 0);
-    g_ax_enabled = ax_on;
-    if (ax_on) s.flags |= ZH_SCREEN_AX_ON;
-    zh_put_screen(&s);
+    w->ax_on = ws.isVoiceOverEnabled || zui_macos_host_ax_queried(w->queue) != 0;
+    if (w->ax_on) s.flags |= ZH_SCREEN_AX_ON;
+    zh_put_screen(win, &s);
 }
+
+static void put_screens(void) { for (uint32_t win = ZH_FIRST; win <= ZH_WINDOWS; win++) put_screen(win); }
 
 static void watch(NSNotificationCenter *center, NSNotificationName name, void (^then)(void)) {
     id token = [center addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; then(); }];
     [g_watching addObject:@[ center, token ]];
 }
 
-static void life(uint32_t what) { zh_push(ZH_EV_LIFE, &what, 1, NULL, 0, 0, NULL, 0); }
+static void life(uint32_t what) { zh_push(0, ZH_EV_LIFE, &what, 1, NULL, 0, 0, NULL, 0); }
 
-static int32_t mac_open(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device) {
-    if (g_window) return ZH_UNAVAILABLE;
-    zmb_promote_foreground();
-    zmb_register_launch_defaults();
-    [NSApplication sharedApplication];
-    if (NSApp.activationPolicy != NSApplicationActivationPolicyRegular) {
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+static void ask_to_quit(uint32_t who) { zh_push(0, ZH_EV_QUIT, &who, 1, NULL, 0, 0, NULL, 0); }
+
+// The first signal is a request the app may refuse, the second one is not. 1: the loop ends.
+static int on_trigger(void *user, uint32_t reason, uint32_t arg) {
+    (void)user; (void)arg;
+    if (reason == 2u && !g_signaled) { g_signaled = true; ask_to_quit(ZH_QUIT_SYSTEM); return 0; }
+    g_reason = reason;
+    return 1;
+}
+
+// What the delegate of the app was told. Reopening is done there: it brings a window back from the Dock.
+enum { LIFE_QUIT = 1, LIFE_OPEN_URLS = 4, LIFE_OPEN_FILES = 5 };
+
+// [1, count, then the length and the bytes of each], all words of 32 bits.
+static NSArray<NSString *> *names_of(const uint8_t *b, uint32_t len) {
+    NSMutableArray<NSString *> *out = [NSMutableArray new];
+    for (uint32_t at = 8, n; at + 4 <= len; at += 4 + n) {
+        memcpy(&n, b + at, 4);
+        if (n > len - at - 4) break;
+        NSString *name = [[NSString alloc] initWithBytes:b + at + 4 length:n encoding:NSUTF8StringEncoding];
+        if (name) [out addObject:name];
     }
-    g_queue = zui_macos_host_create();
-    if (!g_queue) return ZH_UNAVAILABLE;
-    void *layer = NULL;
-    int32_t rc = zmb_win_open_plain(title, w, h, bg_rgb, flags & 1u, (void *)(uintptr_t)zui_macos_host_ptr(g_queue), gpu_device, &g_window, &layer);
-    if (rc) {
-        zui_macos_host_destroy(g_queue);
-        g_queue = g_window = 0;
-        return rc;
+    return out;
+}
+
+static void tell(NSDictionary *event) {
+    NSData *json = [NSJSONSerialization dataWithJSONObject:event options:0 error:NULL];
+    if (json) zh_push_system(json.bytes, json.length);
+}
+
+static void hear_delegate(void) {
+    static uint8_t bytes[64 * 1024];  // the most it gives
+    uint32_t w[4], len;
+    while (zmb_app_lifecycle_poll(w, 4, bytes, sizeof bytes, &len) == 1) {
+        // A held Cmd+Q asks once.
+        if (w[0] == LIFE_QUIT && !w[3]) ask_to_quit(w[2] ? ZH_QUIT_SYSTEM : ZH_QUIT_PERSON);
+        if (w[0] != LIFE_OPEN_URLS && w[0] != LIFE_OPEN_FILES) continue;
+        NSArray<NSString *> *names = names_of(bytes, len);
+        if (!names.count) { fputs("zrowui: more was opened with the app at once than it can take, and nothing of it is told\n", stderr); continue; }
+        if (w[0] == LIFE_OPEN_FILES) tell(@{ @"Files" : @{ @"paths" : names } });
+        else for (NSString *url in names) tell(@{ @"Link" : @{ @"url" : url } });
     }
-    if (zmb_loop_pump_begin_deferred(g_queue, zui_loop_cb_ready(), zui_loop_cb_stopped(), 0, zui_loop_cb_trigger(), 1, 0)) {
-        zmb_win_destroy(g_window);
-        zui_macos_host_destroy(g_queue);
-        g_queue = g_window = 0;
-        return ZH_UNAVAILABLE;
-    }
+}
+
+static void mac_stay(void) { if (zmb_app_termination_pending()) zmb_app_reply_terminate(0); }
+
+static NSMenu *g_bar;
+
+// Cmd+Q and Cmd+H for an app that has no menu bar of its own.
+static void put_menu_bar(void) {
+    if (NSApp.mainMenu) return;
+    NSString *name = NSProcessInfo.processInfo.processName;
+    NSMenu *app = [NSMenu new];
+    [app addItemWithTitle:[@"Hide " stringByAppendingString:name] action:@selector(hide:) keyEquivalent:@"h"];
+    [app addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"].keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    [app addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
+    [app addItem:NSMenuItem.separatorItem];
+    [app addItemWithTitle:[@"Quit " stringByAppendingString:name] action:@selector(terminate:) keyEquivalent:@"q"];
+    NSMenu *bar = [NSMenu new];
+    [bar addItemWithTitle:@"" action:NULL keyEquivalent:@""].submenu = app;
+    NSApp.mainMenu = g_bar = bar;
+}
+
+// Cmd+W too, once the app is asked before a window closes. AppKit greys it out where the window in front has no close button.
+static void put_close_window(void) {
+    if (NSApp.mainMenu != g_bar || g_bar.numberOfItems > 1) return;
+    NSMenu *window = [[NSMenu alloc] initWithTitle:@"Window"];
+    [window addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
+    [g_bar addItemWithTitle:@"Window" action:NULL keyEquivalent:@""].submenu = window;
+}
+
+static void let_go(uint32_t win) {
+    mac_win *w = &g_wins[win];
+    if (w->id) zmb_win_destroy(w->id);
+    zui_macos_host_destroy(w->queue);
+    *w = (mac_win){ 0 };
+    if (g_heard == win) g_heard = 0;
+}
+
+// What all windows share: it comes with the first and goes with the last.
+static bool begin(void) {
+    g_reason = 0;
+    g_signaled = false;
+    if (zmb_loop_pump_begin_deferred((uint64_t)(uintptr_t)g_wins, 0, 0, 0, (uint64_t)(uintptr_t)on_trigger, 1, 0)) return false;
     g_guarded = zmb_guard_start(STALL_SAID_MS, 1) == 0;
+    zmb_app_delegate_install();
+    put_menu_bar();
     g_watching = [NSMutableArray new];
     NSNotificationCenter *own = NSNotificationCenter.defaultCenter;
     watch(own, NSApplicationDidBecomeActiveNotification, ^{ life(ZH_LIFE_ACTIVE); zh_apple_permission_look(); });
     watch(own, NSApplicationDidResignActiveNotification, ^{ life(ZH_LIFE_INACTIVE); });
     watch(own, NSApplicationDidHideNotification, ^{ life(ZH_LIFE_BACKGROUND); });
     watch(own, NSApplicationDidUnhideNotification, ^{ life(ZH_LIFE_FOREGROUND); });
-    watch(NSWorkspace.sharedWorkspace.notificationCenter, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, ^{ put_screen(); });
-    watch(NSDistributedNotificationCenter.defaultCenter, @"AppleInterfaceThemeChangedNotification", ^{ dispatch_async(dispatch_get_main_queue(), ^{ put_screen(); }); });
-    put_screen();
-    zh_put_surface(layer, ZH_SURFACE_METAL);
-    return ZH_OK;
+    watch(NSWorkspace.sharedWorkspace.notificationCenter, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, ^{ put_screens(); });
+    watch(NSDistributedNotificationCenter.defaultCenter, @"AppleInterfaceThemeChangedNotification", ^{ dispatch_async(dispatch_get_main_queue(), ^{ put_screens(); }); });
+    return true;
 }
 
-static void mac_show(void) {
-    if (!g_window) return;
-    zmb_win_show(g_window);
-}
-
-static void mac_close(void) {
-    if (!g_window) return;
+static void end(void) {
     for (NSArray *w in g_watching) [w[0] removeObserver:w[1]];
     g_watching = nil;
+    // The app ends, so a logout may go on.
+    if (zmb_app_termination_pending()) zmb_app_reply_terminate(1);
+    zmb_app_delegate_uninstall();
     if (g_guarded) zmb_guard_stop();
     uint32_t a, b, c, d;
     zmb_loop_pump_end(&a, &b, &c, &d);
-    zmb_win_destroy(g_window);
-    zui_macos_host_destroy(g_queue);
-    g_window = g_queue = 0;
-    g_ax_enabled = false;
-    g_last_cursor = -1;
+}
+
+static int32_t mac_open(uint32_t win, const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device) {
+    if (!g_open) {
+        zmb_promote_foreground();
+        zmb_register_launch_defaults();
+        [NSApplication sharedApplication];
+        if (NSApp.activationPolicy != NSApplicationActivationPolicyRegular) {
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        }
+    }
+    mac_win *at = &g_wins[win];
+    *at = (mac_win){ .queue = zui_macos_host_create(), .cursor = -1 };
+    if (!at->queue) return ZH_UNAVAILABLE;
+    void *layer = NULL;
+    int32_t rc = zmb_win_open_plain(title, w, h, bg_rgb, flags & ZH_OPEN_CAPTURE, (void *)(uintptr_t)zui_macos_host_ptr(at->queue), gpu_device, &at->id, &layer);
+    if (rc) at->id = 0;
+    else if (!g_open && !begin()) rc = ZH_UNAVAILABLE;
+    if (rc) { let_go(win); return rc; }
+    g_open++;
+    if (flags & ZH_OPEN_ASKS) put_close_window();
+    zui_macos_host_set_menu_first(at->queue, NSApp.mainMenu == g_bar);
+    put_screen(win);
+    zh_put_surface(win, layer, ZH_SURFACE_METAL);
+    return ZH_OK;
+}
+
+static void mac_show(uint32_t win) { zmb_win_show(g_wins[win].id); }
+
+static void mac_front(uint32_t win) { zmb_win_focus(g_wins[win].id); }
+static void mac_title(uint32_t win, const char *title) { zmb_win_set_title(g_wins[win].id, title); }
+static uint64_t mac_native(uint32_t win) { return g_wins[win].id; }
+static uint32_t mac_stand(uint32_t win, float place[4]) { return zmb_win_stand(g_wins[win].id, place); }
+
+static void mac_place(uint32_t win, const float place[4]) {
+    zmb_win_set_place(g_wins[win].id, place);
+    put_screen(win);
+}
+
+static void mac_close(uint32_t win) {
+    if (--g_open == 0) end();
+    let_go(win);
 }
 
 static int32_t mac_wait(uint32_t timeout_ms) {
-    if (!g_queue) return ZH_STOPPED;
-    uint32_t events, woke, ready, wakes, reason = 0;
+    if (!g_open) return ZH_STOPPED;
+    uint32_t events, woke;
     if (zmb_loop_pump_step(timeout_ms, &events, &woke)) return ZH_STOPPED;
-    zui_loop_state_poll(g_queue, &ready, &wakes, &reason);
-    zui_loop_state_reset(g_queue);
-    if (!g_ax_enabled && zui_macos_host_ax_queried(g_queue) != 0) put_screen();
-    return reason == 1u || reason == 2u ? ZH_STOPPED : ZH_OK;  // asked to stop, or a signal
+    hear_delegate();
+    uint32_t reason = g_reason;
+    g_reason = 0;
+    for (uint32_t win = ZH_FIRST; win <= ZH_WINDOWS; win++) {
+        const mac_win *w = &g_wins[win];
+        if (w->id && !w->ax_on && zui_macos_host_ax_queried(w->queue) != 0) put_screen(win);
+    }
+    return reason == 1u || reason == 2u ? ZH_STOPPED : ZH_OK;  // asked to stop, or a second signal
 }
 
-static int32_t mac_poll(uint32_t *u, float *f, uint64_t *ts_ns, uint8_t *chars, uint32_t *chars_len) {
-    if (!g_queue) return ZUI_EV_NONE;
-    int32_t kind = zui_macos_host_poll(g_queue, u, 8, f, 4, ts_ns, chars, 16, chars_len);
+static int32_t mac_poll(uint32_t *win, uint32_t *u, float *f, uint64_t *ts_ns, uint8_t *chars, uint32_t *chars_len) {
+    uint32_t first = 0;
+    uint64_t place = 0, at = 0;
+    for (uint32_t i = ZH_FIRST; i <= ZH_WINDOWS; i++) {
+        if (zui_macos_host_waits(g_wins[i].queue, &at) && (!first || at < place)) { place = at; first = i; }
+    }
+    if (!first) return ZH_EV_NONE;
+    *win = g_heard = first;
+    int32_t kind = zui_macos_host_poll(g_wins[first].queue, u, 8, f, 4, ts_ns, chars, 16, chars_len);
     if (kind == ZUI_EV_RESIZE) {
-        put_screen();
+        put_screen(first);
         return ZH_EV_WAKE;
     }
     // Seen again after it was covered: what is on the layer may be old.
@@ -132,34 +255,36 @@ static int32_t mac_poll(uint32_t *u, float *f, uint64_t *ts_ns, uint8_t *chars, 
     return kind;
 }
 
-static int32_t mac_text(uint8_t *out, size_t cap, uint32_t *len) { return g_queue ? zui_macos_host_event_text(g_queue, out, cap, len) : -1; }
-static void mac_frames(int on) { if (g_window) zmb_win_set_paused(g_window, !on); }
-static void mac_cursor(int kind) {
-    if (!g_window || kind == g_last_cursor) return;
-    g_last_cursor = kind;
-    zmb_win_set_cursor(g_window, kind);
+static int32_t mac_text(uint8_t *out, size_t cap, uint32_t *len) { return zui_macos_host_event_text(g_wins[g_heard].queue, out, cap, len); }
+static void mac_frames(uint32_t win, int on) { zmb_win_set_paused(g_wins[win].id, !on); }
+static void mac_cursor(uint32_t win, int kind) {
+    mac_win *w = &g_wins[win];
+    if (kind == w->cursor) return;
+    w->cursor = kind;
+    zmb_win_set_cursor(w->id, kind);
 }
 
-static void mac_editor(const zh_editor *e) {
-    if (!g_queue || !e) return;
-    zui_macos_host_set_text_active(g_queue, e->active ? 1 : 0);
-    if (e->active) zui_macos_host_set_caret(g_queue, e->caret[0], e->caret[1], e->caret[2], e->caret[3]);
+static void mac_editor(uint32_t win, const zh_editor *e) {
+    uint64_t queue = g_wins[win].queue;
+    zui_macos_host_set_text_active(queue, e->active ? 1 : 0);
+    if (e->active) zui_macos_host_set_caret(queue, e->caret[0], e->caret[1], e->caret[2], e->caret[3]);
 }
 
-static void mac_ax(const uint8_t *packed, size_t len, const uint32_t *dropped, size_t dropped_count, int layout_changed, uint32_t focus_index, uint32_t focus_generation) {
-    if (!g_queue || !g_window) return;
-    zui_macos_host_set_ax_tree(g_queue, packed, len, dropped, dropped_count);
-    zmb_win_ax_changed(g_window, layout_changed, focus_index, focus_generation);
+static void mac_ax(uint32_t win, const uint8_t *packed, size_t len, const uint32_t *dropped, size_t dropped_count, int layout_changed, uint32_t focus_index, uint32_t focus_generation) {
+    zui_macos_host_set_ax_tree(g_wins[win].queue, packed, len, dropped, dropped_count);
+    zmb_win_ax_changed(g_wins[win].id, layout_changed, focus_index, focus_generation);
 }
 
 static void mac_wake(void) { zl_wake(); }
 
 __attribute__((constructor)) static void mac_register(void) {
     static zh_system s = {
-        .open = mac_open, .show = mac_show, .close = mac_close, .wait = mac_wait, .poll = mac_poll, .text = mac_text, .frames = mac_frames,
+        .open = mac_open, .show = mac_show, .close = mac_close, .front = mac_front, .title = mac_title, .stand = mac_stand,
+        .place = mac_place, .displays = zmb_displays_room, .native = mac_native, .wait = mac_wait, .stay = mac_stay, .poll = mac_poll, .text = mac_text, .frames = mac_frames,
         .editor = mac_editor, .cursor = mac_cursor, .ax = mac_ax, .ask = zh_apple_ask, .info = zh_apple_info, .wake = mac_wake,
     };
     s.uses = zh_apple_uses();
     s.caps = zh_apple_caps();
+    if ([NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleURLTypes"]) s.caps |= ZH_CAN_LINKS;
     zh_register(&s);
 }

@@ -52,7 +52,7 @@ UIViewController *zh_ios_front(void) {
 }
 
 static uint64_t ns_of(NSTimeInterval t) { return (uint64_t)(t * 1e9); }
-static void life(uint32_t what) { zh_push(ZH_EV_LIFE, &what, 1, NULL, 0, 0, NULL, 0); }
+static void life(uint32_t what) { zh_push(0, ZH_EV_LIFE, &what, 1, NULL, 0, 0, NULL, 0); }
 
 void zh_ios_put_screen(void) {
     ZhView *v = g_view;
@@ -74,7 +74,7 @@ void zh_ios_put_screen(void) {
     if (UIAccessibilityIsReduceMotionEnabled()) s.flags |= ZH_SCREEN_REDUCED_MOTION;
     if (v.asked || UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsSwitchControlRunning()) s.flags |= ZH_SCREEN_AX_ON;
     if (t.layoutDirection == UITraitEnvironmentLayoutDirectionRightToLeft) s.flags |= ZH_SCREEN_RTL;
-    zh_put_screen(&s);
+    zh_put_screen(ZH_FIRST, &s);
 }
 
 // ---- The view ----
@@ -128,7 +128,7 @@ void zh_ios_put_screen(void) {
     if (px.width >= 1 && px.height >= 1) l.drawableSize = px;
     zh_ios_put_screen();
     // The rotation shows the old and the new picture over each other: the new one has to be there when it begins.
-    if (turned && UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) zh_wait_presented((uint32_t)px.width, (uint32_t)px.height, 120);
+    if (turned && UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) zh_wait_presented(ZH_FIRST, (uint32_t)px.width, (uint32_t)px.height, 120);
 }
 
 - (void)keyboardMoves:(NSNotification *)n {
@@ -148,7 +148,7 @@ void zh_ios_put_screen(void) {
     self.link = nil;
 }
 
-- (void)onFrame:(CADisplayLink *)link { zh_push_frame((float)(link.duration * 1000)); }
+- (void)onFrame:(CADisplayLink *)link { zh_push_frame(ZH_FIRST, (float)(link.duration * 1000)); }
 
 - (void)tick:(BOOL)on {
     if (!self.link) {
@@ -175,7 +175,7 @@ void zh_ios_put_screen(void) {
         }
         CGPoint p = [t locationInView:self];
         CGFloat force = t.maximumPossibleForce > 0 ? t.force / t.maximumPossibleForce : 0;
-        zh_push_touch(what, id_.unsignedIntValue, (float)p.x, (float)p.y, (float)force, ns_of(t.timestamp));
+        zh_push_touch(ZH_FIRST, what, id_.unsignedIntValue, (float)p.x, (float)p.y, (float)force, ns_of(t.timestamp));
         if (what == ZH_TOUCH_UP || what == ZH_TOUCH_CANCEL) [self.fingers removeObjectForKey:t];
     }
 }
@@ -192,7 +192,7 @@ void zh_ios_put_screen(void) {
     if (pan.state == UIGestureRecognizerStateBegan) phase = ZH_BACK_BEGIN;
     else if (pan.state == UIGestureRecognizerStateEnded) phase = at[0] > 0.4f || [pan velocityInView:self].x > 500 ? ZH_BACK_COMMIT : ZH_BACK_CANCEL;
     else if (pan.state != UIGestureRecognizerStateChanged) phase = ZH_BACK_CANCEL;
-    zh_push(ZH_EV_BACK, &phase, 1, at, 3, 0, NULL, 0);
+    zh_push(ZH_FIRST, ZH_EV_BACK, &phase, 1, at, 3, 0, NULL, 0);
 }
 
 // ---- Keys of a keyboard on a desk ----
@@ -253,7 +253,7 @@ BOOL zh_ios_keys(NSSet<UIPress *> *presses, BOOL down, BOOL typing) {
         if (f & UIKeyModifierAlternate) u[1] |= ZH_MOD_ALT;
         if (f & UIKeyModifierCommand) u[1] |= ZH_MOD_META;
         NSData *d = [name dataUsingEncoding:NSUTF8StringEncoding];
-        zh_push(ZH_EV_KEY, u, 3, NULL, 0, ns_of(p.timestamp), d.bytes, d.length);
+        zh_push(ZH_FIRST, ZH_EV_KEY, u, 3, NULL, 0, ns_of(p.timestamp), d.bytes, d.length);
     }
     return all;
 }
@@ -279,9 +279,9 @@ static void show_ground(uint32_t rgb) {
     [g_controller setNeedsStatusBarAppearanceUpdate];
 }
 
-static void ios_ground(uint32_t rgb) { on_main(^{ show_ground(rgb); }); }
+static void ios_ground(uint32_t win, uint32_t rgb) { (void)win; on_main(^{ show_ground(rgb); }); }
 
-static int32_t ios_open(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device) {
+static int32_t ios_open(uint32_t win, const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device) {
     (void)title; (void)w; (void)h;
     __block int32_t rc = ZH_UNAVAILABLE;
     void (^work)(void) = ^{
@@ -294,7 +294,7 @@ static int32_t ios_open(const char *title, uint32_t w, uint32_t h, uint32_t bg_r
         l.opaque = YES;
         show_ground(bg_rgb);
         g_view.opened = YES;
-        if (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) zh_put_surface((__bridge void *)l, ZH_SURFACE_METAL);
+        if (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) zh_put_surface(win, (__bridge void *)l, ZH_SURFACE_METAL);
         rc = ZH_OK;
     };
     if (NSThread.isMainThread) work();
@@ -303,15 +303,17 @@ static int32_t ios_open(const char *title, uint32_t w, uint32_t h, uint32_t bg_r
 }
 
 // The app may open its window again: a benchmark does it for each of its scenarios.
-static void ios_close(void) {
+static void ios_close(uint32_t win) {
+    (void)win;
     void (^work)(void) = ^{ g_view.opened = NO; [g_view tick:NO]; };
     if (NSThread.isMainThread) work();
     else dispatch_sync(dispatch_get_main_queue(), work);
 }
 
-static void ios_frames(int on) { on_main(^{ [g_view tick:on != 0]; }); }
+static void ios_frames(uint32_t win, int on) { (void)win; on_main(^{ [g_view tick:on != 0]; }); }
 
-static void ios_editor(const zh_editor *e) {
+static void ios_editor(uint32_t win, const zh_editor *e) {
+    (void)win;
     zh_editor copy = *e;
     NSData *text = [NSData dataWithBytes:e->text length:e->text_len];
     on_main(^{
@@ -321,10 +323,10 @@ static void ios_editor(const zh_editor *e) {
     });
 }
 
-static void ios_back(int on) { on_main(^{ g_back.enabled = on != 0; }); }
+static void ios_back(uint32_t win, int on) { (void)win; on_main(^{ g_back.enabled = on != 0; }); }
 
-static void ios_ax(const uint8_t *packed, size_t len, const uint32_t *dropped, size_t dropped_count, int layout_changed, uint32_t focus_index, uint32_t focus_generation) {
-    (void)dropped; (void)dropped_count; (void)focus_index; (void)focus_generation;
+static void ios_ax(uint32_t win, const uint8_t *packed, size_t len, const uint32_t *dropped, size_t dropped_count, int layout_changed, uint32_t focus_index, uint32_t focus_generation) {
+    (void)win; (void)dropped; (void)dropped_count; (void)focus_index; (void)focus_generation;
     NSData *d = [NSData dataWithBytes:packed length:len];
     on_main(^{
         [g_view.tree takePacked:d];
@@ -393,13 +395,13 @@ static void start_app(void) {
     (void)scene;
     life(ZH_LIFE_BACKGROUND);
     // Work for the GPU from here on would end the process. The app has also heard of the background when this comes back.
-    if (g_view.opened) zh_take_surface(2000);
+    if (g_view.opened) zh_take_surface(ZH_FIRST, 2000);
 }
 - (void)sceneWillEnterForeground:(UIScene *)scene {
     (void)scene;
     life(ZH_LIFE_FOREGROUND);
     zh_ios_put_screen();
-    if (g_view.opened) zh_put_surface((__bridge void *)g_view.layer, ZH_SURFACE_METAL);
+    if (g_view.opened) zh_put_surface(ZH_FIRST, (__bridge void *)g_view.layer, ZH_SURFACE_METAL);
 }
 @end
 

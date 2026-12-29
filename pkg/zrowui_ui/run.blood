@@ -323,14 +323,49 @@ fn kept_clear<Msg>(move view: View<Msg>, s: zrowui_host.Screen) -> View<Msg> {
 const REST_MS: u32 = 60_000u32
 /// The display tells when it wants a frame. Without word for so long, one is drawn anyway.
 const TICK_LATE_MS: u32 = 100u32
-/// Asks of the loop itself, beside those of the app.
+/// Asks of the loop itself, beside those of the app: this bit, the number of the window that asked, and what it asked for.
 const OWN_ASK: u64 = 0x8000_0000_0000_0000u64
-const OWN_MENU: u64 = 0x8000_0000_0000_0002u64
-const OWN_CAMERA: u64 = 0x8000_0000_0000_0003u64
-const OWN_CAMERA_LOOK: u64 = 0x8000_0000_0000_0004u64
+const ASK_PASTE: u64 = 0u64
+const ASK_COPY: u64 = 1u64
+const ASK_MENU: u64 = 2u64
+const ASK_CAMERA: u64 = 3u64
+const ASK_CAMERA_LOOK: u64 = 4u64
 
+fn own_ask(win: u32, what: u64) -> u64 { OWN_ASK | (win.to_u64() << 8u32) | what }
+
+/// An event of the host, with the room for what it carries.
+struct HostEvent { win: u32, kind: i32, ts: u64, clen: u32, bufs: NativeBuffers }
+
+fn HostEvent.new() -> HostEvent { HostEvent { win: 0u32, kind: EV_NONE, ts: 0u64, clen: 0u32, bufs: NativeBuffers.new() } }
+
+/// Takes the next one that waits. False when none does.
+fn HostEvent.next(mut e: HostEvent) -> bool needs { zrowui_host.HostC } {
+    e.win = 0u32
+    e.ts = 0u64
+    e.clen = 0u32
+    e.kind = zrowui_host.HostC.poll(
+        mut e.win,
+        mut e.bufs.u32s.items.slice_mut(0u64, 8u64), mut e.bufs.f32s.items.slice_mut(0u64, 4u64), mut e.ts,
+        mut e.bufs.chars.items.slice_mut(0u64, 16u64), mut e.clen,
+    )
+    e.kind != EV_NONE
+}
+
+/// The ask that an `EV_ANSWER` answers.
+fn HostEvent.ask_id(e: HostEvent) -> u64 { e.bufs.u32s[0].to_u64() | (e.bufs.u32s[1].to_u64() << 32u32) }
+
+/// What the app is told by an event that is of no window.
+fn HostEvent.told(e: HostEvent) -> Option<zrowui_host.SystemEvent> needs { zrowui_host.HostC } {
+    if e.kind == zrowui_host.EV_LIFE { return life_event(e.bufs.u32s[0]) }
+    if e.kind == zrowui_host.EV_SYSTEM { return zrowui_host.system_event_of(zrowui_host.host_text()) }
+    if e.kind == zrowui_host.EV_ANSWER && e.ask_id() < OWN_ASK { return .Some(.Answer { id: e.ask_id(), reply: zrowui_host.reply_of(e.bufs.u32s[2], zrowui_host.host_text()) }) }
+    .None
+}
+
+/// What is the loop's of a window, beside its session.
 struct HostLoop {
-    bufs: NativeBuffers
+    /// The number of the window in `HostC`.
+    win: u32
     ticked: bool
     closed: bool
     gpu_ready: bool
@@ -353,6 +388,23 @@ struct HostLoop {
     touch: Touch
     feel: PhoneFeel
     camera: zrowui_host.CameraWatch
+}
+
+fn HostLoop.new(win: u32) -> HostLoop {
+    HostLoop {
+        win: win, ticked: false, closed: false, gpu_ready: false, cpu_boot: false, vk_bg_started: false, vk_bg_failed: false, pending_surface: 0u64, pending_kind: 0u32,
+        surface: 0u64, generation: 0u32, shown: false, frames_on: false, back_on: false, cursor_kind: -1i32, drawn_ns: 0u64, pasting: false,
+        editor: EditorSync.new(), touch: Touch.new(), feel: PhoneFeel.new(), camera: zrowui_host.CameraWatch.new(),
+    }
+}
+
+/// While the display ticks it says when: more than one frame for a tick would only wait in a queue.
+fn HostLoop.is_due(l: HostLoop) -> bool needs { zrowui_ffi_shims.ThreadShimC } { !l.frames_on || l.ticked || !l.shown || zrowui_ffi_shims.monotonic_ns() >= l.drawn_ns + TICK_LATE_MS.to_u64() * 1_000_000u64 }
+
+/// Hears everything the app hears.
+fn HostLoop.camera_hears(mut l: HostLoop, e: zrowui_host.SystemEvent, caps: zrowui_host.Caps) needs { zrowui_host.HostC } {
+    l.camera.hear(e)
+    if e == .Active && l.camera.is_denied() { let _ = zrowui_host.send_ask(own_ask(l.win, ASK_CAMERA_LOOK), .ReadPermission { of: .Camera }, caps) }
 }
 
 fn apply_screen<Msg>(mut s: AppSession<Msg>, screen: zrowui_host.Screen) {
@@ -389,12 +441,81 @@ fn deliver<State: std.Storable, Msg: std.Clone + std.Storable>(
     some
 }
 
+/// What an event of a window leaves to its loop.
+struct Heard {
+    /// The view may look different.
+    dirty: bool
+    screen: Option<zrowui_host.Screen>
+    told: Option<zrowui_host.SystemEvent>
+    /// The keyboard of a phone changed the text: `EditorSync.settle` follows when the app has heard the messages.
+    typed: bool
+}
+
+fn hear_event<Msg: std.Clone + std.Storable>(mut sess: AppSession<Msg>, mut l: HostLoop, ev: HostEvent, mut watch: WindowWatch) -> Heard needs { zrowui_host.HostC, zrowui_ffi_shims.ThreadShimC, zrowui_haptics.HapticsC } {
+    let (kind, ts) = (ev.kind, ev.ts)
+    let (a, b, c) = (ev.bufs.u32s[0], ev.bufs.u32s[1], ev.bufs.u32s[2])
+    let (x, y) = (ev.bufs.f32s[0], ev.bufs.f32s[1])
+    let heard = Heard { dirty: false, screen: .None, told: .None, typed: false }
+    let felt = sess.pointer_feedback_stamp()
+    if kind == EV_FRAME { l.ticked = true; watch.tick(x); sess.engine.renderer.needs_frame = true }
+    // The app has this window only, so it ends with it.
+    else if kind == EV_CLOSE || kind == zrowui_host.EV_QUIT { l.closed = true }
+    else if kind == zrowui_host.EV_WAKE || kind == zrowui_host.EV_SURFACE { heard.dirty = true }
+    else if kind == zrowui_host.EV_SCREEN {
+        let screen = screen_now(l.win)
+        apply_screen(mut sess, screen)
+        heard.screen = .Some(screen)
+        heard.told = .Some(.Screen)
+    }
+    else if kind == zrowui_host.EV_BACK {
+        let phase: zrowui_host.BackPhase = match a { 0u32 => .Begin, 1u32 => .Progress, 2u32 => .Commit, _ => .Cancel }
+        if !sess.take_back(mut l.touch, phase, x, y, zrowui_ffi_shims.monotonic_ns()) { heard.told = back_event(a, x) }
+    }
+    else if kind == zrowui_host.EV_ANSWER && ev.ask_id() >= OWN_ASK {
+        let id = ev.ask_id()
+        let reply = zrowui_host.reply_of(c, zrowui_host.host_text())
+        if id == own_ask(l.win, ASK_PASTE) {
+            l.pasting = false
+            let _ = sess.paste(if reply is .Text { text } { text.clone() } else { "" })
+        } else if id == own_ask(l.win, ASK_MENU) {
+            if reply is .Text { text } { edit_by_name<Msg>(mut sess, text) }
+        } else if id == own_ask(l.win, ASK_CAMERA) {
+            heard.told = l.camera.answered(reply)
+        } else if id == own_ask(l.win, ASK_CAMERA_LOOK) {
+            l.camera.hear(.Answer { id: id, reply: move reply })
+            heard.dirty = true
+        }
+    }
+    else if kind == zrowui_host.EV_LIFE || kind == zrowui_host.EV_SYSTEM || kind == zrowui_host.EV_ANSWER { heard.told = ev.told() }
+    else if kind == zrowui_host.EV_PICTURE { sess.take_picture() }
+    else if kind == zrowui_host.EV_TOUCH { watch.touched(ts); sess.take_touch(mut l.touch, TouchKind.of_word(a), b, x, y, ts) }
+    else if kind == zrowui_host.EV_KEY {
+        let k = zrowui_engine.HostInput.key_press(if a == 1u32 { .KeyDown } else { .KeyUp }, zrowui_host.host_text(), 0u32, b, ts)
+        k.repeat = c != 0u32
+        sess.feed(k)
+    }
+    else if kind == zrowui_host.EV_FIELD {
+        l.editor.take(mut sess, ev.bufs.u32s.view_of(), zrowui_host.host_text(), ts)
+        heard.typed = true
+    }
+    else {
+        let carries = kind == EV_TEXT_INSERT || kind == EV_TEXT_MARK || kind == EV_DROP
+        let body: Vec<u8> = if carries { zrowui_host.host_bytes() } else { [] }
+        let took = sess.take_polled(kind, ev.bufs, ev.clen, ts, body)
+        if took == .Wheel || took == .Drop { sess.engine.renderer.needs_frame = true }
+    }
+    // A button under the pointer, a press, the caret of a field that got the focus: no handler speaks of them.
+    if sess.pointer_feedback_stamp() != felt { sess.engine.renderer.needs_frame = true }
+    heard
+}
+
 /// Everything that waits, in order. True when the views may look different.
 fn take_events<State: std.Storable, Msg: std.Clone + std.Storable>(
     mut sess: AppSession<Msg>,
     mut state: State,
     mut desk: zrowui_host.Desk,
     mut l: HostLoop,
+    mut ev: HostEvent,
     mut watch: WindowWatch,
     take: (mut State, move Msg, move UiEvent, mut zrowui_host.Desk) -> bool,
     system: (mut State, move zrowui_host.SystemEvent, mut zrowui_host.Desk) -> (),
@@ -402,67 +523,17 @@ fn take_events<State: std.Storable, Msg: std.Clone + std.Storable>(
     let dirty = false
     loop () {
         serve_board<Msg>(mut sess, mut l, desk.screen.caps)
-        let ts: u64 = 0u64
-        let clen: u32 = 0u32
-        let kind = zrowui_host.HostC.poll(
-            mut l.bufs.u32s.items.slice_mut(0u64, 8u64), mut l.bufs.f32s.items.slice_mut(0u64, 4u64), mut ts,
-            mut l.bufs.chars.items.slice_mut(0u64, 16u64), mut clen,
-        )
-        if kind == EV_NONE { break }
-        let (a, b, c) = (l.bufs.u32s[0], l.bufs.u32s[1], l.bufs.u32s[2])
-        let told: Option<zrowui_host.SystemEvent> = .None
-        if kind == EV_FRAME { l.ticked = true; watch.tick(l.bufs.f32s[0]); sess.engine.renderer.needs_frame = true }
-        else if kind == EV_CLOSE { l.closed = true }
-        else if kind == zrowui_host.EV_WAKE || kind == zrowui_host.EV_SURFACE { dirty = true }
-        else if kind == zrowui_host.EV_SCREEN {
-            desk.screen = screen_now()
-            apply_screen(mut sess, desk.screen)
-            told = .Some(.Screen)
-        }
-        else if kind == zrowui_host.EV_LIFE { told = life_event(a) }
-        else if kind == zrowui_host.EV_BACK {
-            let phase: zrowui_host.BackPhase = match a { 0u32 => .Begin, 1u32 => .Progress, 2u32 => .Commit, _ => .Cancel }
-            if !sess.take_back(mut l.touch, phase, l.bufs.f32s[0], l.bufs.f32s[1], zrowui_ffi_shims.monotonic_ns()) { told = back_event(a, l.bufs.f32s[0]) }
-        }
-        else if kind == zrowui_host.EV_SYSTEM { told = zrowui_host.system_event_of(zrowui_host.host_text()) }
-        else if kind == zrowui_host.EV_ANSWER {
-            let id = a.to_u64() | (b.to_u64() << 32u32)
-            let reply = zrowui_host.reply_of(c, zrowui_host.host_text())
-            if id == OWN_ASK {
-                l.pasting = false
-                let _ = sess.paste(if reply is .Text { text } { text.clone() } else { "" })
-            } else if id == OWN_MENU {
-                if reply is .Text { text } { edit_by_name<Msg>(mut sess, text) }
-            } else if id == OWN_CAMERA {
-                told = l.camera.answered(reply)
-            } else if id == OWN_CAMERA_LOOK {
-                l.camera.hear(.Answer { id: id, reply: move reply })
-                dirty = true
-            } else if id < OWN_ASK {
-                told = .Some(.Answer { id: id, reply: move reply })
-            }
-        }
-        else if kind == zrowui_host.EV_PICTURE { sess.take_picture() }
-        else if kind == zrowui_host.EV_TOUCH { watch.touched(ts); sess.take_touch(mut l.touch, TouchKind.of_word(a), b, l.bufs.f32s[0], l.bufs.f32s[1], ts) }
-        else if kind == zrowui_host.EV_KEY {
-            let k = zrowui_engine.HostInput.key_press(if a == 1u32 { .KeyDown } else { .KeyUp }, zrowui_host.host_text(), 0u32, b, ts)
-            k.repeat = c != 0u32
-            sess.feed(k)
-        }
-        else if kind == zrowui_host.EV_FIELD {
-            l.editor.take(mut sess, l.bufs.u32s.view_of(), zrowui_host.host_text(), ts)
+        // There is one window here, so all that comes is for it.
+        if !ev.next() { break }
+        let Heard { dirty: other, screen, told, typed } = hear_event<Msg>(mut sess, mut l, ev, mut watch)
+        if other { dirty = true }
+        if screen is .Some(s) { desk.screen = s }
+        if typed {
             if deliver<State, Msg>(mut sess, mut state, mut desk, take) { dirty = true }
-            l.editor.settle(mut sess, l.bufs.u32s.view_of(), ts)
-        }
-        else {
-            let carries = kind == EV_TEXT_INSERT || kind == EV_TEXT_MARK || kind == EV_DROP
-            let body: Vec<u8> = if carries { zrowui_host.host_bytes() } else { [] }
-            let ev = sess.take_polled(kind, l.bufs, clen, ts, body)
-            if ev == .Wheel || ev == .Drop { sess.engine.renderer.needs_frame = true }
+            l.editor.settle(mut sess, ev.bufs.u32s.view_of(), ev.ts)
         }
         if move told is .Some(e) {
-            l.camera.hear(e)
-            if e == .Active && l.camera.is_denied() { let _ = zrowui_host.send_ask(OWN_CAMERA_LOOK, .ReadPermission { of: .Camera }, desk.screen.caps) }
+            l.camera_hears(e, desk.screen.caps)
             system(mut state, move e, mut desk)
             dirty = true
         }
@@ -473,16 +544,18 @@ fn take_events<State: std.Storable, Msg: std.Clone + std.Storable>(
 
 /// Copy and paste of the fields. The text to paste comes as an answer: the system may ask the person first.
 fn serve_board<Msg>(mut s: AppSession<Msg>, mut l: HostLoop, caps: zrowui_host.Caps) needs { zrowui_host.HostC } {
-    if s.take_copied() is .Some(text) { let _ = zrowui_host.send_ask(OWN_ASK + 1u64, .Copy { text: text }, caps) }
+    if s.take_copied() is .Some(text) { let _ = zrowui_host.send_ask(own_ask(l.win, ASK_COPY), .Copy { text: text }, caps) }
     if s.wants_paste() && !l.pasting {
-        l.pasting = zrowui_host.send_ask(OWN_ASK, .Paste, caps).is_none()
+        l.pasting = zrowui_host.send_ask(own_ask(l.win, ASK_PASTE), .Paste, caps).is_none()
         if !l.pasting { let _ = s.paste("") }
     }
 }
 
 /// What the time does to a finger, and what a finger asked of the system.
 fn serve_touch<Msg>(mut s: AppSession<Msg>, mut l: HostLoop) needs { zrowui_host.HostC, zrowui_ffi_shims.ThreadShimC, zrowui_haptics.HapticsC } {
+    let felt = s.pointer_feedback_stamp()
     s.touch_turn(mut l.touch, zrowui_ffi_shims.monotonic_ns())
+    if s.pointer_feedback_stamp() != felt { s.engine.renderer.needs_frame = true }
 }
 
 /// After a frame, when what was selected has its place.
@@ -491,26 +564,24 @@ fn serve_menu<Msg>(mut s: AppSession<Msg>, mut l: HostLoop, caps: zrowui_host.Ca
     l.touch.menu = false
     let m = s.edit_menu([l.touch.from.x, l.touch.from.y], l.touch.knobs.ends)
     if m.cut || m.copy || m.paste || m.select_all {
-        let _ = zrowui_host.send_ask(OWN_MENU, .EditMenu { at: m.at, cut: m.cut, copy: m.copy, paste: m.paste, select_all: m.select_all }, caps)
+        let _ = zrowui_host.send_ask(own_ask(l.win, ASK_MENU), .EditMenu { at: m.at, cut: m.cut, copy: m.copy, paste: m.paste, select_all: m.select_all }, caps)
     }
 }
 
-/// Starts, changes and stops the camera as the mounted view wants it. True when the app was told something.
-fn serve_camera<State: std.Storable, Msg: std.Clone + std.Storable>(
-    mut s: AppSession<Msg>, mut state: State, mut desk: zrowui_host.Desk, mut l: HostLoop, system: (mut State, move zrowui_host.SystemEvent, mut zrowui_host.Desk) -> (),
-) -> bool needs { zrowui_host.HostC } {
-    let some = false
+/// Starts, changes and stops the camera as the mounted view wants it. What the app has to be told of it.
+fn serve_camera<Msg>(mut s: AppSession<Msg>, mut l: HostLoop, caps: zrowui_host.Caps) -> Vec<zrowui_host.SystemEvent> needs { zrowui_host.HostC } {
+    let told: Vec<zrowui_host.SystemEvent> = []
     if l.camera.next(s.camera()) is .Some(ask) {
         let stops = ask == .CameraStop
-        if zrowui_host.send_ask(OWN_CAMERA, ask, desk.screen.caps) is .Some(reply) && !stops && l.camera.answered(reply) is .Some(e) { system(mut state, move e, mut desk); some = true }
-        if stops { s.drop_picture(); system(mut state, .Camera { state: .Stopped { why: .Gone } }, mut desk); some = true }
+        if zrowui_host.send_ask(own_ask(l.win, ASK_CAMERA), ask, caps) is .Some(reply) && !stops && l.camera.answered(reply) is .Some(e) { told.push(e) }
+        if stops { s.drop_picture(); told.push(.Camera { state: .Stopped { why: .Gone } }) }
     }
-    some
+    told
 }
 
 /// What the host says of the screen, with the haptics, which have a package of their own on every system.
-fn screen_now() -> zrowui_host.Screen needs { zrowui_host.HostC, zrowui_haptics.HapticsC } {
-    let s = zrowui_host.read_screen()
+fn screen_now(win: u32) -> zrowui_host.Screen needs { zrowui_host.HostC, zrowui_haptics.HapticsC } {
+    let s = zrowui_host.read_screen(win)
     if zrowui_haptics.device() != .None { s.caps = s.caps.with(.Haptics) }
     s
 }
@@ -521,23 +592,19 @@ fn feel(kind: zrowui_host.Haptic) needs { zrowui_haptics.HapticsC } {
     })
 }
 
-/// Hands on what the app asked for in this turn. An ask that gets no answer from the system gets one from here.
-fn send_asks<State: std.Storable>(mut state: State, mut desk: zrowui_host.Desk, system: (mut State, move zrowui_host.SystemEvent, mut zrowui_host.Desk) -> ()) -> bool needs { zrowui_host.HostC, zrowui_haptics.HapticsC } {
-    let some = false
-    // An answer may ask again; a chain of refusals ends with the turn.
-    for _round in 0u32..4u32 {
-        if desk.asks.is_empty() { return some }
-        for a in move std.mem.replace<Vec<(u64, zrowui_host.HostAsk)>>(mut desk.asks, []) {
-            let (id, ask) = move a
-            let known: Option<zrowui_host.HostReply> = if ask is .Haptic { kind } && desk.can(.Haptics) { feel(kind); .Some(.Done) } else { zrowui_host.send_ask(id, ask, desk.screen.caps) }
-            if known is .Some(reply) {
-                system(mut state, .Answer { id: id, reply: reply }, mut desk)
-                some = true
-            }
-        }
+/// Hands on what the app asked for. An ask that gets no answer from the system has it here.
+fn send_asks(mut desk: zrowui_host.Desk) -> Vec<zrowui_host.SystemEvent> needs { zrowui_host.HostC, zrowui_haptics.HapticsC } {
+    let known: Vec<zrowui_host.SystemEvent> = []
+    for a in move std.mem.replace<Vec<(u64, zrowui_host.HostAsk)>>(mut desk.asks, []) {
+        let (id, ask) = move a
+        let reply: Option<zrowui_host.HostReply> = if ask is .Haptic { kind } && desk.can(.Haptics) { feel(kind); .Some(.Done) } else { zrowui_host.send_ask(id, ask, desk.screen.caps) }
+        if move reply is .Some(r) { known.push(.Answer { id: id, reply: move r }) }
     }
-    some
+    known
 }
+
+/// An answer may ask again; a chain of refusals ends with the turn.
+const ASK_ROUNDS: u32 = 4u32
 
 /// Tells the app of each alarm that is due. One that is set anew for 0 ms waits for the next turn.
 fn ring<State: std.Storable>(mut state: State, mut desk: zrowui_host.Desk, system: (mut State, move zrowui_host.SystemEvent, mut zrowui_host.Desk) -> ()) -> bool {
@@ -556,7 +623,7 @@ fn ring<State: std.Storable>(mut state: State, mut desk: zrowui_host.Desk, syste
 fn follow_surface<Msg>(mut sess: AppSession<Msg>, mut l: HostLoop) needs { Native } {
     let kind: u32 = 0u32
     let generation: u32 = 0u32
-    let native = zrowui_host.HostC.surface(mut kind, mut generation)
+    let native = zrowui_host.HostC.surface(l.win, mut kind, mut generation)
     if generation == l.generation { return }
     if l.cpu_boot {
         l.generation = generation
@@ -568,14 +635,14 @@ fn follow_surface<Msg>(mut sess: AppSession<Msg>, mut l: HostLoop) needs { Nativ
             l.pending_surface = native
             l.pending_kind = kind
         }
-        zrowui_host.HostC.surface_done(generation)
+        zrowui_host.HostC.surface_done(l.win, generation)
         sess.engine.renderer.needs_frame = true
         return
     }
     if l.surface != 0u64 { sess.release_surface() }
     l.surface = 0u64
     l.generation = generation
-    zrowui_host.HostC.surface_done(generation)
+    zrowui_host.HostC.surface_done(l.win, generation)
     if native != 0u64 && sess.bind_surface(native, kind) { l.surface = native }
     sess.engine.renderer.needs_frame = true
 }
@@ -620,7 +687,75 @@ fn AppSession.ground_under_bar<Msg>(mut s: AppSession<Msg>, screen: zrowui_host.
 fn end_surface<Msg>(mut sess: AppSession<Msg>, mut l: HostLoop) needs { zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_vulkan.VkDlBridgeC, zrowui_host.HostC } {
     if l.surface != 0u64 { sess.release_surface() }
     l.surface = 0u64
-    zrowui_host.HostC.surface_done(l.generation)
+    zrowui_host.HostC.surface_done(l.win, l.generation)
+}
+
+/// Draws the first frames on the processor while there is no device yet, see `AppSession.can_cpu_boot`. A frame with something only the device can draw,
+/// as a shadow or an image, waits for the device and is drawn by it. False when there is none.
+fn show_boot<Msg>(mut sess: AppSession<Msg>, mut l: HostLoop, laid_out: bool, mut drawn: bool) -> bool needs { Native, std.sys.Fs } {
+    drawn = sess.present_cpu_boot(laid_out)
+    if drawn { return true }
+    if !l.vk_bg_started {
+        l.vk_bg_started = true
+        sess.start_vk_bg_prep()
+    }
+    if !handoff_cpu_boot_to_gpu(mut sess, mut l) { return false }
+    if l.surface != 0u64 { drawn = present_now(mut sess, true) }
+    true
+}
+
+fn present_now<Msg>(mut sess: AppSession<Msg>, laid_out: bool) -> bool needs { Native } {
+    let no_cap: [u8; 0] = []
+    try { let _ = sess.present_layer(laid_out, .Async, mut no_cap)?; true } catch { err => { sess.frame_failed(err); false } }
+}
+
+/// Gives the frame to the display when there is a surface for it. False when it turned out that nothing here can draw it.
+fn show_frame<Msg: std.Clone + std.Storable>(mut sess: AppSession<Msg>, mut l: HostLoop, laid_out: bool, screen: zrowui_host.Screen, mut watch: WindowWatch) -> bool needs { Native, std.sys.Fs } {
+    l.ticked = false
+    l.drawn_ns = zrowui_ffi_shims.monotonic_ns()
+    let given = watch.before(sess.engine)
+    let drawn = false
+    if l.cpu_boot && l.pending_surface != 0u64 {
+        if !show_boot(mut sess, mut l, laid_out, mut drawn) { return false }
+    } else if l.surface != 0u64 { drawn = present_now(mut sess, laid_out) }
+    if drawn {
+        let _ = sess.follow_selection(mut l.touch)
+        serve_menu<Msg>(mut sess, mut l, screen.caps)
+        zrowui_host.HostC.presented(l.win, sess.config.width, sess.config.height)
+        if sess.ground_under_bar(screen) is .Some(rgb) { zrowui_host.HostC.set_ground(l.win, rgb) }
+        if !l.shown { l.shown = true; zrowui_host.HostC.show(l.win) }
+        // Without a surface nothing was laid out or drawn: that is no frame, though the views may have been built.
+        watch.after(sess.engine, given, l.drawn_ns, l.frames_on)
+    }
+    let has_surface = l.surface != 0u64 || (l.cpu_boot && l.pending_surface != 0u64)
+    want_frames(mut l, has_surface && (sess.engine.renderer.wants_another_frame() || l.touch.is_thrown()))
+    if drawn && l.gpu_ready && !l.frames_on && sess.has_dirty_vk_cache() { sess.flush_vk_cache() }
+    true
+}
+
+fn want_frames(mut l: HostLoop, on: bool) needs { zrowui_host.HostC } { if on != l.frames_on { l.frames_on = on; zrowui_host.HostC.set_frames(l.win, if on { 1i32 } else { 0i32 }) } }
+
+/// What the system has to know of the window after a turn: the way back, the field with the focus, the pointer and what is read aloud.
+fn tell_host<Msg>(mut sess: AppSession<Msg>, mut l: HostLoop, helped: bool, back: bool) needs { Native } {
+    if back != l.back_on { l.back_on = back; zrowui_host.HostC.set_back(l.win, if back { 1i32 } else { 0i32 }) }
+    l.editor.publish(mut sess, l.win)
+    let cursor = sess.cursor_kind().to_i32()
+    if cursor != l.cursor_kind { l.cursor_kind = cursor; zrowui_host.HostC.set_cursor(l.win, cursor) }
+    if helped && sess.ax_pack() is .Some(p) {
+        let (fi, fg) = if p.focus_changed { (p.focus_index, p.focus_generation) } else { (0u32, 0u32) }
+        zrowui_host.HostC.set_ax(l.win, p.packed.view_of(), p.dropped.view_of(), if p.layout_changed { 1i32 } else { 0i32 }, fi, fg)
+    }
+}
+
+fn stamp(mut desk: zrowui_host.Desk) needs { zrowui_host.HostC, zrowui_ffi_shims.ThreadShimC } {
+    desk.now_ms = zrowui_ffi_shims.monotonic_ns() / 1_000_000u64
+    desk.unix_ms = zrowui_host.HostC.unix_ms()
+}
+
+/// At most `rest`, and not longer than until the moment `at_ms` of `Desk.now_ms`.
+fn until_ms(rest: u32, at_ms: Option<u64>) -> u32 needs { zrowui_ffi_shims.ThreadShimC } {
+    let .Some(at) = at_ms else { return rest }
+    std.num.min(rest.to_u64(), std.u64.saturating_sub(at, zrowui_ffi_shims.monotonic_ns() / 1_000_000u64)).to_u32()
 }
 
 fn run_loop<State: std.Storable, Msg: std.Clone + std.Storable>(
@@ -656,7 +791,7 @@ fn watched_loop<State: std.Storable, Msg: std.Clone + std.Storable>(
     sync: (mut AppSession<Msg>, mut State) -> bool,
     pilot: (mut AppSession<Msg>, mut State, mut WindowWatch) -> Pilot<Msg>,
 ) -> i32 needs { Native, std.sys.Fs } {
-    let desk = zrowui_host.Desk.new(screen_now())
+    let desk = zrowui_host.Desk.new(screen_now(zrowui_host.FIRST_WINDOW))
     // A window that is not there yet will have the size that was asked for.
     if desk.screen.width <= 0.0f32 {
         desk.screen.width = config.width.to_f32()
@@ -672,33 +807,24 @@ fn watched_loop<State: std.Storable, Msg: std.Clone + std.Storable>(
     let .Some(device) = sess.begin_gpu_prep() else { say_no_gpu(); return -4i32 }
     let bg = config.clear_color.r.to_u32() | (config.clear_color.g.to_u32() << 8u32) | (config.clear_color.b.to_u32() << 16u32)
     let title = std.bytes.of_str(config.title)
-    let rc = zrowui_host.HostC.open(title.view_of(), config.width, config.height, bg, if config.capture_readable { 1u32 } else { 0u32 }, device)
-    if rc != zrowui_host.OK { return rc }
-    defer zrowui_host.HostC.close()
-    let l = HostLoop {
-        bufs: NativeBuffers.new(), ticked: false, closed: false, gpu_ready: false,
-        cpu_boot: sess.can_cpu_boot(), vk_bg_started: false, vk_bg_failed: false,
-        pending_surface: 0u64, pending_kind: 0u32,
-        surface: 0u64, generation: 0u32, shown: false, frames_on: false, back_on: false, cursor_kind: -1i32, drawn_ns: 0u64, pasting: false,
-        editor: EditorSync.new(), touch: Touch.new(), feel: PhoneFeel.new(), camera: zrowui_host.CameraWatch.new(),
-    }
+    let opened = zrowui_host.HostC.open(title.view_of(), config.width, config.height, bg, if config.capture_readable { zrowui_host.OPEN_CAPTURE } else { 0u32 }, device)
+    if opened <= 0i32 { return opened }
+    let win = opened.to_u32()
+    defer zrowui_host.HostC.close(win)
+    let l = HostLoop.new(win)
+    l.cpu_boot = sess.can_cpu_boot()
     defer sess.flush_vk_cache()
+    let ev = HostEvent.new()
     defer end_surface(mut sess, mut l)
-    let no_cap: [u8; 0] = []
     let dirty = true
     // The views have something to go back from.
     let back = false
-    desk.now_ms = zrowui_ffi_shims.monotonic_ns() / 1_000_000u64
-    desk.unix_ms = zrowui_host.HostC.unix_ms()
+    stamp(mut desk)
     start(mut state[0], mut desk)
     while !l.closed {
-        desk.now_ms = zrowui_ffi_shims.monotonic_ns() / 1_000_000u64
-        desk.unix_ms = zrowui_host.HostC.unix_ms()
-        let look = sess.pointer_feedback_stamp()
-        if take_events<State, Msg>(mut sess, mut state[0], mut desk, mut l, mut watch, take, system) { dirty = true }
+        stamp(mut desk)
+        if take_events<State, Msg>(mut sess, mut state[0], mut desk, mut l, mut ev, mut watch, take, system) { dirty = true }
         serve_touch<Msg>(mut sess, mut l)
-        // A button under the pointer, a press, the caret of a field that got the focus: no handler speaks of them.
-        if sess.pointer_feedback_stamp() != look { sess.engine.renderer.needs_frame = true }
         if deliver<State, Msg>(mut sess, mut state[0], mut desk, take) { dirty = true }
         if answers(mut state[0], mut desk) { dirty = true }
         if ring(mut state[0], mut desk, system) { dirty = true }
@@ -717,8 +843,11 @@ fn watched_loop<State: std.Storable, Msg: std.Clone + std.Storable>(
             felt = h != .None || asked_haptic(desk)
             if h != .None { let _ = zrowui_haptics.perform(h) }
         }
-        if send_asks(mut state[0], mut desk, system) { dirty = true }
-        if serve_camera<State, Msg>(mut sess, mut state[0], mut desk, mut l, system) { dirty = true }
+        for _ in 0u32..ASK_ROUNDS {
+            if desk.asks.is_empty() { break }
+            for e in move send_asks(mut desk) { system(mut state[0], move e, mut desk); dirty = true }
+        }
+        for e in move serve_camera<Msg>(mut sess, mut l, desk.screen.caps) { system(mut state[0], move e, mut desk); dirty = true }
         if !l.cpu_boot {
             if !l.gpu_ready {
                 if !sess.finish_gpu_kept() { say_no_gpu(); return -4i32 }
@@ -743,10 +872,8 @@ fn watched_loop<State: std.Storable, Msg: std.Clone + std.Storable>(
             }
         }
         if sess.wakes_now() { sess.engine.renderer.needs_frame = true }
-        // While the display ticks it says when: more than one frame for a tick would only wait in a queue.
-        let due = !l.frames_on || l.ticked || !l.shown || zrowui_ffi_shims.monotonic_ns() >= l.drawn_ns + TICK_LATE_MS.to_u64() * 1_000_000u64
         let watch_grew = false
-        if (dirty || sess.engine.renderer.wants_another_frame()) && due {
+        if (dirty || sess.engine.renderer.wants_another_frame()) && l.is_due() {
             if dirty {
                 sess.set_text_scale(text(state[0], desk.screen))
                 mount_view(mut sess, mut state[0], desk.screen.clone())
@@ -780,57 +907,11 @@ fn watched_loop<State: std.Storable, Msg: std.Clone + std.Storable>(
                 if h != .None { let _ = zrowui_haptics.perform(h) }
             }
             dirty = false
-            l.ticked = false
-            l.drawn_ns = zrowui_ffi_shims.monotonic_ns()
-            let given = watch.before(sess.engine)
-            let drawn = false
-            if l.cpu_boot && l.pending_surface != 0u64 {
-                drawn = sess.present_cpu_boot(did_layout)
-                if !drawn {
-                    // Frame requires a GPU-only feature (shadow, blur, image, gradient, squircle, etc.):
-                    // hand off synchronously to Vulkan now and render the frame honestly on GPU.
-                    if !l.vk_bg_started {
-                        l.vk_bg_started = true
-                        sess.start_vk_bg_prep()
-                    }
-                    if !handoff_cpu_boot_to_gpu(mut sess, mut l) { say_no_gpu(); return -4i32 }
-                    if l.surface != 0u64 {
-                        drawn = try { let _ = sess.present_layer(true, .Async, mut no_cap)?; true } catch { err => { sess.frame_failed(err); false } }
-                    }
-                }
-            } else if l.surface != 0u64 {
-                drawn = try { let _ = sess.present_layer(did_layout, .Async, mut no_cap)?; true } catch { err => { sess.frame_failed(err); false } }
-            }
-            if drawn {
-                let _ = sess.follow_selection(mut l.touch)
-                serve_menu<Msg>(mut sess, mut l, desk.screen.caps)
-                zrowui_host.HostC.presented(sess.config.width, sess.config.height)
-                if sess.ground_under_bar(desk.screen) is .Some(rgb) { zrowui_host.HostC.set_ground(rgb) }
-                if !l.shown { l.shown = true; zrowui_host.HostC.show() }
-            }
-            // Without a surface nothing was laid out or drawn: that is no frame, though the views may have been built.
-            if drawn {
-                let prev_watch = watch.frames.len()
-                watch.after(sess.engine, given, l.drawn_ns, l.frames_on)
-                watch_grew = watch.frames.len() > prev_watch
-            }
-            let has_surface = l.surface != 0u64 || (l.cpu_boot && l.pending_surface != 0u64)
-            let more = has_surface && (sess.engine.renderer.wants_another_frame() || l.touch.is_thrown())
-            if more != l.frames_on { l.frames_on = more; zrowui_host.HostC.set_frames(if more { 1i32 } else { 0i32 }) }
-            if drawn && l.gpu_ready && !l.frames_on && sess.has_dirty_vk_cache() {
-                sess.flush_vk_cache()
-            }
+            let seen = watch.frames.len()
+            if !show_frame<Msg>(mut sess, mut l, did_layout, desk.screen, mut watch) { say_no_gpu(); return -4i32 }
+            watch_grew = watch.frames.len() > seen
         } else { watch.quiet(dirty || sess.engine.renderer.wants_another_frame()) }
-        if (back || desk.back) != l.back_on { l.back_on = back || desk.back; zrowui_host.HostC.set_back(if l.back_on { 1i32 } else { 0i32 }) }
-        l.editor.publish(mut sess)
-        let cur_cursor = sess.cursor_kind().to_i32()
-        if cur_cursor != l.cursor_kind { l.cursor_kind = cur_cursor; zrowui_host.HostC.set_cursor(cur_cursor) }
-        if desk.screen.helped {
-            if sess.ax_pack() is .Some(p) {
-                let (fi, fg) = if p.focus_changed { (p.focus_index, p.focus_generation) } else { (0u32, 0u32) }
-                zrowui_host.HostC.set_ax(p.packed.view_of(), p.dropped.view_of(), if p.layout_changed { 1i32 } else { 0i32 }, fi, fg)
-            }
-        }
+        tell_host<Msg>(mut sess, mut l, desk.screen.helped, back || desk.back)
         // A frame may have made events of its own, as a list that was pulled does. They must not wait for the next one from outside.
         if deliver<State, Msg>(mut sess, mut state[0], mut desk, take) { dirty = true; continue }
         // When a watched frame completed while the display link is off (e.g. Frame 0), let the pilot observe it immediately;
@@ -838,8 +919,7 @@ fn watched_loop<State: std.Storable, Msg: std.Clone + std.Storable>(
         if (watch_grew && !l.frames_on) || (l.cpu_boot && l.shown && !l.vk_bg_started) { continue }
         // Closed by the events of this turn: nothing may come any more that would end a sleep.
         if l.closed { break }
-        let rest = if l.frames_on { TICK_LATE_MS } else { sess.rest_ms(l.touch.next_wake_ns(), REST_MS) }
-        if desk.next_alarm() is .Some(at) { rest = std.num.min(rest, std.num.min(std.u64.saturating_sub(at, zrowui_ffi_shims.monotonic_ns() / 1_000_000u64), REST_MS.to_u64()).to_u32()) }
+        let rest = until_ms(if l.frames_on { TICK_LATE_MS } else { sess.rest_ms(l.touch.next_wake_ns(), REST_MS) }, desk.next_alarm())
         if zrowui_host.HostC.wait(std.num.min(rest, wake_ms)) != zrowui_host.OK { break }
     }
     0i32

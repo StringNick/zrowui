@@ -89,10 +89,10 @@ static void put_screen(void) {
         if (look[STILL]) s.flags |= ZH_SCREEN_REDUCED_MOTION;
     }
     if (g_queue && zui_macos_host_ax_queried(g_queue)) s.flags |= ZH_SCREEN_AX_ON;
-    zh_put_screen(&s);
+    zh_put_screen(ZH_FIRST, &s);
 }
 
-static void life(uint32_t what) { zh_push(ZH_EV_LIFE, &what, 1, NULL, 0, 0, NULL, 0); }
+static void life(uint32_t what) { zh_push(0, ZH_EV_LIFE, &what, 1, NULL, 0, 0, NULL, 0); }
 
 // Something about the window, the display or the settings has changed.
 static void look_around(void) {
@@ -155,7 +155,7 @@ static void let_go(void) {
     g_hwnd = NULL;
 }
 
-static int32_t win_open(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device) {
+static int32_t win_open(uint32_t win, const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device) {
     (void)gpu_device;
     if (g_window) return ZH_UNAVAILABLE;
     g_queue = zui_macos_host_create();
@@ -166,7 +166,7 @@ static int32_t win_open(const char *title, uint32_t w, uint32_t h, uint32_t bg_r
     ours.f.on_resize = on_resize;
     ours.f.on_state = on_state;
     void *hwnd = NULL;
-    int32_t rc = zwb_win_open_plain(title, w, h, bg_rgb, flags & 1u, &ours, &g_window, &hwnd);
+    int32_t rc = zwb_win_open_plain(title, w, h, bg_rgb, flags & ZH_OPEN_CAPTURE, &ours, &g_window, &hwnd);
     if (rc) { g_window = 0; let_go(); return rc; }
     g_hwnd = hwnd;
     if (zwb_loop_pump_begin(g_queue, zui_loop_cb_ready(), zui_loop_cb_stopped(), (uint64_t)(uintptr_t)on_wake, zui_loop_cb_trigger(), 1, 0)) { let_go(); return ZH_UNAVAILABLE; }
@@ -178,13 +178,14 @@ static int32_t win_open(const char *title, uint32_t w, uint32_t h, uint32_t bg_r
     g_look = true;
     g_guarded = zwb_guard_start(STALL_SAID_MS, 1) == 0;
     put_screen();
-    zh_put_surface(hwnd, ZH_SURFACE_WIN32);
+    zh_put_surface(win, hwnd, ZH_SURFACE_WIN32);
     return ZH_OK;
 }
 
-static void win_show(void) { if (g_window) zwb_win_show(g_window); }
+static void win_show(uint32_t win) { (void)win; if (g_window) zwb_win_show(g_window); }
 
-static void win_close(void) {
+static void win_close(uint32_t win) {
+    (void)win;
     if (!g_window) return;
     g_ending = true;
     if (g_inside) {
@@ -225,8 +226,9 @@ static int32_t win_wait(uint32_t timeout_ms) {
     return g_step || reason == 1u || reason == 2u ? ZH_STOPPED : ZH_OK;  // asked to stop, or a signal
 }
 
-static int32_t win_poll(uint32_t *u, float *f, uint64_t *ts_ns, uint8_t *chars, uint32_t *chars_len) {
+static int32_t win_poll(uint32_t *win, uint32_t *u, float *f, uint64_t *ts_ns, uint8_t *chars, uint32_t *chars_len) {
     if (!g_queue) return ZH_EV_NONE;
+    *win = ZH_FIRST;
     int32_t kind = zui_macos_host_poll(g_queue, u, 8, f, 4, ts_ns, chars, 16, chars_len);
     if (kind == ZUI_EV_RESIZE) put_screen();
     return kind == ZUI_EV_RESIZE || kind == ZUI_EV_STATE ? ZH_EV_WAKE : kind;
@@ -234,25 +236,29 @@ static int32_t win_poll(uint32_t *u, float *f, uint64_t *ts_ns, uint8_t *chars, 
 
 static int32_t win_text(uint8_t *out, size_t cap, uint32_t *len) { return g_queue ? zui_macos_host_event_text(g_queue, out, cap, len) : -1; }
 
-static void win_frames(int on) {
+static void win_frames(uint32_t win, int on) {
+    (void)win;
     g_frames = on != 0;
     if (g_window) zwb_win_set_paused(g_window, !on || g_minimized);
 }
 
-static void win_cursor(int kind) {
+static void win_cursor(uint32_t win, int kind) {
+    (void)win;
     if (!g_window || kind == g_last_cursor) return;
     g_last_cursor = kind;
     zwb_win_set_cursor(g_window, kind);
 }
 
-static void win_editor(const zh_editor *e) {
+static void win_editor(uint32_t win, const zh_editor *e) {
+    (void)win;
     if (!g_queue || !e) return;
     zui_macos_host_set_text_active(g_queue, e->active ? 1 : 0);
     if (e->active) zwb_win_set_caret(g_window, e->caret[0], e->caret[1], e->caret[2], e->caret[3]);
     else zwb_win_set_caret(g_window, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
-static void win_ax(const uint8_t *packed, size_t len, const uint32_t *dropped, size_t dropped_count, int layout_changed, uint32_t focus_index, uint32_t focus_generation) {
+static void win_ax(uint32_t win, const uint8_t *packed, size_t len, const uint32_t *dropped, size_t dropped_count, int layout_changed, uint32_t focus_index, uint32_t focus_generation) {
+    (void)win;
     if (!g_queue || !g_window) return;
     zui_macos_host_set_ax_tree(g_queue, packed, len, dropped, dropped_count);
     zwb_win_ax_changed(g_window, layout_changed, focus_index, focus_generation);

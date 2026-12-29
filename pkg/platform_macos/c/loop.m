@@ -583,6 +583,8 @@ void zl_register_launch_defaults(void) {
             defs[@"ApplePersistenceIgnoreState"] = @YES;
         }
         defs[@"NSApplicationUpdateCycleEnabled"] = @NO;
+        // The words of a command line are the app's own; AppKit would take them for files to open.
+        defs[@"NSTreatUnknownArgumentsAsOpen"] = @"NO";
         [[NSUserDefaults standardUserDefaults] registerDefaults:defs];
     });
 }

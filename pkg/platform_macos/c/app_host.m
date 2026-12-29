@@ -355,9 +355,12 @@ ZS_API int32_t zmb_app_lifecycle_poll(uint32_t *out_words, size_t words, uint8_t
 }
 
 // Test helper: drives the installed ZSAppDelegate directly on the main thread without spawning external apps or windows.
-// op: 1 user quit, 2 system quit, 3 reopen(arg), 4 active(arg), 5 openFiles(path), 6 openURLs(file url path)
+// op: 1 user quit, 2 system quit, 3 reopen(arg), 4 active(arg), 5 openFiles(path), 6 openURLs(file url path), 7 the quit event of a logout,
+// 8 what the last of those was told: 1 accepted, 2 refused
 ZS_API int32_t zmb_app_test_drive(uint32_t op, uint32_t arg, const uint8_t *bytes, size_t len) {
     if (!zs_is_main()) return ZS_NOT_MAIN;
+    if (op == 7) return zs_app_test_quit_event();
+    if (op == 8) return (int32_t)zs_app_test_quit_answer();
     ZSAppDelegate *del = zs_app_delegate_for_test();
     if (!del) return ZS_UNAVAILABLE;
     @autoreleasepool {

@@ -52,20 +52,21 @@ static jbyteArray bytes_of(JNIEnv *e, const void *p, size_t n) {
 
 // ---- What Blood calls, on the thread of the app ----
 
-static int32_t droid_open(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device) {
-    (void)title; (void)w; (void)h; (void)flags; (void)gpu_device;
+static int32_t droid_open(uint32_t win, const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device) {
+    (void)win; (void)title; (void)w; (void)h; (void)flags; (void)gpu_device;
     JNIEnv *e = env_here();
     (*e)->CallStaticVoidMethod(e, g_host, g_open, (jint)bg_rgb);
     settle(e);
     return ZH_OK;
 }
 
-static void droid_close(void) { JNIEnv *e = env_here(); (*e)->CallStaticVoidMethod(e, g_host, g_close); settle(e); }
-static void droid_frames(int on) { JNIEnv *e = env_here(); (*e)->CallStaticVoidMethod(e, g_host, g_frames, (jboolean)(on != 0)); settle(e); }
-static void droid_back(int on) { JNIEnv *e = env_here(); (*e)->CallStaticVoidMethod(e, g_host, g_back, (jboolean)(on != 0)); settle(e); }
-static void droid_ground(uint32_t rgb) { JNIEnv *e = env_here(); (*e)->CallStaticVoidMethod(e, g_host, g_ground, (jint)rgb); settle(e); }
+static void droid_close(uint32_t win) { (void)win; JNIEnv *e = env_here(); (*e)->CallStaticVoidMethod(e, g_host, g_close); settle(e); }
+static void droid_frames(uint32_t win, int on) { (void)win; JNIEnv *e = env_here(); (*e)->CallStaticVoidMethod(e, g_host, g_frames, (jboolean)(on != 0)); settle(e); }
+static void droid_back(uint32_t win, int on) { (void)win; JNIEnv *e = env_here(); (*e)->CallStaticVoidMethod(e, g_host, g_back, (jboolean)(on != 0)); settle(e); }
+static void droid_ground(uint32_t win, uint32_t rgb) { (void)win; JNIEnv *e = env_here(); (*e)->CallStaticVoidMethod(e, g_host, g_ground, (jint)rgb); settle(e); }
 
-static void droid_editor(const zh_editor *ed) {
+static void droid_editor(uint32_t win, const zh_editor *ed) {
+    (void)win;
     if (!ed) return;
     JNIEnv *e = env_here();
     if (!e) return;
@@ -85,8 +86,8 @@ static void droid_editor(const zh_editor *ed) {
     (*e)->DeleteLocalRef(e, text);
 }
 
-static void droid_ax(const uint8_t *packed, size_t len, const uint32_t *dropped, size_t dropped_count, int layout_changed, uint32_t focus_index, uint32_t focus_generation) {
-    (void)dropped; (void)dropped_count; (void)layout_changed; (void)focus_index; (void)focus_generation;
+static void droid_ax(uint32_t win, const uint8_t *packed, size_t len, const uint32_t *dropped, size_t dropped_count, int layout_changed, uint32_t focus_index, uint32_t focus_generation) {
+    (void)win; (void)dropped; (void)dropped_count; (void)layout_changed; (void)focus_index; (void)focus_generation;
     JNIEnv *e = env_here();
     jbyteArray p = bytes_of(e, packed, len);
     (*e)->CallStaticVoidMethod(e, g_host, g_ax, p);
@@ -181,13 +182,13 @@ static void j_start(JNIEnv *e, jclass c, jlong caps, jlong uses) {
 
 static void j_surface(JNIEnv *e, jclass c, jobject surface) {
     (void)c;
-    if (g_window) { zh_take_surface(2000); ANativeWindow_release(g_window); }
+    if (g_window) { zh_take_surface(ZH_FIRST, 2000); ANativeWindow_release(g_window); }
     g_window = surface ? ANativeWindow_fromSurface(e, surface) : NULL;
-    if (g_window) zh_put_surface(g_window, ZH_SURFACE_ANDROID);
+    if (g_window) zh_put_surface(ZH_FIRST, g_window, ZH_SURFACE_ANDROID);
 }
 
 // The app opened its window again and has let go of the surface that is still there.
-static void j_again(JNIEnv *e, jclass c) { (void)e; (void)c; if (g_window) zh_put_surface(g_window, ZH_SURFACE_ANDROID); }
+static void j_again(JNIEnv *e, jclass c) { (void)e; (void)c; if (g_window) zh_put_surface(ZH_FIRST, g_window, ZH_SURFACE_ANDROID); }
 
 static void j_screen(JNIEnv *e, jclass c, jint w, jint h, jfloatArray floats, jint flags) {
     (void)c;
@@ -197,14 +198,14 @@ static void j_screen(JNIEnv *e, jclass c, jint w, jint h, jfloatArray floats, ji
     zh_screen_info s = {
         .w_px = (uint32_t)w, .h_px = (uint32_t)h, .scale = f[0], .safe = { f[1], f[2], f[3], f[4] }, .keyboard = f[5], .text_scale = f[6], .corner = f[7], .flags = (uint32_t)flags,
     };
-    zh_put_screen(&s);
+    zh_put_screen(ZH_FIRST, &s);
 }
 
-static jboolean j_shown(JNIEnv *e, jclass c, jint w, jint h, jint ms) { (void)e; (void)c; return zh_wait_presented((uint32_t)w, (uint32_t)h, (uint32_t)ms) == 0; }
-static void j_frame(JNIEnv *e, jclass c, jfloat period) { (void)e; (void)c; zh_push_frame(period); }
+static jboolean j_shown(JNIEnv *e, jclass c, jint w, jint h, jint ms) { (void)e; (void)c; return zh_wait_presented(ZH_FIRST, (uint32_t)w, (uint32_t)h, (uint32_t)ms) == 0; }
+static void j_frame(JNIEnv *e, jclass c, jfloat period) { (void)e; (void)c; zh_push_frame(ZH_FIRST, period); }
 static void j_touch(JNIEnv *e, jclass c, jint what, jint finger, jfloat x, jfloat y, jfloat force, jlong ns) {
     (void)e; (void)c;
-    zh_push_touch((uint32_t)what, (uint32_t)finger, x, y, force, (uint64_t)ns);
+    zh_push_touch(ZH_FIRST, (uint32_t)what, (uint32_t)finger, x, y, force, (uint64_t)ns);
 }
 static jint j_motion_begin(JNIEnv *e, jclass c, jint hz) { (void)e; (void)c; return (jint)zh_motion_begin(hz < 0 ? 0u : (uint32_t)hz); }
 static void j_motion_read(JNIEnv *e, jclass c, jint turn, jlong ns, jfloatArray values, jint n) {
@@ -214,14 +215,14 @@ static void j_motion_read(JNIEnv *e, jclass c, jint turn, jlong ns, jfloatArray 
     (*e)->GetFloatArrayRegion(e, values, 0, n, v);
     zh_motion_read(ZH_MOTION_ANDROID, (uint32_t)turn, (uint64_t)ns, v, (size_t)n);
 }
-static void j_life(JNIEnv *e, jclass c, jint what) { (void)e; (void)c; zh_push(ZH_EV_LIFE, (uint32_t[]){ (uint32_t)what }, 1, NULL, 0, 0, NULL, 0); }
+static void j_life(JNIEnv *e, jclass c, jint what) { (void)e; (void)c; zh_push(0, ZH_EV_LIFE, (uint32_t[]){ (uint32_t)what }, 1, NULL, 0, 0, NULL, 0); }
 static void j_back(JNIEnv *e, jclass c, jint phase, jfloat part, jfloat x, jfloat y) {
     (void)e; (void)c;
-    zh_push(ZH_EV_BACK, (uint32_t[]){ (uint32_t)phase }, 1, (float[]){ part, x, y }, 3, 0, NULL, 0);
+    zh_push(ZH_FIRST, ZH_EV_BACK, (uint32_t[]){ (uint32_t)phase }, 1, (float[]){ part, x, y }, 3, 0, NULL, 0);
 }
 static void j_ax(JNIEnv *e, jclass c, jint index, jint generation, jint what) {
     (void)e; (void)c;
-    zh_push(ZH_EV_AX_ACTION, (uint32_t[]){ (uint32_t)index, (uint32_t)generation, (uint32_t)what }, 3, NULL, 0, 0, NULL, 0);
+    zh_push(ZH_FIRST, ZH_EV_AX_ACTION, (uint32_t[]){ (uint32_t)index, (uint32_t)generation, (uint32_t)what }, 3, NULL, 0, 0, NULL, 0);
 }
 
 static char *copy_bytes(JNIEnv *e, jbyteArray a, size_t *n) {
@@ -242,7 +243,7 @@ static void j_words(JNIEnv *e, jclass c, jint kind, jintArray words, jbyteArray 
     if (count > 0) (*e)->GetIntArrayRegion(e, words, 0, count > 8 ? 8 : count, u);
     size_t n;
     char *p = copy_bytes(e, text, &n);
-    zh_push(kind, (const uint32_t *)u, 8, NULL, 0, 0, p, n);
+    zh_push(ZH_FIRST, kind, (const uint32_t *)u, 8, NULL, 0, 0, p, n);
     free(p);
 }
 

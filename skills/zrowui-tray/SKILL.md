@@ -41,7 +41,7 @@ panel.close()
 - The window is clear and the system's shadow follows what is drawn. The root view draws the ground and its corners, and no shadow of its own.
 - You give the height. Take it from the state, or from `panel.sess.box_of_test_id("...")` after a frame.
 - While `panel.wants_frame()` the loop must not sleep longer than a frame.
-- It needs a loop you run yourself (`loop_pump_step`); `run` has one window.
+- It needs a loop you run yourself (`loop_pump_step`); `run` has one window, and `run_windows` shows no tray yet.
 
 ## Notification clicks on macOS
 

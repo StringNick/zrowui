@@ -119,12 +119,12 @@ static NSUInteger at_of(UITextPosition *p) { return ((ZhPosition *)p).at; }
 - (void)say:(NSRange)was sel:(NSRange)sel text:(NSString *)text as:(uint32_t)what {
     uint32_t u[6] = { (uint32_t)was.location, (uint32_t)NSMaxRange(was), (uint32_t)sel.location, (uint32_t)NSMaxRange(sel), ++_sent, what };
     NSData *d = [text dataUsingEncoding:NSUTF8StringEncoding];
-    zh_push(ZH_EV_FIELD, u, 6, NULL, 0, 0, d.bytes, d.length);
+    zh_push(ZH_FIRST, ZH_EV_FIELD, u, 6, NULL, 0, 0, d.bytes, d.length);
 }
 
 - (void)key:(NSString *)name {
     NSData *d = [name dataUsingEncoding:NSUTF8StringEncoding];
-    for (uint32_t down = 2; down-- > 0;) zh_push(ZH_EV_KEY, (uint32_t[]){ down, 0, 0 }, 3, NULL, 0, 0, d.bytes, d.length);
+    for (uint32_t down = 2; down-- > 0;) zh_push(ZH_FIRST, ZH_EV_KEY, (uint32_t[]){ down, 0, 0 }, 3, NULL, 0, 0, d.bytes, d.length);
 }
 
 - (NSRange)inside:(NSRange)r {

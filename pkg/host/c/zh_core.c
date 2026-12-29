@@ -112,6 +112,7 @@ static inline void zh_lock_release(void) { zh_lock_off(&g_lock); }
 static inline int zh_cond_wait_until(zh_cond_t *c, zh_deadline_t deadline) { return zh_cond_wait_on(c, &g_lock, deadline); }
 
 typedef struct zh_event {
+    uint32_t win;
     int32_t kind;
     uint32_t u[8];
     float f[4];
@@ -130,10 +131,25 @@ static char *g_last_text;
 static uint32_t g_last_len;
 static int g_last_is_system;
 
-static zh_screen_info g_screen = { .scale = 1.0f, .text_scale = 1.0f };
-static void *g_surface;
-static uint32_t g_surface_kind, g_surface_gen, g_surface_done;
-static uint32_t g_shown_w, g_shown_h;
+typedef struct zh_window {
+    int open;
+    zh_screen_info screen;       // on a phone it is there before the window is, and it outlives it
+    void *surface;
+    uint32_t surface_kind, surface_gen, surface_done;
+    uint32_t shown_w, shown_h;
+    uint32_t ground;             // what the system was told last
+} zh_window;
+
+enum { NO_GROUND = 0x7FFFFFFF };
+static zh_window g_windows[ZH_WINDOWS + 1u];  // by number; 0 is no window
+
+static zh_window *window_at(uint32_t win) { return win && win <= ZH_WINDOWS ? &g_windows[win] : NULL; }
+
+// Windows open and close on the thread of the app, which is the only one that asks here.
+static const zh_system *system_of(uint32_t win) {
+    zh_window *w = window_at(win);
+    return w && w->open ? g_system : NULL;
+}
 
 uint64_t zh_now_ns(void) {
 #ifdef _WIN32
@@ -179,9 +195,10 @@ static void nudge(void) {
     if (g_system && g_system->wake) g_system->wake();
 }
 
-static void push_locked(int32_t kind, const uint32_t *u, uint32_t un, const float *f, uint32_t fn, uint64_t ts_ns, const char *text, size_t text_len) {
+static void push_locked(uint32_t win, int32_t kind, const uint32_t *u, uint32_t un, const float *f, uint32_t fn, uint64_t ts_ns, const char *text, size_t text_len) {
     zh_event *e = slot();
     if (!e) return;
+    e->win = win;
     e->kind = kind;
     if (u) memcpy(e->u, u, (un > 8u ? 8u : un) * sizeof *u);
     if (f) memcpy(e->f, f, (fn > 4u ? 4u : fn) * sizeof *f);
@@ -192,44 +209,45 @@ static void push_locked(int32_t kind, const uint32_t *u, uint32_t un, const floa
     }
 }
 
-void zh_push(int32_t kind, const uint32_t *u, uint32_t un, const float *f, uint32_t fn, uint64_t ts_ns, const char *text, size_t text_len) {
+void zh_push(uint32_t win, int32_t kind, const uint32_t *u, uint32_t un, const float *f, uint32_t fn, uint64_t ts_ns, const char *text, size_t text_len) {
     zh_lock_acquire();
-    push_locked(kind, u, un, f, fn, ts_ns, text, text_len);
+    push_locked(win, kind, u, un, f, fn, ts_ns, text, text_len);
     nudge();
     zh_lock_release();
 }
 
-void zh_push_touch(uint32_t action, uint32_t finger, float x, float y, float force, uint64_t ts_ns) {
+void zh_push_touch(uint32_t win, uint32_t action, uint32_t finger, float x, float y, float force, uint64_t ts_ns) {
     zh_lock_acquire();
     zh_event *last = newest();
-    if (action == ZH_TOUCH_MOVE && last && last->kind == ZH_EV_TOUCH && last->u[0] == ZH_TOUCH_MOVE && last->u[1] == finger) {
+    if (action == ZH_TOUCH_MOVE && last && last->win == win && last->kind == ZH_EV_TOUCH && last->u[0] == ZH_TOUCH_MOVE && last->u[1] == finger) {
         last->f[0] = x; last->f[1] = y; last->f[2] = force; last->ts_ns = ts_ns;
     } else {
-        push_locked(ZH_EV_TOUCH, (uint32_t[]){ action, finger }, 2, (float[]){ x, y, force }, 3, ts_ns, NULL, 0);
+        push_locked(win, ZH_EV_TOUCH, (uint32_t[]){ action, finger }, 2, (float[]){ x, y, force }, 3, ts_ns, NULL, 0);
     }
     nudge();
     zh_lock_release();
 }
 
-static int waits_for(int32_t kind) {
-    for (uint32_t i = 0; i < g_len; i++) if (g_ring[(g_head + i) % g_cap].kind == kind) return 1;
-    return 0;
+static void push_once_locked(uint32_t win, int32_t kind, const float *f, uint32_t fn) {
+    for (uint32_t i = 0; i < g_len; i++) {
+        const zh_event *e = &g_ring[(g_head + i) % g_cap];
+        if (e->kind == kind && e->win == win) return;
+    }
+    push_locked(win, kind, NULL, 0, f, fn, 0, NULL, 0);
 }
 
-static void push_once(int32_t kind, const float *f, uint32_t fn) {
+void zh_push_frame(uint32_t win, float period_ms) {
     zh_lock_acquire();
-    if (!waits_for(kind)) push_locked(kind, NULL, 0, f, fn, 0, NULL, 0);
+    push_once_locked(win, ZH_EV_FRAME, &period_ms, 1);
     nudge();
     zh_lock_release();
 }
 
-void zh_push_frame(float period_ms) { push_once(ZH_EV_FRAME, &period_ms, 1); }
-
 void zh_push_answer(uint64_t id, uint32_t status, const char *json, size_t len) {
-    zh_push(ZH_EV_ANSWER, (uint32_t[]){ (uint32_t)id, (uint32_t)(id >> 32), status }, 3, NULL, 0, 0, json, len);
+    zh_push(0, ZH_EV_ANSWER, (uint32_t[]){ (uint32_t)id, (uint32_t)(id >> 32), status }, 3, NULL, 0, 0, json, len);
 }
 
-void zh_push_system(const char *json, size_t len) { zh_push(ZH_EV_SYSTEM, NULL, 0, NULL, 0, 0, json, len); }
+void zh_push_system(const char *json, size_t len) { zh_push(0, ZH_EV_SYSTEM, NULL, 0, NULL, 0, 0, json, len); }
 
 void zh_push_newest(uint32_t what, const char *json, size_t len) {
     zh_lock_acquire();
@@ -246,54 +264,63 @@ void zh_push_newest(uint32_t what, const char *json, size_t len) {
         old->text_len = (uint32_t)len;
         old->ts_ns = zh_now_ns();
     } else if (!old) {
-        push_locked(ZH_EV_SYSTEM, &what, 1, NULL, 0, 0, json, len);
+        push_locked(0, ZH_EV_SYSTEM, &what, 1, NULL, 0, 0, json, len);
         nudge();
     }
     zh_lock_release();
 }
 
-void zh_put_screen(const zh_screen_info *s) {
+void zh_put_screen(uint32_t win, const zh_screen_info *s) {
+    zh_window *w = window_at(win);
+    if (!w) return;
     zh_lock_acquire();
-    int same = memcmp(&g_screen, s, sizeof *s) == 0;
-    g_screen = *s;
-    if (!same && !waits_for(ZH_EV_SCREEN)) push_locked(ZH_EV_SCREEN, NULL, 0, NULL, 0, 0, NULL, 0);
-    if (!same) nudge();
+    if (memcmp(&w->screen, s, sizeof *s) != 0) {
+        w->screen = *s;
+        push_once_locked(win, ZH_EV_SCREEN, NULL, 0);
+        nudge();
+    }
     zh_lock_release();
 }
 
-static void surface_locked(void *native, uint32_t kind) {
-    g_surface = native;
-    g_surface_kind = native ? kind : ZH_SURFACE_NONE;
-    g_surface_gen++;
-    g_shown_w = g_shown_h = 0;
-    push_locked(ZH_EV_SURFACE, NULL, 0, NULL, 0, 0, NULL, 0);
+static void surface_locked(uint32_t win, void *native, uint32_t kind) {
+    zh_window *w = &g_windows[win];
+    w->surface = native;
+    w->surface_kind = native ? kind : ZH_SURFACE_NONE;
+    w->surface_gen++;
+    w->shown_w = w->shown_h = 0;
+    push_locked(win, ZH_EV_SURFACE, NULL, 0, NULL, 0, 0, NULL, 0);
     nudge();
 }
 
-void zh_put_surface(void *native, uint32_t kind) {
+void zh_put_surface(uint32_t win, void *native, uint32_t kind) {
+    if (!window_at(win)) return;
     zh_lock_acquire();
-    surface_locked(native, kind);
+    surface_locked(win, native, kind);
     zh_lock_release();
 }
 
-int zh_take_surface(uint32_t timeout_ms) {
+int zh_take_surface(uint32_t win, uint32_t timeout_ms) {
+    zh_window *w = window_at(win);
+    if (!w) return 0;
     zh_lock_acquire();
-    surface_locked(NULL, ZH_SURFACE_NONE);
-    uint32_t gen = g_surface_gen;
+    surface_locked(win, NULL, ZH_SURFACE_NONE);
+    uint32_t gen = w->surface_gen;
     zh_deadline_t until = after_ms(timeout_ms);
     int rc = 0;
-    while (!g_stopped && (int32_t)(g_surface_done - gen) < 0 && rc == 0) rc = zh_cond_wait_until(&g_settled, until);
-    int late = !g_stopped && (int32_t)(g_surface_done - gen) < 0;
+    while (!g_stopped && (int32_t)(w->surface_done - gen) < 0 && rc == 0) rc = zh_cond_wait_until(&g_settled, until);
+    int late = !g_stopped && (int32_t)(w->surface_done - gen) < 0;
     zh_lock_release();
     return late;
 }
 
-int zh_wait_presented(uint32_t w_px, uint32_t h_px, uint32_t timeout_ms) {
+int zh_wait_presented(uint32_t win, uint32_t w_px, uint32_t h_px, uint32_t timeout_ms) {
+    zh_window *w = window_at(win);
+    if (!w) return 1;
     zh_lock_acquire();
     zh_deadline_t until = after_ms(timeout_ms);
     int rc = 0;
-    while (!g_stopped && (g_shown_w != w_px || g_shown_h != h_px) && rc == 0) rc = zh_cond_wait_until(&g_settled, until);
-    int late = g_shown_w != w_px || g_shown_h != h_px;
+    while (!g_stopped && (w->shown_w != w_px || w->shown_h != h_px) && rc == 0) rc = zh_cond_wait_until(&g_settled, until);
+    int late = w->shown_w != w_px || w->shown_h != h_px;
     zh_lock_release();
     return late;
 }
@@ -308,18 +335,74 @@ void zh_stop(void) {
 
 // ---- The side of the app ----
 
-int32_t zh_open(const uint8_t *title, size_t title_len, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, uint64_t gpu_device) {
-    if (!g_system || !g_system->open) return ZH_UNAVAILABLE;
-    char *name = calloc(1, title_len + 1u);
-    if (!name) return ZH_UNAVAILABLE;
-    if (title_len) memcpy(name, title, title_len);
-    int32_t rc = g_system->open(name, w, h, bg_rgb, flags, (void *)(uintptr_t)gpu_device);
-    free(name);
-    return rc;
+// What still waits for a window that is gone must not reach the next one with its number.
+static void forget_window(uint32_t win) {
+    zh_lock_acquire();
+    g_windows[win].open = 0;
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < g_len; i++) {
+        zh_event e = g_ring[(g_head + i) % g_cap];
+        if (e.win == win) free(e.text);
+        else g_ring[(g_head + kept++) % g_cap] = e;
+    }
+    g_len = kept;
+    zh_lock_release();
 }
 
-void zh_show(void) { if (g_system && g_system->show) g_system->show(); }
-void zh_close(void) { if (g_system && g_system->close) g_system->close(); }
+static char *c_text(const uint8_t *text, size_t len) {
+    char *out = malloc(len + 1u);
+    if (!out) return NULL;
+    if (len) memcpy(out, text, len);
+    out[len] = 0;
+    return out;
+}
+
+int32_t zh_open(const uint8_t *title, size_t title_len, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, uint64_t gpu_device) {
+    if (!g_system || !g_system->open) return ZH_UNAVAILABLE;
+    uint32_t most = g_system->caps & ZH_CAN_MANY_WINDOWS ? ZH_WINDOWS : 1u, win = ZH_FIRST;
+    while (win <= most && g_windows[win].open) win++;
+    char *name = win <= most ? c_text(title, title_len) : NULL;
+    if (!name) return ZH_UNAVAILABLE;
+    g_windows[win].open = 1;
+    g_windows[win].ground = NO_GROUND;
+    int32_t rc = g_system->open(win, name, w, h, bg_rgb, flags, (void *)(uintptr_t)gpu_device);
+    free(name);
+    if (rc == ZH_OK) return (int32_t)win;
+    forget_window(win);
+    return rc < 0 ? rc : ZH_UNAVAILABLE;
+}
+
+void zh_show(uint32_t win) { const zh_system *s = system_of(win); if (s && s->show) s->show(win); }
+
+void zh_front(uint32_t win) { const zh_system *s = system_of(win); if (s && s->front) s->front(win); }
+
+void zh_set_title(uint32_t win, const uint8_t *title, size_t title_len) {
+    const zh_system *s = system_of(win);
+    char *name = s && s->title ? c_text(title, title_len) : NULL;
+    if (name) s->title(win, name);
+    free(name);
+}
+
+uint32_t zh_stand(uint32_t win, float *f, size_t fn) {
+    if (fn < 4u) return 0;
+    memset(f, 0, 4u * sizeof *f);
+    const zh_system *s = system_of(win);
+    if (!s) return 0;
+    return s->stand ? s->stand(win, f) : ZH_STAND_SEEN;
+}
+
+void zh_set_place(uint32_t win, const float *f, size_t fn) { const zh_system *s = system_of(win); if (s && s->place && fn >= 4u) s->place(win, f); }
+uint32_t zh_displays(float *f, size_t fn) { return g_system && g_system->displays ? g_system->displays(f, fn / 4u > UINT32_MAX ? UINT32_MAX : (uint32_t)(fn / 4u)) : 0u; }
+uint64_t zh_native(uint32_t win) { const zh_system *s = system_of(win); return s && s->native ? s->native(win) : 0u; }
+
+void zh_close(uint32_t win) {
+    const zh_system *s = system_of(win);
+    if (!s) return;
+    if (s->close) s->close(win);
+    forget_window(win);
+}
+
+void zh_stay(void) { if (g_system && g_system->stay) g_system->stay(); }
 
 int32_t zh_wait(uint32_t timeout_ms) {
     zh_lock_acquire();
@@ -339,8 +422,9 @@ int32_t zh_wait(uint32_t timeout_ms) {
     return ZH_OK;
 }
 
-int32_t zh_poll(uint32_t *u, size_t un, float *f, size_t fn, uint64_t *ts_ns, uint8_t *chars, size_t cn, uint32_t *chars_len) {
+int32_t zh_poll(uint32_t *win, uint32_t *u, size_t un, float *f, size_t fn, uint64_t *ts_ns, uint8_t *chars, size_t cn, uint32_t *chars_len) {
     if (un < 8u || fn < 4u || cn < 16u) return ZH_EV_NONE;
+    *win = 0;
     *chars_len = 0;
     zh_lock_acquire();
     if (g_len) {
@@ -352,6 +436,7 @@ int32_t zh_poll(uint32_t *u, size_t un, float *f, size_t fn, uint64_t *ts_ns, ui
         g_last_len = e.text_len;
         g_last_is_system = 0;
         zh_lock_release();
+        *win = e.win;
         memcpy(u, e.u, sizeof e.u);
         memcpy(f, e.f, sizeof e.f);
         *ts_ns = e.ts_ns;
@@ -361,7 +446,7 @@ int32_t zh_poll(uint32_t *u, size_t un, float *f, size_t fn, uint64_t *ts_ns, ui
     }
     g_last_is_system = 1;
     zh_lock_release();
-    return g_system && g_system->poll ? g_system->poll(u, f, ts_ns, chars, chars_len) : ZH_EV_NONE;
+    return g_system && g_system->poll ? g_system->poll(win, u, f, ts_ns, chars, chars_len) : ZH_EV_NONE;
 }
 
 int32_t zh_text(uint8_t *out, size_t cap, uint32_t *len) {
@@ -378,36 +463,46 @@ int32_t zh_text(uint8_t *out, size_t cap, uint32_t *len) {
     return 0;
 }
 
-uint64_t zh_surface(uint32_t *kind, uint32_t *generation) {
+uint64_t zh_surface(uint32_t win, uint32_t *kind, uint32_t *generation) {
+    *kind = ZH_SURFACE_NONE;
+    *generation = 0;
+    zh_window *w = window_at(win);
+    // The surface of a closed window is no more, except on a phone, where the next window gets it.
+    if (!w || !w->open) return 0;
     zh_lock_acquire();
-    uint64_t s = (uint64_t)(uintptr_t)g_surface;
-    *kind = g_surface_kind;
-    *generation = g_surface_gen;
+    uint64_t s = (uint64_t)(uintptr_t)w->surface;
+    *kind = w->surface_kind;
+    *generation = w->surface_gen;
     zh_lock_release();
     return s;
 }
 
 uint64_t zh_surface_display(void) { return g_system && g_system->display ? (uint64_t)(uintptr_t)g_system->display() : 0u; }
 
-void zh_surface_done(uint32_t generation) {
+void zh_surface_done(uint32_t win, uint32_t generation) {
+    zh_window *w = window_at(win);
+    if (!w) return;
     zh_lock_acquire();
-    g_surface_done = generation;
+    w->surface_done = generation;
     zh_cond_broadcast(&g_settled);
     zh_lock_release();
 }
 
-void zh_presented(uint32_t w_px, uint32_t h_px) {
+void zh_presented(uint32_t win, uint32_t w_px, uint32_t h_px) {
+    zh_window *w = window_at(win);
+    if (!w) return;
     zh_lock_acquire();
-    g_shown_w = w_px;
-    g_shown_h = h_px;
+    w->shown_w = w_px;
+    w->shown_h = h_px;
     zh_cond_broadcast(&g_settled);
     zh_lock_release();
 }
 
-void zh_screen(float *f, size_t fn, uint32_t *u, size_t un) {
-    if (fn < 8u || un < 3u) return;
+void zh_screen(uint32_t win, float *f, size_t fn, uint32_t *u, size_t un) {
+    zh_window *w = window_at(win);
+    if (!w || fn < 8u || un < 3u) return;
     zh_lock_acquire();
-    zh_screen_info s = g_screen;
+    zh_screen_info s = w->screen;
     zh_lock_release();
     f[0] = s.scale;
     memcpy(f + 1, s.safe, sizeof s.safe);
@@ -415,25 +510,29 @@ void zh_screen(float *f, size_t fn, uint32_t *u, size_t un) {
     u[0] = s.w_px; u[1] = s.h_px; u[2] = s.flags;
 }
 
-void zh_set_frames(int32_t on) { if (g_system && g_system->frames) g_system->frames(on); }
-void zh_set_back(int32_t on) { if (g_system && g_system->back) g_system->back(on); }
-void zh_set_ground(uint32_t rgb) {
-    static uint32_t last = UINT32_MAX;
-    if (rgb != last && g_system && g_system->ground) { last = rgb; g_system->ground(rgb); }
+void zh_set_frames(uint32_t win, int32_t on) { const zh_system *s = system_of(win); if (s && s->frames) s->frames(win, on); }
+void zh_set_back(uint32_t win, int32_t on) { const zh_system *s = system_of(win); if (s && s->back) s->back(win, on); }
+void zh_set_ground(uint32_t win, uint32_t rgb) {
+    const zh_system *s = system_of(win);
+    if (!s || !s->ground || g_windows[win].ground == rgb) return;
+    g_windows[win].ground = rgb;
+    s->ground(win, rgb);
 }
-void zh_set_cursor(int32_t kind) { if (g_system && g_system->cursor) g_system->cursor(kind); }
+void zh_set_cursor(uint32_t win, int32_t kind) { const zh_system *s = system_of(win); if (s && s->cursor) s->cursor(win, kind); }
 
-void zh_set_editor(const uint32_t *u, size_t un, const float *f, size_t fn, const uint8_t *text, size_t text_len) {
-    if (un < 8u || fn < 4u || !g_system || !g_system->editor) return;
+void zh_set_editor(uint32_t win, const uint32_t *u, size_t un, const float *f, size_t fn, const uint8_t *text, size_t text_len) {
+    const zh_system *s = system_of(win);
+    if (un < 8u || fn < 4u || !s || !s->editor) return;
     zh_editor e = {
         .active = u[0], .version = u[1], .seen = u[2], .kind = u[3], .enter = u[4], .traits = u[5], .sel_from = u[6], .sel_to = u[7],
         .caret = { f[0], f[1], f[2], f[3] }, .text = (const char *)text, .text_len = (uint32_t)text_len,
     };
-    g_system->editor(&e);
+    s->editor(win, &e);
 }
 
-void zh_set_ax(const uint8_t *packed, size_t packed_len, const uint32_t *dropped, size_t dropped_count, int32_t layout_changed, uint32_t focus_index, uint32_t focus_generation) {
-    if (g_system && g_system->ax) g_system->ax(packed, packed_len, dropped, dropped_count, layout_changed, focus_index, focus_generation);
+void zh_set_ax(uint32_t win, const uint8_t *packed, size_t packed_len, const uint32_t *dropped, size_t dropped_count, int32_t layout_changed, uint32_t focus_index, uint32_t focus_generation) {
+    const zh_system *s = system_of(win);
+    if (s && s->ax) s->ax(win, packed, packed_len, dropped, dropped_count, layout_changed, focus_index, focus_generation);
 }
 
 uint64_t zh_caps(void) { return g_system ? g_system->caps : 0u; }
@@ -531,7 +630,7 @@ void zh_put_picture(const zh_picture *p) {
     zh_lock_acquire();
     zh_picture old = g_next;
     g_next = *p;
-    if (!waits_for(ZH_EV_PICTURE)) push_locked(ZH_EV_PICTURE, NULL, 0, NULL, 0, 0, NULL, 0);
+    push_once_locked(0, ZH_EV_PICTURE, NULL, 0);
     nudge();
     zh_lock_release();
     drop(old);
@@ -650,7 +749,7 @@ static void *play_way(void *arg) {
             nanosleep(&(struct timespec){ .tv_sec = (time_t)((due - now) / 1000000000ull), .tv_nsec = (long)((due - now) % 1000000000ull) }, NULL);
 #endif
         }
-        zh_push_touch((uint32_t)w->at[i][1], 1u, w->at[i][2], w->at[i][3], 0.0f, zh_now_ns());
+        zh_push_touch(ZH_FIRST, (uint32_t)w->at[i][1], 1u, w->at[i][2], w->at[i][3], 0.0f, zh_now_ns());
     }
     free(w);
     zh_lock_acquire();

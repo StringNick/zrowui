@@ -1,6 +1,7 @@
 #ifndef __wasm__
 #include "ui_host_shim.h"
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -145,6 +146,7 @@ enum {
     ZUI_KR_OUTCOME_FORWARD = 2u,
     ZUI_KR_HANDLER_APPLICATION = 1u,
     ZUI_KR_HANDLER_INPUT_METHOD = 4u,
+    ZUI_KR_HANDLER_MENU = 5u,
     ZUI_IME_DORMANT = 2,
     ZUI_MOD_CONTROL = 2u,
     ZUI_MOD_COMMAND = 8u,
@@ -169,6 +171,7 @@ typedef struct zui_ev_slot {
 typedef struct zui_macos_host {
     zui_zw_host vtable;
     zui_ev_slot queue[ZUI_QUEUE_CAP];
+    uint64_t places[ZUI_QUEUE_CAP];  // of each slot among the events of all handles. Beside the slots, so that who writes one whole cannot lose it.
     uint32_t head;
     uint32_t tail;
     uint32_t ready;
@@ -177,6 +180,7 @@ typedef struct zui_macos_host {
     uint32_t frame_dirty;
     uint32_t text_active;
     uint32_t ime_composing;
+    uint32_t menu_first;
     char ime_text[ZUI_IME_BUF_CAP];  // the end of what was typed since the field got the focus
     uint32_t ime_text_len;
     uint32_t ime_text_at;  // UTF-16 units typed before `ime_text`
@@ -208,7 +212,9 @@ static void zui_push(zui_macos_host *h, const zui_ev_slot *ev) {
         h->queue[h->head].text = NULL;
         h->head = (h->head + 1u) % ZUI_QUEUE_CAP;
     }
+    static _Atomic uint64_t places;
     h->queue[h->tail] = *ev;
+    h->places[h->tail] = atomic_fetch_add_explicit(&places, 1u, memory_order_relaxed) + 1u;
     h->tail = next;
 }
 
@@ -673,6 +679,7 @@ static uint32_t zui_key_route(
     if (phase == ZUI_KEY_PHASE_EQUIVALENT) {
         // Only a press comes here with Command; the menu would take it before the window sees it.
         if (in->kind != ZUI_KEY_DOWN || !(in->modifiers & ZUI_MOD_COMMAND) || h->ime_composing || zui_menu_owns(in)) return 0u;
+        if (h->menu_first && plat && plat->menu && plat->menu(plat->user, in)) return zui_pack_key(1u, ZUI_KR_OUTCOME_DONE, ZUI_KR_HANDLER_MENU, 1u);
         zui_on_input(user, in);
         return zui_pack_key(1u, ZUI_KR_OUTCOME_DONE, ZUI_KR_HANDLER_APPLICATION, 0u);
     }
@@ -967,6 +974,11 @@ uint64_t zui_macos_host_ptr(uint64_t handle) {
     return (uint64_t)(uintptr_t)&h->vtable;
 }
 
+void zui_macos_host_set_menu_first(uint64_t handle, int32_t on) {
+    zui_macos_host *h = (zui_macos_host *)(uintptr_t)handle;
+    if (h) h->menu_first = on != 0 ? 1u : 0u;
+}
+
 void zui_macos_host_set_text_active(uint64_t handle, int32_t active) {
     zui_macos_host *h = (zui_macos_host *)(uintptr_t)handle;
     if (!h) return;
@@ -1163,6 +1175,13 @@ int32_t zui_macos_host_poll(
         *out_chars_len = ev.chars_len;
     }
     return ev.kind;
+}
+
+int32_t zui_macos_host_waits(uint64_t handle, uint64_t *place) {
+    const zui_macos_host *h = (const zui_macos_host *)(uintptr_t)handle;
+    if (!h || h->head == h->tail) return 0;
+    *place = h->places[h->head];
+    return 1;
 }
 
 uint64_t zui_loop_cb_ready(void) { return (uint64_t)(uintptr_t)&zui_loop_on_ready; }

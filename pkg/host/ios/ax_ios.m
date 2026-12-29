@@ -8,7 +8,7 @@
 @end
 
 @implementation ZhAxNode
-- (void)act:(uint32_t)what { zh_push(ZH_EV_AX_ACTION, (uint32_t[]){ self.index, self.generation, what }, 3, NULL, 0, 0, NULL, 0); }
+- (void)act:(uint32_t)what { zh_push(ZH_FIRST, ZH_EV_AX_ACTION, (uint32_t[]){ self.index, self.generation, what }, 3, NULL, 0, 0, NULL, 0); }
 - (BOOL)accessibilityActivate { if (!self.presses) return NO; [self act:ZH_AX_PRESS]; return YES; }
 - (void)accessibilityElementDidBecomeFocused { [self act:ZH_AX_SHOW]; }
 - (BOOL)accessibilityScroll:(UIAccessibilityScrollDirection)way {

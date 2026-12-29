@@ -103,6 +103,10 @@ int32_t zmb_win_slot_live(uint64_t id);
 int32_t zmb_win_open(const void *params_raw, const uint8_t *title, size_t title_len,
                      uint64_t host_ptr, uint64_t mtl_device,
                      uint64_t *out_id, uint64_t *out_layer);
+void zmb_win_set_title(uint64_t id, const char *title);
+void zmb_win_set_place(uint64_t id, const float place[4]);
+uint32_t zmb_win_stand(uint64_t id, float place[4]);
+uint32_t zmb_displays_room(float *rows, uint32_t cap);
 void zmb_win_show(uint64_t id);
 void zmb_win_hide(uint64_t id);
 int32_t zmb_win_can_compose(uint64_t id);

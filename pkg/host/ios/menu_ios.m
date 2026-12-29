@@ -70,7 +70,7 @@ void zh_ios_edited(NSString *name) {
     if ([name isEqualToString:@"paste"]) g_pasted = UIPasteboard.generalPasteboard.string;
     if (g_menu.done) { [g_menu take:name]; return; }
     // Command+V of a keyboard on a desk came as a command. For the app it is the key again.
-    if ([name isEqualToString:@"paste"]) zh_push(ZH_EV_KEY, (uint32_t[]){ 1, ZH_MOD_META, 0 }, 3, NULL, 0, zh_now_ns(), "v", 1);
+    if ([name isEqualToString:@"paste"]) zh_push(ZH_FIRST, ZH_EV_KEY, (uint32_t[]){ 1, ZH_MOD_META, 0 }, 3, NULL, 0, zh_now_ns(), "v", 1);
 }
 
 NSString *zh_ios_pasted(void) {

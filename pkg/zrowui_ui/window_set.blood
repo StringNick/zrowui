@@ -1,0 +1,445 @@
+// The windows of a `Windows` app without a system below: what opens, closes and ends, and what is built. The loop on a screen and `WindowStage` both run
+// `WindowSet.turn`, so a test plays what the app does.
+namespace zrowui_ui
+
+/// A window that is open. The engine's part of it, scroll, focus, selection and motion, is in `sess` and goes with it.
+pub linear struct OpenWindow<Win, Msg> {
+    pub id: Win
+    pub title: str
+    pub sess: AppSession<Msg>
+    pub screen: zrowui_host.Screen
+    /// Its number in `HostC`, and what `WindowDesk.native` gives. 0 on a stage.
+    pub number: u32
+    pub native: u64
+    /// The host takes no frame of it in the next turn, because it is covered or the display is not ready. What changes meanwhile is built once, later.
+    pub waits: bool
+    /// The host has not heard of the title yet.
+    pub renamed: bool
+    /// Where it stands, where the app knows it to be, and since when it is there.
+    place: Option<Place>
+    told: Option<Place>
+    moved_ms: u64
+    /// The state may have changed since the view was built, or the view has to be built whatever the state says.
+    stale: bool
+    must: bool
+    /// What `Windows.version` said of the view that is mounted.
+    version: Option<u64>
+    /// The last build changed something that can be seen.
+    differs: bool
+}
+
+pub fn OpenWindow.new<Win: std.Clone, Msg>(w: Window<Win>, move sess: AppSession<Msg>, screen: zrowui_host.Screen) -> OpenWindow<Win, Msg> {
+    OpenWindow {
+        id: w.id.clone(), title: w.title.clone(), sess: move sess, screen: screen, number: 0u32, native: 0u64, waits: false, renamed: false, place: .None, told: .None, moved_ms: 0u64,
+        stale: true, must: true, version: .None, differs: false,
+    }
+}
+
+/// Its session, when the host has let go of the rest.
+pub fn OpenWindow.end<Win, Msg>(move w: OpenWindow<Win, Msg>) -> AppSession<Msg> {
+    let OpenWindow { id: _, title: _, sess, screen: _, number: _, native: _, waits: _, renamed: _, place: _, told: _, moved_ms: _, stale: _, must: _, version: _, differs: _ } = move w
+    sess
+}
+
+/// It has another size, scale or look.
+fn OpenWindow.fit<Win, Msg>(mut w: OpenWindow<Win, Msg>, screen: zrowui_host.Screen) {
+    w.screen = screen
+    apply_screen(mut w.sess, screen)
+    w.must = true
+}
+
+/// It stands there now. `by_person`: the app is told when it rests.
+fn OpenWindow.stand<Win, Msg>(mut w: OpenWindow<Win, Msg>, at: Place, by_person: bool, now_ms: u64) {
+    if w.place != .Some(at) { w.place = .Some(at); w.moved_ms = now_ms }
+    if !by_person { w.told = w.place }
+}
+
+/// Its place when the app does not know it and it has rested there until `now_ms`.
+fn OpenWindow.moved_to<Win, Msg>(w: OpenWindow<Win, Msg>, now_ms: u64) -> Option<Place> { if w.place != w.told && now_ms >= w.moved_ms + PLACE_RESTS_MS { w.place } else { .None } }
+
+/// Whether the view has to be built, which is then taken as done.
+fn OpenWindow.is_old<State: Windows<Win, Msg> + std.Storable, Win: std.Clone, Msg>(mut w: OpenWindow<Win, Msg>, s: State) -> bool {
+    let must = std.mem.replace(mut w.must, false)
+    let stale = std.mem.replace(mut w.stale, false)
+    if !must && !stale { return false }
+    let version = Windows.version(s, w.id)
+    let same = version.is_some() && version == w.version
+    w.version = version
+    // Another size shows also where the view is the same.
+    if must { w.sess.engine.renderer.needs_frame = true }
+    must || !same
+}
+
+fn OpenWindow.mount<State: Windows<Win, Msg> + std.Storable, Win: std.Clone, Msg: std.Clone + std.Storable>(mut w: OpenWindow<Win, Msg>, mut s: State) needs { zrowui_ffi_shims.ThreadShimC } {
+    w.sess.set_text_scale(Windows.text_scale(s, w.id, w.screen))
+    w.sess.mount(Windows.view(mut s, w.id, w.screen))
+    if w.sess.reconciler.stats.kept_missing > 0u64 {
+        Windows.reset_kept(mut s, w.id)
+        w.sess.mount(Windows.view(mut s, w.id, w.screen))
+        w.differs = true
+    }
+    let n = w.sess.reconciler.stats
+    if n.created + n.updated + n.removed + n.moved + n.style_patches + n.text_patches > 0u64 { w.differs = true }
+}
+
+/// Builds and lays out until the app has nothing more to say to it. Returns whether the layout is that of the last view.
+fn OpenWindow.build<State: Windows<Win, Msg> + std.Storable, Win: std.Clone, Msg: std.Clone + std.Storable>(mut w: OpenWindow<Win, Msg>, mut s: State, changed: bool) -> bool needs { zrowui_text_engine.HbC, zrowui_ffi_shims.ThreadShimC } {
+    let fresh = changed
+    w.differs = false
+    if fresh { w.mount(mut s) }
+    let laid_out = false
+    for _ in 0u32..SETTLES {
+        if fresh {
+            laid_out = try { w.sess.layout_only_hb()?; true } catch { _ => false }
+            if !laid_out { break }
+        }
+        if !Windows.settle(mut s, w.id, mut w.sess) { break }
+        w.mount(mut s)
+        fresh = true
+        laid_out = false
+    }
+    laid_out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Leaving {
+    No,
+    /// The app is saving. A host that holds a logout holds it until this is `No` or `Yes`.
+    Soon { until_ms: u64 },
+    Yes,
+}
+
+/// A window that is named and not there. It is one entry for as long as it is named, so the log and the app hear of it once.
+struct Refused<Win> {
+    id: Win
+    why: Refusal
+    told: bool
+    /// It is not tried again before another window closes.
+    waits: bool
+}
+
+pub linear struct WindowSet<State, Win, Msg> {
+    /// One: in a list, because Blood lends a state beside the sessions for a part of the set.
+    pub states: Vec<State>
+    /// In the order they were opened.
+    pub open: Vec<OpenWindow<Win, Msg>>
+    pub desk: WindowDesk<Win>
+    pub tray: Option<TrayLook<Msg>>
+    pub leaving: Leaving
+    /// Lines for the log of the host, which takes them away.
+    pub log: Vec<str>
+    closes: Vec<Win>
+    asked: Option<Why>
+    /// The state may have changed since `windows()` and the views were read.
+    changed: bool
+    /// Ids that were said to be there twice, each logged once.
+    twice: Vec<Win>
+    refused: Vec<Refused<Win>>
+}
+
+pub fn WindowSet.new<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(move state: State, move desk: zrowui_host.Desk) -> WindowSet<State, Win, Msg> {
+    let set = WindowSet {
+        states: [move state], open: Vec.new_linear<OpenWindow<Win, Msg>>(), desk: WindowDesk.new<Win>(move desk), tray: .None, leaving: .No, log: [],
+        closes: [], asked: .None, changed: true, twice: [], refused: [],
+    }
+    Windows.start(mut set.states[0], mut set.desk)
+    set
+}
+
+pub fn WindowSet.index_of<State, Win: std.Eq, Msg>(set: WindowSet<State, Win, Msg>, win: Win) -> Option<u64> {
+    for i in 0u64..set.open.len_linear() { if win == set.open[i].id { return .Some(i) } }
+    .None
+}
+
+/// A message of no window: of the tray, of a worker.
+pub fn WindowSet.take<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Storable>(mut set: WindowSet<State, Win, Msg>, move msg: Msg, move ev: UiEvent) {
+    set.place_all()
+    Windows.update(mut set.states[0], .None, move msg, move ev, mut set.desk)
+    set.changed = true
+}
+
+pub fn WindowSet.tell<State: Windows<Win, Msg> + std.Storable, Win: std.Storable, Msg: std.Storable>(mut set: WindowSet<State, Win, Msg>, move e: zrowui_host.SystemEvent) {
+    Windows.system(mut set.states[0], move e, mut set.desk)
+    set.changed = true
+}
+
+/// The close button of a window. It stands until the app has said in the next turn what becomes of it, so one that stays does not flicker.
+pub fn WindowSet.press_close<State, Win: std.Clone + std.Eq + std.Storable, Msg>(mut set: WindowSet<State, Win, Msg>, win: Win) { if !set.closes.contains(win) { set.closes.push(win.clone()) } }
+
+/// Somebody wants the app to end. A logout counts more than a request that waits.
+pub fn WindowSet.ask_to_leave<State, Win, Msg>(mut set: WindowSet<State, Win, Msg>, why: Why) { if set.asked.is_none() || why == .SystemEnds { set.asked = .Some(why) } }
+
+/// One turn of the app. Every host and the stage run this, in this order:
+///
+/// 1. Input. Where windows rest that were moved goes to `placed`. The messages of the windows go to `update`, window by window as they were opened, each in
+///    the order it was sent, then the close buttons to `closed`. The host has given before what is of no window: `tell` for the system, `take` for the
+///    tray. One that hears events calls `hear` after each, so messages of two windows come in the order of the events.
+/// 2. The end. A request to quit goes to `leaves`. When the app ends, nothing below happens and its windows stand until the host closes them.
+/// 3. The set of windows. `windows()` is read once: what is gone closes, what is new opens, titles follow, then `desk.front`. An id that went and came
+///    back since the last turn is the same window. One that could not be opened goes to `refused`. Without a window and a tray, `leaves` is asked now.
+/// 4. Views, layout and `settle` of the windows that may look different, except those that wait.
+/// 5. Frames, of these when something came out different, and of those that move. A window that turns out to have no GPU then goes, and the next turn tells
+///    `refused`.
+///
+/// So all messages of a window are heard before it goes, and a view is never asked for a window that has gone. What a view or a frame changes comes in the
+/// next turn. Returns whether that is due at once. `host` is lent to the four closures, which cannot borrow one value beside each other.
+pub fn WindowSet.turn<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable, Host: ?Discard + std.Storable>(
+    mut set: WindowSet<State, Win, Msg>,
+    mut host: Host,
+    open: (mut Host, move Window<Win>) -> Result<OpenWindow<Win, Msg>, Refusal>,
+    shut: (mut Host, move OpenWindow<Win, Msg>) -> (),
+    lift: (mut Host, mut OpenWindow<Win, Msg>) -> (),
+    draw: (mut Host, mut OpenWindow<Win, Msg>, bool) -> Option<Refusal>,
+) -> bool needs { zrowui_text_engine.HbC, zrowui_ffi_shims.ThreadShimC } {
+    set.tell_places(.None)
+    let _ = set.hear()
+    set.hear_closes()
+    set.decide()
+    if set.leaving == .Yes { return false }
+
+    if set.changed { set.compare(mut host, open, shut) }
+    // What the app makes of it counts in the next turn, before it is asked whether it ends.
+    let told = set.tell_refusals()
+    if set.is_bare() && set.leaving == .No && !told {
+        set.asked = .Some(.LastWindow)
+        set.decide()
+        // It stays, so it has to show something now.
+        if set.leaving == .No {
+            set.compare(mut host, open, shut)
+            if set.is_bare() { set.log.push("the app has no window and no tray left, and ends"); set.leaving = .Yes }
+        }
+        if set.leaving == .Yes { return false }
+    }
+    if move std.mem.replace<Option<Win>>(mut set.desk.front, .None) is .Some(win) && set.index_of(win) is .Some(i) { lift(mut host, mut set.open[i]) }
+
+    let changed = set.changed
+    set.changed = told
+    let built = false
+    let i = 0u64
+    while i < set.open.len_linear() {
+        let at = i
+        i += 1u64
+        if changed { set.open[at].stale = true }
+        if set.open[at].waits { continue }
+        let old = set.open[at].is_old(set.states[0])
+        if !old && !set.open[at].sess.engine.renderer.wants_another_frame() { continue }
+        let laid_out = set.open[at].build(mut set.states[0], old)
+        built = true
+        if !set.open[at].differs && !set.open[at].sess.engine.renderer.wants_another_frame() { continue }
+        if draw(mut host, mut set.open[at], laid_out) is .Some(why) {
+            set.refuse(set.open[at].id.clone(), set.open[at].title.clone(), why)
+            set.shut_at(at, mut host, shut)
+            i = at
+        }
+    }
+    // A frame may have made events of its own, as a list that was pulled does, and a view may have changed which windows there are.
+    if set.hear() { return true }
+    if built && !set.agrees() { set.changed = true }
+    set.changed
+}
+
+/// The messages that wait.
+fn WindowSet.hear<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(mut set: WindowSet<State, Win, Msg>) -> bool {
+    let some = false
+    for i in 0u64..set.open.len_linear() {
+        while set.open[i].sess.next_delivery() is .Some(d) {
+            let Delivery { msg, event } = move d
+            if !some { set.place_all() }
+            let handled = auto_handle(event)
+            set.desk.host.screen = set.open[i].screen
+            Windows.update(mut set.states[0], .Some(set.open[i].id.clone()), move msg, move event, mut set.desk)
+            if handled { set.open[i].sess.mark_handled() }
+            some = true
+        }
+    }
+    if some { set.changed = true }
+    some
+}
+
+fn WindowSet.hear_closes<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Storable>(mut set: WindowSet<State, Win, Msg>) {
+    for win in move std.mem.replace<Vec<Win>>(mut set.closes, []) {
+        let .Some(i) = set.index_of(win) else { continue }
+        // A message of this turn was faster.
+        if !has_window<Win>(Windows.windows(set.states[0]).view_of(), win) { continue }
+        set.tell_places(.Some(win.clone()))
+        set.desk.host.screen = set.open[i].screen
+        Windows.closed(mut set.states[0], win, mut set.desk)
+        set.changed = true
+    }
+}
+
+/// A move or a resize is one long run of events; the app hears of it when the window rests.
+const PLACE_RESTS_MS: u64 = 400u64
+
+/// Tells the app where the windows stand that rest, and `now` also when it does not.
+fn WindowSet.tell_places<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Storable>(mut set: WindowSet<State, Win, Msg>, now: Option<Win>) {
+    for i in 0u64..set.open.len_linear() {
+        let since = if now is .Some(w) && w == set.open[i].id { std.u64.MAX } else { set.desk.host.now_ms }
+        let .Some(at) = set.open[i].moved_to(since) else { continue }
+        set.open[i].told = .Some(at)
+        let id = set.open[i].id.clone()
+        Windows.placed(mut set.states[0], id, at)
+        set.changed = true
+    }
+}
+
+/// The same of all windows at once: before a message and before the end, so that an app that saves then saves where they stand.
+fn WindowSet.place_all<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Storable>(mut set: WindowSet<State, Win, Msg>) {
+    for i in 0u64..set.open.len_linear() { set.tell_places(.Some(set.open[i].id.clone())) }
+}
+
+/// When the next window will have rested long enough.
+fn WindowSet.next_place_ms<State, Win, Msg>(set: WindowSet<State, Win, Msg>) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0u64..set.open.len_linear() {
+        if set.open[i].place == set.open[i].told { continue }
+        let at = set.open[i].moved_ms + PLACE_RESTS_MS
+        if at < (first ?? std.u64.MAX) { first = .Some(at) }
+    }
+    first
+}
+
+/// Tells the app of each alarm that is due. One that is set anew for 0 ms waits for the next turn.
+fn WindowSet.ring<State: Windows<Win, Msg> + std.Storable, Win: std.Storable, Msg: std.Storable>(mut set: WindowSet<State, Win, Msg>) {
+    for _ in 0u64..set.desk.host.alarms.len() {
+        let .Some(id) = set.desk.host.due() else { return }
+        set.tell(.Answer { id: id, reply: .Done })
+    }
+}
+
+fn has_window<Win: std.Eq>(all: [Window<Win>], win: Win) -> bool {
+    for w in all { if w.id == win { return true } }
+    false
+}
+
+/// Nothing is on the screen and nothing can bring it back.
+fn WindowSet.is_bare<State, Win, Msg>(set: WindowSet<State, Win, Msg>) -> bool { set.open.is_empty_linear() && set.tray.is_none() }
+
+/// What the app said by the desk about its end.
+fn WindowSet.heed<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Storable>(mut set: WindowSet<State, Win, Msg>) {
+    if set.desk.stays && set.leaving != .Yes { set.leaving = .No }
+    set.desk.stays = false
+    if set.desk.left && set.leaving != .Yes { set.place_all(); set.leaving = .Yes }
+    if set.desk.quits { set.desk.quits = false; set.ask_to_leave(.Asked) }
+}
+
+fn WindowSet.decide<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Storable>(mut set: WindowSet<State, Win, Msg>) {
+    set.heed()
+    if set.leaving is .Soon { until_ms } && set.desk.host.now_ms >= until_ms {
+        set.log.push("the app said it would leave soon, and did not")
+        if set.is_bare() { set.leaving = .Yes } else { set.leaving = .No }
+    }
+    // What comes while it is saving is the same request.
+    let why = std.mem.replace<Option<Why>>(mut set.asked, .None)
+    if set.leaving != .No { return }
+    let .Some(w) = why else { return }
+    set.place_all()
+    let said = Windows.leaves(mut set.states[0], w, mut set.desk)
+    set.changed = true
+    // It was just asked.
+    set.desk.quits = false
+    match said {
+        .Now => set.leaving = .Yes,
+        .Not => (),
+        .Soon => set.leaving = .Soon { until_ms: set.desk.host.now_ms + LEAVE_SOON_MS },
+    }
+    set.heed()
+}
+
+fn take_out<Win, Msg>(mut all: Vec<OpenWindow<Win, Msg>>, at: u64) -> Option<OpenWindow<Win, Msg>> {
+    let after = Vec.new_linear<OpenWindow<Win, Msg>>()
+    while all.len_linear() > at + 1u64 { let w = all.pop_linear() catch { NotFound => { break } }; after.push_linear(move w) }
+    let out: Option<OpenWindow<Win, Msg>> = try { .Some(all.pop_linear()?) } catch { NotFound => .None }
+    loop {
+        match after.into_empty() {
+            .Ok(()) => break,
+            .Err(more) => {
+                if (try more.pop_linear()) is .Ok(w) { all.push_linear(move w) }
+                after = move more
+            },
+        }
+    }
+    out
+}
+
+/// Opens, closes and renames until what is open is what the app says.
+fn WindowSet.compare<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable, Host: ?Discard + std.Storable>(
+    mut set: WindowSet<State, Win, Msg>, mut host: Host, open: (mut Host, move Window<Win>) -> Result<OpenWindow<Win, Msg>, Refusal>, shut: (mut Host, move OpenWindow<Win, Msg>) -> (),
+) {
+    let want = Windows.windows(set.states[0])
+    set.tray = Windows.tray(set.states[0])
+    let i = 0u64
+    while i < set.open.len_linear() {
+        if has_window<Win>(want.view_of(), set.open[i].id) { i += 1u64; continue }
+        set.shut_at(i, mut host, shut)
+        for r in mut set.refused { r.waits = false }
+    }
+    for k in 0u64..want.len() {
+        if has_window<Win>(want.view_of()[0u64..k], want[k].id) {
+            if !set.twice.contains(want[k].id) {
+                set.log.push("two windows have the same id, and only the first is shown: not \"${want[k].title}\"")
+                set.twice.push(want[k].id.clone())
+            }
+            continue
+        }
+        if set.index_of(want[k].id) is .Some(i) {
+            if set.open[i].title != want[k].title { set.open[i].title = want[k].title.clone(); set.open[i].renamed = true }
+            continue
+        }
+        if set.waits(want[k].id) { continue }
+        match move open(mut host, want[k].clone()) {
+            .Ok(w) => {
+                if w.native != 0u64 { set.desk.natives.push((w.id.clone(), w.native)) }
+                set.refused.retain { r => r.id != want[k].id }
+                set.open.push_linear(move w)
+            },
+            .Err(why) => {
+                set.refuse(want[k].id, want[k].title, why)
+            },
+        }
+    }
+    set.refused.retain { r => has_window<Win>(want.view_of(), r.id) }
+}
+
+fn WindowSet.waits<State, Win: std.Eq, Msg>(set: WindowSet<State, Win, Msg>, win: Win) -> bool {
+    for r in set.refused { if r.id == win { return r.waits } }
+    false
+}
+
+fn WindowSet.refuse<State, Win: std.Clone + std.Eq + std.Storable, Msg>(mut set: WindowSet<State, Win, Msg>, win: Win, title: str, why: Refusal) {
+    for r in mut set.refused { if r.id == win { r.waits = true; return } }
+    set.log.push("the window \"$title\" could not be opened")
+    set.refused.push(Refused { id: win.clone(), why: why, told: false, waits: true })
+    set.changed = true
+}
+
+fn WindowSet.shut_at<State, Win: std.Clone + std.Eq + std.Storable, Msg, Host: ?Discard + std.Storable>(mut set: WindowSet<State, Win, Msg>, at: u64, mut host: Host, shut: (mut Host, move OpenWindow<Win, Msg>) -> ()) {
+    set.desk.natives.retain { n => n.0 != set.open[at].id }
+    if move take_out<Win, Msg>(mut set.open, at) is .Some(gone) { shut(mut host, move gone) }
+}
+
+fn WindowSet.tell_refusals<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Storable>(mut set: WindowSet<State, Win, Msg>) -> bool {
+    let some = false
+    for i in 0u64..set.refused.len() {
+        if set.refused[i].told { continue }
+        set.refused[i].told = true
+        let id = set.refused[i].id.clone()
+        Windows.refused(mut set.states[0], id, set.refused[i].why, mut set.desk)
+        some = true
+    }
+    some
+}
+
+/// Whether `windows()` still names what is open.
+fn WindowSet.agrees<State: Windows<Win, Msg> + std.Storable, Win: std.Eq + std.Storable, Msg: std.Storable>(set: WindowSet<State, Win, Msg>) -> bool {
+    let want = Windows.windows(set.states[0])
+    for i in 0u64..set.open.len_linear() { if !has_window<Win>(want.view_of(), set.open[i].id) { return false } }
+    for w in want { if set.index_of(w.id).is_none() && !set.waits(w.id) { return false } }
+    true
+}
+
+/// The windows that are open at the end, for the host to close.
+pub fn WindowSet.into_open<State: std.Storable, Win: std.Storable, Msg>(move set: WindowSet<State, Win, Msg>) -> Vec<OpenWindow<Win, Msg>> {
+    let WindowSet { states: _, open, desk: _, tray: _, leaving: _, log: _, closes: _, asked: _, changed: _, twice: _, refused: _ } = move set
+    open
+}

@@ -99,9 +99,9 @@ uint64_t zh_apple_uses(void);
 int32_t zh_apple_ask(uint64_t id, const char *json, size_t len);
 int32_t zh_apple_info(uint32_t what, char *out, size_t cap);
 
-// Bits of `Ability` (caps.blood), in its order.
+// Bits of `Ability` (caps.blood), in its order. ZH_CAN_MANY_WINDOWS is in zh.h.
 enum {
-    ZH_CAN_TRAY = 1u << 0, ZH_CAN_MANY_WINDOWS = 1u << 1, ZH_CAN_CLIPBOARD = 1u << 2, ZH_CAN_SOFT_KEYBOARD = 1u << 3, ZH_CAN_SYSTEM_BACK = 1u << 4,
+    ZH_CAN_TRAY = 1u << 0, ZH_CAN_CLIPBOARD = 1u << 2, ZH_CAN_SOFT_KEYBOARD = 1u << 3, ZH_CAN_SYSTEM_BACK = 1u << 4,
     ZH_CAN_EDIT_MENU = 1u << 5, ZH_CAN_OPEN_URL = 1u << 6, ZH_CAN_LINKS = 1u << 7, ZH_CAN_SHARE = 1u << 8, ZH_CAN_NOTICES = 1u << 9,
     ZH_CAN_NOTICE_REPLY = 1u << 10, ZH_CAN_PUSH = 1u << 11, ZH_CAN_BADGE = 1u << 12, ZH_CAN_SECRETS = 1u << 13, ZH_CAN_BIOMETRICS = 1u << 14,
     ZH_CAN_SCAN_CODE = 1u << 15, ZH_CAN_PICK_PHOTO = 1u << 16, ZH_CAN_PICK_FILE = 1u << 17, ZH_CAN_REACH = 1u << 18, ZH_CAN_BACKGROUND_TIME = 1u << 19,

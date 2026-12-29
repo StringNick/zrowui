@@ -1,0 +1,254 @@
+// The loop of an app with several windows (`Windows`): the parts of `run`'s loop for each window, and `WindowSet.turn` for all of them.
+namespace zrowui_ui
+
+/// Shows the windows of the app until it ends. 0 when it went well.
+///
+///     provide { zrowui_ui.Native, std.sys.Host } { zrowui_ui.run_windows<Notes, Win, Msg>(Notes.load()).to_u8() }
+///
+/// A window that is covered by others, lies in the Dock or on another desktop is neither built nor drawn; it shows the newest state when it is seen again.
+/// Where the system has one window (see `Ability.ManyWindows`), only the first one opens.
+pub fn run_windows<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(move state: State) -> i32 needs { Native, std.sys.Fs } {
+    windows_loop<State, Win, Msg>(move state, true, { mut _set, mut _h => true })
+}
+
+/// What the loop keeps of a window.
+struct WindowLoop {
+    host: HostLoop
+    /// Some of it can be seen.
+    seen: bool
+    /// Until then it counts as seen, whatever the system says. 0 when that is over.
+    fresh_ms: u64
+}
+
+/// A window that has just come is told to be covered for up to a tenth of a second.
+const FRESH_MS: u64 = 500u64
+
+struct WindowHost {
+    loops: Vec<WindowLoop>
+    /// The window to bring to the front when it is on the screen.
+    front: u32
+    /// Off in a test: the windows are there and are drawn, and never come to the screen.
+    shows: bool
+    /// The system has asked the app to end and waits for its word.
+    asked: bool
+    /// What `run_windows` returns.
+    fault: i32
+}
+
+fn WindowHost.at(h: WindowHost, win: u32) -> Option<u64> {
+    for i in 0u64..h.loops.len() { if h.loops[i].host.win == win { return .Some(i) } }
+    .None
+}
+
+fn place_now(win: u32) -> Option<Place> needs { zrowui_host.HostC } { if zrowui_host.read_stand(win).place is .Some(p) { .Some(Place { x: p[0], y: p[1], w: p[2], h: p[3] }) } else { .None } }
+
+fn now_ms() -> u64 needs { zrowui_ffi_shims.ThreadShimC } { zrowui_ffi_shims.monotonic_ns() / 1_000_000u64 }
+
+fn open_window<Win: std.Clone, Msg>(mut h: WindowHost, move w: Window<Win>) -> Result<OpenWindow<Win, Msg>, Refusal> needs { Native, std.sys.Fs } {
+    let most = if screen_now(zrowui_host.FIRST_WINDOW).caps.can(.ManyWindows) { zrowui_host.MOST_WINDOWS } else { 1u32 }
+    if h.loops.len() >= most.to_u64() { return .Err(.TooMany) }
+    let beside: Option<Place> = if h.loops.is_empty() { .None } else { place_now(h.loops[h.loops.len() - 1u64].host.win) }
+    let (width, height, at) = place_of_new(w.place, w.width, w.height, beside, zrowui_host.read_displays().view_of())
+    let config = AppConfig.default_with(w.title, width.to_u32(), height.to_u32())
+    let bg = config.clear_color.r.to_u32() | (config.clear_color.g.to_u32() << 8u32) | (config.clear_color.b.to_u32() << 16u32)
+    let flags = zrowui_host.OPEN_ASKS | (if config.capture_readable { zrowui_host.OPEN_CAPTURE } else { 0u32 })
+    let made: Option<AppSession<Msg>> = try { .Some(AppSession.new_with_text<Msg>(config, host_text_context()?)?) } catch { _ => .None }
+    let .Some(sess) = move made else { return .Err(.Failed) }
+    let .Some(device) = sess.begin_gpu_prep() else {
+        if h.loops.is_empty() { h.fault = -4i32 }
+        say_no_gpu()
+        sess.close()
+        return .Err(.NoGpu)
+    }
+    let opened = zrowui_host.HostC.open(std.bytes.of_str(w.title).view_of(), width.to_u32(), height.to_u32(), bg, flags, device)
+    if opened <= 0i32 {
+        // Without a first window there is no app.
+        if h.loops.is_empty() { h.fault = opened }
+        sess.close()
+        return .Err(.Failed)
+    }
+    let win = opened.to_u32()
+    if at is .Some(p) { let f: [f32; 4] = [p.x, p.y, p.w, p.h]; zrowui_host.HostC.set_place(win, f) }
+    let l = HostLoop.new(win)
+    l.shown = !h.shows
+    h.loops.push(WindowLoop { host: move l, seen: true, fresh_ms: 0u64 })
+    let screen = screen_now(win)
+    // A system that does not know yet will send `EV_SCREEN`.
+    if screen.width <= 0.0f32 { screen.width = width; screen.height = height }
+    apply_screen(mut sess, screen)
+    let out = OpenWindow.new<Win, Msg>(w, move sess, screen)
+    out.number = win
+    out.native = zrowui_host.HostC.native(win)
+    if place_now(win) is .Some(p) { out.stand(p, false, now_ms()) }
+    .Ok(move out)
+}
+
+fn shut_window<Win, Msg>(mut h: WindowHost, move w: OpenWindow<Win, Msg>) needs { Native, std.sys.Fs } {
+    let win = w.number
+    let sess = w.end()
+    if h.at(win) is .Some(i) {
+        end_surface(mut sess, mut h.loops[i].host)
+        let _ = try h.loops.remove(i)
+    }
+    zrowui_host.HostC.close(win)
+    sess.flush_vk_cache()
+    sess.close()
+}
+
+fn draw_window<Win, Msg: std.Clone + std.Storable>(mut h: WindowHost, mut w: OpenWindow<Win, Msg>, laid_out: bool) -> Option<Refusal> needs { Native, std.sys.Fs } {
+    let .Some(i) = h.at(w.number) else { return .None }
+    if !h.loops[i].host.gpu_ready {
+        if !w.sess.finish_gpu_kept() {
+            if h.loops.len() == 1u64 { h.fault = -4i32 }
+            say_no_gpu()
+            return .Some(.NoGpu)
+        }
+        h.loops[i].host.gpu_ready = true
+    }
+    follow_surface(mut w.sess, mut h.loops[i].host)
+    let was_shown = h.loops[i].host.shown
+    let watch = WindowWatch.new(false)
+    if !show_frame<Msg>(mut w.sess, mut h.loops[i].host, laid_out, w.screen, mut watch) { return .Some(.NoGpu) }
+    if was_shown || !h.loops[i].host.shown { return .None }
+    h.loops[i].fresh_ms = now_ms() + FRESH_MS
+    // The system may have found another place for it when it came to the screen. That was not the person.
+    if place_now(w.number) is .Some(p) { w.stand(p, false, now_ms()) }
+    .None
+}
+
+/// Whether the window can be seen, and where it stands.
+fn WindowSet.look<State, Win, Msg>(mut set: WindowSet<State, Win, Msg>, mut h: WindowHost, i: u64, k: u64) needs { zrowui_host.HostC } {
+    let now = set.desk.host.now_ms
+    let s = zrowui_host.read_stand(h.loops[k].host.win)
+    h.loops[k].seen = s.seen || !h.loops[k].host.shown || now < h.loops[k].fresh_ms
+    if s.seen || now >= h.loops[k].fresh_ms { h.loops[k].fresh_ms = 0u64 }
+    if s.place is .Some(p) { set.open[i].stand(Place { x: p[0], y: p[1], w: p[2], h: p[3] }, true, now) }
+}
+
+fn WindowSet.number<State, Win, Msg>(set: WindowSet<State, Win, Msg>, win: u32) -> Option<u64> {
+    for i in 0u64..set.open.len_linear() { if set.open[i].number == win { return .Some(i) } }
+    .None
+}
+
+/// Gives an event to its window, or to all that it concerns.
+fn WindowSet.hear_host<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(
+    mut set: WindowSet<State, Win, Msg>, mut h: WindowHost, ev: HostEvent,
+) needs { Native } {
+    let win = ev.win
+    if win == 0u32 {
+        if ev.told() is .Some(e) { set.tell_all(mut h, e); return }
+        if ev.kind == zrowui_host.EV_WAKE { set.changed = true; return }
+        if ev.kind == zrowui_host.EV_QUIT { h.asked = true; set.ask_to_leave(if ev.bufs.u32s[0] == zrowui_host.QUIT_SYSTEM { .SystemEnds } else { .Asked }); return }
+        if ev.kind == zrowui_host.EV_ANSWER { win = ((ev.ask_id() >> 8u32) & 0xFFu64).to_u32() }
+        if ev.kind == zrowui_host.EV_PICTURE { for i in 0u64..set.open.len_linear() { if win == 0u32 && set.open[i].sess.camera().is_some() { win = set.open[i].number } } }
+    }
+    let .Some(i) = set.number(win) else { return }
+    let .Some(k) = h.at(win) else { return }
+    let watch = WindowWatch.new(false)
+    let Heard { dirty: _, screen, told, typed } = hear_event<Msg>(mut set.open[i].sess, mut h.loops[k].host, ev, mut watch)
+    // Moved, covered, seen again: that is about the window and not about what is in it. A frame without a period is not of the display.
+    if ev.kind == zrowui_host.EV_WAKE || ev.kind == zrowui_host.EV_SCREEN || (ev.kind == EV_FRAME && ev.bufs.f32s[0] <= 0.0f32) { set.look(mut h, i, k) }
+    if screen is .Some(s) {
+        // The first word about a new window says what is known.
+        if s == set.open[i].screen { return }
+        set.open[i].fit(s)
+    }
+    if h.loops[k].host.closed {
+        h.loops[k].host.closed = false
+        let id = set.open[i].id.clone()
+        set.press_close(id)
+    }
+    if typed {
+        let _ = set.hear()
+        h.loops[k].host.editor.settle(mut set.open[i].sess, ev.bufs.u32s.view_of(), ev.ts)
+    }
+    if told is .Some(e) { set.desk.host.screen = set.open[i].screen; set.tell_all(mut h, e) }
+    let _ = set.hear()
+    serve_board<Msg>(mut set.open[i].sess, mut h.loops[k].host, set.open[i].screen.caps)
+}
+
+fn WindowSet.tell_all<State: Windows<Win, Msg> + std.Storable, Win: std.Storable, Msg: std.Storable>(mut set: WindowSet<State, Win, Msg>, mut h: WindowHost, e: zrowui_host.SystemEvent) needs { zrowui_host.HostC } {
+    let caps = set.desk.host.screen.caps
+    for k in 0u64..h.loops.len() { h.loops[k].host.camera_hears(e, caps) }
+    set.tell(e.clone())
+}
+
+/// What a window needs before a turn, whether or not something happened.
+fn WindowSet.serve<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(mut set: WindowSet<State, Win, Msg>, mut h: WindowHost, i: u64) needs { Native } {
+    let .Some(k) = h.at(set.open[i].number) else { return }
+    if h.loops[k].fresh_ms != 0u64 { set.look(mut h, i, k) }
+    serve_board<Msg>(mut set.open[i].sess, mut h.loops[k].host, set.open[i].screen.caps)
+    serve_touch<Msg>(mut set.open[i].sess, mut h.loops[k].host)
+    for e in move serve_camera<Msg>(mut set.open[i].sess, mut h.loops[k].host, set.open[i].screen.caps) { set.tell_all(mut h, e) }
+    if h.loops[k].host.gpu_ready { follow_surface(mut set.open[i].sess, mut h.loops[k].host) }
+    if set.open[i].sess.wakes_now() { set.open[i].sess.engine.renderer.needs_frame = true }
+    if !h.loops[k].seen { want_frames(mut h.loops[k].host, false) }
+    set.open[i].waits = !h.loops[k].seen || !h.loops[k].host.is_due()
+}
+
+/// What the system has to know after a turn.
+fn WindowSet.report<State, Win, Msg>(mut set: WindowSet<State, Win, Msg>, mut h: WindowHost) needs { Native } {
+    for i in 0u64..set.open.len_linear() {
+        let .Some(k) = h.at(set.open[i].number) else { continue }
+        if std.mem.replace(mut set.open[i].renamed, false) { zrowui_host.HostC.set_title(set.open[i].number, std.bytes.of_str(set.open[i].title).view_of()) }
+        let back = set.open[i].sess.takes_back() || set.desk.host.back
+        tell_host<Msg>(mut set.open[i].sess, mut h.loops[k].host, set.open[i].screen.helped, back)
+    }
+    // Not before the others that came in this turn, each of which came to the front.
+    if h.front != 0u32 && h.shows {
+        match h.at(h.front) {
+            .Some(k) => if h.loops[k].host.shown { zrowui_host.HostC.front(h.front); h.front = 0u32 },
+            .None => h.front = 0u32,
+        }
+    }
+    if h.asked && set.leaving == .No { zrowui_host.HostC.stay(); h.asked = false }
+    for line in move std.mem.replace<Vec<str>>(mut set.log, []) { zrowui_host.HostC.log(std.bytes.of_str(line).view_of()) }
+}
+
+/// How long nothing has to be done when nothing happens.
+fn WindowSet.rests_ms<State, Win, Msg>(set: WindowSet<State, Win, Msg>, h: WindowHost) -> u32 needs { zrowui_ffi_shims.ThreadShimC } {
+    let rest = REST_MS
+    for i in 0u64..set.open.len_linear() {
+        let .Some(k) = h.at(set.open[i].number) else { continue }
+        // The system says when a covered one is seen again.
+        if !h.loops[k].seen { continue }
+        rest = if h.loops[k].host.frames_on { std.num.min(rest, TICK_LATE_MS) } else { set.open[i].sess.rest_ms(h.loops[k].host.touch.next_wake_ns(), rest) }
+        if h.loops[k].fresh_ms != 0u64 { rest = until_ms(rest, .Some(h.loops[k].fresh_ms)) }
+    }
+    if set.leaving is .Soon { until_ms: at } { rest = until_ms(rest, .Some(at)) }
+    until_ms(until_ms(rest, set.next_place_ms()), set.desk.host.next_alarm())
+}
+
+/// `run_windows`. `pilot` is called after each turn, in a test; false ends the loop.
+fn windows_loop<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(move state: State, shows: bool, pilot: (mut WindowSet<State, Win, Msg>, mut WindowHost) -> bool) -> i32 needs { Native, std.sys.Fs } {
+    let desk = zrowui_host.Desk.new(screen_now(zrowui_host.FIRST_WINDOW))
+    stamp(mut desk)
+    let set = WindowSet.new<State, Win, Msg>(move state, move desk)
+    let h = WindowHost { loops: [], front: 0u32, shows: shows, asked: false, fault: 0i32 }
+    let ev = HostEvent.new()
+    let stopped = false
+    loop () {
+        stamp(mut set.desk.host)
+        while ev.next() { set.hear_host(mut h, ev) }
+        set.ring()
+        for i in 0u64..set.open.len_linear() { set.serve(mut h, i) }
+        let again = set.turn(
+            mut h,
+            { mut h, move w => open_window<Win, Msg>(mut h, move w) },
+            { mut h, move w => shut_window<Win, Msg>(mut h, move w) },
+            { mut h, mut w => h.front = w.number },
+            { mut h, mut w, laid_out => draw_window<Win, Msg>(mut h, mut w, laid_out) },
+        )
+        set.report(mut h)
+        for _ in 0u32..ASK_ROUNDS {
+            if set.desk.host.asks.is_empty() { break }
+            for e in move send_asks(mut set.desk.host) { set.tell_all(mut h, e) }
+        }
+        // `STOPPED` is no question: the app has heard of it in this turn, and ends.
+        if set.leaving == .Yes || h.fault != 0i32 || stopped || !pilot(mut set, mut h) { break }
+        if again || set.changed { continue }
+        if zrowui_host.HostC.wait(set.rests_ms(h)) != zrowui_host.OK { stopped = true; set.ask_to_leave(.SystemEnds) }
+    }
+    set.into_open().drain_with { move w => shut_window<Win, Msg>(mut h, move w) }
+    h.fault
+}

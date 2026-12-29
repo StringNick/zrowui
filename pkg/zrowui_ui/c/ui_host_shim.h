@@ -31,6 +31,8 @@ uint64_t zui_macos_host_create(void);
 void zui_macos_host_destroy(uint64_t handle);
 uint64_t zui_macos_host_ptr(uint64_t handle);
 void zui_macos_host_set_text_active(uint64_t handle, int32_t active);
+// The menu bar is zrowui's own: its key equivalents come before the app, which cannot have given them another meaning there.
+void zui_macos_host_set_menu_first(uint64_t handle, int32_t on);
 int32_t zui_macos_host_ime_text(uint64_t handle, uint8_t *out, size_t cap, uint32_t *out_len);
 // Returns 1 if window visibility/occlusion or state changed since the last call (and clears the flag), else 0.
 int32_t zui_macos_host_take_window_changed(uint64_t handle);
@@ -83,6 +85,9 @@ int32_t zui_macos_host_poll(
     size_t chars_len,
     uint32_t *out_chars_len
 );
+
+// 1 when an event waits, and the place of the first one among those of all handles: the lowest came first.
+int32_t zui_macos_host_waits(uint64_t handle, uint64_t *place);
 
 // Loop callbacks used with `zrowui_platform_macos.loop_run`.
 uint64_t zui_loop_cb_ready(void);

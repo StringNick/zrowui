@@ -575,7 +575,8 @@ enum { ZS_QUIT_USER = 0, ZS_QUIT_SYSTEM = 1 };
 enum { ZS_ACTIVATION_ACCESSORY = 0, ZS_ACTIVATION_REGULAR = 1 };
 // Main. Answers a ZS_QUIT_SYSTEM request (replyToApplicationShouldTerminate:). accept != 0: AppKit terminates the process (the
 // core must have stopped its Worker and loop work first); 0: the logout is told the app refuses. ZS_INVALID if no system
-// request is pending. A ZS_QUIT_USER request is never answered here.
+// request is pending. A ZS_QUIT_USER request is never answered here. In a pumped loop (zl_pump_step) the shim holds the Apple
+// Event itself: accept only lets the logout go on, and the process has to end by itself.
 ZS_API int zs_app_reply_terminate(int accept);
 // Main. The final answer to a pending ZS_QUIT_SYSTEM request: accept (AppKit terminates the process). Call only after the
 // Worker exited, the event/queue drain and shutdown ran, the zrowui context was destroyed and its reader fd closed, and
@@ -593,6 +594,10 @@ ZS_API int zs_app_test_quit(uint32_t kind);
 ZS_API void zs_app_test_terminate_record(int record);
 // TEST ONLY, main thread, after finalization and before unload: out = {finalize calls, accepted, pending (0/1)}.
 ZS_API int zs_app_test_terminate_state(uint32_t *out);
+// Main, tests: sends this process the quit Apple Event of a logout, and what the last one held by a pumped loop was told: 0 nothing
+// yet, 1 accepted, 2 refused.
+ZS_API int zs_app_test_quit_event(void);
+ZS_API uint32_t zs_app_test_quit_answer(void);
 // Main. 1 while a ZS_QUIT_SYSTEM request awaits zs_app_reply_terminate (a genuine NSTerminateLater obligation, also after
 // zs_app_detach). 0 when no delegate is installed or nothing is pending.
 ZS_API int zs_app_termination_pending(void);

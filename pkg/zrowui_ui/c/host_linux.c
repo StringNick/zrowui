@@ -95,7 +95,7 @@ static void put_screen(const zlx_win *w) {
     if (look.dark) s.flags |= ZH_SCREEN_DARK;
     if (look.still) s.flags |= ZH_SCREEN_REDUCED_MOTION;
     if (look.contrast) s.flags |= ZH_SCREEN_CONTRAST;
-    zh_put_screen(&s);
+    zh_put_screen(ZH_FIRST, &s);
 }
 
 static void commit(const zlx_win *w) { if (w->mapped) REQ(w->surface, wl_surface_commit); }
@@ -287,7 +287,7 @@ static int on_xdg_surface(const void *kind, void *target, uint32_t op, const str
     bool turned = first || o->active != o->new_active || o->maximized != o->new_max || o->fullscreen != o->new_full, hid = o->suspended != o->new_suspended;
     if (o->hosted && (o->active != o->new_active || first)) {
         uint32_t life = o->new_active ? ZH_LIFE_ACTIVE : ZH_LIFE_INACTIVE;
-        zh_push(ZH_EV_LIFE, &life, 1, NULL, 0, 0, NULL, 0);
+        zh_push(0, ZH_EV_LIFE, &life, 1, NULL, 0, 0, NULL, 0);
     }
     o->maximized = o->new_max;
     o->fullscreen = o->new_full;
@@ -317,7 +317,7 @@ static int on_frame(const void *kind, void *target, uint32_t op, const struct wl
     zlx_win *w = (zlx_win *)kind;
     WL(wl_proxy_destroy)(w->frame_done);
     w->frame_done = NULL;
-    if (w->frames && w->hosted) zh_push_frame(frame_ms(w));
+    if (w->frames && w->hosted) zh_push_frame(ZH_FIRST, frame_ms(w));
     else if (w->frames) w->calls->on_frame(w->calls->user);
     return 0;
 }
@@ -706,7 +706,8 @@ static void linux_cpu_boot_retire(void) {
     }
 }
 
-static void linux_close(void) {
+static void linux_close(uint32_t win) {
+    (void)win;
     for (int i = 0; i < ZLX_SHM_SLOTS; i++) shm_slot_free(&g_shm_slots[i]);
     g_shm_retired = false;
     if (g_host) {
@@ -719,22 +720,22 @@ static void linux_close(void) {
     g_queue = 0;
 }
 
-static int32_t linux_open(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device) {
+static int32_t linux_open(uint32_t win, const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device) {
     (void)flags; (void)gpu_device;
     if (g_host || !zlx_connect()) return ZH_UNAVAILABLE;
     g_shm_retired = false;
     g_queue = zui_macos_host_create();
     const zlx_wish wish = { .title = title, .w = w, .h = h, .bg = bg_rgb };
     g_host = g_queue ? zlx_open((const zlx_calls *)(uintptr_t)zui_macos_host_ptr(g_queue), true, &wish) : NULL;
-    if (!g_host) { zlx_disconnect(); linux_close(); return ZH_UNAVAILABLE; }
+    if (!g_host) { zlx_disconnect(); linux_close(win); return ZH_UNAVAILABLE; }
     g_stopped = false;
     zlx_signals(true);
-    zh_put_surface(g_host->surface, ZH_SURFACE_WAYLAND);
+    zh_put_surface(win, g_host->surface, ZH_SURFACE_WAYLAND);
     return ZH_OK;
 }
 
 // The first frame is on the surface, which is what shows a window of Wayland.
-static void linux_show(void) { if (g_host) g_host->mapped = true; }
+static void linux_show(uint32_t win) { (void)win; if (g_host) g_host->mapped = true; }
 
 static int32_t linux_wait(uint32_t timeout_ms) {
     if (!g_host || g_stopped) return ZH_STOPPED;
@@ -744,17 +745,19 @@ static int32_t linux_wait(uint32_t timeout_ms) {
     return ZH_OK;
 }
 
-static int32_t linux_poll(uint32_t *u, float *f, uint64_t *ts_ns, uint8_t *chars, uint32_t *chars_len) {
+static int32_t linux_poll(uint32_t *win, uint32_t *u, float *f, uint64_t *ts_ns, uint8_t *chars, uint32_t *chars_len) {
+    *win = ZH_FIRST;
     return g_queue ? zui_macos_host_poll(g_queue, u, 8, f, 4, ts_ns, chars, 16, chars_len) : ZH_EV_NONE;
 }
 
 static int32_t linux_text(uint8_t *out, size_t cap, uint32_t *len) { return g_queue ? zui_macos_host_event_text(g_queue, out, cap, len) : -1; }
-static void linux_frames(int on) { if (g_host) g_host->frames = on != 0; }
-static void linux_cursor(int kind) { if (g_host) zlx_input_cursor(g_host, kind); }
-static void linux_ground(uint32_t rgb) { if (g_host) { zlx_frame_colour(g_host, rgb); commit(g_host); } }
+static void linux_frames(uint32_t win, int on) { (void)win; if (g_host) g_host->frames = on != 0; }
+static void linux_cursor(uint32_t win, int kind) { (void)win; if (g_host) zlx_input_cursor(g_host, kind); }
+static void linux_ground(uint32_t win, uint32_t rgb) { (void)win; if (g_host) { zlx_frame_colour(g_host, rgb); commit(g_host); } }
 static void *linux_display(void) { return zlx.display; }
 
-static void linux_editor(const zh_editor *e) {
+static void linux_editor(uint32_t win, const zh_editor *e) {
+    (void)win;
     if (!g_queue || !e) return;
     zui_macos_host_set_text_active(g_queue, e->active ? 1 : 0);
     zlx_input_editor(e->active != 0, (e->traits & ZH_TRAIT_SECURE) != 0, (e->traits & ZH_TRAIT_MULTILINE) != 0, e->caret);

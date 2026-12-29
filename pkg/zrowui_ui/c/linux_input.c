@@ -366,7 +366,7 @@ static int on_pointer(const void *kind, void *target, uint32_t op, const struct 
 // The host contract knows fingers. In a window of a desktop app one finger is the left button of a mouse.
 static void finger(zlx_win *w, uint32_t action, uint32_t id, float x, float y) {
     static uint32_t first = UINT32_MAX;
-    if (w->hosted) { zh_push_touch(action, id, x, y, 0.0f, zlx_now()); return; }
+    if (w->hosted) { zh_push_touch(ZH_FIRST, action, id, x, y, 0.0f, zlx_now()); return; }
     if (action == ZH_TOUCH_DOWN && first == UINT32_MAX) first = id;
     if (id != first) return;
     g_x = x;

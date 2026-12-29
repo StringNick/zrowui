@@ -506,6 +506,30 @@ int32_t zmb_win_open_plain(const char *title, uint32_t w, uint32_t h, uint32_t b
     return rc;
 }
 
+// What the host contract asks of such a window (pkg/host/c/zh.h). A place is [x, y, w, h] of its content.
+void zmb_win_set_title(uint64_t id, const char *title) { zw_params p = { .title = title }; zw_apply(id, &p, ZW_CHG_TITLE); }
+
+void zmb_win_set_place(uint64_t id, const float place[4]) {
+    zw_params p = { .x = place[0], .y = place[1], .width = place[2], .height = place[3] };
+    zw_apply(id, &p, ZW_CHG_SIZE | ZW_CHG_POSITION);
+}
+
+// 1: it can be seen. 2: it fills the screen or lies in the Dock.
+uint32_t zmb_win_stand(uint64_t id, float place[4]) {
+    zw_state s;
+    zw_frame_state(id, &s);
+    place[0] = s.x; place[1] = s.y; place[2] = s.w; place[3] = s.h;
+    const uint32_t aside = ZROWUI_WINDOW_EV_FULLSCREEN | ZROWUI_WINDOW_EV_FULLSCREEN_ENTERING | ZROWUI_WINDOW_EV_FULLSCREEN_DEFERRED | ZROWUI_WINDOW_EV_MINIMIZED;
+    return (zw_window_visible(id) ? 1u : 0u) | (s.flags & aside ? 2u : 0u);
+}
+
+uint32_t zmb_displays_room(float *rows, uint32_t cap) {
+    zw_display all[16];
+    const uint32_t n = zw_displays(all, 16);
+    for (uint32_t i = 0; i < n && i < cap && i < 16; i++) memcpy(&rows[i * 4u], &all[i].x, 4u * sizeof *rows);
+    return n;
+}
+
 void zmb_win_show(uint64_t id) { zw_show(id); }
 void zmb_win_hide(uint64_t id) { zw_hide(id); }
 extern int32_t zw_can_compose(uint64_t id);

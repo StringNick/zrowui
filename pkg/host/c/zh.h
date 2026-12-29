@@ -3,11 +3,16 @@
 // Two threads. The system's own (UIKit, the Android UI thread, AppKit) and the one the app runs on. On iOS and Android they are two, and the
 // system owns the loop: it pushes events and never waits for the app, except where it takes the surface away. On macOS both are the main thread,
 // and `wait` pumps AppKit.
+//
+// The number of a window is 1 for the first and goes up to ZH_WINDOWS; `zh_open` gives the lowest one that is free. 0 is no window, and as the window of
+// an event it means the whole app. A call for a window that is not open does nothing.
 #ifndef ZH_H
 #define ZH_H
 
 #include <stddef.h>
 #include <stdint.h>
+
+enum { ZH_FIRST = 1u, ZH_WINDOWS = 16u };
 
 // Kinds of `zh_poll`. 1..15 are those of `zui_macos_host_poll` (ui_host_shim.h), with the same words.
 enum {
@@ -24,7 +29,7 @@ enum {
     ZH_EV_TOUCH = 20,         // u = [ZH_TOUCH_*, finger], f = [x, y, force]
     ZH_EV_SCREEN = 21,        // size, insets, keyboard, colors or text size changed: ask `zh_screen`
     ZH_EV_SURFACE = 22,       // a surface came or goes: ask `zh_surface`
-    ZH_EV_LIFE = 23,          // u = [ZH_LIFE_*]
+    ZH_EV_LIFE = 23,          // u = [ZH_LIFE_*], of the whole app
     ZH_EV_BACK = 24,          // u = [ZH_BACK_*], f = [progress 0..1, x, y]
     ZH_EV_FIELD = 25,         // the keyboard changed the text: u = [from, to, selection from, selection to, number, ZH_FIELD_*] in UTF-16 units,
                               // text = what stands between `from` and `to` now
@@ -33,10 +38,12 @@ enum {
     ZH_EV_WAKE = 28,          // another thread called `zh_wake`
     ZH_EV_KEY = 29,           // a key by its DOM name in text: u = [1 down or 0 up, ZH_MOD_*, repeated]
     ZH_EV_PICTURE = 30,       // the camera has a new picture: ask `zh_take_picture`
+    ZH_EV_QUIT = 31,          // the whole app is asked to end: u = [ZH_QUIT_*]. It closes its windows, or goes on and calls `zh_stay`
 };
 
 enum { ZH_TOUCH_DOWN = 0, ZH_TOUCH_MOVE = 1, ZH_TOUCH_UP = 2, ZH_TOUCH_CANCEL = 3 };
 enum { ZH_LIFE_ACTIVE = 1, ZH_LIFE_INACTIVE = 2, ZH_LIFE_BACKGROUND = 3, ZH_LIFE_FOREGROUND = 4, ZH_LIFE_MEMORY_LOW = 5 };
+enum { ZH_QUIT_PERSON = 0, ZH_QUIT_SYSTEM = 1 /* a logout, which may wait for the answer, or a signal */ };
 enum { ZH_BACK_BEGIN = 0, ZH_BACK_PROGRESS = 1, ZH_BACK_COMMIT = 2, ZH_BACK_CANCEL = 3 };
 enum { ZH_AX_PRESS = 1, ZH_AX_FOCUS = 2, ZH_AX_SCROLL_DOWN = 3, ZH_AX_SCROLL_UP = 4, ZH_AX_SHOW = 5 /* it is read now: bring it into view */ };
 enum { ZH_ANSWER_OK = 0, ZH_ANSWER_DENIED = 1, ZH_ANSWER_CANCELLED = 2, ZH_ANSWER_UNAVAILABLE = 3, ZH_ANSWER_FAILED = 4 };
@@ -44,6 +51,8 @@ enum { ZH_ANSWER_OK = 0, ZH_ANSWER_DENIED = 1, ZH_ANSWER_CANCELLED = 2, ZH_ANSWE
 enum { ZH_FIELD_PLAIN = 0, ZH_FIELD_MARKED = 1, ZH_FIELD_LEFT = 2, ZH_FIELD_HIDDEN = 3 };
 enum { ZH_MOD_SHIFT = 1u, ZH_MOD_CONTROL = 2u, ZH_MOD_ALT = 4u, ZH_MOD_META = 8u };
 enum { ZH_OK = 0, ZH_UNAVAILABLE = -1, ZH_STOPPED = -2 };
+// Bits of `zh_stand`. SEEN: some of the window is on a display. ASIDE: it fills the screen or lies in the Dock, so its place is not the one it goes back to.
+enum { ZH_STAND_SEEN = 1u, ZH_STAND_ASIDE = 2u };
 enum { ZH_SURFACE_NONE = 0, ZH_SURFACE_METAL = 1, ZH_SURFACE_ANDROID = 2, ZH_SURFACE_WAYLAND = 3, ZH_SURFACE_WIN32 = 4 };
 
 // Bits of `zh_screen_info.flags`.
@@ -80,38 +89,58 @@ enum { ZH_KEYS_TEXT = 0, ZH_KEYS_URL = 1, ZH_KEYS_EMAIL = 2, ZH_KEYS_NUMBER = 3,
 enum { ZH_ENTER_DEFAULT = 0, ZH_ENTER_SEND = 1, ZH_ENTER_SEARCH = 2, ZH_ENTER_GO = 3, ZH_ENTER_DONE = 4, ZH_ENTER_NEXT = 5 };
 enum { ZH_TRAIT_MULTILINE = 1u, ZH_TRAIT_SECURE = 2u, ZH_TRAIT_LITERAL = 4u /* no corrections, no capitals */ };
 
+// Flags of `zh_open`. CAPTURE: what is drawn can be read back. ASKS: the app is asked before the window closes, so the small menu bar has Close Window.
+enum { ZH_OPEN_CAPTURE = 1u, ZH_OPEN_ASKS = 2u };
+
 // ---- What Blood calls, all on the thread of the app ----
 
+// The number of the new window, or an error below 0. A system without `Ability.ManyWindows` has one at a time.
 int32_t zh_open(const uint8_t *title, size_t title_len, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, uint64_t gpu_device);
-void zh_show(void);
-void zh_close(void);
-// Sleeps until there is something to poll or `timeout_ms` is over. ZH_STOPPED: the app has to end.
+void zh_show(uint32_t win);
+// Before all other windows, with the keys. Nothing for one that was not shown yet.
+void zh_front(uint32_t win);
+void zh_set_title(uint32_t win, const uint8_t *title, size_t title_len);
+// Where the content of the window stands, f = [x, y, w, h] in points, from the top left of the first display; the answer is bits of ZH_STAND_*. A system
+// that does not tell says SEEN and a width of 0. When it may have changed, ZH_EV_WAKE or ZH_EV_FRAME comes with the window.
+uint32_t zh_stand(uint32_t win, float *f, size_t fn);
+// Between `zh_open` and `zh_show`.
+void zh_set_place(uint32_t win, const float *f, size_t fn);
+// The room for windows on each display, rows of [x, y, w, h], the first display first. Returns how many there are, also when they did not fit.
+uint32_t zh_displays(float *f, size_t fn);
+// What the system's own functions for windows know it by (`desktop_win_*` of zrowui_ui), 0 when there are none.
+uint64_t zh_native(uint32_t win);
+// What the window has not been polled for is gone with it.
+void zh_close(uint32_t win);
+// Sleeps until any window has something to poll or `timeout_ms` is over. ZH_STOPPED: the app has to end.
 int32_t zh_wait(uint32_t timeout_ms);
-int32_t zh_poll(uint32_t *u, size_t un, float *f, size_t fn, uint64_t *ts_ns, uint8_t *chars, size_t cn, uint32_t *chars_len);
+// The app goes on although it was asked to end. A logout that waits for it is called off.
+void zh_stay(void);
+// The next event of any window, in their order; `win` is the one it belongs to, 0 for the whole app.
+int32_t zh_poll(uint32_t *win, uint32_t *u, size_t un, float *f, size_t fn, uint64_t *ts_ns, uint8_t *chars, size_t cn, uint32_t *chars_len);
 // All of the text of the event polled last.
 int32_t zh_text(uint8_t *out, size_t cap, uint32_t *len);
-uint64_t zh_surface(uint32_t *kind, uint32_t *generation);
+uint64_t zh_surface(uint32_t win, uint32_t *kind, uint32_t *generation);
 // The connection a surface of Wayland belongs to, 0 for the others.
 uint64_t zh_surface_display(void);
 // The app holds nothing of any surface up to `generation` any more. The system may be waiting for this.
-void zh_surface_done(uint32_t generation);
+void zh_surface_done(uint32_t win, uint32_t generation);
 // A frame of this size is on its way to the display.
-void zh_presented(uint32_t w_px, uint32_t h_px);
+void zh_presented(uint32_t win, uint32_t w_px, uint32_t h_px);
 // Moves a finger as a benchmark wants it, from a thread of its own: the finger of a person does not wait for the app either. Rows of four: ms since
-// the call, ZH_TOUCH_*, x and y in points. One way at a time.
+// the call, ZH_TOUCH_*, x and y in points. One way at a time, in the first window.
 int32_t zh_play(const float *rows, size_t n);
 int32_t zh_playing(void);
-// f = [scale, safe top, right, bottom, left, keyboard, text scale, corner], u = [w_px, h_px, flags]
-void zh_screen(float *f, size_t fn, uint32_t *u, size_t un);
-void zh_set_frames(int32_t on);
+// On a phone it is known before the window is open. f = [scale, safe top, right, bottom, left, keyboard, text scale, corner], u = [w_px, h_px, flags]
+void zh_screen(uint32_t win, float *f, size_t fn, uint32_t *u, size_t un);
+void zh_set_frames(uint32_t win, int32_t on);
 // u = [active, version, seen, kind, enter, traits, selection from, selection to], f = [x, y, w, h] of the caret
-void zh_set_editor(const uint32_t *u, size_t un, const float *f, size_t fn, const uint8_t *text, size_t text_len);
-void zh_set_cursor(int32_t kind);
+void zh_set_editor(uint32_t win, const uint32_t *u, size_t un, const float *f, size_t fn, const uint8_t *text, size_t text_len);
+void zh_set_cursor(uint32_t win, int32_t kind);
 // The app has a place to go back to: the gesture or the button of the system is for it, and comes as ZH_EV_BACK.
-void zh_set_back(int32_t on);
+void zh_set_back(uint32_t win, int32_t on);
 // The color of the app under the bars of the system: 0xBBGGRR.
-void zh_set_ground(uint32_t rgb);
-void zh_set_ax(const uint8_t *packed, size_t packed_len, const uint32_t *dropped, size_t dropped_count, int32_t layout_changed, uint32_t focus_index, uint32_t focus_generation);
+void zh_set_ground(uint32_t win, uint32_t rgb);
+void zh_set_ax(uint32_t win, const uint8_t *packed, size_t packed_len, const uint32_t *dropped, size_t dropped_count, int32_t layout_changed, uint32_t focus_index, uint32_t focus_generation);
 uint64_t zh_caps(void);
 // What the app has declared in `mobile.uses`; all bits where nothing has to be declared.
 uint64_t zh_uses(void);
@@ -166,24 +195,34 @@ enum {
     ZH_INFO_FONT_DIR = 7,      // the folder with the fonts of the system
 };
 
-// ---- What a system fills in. Everything runs on the thread of the app; NULL means there is no such thing here ----
+// ---- What a system fills in. Everything runs on the thread of the app; NULL means there is no such thing here.
+// `win` is always a window that is open; the number is given before `open` is called ----
+
+enum { ZH_CAN_MANY_WINDOWS = 1u << 1 };  // the bit of `Ability` that `zh_open` looks at
 
 typedef struct zh_system {
     uint64_t caps;             // bits of `Ability` (caps.blood), in its order
     uint64_t uses;             // bits of `Use` (permission.blood), in its order
-    int32_t (*open)(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device);
-    void (*show)(void);
-    void (*close)(void);
+    int32_t (*open)(uint32_t win, const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device);
+    void (*show)(uint32_t win);
+    void (*close)(uint32_t win);
+    void (*front)(uint32_t win);
+    void (*title)(uint32_t win, const char *title);
+    uint32_t (*stand)(uint32_t win, float place[4]);
+    void (*place)(uint32_t win, const float place[4]);
+    uint32_t (*displays)(float *rows, uint32_t cap);  // writes up to `cap` rows, returns how many there are
+    uint64_t (*native)(uint32_t win);
     int32_t (*wait)(uint32_t timeout_ms);
+    void (*stay)(void);
     // For a system with a queue of its own; asked when the common one is empty. `text` gives what its last event carried.
-    int32_t (*poll)(uint32_t *u, float *f, uint64_t *ts_ns, uint8_t *chars, uint32_t *chars_len);
+    int32_t (*poll)(uint32_t *win, uint32_t *u, float *f, uint64_t *ts_ns, uint8_t *chars, uint32_t *chars_len);
     int32_t (*text)(uint8_t *out, size_t cap, uint32_t *len);
-    void (*frames)(int on);
-    void (*editor)(const zh_editor *e);
-    void (*cursor)(int kind);
-    void (*back)(int on);
-    void (*ground)(uint32_t rgb);
-    void (*ax)(const uint8_t *packed, size_t len, const uint32_t *dropped, size_t dropped_count, int layout_changed, uint32_t focus_index, uint32_t focus_generation);
+    void (*frames)(uint32_t win, int on);
+    void (*editor)(uint32_t win, const zh_editor *e);
+    void (*cursor)(uint32_t win, int kind);
+    void (*back)(uint32_t win, int on);
+    void (*ground)(uint32_t win, uint32_t rgb);
+    void (*ax)(uint32_t win, const uint8_t *packed, size_t len, const uint32_t *dropped, size_t dropped_count, int layout_changed, uint32_t focus_index, uint32_t focus_generation);
     int32_t (*ask)(uint64_t id, const char *json, size_t len);
     int32_t (*info)(uint32_t what, char *out, size_t cap);  // bytes written
     void (*wake)(void);
@@ -201,10 +240,10 @@ void zh_register(const zh_system *system);
 
 // ---- What a system calls, any thread ----
 
-void zh_push(int32_t kind, const uint32_t *u, uint32_t un, const float *f, uint32_t fn, uint64_t ts_ns, const char *text, size_t text_len);
+void zh_push(uint32_t win, int32_t kind, const uint32_t *u, uint32_t un, const float *f, uint32_t fn, uint64_t ts_ns, const char *text, size_t text_len);
 // A finger that moves twice before the app looks has only moved to where it is now.
-void zh_push_touch(uint32_t action, uint32_t finger, float x, float y, float force, uint64_t ts_ns);
-void zh_push_frame(float period_ms);
+void zh_push_touch(uint32_t win, uint32_t action, uint32_t finger, float x, float y, float force, uint64_t ts_ns);
+void zh_push_frame(uint32_t win, float period_ms);
 void zh_push_answer(uint64_t id, uint32_t status, const char *json, size_t len);
 void zh_push_system(const char *json, size_t len);
 // For what comes many times a second and is only worth its last word: one that still waits gets the new words, in its place, and the app is not woken again.
@@ -217,13 +256,13 @@ enum { ZH_MOTION_APPLE, ZH_MOTION_ANDROID };
 // Then the same against north, if there is a compass. `turn`: by how many quarters the device is turned against the clock from the way its screen shows.
 // Of two threads only one at a time.
 void zh_motion_read(uint32_t system, uint32_t turn, uint64_t at_ns, const float *v, size_t n);
-void zh_put_screen(const zh_screen_info *s);
+void zh_put_screen(uint32_t win, const zh_screen_info *s);
 // The app gets a surface to draw on. A new generation each time, also for the same one.
-void zh_put_surface(void *native, uint32_t kind);
+void zh_put_surface(uint32_t win, void *native, uint32_t kind);
 // Takes it away and waits until the app has let go of it. 0 when it did in time.
-int zh_take_surface(uint32_t timeout_ms);
+int zh_take_surface(uint32_t win, uint32_t timeout_ms);
 // Waits until a frame of this size was presented. 0 when it was.
-int zh_wait_presented(uint32_t w_px, uint32_t h_px, uint32_t timeout_ms);
+int zh_wait_presented(uint32_t win, uint32_t w_px, uint32_t h_px, uint32_t timeout_ms);
 // A picture that is on the GPU. `live`: a texture and what keeps it (Metal, `zr_mtl_live`), or an `AHardwareBuffer *` and its image. `drop` is called once,
 // on any thread, when nobody looks at it any more. A new one takes the place of one the app has not looked at.
 typedef struct zh_picture {

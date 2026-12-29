@@ -4,6 +4,7 @@
 #include <dispatch/dispatch.h>
 #include <stdatomic.h>
 
+#include "loop.h"
 #include "services_internal.h"
 
 static zs_app_host host;
@@ -45,6 +46,8 @@ int zs_app_deeplink_available(void) { return zs_is_main() && installed && host.o
 static uint32_t quit_token;
 static ZSAppDelegate *delegate;
 static bool terminate_later_pending;  // a ZS_QUIT_SYSTEM request awaits zs_app_reply_terminate
+static NSAppleEventManagerSuspensionID held_quit;  // the Apple Event of that request, while a pumped loop holds it itself
+static uint32_t held_answer;  // what the last one was told, for tests: 1 accepted, 2 refused
 static uint32_t test_reason;
 #ifdef ZR_TEST_HOOKS
 static atomic_bool test_record_termination;
@@ -70,6 +73,40 @@ static bool system_terminate(void) {
            reason == kAERestart || reason == kAEShutDown;
 }
 
+static bool deliver_system_quit(void) {
+    if (!host.on_quit_request) return false;
+    terminate_later_pending = true;
+    if (++quit_token == 0) quit_token = 1;
+    host.on_quit_request(host.user, quit_token, ZS_QUIT_SYSTEM);
+    return true;
+}
+
+// With NSTerminateLater AppKit stays inside -terminate: until it has the answer. A loop that is pumped stands still there, so the app could never
+// answer. Such a loop holds the Apple Event itself and goes on turning. Everything else goes the way of AppKit.
+@interface ZSQuitHandler : NSObject
+@end
+@implementation ZSQuitHandler
++ (void)quit:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
+    (void)event;
+    if (installed && host.on_quit_request && zl_is_pump_mode() && system_terminate()) {
+        // A second one while the first waits is told no: the answer to the first ends the app or not.
+        if (!terminate_later_pending && (held_quit = [[NSAppleEventManager sharedAppleEventManager] suspendCurrentAppleEvent])) {
+            deliver_system_quit();
+            return;
+        }
+    } else {
+        [NSApp terminate:nil];
+    }
+    [reply setParamDescriptor:[NSAppleEventDescriptor descriptorWithInt32:userCanceledErr] forKeyword:keyErrorNumber];
+}
+@end
+
+// AppKit puts its own handler in place while it launches, so this one comes after that.
+static void take_quit_event(void) {
+    [[NSAppleEventManager sharedAppleEventManager] setEventHandler:ZSQuitHandler.class andSelector:@selector(quit:reply:)
+                                                    forEventClass:kCoreEventClass andEventID:kAEQuitApplication];
+}
+
 static void deliver_open_files(NSArray<NSString *> *paths) {
     if (!open_files_cb || !paths.count) return;
     uint8_t bytes[64 * 1024];
@@ -92,6 +129,7 @@ static void deliver_open_files(NSArray<NSString *> *paths) {
 }
 
 @implementation ZSAppDelegate
+- (void)applicationWillFinishLaunching:(NSNotification *)n { (void)n; take_quit_event(); }
 - (void)application:(NSApplication *)sender openFiles:(NSArray<NSString *> *)filenames {
     if (installed && self == delegate && filenames.count) {
         deliver_open_files(filenames);
@@ -151,11 +189,7 @@ static void deliver_open_files(NSArray<NSString *> *paths) {
     // Logout, restart and shutdown must not be aborted by the two-phase user quit: answer later, the core replies.
     if (system_terminate()) {
         if (terminate_later_pending) return NSTerminateLater;
-        terminate_later_pending = true;
-        if (++quit_token == 0) quit_token = 1;
-        if (host.on_quit_request) host.on_quit_request(host.user, quit_token, ZS_QUIT_SYSTEM);
-        else { terminate_later_pending = false; return NSTerminateCancel; }
-        return NSTerminateLater;
+        return deliver_system_quit() ? NSTerminateLater : NSTerminateCancel;
     }
     // Two-phase user quit: always cancel here. The core asks the Worker and starts the loop's own stop if accepted. A held Cmd+Q
     // repeats the menu item's terminate: action; the core must see that it is a repeat, not a deliberate second press.
@@ -252,6 +286,7 @@ int zs_app_install(const zs_app_host *h) {
         delegate = [ZSAppDelegate new];
         NSApp.delegate = delegate;
         installed = true;
+        if (zl_is_launched()) take_quit_event();
         return ZS_OK;
     }
 }
@@ -291,7 +326,18 @@ int zs_app_reply_terminate(int accept) {
     if (!terminate_later_pending) return ZS_INVALID;
     @autoreleasepool {
         terminate_later_pending = false;
-        [NSApp replyToApplicationShouldTerminate:accept != 0];
+        if (!held_quit) {
+            [NSApp replyToApplicationShouldTerminate:accept != 0];
+            return ZS_OK;
+        }
+        NSAppleEventManager *events = [NSAppleEventManager sharedAppleEventManager];
+        if (!accept) {
+            [[events replyAppleEventForSuspensionID:held_quit] setParamDescriptor:[NSAppleEventDescriptor descriptorWithInt32:userCanceledErr]
+                                                                       forKeyword:keyErrorNumber];
+        }
+        [events resumeWithSuspensionID:held_quit];
+        held_quit = NULL;
+        held_answer = accept ? 1 : 2;
         return ZS_OK;
     }
 }
@@ -368,6 +414,22 @@ int zs_app_test_system_quit(void) {
     test_reason = saved;
     return reply == NSTerminateLater ? ZS_OK : ZS_FAILED;
 }
+
+int zs_app_test_quit_event(void) {
+    if (!zs_is_main()) return ZS_NOT_MAIN;
+    @autoreleasepool {
+        held_answer = 0;
+        NSAppleEventDescriptor *me = [NSAppleEventDescriptor descriptorWithProcessIdentifier:getpid()];
+        NSAppleEventDescriptor *quit = [NSAppleEventDescriptor appleEventWithEventClass:kCoreEventClass eventID:kAEQuitApplication targetDescriptor:me
+                                                                               returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
+        [quit setParamDescriptor:[NSAppleEventDescriptor descriptorWithEnumCode:kAELogOut] forKeyword:kAEQuitReason];
+        NSError *error = nil;
+        [quit sendEventWithOptions:NSAppleEventSendNoReply | NSAppleEventSendNeverInteract timeout:1 error:&error];
+        return !error || error.code == errAETimeout ? ZS_OK : ZS_FAILED;  // held by the handler, it looks late to the sender, which is this process
+    }
+}
+
+uint32_t zs_app_test_quit_answer(void) { return held_answer; }
 
 int zs_app_test_terminate_pending(int on) {
     if (!zs_is_main()) return ZS_NOT_MAIN;

@@ -1,0 +1,257 @@
+// Plays an app with several windows without a screen: the same `Windows` the desktop runs, with windows, a pointer, keys, a tray and a clock that are made
+// up. Time goes only when `turn`, `wait` or something that takes a turn is called, so every run is the same.
+//
+//     let p = WindowStage.new<Notes, Win, Msg>(Notes.new())?
+//     defer p.close()
+//     p.click(.Main, "open-1")?
+//     assert p.is_open(.Note(1u64))
+//     p.press_close(.Note(1u64))?
+//     p.quit(.Asked)?
+//     assert p.is_over()
+namespace zrowui_ui
+
+/// What stands for the system. The last of `order` is in front. No frame is taken of the windows in `covered`.
+struct StageDesktop<Win> {
+    order: Vec<Win>
+    covered: Vec<Win>
+    screen: zrowui_host.Screen
+    /// How many windows it shows at once.
+    room: u64
+    now_ns: u64
+    fault: Option<StageError>
+}
+
+fn StageDesktop.raise<Win: std.Clone + std.Eq + std.Storable>(mut d: StageDesktop<Win>, win: Win) {
+    d.order.retain { w => w != win }
+    d.order.push(win.clone())
+    d.covered.retain { w => w != win }
+}
+
+pub linear struct WindowStage<State, Win, Msg> {
+    /// `set.states[0]` is the state of the app, `set.log` what the log would say.
+    pub set: WindowSet<State, Win, Msg>
+    desktop: StageDesktop<Win>
+    pub now_ns: u64
+    pub fps: u32
+    /// Asks of the app that were not for the clipboard, in order. `answer` gives the replies.
+    pub asked: Vec<zrowui_host.HostAsk>
+    pub answer: fn(zrowui_host.HostAsk) -> zrowui_host.HostReply
+    pub board: str
+    /// The window that holds the pointer while its button is down, and where.
+    held: Option<(Win, [f32; 2])>
+    again: bool
+}
+
+/// Starts the app and draws the first frame of its windows.
+pub fn WindowStage.new<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(move state: State) -> WindowStage<State, Win, Msg> needs { Headless, std.sys.Fs } fails { StageError } {
+    let screen = zrowui_host.Screen.of_size(800.0f32, 600.0f32)
+    let desk = zrowui_host.Desk.new(screen)
+    desk.unix_ms = STAGE_BEGINS_MS
+    let p = WindowStage {
+        set: WindowSet.new<State, Win, Msg>(move state, move desk), desktop: StageDesktop { order: [], covered: [], screen: screen, room: 16u64, now_ns: 1_000_000_000u64, fault: .None }, now_ns: 1_000_000_000u64, fps: 60u32,
+        asked: [], answer: { a => match a { .PickPhoto { .. } | .PickFile { .. } | .ScanCode { .. } | .Share { .. } => .Cancelled, _ => .Done } }, board: "", held: .None, again: false,
+    }
+    let bad: Option<StageError> = try { p.turn()?; .None } catch { e => .Some(e) }
+    if bad is .Some(e) { p.close(); fail e }
+    p
+}
+
+pub fn WindowStage.close<State: std.Storable, Win: std.Storable, Msg>(move p: WindowStage<State, Win, Msg>) needs { Headless } {
+    let WindowStage { set, desktop: _, now_ns: _, fps: _, asked: _, answer: _, board: _, held: _, again: _ } = move p
+    set.into_open().drain_with { move w => w.end().close() }
+}
+
+/// One turn of the app, a frame long. Nothing happens any more when it is over.
+pub fn WindowStage.turn<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(mut p: WindowStage<State, Win, Msg>) needs { Headless, std.sys.Fs } fails { StageError } {
+    if p.is_over() { return }
+    p.now_ns += 1_000_000_000u64 / p.fps.to_u64()
+    p.desktop.now_ns = p.now_ns
+    p.set.desk.host.now_ms = p.now_ns / 1_000_000u64
+    p.set.desk.host.unix_ms = STAGE_BEGINS_MS + (p.now_ns / 1_000_000u64).to_i64()
+    for i in 0u64..p.set.open.len_linear() {
+        p.set.open[i].sess.engine.set_frame_time(p.now_ns)
+        p.set.open[i].waits = p.desktop.covered.contains(p.set.open[i].id)
+    }
+    p.serve()
+    p.again = p.set.turn(
+        mut p.desktop,
+        { mut d, move w =>
+            if d.order.len() >= d.room { return .Err(.TooMany) }
+            let screen = d.screen
+            screen.width = if w.place is .Some(at) { at.w } else { w.width }
+            screen.height = if w.place is .Some(at) { at.h } else { w.height }
+            let opened: Option<AppSession<Msg>> = try { .Some(AppSession.new<Msg>(AppConfig.default_with(w.title, screen.width.to_u32(), screen.height.to_u32()))?) } catch { _ => .None }
+            match move opened {
+                .Some(sess) => {
+                    apply_screen(mut sess, screen)
+                    sess.engine.set_frame_time(d.now_ns)
+                    d.raise(w.id)
+                    let opened = OpenWindow.new<Win, Msg>(w, move sess, screen)
+                    if w.place is .Some(at) { opened.stand(at, false, d.now_ns / 1_000_000u64) }
+                    .Ok(move opened)
+                },
+                .None => { d.fault = .Some(.Open); .Err(.Failed) },
+            }
+        },
+        { mut d, move w =>
+            d.order.retain { o => o != w.id }
+            d.covered.retain { o => o != w.id }
+            w.end().close()
+        },
+        { mut d, mut w => d.raise(w.id) },
+        { mut d, mut w, laid_out => let _ = w.sess.step_frame_laid_out(laid_out) catch { _ => { d.fault = .Some(.Draw); return .None } }; .None },
+    )
+    // A window that went takes the press with it.
+    if p.held is .Some(h) && p.set.index_of(h.0).is_none() { p.held = .None }
+    if std.mem.replace<Option<StageError>>(mut p.desktop.fault, .None) is .Some(e) { fail e }
+}
+
+/// The clipboard is one for all windows; alarms and asks have no window.
+fn WindowStage.serve<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(mut p: WindowStage<State, Win, Msg>) {
+    for i in 0u64..p.set.open.len_linear() {
+        if p.set.open[i].sess.take_copied() is .Some(text) { p.board = text }
+        if p.set.open[i].sess.wants_paste() { let _ = p.set.open[i].sess.paste(p.board.clone()) }
+    }
+    p.set.ring()
+    for a in move std.mem.replace<Vec<(u64, zrowui_host.HostAsk)>>(mut p.set.desk.host.asks, []) {
+        let (id, ask) = move a
+        let reply: zrowui_host.HostReply = match ask {
+            .Copy { text } => { p.board = text.clone(); .Done },
+            .Paste => .Text { text: p.board.clone() },
+            _ => { let reply = p.answer; p.asked.push(ask.clone()); reply(ask).clone() },
+        }
+        p.set.tell(.Answer { id: id, reply: move reply })
+    }
+}
+
+pub fn WindowStage.wait<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(mut p: WindowStage<State, Win, Msg>, ms: u64) needs { Headless, std.sys.Fs } fails { StageError } {
+    let until = p.now_ns + ms * 1_000_000u64
+    while p.now_ns < until && !p.is_over() { p.turn()? }
+}
+
+/// Until no window moves and the app has nothing more to say. Fails after ten seconds.
+pub fn WindowStage.rest<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(mut p: WindowStage<State, Win, Msg>) needs { Headless, std.sys.Fs } fails { StageError } {
+    for _ in 0u32..p.fps * 10u32 {
+        p.turn()?
+        let moves = p.again || !p.set.desk.host.asks.is_empty()
+        for i in 0u64..p.set.open.len_linear() { if !p.set.open[i].waits && p.set.open[i].sess.engine.renderer.wants_another_frame() { moves = true } }
+        if !moves { return }
+    }
+    fail .Restless
+}
+
+fn WindowStage.reach<State, Win: std.Eq, Msg>(p: WindowStage<State, Win, Msg>, win: Win, id: str) -> u64 fails { StageError } {
+    p.set.index_of(win) ?? { fail .Reach { id: id.clone(), why: .NotFound } }
+}
+
+fn WindowStage.point<State, Win, Msg>(mut p: WindowStage<State, Win, Msg>, i: u64, kind: zrowui_engine.HostInputKind, at: [f32; 2]) needs { zrowui_ffi_shims.ThreadShimC } {
+    p.set.open[i].sess.feed(zrowui_engine.HostInput.pointer(kind, at[0], at[1], 0u32, 0u32, p.now_ns))
+}
+
+/// Goes to the view, presses the button and keeps it down. The window comes to the front, as on a desktop.
+pub fn WindowStage.press<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(mut p: WindowStage<State, Win, Msg>, win: Win, id: str) needs { Headless, std.sys.Fs } fails { StageError } {
+    let i = p.reach(win, id)?
+    let at = point_to_hit<Msg>(mut p.set.open[i].sess, id) catch { e => { fail .Reach { id: id.clone(), why: e } } }
+    p.point(i, .PointerMove, at)
+    p.point(i, .PointerDown, at)
+    p.held = .Some((win.clone(), at))
+    p.desktop.raise(win)
+    p.turn()?
+}
+
+/// Moves the pointer. While the button is down the window that was pressed hears of it, wherever the pointer is.
+pub fn WindowStage.drag<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(mut p: WindowStage<State, Win, Msg>, dx: f32, dy: f32) needs { Headless, std.sys.Fs } fails { StageError } {
+    if p.held is .Some(h) && p.set.index_of(h.0) is .Some(i) {
+        let to: [f32; 2] = [h.1[0] + dx, h.1[1] + dy]
+        p.held = .Some((h.0.clone(), to))
+        p.point(i, .PointerMove, to)
+    }
+    p.turn()?
+}
+
+pub fn WindowStage.release<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(mut p: WindowStage<State, Win, Msg>) needs { Headless, std.sys.Fs } fails { StageError } {
+    if std.mem.replace<Option<(Win, [f32; 2])>>(mut p.held, .None) is .Some(h) && p.set.index_of(h.0) is .Some(i) { p.point(i, .PointerUp, h.1) }
+    p.turn()?
+}
+
+pub fn WindowStage.click<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(mut p: WindowStage<State, Win, Msg>, win: Win, id: str) needs { Headless, std.sys.Fs } fails { StageError } {
+    p.press(win, id)?
+    p.release()?
+}
+
+/// Types into the field with the focus of the window in front.
+pub fn WindowStage.type_text<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(mut p: WindowStage<State, Win, Msg>, text: str) needs { Headless, std.sys.Fs } fails { StageError } {
+    if p.front() is .Some(w) && p.set.index_of(w) is .Some(i) { for ev in text_inputs(text, p.now_ns) { p.set.open[i].sess.feed(ev) } }
+    p.turn()?
+}
+
+/// The close button of the frame.
+pub fn WindowStage.press_close<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(mut p: WindowStage<State, Win, Msg>, win: Win) needs { Headless, std.sys.Fs } fails { StageError } {
+    p.set.press_close(win)
+    p.turn()?
+}
+
+/// The system shows at most `most` windows at once from now on. For more the app gets `Windows.refused`.
+pub fn WindowStage.limit<State, Win, Msg>(mut p: WindowStage<State, Win, Msg>, most: u64) { p.desktop.room = most }
+
+/// Another window lies over all of it, or no longer. Nothing of a covered window is built; one that is clicked or brought to the front is not covered.
+pub fn WindowStage.cover<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(mut p: WindowStage<State, Win, Msg>, win: Win, on: bool) needs { Headless, std.sys.Fs } fails { StageError } {
+    p.desktop.covered.retain { w => w != win }
+    if on { p.desktop.covered.push(win.clone()) }
+    p.turn()?
+}
+
+/// The person moves or resizes the window. The app hears of it when it has rested, see `Windows.placed`.
+pub fn WindowStage.move_to<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(mut p: WindowStage<State, Win, Msg>, win: Win, at: Place) needs { Headless, std.sys.Fs } fails { StageError } {
+    let i = p.reach(win, "")?
+    p.set.open[i].stand(at, true, p.now_ns / 1_000_000u64)
+    let screen = p.set.open[i].screen
+    screen.width = at.w
+    screen.height = at.h
+    if screen != p.set.open[i].screen { p.set.open[i].fit(screen) }
+    p.turn()?
+}
+
+/// Picks the item with this label from the menu of the tray. False when there is none that can be picked.
+pub fn WindowStage.tray_pick<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(mut p: WindowStage<State, Win, Msg>, label: str) -> bool needs { Headless, std.sys.Fs } fails { StageError } {
+    let found: Option<Msg> = if p.set.tray is .Some(t) { message_of<Msg>(t.menu.view_of(), label) } else { .None }
+    p.hear_tray(move found)?
+}
+
+/// Clicks the icon. False when that opens the menu.
+pub fn WindowStage.tray_click<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(mut p: WindowStage<State, Win, Msg>) -> bool needs { Headless, std.sys.Fs } fails { StageError } {
+    let found: Option<Msg> = if p.set.tray is .Some(t) { t.click.clone() } else { .None }
+    p.hear_tray(move found)?
+}
+
+fn WindowStage.hear_tray<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(mut p: WindowStage<State, Win, Msg>, move found: Option<Msg>) -> bool needs { Headless, std.sys.Fs } fails { StageError } {
+    let .Some(msg) = move found else { return false }
+    p.set.take(move msg, UiEvent.empty())
+    p.turn()?
+    true
+}
+
+/// Cmd+Q, the last window or the end of the session.
+pub fn WindowStage.quit<State: Windows<Win, Msg> + std.Storable, Win: std.Clone + std.Eq + std.Storable, Msg: std.Clone + std.Storable>(mut p: WindowStage<State, Win, Msg>, why: Why) needs { Headless, std.sys.Fs } fails { StageError } {
+    p.set.ask_to_leave(why)
+    p.turn()?
+}
+
+/// The app has ended. Its windows are as they were in the last frame.
+pub fn WindowStage.is_over<State, Win, Msg>(p: WindowStage<State, Win, Msg>) -> bool { p.set.leaving == .Yes }
+
+pub fn WindowStage.is_open<State, Win: std.Eq, Msg>(p: WindowStage<State, Win, Msg>, win: Win) -> bool { p.set.index_of(win).is_some() }
+
+pub fn WindowStage.count<State, Win, Msg>(p: WindowStage<State, Win, Msg>) -> u64 { p.set.open.len_linear() }
+
+pub fn WindowStage.front<State, Win: std.Clone + std.Storable, Msg>(p: WindowStage<State, Win, Msg>) -> Option<Win> { if p.desktop.order.is_empty() { .None } else { .Some(p.desktop.order[p.desktop.order.len() - 1u64].clone()) } }
+
+pub fn WindowStage.shows<State, Win: std.Eq, Msg>(p: WindowStage<State, Win, Msg>, win: Win, id: str) -> bool {
+    if p.set.index_of(win) is .Some(i) { p.set.open[i].sess.reconciler.find_node(id).is_some() } else { false }
+}
+
+/// The last frame of the window as a PNG.
+pub fn WindowStage.save<State, Win: std.Eq, Msg>(p: WindowStage<State, Win, Msg>, win: Win, path: str) needs { std.sys.Fs } fails { StageError } {
+    let i = p.reach(win, "")?
+    p.set.open[i].sess.save_png(path) catch { _ => { fail .Output } }
+}
