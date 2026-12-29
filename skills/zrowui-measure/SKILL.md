@@ -46,7 +46,7 @@ zrowui bench ios app/my_bench_mobile --against target/phone     # exit 1 when so
 ```
 
 - The phone needs a package of its own: `app/bench_demo_mobile` is one, with `Bench.on_device` and `finish_on_device`. The computer has `Bench.start` and `finish`; both call the same `measure(mut bench)`.
-- `window` line: missed ticks, ms of standing still in a second of movement (5 is good, 10 is bad), time from a touch to its picture.
+- `window` line: missed ticks (of the rate the display had then: `60 to 120 Hz` is a display that slowed down), ms of standing still in a second of movement (5 is good, 10 is bad), time from a touch to its picture.
 - A simulator has the processor and GPU of the Mac and does not tell when a picture is seen. Speed comes from an iPhone only: `--identity` and `--provision`, `--device` as `xcrun devicectl list devices` names it.
 - Linux in a container and most phones with Android count no instructions. Reports then compare by the middle time, and only a fifth more counts as worse.
 - `hot`: the device slowed itself down. Let it cool and measure again. Reports of two machines are not compared.

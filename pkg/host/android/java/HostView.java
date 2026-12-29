@@ -15,6 +15,7 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowInsets;
+import android.view.WindowInsetsAnimation;
 import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeProvider;
 import android.view.inputmethod.EditorInfo;
@@ -29,6 +30,7 @@ final class HostView extends SurfaceView implements SurfaceHolder.Callback2, Cho
     private WindowInsets insets;
     boolean asked;           // something reads the accessible tree
     private boolean keyboardUp;
+    private boolean rides;   // the keyboard is on its way
     private final ContentObserver motion = new ContentObserver(Host.MAIN) { @Override public void onChange(boolean self) { putScreen(); } };
 
     HostView(Context c) {
@@ -41,7 +43,34 @@ final class HostView extends SurfaceView implements SurfaceHolder.Callback2, Cho
         setDefaultFocusHighlightEnabled(false);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
         ax.addAccessibilityStateChangeListener(on -> putScreen());
+        if (Build.VERSION.SDK_INT >= 30) setWindowInsetsAnimationCallback(new Ride());
     }
+
+    /** The insets go to their end at once. This tells when the keyboard is there too. */
+    private final class Ride extends WindowInsetsAnimation.Callback {
+        private WindowInsetsAnimation of;
+
+        Ride() { super(DISPATCH_MODE_STOP); }
+
+        private boolean isKeyboard(WindowInsetsAnimation a) { return (a.getTypeMask() & WindowInsets.Type.ime()) != 0; }
+
+        @Override public void onPrepare(WindowInsetsAnimation a) {
+            if (!isKeyboard(a)) return;
+            of = a;
+            rides = true;
+        }
+
+        @Override public WindowInsets onProgress(WindowInsets i, java.util.List<WindowInsetsAnimation> running) { return i; }
+
+        @Override public void onEnd(WindowInsetsAnimation a) {
+            if (a != of) return;
+            of = null;
+            rides = false;
+            putScreen();
+        }
+    }
+
+    boolean keyboardUp() { return keyboardUp; }
 
     float density() { return getResources().getDisplayMetrics().density; }
 
@@ -53,6 +82,7 @@ final class HostView extends SurfaceView implements SurfaceHolder.Callback2, Cho
 
     @Override protected void onDetachedFromWindow() {
         getContext().getContentResolver().unregisterContentObserver(motion);
+        rides = false;
         super.onDetachedFromWindow();
     }
 
@@ -117,8 +147,11 @@ final class HostView extends SurfaceView implements SurfaceHolder.Callback2, Cho
             top = old[0]; right = old[1]; bottom = old[2]; left = old[3]; keyboard = old[4];
         }
         // It also goes for a moment when windows and keyboards change.
-        if (keyboardUp && keyboard == 0) Host.MAIN.postDelayed(() -> { if (!keyboardUp) Host.field.hidden(this); }, 200);
-        keyboardUp = keyboard > 0;
+        // Not on its way down either: the field that lets go then makes the system show it once more.
+        if (!rides) {
+            if (keyboardUp && keyboard == 0) Host.MAIN.postDelayed(() -> { if (!keyboardUp && !rides) Host.field.hidden(this); }, 200);
+            keyboardUp = keyboard > 0;
+        }
         Configuration c = getResources().getConfiguration();
         int flags = Host.TOUCH;
         if ((c.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES) flags |= Host.DARK;

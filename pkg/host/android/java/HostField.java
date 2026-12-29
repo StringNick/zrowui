@@ -28,6 +28,8 @@ final class HostField {
     private final Editable text = new SpannableStringBuilder();
     private boolean on;
     private int kind, enter, traits, sent;
+    /** The number under which the app was told that the person put the keyboard away. */
+    private int gone;
     /** As the app knows it. */
     private String told = "";
     private int toldFrom, toldTo;
@@ -48,9 +50,15 @@ final class HostField {
             on = false;
             HostAsks.touched();
             BaseInputConnection.removeComposingSpans(text);
-            if (v != null) { keyboard(v).hideSoftInputFromWindow(v.getWindowToken(), 0); keyboard(v).restartInput(v); }
+            if (v != null) {
+                keyboard(v).hideSoftInputFromWindow(v.getWindowToken(), 0);
+                // A keyboard that is still to be seen would turn into another one on its way down: `hidden` does it then.
+                if (!v.keyboardUp()) keyboard(v).restartInput(v);
+            }
             return;
         }
+        // Said before the app heard of that: taken for a new focus, it would bring the keyboard up again.
+        if (!on && u[1] < gone) return;
         boolean fresh = !on || kind != u[2] || enter != u[3] || traits != u[4];
         kind = u[2];
         enter = u[3];
@@ -81,11 +89,10 @@ final class HostField {
     /** The window is in front again, and the field still has the focus. */
     void back(HostView v) { if (on) { v.requestFocus(); keyboard(v).showSoftInput(v, 0); } }
 
-    /** The person put the keyboard away: the field has the focus no more. */
+    /** The keyboard is down. When the person put it away, the field has the focus no more. */
     void hidden(HostView v) {
-        if (!on || !v.hasWindowFocus()) return;
-        on = false;
-        say(0, 0, "", HIDDEN);
+        if (on && !v.hasWindowFocus()) return;
+        if (on) { on = false; say(0, 0, "", HIDDEN); gone = sent; }
         keyboard(v).restartInput(v);
     }
 
@@ -100,6 +107,7 @@ final class HostField {
 
     /** Sends on what is not as the app knows it: the part between what is the same before and behind. */
     private void tell(HostView v) {
+        if (!on) return;   // the keyboard can still write until it is down
         String now = text.toString();
         int a = 0, end = Math.min(now.length(), told.length());
         while (a < end && now.charAt(a) == told.charAt(a)) a++;
@@ -187,7 +195,7 @@ final class HostField {
         @Override
         public boolean commitText(CharSequence s, int cursor) {
             // What Enter does is for the field to say: a new line, or `on_submit`.
-            if ("\n".contentEquals(s)) { finishComposingText(); Host.press("Enter"); return true; }
+            if (on && "\n".contentEquals(s)) { finishComposingText(); Host.press("Enter"); return true; }
             return done(super.commitText(s, cursor));
         }
 
@@ -197,7 +205,7 @@ final class HostField {
         @Override public boolean deleteSurroundingText(int before, int after) { return done(super.deleteSurroundingText(before, after)); }
         @Override public boolean deleteSurroundingTextInCodePoints(int before, int after) { return done(super.deleteSurroundingTextInCodePoints(before, after)); }
         @Override public boolean setSelection(int a, int b) { return done(super.setSelection(a, b)); }
-        @Override public boolean performEditorAction(int action) { Host.press("Enter"); return true; }
+        @Override public boolean performEditorAction(int action) { if (on) Host.press("Enter"); return true; }
 
         @Override
         public boolean performContextMenuAction(int id) {

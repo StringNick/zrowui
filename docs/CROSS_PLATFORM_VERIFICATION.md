@@ -11,9 +11,33 @@ All native unit tests across `pkg/platform_wasm`, `pkg/gpu_webgl2`, `pkg/platfor
 | **Windows x86_64 & arm64 (Win32 + D3D12 + Vulkan)** | `pkg/platform_windows`, `pkg/gpu_d3d12`, `pkg/gpu_vulkan`, `pkg/text_engine`, `pkg/ffi_shims`, `pkg/ext`, `pkg/measure`, `pkg/zrowui_ui`, `pkg/root_abi`, `app/*` | `blood check` (53/53 packages) -> **OK**; `blood build --target windows-x64 --emit ir` & `--target windows-arm64 --emit ir` (`counter_demo`, `jobs_demo`, `gallery_demo`, `zrowui_cli`) -> **OK** (0 `.m` files, 0 `zmb_*`/`zr_mtl_*`/`zl_*` leaks) | `zig cc -target {x86_64,aarch64}-windows-gnu`: all C shims across 10 FFI packages + HarfBuzz 15.1.0 -> **0 errors**, linked into combined PE32+ DLLs (`2.58 MB` x64, `2.40 MB` arm64) | **Window run on x86_64** (Windows 11, D3D12, RTX 3070 Ti) with programs built on a Mac: typing, clipboard, wheel, menu, live resize, maximize, minimize, Alt+F4. The tests of `text_engine`, `render`, `gpu_d3d12`, `gpu_vulkan`, `engine` and `zrowui_ui` pass there. arm64 is cross-compiled only |
 | **iOS arm64 (device)** | `pkg/platform_ios`, `pkg/gpu_metal` | `blood build pkg/platform_ios --target aarch64-apple-ios --emit staticlib` -> **OK** | `xcrun --sdk iphoneos clang -arch arm64 -fobjc-arc -c`: `platform_ios/c/*.c`, `uikit/*.m`, `gpu_metal/c/*.{c,m}` -> **0 errors** (11 deprecation warnings in `window_ios.m`) | **Verified** |
 | **iOS arm64 (simulator)** | `pkg/platform_ios`, `pkg/gpu_metal` | Blood `0.0.25` has no target for the simulator | `xcrun --sdk iphonesimulator clang -arch arm64 -fobjc-arc -c`: all shims -> **0 errors** (11 deprecation warnings in `window_ios.m`) | **Shims Verified** |
-| **Android arm64 (API 28)** | `pkg/platform_android`, `pkg/gpu_vulkan` | `blood build pkg/root_abi --target aarch64-linux-android --emit cdylib` compiles. The link needs `pkg/text_engine/lib/android-arm64/libzrowui_harfbuzz.a`, which `zrowui run android` and `zrowui pack android` add | NDK 28 `aarch64-linux-android28-clang`: `android_bridge.c`, `vk_dl_bridge.c`, `vk_spv_embed.c` -> **0 errors, 0 warnings**; `javac -cp android-35/android.jar`: all 4 Java files -> **0 errors, 0 warnings** | **Shims & Java Verified** |
+| **Android arm64 (API 28)** | `pkg/platform_android`, `pkg/gpu_vulkan` | `blood build pkg/root_abi --target aarch64-linux-android --emit cdylib` compiles. The link needs `pkg/text_engine/lib/android-arm64/libzrowui_harfbuzz.a`, which `zrowui run android` and `zrowui pack android` add | NDK 28 `aarch64-linux-android28-clang`: `android_bridge.c`, `vk_dl_bridge.c`, `vk_spv_embed.c` -> **0 errors, 0 warnings**; `javac -cp android-35/android.jar`: all 4 Java files -> **0 errors, 0 warnings** | **Run on a phone** (Xiaomi, Android 17, Adreno, 120 Hz), see [what ran there](#what-ran-on-an-android-phone) |
 | **WASM32** | `app/web_demo` with `pkg/platform_wasm`, `pkg/gpu_webgl2` | `blood build app/web_demo --target wasm32-unknown-unknown --emit cdylib --opt z` -> **OK** | Pure Blood (no C shims) | **Runs in the browser**: the demos of https://ui.zrow.dev are this file |
 | **Linux x86_64 / arm64 (Wayland + Vulkan)** | `pkg/zrowui_ui` (`c/host_linux.c`), `pkg/platform_linux`, `pkg/gpu_vulkan` | `blood build` and `blood test` in Debian 13 arm64 and on Pop!_OS 26.04 x86_64 | Clang 19 on Debian, HarfBuzz from its source in `pkg/text_engine/c/harfbuzz` | **Window run on arm64** under sway and Weston with Vulkan in software: typing in two layouts, input method, key repeat, clipboard, touchpad, move, resize, maximize, close, pictures, glass, a moving built-in shader. The tests of `text_engine`, `render`, `gpu_vulkan`, `engine` and `zrowui_ui` pass there. **Window run on x86_64** with an NVIDIA card, see [below](#a-window-on-x86_64-with-an-nvidia-card) |
+
+### What ran on an Android phone
+
+A Xiaomi phone with Android 17 (API 37), HyperOS, an Adreno GPU and a display of 120 Hz, in December 2026, with release builds of `zrowui pack android`. No other phone and no older Android was tried. An app asked for each ability, and its answer was read from the log.
+
+| What | Seen |
+| --- | --- |
+| Window | Safe edges. Dark and light, a text size of 1.6 and landscape follow while the app runs. The accessible tree is read and its buttons can be pressed. After the system ended the app in the background it starts again |
+| Start | From the process to the first picture 61 to 71 ms, and 415 to 441 ms with the caches of the app emptied, which is meant to stand for the first start after an install (a small app, 6 starts each) |
+| Drawing | Lists, text and five built-in shaders with glass: next to a picture from Metal the median difference is below 1 of 255 |
+| Touch and keys | Scrolling at 120 Hz, the back gesture with its preview, the back key, typing in Latin and Cyrillic with the keyboard of the phone. While it rises, it covers a part of what stands above it for about 0.15 s. Put away with the back key it closes once (23 of 23) |
+| Clipboard, `OpenUrl`, `OpenSettings`, `Share` | Work. A share that is left answers `Cancelled` |
+| Notices | Permission, now, after 5 s, taken back. `PushRegister` and `Badge` answer `Unavailable`, as documented |
+| `Live`, widgets | The notice comes, changes and goes. A widget was filled, but not placed on the home screen |
+| Secrets | Set, read, deleted. A guarded one asks the system for the owner |
+| Permissions | All 11 are read. Refused twice, an ask answers `Blocked` and the system asks no more |
+| Camera in a view | Back and front with changing frames, a photo, the torch |
+| Sound | A recording of 3 s. Speech to text with `device_only: true` |
+| Location, motion | About where it is, exact, and followed. Gravity and the compass. `CountSteps` answers `Unavailable`, as documented |
+| Contacts, calendar | A search, a new event, its change and its end. `AddContact`, `AddEvent` and `PickContact` open and answer `Cancelled` when left |
+| Bluetooth | A scan. A device that is not there answers `Missing` |
+| Haptics | Success, warning and error were told apart by hand; `Select`, `Light`, `Medium` and `Heavy` were not. Nothing is played in the background or with touch feedback off in the system |
+
+Not tried: choosing something in the pickers, `TakePhoto` and `TakeVideo`, a finger for `Authenticate`, an NFC tag, a connection to a Bluetooth device, and steps that are counted. They need a person at the phone.
 
 ## Reproducible Verification Commands
 
