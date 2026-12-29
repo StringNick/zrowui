@@ -52,7 +52,7 @@ blood build app/zrowui_cli --release -o "$out/zrowui"
 "$out/zrowui" llms >/dev/null || stop "the tool does not start"
 archive=zrowui-macos-arm64.tar.gz
 [ "$(uname -sm)" = "Darwin arm64" ] || stop "the tool for Macs is built on a Mac with Apple silicon"
-tar -czf "$out/$archive" -C "$out" zrowui
+tar -czf "$out/$archive" -C "$out" zrowui -C ../../app/zrowui_cli THIRD_PARTY.md
 (cd "$out" && shasum -a 256 "$archive" >"$archive.sha256")
 ls -l "$out"
 
