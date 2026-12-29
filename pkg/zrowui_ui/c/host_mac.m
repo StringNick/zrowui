@@ -38,6 +38,12 @@ extern void zmb_app_delegate_uninstall(void);
 extern int32_t zmb_app_lifecycle_poll(uint32_t *out_words, size_t words, uint8_t *out_bytes, size_t bytes_cap, uint32_t *out_bytes_len);
 extern int32_t zmb_app_termination_pending(void);
 extern int32_t zmb_app_reply_terminate(int32_t accept);
+extern int32_t zmb_win_is_key(uint64_t id);
+extern int32_t zmb_menu_new(uint64_t *out_menu);
+extern int32_t zmb_menu_update(uint64_t menu, const uint8_t *packed, size_t len, uint32_t top, uint32_t *changes);
+extern int32_t zmb_menu_install_bar(uint64_t menu);
+extern int32_t zmb_menu_set_states(const uint32_t *pairs, size_t words);
+extern void zmb_menu_set_handler(uint64_t cb_fn, uint64_t user);
 extern int32_t zmb_tray_create(const uint8_t *id, size_t id_len, const uint8_t *title, size_t title_len, const uint8_t *tip, size_t tip_len, uint64_t *out_raw, uint64_t *out_tray_id);
 extern void zmb_tray_close(uint64_t tray);
 extern int32_t zmb_tray_icon(uint64_t tray, const uint8_t *png, size_t png_len, uint32_t templ);
@@ -136,29 +142,70 @@ static void hear_delegate(void) {
 
 static void mac_stay(void) { if (zmb_app_termination_pending()) zmb_app_reply_terminate(0); }
 
-static NSMenu *g_bar;
+static NSMenu *g_bar;    // ours, once it is there
+static uint64_t g_menu;  // what makes it
+static bool g_asks;
+static NSData *g_rows;   // the menus of the app
+static uint32_t g_top;
 
-// Cmd+Q and Cmd+H for an app that has no menu bar of its own.
-static void put_menu_bar(void) {
-    if (NSApp.mainMenu) return;
-    NSString *name = NSProcessInfo.processInfo.processName;
-    NSMenu *app = [NSMenu new];
-    [app addItemWithTitle:[@"Hide " stringByAppendingString:name] action:@selector(hide:) keyEquivalent:@"h"];
-    [app addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"].keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
-    [app addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
-    [app addItem:NSMenuItem.separatorItem];
-    [app addItemWithTitle:[@"Quit " stringByAppendingString:name] action:@selector(terminate:) keyEquivalent:@"q"];
-    NSMenu *bar = [NSMenu new];
-    [bar addItemWithTitle:@"" action:NULL keyEquivalent:@""].submenu = app;
-    NSApp.mainMenu = g_bar = bar;
+// As `MenuItem.pack` writes it.
+static void put_row(NSMutableData *out, uint32_t kind, uint32_t role, uint32_t mods, const char *key, NSString *label, uint32_t below) {
+    const uint32_t head[] = { kind, role, 0, 0, mods, below };
+    const char *texts[] = { label.UTF8String, key };
+    [out appendBytes:head length:sizeof head];
+    for (int i = 0; i < 2; i++) {
+        const uint32_t n = (uint32_t)strlen(texts[i]);
+        [out appendBytes:&n length:sizeof n];
+        [out appendBytes:texts[i] length:n];
+    }
 }
 
-// Cmd+W too, once the app is asked before a window closes. AppKit greys it out where the window in front has no close button.
-static void put_close_window(void) {
-    if (NSApp.mainMenu != g_bar || g_bar.numberOfItems > 1) return;
-    NSMenu *window = [[NSMenu alloc] initWithTitle:@"Window"];
-    [window addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
-    [g_bar addItemWithTitle:@"Window" action:NULL keyEquivalent:@""].submenu = window;
+static void on_menu(void *user, uint32_t command, uint32_t source) {
+    (void)user; (void)source;
+    uint32_t front = 0;
+    for (uint32_t win = ZH_FIRST; win <= ZH_WINDOWS; win++) if (g_wins[win].id && zmb_win_is_key(g_wins[win].id)) front = win;
+    zh_push(front, ZH_EV_MENU, &command, 1, NULL, 0, 0, NULL, 0);
+    zl_wake();
+}
+
+// The menu with Cmd+Q and Cmd+H, those of the app, and Cmd+W once the app is asked before a window closes: AppKit greys that out where the window in
+// front has no close button. A bar the app has made with calls of its own stays.
+static int32_t put_menu_bar(void) {
+    enum { ITEM = 1, LINE = 2, MENU = 3, MINIMIZE = 9, ZOOM = 10, CLOSE = 11, HIDE = 15, HIDE_OTHERS = 16, UNHIDE = 17, QUIT = 18, WINDOW = 22, ALT = 4, CMD = 8 };
+    if (NSApp.mainMenu && NSApp.mainMenu != g_bar) return ZH_UNAVAILABLE;
+    if (!g_menu && zmb_menu_new(&g_menu)) return ZH_UNAVAILABLE;
+    NSString *name = NSProcessInfo.processInfo.processName;
+    NSMutableData *all = [NSMutableData new];
+    put_row(all, MENU, 0, 0, "", @"", 5);
+    put_row(all, ITEM, HIDE, CMD, "h", [@"Hide " stringByAppendingString:name], 0);
+    put_row(all, ITEM, HIDE_OTHERS, CMD | ALT, "h", @"Hide Others", 0);
+    put_row(all, ITEM, UNHIDE, 0, "", @"Show All", 0);
+    put_row(all, LINE, 0, 0, "", @"", 0);
+    put_row(all, ITEM, QUIT, CMD, "q", [@"Quit " stringByAppendingString:name], 0);
+    if (g_rows) [all appendData:g_rows];
+    if (g_asks) {
+        put_row(all, MENU, WINDOW, 0, "", @"Window", 3);
+        put_row(all, ITEM, CLOSE, CMD, "w", @"Close Window", 0);
+        put_row(all, ITEM, MINIMIZE, CMD, "m", @"Minimize", 0);
+        put_row(all, ITEM, ZOOM, 0, "", @"Zoom", 0);
+    }
+    uint32_t changes;
+    if (zmb_menu_update(g_menu, all.bytes, all.length, g_top + (g_asks ? 2 : 1), &changes)) return ZH_STOPPED;
+    if (g_bar) return ZH_OK;
+    zmb_menu_set_handler((uint64_t)(uintptr_t)on_menu, 0);
+    if (zmb_menu_install_bar(g_menu)) return ZH_STOPPED;
+    g_bar = NSApp.mainMenu;
+    return ZH_OK;
+}
+
+static int32_t mac_menu_bar(const uint8_t *rows, size_t len, uint32_t top, const uint32_t *states, size_t words) {
+    NSData *was = g_rows;
+    const uint32_t was_top = g_top;
+    g_rows = [NSData dataWithBytes:rows length:len];
+    g_top = top;
+    int32_t rc = zmb_menu_set_states(states, words) ? ZH_STOPPED : put_menu_bar();
+    if (rc) { g_rows = was; g_top = was_top; }
+    return rc;
 }
 
 static void let_go(uint32_t win) {
@@ -177,6 +224,9 @@ static bool begin(void) {
     if (zmb_loop_pump_begin_deferred((uint64_t)(uintptr_t)g_wins, 0, 0, 0, (uint64_t)(uintptr_t)on_trigger, 1, 0)) return false;
     g_guarded = zmb_guard_start(STALL_SAID_MS, 1) == 0;
     zmb_app_delegate_install();
+    g_asks = false;
+    g_rows = nil;
+    g_top = 0;
     put_menu_bar();
     g_watching = [NSMutableArray new];
     NSNotificationCenter *own = NSNotificationCenter.defaultCenter;
@@ -225,8 +275,10 @@ static int32_t mac_open(uint32_t win, const char *title, uint32_t w, uint32_t h,
     else if (!begin()) rc = ZH_UNAVAILABLE;
     if (rc) { let_go(win); return rc; }
     g_open++;
-    if (!panel && flags & ZH_OPEN_ASKS) put_close_window();
+    if (!panel && flags & ZH_OPEN_ASKS && !g_asks) { g_asks = true; put_menu_bar(); }
     zui_macos_host_set_menu_first(at->queue, NSApp.mainMenu == g_bar);
+    // What has nothing to copy or to undo does nothing with it, as with the key.
+    zui_macos_host_set_edits(at->queue, UINT32_MAX);
     put_screen(win);
     zh_put_surface(win, layer, ZH_SURFACE_METAL);
     return ZH_OK;
@@ -384,7 +436,7 @@ __attribute__((constructor)) static void mac_register(void) {
     static zh_system s = {
         .open = mac_open, .show = mac_show, .close = mac_close, .front = mac_front, .title = mac_title, .stand = mac_stand,
         .place = mac_place, .displays = zmb_displays_room, .native = mac_native, .wait = mac_wait, .stay = mac_stay, .poll = mac_poll, .text = mac_text, .frames = mac_frames,
-        .editor = mac_editor, .cursor = mac_cursor, .ax = mac_ax, .ask = zh_apple_ask, .info = zh_apple_info, .wake = mac_wake, .tray = &tray, .watcher = &watcher,
+        .editor = mac_editor, .cursor = mac_cursor, .ax = mac_ax, .ask = zh_apple_ask, .info = zh_apple_info, .wake = mac_wake, .tray = &tray, .menu_bar = mac_menu_bar, .watcher = &watcher,
     };
     s.uses = zh_apple_uses();
     s.caps = zh_apple_caps();

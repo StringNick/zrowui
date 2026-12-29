@@ -19,7 +19,7 @@ fn windows(s: Timer) -> Vec<zrowui_ui.Window<Win>> {
 ```
 
 - What is picked comes to `update` with `from: .None`. Without `on_click` a click opens the menu; with it the other button of the mouse does.
-- `TrayLook.menu` is a `Vec<MenuEntry<Msg>>`: `.Item { label, msg, enabled, checked }`, `.Separator`, `.Submenu { label, items }`. `item` adds a plain one.
+- `TrayLook.menu` is a `Vec<MenuEntry<Msg>>`: `.Item { label, msg, enabled, checked, keys }`, `.Separator`, `.Submenu { label, items }`. `item` adds a plain one. `keys` counts only in the menu bar, see `zrowui`; here it is `""`.
 - The app goes on without a window, so it needs an item that calls `desk.quit()`. Where there is no tray (`!desk.host.can(.Tray)`, now all but macOS) it
   ends with its last window: do not start such an app without one there.
 - With only a tray the app is not in the Dock. From its first ordinary window on it is, and a click there without a window comes to `reopened`.

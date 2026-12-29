@@ -24,6 +24,7 @@ enum {
     ZH_EV_TEXT_INSERT = 7,
     ZH_EV_TEXT_MARK = 8,
     ZH_EV_TEXT_UNMARK = 9,
+    ZH_EV_EDIT = 13,          // chosen in the Edit menu: u = [ZH_EDIT_*]
     ZH_EV_MAGNIFY = 14,
     ZH_EV_AX_ACTION = 15,     // u = [node index, node generation, ZH_AX_*]
     ZH_EV_TOUCH = 20,         // u = [ZH_TOUCH_*, finger], f = [x, y, force]
@@ -41,12 +42,14 @@ enum {
     ZH_EV_QUIT = 31,          // the whole app is asked to end: u = [ZH_QUIT_*]. It closes its windows, or goes on and calls `zh_stay`
     ZH_EV_REOPEN = 32,        // the person clicked the icon of the app, and none of its windows is to be seen
     ZH_EV_TRAY = 33,          // u = [ZH_TRAY_*, the number of the item]
+    ZH_EV_MENU = 34,          // chosen in the menu bar: u = [the number of the command]. The window is the one in front
 };
 
 enum { ZH_TOUCH_DOWN = 0, ZH_TOUCH_MOVE = 1, ZH_TOUCH_UP = 2, ZH_TOUCH_CANCEL = 3 };
 enum { ZH_LIFE_ACTIVE = 1, ZH_LIFE_INACTIVE = 2, ZH_LIFE_BACKGROUND = 3, ZH_LIFE_FOREGROUND = 4, ZH_LIFE_MEMORY_LOW = 5 };
 enum { ZH_QUIT_PERSON = 0, ZH_QUIT_SYSTEM = 1 /* a logout, which may wait for the answer, or a signal */ };
 enum { ZH_TRAY_CLICK = 0, ZH_TRAY_ITEM = 1 };
+enum { ZH_EDIT_COPY = 1, ZH_EDIT_CUT, ZH_EDIT_PASTE, ZH_EDIT_SELECT_ALL, ZH_EDIT_UNDO, ZH_EDIT_REDO };
 enum { ZH_BACK_BEGIN = 0, ZH_BACK_PROGRESS = 1, ZH_BACK_COMMIT = 2, ZH_BACK_CANCEL = 3 };
 enum { ZH_AX_PRESS = 1, ZH_AX_FOCUS = 2, ZH_AX_SCROLL_DOWN = 3, ZH_AX_SCROLL_UP = 4, ZH_AX_SHOW = 5 /* it is read now: bring it into view */ };
 enum { ZH_ANSWER_OK = 0, ZH_ANSWER_DENIED = 1, ZH_ANSWER_CANCELLED = 2, ZH_ANSWER_UNAVAILABLE = 3, ZH_ANSWER_FAILED = 4 };
@@ -139,6 +142,9 @@ void zh_tray_text(const uint8_t *beside, size_t beside_len, const uint8_t *tip, 
 int32_t zh_tray_menu(const uint8_t *rows, size_t len, uint32_t top, int32_t clicks);
 // Where the icon is, and the room of the display it is on: f = [x, y, w, h] twice, as `zh_stand` has it. 0: it is not to be seen.
 int32_t zh_tray_place(float *f, size_t fn);
+// The menus of the app between that of the system and "Window", where a system has a bar for all windows; before that it has only those two. `top` rows as
+// `MenuItem.pack` of zrowui_platform_macos writes them, and for each command its number and bits: 1 it can be chosen, 2 it is checked.
+int32_t zh_menu_bar(const uint8_t *rows, size_t len, uint32_t top, const uint32_t *states, size_t words);
 // The next event of any window, in their order; `win` is the one it belongs to, 0 for the whole app.
 int32_t zh_poll(uint32_t *win, uint32_t *u, size_t un, float *f, size_t fn, uint64_t *ts_ns, uint8_t *chars, size_t cn, uint32_t *chars_len);
 // All of the text of the event polled last.
@@ -278,6 +284,7 @@ typedef struct zh_system {
     void (*cpu_boot_retire)(void);
     void (*cpu_boot_resume)(void);
     const zh_tray *tray;
+    int32_t (*menu_bar)(const uint8_t *rows, size_t len, uint32_t top, const uint32_t *states, size_t words);
     const zh_watcher *watcher;
 } zh_system;
 

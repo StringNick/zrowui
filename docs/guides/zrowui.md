@@ -54,6 +54,9 @@ An app with more than one window is an `impl Windows<Win, Msg>` for its state, s
 and close after it. `app/notes_demo` is a whole one. On Linux the desktop decides where a window stands, so an app can neither read nor set its place there. The
 desktop also decides whether `desk.front` brings a window forward or only marks it.
 
+On a Mac such an app has a menu bar. "Quit" and "Close Window" are there from the start, and `Windows.menu` adds the menus of your own with their keys. Windows
+and Linux have no such bar, so put everything that is in it into a window too.
+
 An app that also reads from other programs, as a terminal does, starts with `run_windows_with`. It gives you a turn of your own next to the windows, and you say
 there what should wake the app: something to read, or a program that ends. Slow work still goes [beside the interface](/docs/guide/zrowui-lane/), and
 `run_windows_jobs` starts an app with several windows and workers.

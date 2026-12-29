@@ -429,6 +429,8 @@ void zh_tray_text(const uint8_t *beside, size_t beside_len, const uint8_t *tip, 
 int32_t zh_tray_menu(const uint8_t *rows, size_t len, uint32_t top, int32_t clicks) { const zh_tray *t = tray_now(); return t ? t->menu(rows, len, top, clicks) : ZH_UNAVAILABLE; }
 int32_t zh_tray_place(float *f, size_t fn) { const zh_tray *t = tray_now(); return t && fn >= 8u ? t->place(f) : 0; }
 
+int32_t zh_menu_bar(const uint8_t *rows, size_t len, uint32_t top, const uint32_t *states, size_t words) { return g_system && g_system->menu_bar ? g_system->menu_bar(rows, len, top, states, words) : ZH_UNAVAILABLE; }
+
 int32_t zh_watch(uint32_t slot, uint32_t what, int32_t of) { return g_system && g_system->watcher && slot < ZH_WATCHES ? g_system->watcher->start(slot, what, of) : ZH_UNAVAILABLE; }
 void zh_watch_stop(uint32_t slot) { if (g_system && g_system->watcher && slot < ZH_WATCHES) g_system->watcher->stop(slot); }
 uint64_t zh_watched(void) { return g_system && g_system->watcher ? g_system->watcher->told() : 0u; }

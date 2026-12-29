@@ -72,6 +72,21 @@ View<Msg> (flat arena) -> Reconciler<Msg> (keyed diff) -> EngineContext -> Metal
 - **Several windows**: `impl Windows<Win, Msg>` says as data which windows there are, `run_windows<State, Win, Msg>(state) -> i32` shows them (macOS and Linux; other systems open the first one), and `WindowStage` plays the same app in a test. `Windows.tray` is the icon in the menu bar, see the skill `zrowui-tray`. A whole app: `app/notes_demo`
 - Cross-platform desktop primitives in `zrowui_ui`: `desktop_win_*`, `desktop_caption_insets`, `DesktopClipboard`, `desktop_appearance_read`, `desktop_os_*`, `desktop_primary_modifier` (`"Mod+..."` = Cmd on macOS, Ctrl on Windows/Linux), `DesktopLoopWake`. They run on macOS, Windows and Linux (Wayland); what Wayland leaves to the person answers `DESKTOP_WIN_UNAVAILABLE`, see the head of `pkg/zrowui_ui/desktop_linux.blood`. A function that opens windows needs `DesktopHostC`, or the bundle `Desktop`
 
+## Menu bar
+
+`Windows.menu` gives the menus of the app on macOS, from the state in every turn. "Quit" and "Window" with "Close Window" (Cmd+W) and "Minimize" are always there; do not name them:
+
+```blood
+fn menu(s: State) -> Vec<zrowui_ui.BarMenu<Msg>> {
+    [zrowui_ui.BarMenu.new<Msg>("File", [zrowui_ui.MenuEntry.item<Msg>("New Note", .New).keys("Mod+N")]), zrowui_ui.BarMenu.edit<Msg>([])]
+}
+```
+
+- A choice comes to `update` with the window in front as `from`; `.None` when none is. Test it with `WindowStage.menu_pick(label)`.
+- `BarMenu.edit(more)` has Undo to Select All, which reach a control as their keys do, and also the fields of the panel that opens files. Without it Cmd+C still works in the app, not in that panel.
+- A chord in the bar comes before `on_key` with the same chord. Do not name one twice.
+- Windows and Linux show no bar and use no `keys`: give the windows a control and an `on_key` for what is in it. `zrowui_ui.run` has no menu of its own.
+
 ## Work beside the windows
 
 `run_windows_jobs<State, Win, Msg, Job>(state, asks, lane)` is `run_windows` with workers, see `zrowui-lane`. `run_windows_with<State, Win, Msg, Rt>(state, mut rt, work)` calls `work(mut rt, mut state, mut desk, mut wakes) -> bool` once a turn on the main thread, for what an app holds beside its state; true means the state changed. It must not wait: name a `Watch` instead, in every turn as long as you want it. One window needs it as well: there is no `run` with watches
