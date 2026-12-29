@@ -172,11 +172,14 @@ static ZhTaker *g_taker;
 static void take(bool movie, double max_s, zh_answer done) {
     if (g_taker) { done(ZH_ANSWER_FAILED, @"busy"); return; }
     if (![UIImagePickerController isSourceTypeAvailable:UIImagePickerControllerSourceTypeCamera]) { done(ZH_ANSWER_UNAVAILABLE, nil); return; }
+    // The camera of the simulator takes photos only. To ask it for a kind that it does not have throws.
+    NSString *kind = movie ? UTTypeMovie.identifier : UTTypeImage.identifier;
+    if (![[UIImagePickerController availableMediaTypesForSourceType:UIImagePickerControllerSourceTypeCamera] containsObject:kind]) { done(ZH_ANSWER_UNAVAILABLE, nil); return; }
     zh_apple_when(@"Camera", done, ^{
         if (g_taker) { done(ZH_ANSWER_FAILED, @"busy"); return; }
         UIImagePickerController *p = [UIImagePickerController new];
         p.sourceType = UIImagePickerControllerSourceTypeCamera;
-        p.mediaTypes = @[ movie ? UTTypeMovie.identifier : UTTypeImage.identifier ];
+        p.mediaTypes = @[ kind ];
         p.videoQuality = UIImagePickerControllerQualityTypeHigh;
         if (movie && max_s > 0) p.videoMaximumDuration = max_s;
         g_taker = [ZhTaker new];
