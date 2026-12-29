@@ -177,6 +177,8 @@ void zr_vk_builder_end(uint64_t builder);
 int32_t zr_vk_write_cache_file(const uint8_t *path, size_t path_len, const uint8_t *data, size_t len);
 int64_t zr_vk_read_cache_file(const uint8_t *path, size_t path_len, uint8_t *out, size_t cap);
 void zr_vk_remove_cache_file(const uint8_t *path, size_t path_len);
+// `now_s`: seconds since 1970.
+void zr_vk_drop_old_cache_files(const uint8_t *path, size_t path_len, int64_t now_s);
 size_t zr_vk_default_cache_dir(uint8_t *out, size_t cap);
 
 // Command pools, buffers, sync, queries, queue submit.

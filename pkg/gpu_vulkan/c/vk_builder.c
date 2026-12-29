@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #if defined(__GLIBC__) || defined(__ANDROID__)
 #include <malloc.h>
 #endif
@@ -14,6 +15,7 @@
 #include <direct.h>
 #include <windows.h>
 #else
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -118,6 +120,57 @@ void zr_vk_remove_cache_file(const uint8_t *path, size_t path_len) {
     free(at);
 }
 
+enum { OTHERS_KEPT = 3, OTHERS_DAYS = 30, TMP_SECONDS = 600, NAME_LEN = 46 }; // NAME_LEN: CACHE_NAME_LEN in cache_file.blood
+
+#if !defined(_WIN32)
+// 1: a file of pipelines as `cache_file_name` in cache_file.blood names it, 2: one that is being written, 0: not ours.
+static int kind_of(const char *s) {
+    if (strlen(s) < NAME_LEN || strncmp(s, "pipelines-", 10) != 0 || strspn(s + 10, "0123456789abcdef") != 32 || strncmp(s + 42, ".bin", 4) != 0) return 0;
+    s += NAME_LEN;
+    if (!*s) return 1;
+    size_t digits = *s == '.' ? strspn(s + 1, "0123456789") : 0;
+    return digits && strcmp(s + 1 + digits, ".tmp") == 0 ? 2 : 0;
+}
+#endif
+
+// Beside the file at `path` the newest OTHERS_KEPT stay, for another version of the app or another device, and none for longer than OTHERS_DAYS.
+void zr_vk_drop_old_cache_files(const uint8_t *path, size_t path_len, int64_t now_s) {
+#if !defined(_WIN32)
+    char *dir = text_of(path, path_len, 0), *own = dir ? strrchr(dir, '/') : NULL;
+    DIR *d = NULL;
+    if (own) { *own++ = 0; d = opendir(*dir ? dir : "/"); }
+    struct { struct timespec at; char name[NAME_LEN + 1]; } kept[OTHERS_KEPT];
+    int n = 0;
+    for (struct dirent *e; d && (e = readdir(d));) {
+        struct stat st;
+        int kind = strcmp(e->d_name, own) != 0 ? kind_of(e->d_name) : 0;
+        if (!kind || fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) continue;
+        int64_t age = now_s - (int64_t)st.st_mtime;
+        if (kind == 2 || age > OTHERS_DAYS * INT64_C(86400)) {
+            if (kind == 1 || age > TMP_SECONDS) unlinkat(dirfd(d), e->d_name, 0);
+            continue;
+        }
+#if defined(__APPLE__)
+        struct timespec at = st.st_mtimespec;
+#else
+        struct timespec at = st.st_mtim;
+#endif
+        int i = n; // the newest first
+        while (i > 0 && (at.tv_sec > kept[i - 1].at.tv_sec || (at.tv_sec == kept[i - 1].at.tv_sec && at.tv_nsec > kept[i - 1].at.tv_nsec))) --i;
+        if (n == OTHERS_KEPT) unlinkat(dirfd(d), i == n ? e->d_name : kept[n - 1].name, 0);
+        if (i == OTHERS_KEPT) continue;
+        if (n < OTHERS_KEPT) ++n;
+        memmove(&kept[i + 1], &kept[i], (size_t)(n - 1 - i) * sizeof kept[0]);
+        kept[i].at = at;
+        memcpy(kept[i].name, e->d_name, NAME_LEN + 1);
+    }
+    if (d) closedir(d);
+    free(dir);
+#else
+    (void)path; (void)path_len; (void)now_s;
+#endif
+}
+
 // `cache_decode` in cache_file.blood reads it. The file appears whole or not at all, and is not written when it holds the same already.
 int32_t zr_vk_write_cache_file(const uint8_t *path, size_t path_len, const uint8_t *data, size_t len) {
     char *to = data ? text_of(path, path_len, path_len + 33) : NULL;
@@ -164,8 +217,9 @@ static void save(Builder *b) {
     uint64_t n = 0;
     if (zr_vk_get_pipeline_cache_data(b->dev, b->cache, NULL, 0, &n) != 0 || n == 0 || n > (uint64_t)CACHE_FILE_MAX - 32u) return;
     uint8_t *data = malloc((size_t)n);
-    if (data && zr_vk_get_pipeline_cache_data(b->dev, b->cache, data, n, &n) == 0)
-        (void)zr_vk_write_cache_file((const uint8_t *)b->path, strlen(b->path), data, (size_t)n);
+    if (data && zr_vk_get_pipeline_cache_data(b->dev, b->cache, data, n, &n) == 0
+        && zr_vk_write_cache_file((const uint8_t *)b->path, strlen(b->path), data, (size_t)n) == 1)
+        zr_vk_drop_old_cache_files((const uint8_t *)b->path, strlen(b->path), (int64_t)time(NULL));
     free(data);
 }
 
