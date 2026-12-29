@@ -43,15 +43,17 @@ pub fn FxTex.sampled_layout(t: FxTex) -> i32 {
 pub struct FxFrameSets {
     pub pool: u64
     pub uniforms: HostBuffer
+    pub dirty: bool
 }
 
 pub fn FxFrameSets.new() -> FxFrameSets {
-    FxFrameSets { pool: 0u64, uniforms: HostBuffer.empty() }
+    FxFrameSets { pool: 0u64, uniforms: HostBuffer.empty(), dirty: false }
 }
 
 pub fn FxFrameSets.reset(mut s: FxFrameSets, dev: u64) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
-    if s.pool != 0u64 {
+    if s.dirty && s.pool != 0u64 {
         check_vk(VkDlBridgeC.reset_desc_pool(dev, s.pool), .FrameFailed)?
+        s.dirty = false
     }
 }
 
@@ -60,6 +62,7 @@ pub fn FxFrameSets.deinit(mut s: FxFrameSets, dev: u64) needs { VkDlBridgeC } {
         VkDlBridgeC.destroy_desc_pool(dev, s.pool)
         s.pool = 0u64
     }
+    s.dirty = false
     if s.uniforms.buffer != 0u64 {
         VkDlBridgeC.free_host_buffer(dev, s.uniforms.buffer, s.uniforms.memory, s.uniforms.mapped)
         s.uniforms = HostBuffer.empty()
@@ -71,6 +74,7 @@ pub fn FxFrameSets.deinit_core(mut s: FxFrameSets, mut c: Core) needs { VkDlBrid
         VkDlBridgeC.destroy_desc_pool(c.dev, s.pool)
         s.pool = 0u64
     }
+    s.dirty = false
     if s.uniforms.buffer != 0u64 {
         c.free_host_buffer(s.uniforms)
         s.uniforms = HostBuffer.empty()
@@ -97,6 +101,7 @@ pub fn FxFrameSets.alloc(mut s: FxFrameSets, dev: u64, layout: u64) -> u64 needs
     let layouts: [u64; 1] = [layout]
     let out: [u64; 1] = [0u64]
     check_vk(VkDlBridgeC.alloc_desc_sets(dev, s.pool, layouts, 1u32, mut out), .FrameFailed)?
+    s.dirty = true
     out[0u64]
 }
 
@@ -970,9 +975,26 @@ pub fn Core.record_fx6a_vk(
     th: u32,
     target: FxTarget,
 ) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
-    if validate_fx6a_steps(c.set.replace != 0u64, frame.batches.view_of(), frame.steps.view_of(), frame.shades.len()).is_some() {
+    if validate_fx6a_steps(c.info.dual_src_blend, frame.batches.view_of(), frame.steps.view_of(), frame.shades.len()).is_some() {
         fail .FrameFailed
     }
+    c.ensure_fx6a_pipelines()?
+    let has_non_rep = false
+    for b in frame.batches {
+        if b.count != 0u32 && (b.pclass & zrowui_vulkan_gen.CLASS_REPLACE) == 0u32 {
+            has_non_rep = true
+            break
+        }
+    }
+    let unified_pipe: u64 = if !has_non_rep {
+        0u64
+    } else {
+        match frame_spec_class_vk(frame.batches.view_of()) {
+            .Some(fc) => c.resolve_draw_pipeline(fc) ?? 0u64,
+            .None => c.ensure_general_pipeline() catch { _ => 0u64 },
+        }
+    }
+    let unified_spec = unified_pipe != 0u64
     let .Some(aplan) = plan_fx6a_transient_aliases(frame.steps.view_of(), tw, th) else {
         fail .FrameFailed
     }
@@ -1008,13 +1030,24 @@ pub fn Core.record_fx6a_vk(
                     let bound: u64 = 0u64
                     let bound_image: u32 = 0u32
                     let draw_err = false
-                    for bi in st.first..st.end {
-                        let b = frame.batches[bi.to_u64()]
-                        let x0 = std.num.max(b.x.to_i64() - ox.to_i64(), 0i64)
-                        let y0 = std.num.max(b.y.to_i64() - oy.to_i64(), 0i64)
-                        let x1 = std.num.min(b.x.to_i64() + b.w.to_i64() - ox.to_i64(), t.image.w.to_i64())
-                        let y1 = std.num.min(b.y.to_i64() + b.h.to_i64() - oy.to_i64(), t.image.h.to_i64())
-                        if b.count == 0u32 || x1 <= x0 || y1 <= y0 { continue }
+                    let insts_v = frame.instances.view_of()
+                    let batches_v = frame.batches.view_of()
+                    let bi = st.first.to_u64()
+                    let bi_end = st.end.to_u64()
+                    while bi < bi_end {
+                        let b = batches_v[bi]
+                        if b.count == 0u32 {
+                            bi += 1u64
+                            continue
+                        }
+                        let (next_bi, run_first, run_count, bx0, by0, bx1, by1) =
+                            coalesce_proj_run_vk(insts_v, batches_v, bi, bi_end, unified_spec)
+                        bi = next_bi
+                        let x0 = std.num.max(bx0 - ox.to_i64(), 0i64)
+                        let y0 = std.num.max(by0 - oy.to_i64(), 0i64)
+                        let x1 = std.num.min(bx1 - ox.to_i64(), t.image.w.to_i64())
+                        let y1 = std.num.min(by1 - oy.to_i64(), t.image.h.to_i64())
+                        if x1 <= x0 || y1 <= y0 { continue }
                         if !started_draw {
                             started_draw = true
                             let sets2: [u64; 2] = [set0, c.empty_set]
@@ -1033,7 +1066,11 @@ pub fn Core.record_fx6a_vk(
                             VkDlBridgeC.cmd_bind_desc_sets(c.dev, cb, zrowui_vulkan_gen.VK_PIPELINE_BIND_POINT_GRAPHICS.raw, c.layouts.layout, 1u32, one_set[0u64..1u64], 1u32)
                             bound_image = b.image
                         }
-                        let (want_opt, _q) = c.variants.lookup_or_queue(b.pclass, c.set.general, c.set.replace)
+                        let want_opt: Option<u64> = if (b.pclass & zrowui_vulkan_gen.CLASS_REPLACE) != 0u32 || !unified_spec {
+                            c.resolve_draw_pipeline(b.pclass)
+                        } else {
+                            .Some(unified_pipe)
+                        }
                         let .Some(want) = want_opt else {
                             draw_err = true
                             break
@@ -1043,7 +1080,7 @@ pub fn Core.record_fx6a_vk(
                             bound = want
                         }
                         VkDlBridgeC.cmd_set_scissor(c.dev, cb, x0.to_i32(), y0.to_i32(), (x1 - x0).to_u32(), (y1 - y0).to_u32())
-                        VkDlBridgeC.cmd_draw(c.dev, cb, 4u32, b.count, 0u32, b.first)
+                        VkDlBridgeC.cmd_draw(c.dev, cb, 4u32, run_count, 0u32, run_first)
                     }
                     VkDlBridgeC.cmd_end_render_pass(c.dev, cb)
                     if draw_err { fail .FrameFailed }

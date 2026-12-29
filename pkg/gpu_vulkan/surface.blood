@@ -826,10 +826,10 @@ fn finish_slot_vk(mut s: Surface, mut c: Core, slot_idx: u64) needs { VkDlBridge
     if s.has_fx_win {
         s.fx_stats_snap = c.fx_window_stats_snap(s.fx_win_id)
     }
-    let held = std.mem.replace(mut s.slots[slot_idx].held_pic_slots, Vec.new())
-    for hs in held {
-        c.pics_release_vk(hs)
+    for hi in 0u64..s.slots[slot_idx].held_pic_slots.len() {
+        c.pics_release_vk(s.slots[slot_idx].held_pic_slots[hi])
     }
+    s.slots[slot_idx].held_pic_slots.clear()
     if s.slots[slot_idx].has_use {
         let u = s.slots[slot_idx].use
         s.slots[slot_idx].has_use = false
@@ -952,19 +952,141 @@ fn write_set0_vk(mut s: Surface, c: Core, slot_idx: u64, use: AtlasUse) needs { 
     s.slots[slot_idx].color_id = use.color_id
 }
 
+/// True when `b` is an unclipped, non-image, affine `WORLD_FLAG` projected batch eligible for
+/// encode-time coalescing into a single `vkCmdDraw` (matching Metal's `can_coalesce_proj`).
+pub fn can_coalesce_proj_vk(instances: [zrowui_vulkan_gen.Instance], b: zrowui_gpu_core.Batch) -> bool {
+    if b.image != 0u32 || b.count == 0u32 || b.w == 0u32 || b.h == 0u32 {
+        return false
+    }
+    if (b.pclass & zrowui_vulkan_gen.CLASS_REPLACE) != 0u32 {
+        return false
+    }
+    let n = instances.len()
+    let first = b.first.to_u64()
+    let count = b.count.to_u64()
+    if first >= n || count > n - first {
+        return false
+    }
+    let base = instances[first]
+    if (base.clip & zrowui_vulkan_gen.WORLD_FLAG) == 0u32 {
+        return false
+    }
+    let row1 = zrowui_vulkan_gen.clip_row(base.clip).to_u64()
+    if row1 == 0u64 || row1 >= n {
+        return false
+    }
+    let desc = instances[row1 - 1u64]
+    let cov = instances[row1]
+    // Affine only (no perspective warp) and no analytic/mask clip.
+    if desc.radii[2u64] != 0.0f32 || desc.radii[3u64] != 0.0f32 || desc.color[0u64] != 1.0f32 {
+        return false
+    }
+    cov.extra == 0.0f32 && cov.border == 0u32 && cov.rect[2u64] == 0.0f32 && cov.rect[3u64] == 0.0f32
+}
+
+/// Coalesces consecutive eligible projected batches starting at `start` (within `start..end`).
+/// When `unified_spec` is true, all non-replace `SPEC_FLAG` batches share one frame-union pipeline,
+/// so eligible projected batches can coalesce across rect/shadow/glyph `pclass` boundaries too.
+/// Returns `(next_idx, run_first, run_count, union_x0, union_y0, union_x1, union_y1)`.
+pub fn coalesce_proj_run_vk(
+    instances: [zrowui_vulkan_gen.Instance],
+    batches: [zrowui_gpu_core.Batch],
+    start: u64,
+    end: u64,
+    unified_spec: bool,
+) -> (u64, u32, u32, i64, i64, i64, i64) {
+    let x = batches[start]
+    let run_first = x.first
+    let run_end = x.first + x.count
+    let bx0 = x.x.to_i64()
+    let by0 = x.y.to_i64()
+    let bx1 = bx0 + x.w.to_i64()
+    let by1 = by0 + x.h.to_i64()
+    let next = start + 1u64
+    if can_coalesce_proj_vk(instances, x) {
+        let n = instances.len()
+        while next < end {
+            let nx = batches[next]
+            if nx.count == 0u32 || nx.first < run_end {
+                break
+            }
+            if !unified_spec && nx.pclass != x.pclass {
+                break
+            }
+            if !can_coalesce_proj_vk(instances, nx) {
+                break
+            }
+            let gap_ok = true
+            let k = run_end.to_u64()
+            let nx_first = nx.first.to_u64()
+            while k < nx_first {
+                if k >= n {
+                    gap_ok = false
+                    break
+                }
+                let kd = instances[k].kind
+                if !(kd > 3.5f32 && kd < 5.5f32) {
+                    gap_ok = false
+                    break
+                }
+                k += 1u64
+            }
+            if !gap_ok {
+                break
+            }
+            run_end = nx.first + nx.count
+            let nx0 = nx.x.to_i64()
+            let ny0 = nx.y.to_i64()
+            let nx1 = nx0 + nx.w.to_i64()
+            let ny1 = ny0 + nx.h.to_i64()
+            if nx0 < bx0 { bx0 = nx0 }
+            if ny0 < by0 { by0 = ny0 }
+            if nx1 > bx1 { bx1 = nx1 }
+            if ny1 > by1 { by1 = ny1 }
+            next += 1u64
+        }
+    }
+    (next, run_first, run_end - run_first, bx0, by0, bx1, by1)
+}
+
 /// Renders `frame` onto the surface's offscreen RGBA8 target (including image batches, mip-level
-/// halving pre-passes, and FX6a effect/blur/shade/blend plans) and waits for GPU completion.
+/// halving pre-passes, and FX6a effect/blur/shade/blend plans).
 pub fn Surface.render_frame(
     mut s: Surface,
     mut c: Core,
     frame: zrowui_gpu_core.FrameData,
     clear: zrowui_gpu_core.Color,
 ) -> zrowui_gpu_core.FrameTimes needs { VkDlBridgeC, zrowui_ffi_shims.ThreadShimC } fails { zrowui_gpu_core.GpuError } {
+    render_frame_impl(mut s, mut c, frame, clear, false)?
+}
+
+/// Fused single-submit render + swapchain copy + present for bound windowed surfaces.
+/// Eliminates the second `vkQueueSubmit`, command pool reset, and single-slot `s.aux` stall
+/// while keeping `s.target_image` populated for `Capture` readbacks.
+pub fn Surface.render_frame_present(
+    mut s: Surface,
+    mut c: Core,
+    frame: zrowui_gpu_core.FrameData,
+    clear: zrowui_gpu_core.Color,
+) -> zrowui_gpu_core.FrameTimes needs { VkDlBridgeC, zrowui_ffi_shims.ThreadShimC } fails { zrowui_gpu_core.GpuError } {
+    render_frame_impl(mut s, mut c, frame, clear, true)?
+}
+
+fn render_frame_impl(
+    mut s: Surface,
+    mut c: Core,
+    frame: zrowui_gpu_core.FrameData,
+    clear: zrowui_gpu_core.Color,
+    present: bool,
+) -> zrowui_gpu_core.FrameTimes needs { VkDlBridgeC, zrowui_ffi_shims.ThreadShimC } fails { zrowui_gpu_core.GpuError } {
     if frame.wide {
         fail .Invalid
     }
     if !s.usable(c) {
         fail .FrameFailed
+    }
+    if present && !s.has_swap {
+        fail .Invalid
     }
     if frame.instances.len() > c.instance_cap.to_u64() {
         fail .Invalid
@@ -995,6 +1117,14 @@ pub fn Surface.render_frame(
     if s.holding || s.held_count != 0u32 || c.queued.len() != 0u64 {
         fail .Busy
     }
+    if present {
+        s.swap.ensure(c.inst.handle, c.phys, c.dev, c.passes.clear, c.inst.android, s.w, s.h)?
+        if s.swap.retired.len() > 0u64 {
+            let _ = VkDlBridgeC.dev_wait_idle(c.dev)
+            for item in s.swap.retired { Swapchain.destroy_dead_now(c.dev, item) }
+            s.swap.retired.clear()
+        }
+    }
     let slot_i = s.next
     let slot_idx = slot_i.to_u64()
     if s.slots[slot_idx].held {
@@ -1021,11 +1151,13 @@ pub fn Surface.render_frame(
     }
 
     // Resolve cached picture textures, stage level-0 uploads, and allocate descriptor set 1 per image.
-    let pic_sets: Vec<u64> = Vec.with_capacity(frame.images.len())
-    for _i in 0u64..frame.images.len() {
-        pic_sets.push(0u64)
+    let pic_sets: Vec<u64> = if needs_pics || has_fx {
+        let v: Vec<u64> = Vec.with_capacity(frame.images.len())
+        for _i in 0u64..frame.images.len() { v.push(0u64) }
+        v
+    } else {
+        Vec.new()
     }
-    let held_pic_slots: Vec<u64> = []
     let deferred_pics = false
     if needs_pics {
         c.pics_resolve_frame_vk(frame.batches.view_of(), frame.images.view_of(), frame.shades.view_of())
@@ -1051,10 +1183,13 @@ pub fn Surface.render_frame(
                     .Ok(pset) => {
                         if i < pic_sets.len() { pic_sets[i] = pset }
                         c.pics_take_vk(pslot)
-                        held_pic_slots.push(pslot)
+                        s.slots[slot_idx].held_pic_slots.push(pslot)
                     },
                     .Err(e) => {
-                        for hs in held_pic_slots { c.pics_release_vk(hs) }
+                        for hi in 0u64..s.slots[slot_idx].held_pic_slots.len() {
+                            c.pics_release_vk(s.slots[slot_idx].held_pic_slots[hi])
+                        }
+                        s.slots[slot_idx].held_pic_slots.clear()
                         c.pics_rollback_vk(true)
                         let _ = VkDlBridgeC.end_cmd_buf(c.dev, cb)
                         if use_opt is .Some(u) { c.release_atlases(u) }
@@ -1066,8 +1201,9 @@ pub fn Surface.render_frame(
         if c.pics.cache.jobs.len() > 0u64 {
             let jobs_copy = c.pics.cache.jobs.slice(0u64, c.pics.cache.jobs.len())
             let halve_r: Result<(), zrowui_gpu_core.GpuError> = try {
+                let halve_pipe = c.ensure_halve_pipeline()?
                 record_halve_jobs(
-                    c.dev, c.layouts, c.set.halve, mut s.slots[slot_idx].compute, cb,
+                    c.dev, c.layouts, halve_pipe, mut s.slots[slot_idx].compute, cb,
                     jobs_copy.view_of(), c.pics.images.view_of(),
                 )?
                 .Ok(())
@@ -1075,7 +1211,10 @@ pub fn Surface.render_frame(
             match halve_r {
                 .Ok(()) => {},
                 .Err(e) => {
-                    for hs in held_pic_slots { c.pics_release_vk(hs) }
+                    for hi in 0u64..s.slots[slot_idx].held_pic_slots.len() {
+                        c.pics_release_vk(s.slots[slot_idx].held_pic_slots[hi])
+                    }
+                    s.slots[slot_idx].held_pic_slots.clear()
                     c.pics_rollback_vk(true)
                     let _ = VkDlBridgeC.end_cmd_buf(c.dev, cb)
                     if use_opt is .Some(u) { c.release_atlases(u) }
@@ -1096,7 +1235,10 @@ pub fn Surface.render_frame(
         // Submit only uploads + halve jobs so retry advances within the frame upload budget.
         let end_def = VkDlBridgeC.end_cmd_buf(c.dev, cb)
         if end_def != 0i32 {
-            for hs in held_pic_slots { c.pics_release_vk(hs) }
+            for hi in 0u64..s.slots[slot_idx].held_pic_slots.len() {
+                c.pics_release_vk(s.slots[slot_idx].held_pic_slots[hi])
+            }
+            s.slots[slot_idx].held_pic_slots.clear()
             if use_opt is .Some(u) { c.release_atlases(u) }
             fail .FrameFailed
         }
@@ -1113,7 +1255,10 @@ pub fn Surface.render_frame(
         }
         let dser_opt = c.submit_frame(dsub, s.id, slot_i, false) catch {
             e => {
-                for hs in held_pic_slots { c.pics_release_vk(hs) }
+                for hi in 0u64..s.slots[slot_idx].held_pic_slots.len() {
+                    c.pics_release_vk(s.slots[slot_idx].held_pic_slots[hi])
+                }
+                s.slots[slot_idx].held_pic_slots.clear()
                 if use_opt is .Some(u) { c.release_atlases(u) }
                 fail e
             },
@@ -1124,7 +1269,10 @@ pub fn Surface.render_frame(
             if dser > s.last_serial { s.last_serial = dser }
             wait_serial_vk(mut s, mut c, dser, false) catch { _ => {} }
         }
-        for hs in held_pic_slots { c.pics_release_vk(hs) }
+        for hi in 0u64..s.slots[slot_idx].held_pic_slots.len() {
+            c.pics_release_vk(s.slots[slot_idx].held_pic_slots[hi])
+        }
+        s.slots[slot_idx].held_pic_slots.clear()
         if use_opt is .Some(u) { c.release_atlases(u) }
         fail .Busy
     }
@@ -1132,8 +1280,9 @@ pub fn Surface.render_frame(
     VkDlBridgeC.cmd_reset_queries(c.dev, cb, queries, 0u32, 2u32)
     VkDlBridgeC.cmd_write_timestamp(c.dev, cb, zrowui_vulkan_gen.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries, 0u32)
     if has_fx {
-        let fx_target = FxTarget { framebuffer: s.target_fb, pass: c.passes.clear, copy_pipe: c.set.fx6a_copy }
         let fx_r: Result<(), zrowui_gpu_core.GpuError> = try {
+            c.ensure_fx6a_pipelines()?
+            let fx_target = FxTarget { framebuffer: s.target_fb, pass: c.passes.clear, copy_pipe: c.set.fx6a_copy }
             c.record_fx6a_vk(
                 s.fx_win_id, slot_i, cb, set0, mut s.slots[slot_idx].fx_sets, mut s.slots[slot_idx].compute,
                 mut pic_sets.items.slice_mut(0u64, pic_sets.len()),
@@ -1147,7 +1296,10 @@ pub fn Surface.render_frame(
                 c.fx_ctx.sent(s.fx_win_id, slot_i)
             },
             .Err(e) => {
-                for hs in held_pic_slots { c.pics_release_vk(hs) }
+                for hi in 0u64..s.slots[slot_idx].held_pic_slots.len() {
+                    c.pics_release_vk(s.slots[slot_idx].held_pic_slots[hi])
+                }
+                s.slots[slot_idx].held_pic_slots.clear()
                 c.pics_rollback_vk(true)
                 let _ = VkDlBridgeC.end_cmd_buf(c.dev, cb)
                 if use_opt is .Some(u) { c.release_atlases(u) }
@@ -1166,9 +1318,29 @@ pub fn Surface.render_frame(
             let bound: u64 = 0u64
             let bound_image: u32 = 0u32
             let draw_failed = false
-            for b in frame.batches {
-                if b.count == 0u32 { continue }
-                let .Some(sc) = scissor_of(b, tw, th) else { continue }
+            let insts_v = frame.instances.view_of()
+            let batches_v = frame.batches.view_of()
+            let unified_pipe: u64 = match frame_spec_class_vk(batches_v) {
+                .Some(fc) => c.resolve_draw_pipeline(fc) ?? 0u64,
+                .None => c.ensure_general_pipeline() catch { _ => 0u64 },
+            }
+            let unified_spec = unified_pipe != 0u64
+            let bi: u64 = 0u64
+            let nb = batches_v.len()
+            while bi < nb {
+                let b = batches_v[bi]
+                if b.count == 0u32 {
+                    bi += 1u64
+                    continue
+                }
+                let (next_bi, run_first, run_count, bx0, by0, bx1, by1) =
+                    coalesce_proj_run_vk(insts_v, batches_v, bi, nb, unified_spec)
+                bi = next_bi
+                let x0 = std.num.max(bx0, 0i64)
+                let y0 = std.num.max(by0, 0i64)
+                let x1 = std.num.min(bx1, tw.to_i64())
+                let y1 = std.num.min(by1, th.to_i64())
+                if x1 <= x0 || y1 <= y0 { continue }
                 if b.image != bound_image {
                     let target_set = if b.image == 0u32 {
                         c.empty_set
@@ -1182,7 +1354,11 @@ pub fn Surface.render_frame(
                     VkDlBridgeC.cmd_bind_desc_sets(c.dev, cb, zrowui_vulkan_gen.VK_PIPELINE_BIND_POINT_GRAPHICS.raw, c.layouts.layout, 1u32, one_set[0u64..1u64], 1u32)
                     bound_image = b.image
                 }
-                let (want_opt, _q) = c.variants.lookup_or_queue(b.pclass, c.set.general, c.set.replace)
+                let want_opt: Option<u64> = if (b.pclass & zrowui_vulkan_gen.CLASS_REPLACE) != 0u32 || !unified_spec {
+                    c.resolve_draw_pipeline(b.pclass)
+                } else {
+                    .Some(unified_pipe)
+                }
                 let .Some(want) = want_opt else {
                     draw_failed = true
                     break
@@ -1191,12 +1367,15 @@ pub fn Surface.render_frame(
                     VkDlBridgeC.cmd_bind_pipeline(c.dev, cb, zrowui_vulkan_gen.VK_PIPELINE_BIND_POINT_GRAPHICS.raw, want)
                     bound = want
                 }
-                VkDlBridgeC.cmd_set_scissor(c.dev, cb, sc.x, sc.y, sc.w, sc.h)
-                VkDlBridgeC.cmd_draw(c.dev, cb, 4u32, b.count, 0u32, b.first)
+                VkDlBridgeC.cmd_set_scissor(c.dev, cb, x0.to_i32(), y0.to_i32(), (x1 - x0).to_u32(), (y1 - y0).to_u32())
+                VkDlBridgeC.cmd_draw(c.dev, cb, 4u32, run_count, 0u32, run_first)
             }
             if draw_failed {
                 VkDlBridgeC.cmd_end_render_pass(c.dev, cb)
-                for hs in held_pic_slots { c.pics_release_vk(hs) }
+                for hi in 0u64..s.slots[slot_idx].held_pic_slots.len() {
+                    c.pics_release_vk(s.slots[slot_idx].held_pic_slots[hi])
+                }
+                s.slots[slot_idx].held_pic_slots.clear()
                 c.pics_rollback_vk(true)
                 let _ = VkDlBridgeC.end_cmd_buf(c.dev, cb)
                 if use_opt is .Some(u) { c.release_atlases(u) }
@@ -1208,11 +1387,51 @@ pub fn Surface.render_frame(
             c.fx_plain_frame(s.fx_win_id)
         }
     }
+
+    let wait_sem: u64 = 0u64
+    let signal_sem: u64 = 0u64
+    let got_opt: Option<Acquired> = .None
+    if present {
+        let got_r: Result<Acquired, zrowui_gpu_core.GpuError> = try {
+            .Ok(take_image_synced(mut s, mut c)?)
+        } catch { e => .Err(e) }
+        match got_r {
+            .Ok(got) => {
+                let shown = s.swap.images[got.index.to_u64()]
+                let convert = if s.swap.format.format == TARGET_FORMAT { 0i32 } else { 1i32 }
+                record_present_copy(c.dev, cb, s.target_image.image, shown.image, tw, th, convert)
+                wait_sem = s.swap.acquire[got.sem_slot.to_u64()].sem
+                signal_sem = shown.done
+                got_opt = .Some(got)
+            },
+            .Err(e) => {
+                if is_fx_sub {
+                    let _ = c.fx_ctx.completed(s.fx_win_id, slot_i)
+                    s.slots[slot_idx].fx_frame = false
+                }
+                for hi in 0u64..s.slots[slot_idx].held_pic_slots.len() {
+                    c.pics_release_vk(s.slots[slot_idx].held_pic_slots[hi])
+                }
+                s.slots[slot_idx].held_pic_slots.clear()
+                c.pics_rollback_vk(true)
+                let _ = VkDlBridgeC.end_cmd_buf(c.dev, cb)
+                if use_opt is .Some(u) { c.release_atlases(u) }
+                fail e
+            },
+        }
+    }
+
     VkDlBridgeC.cmd_write_timestamp(c.dev, cb, zrowui_vulkan_gen.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 1u32)
     let end_rc = VkDlBridgeC.end_cmd_buf(c.dev, cb)
     if end_rc != 0i32 {
-        if is_fx_sub { let _ = c.fx_ctx.completed(s.fx_win_id, slot_i) }
-        for hs in held_pic_slots { c.pics_release_vk(hs) }
+        if is_fx_sub {
+            let _ = c.fx_ctx.completed(s.fx_win_id, slot_i)
+            s.slots[slot_idx].fx_frame = false
+        }
+        for hi in 0u64..s.slots[slot_idx].held_pic_slots.len() {
+            c.pics_release_vk(s.slots[slot_idx].held_pic_slots[hi])
+        }
+        s.slots[slot_idx].held_pic_slots.clear()
         c.pics_rollback_vk(true)
         if use_opt is .Some(u) { c.release_atlases(u) }
         fail .FrameFailed
@@ -1227,27 +1446,38 @@ pub fn Surface.render_frame(
         slot_index: slot_i,
         has_report: true,
         surface_id: s.id,
-        wait_sem: 0u64,
-        signal_sem: 0u64,
+        wait_sem: wait_sem,
+        signal_sem: signal_sem,
         is_fx_frame: is_fx_sub,
     }
     let serial_opt = c.submit_frame(sub, s.id, slot_i, false) catch {
         e => {
-            if is_fx_sub { let _ = c.fx_ctx.completed(s.fx_win_id, slot_i) }
-            for hs in held_pic_slots { c.pics_release_vk(hs) }
+            if is_fx_sub {
+                let _ = c.fx_ctx.completed(s.fx_win_id, slot_i)
+                s.slots[slot_idx].fx_frame = false
+            }
+            for hi in 0u64..s.slots[slot_idx].held_pic_slots.len() {
+                c.pics_release_vk(s.slots[slot_idx].held_pic_slots[hi])
+            }
+            s.slots[slot_idx].held_pic_slots.clear()
             if use_opt is .Some(u) { c.release_atlases(u) }
             fail e
         },
     }
     let .Some(serial) = serial_opt else {
-        if is_fx_sub { let _ = c.fx_ctx.completed(s.fx_win_id, slot_i) }
-        for hs in held_pic_slots { c.pics_release_vk(hs) }
+        if is_fx_sub {
+            let _ = c.fx_ctx.completed(s.fx_win_id, slot_i)
+            s.slots[slot_idx].fx_frame = false
+        }
+        for hi in 0u64..s.slots[slot_idx].held_pic_slots.len() {
+            c.pics_release_vk(s.slots[slot_idx].held_pic_slots[hi])
+        }
+        s.slots[slot_idx].held_pic_slots.clear()
         if use_opt is .Some(u) { c.release_atlases(u) }
         fail .Busy
     }
     s.slots[slot_idx].serial = serial
     s.slots[slot_idx].fx_frame = is_fx_sub
-    s.slots[slot_idx].held_pic_slots = held_pic_slots
     if use_opt is .Some(u) {
         s.slots[slot_idx].has_use = true
         s.slots[slot_idx].use = u
@@ -1256,6 +1486,17 @@ pub fn Surface.render_frame(
     }
     s.sent_serial = serial
     if serial > s.last_serial { s.last_serial = serial }
+    if got_opt is .Some(got) {
+        s.swap.submitted(got, serial)
+        let shown = s.swap.images[got.index.to_u64()]
+        match present_outcome_of(VkDlBridgeC.queue_present(c.dev, shown.done, s.swap.handle, got.index)) {
+            .Presented | .Suboptimal => {},
+            .OutOfDate => { s.swap.stale = true; fail .Busy },
+            .SurfaceLost => { s.swap.lost = true; fail .FrameFailed },
+            .DeviceLost => { c.lost = true; fail .FrameFailed },
+            .Failed => fail .FrameFailed,
+        }
+    }
     // Resources attached to `slot_idx` are released in `finish_slot_vk` when this slot's fence completes.
     let encode_ns = sub_sat_u64(zrowui_ffi_shims.ThreadShimC.monotonic_ns(), t0)
     zrowui_gpu_core.FrameTimes { encode_ns: encode_ns, gpu_ns: s.reports.last_gpu_ns }
