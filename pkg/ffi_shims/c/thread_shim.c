@@ -765,3 +765,21 @@ int32_t zrowui_shim_cond_broadcast(uint64_t cond_handle) {
 
 #endif
 #endif
+
+#ifndef __wasm__
+#include <stdio.h>
+#endif
+#if defined(__APPLE__)
+#include <os/log.h>
+#endif
+
+void zrowui_shim_log(const uint8_t *text, size_t len) {
+#ifndef __wasm__
+    fprintf(stderr, "zrowui: %.*s\n", (int)len, (const char *)text);
+#else
+    (void)text; (void)len;
+#endif
+#if defined(__APPLE__)
+    os_log_error(OS_LOG_DEFAULT, "zrowui: %{public}.*s", (int)len, (const char *)text);
+#endif
+}

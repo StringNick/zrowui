@@ -135,6 +135,9 @@ int32_t zr_vk_make_graphics_pipeline(uint64_t dev, uint64_t cache, uint64_t layo
                                      uint64_t vert_mod, uint64_t frag_mod,
                                      int32_t use_spec, const uint32_t *spec_7, size_t spec_len,
                                      uint32_t blend_mode, uint32_t flags, uint64_t *out_pipe);
+uint64_t zr_vk_compile_job(uint64_t dev, uint64_t cache, uint64_t layout, uint64_t rp, uint64_t vert_mod, uint64_t frag_mod, uint32_t blend_mode);
+uint64_t zr_vk_compile_entry(void);
+int32_t zr_vk_compile_take(uint64_t job, uint64_t *out_pipe);
 int32_t zr_vk_make_compute_pipeline(uint64_t dev, uint64_t cache, uint64_t layout, uint64_t shader_mod,
                                     uint32_t flags, uint64_t *out_pipe);
 void zr_vk_destroy_pipeline(uint64_t dev, uint64_t pipe);

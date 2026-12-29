@@ -13,7 +13,7 @@ All native unit tests across `pkg/platform_wasm`, `pkg/gpu_webgl2`, `pkg/platfor
 | **iOS arm64 (simulator)** | `pkg/platform_ios`, `pkg/gpu_metal` | Blood `0.0.25` has no target for the simulator | `xcrun --sdk iphonesimulator clang -arch arm64 -fobjc-arc -c`: all shims -> **0 errors** (11 deprecation warnings in `window_ios.m`) | **Shims Verified** |
 | **Android arm64 (API 28)** | `pkg/platform_android`, `pkg/gpu_vulkan` | `blood build pkg/root_abi --target aarch64-linux-android --emit cdylib` compiles. The link needs `pkg/text_engine/lib/android-arm64/libzrowui_harfbuzz.a`, which `zrowui run android` and `zrowui pack android` add | NDK 28 `aarch64-linux-android28-clang`: `android_bridge.c`, `vk_dl_bridge.c`, `vk_spv_embed.c` -> **0 errors, 0 warnings**; `javac -cp android-35/android.jar`: all 4 Java files -> **0 errors, 0 warnings** | **Shims & Java Verified** |
 | **WASM32** | `app/web_demo` with `pkg/platform_wasm`, `pkg/gpu_webgl2` | `blood build app/web_demo --target wasm32-unknown-unknown --emit cdylib --opt z` -> **OK** | Pure Blood (no C shims) | **Runs in the browser**: the demos of https://ui.zrow.dev are this file |
-| **Linux x86_64 / arm64 (Wayland + Vulkan)** | `pkg/zrowui_ui` (`c/host_linux.c`), `pkg/platform_linux`, `pkg/gpu_vulkan` | `blood build` and `blood test` in Debian 13 arm64 | Clang 19 on Debian, HarfBuzz from its source in `pkg/text_engine/c/harfbuzz` | **Window run on arm64** under sway and Weston with Vulkan in software: typing in two layouts, input method, key repeat, clipboard, touchpad, move, resize, maximize, close, pictures, glass, a moving built-in shader. The tests of `text_engine`, `render`, `gpu_vulkan`, `engine` and `zrowui_ui` pass there. x86_64 and real graphics cards were not run |
+| **Linux x86_64 / arm64 (Wayland + Vulkan)** | `pkg/zrowui_ui` (`c/host_linux.c`), `pkg/platform_linux`, `pkg/gpu_vulkan` | `blood build` and `blood test` in Debian 13 arm64 and on Pop!_OS 26.04 x86_64 | Clang 19 on Debian, HarfBuzz from its source in `pkg/text_engine/c/harfbuzz` | **Window run on arm64** under sway and Weston with Vulkan in software: typing in two layouts, input method, key repeat, clipboard, touchpad, move, resize, maximize, close, pictures, glass, a moving built-in shader. The tests of `text_engine`, `render`, `gpu_vulkan`, `engine` and `zrowui_ui` pass there. **Window run on x86_64** with an NVIDIA card, see [below](#a-window-on-x86_64-with-an-nvidia-card) |
 
 ## Reproducible Verification Commands
 
@@ -85,6 +85,26 @@ tools/linux/run.sh blood test pkg/platform_linux pkg/gpu_vulkan pkg/text_engine
 # A window by hand: under a compositor of wlroots `hand` moves the mouse, types and drags.
 blood build app/window_probe --dev -o /tmp/probe && /tmp/probe
 ```
+
+### A window on x86_64 with an NVIDIA card
+
+Run in December 2026 on Pop!_OS 26.04 with a GeForce RTX 3070 Ti and driver 595.104.02:
+
+- **sway 1.11**, without a screen, drawing with Vulkan and with GLES: typing in two layouts, input method, key repeat, clipboard, wheel and
+  touchpad, resize, fullscreen, close. The scale changed between 1, 1.25, 1.5 and 2 while the window was open, and a second output was added
+  and removed. During 30 seconds of resizing the memory grew by 6 MB and the number of open files stayed the same.
+- **Weston 14.0.2**, inside sway: the title bar that the app draws itself, with move, resize, maximize, restore, minimize and close.
+- **COSMIC**: windows open, rest without using the processor and close. Input and frame rate were not checked there.
+- Glass over a moving built-in shader, on the card and with Vulkan in software (llvmpipe, Mesa 26.2.3).
+- The tests of `gpu_vulkan`, `ffi_shims`, `platform_linux`, `render` and `zrowui_ui` pass on the card and on llvmpipe.
+
+Not run: AMD and Intel cards, GNOME, KDE, an X11 session, a window on a real screen with fractional scale, arm64 with a real card.
+
+The first start on a computer compiles the shaders. No window is shown until the first picture is ready: 1.04 s on this card for a small app
+(release build, median of 5) and 2.19 s on llvmpipe. Later starts take 0.2 to 0.3 s. A new driver, or a zrowui with changed shaders, brings the
+long start back once.
+
+A program needs the glibc of the system it was built on, or a newer one. Build a release on the oldest distribution you support.
 
 ### The window on Windows
 

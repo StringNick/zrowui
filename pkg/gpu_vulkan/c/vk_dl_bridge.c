@@ -1800,6 +1800,33 @@ int32_t zr_vk_make_graphics_pipeline(uint64_t dev, uint64_t cache, uint64_t layo
     return r;
 }
 
+typedef struct { uint64_t dev, cache, layout, rp, vert, frag, pipe; uint32_t blend; int32_t result; } zr_vk_compile;
+
+uint64_t zr_vk_compile_job(uint64_t dev, uint64_t cache, uint64_t layout, uint64_t rp, uint64_t vert_mod, uint64_t frag_mod, uint32_t blend_mode) {
+    zr_vk_compile *j = malloc(sizeof *j);
+    if (!j) return 0;
+    *j = (zr_vk_compile){ dev, cache, layout, rp, vert_mod, frag_mod, 0, blend_mode, -1 };
+    return (uint64_t)(uintptr_t)j;
+}
+
+static uint64_t compile_run(uint64_t job) {
+    zr_vk_compile *j = (zr_vk_compile *)(uintptr_t)job;
+    j->result = zr_vk_make_graphics_pipeline(j->dev, j->cache, j->layout, j->rp, j->vert, j->frag, 0, NULL, 0, j->blend, 0, &j->pipe);
+    return 0;
+}
+
+uint64_t zr_vk_compile_entry(void) { return (uint64_t)(uintptr_t)compile_run; }
+
+// The thread has ended. A pipeline that it made is the caller's, also when the caller has no use for it any more.
+int32_t zr_vk_compile_take(uint64_t job, uint64_t *out_pipe) {
+    zr_vk_compile *j = (zr_vk_compile *)(uintptr_t)job;
+    if (!j || !out_pipe) return -1;
+    int32_t r = j->result;
+    *out_pipe = r == 0 ? j->pipe : 0;
+    free(j);
+    return r;
+}
+
 int32_t zr_vk_make_compute_pipeline(uint64_t dev, uint64_t cache, uint64_t layout, uint64_t shader_mod,
                                     uint32_t flags, uint64_t *out_pipe) {
     ZrVkDeviceObj *d = (ZrVkDeviceObj *)(uintptr_t)dev;

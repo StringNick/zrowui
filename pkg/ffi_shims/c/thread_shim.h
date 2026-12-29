@@ -1,6 +1,7 @@
 #ifndef ZROWUI_FFI_SHIMS_THREAD_SHIM_H
 #define ZROWUI_FFI_SHIMS_THREAD_SHIM_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -20,6 +21,7 @@ int32_t zrowui_shim_thread_detach(uint64_t handle);
 int32_t zrowui_shim_thread_is_main(void);
 uint64_t zrowui_shim_thread_self_id(void);
 uint64_t zrowui_shim_monotonic_ns(void);
+void zrowui_shim_log(const uint8_t *text, size_t len);
 
 uint64_t zrowui_shim_unfair_lock_create(void);
 void zrowui_shim_unfair_lock_destroy(uint64_t handle);
