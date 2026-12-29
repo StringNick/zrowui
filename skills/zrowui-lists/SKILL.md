@@ -53,9 +53,11 @@ What belongs in a signature:
 | data of a list | a version that `update` raises, or the fields shown | its length only |
 | "5m ago" | the number of minutes, for each row | the clock: that builds it in every frame |
 | a clock that runs | whole seconds | milliseconds |
-| the rows of a virtual list | `axis.range(offset, viewport)`: first, end, spacers | the scroll offset: the engine moves the list |
+| a kept parent of `virtual_list_kept` | `rows.last_range`: `first`, `end`, `top_spacer`, `bottom_spacer` | `axis.range(offset, viewport)` or the scroll offset |
 | a spinner, a caret, a glide | nothing: the engine animates it | the time |
 | colors, type size, window size | the theme and the size, if the view reads them | |
+
+`virtual_list_kept` reuses the mounted rows while they cover the viewport. `axis.range()` can change before the list needs new rows. Leave `last_range` to the list. If `virtual_sync` requests another pass, let the list build again even inside a kept parent.
 
 `update` that is told what it already knows must not raise the version.
 
