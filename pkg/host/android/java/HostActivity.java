@@ -2,11 +2,13 @@ package dev.zrowui.host;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsetsController;
@@ -15,6 +17,7 @@ import android.window.BackEvent;
 import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
+import java.util.Objects;
 
 /** The one window. It is not made again when the device is turned or the theme changes: the app hears of it and draws. */
 public class HostActivity extends Activity {
@@ -50,7 +53,7 @@ public class HostActivity extends Activity {
         wantBack(Host.back);
         view.setKeepScreenOn(HostAsks.awake);
         view.requestFocus();
-        if (state == null) take(getIntent());
+        if (state == null && !takenBefore(getIntent())) take(getIntent());
     }
 
     /** The app draws under the bars of the system; {@code light} says that their words have to be dark. */
@@ -110,6 +113,23 @@ public class HostActivity extends Activity {
 
     // ---- Coming and going ----
 
+    /**
+     * Android keeps the intent that a task began with. It makes the window with that one again when the process has gone without a saved state, as for an
+     * update of the app, and what is new comes to onNewIntent. The list of recent apps does the same with a window that was closed.
+     */
+    private boolean takenBefore(Intent i) {
+        if ((i.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return true;
+        if (i.getAction() == null || Intent.ACTION_MAIN.equals(i.getAction())) return false;
+        // The numbers of tasks begin again when the phone does. A link may hold a secret, so only its hash is written down.
+        String now = Settings.Global.getInt(getContentResolver(), Settings.Global.BOOT_COUNT, 0) + "/" + getTaskId() + "/"
+                + Objects.hash(i.getAction(), i.getDataString(), i.getStringExtra("id"), i.getStringExtra("act"), i.getStringExtra("place"), i.getStringExtra("event"));
+        if (now.equals(taken().getString("first", null))) return true;
+        taken().edit().putString("first", now).apply();
+        return false;
+    }
+
+    private SharedPreferences taken() { return getSharedPreferences("zrowui.taken", MODE_PRIVATE); }
+
     private void take(Intent i) {
         Uri link = Intent.ACTION_VIEW.equals(i.getAction()) ? i.getData() : null;
         if (link != null) Host.event("Link", "url", link.toString());
@@ -119,7 +139,12 @@ public class HostActivity extends Activity {
     @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); setIntent(i); take(i); }
     @Override protected void onStart() { super.onStart(); HostMotion.back(); if (away) { HostPlace.back(); HostBluetooth.back(); Host.life(Host.FOREGROUND); } away = false; }
     @Override protected void onResume() { super.onResume(); view.putScreen(); Host.life(Host.ACTIVE); HostPermission.look(); }
-    @Override protected void onPause() { if (Host.window == this) Host.life(Host.INACTIVE); super.onPause(); }
+    @Override protected void onPause() {
+        if (Host.window == this) Host.life(Host.INACTIVE);
+        // It is closed for good: the same link may begin the same task anew.
+        if (isFinishing()) taken().edit().remove("first").apply();
+        super.onPause();
+    }
     @Override protected void onStop() {
         // A window that another one took the place of goes after the new one has come.
         if (Host.window == this) { away = true; HostSound.left(); HostPlace.left(); HostMotion.left(); HostBluetooth.left(); HostNfc.left(); Host.life(Host.BACKGROUND); }
