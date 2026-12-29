@@ -47,6 +47,10 @@ static const uint8_t zr_vk_asset_effect_vert_start[] __attribute__((aligned(4)))
 #embed "shaders/effect.vert.spv"
 };
 #define zr_vk_asset_effect_vert_end (zr_vk_asset_effect_vert_start + sizeof(zr_vk_asset_effect_vert_start))
+static const uint8_t zr_vk_asset_render_plain_frag_start[] __attribute__((aligned(4))) = {
+#embed "shaders/render_plain.frag.spv"
+};
+#define zr_vk_asset_render_plain_frag_end (zr_vk_asset_render_plain_frag_start + sizeof(zr_vk_asset_render_plain_frag_start))
 static const uint8_t zr_vk_asset_effect_probe_frag_start[] __attribute__((aligned(4))) = {
 #embed "shaders/effect_probe.frag.spv"
 };
@@ -72,6 +76,8 @@ extern const uint8_t zr_vk_asset_render_replace_frag_start[];
 extern const uint8_t zr_vk_asset_render_replace_frag_end[];
 extern const uint8_t zr_vk_asset_effect_vert_start[];
 extern const uint8_t zr_vk_asset_effect_vert_end[];
+extern const uint8_t zr_vk_asset_render_plain_frag_start[];
+extern const uint8_t zr_vk_asset_render_plain_frag_end[];
 extern const uint8_t zr_vk_asset_effect_probe_frag_start[];
 extern const uint8_t zr_vk_asset_effect_probe_frag_end[];
 #endif
@@ -94,6 +100,7 @@ static const zr_vk_spv_entry k_spv_entries[] = {
     { "fx6a_copy.frag.spv", 18u, zr_vk_asset_fx6a_copy_frag_start, zr_vk_asset_fx6a_copy_frag_end },
     { "render_replace.frag.spv", 23u, zr_vk_asset_render_replace_frag_start, zr_vk_asset_render_replace_frag_end },
     { "effect.vert.spv", 15u, zr_vk_asset_effect_vert_start, zr_vk_asset_effect_vert_end },
+    { "render_plain.frag.spv", 21u, zr_vk_asset_render_plain_frag_start, zr_vk_asset_render_plain_frag_end },
     { "effect_probe.frag.spv", 21u, zr_vk_asset_effect_probe_frag_start, zr_vk_asset_effect_probe_frag_end },
 };
 
@@ -282,6 +289,12 @@ __asm__(
     ".incbin \"shaders/effect.vert.spv\"\n"
     "_zr_vk_asset_effect_vert_end:\n"
     ".p2align 2\n"
+    ".globl _zr_vk_asset_render_plain_frag_start\n"
+    ".globl _zr_vk_asset_render_plain_frag_end\n"
+    "_zr_vk_asset_render_plain_frag_start:\n"
+    ".incbin \"shaders/render_plain.frag.spv\"\n"
+    "_zr_vk_asset_render_plain_frag_end:\n"
+    ".p2align 2\n"
     ".globl _zr_vk_asset_effect_probe_frag_start\n"
     ".globl _zr_vk_asset_effect_probe_frag_end\n"
     "_zr_vk_asset_effect_probe_frag_start:\n"
@@ -349,6 +362,12 @@ __asm__(
     "zr_vk_asset_effect_vert_start:\n"
     ".incbin \"shaders/effect.vert.spv\"\n"
     "zr_vk_asset_effect_vert_end:\n"
+    ".p2align 2\n"
+    ".globl zr_vk_asset_render_plain_frag_start\n"
+    ".globl zr_vk_asset_render_plain_frag_end\n"
+    "zr_vk_asset_render_plain_frag_start:\n"
+    ".incbin \"shaders/render_plain.frag.spv\"\n"
+    "zr_vk_asset_render_plain_frag_end:\n"
     ".p2align 2\n"
     ".globl zr_vk_asset_effect_probe_frag_start\n"
     ".globl zr_vk_asset_effect_probe_frag_end\n"
@@ -454,6 +473,12 @@ __asm__(
     "zr_vk_asset_effect_vert_start:\n"
     ".incbin \"shaders/effect.vert.spv\"\n"
     "zr_vk_asset_effect_vert_end:\n"
+    ".p2align 2\n"
+    ".globl zr_vk_asset_render_plain_frag_start\n"
+    ".globl zr_vk_asset_render_plain_frag_end\n"
+    "zr_vk_asset_render_plain_frag_start:\n"
+    ".incbin \"shaders/render_plain.frag.spv\"\n"
+    "zr_vk_asset_render_plain_frag_end:\n"
     ".p2align 2\n"
     ".globl zr_vk_asset_effect_probe_frag_start\n"
     ".globl zr_vk_asset_effect_probe_frag_end\n"

@@ -28,6 +28,7 @@ pub struct Build {
 @derive(Copy, Eq, Show, Default)
 pub struct PipelineSet {
     pub general: Build
+    pub plain: Build
     pub replace: Build
     pub halve: Build
     pub fx6a_down: Build
@@ -56,21 +57,32 @@ pub struct FrameNeed {
     /// The features they use together.
     pub features: u32
     pub replace: bool
+    /// Every drawn instance fits the small 2D UI shader (`render_plain.frag`):
+    /// solid/rounded fills, uniform borders, glyphs, and non-projected circular clips only.
+    pub plain: bool
 }
 
+const PLAIN_FORBIDDEN: u32 = zrowui_vulkan_gen.CLASS_CONT
+    | zrowui_vulkan_gen.CLASS_FILL_EXT
+    | zrowui_vulkan_gen.CLASS_SHADOW
+    | zrowui_vulkan_gen.CLASS_IMAGE
+
 /// One pipeline for the whole frame: to change it between two batches costs more than what it could leave out.
-pub fn frame_need_vk(batches: [zrowui_gpu_core.Batch]) -> FrameNeed {
-    let need = FrameNeed { draws: false, classed: true, exact: 0u32, features: 0u32, replace: false }
+pub fn frame_need_of(batches: [zrowui_gpu_core.Batch]) -> FrameNeed {
+    let need = FrameNeed { draws: false, classed: true, exact: 0u32, features: 0u32, replace: false, plain: false }
     let all_opaque = true
+    let all_plain = true
     for b in batches {
         if b.count == 0u32 { continue }
         if (b.pclass & zrowui_vulkan_gen.CLASS_REPLACE) != 0u32 { need.replace = true; continue }
         need.draws = true
         if (b.pclass & zrowui_vulkan_gen.SPEC_FLAG) == 0u32 { need.classed = false }
         if (b.pclass & zrowui_vulkan_gen.CLASS_OPAQUE) == 0u32 { all_opaque = false }
+        if (b.pclass & zrowui_gpu_core.CLASS_PLAIN) == 0u32 || b.image != 0u32 { all_plain = false }
         need.features |= b.pclass & (0xffu32 ^ zrowui_vulkan_gen.CLASS_OPAQUE)
     }
     need.exact = if need.draws && all_opaque { canon_class(need.features | zrowui_vulkan_gen.CLASS_OPAQUE) } else { need.features }
+    need.plain = need.draws && need.classed && all_plain && need.exact != zrowui_vulkan_gen.CLASS_OPAQUE && (need.features & PLAIN_FORBIDDEN) == 0u32
     need
 }
 
@@ -107,6 +119,13 @@ fn Core.ask_general(mut c: Core) needs { VkDlBridgeC } {
     let none: [u32; 0] = []
     if c.set.general.ticket == 0u32 {
         c.set.general = c.ask(LANE_GENERAL, c.layouts.layout, c.passes.clear, c.programs.render_vert, c.programs.render_frag, false, none, .Over)
+    }
+}
+
+fn Core.ask_plain(mut c: Core) needs { VkDlBridgeC } {
+    let none: [u32; 0] = []
+    if c.set.plain.ticket == 0u32 {
+        c.set.plain = c.ask(LANE_EXACT, c.layouts.layout, c.passes.clear, c.programs.render_vert, c.programs.render_plain, false, none, .Over)
     }
 }
 
@@ -150,6 +169,8 @@ fn bits_of(v: u32) -> u32 {
 
 /// What is ready and draws the frame with the least that it does not need.
 fn Core.pick_draw(mut c: Core, need: FrameNeed) -> u64 needs { VkDlBridgeC } {
+    c.set.plain = c.look(c.set.plain)
+    if need.plain && c.set.plain.pipe != 0u64 { return c.set.plain.pipe }
     let best: u64 = 0u64
     let spare = 99u32
     for class in c.exact.asked {
@@ -162,16 +183,19 @@ fn Core.pick_draw(mut c: Core, need: FrameNeed) -> u64 needs { VkDlBridgeC } {
     if best != 0u64 { best } else { c.set.general.pipe }
 }
 
-/// A device in software compiles a pipeline once more when it first draws with it, on the thread that shows the frames. So its window keeps to `general`.
-fn Core.keeps_to_one(c: Core) -> bool { c.info.device_type == zrowui_vulkan_gen.VK_PHYSICAL_DEVICE_TYPE_CPU.raw }
+/// The pipeline that is made soonest for `need`: the small one for plain frames, else one for just its class, else `general`.
+fn Core.ask_soonest(mut c: Core, need: FrameNeed) needs { VkDlBridgeC } {
+    if need.plain && !c.set.plain.refused { c.ask_plain(); return }
+    let exact = c.exact.of_class[need.exact.to_u64()]
+    if need.classed && !exact.refused && (exact.ticket != 0u32 || c.exact.asked.len() < EXACT_MAX) { c.ask_exact(need.exact) } else { c.ask_general() }
+}
 
 /// Whether a window can draw `need` at once. If not, a pipeline for it is asked for, and `wake_fn` (`void (*)(void)`) is called when one is there. For a
 /// window that something else draws until then. Also true when the driver refuses: the frame says it.
 pub fn Core.has_pipes(mut c: Core, need: FrameNeed, wake_fn: u64) -> bool needs { VkDlBridgeC } {
     let seen = if c.builder == 0u64 { 0u32 } else { VkDlBridgeC.builder_over(c.builder) }
     if !need.draws || c.pick_draw(need) != 0u64 || c.set.general.refused { return true }
-    let exact = c.exact.of_class[need.exact.to_u64()]
-    if need.classed && !c.keeps_to_one() && !exact.refused && (exact.ticket != 0u32 || c.exact.asked.is_empty()) { c.ask_exact(need.exact) } else { c.ask_general() }
+    c.ask_soonest(need)
     VkDlBridgeC.builder_wake(c.builder, seen, wake_fn)
     false
 }
@@ -179,10 +203,9 @@ pub fn Core.has_pipes(mut c: Core, need: FrameNeed, wake_fn: u64) -> bool needs 
 /// The pipelines of a frame, or `.Busy` while a later frame of a window has none that covers it. `effects`: it has steps of effects, `pictures`: it may
 /// make a picture smaller. A shader of `shades` that a window does not have yet is left out of the frame.
 pub fn Core.frame_pipes(mut c: Core, need: FrameNeed, shades: [zrowui_gpu_core.Shade], effects: bool, pictures: bool, window: bool) -> FramePipes needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
-    let one = window && c.keeps_to_one()
     let known = !need.draws || c.pick_draw(need) != 0u64
     if !known {
-        if need.classed && !one && (window || c.exact.asked.is_empty()) { c.ask_exact(need.exact) } else { c.ask_general() }
+        if window || need.plain || c.exact.asked.is_empty() { c.ask_soonest(need) } else { c.ask_general() }
     }
     if pictures { c.ask_halve() }
     if effects { c.ask_effects() }
@@ -201,8 +224,9 @@ pub fn Core.frame_pipes(mut c: Core, need: FrameNeed, shades: [zrowui_gpu_core.S
         pipes.replace = c.set.replace.pipe
         let missing = need.draws && pipes.draw == 0u64
         let exact = c.exact.of_class[need.exact.to_u64()]
-        if missing && exact.refused && c.set.general == Build.default() { c.ask_general(); continue }
-        let refused = missing && c.set.general.refused && (exact.refused || exact.ticket == 0u32)
+        let plain_refused = need.plain && c.set.plain.refused
+        if missing && (plain_refused || exact.refused) && c.set.general == Build.default() { c.ask_general(); continue }
+        let refused = missing && c.set.general.refused && (plain_refused || exact.refused || (exact.ticket == 0u32 && (!need.plain || c.set.plain.ticket == 0u32)))
         if need.replace && pipes.replace == 0u64 { missing = true; refused = refused || c.set.replace.refused || !c.info.dual_src_blend }
         if pictures && c.set.halve.pipe == 0u64 { missing = true; refused = refused || c.set.halve.refused }
         if effects {
@@ -223,11 +247,10 @@ pub fn Core.frame_pipes(mut c: Core, need: FrameNeed, shades: [zrowui_gpu_core.S
     if window && !c.asked_all {
         c.asked_all = true
         c.ask_general()
-        c.ask_halve()
-        c.ask_effects()
-        c.ask_replace()
+        // On a computer an app that never shows effects does not pay for them.
+        if c.info.android_surface { c.ask_halve(); c.ask_effects(); c.ask_replace() }
     }
-    if window && need.draws && need.classed && !one && c.exact.of_class[need.exact.to_u64()].ticket == 0u32 {
+    if window && need.draws && need.classed && (!need.plain || c.set.plain.refused) && c.exact.of_class[need.exact.to_u64()].ticket == 0u32 {
         let i = need.exact.to_u64()
         c.exact.frames[i] += 1u8
         if c.exact.frames[i] >= FRAMES_FOR_EXACT { c.exact.frames[i] = 0u8; c.ask_exact(need.exact) }

@@ -24,7 +24,8 @@ DEST_DIR = os.path.join(REPO_ROOT, "pkg", "gpu_vulkan", "c")
 SHADERS_DIR = os.path.join(DEST_DIR, "shaders")
 
 # Order 0..9 matches zrowui gpu/vulkan/pipeline.zig `modules_spirv` exactly.
-# Entry 10 is effect_probe.frag.spv (all 11 committed .spv outputs embedded).
+# Entry 10 is render_plain.frag.spv (plain 2D UI fast-path fragment shader).
+# Entry 11 is effect_probe.frag.spv (all 12 committed .spv outputs embedded).
 SPV_FILES = [
     ("render_vert", "render.vert.spv"),
     ("render_frag", "render.frag.spv"),
@@ -36,6 +37,7 @@ SPV_FILES = [
     ("fx6a_copy_frag", "fx6a_copy.frag.spv"),
     ("render_replace_frag", "render_replace.frag.spv"),
     ("effect_vert", "effect.vert.spv"),
+    ("render_plain_frag", "render_plain.frag.spv"),
     ("effect_probe_frag", "effect_probe.frag.spv"),
 ]
 
@@ -90,8 +92,8 @@ def main() -> int:
         f.write("#pragma once\n")
         f.write("#include <stddef.h>\n")
         f.write("#include <stdint.h>\n\n")
-        f.write("#define ZR_VK_SPV_COUNT 11u\n")
-        f.write("#define ZR_VK_PIPELINE_MODULE_COUNT 10u\n\n")
+        f.write("#define ZR_VK_SPV_COUNT 12u\n")
+        f.write("#define ZR_VK_PIPELINE_MODULE_COUNT 11u\n\n")
         f.write("uint32_t zr_vk_spv_count(void);\n")
         f.write("uint64_t zr_vk_spv_name_len(uint32_t index);\n")
         f.write("uint64_t zr_vk_spv_name_copy(uint32_t index, uint8_t *out, uint64_t out_cap);\n")

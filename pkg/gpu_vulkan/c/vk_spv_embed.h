@@ -3,8 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define ZR_VK_SPV_COUNT 11u
-#define ZR_VK_PIPELINE_MODULE_COUNT 10u
+#define ZR_VK_SPV_COUNT 12u
+#define ZR_VK_PIPELINE_MODULE_COUNT 11u
 
 uint32_t zr_vk_spv_count(void);
 uint64_t zr_vk_spv_name_len(uint32_t index);
