@@ -183,6 +183,10 @@ static bool synth_main(ZrWin *w, zw_synth ev) {
             [view keyUp:e];
         } else if (e.type == NSEventTypeFlagsChanged) {
             [view flagsChanged:e];
+        } else if (!window.visible && e.type == NSEventTypeLeftMouseDown) {
+            [view mouseDown:e];  // AppKit gives no press to a window that never came to the screen (zw_test_hear)
+        } else if (!window.visible && e.type == NSEventTypeLeftMouseUp) {
+            [view mouseUp:e];
         } else {
             [window sendEvent:e];
         }

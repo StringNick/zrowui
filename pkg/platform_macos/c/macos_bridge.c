@@ -553,6 +553,15 @@ void zmb_win_set_keep_drawing(uint64_t id, int32_t on) { zw_set_keep_drawing(id,
 int32_t zmb_win_request_resize(uint64_t id, float w, float h) { return zw_request_resize(id, w, h); }
 int32_t zmb_win_request_close(uint64_t id) { return zw_request_close(id); }
 int32_t zmb_win_request_close_now(uint64_t id) { return zw_request_close_now(id); }
+uint64_t zmb_win_test_hear(uint64_t id) {
+#ifdef ZR_AUTOMATION_SYNTH
+    extern zw_id zw_test_hear(zw_id id);
+    return zw_test_hear(id);
+#else
+    (void)id;
+    return 0;
+#endif
+}
 uint32_t zmb_win_inspect_key_flags(uint64_t id) { return zw_inspect_key_flags(id); }
 int32_t zmb_win_inspect_app_key(uint64_t *out_id, int32_t *out_active) {
     return zw_inspect_app_key((zw_id *)out_id, out_active);

@@ -1907,6 +1907,19 @@ int zw_request_close(zw_id id) {
     return ZW_OK;
 }
 
+#ifdef ZR_AUTOMATION_SYNTH
+// Tests: the window, or with 0 any one that is open, never comes to the screen from now on and hears clicks and keys as one that is there.
+zw_id zw_test_hear(zw_id id) {
+    if (!pthread_main_np()) return 0;
+    ZrWin *w = lookup(id);
+    for (int i = 0; !id && !w && i < ZW_MAX_WINDOWS; i++) w = g_rec[i];
+    if (!w || !w->window) return 0;
+    w->off_screen = true;
+    w->hidden = false;
+    return w->id;
+}
+#endif
+
 int zw_request_close_now(zw_id id) {
     if (!pthread_main_np()) return ZW_FAILED;
     ZrWin *w = lookup(id);

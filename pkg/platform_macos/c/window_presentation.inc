@@ -24,6 +24,7 @@ void zw_show(zw_id id) {
         if (!w || !w->window) return;
         w->hidden = false;
         w->shown_once = true;
+        if (w->off_screen) return;
         if (w->panel) {
             const BOOL was_visible = w->window.isVisible;
             if (w->fade && !was_visible && !zw_reduced_motion()) w->window.alphaValue = 0;

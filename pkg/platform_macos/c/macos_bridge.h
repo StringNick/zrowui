@@ -130,6 +130,7 @@ void zmb_win_set_keep_drawing(uint64_t id, int32_t on);
 int32_t zmb_win_request_resize(uint64_t id, float w, float h);
 int32_t zmb_win_request_close(uint64_t id);
 int32_t zmb_win_request_close_now(uint64_t id);
+uint64_t zmb_win_test_hear(uint64_t id);
 uint32_t zmb_win_inspect_key_flags(uint64_t id);
 int32_t zmb_win_inspect_app_key(uint64_t *out_id, int32_t *out_active);
 void zmb_win_tick_times(uint64_t id, double *ts, double *target, double *dur);

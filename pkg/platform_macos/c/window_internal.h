@@ -79,6 +79,7 @@ typedef struct {
     bool transparent;
     bool fade;
     bool inactive;
+    bool off_screen;  // tests: never ordered in (zw_test_hear)
     bool shown_once;
     uint32_t initial_state;  // one-shot order-in action for minimized/fullscreen
     bool entering_initial_fullscreen;
