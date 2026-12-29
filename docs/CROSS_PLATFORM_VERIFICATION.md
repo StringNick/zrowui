@@ -162,9 +162,19 @@ A program needs the glibc of the system it was built on, or a newer one. Build a
 ### The window on Windows
 
 ```sh
-zig cc -target x86_64-windows-gnu tools/windows/hand.c -lgdi32 -luser32 -o hand.exe
-# There: hand.exe probe.exe events.log wait 500 click 100 40 type "Hi" size 700 500 shot a.bmp close
+# On the Mac: a program for Windows, and the hand that plays a person at its windows. `zig` is all this needs.
+cc -O1 tools/windows/cc.c -o target/wincc
+BLOOD_CC=$PWD/target/wincc blood build app/notes_demo --release --target windows-x64 -o target/notes.exe
+zig cc -target x86_64-windows-gnu -O1 tools/windows/hand.c -lgdi32 -luser32 -o target/hand.exe
 ```
+
+```powershell
+# There, over ssh: a window has to start in the session of who sits at the screen.
+powershell -ExecutionPolicy Bypass -File ondesk.ps1 -log out.txt -cmd "hand.exe probe.exe events.log wait 500 click 100 40 type Hi size 700 500 shot a.bmp close"
+```
+
+The tests of the packages run there too, without Visual Studio and without installing anything: `tools/windows/t.cmd` says what lies in its folder, then
+`t.cmd blood pkg fetch` and `t.cmd blood test pkg/host`.
 
 ### Built-in effects on every backend
 

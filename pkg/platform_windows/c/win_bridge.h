@@ -29,6 +29,9 @@ int32_t zwb_loop_trigger_any(uint32_t reason);
 void zwb_loop_arm_grace(uint32_t ms);
 int32_t zwb_loop_after(uint32_t ms);
 void zwb_loop_after_cancel(void);
+// The session may end (the answer: 1 yes, 0 no), ends when this returns, or goes on after all.
+enum { ZWB_SESSION_ASKS = 1, ZWB_SESSION_ENDS = 2, ZWB_SESSION_STAYS = 3 };
+void zwb_loop_on_session(int32_t (*on_session)(void *hwnd, uint32_t what));
 void zwb_loop_inspect_activity(int32_t active);
 int32_t zwb_loop_inspect_activity_active(void);
 int32_t zwb_loop_watch_handle(uint32_t slot, uint64_t handle_val);
@@ -70,6 +73,10 @@ int32_t zwb_win_open(
     uint64_t host_ptr, uint64_t gpu_device,
     uint64_t *out_id, uint64_t *out_hwnd);
 int32_t zwb_win_open_plain(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t capture, const void *host, uint64_t *out_id, void **out_hwnd);
+// Places in points, [x, y, w, h] of the content. `stand`: 1 it is to be seen, 2 it is minimized or fills the screen.
+uint32_t zwb_win_rooms(float *rows, uint32_t cap);
+uint32_t zwb_win_stand(uint64_t id, float place[4]);
+void zwb_win_set_place(uint64_t id, const float place[4]);
 void zwb_win_show(uint64_t id);
 void zwb_win_hide(uint64_t id);
 int32_t zwb_win_focus(uint64_t id);

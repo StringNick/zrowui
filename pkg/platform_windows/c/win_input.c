@@ -213,7 +213,8 @@ void zwb_input_set_caret(ZwbWin *w, float x, float y, float width, float height)
     w->caret_w = width;
     w->caret_h = height;
     w->active_caret = (height > 0.0f);
-    if (!w->active_caret) return;
+    // The windows of a thread share one input context, and it follows the one with the keys.
+    if (!w->active_caret || GetFocus() != w->hwnd) return;
     HIMC himc = ImmGetContext(w->hwnd);
     if (!himc) return;
     float s = w->scale > 0.0f ? w->scale : 1.0f;
@@ -528,8 +529,11 @@ int zwb_input_handle_msg(ZwbWin *w, UINT msg, WPARAM wp, LPARAM lp, LRESULT *out
             *out = 0;
             return 1;
         }
+        case WM_SETFOCUS:
+            zwb_input_set_caret(w, w->caret_x, w->caret_y, w->caret_w, w->caret_h);
+            return 0;
         case WM_KILLFOCUS: {
-            w->in_ime_comp = 0;
+            if (w->in_ime_comp) zwb_input_discard_marked(w);
             zw_input in;
             memset(&in, 0, sizeof(in));
             in.kind = ZW_IN_CANCEL;

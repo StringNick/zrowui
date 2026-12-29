@@ -94,6 +94,8 @@ check_c_arch() {
 
     compile_pkg host "-Ipkg/host/c" \
         pkg/host/c/zh_core.c \
+        pkg/host/c/zh_motion.c \
+        pkg/host/c/zh_cpu_boot.c \
         pkg/host/android/c/host_android.c
 
     compile_pkg metal "-Ipkg/gpu_metal/c" \
@@ -150,7 +152,7 @@ check_c_arch() {
 check_ir_target() {
     blood_target="$1"
     echo "=== [Blood IR] Emitting & auditing ${blood_target} ==="
-    for app in app/counter_demo app/jobs_demo app/gallery_demo app/zrowui_cli; do
+    for app in app/counter_demo app/jobs_demo app/gallery_demo app/notes_demo app/zrowui_cli; do
         name=$(basename "$app")
         out="$TMP/${name}_${blood_target}.ll"
         blood build "$app" --target "$blood_target" --emit ir -o "$out" >/dev/null

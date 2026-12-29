@@ -130,6 +130,7 @@ void zwb_lifecycle_push(uint32_t kind, uint32_t a, uint32_t b, uint32_t c, const
 void zwb_guard_beat(void);
 void zwb_guard_rest(void);
 int zwb_win_handle_copydata(const COPYDATASTRUCT *cds);
+LRESULT zwb_session(HWND hwnd, UINT msg, WPARAM wp);
 
 // ---- Window internal hooks (win_window.c) ----
 ZwbWin *zwb_win_lookup(zw_id id);

@@ -35,6 +35,7 @@ enum {
 typedef BOOL (WINAPI *pfn_SetProcessDpiAwarenessContext)(HANDLE);
 typedef UINT (WINAPI *pfn_GetDpiForWindow)(HWND);
 typedef int  (WINAPI *pfn_GetSystemMetricsForDpi)(int, UINT);
+typedef BOOL (WINAPI *pfn_AdjustWindowRectExForDpi)(LPRECT, DWORD, BOOL, DWORD, UINT);
 typedef HRESULT (WINAPI *pfn_GetDpiForMonitor)(HMONITOR, int, UINT *, UINT *);
 typedef HRESULT (WINAPI *pfn_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
 typedef HRESULT (WINAPI *pfn_DwmGetWindowAttribute)(HWND, DWORD, PVOID, DWORD);
@@ -45,6 +46,7 @@ typedef LONG (WINAPI *pfn_RtlGetVersion)(OSVERSIONINFOW *);
 static pfn_SetProcessDpiAwarenessContext g_set_dpi_ctx = NULL;
 static pfn_GetDpiForWindow g_get_dpi_win = NULL;
 static pfn_GetSystemMetricsForDpi g_get_metrics_dpi = NULL;
+static pfn_AdjustWindowRectExForDpi g_adjust_dpi = NULL;
 static pfn_GetDpiForMonitor g_get_dpi_mon = NULL;
 static pfn_DwmSetWindowAttribute g_dwm_set_attr = NULL;
 static pfn_DwmGetWindowAttribute g_dwm_get_attr = NULL;
@@ -70,6 +72,7 @@ static BOOL CALLBACK win_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
         g_set_dpi_ctx = (pfn_SetProcessDpiAwarenessContext)(void *)GetProcAddress(user32, "SetProcessDpiAwarenessContext");
         g_get_dpi_win = (pfn_GetDpiForWindow)(void *)GetProcAddress(user32, "GetDpiForWindow");
         g_get_metrics_dpi = (pfn_GetSystemMetricsForDpi)(void *)GetProcAddress(user32, "GetSystemMetricsForDpi");
+        g_adjust_dpi = (pfn_AdjustWindowRectExForDpi)(void *)GetProcAddress(user32, "AdjustWindowRectExForDpi");
         if (g_set_dpi_ctx) {
             // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
             g_set_dpi_ctx((HANDLE)(intptr_t)-4);
@@ -135,6 +138,11 @@ void zwb_win_get_dpi_and_scale(HWND hwnd, UINT *out_dpi, float *out_scale) {
 static int metric_for_dpi(int index, UINT dpi) {
     if (g_get_metrics_dpi) return g_get_metrics_dpi(index, dpi);
     return GetSystemMetrics(index);
+}
+
+// From the content to the whole window, with the frame as wide as it is at `scale`.
+static void add_frame(RECT *r, DWORD ws, DWORD ex, float scale) {
+    if (!g_adjust_dpi || !g_adjust_dpi(r, ws, FALSE, ex, (UINT)lroundf(scale * 96.0f))) AdjustWindowRectEx(r, ws, FALSE, ex);
 }
 
 static uint64_t make_id(uint32_t gen, uint32_t slot) {
@@ -567,11 +575,16 @@ static LRESULT CALLBACK win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
         // From here on Windows waits in a loop of its own.
-        case WM_NCLBUTTONDOWN:
         case WM_ENTERSIZEMOVE:
         case WM_ENTERMENULOOP:
+            zwb_loop_wake();  // that loop does not know how long the app wants to sleep: the app says it again
+            // fallthrough
+        case WM_NCLBUTTONDOWN:
             zwb_guard_rest();
             break;
+        case WM_QUERYENDSESSION:
+        case WM_ENDSESSION:
+            return zwb_session(hwnd, msg, wp);
         case WM_ERASEBKGND:
             return 1;
         case WM_PAINT: {
@@ -761,7 +774,7 @@ int32_t zwb_win_open(
     int px_h = (int)ceilf(req_h * mon_scale);
     RECT adj = {0, 0, px_w, px_h};
     if (!(params.style & ZWB_STYLE_FULLSIZE)) {
-        AdjustWindowRectEx(&adj, ws, FALSE, ex);
+        add_frame(&adj, ws, ex, mon_scale);
     }
     int win_w = adj.right - adj.left;
     int win_h = adj.bottom - adj.top;
@@ -996,6 +1009,9 @@ void zwb_win_destroy(uint64_t id) {
     ZwbWin *w = zwb_win_lookup(id);
     if (!w) return;
     HWND hwnd = w->hwnd;
+    // While the window is still found by its handle.
+    zwb_dnd_detach(w);
+    zwb_ax_detach(w);
     w->alive = 0;
     w->ready = 0;
     w->paused = 1;
@@ -1077,6 +1093,91 @@ uint32_t zwb_win_displays(zw_display *out, size_t out_len, uint32_t cap) {
     ctx.pass_primary = 0;
     EnumDisplayMonitors(NULL, NULL, enum_disp_cb, (LPARAM)&ctx);
     return ctx.count;
+}
+
+// ---- Where windows stand, for the host ----
+
+// A display. In points its corner is where it is in pixels, so that displays of different scales never overlap and a place says which one it is on.
+typedef struct Room {
+    RECT all, work;
+    float scale;
+} Room;
+
+typedef struct Rooms {
+    Room at[32];
+    uint32_t count;
+} Rooms;
+
+static Room room_of(HMONITOR mon) {
+    MONITORINFO mi = { .cbSize = sizeof(mi) };
+    GetMonitorInfoW(mon, &mi);
+    UINT dx = 96, dy = 96;
+    if (g_get_dpi_mon && FAILED(g_get_dpi_mon(mon, 0, &dx, &dy))) dx = 96;
+    return (Room){ mi.rcMonitor, mi.rcWork, (float)dx / 96.0f };
+}
+
+static BOOL CALLBACK add_room(HMONITOR mon, HDC dc, LPRECT rc, LPARAM lp) {
+    (void)dc; (void)rc;
+    Rooms *r = (Rooms *)lp;
+    if (r->count == 32u) return FALSE;
+    Room now = room_of(mon);
+    // The first display is the one whose corner is 0, 0.
+    if (!now.all.left && !now.all.top) { r->at[r->count++] = r->at[0]; r->at[0] = now; }
+    else r->at[r->count++] = now;
+    return TRUE;
+}
+
+static float points(LONG px, LONG corner, float scale) { return (float)corner + (float)(px - corner) / scale; }
+static LONG pixels(float pt, LONG corner, float scale) { return corner + (LONG)lroundf((pt - (float)corner) * scale); }
+
+uint32_t zwb_win_rooms(float *rows, uint32_t cap) {
+    ensure_init();
+    Rooms r = { .count = 0 };
+    EnumDisplayMonitors(NULL, NULL, add_room, (LPARAM)&r);
+    for (uint32_t i = 0; i < r.count && i < cap; i++) {
+        const Room *m = &r.at[i];
+        rows[i * 4u] = points(m->work.left, m->all.left, m->scale);
+        rows[i * 4u + 1u] = points(m->work.top, m->all.top, m->scale);
+        rows[i * 4u + 2u] = (float)(m->work.right - m->work.left) / m->scale;
+        rows[i * 4u + 3u] = (float)(m->work.bottom - m->work.top) / m->scale;
+    }
+    return r.count;
+}
+
+uint32_t zwb_win_stand(uint64_t id, float place[4]) {
+    ZwbWin *w = zwb_win_lookup(id);
+    RECT size;
+    POINT at = { 0, 0 };
+    if (!w || !w->hwnd) return 0;
+    if (IsIconic(w->hwnd)) return 2u;
+    if (!GetClientRect(w->hwnd, &size) || !ClientToScreen(w->hwnd, &at)) return 1u;
+    Room m = room_of(MonitorFromWindow(w->hwnd, MONITOR_DEFAULTTONEAREST));
+    place[0] = points(at.x, m.all.left, m.scale);
+    place[1] = points(at.y, m.all.top, m.scale);
+    place[2] = (float)size.right / w->scale;
+    place[3] = (float)size.bottom / w->scale;
+    return 1u | (IsZoomed(w->hwnd) ? 2u : 0u);
+}
+
+void zwb_win_set_place(uint64_t id, const float place[4]) {
+    ZwbWin *w = zwb_win_lookup(id);
+    if (!w || !w->hwnd) return;
+    Rooms r = { .count = 0 };
+    EnumDisplayMonitors(NULL, NULL, add_room, (LPARAM)&r);
+    if (!r.count) return;
+    const Room *m = &r.at[0];
+    float x = place[0] + place[2] / 2.0f, y = place[1] + place[3] / 2.0f;
+    for (uint32_t i = 0; i < r.count; i++) {
+        const Room *o = &r.at[i];
+        if (x >= (float)o->all.left && x < points(o->all.right, o->all.left, o->scale) &&
+            y >= (float)o->all.top && y < points(o->all.bottom, o->all.top, o->scale)) m = o;
+    }
+    RECT to = { pixels(place[0], m->all.left, m->scale), pixels(place[1], m->all.top, m->scale), 0, 0 };
+    to.right = to.left + (LONG)lroundf(place[2] * m->scale);
+    to.bottom = to.top + (LONG)lroundf(place[3] * m->scale);
+    add_frame(&to, (DWORD)GetWindowLongPtrW(w->hwnd, GWL_STYLE), (DWORD)GetWindowLongPtrW(w->hwnd, GWL_EXSTYLE), m->scale);
+    // On the way to a display of another scale Windows changes the size, so it is said again there.
+    for (int i = 0; i < 2; i++) SetWindowPos(w->hwnd, NULL, to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 int32_t zwb_win_wide_capable(uint64_t id) { (void)id; return 0; }
@@ -1211,7 +1312,9 @@ void zwb_win_set_cursor(uint64_t id, int32_t kind) {
     ZwbWin *w = zwb_win_lookup(id);
     if (!w) return;
     w->cursor_kind = kind;
-    if (zwb_is_main_thread()) zwb_win_apply_cursor(w);
+    POINT at;
+    // The pointer has one shape, that of the window it is over.
+    if (zwb_is_main_thread() && GetCursorPos(&at) && WindowFromPoint(at) == w->hwnd) zwb_win_apply_cursor(w);
 }
 
 int32_t zwb_win_text_secure(uint64_t id, int32_t on) {

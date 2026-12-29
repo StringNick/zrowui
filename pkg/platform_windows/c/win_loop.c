@@ -284,6 +284,24 @@ static void fire_trigger(uint32_t reason, uint32_t arg) {
     }
 }
 
+static int32_t (*g_on_session)(void *hwnd, uint32_t what);
+
+void zwb_loop_on_session(int32_t (*on_session)(void *hwnd, uint32_t what)) { g_on_session = on_session; }
+
+// The end of the session, which only the windows of the app hear of, and not the one of the loop.
+LRESULT zwb_session(HWND hwnd, UINT msg, WPARAM wp) {
+    int asks = msg == WM_QUERYENDSESSION;
+    if (g_on_session) return g_on_session(hwnd, asks ? ZWB_SESSION_ASKS : wp ? ZWB_SESSION_ENDS : ZWB_SESSION_STAYS);
+    if (asks && g_delegate_installed) {
+        uint32_t tok = g_next_quit_token++;
+        g_term_pending = 1;
+        zwb_lifecycle_push(1u, tok, 1u, (uint32_t)(g_quit_repeat != 0), NULL, 0);
+        g_quit_repeat = 1;
+    }
+    if (!asks && wp) fire_trigger(ZWB_REASON_SIGNAL, 0);
+    return asks ? TRUE : 0;
+}
+
 static LRESULT CALLBACK msg_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case ZWB_WM_WAKE: {
@@ -329,20 +347,6 @@ static LRESULT CALLBACK msg_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_COPYDATA: {
             if (zwb_win_handle_copydata((const COPYDATASTRUCT *)lp)) return TRUE;
             return FALSE;
-        }
-        case WM_QUERYENDSESSION: {
-            if (g_delegate_installed) {
-                uint32_t tok = g_next_quit_token++;
-                g_term_pending = 1;
-                zwb_lifecycle_push(1u, tok, 1u, (uint32_t)(g_quit_repeat != 0), NULL, 0);
-                g_quit_repeat = 1;
-                return TRUE;
-            }
-            return TRUE;
-        }
-        case WM_ENDSESSION: {
-            if (wp) fire_trigger(ZWB_REASON_SIGNAL, 0);
-            return 0;
         }
         case WM_TIMER: {
             if (wp == ZWB_TIMER_DEADLINE) {

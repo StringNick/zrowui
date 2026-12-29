@@ -143,6 +143,7 @@ static ZwbAxProvider *ensure_provider(ZwbWin *w) {
 int zwb_ax_handle_getobject(ZwbWin *w, WPARAM wp, LPARAM lp, LRESULT *out) {
     InitOnceExecuteOnce(&g_ax_init, init_uia_cb, NULL, NULL);
     if ((LONG)lp != ZWB_UIA_RootObjectId || !g_uia_return) return 0;
+    if (w->host.ax_nodes) w->host.ax_nodes(w->host.user, NULL, NULL, NULL);  // somebody listens: the tree is made from now on
     ZwbAxProvider *p = ensure_provider(w);
     if (!p) return 0;
     if (out) *out = g_uia_return(w->hwnd, wp, lp, p);
@@ -154,6 +155,7 @@ void zwb_ax_detach(ZwbWin *w) {
     ZwbAxProvider *p = (ZwbAxProvider *)w->ax_provider;
     p->win = NULL;
     p->hwnd = NULL;
+    if (w->hwnd && g_uia_return) g_uia_return(w->hwnd, 0, 0, NULL);  // UIA forgets the window
     p->lpVtbl->Release(p);
     w->ax_provider = NULL;
 }

@@ -1,8 +1,9 @@
-// The host contract (pkg/host/c/zh.h) over the Win32 window and loop of pkg/platform_windows and the event queue of ui_host_shim.c.
+// The host contract (pkg/host/c/zh.h) over the Win32 windows and loop of pkg/platform_windows and the event queues of ui_host_shim.c.
 //
 // While a person moves a window, drags its edge or has its menu open, Windows runs a loop of its own inside of the dispatch of one message, and the app
 // would stand still. So the messages are taken on a fiber: when a frame, a new size or a wake comes in the middle of such a loop, the app gets its turn
-// at once, and goes back into that loop when it waits again.
+// at once, and goes back into that loop when it waits again. The question whether the session may end is one message too, and the app answers it
+// in the same way.
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -21,6 +22,10 @@ extern int32_t zwb_win_open_plain(const char *title, uint32_t w, uint32_t h, uin
 extern void zwb_win_show(uint64_t id);
 extern void zwb_win_set_title(uint64_t id, const uint8_t *title, size_t title_len);
 extern void zwb_win_destroy(uint64_t id);
+extern int32_t zwb_win_focus(uint64_t id);
+extern uint32_t zwb_win_rooms(float *rows, uint32_t cap);
+extern uint32_t zwb_win_stand(uint64_t id, float place[4]);
+extern void zwb_win_set_place(uint64_t id, const float place[4]);
 extern void zwb_win_size(uint64_t id, uint32_t *w_px, uint32_t *h_px, float *scale);
 extern void zwb_win_set_paused(uint64_t id, int32_t paused);
 extern void zwb_win_set_cursor(uint64_t id, int32_t kind);
@@ -37,6 +42,8 @@ extern int32_t zwb_loop_watch_proc(uint32_t slot, uint32_t pid);
 extern int32_t zwb_loop_watch_cancel_begin(uint32_t slot);
 extern uint64_t zwb_loop_watch_ready_mask(void);
 extern int32_t zwb_loop_watch_take(uint32_t slot);
+extern void zwb_loop_on_session(int32_t (*on_session)(void *hwnd, uint32_t what));
+enum { ZWB_SESSION_ASKS = 1, ZWB_SESSION_ENDS = 2, ZWB_SESSION_STAYS = 3 };
 extern int32_t zwb_guard_start(uint32_t threshold_ms, uint32_t say);
 extern int32_t zwb_guard_stop(void);
 extern void zwb_guard_beat(void);
@@ -48,7 +55,7 @@ extern void zwb_pb_close(uint64_t pb);
 extern int32_t zwb_pb_write_text(uint64_t pb, const uint8_t *text, size_t len, int64_t expect_change, int64_t *out_change);
 extern uint64_t zwb_pb_read_text(uint64_t pb, uint8_t *out, size_t cap, int64_t *out_change, int32_t *out_status);
 
-// The slots of `zw_host` that ui_host_shim.c fills in. Three of them go through here.
+// The slots of `zw_host` that ui_host_shim.c fills in. Four of them go through here.
 enum { HOST_SLOTS = 60 };
 typedef union window_calls {
     void *slots[HOST_SLOTS];
@@ -56,7 +63,8 @@ typedef union window_calls {
         void *user;
         void (*on_frame)(void *user);
         void (*on_resize)(void *user, uint32_t w_px, uint32_t h_px, float scale, int live);
-        void *on_close, *on_visibility, *on_input, *on_wheel;
+        void (*on_close)(void *user);
+        void *on_visibility, *on_input, *on_wheel;
         void (*on_state)(void *user);
     } f;
 } window_calls;
@@ -64,17 +72,31 @@ typedef union window_calls {
 // A turn of the loop longer than this is told of on stderr.
 enum { STALL_SAID_MS = 250 };
 
-static uint64_t g_queue, g_window;
-static HWND g_hwnd;
+typedef struct host_window {
+    uint64_t queue, id;
+    HWND hwnd;                    // NULL: no window has this number
+    int cursor;
+    bool frames, minimized;
+} host_window;
+
+static host_window g_wins[ZH_WINDOWS + 1];  // by number, from ZH_FIRST
+static uint32_t g_open, g_heard;  // how many there are, and whose event was polled last
 static window_calls g_theirs;
 static void *g_app, *g_pump;      // fibers
 static bool g_was_fiber, g_guarded;
 static bool g_inside;             // the pump waits in the middle of a message
-static bool g_ending;
+static bool g_leaving;            // the pump has to get out of that message, the app takes no turn
+static HWND g_asks;               // the window that is asked whether the session may end
+static bool g_stays;              // the answer: it may not
+static bool g_signaled, g_stopped;
 static uint32_t g_timeout;
 static int32_t g_step;
-static bool g_look, g_active, g_minimized, g_frames;
-static int g_last_cursor = -1;
+static bool g_look, g_active, g_hidden;
+
+static host_window *window_of(void *queue) {
+    for (uint32_t win = ZH_FIRST; win <= ZH_WINDOWS; win++) if (g_wins[win].hwnd && g_wins[win].queue == (uint64_t)(uintptr_t)queue) return &g_wins[win];
+    return NULL;
+}
 
 static float text_scale(void) {
     DWORD percent = 100, size = sizeof percent;
@@ -82,34 +104,47 @@ static float text_scale(void) {
     return percent >= 100 && percent <= 225 ? (float)percent / 100.0f : 1.0f;
 }
 
-static void put_screen(void) {
-    // Behind the taskbar a window has no size, and the app keeps the one it had.
-    if (!g_window || IsIconic(g_hwnd)) return;
+// What the settings of the person say, for every window.
+static zh_screen_info look_now(void) {
     zh_screen_info s = { .text_scale = text_scale() };
-    zwb_win_size(g_window, &s.w_px, &s.h_px, &s.scale);
     enum { DARK, CONTRAST, OPAQUE_GLASS, STILL, WORDS = 28 };
     uint32_t look[WORDS] = { 0 };
-    if (!zwb_appearance_read(look)) {
-        if (look[DARK]) s.flags |= ZH_SCREEN_DARK;
-        if (look[CONTRAST]) s.flags |= ZH_SCREEN_CONTRAST;
-        if (look[STILL]) s.flags |= ZH_SCREEN_REDUCED_MOTION;
-    }
-    if (g_queue && zui_macos_host_ax_queried(g_queue)) s.flags |= ZH_SCREEN_AX_ON;
-    zh_put_screen(ZH_FIRST, &s);
+    if (zwb_appearance_read(look)) return s;
+    if (look[DARK]) s.flags |= ZH_SCREEN_DARK;
+    if (look[CONTRAST]) s.flags |= ZH_SCREEN_CONTRAST;
+    if (look[STILL]) s.flags |= ZH_SCREEN_REDUCED_MOTION;
+    return s;
+}
+
+static void put_screen(uint32_t win, zh_screen_info s) {
+    const host_window *w = &g_wins[win];
+    // Behind the taskbar a window has no size, and the app keeps the one it had.
+    if (!w->hwnd || IsIconic(w->hwnd)) return;
+    zwb_win_size(w->id, &s.w_px, &s.h_px, &s.scale);
+    if (zui_macos_host_ax_queried(w->queue)) s.flags |= ZH_SCREEN_AX_ON;
+    zh_put_screen(win, &s);
 }
 
 static void life(uint32_t what) { zh_push(0, ZH_EV_LIFE, &what, 1, NULL, 0, 0, NULL, 0); }
+static void ask_to_quit(void) { zh_push(0, ZH_EV_QUIT, (uint32_t[]){ ZH_QUIT_SYSTEM }, 1, NULL, 0, 0, NULL, 0); }
 
-// Something about the window, the display or the settings has changed.
+// Something about a window, the display or the settings has changed.
 static void look_around(void) {
     g_look = false;
-    put_screen();
-    bool active = GetForegroundWindow() == g_hwnd, minimized = IsIconic(g_hwnd) != 0;
-    if (minimized != g_minimized) {
-        g_minimized = minimized;
-        zwb_win_set_paused(g_window, !g_frames || minimized);
-        life(minimized ? ZH_LIFE_BACKGROUND : ZH_LIFE_FOREGROUND);
+    zh_screen_info look = look_now();
+    HWND front = GetForegroundWindow();
+    bool active = false, hidden = true;
+    for (uint32_t win = ZH_FIRST; win <= ZH_WINDOWS; win++) {
+        host_window *w = &g_wins[win];
+        if (!w->hwnd) continue;
+        put_screen(win, look);
+        bool minimized = IsIconic(w->hwnd) != 0;
+        if (minimized != w->minimized) { w->minimized = minimized; zwb_win_set_paused(w->id, !w->frames || minimized); }
+        if (w->hwnd == front) active = true;
+        if (!minimized) hidden = false;
     }
+    // The app is hidden when all of its windows are, and active while one of them is.
+    if (hidden != g_hidden) { g_hidden = hidden; life(hidden ? ZH_LIFE_BACKGROUND : ZH_LIFE_FOREGROUND); }
     if (active != g_active) { g_active = active; life(active ? ZH_LIFE_ACTIVE : ZH_LIFE_INACTIVE); }
 }
 
@@ -120,14 +155,16 @@ static bool system_loops(void) {
     return GetGUIThreadInfo(GetCurrentThreadId(), &at) && (at.flags & (GUI_INMOVESIZE | GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE));
 }
 
-static void turn_of_app(void) {
-    if (!g_pump || g_ending || GetCurrentFiber() != g_pump || !system_loops()) return;
+// The app does what there is to do, until it waits again.
+static void turn(void) {
     g_inside = true;
     zwb_guard_beat();
     SwitchToFiber(g_app);
     g_inside = false;
     zwb_guard_rest();
 }
+
+static void turn_of_app(void) { if (g_pump && !g_leaving && GetCurrentFiber() == g_pump && system_loops()) turn(); }
 
 static void CALLBACK pump(void *arg) {
     (void)arg;
@@ -138,81 +175,147 @@ static void CALLBACK pump(void *arg) {
     }
 }
 
-static void on_frame(void *user) { g_theirs.f.on_frame(user); turn_of_app(); }
-static void on_state(void *user) { g_look = true; g_theirs.f.on_state(user); }
+static void on_frame(void *user) { if (window_of(user)) { g_theirs.f.on_frame(user); turn_of_app(); } }
+static void on_state(void *user) { if (window_of(user)) { g_look = true; g_theirs.f.on_state(user); } }
+static void on_close(void *user) { if (window_of(user)) { g_theirs.f.on_close(user); turn_of_app(); } }
 
 static void on_resize(void *user, uint32_t w_px, uint32_t h_px, float scale, int live) {
-    if (IsIconic(g_hwnd)) return;
+    const host_window *w = window_of(user);
+    if (!w || IsIconic(w->hwnd)) return;
     g_theirs.f.on_resize(user, w_px, h_px, scale, live);
     turn_of_app();
 }
 
-static void on_wake(void *user) {
-    ((void (*)(void *))(uintptr_t)zui_loop_cb_wake())(user);
-    turn_of_app();
+static void on_wake(uint64_t user) { (void)user; g_look = true; turn_of_app(); }
+
+// The first signal of the console asks the app, the second ends it.
+static int32_t on_trigger(uint64_t user, uint32_t reason, uint32_t arg) {
+    (void)user; (void)arg;
+    enum { STOP = 1, SIGNAL = 2 };
+    if (reason == SIGNAL && !g_signaled) { g_signaled = true; ask_to_quit(); return 0; }
+    if (reason == STOP || reason == SIGNAL) g_stopped = true;
+    return g_stopped;
+}
+
+// Windows wants the answer as the result of the message, and shows the person who holds it up when that takes more than five seconds. The app has said no
+// when it calls `zh_stay`, yes when it closes its last window, and needs time when it only waits again.
+static int32_t on_session(void *hwnd, uint32_t what) {
+    if (what == ZWB_SESSION_STAYS) { ShutdownBlockReasonDestroy(hwnd); return 0; }
+    if (!g_pump || g_leaving || GetCurrentFiber() != g_pump) return what == ZWB_SESSION_ASKS;
+    if (what == ZWB_SESSION_ENDS) {
+        // Nobody waited for the answer. The process may be gone as soon as this returns.
+        g_stopped = true;
+        turn();
+        return 0;
+    }
+    if (g_asks) return 0;
+    g_asks = hwnd;
+    g_stays = false;
+    ShutdownBlockReasonCreate(hwnd, L"There is something to save first.");
+    ask_to_quit();
+    turn();
+    while (!g_leaving && !g_stays && !g_stopped) {
+        uint32_t events, woke;
+        g_step = zwb_loop_pump_step(g_timeout, &events, &woke);
+        // The last window may have gone in the middle of that.
+        if (!g_leaving) turn();
+    }
+    g_asks = NULL;
+    return !g_stays;
 }
 
 // ---- The contract ----
 
-static void let_go(void) {
-    if (g_window) zwb_win_destroy(g_window);
-    zui_macos_host_destroy(g_queue);
-    g_queue = g_window = 0;
-    g_hwnd = NULL;
-}
-
-static int32_t win_open(uint32_t win, const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device) {
-    (void)gpu_device;
-    if (g_window) return ZH_UNAVAILABLE;
-    g_queue = zui_macos_host_create();
-    if (!g_queue) return ZH_UNAVAILABLE;
-    memcpy(&g_theirs, (const void *)(uintptr_t)zui_macos_host_ptr(g_queue), sizeof g_theirs);
-    window_calls ours = g_theirs;
-    ours.f.on_frame = on_frame;
-    ours.f.on_resize = on_resize;
-    ours.f.on_state = on_state;
-    void *hwnd = NULL;
-    int32_t rc = zwb_win_open_plain(title, w, h, bg_rgb, flags & ZH_OPEN_CAPTURE, &ours, &g_window, &hwnd);
-    if (rc) { g_window = 0; let_go(); return rc; }
-    g_hwnd = hwnd;
-    if (zwb_loop_pump_begin(g_queue, zui_loop_cb_ready(), zui_loop_cb_stopped(), (uint64_t)(uintptr_t)on_wake, zui_loop_cb_trigger(), 1, 0)) { let_go(); return ZH_UNAVAILABLE; }
+static bool begin(void) {
+    if (zwb_loop_pump_begin(0, 0, 0, (uint64_t)(uintptr_t)on_wake, (uint64_t)(uintptr_t)on_trigger, 1, 0)) return false;
+    zwb_loop_on_session(on_session);
     g_was_fiber = IsThreadAFiber() != 0;
     g_app = g_was_fiber ? GetCurrentFiber() : ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH);
-    // Without fibers everything works but the live size.
+    // Without fibers everything works but the live size, and a logout is not held.
     g_pump = g_app ? CreateFiberEx(64u << 10, 1u << 20, FIBER_FLAG_FLOAT_SWITCH, pump, NULL) : NULL;
-    g_inside = g_ending = g_active = g_minimized = g_frames = false;
-    g_look = true;
+    g_inside = g_leaving = g_active = g_hidden = g_signaled = g_stopped = false;
     g_guarded = zwb_guard_start(STALL_SAID_MS, 1) == 0;
-    put_screen();
-    zh_put_surface(win, hwnd, ZH_SURFACE_WIN32);
-    return ZH_OK;
+    return true;
 }
 
-static void win_show(uint32_t win) { (void)win; if (g_window) zwb_win_show(g_window); }
-static void win_title(uint32_t win, const char *title) { (void)win; if (g_window) zwb_win_set_title(g_window, (const uint8_t *)title, strlen(title)); }
-
-static void win_close(uint32_t win) {
-    (void)win;
-    if (!g_window) return;
-    g_ending = true;
-    if (g_inside) {
-        // The loop of the system has to end before its fiber can.
-        PostMessageW(g_hwnd, WM_CANCELMODE, 0, 0);
-        SwitchToFiber(g_pump);
-        g_inside = false;
-    }
+static void end(void) {
+    zwb_loop_on_session(NULL);
     if (g_guarded) zwb_guard_stop();
     uint32_t a, b, c, d;
     zwb_loop_pump_end(&a, &b, &c, &d);
     if (g_pump) DeleteFiber(g_pump);
     if (g_app && !g_was_fiber) ConvertFiberToThread();
     g_app = g_pump = NULL;
-    let_go();
-    g_last_cursor = -1;
+}
+
+static void let_go(host_window *w) {
+    if (w->id) zwb_win_destroy(w->id);
+    zui_macos_host_destroy(w->queue);
+    *w = (host_window){ 0 };
+}
+
+static int32_t win_open(uint32_t win, const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device) {
+    (void)gpu_device;
+    if (flags & ZH_OPEN_PANEL) return ZH_UNAVAILABLE;
+    host_window *at = &g_wins[win];
+    at->queue = zui_macos_host_create();
+    if (!at->queue) return ZH_UNAVAILABLE;
+    memcpy(&g_theirs, (const void *)(uintptr_t)zui_macos_host_ptr(at->queue), sizeof g_theirs);
+    window_calls ours = g_theirs;
+    ours.f.on_frame = on_frame;
+    ours.f.on_resize = on_resize;
+    ours.f.on_close = on_close;
+    ours.f.on_state = on_state;
+    void *hwnd = NULL;
+    int32_t rc = zwb_win_open_plain(title, w, h, bg_rgb, flags & ZH_OPEN_CAPTURE, &ours, &at->id, &hwnd);
+    if (rc) { at->id = 0; let_go(at); return rc; }
+    if (!g_open && !begin()) { let_go(at); return ZH_UNAVAILABLE; }
+    g_open++;
+    at->hwnd = hwnd;
+    at->cursor = -1;
+    g_look = true;
+    put_screen(win, look_now());
+    zh_put_surface(win, hwnd, ZH_SURFACE_WIN32);
+    return ZH_OK;
+}
+
+static void win_show(uint32_t win) { zwb_win_show(g_wins[win].id); }
+static void win_front(uint32_t win) { zwb_win_focus(g_wins[win].id); }
+static void win_title(uint32_t win, const char *title) { zwb_win_set_title(g_wins[win].id, (const uint8_t *)title, strlen(title)); }
+static uint32_t win_stand(uint32_t win, float place[4]) { return zwb_win_stand(g_wins[win].id, place); }
+static uint64_t win_native(uint32_t win) { return g_wins[win].id; }
+static void win_stay(void) { g_stays = true; }
+
+static void win_place(uint32_t win, const float place[4]) {
+    zwb_win_set_place(g_wins[win].id, place);
+    put_screen(win, look_now());
+}
+
+static void win_close(uint32_t win) {
+    host_window *w = &g_wins[win];
+    if (!w->hwnd) return;
+    bool last = g_open == 1u;
+    if (g_inside) {
+        GUITHREADINFO at = { .cbSize = sizeof at };
+        GetGUIThreadInfo(GetCurrentThreadId(), &at);
+        HWND busy = at.hwndMoveSize ? at.hwndMoveSize : at.hwndMenuOwner;
+        // The loop of the system has to end before its window or its fiber can. That of another window goes on.
+        if (last || (busy == w->hwnd && !g_asks)) {
+            if (busy) PostMessageW(busy, WM_CANCELMODE, 0, 0);
+            g_leaving = true;
+            SwitchToFiber(g_pump);
+            g_leaving = g_inside = false;
+        }
+    }
+    if (last) end();
+    let_go(w);
+    g_open--;
+    if (g_heard == win) g_heard = 0;
+    g_look = true;
 }
 
 static int32_t win_wait(uint32_t timeout_ms) {
-    if (!g_queue) return ZH_STOPPED;
+    if (!g_open || g_stopped) return ZH_STOPPED;
     if (g_look) { look_around(); timeout_ms = 0; }
     g_step = 0;
     if (g_pump) {
@@ -226,49 +329,48 @@ static int32_t win_wait(uint32_t timeout_ms) {
         uint32_t events, woke;
         g_step = zwb_loop_pump_step(timeout_ms, &events, &woke);
     }
-    uint32_t ready, wakes, reason = 0;
-    zui_loop_state_poll(g_queue, &ready, &wakes, &reason);
-    zui_loop_state_reset(g_queue);
     if (g_look) look_around();
-    return g_step || reason == 1u || reason == 2u ? ZH_STOPPED : ZH_OK;  // asked to stop, or a signal
+    return g_step || g_stopped ? ZH_STOPPED : ZH_OK;
 }
 
 static int32_t win_poll(uint32_t *win, uint32_t *u, float *f, uint64_t *ts_ns, uint8_t *chars, uint32_t *chars_len) {
-    if (!g_queue) return ZH_EV_NONE;
-    *win = ZH_FIRST;
-    int32_t kind = zui_macos_host_poll(g_queue, u, 8, f, 4, ts_ns, chars, 16, chars_len);
-    if (kind == ZUI_EV_RESIZE) put_screen();
+    uint32_t first = 0;
+    uint64_t place = 0, at = 0;
+    for (uint32_t i = ZH_FIRST; i <= ZH_WINDOWS; i++) if (zui_macos_host_waits(g_wins[i].queue, &at) && (!first || at < place)) { place = at; first = i; }
+    if (!first) return ZH_EV_NONE;
+    *win = g_heard = first;
+    int32_t kind = zui_macos_host_poll(g_wins[first].queue, u, 8, f, 4, ts_ns, chars, 16, chars_len);
+    if (kind == ZUI_EV_RESIZE) put_screen(first, look_now());
     return kind == ZUI_EV_RESIZE || kind == ZUI_EV_STATE ? ZH_EV_WAKE : kind;
 }
 
-static int32_t win_text(uint8_t *out, size_t cap, uint32_t *len) { return g_queue ? zui_macos_host_event_text(g_queue, out, cap, len) : -1; }
+static int32_t win_text(uint8_t *out, size_t cap, uint32_t *len) { return g_heard ? zui_macos_host_event_text(g_wins[g_heard].queue, out, cap, len) : -1; }
 
 static void win_frames(uint32_t win, int on) {
-    (void)win;
-    g_frames = on != 0;
-    if (g_window) zwb_win_set_paused(g_window, !on || g_minimized);
+    host_window *w = &g_wins[win];
+    w->frames = on != 0;
+    zwb_win_set_paused(w->id, !on || w->minimized);
 }
 
 static void win_cursor(uint32_t win, int kind) {
-    (void)win;
-    if (!g_window || kind == g_last_cursor) return;
-    g_last_cursor = kind;
-    zwb_win_set_cursor(g_window, kind);
+    if (kind == g_wins[win].cursor) return;
+    g_wins[win].cursor = kind;
+    zwb_win_set_cursor(g_wins[win].id, kind);
 }
 
 static void win_editor(uint32_t win, const zh_editor *e) {
-    (void)win;
-    if (!g_queue || !e) return;
-    zui_macos_host_set_text_active(g_queue, e->active ? 1 : 0);
-    if (e->active) zwb_win_set_caret(g_window, e->caret[0], e->caret[1], e->caret[2], e->caret[3]);
-    else zwb_win_set_caret(g_window, 0.0f, 0.0f, 0.0f, 0.0f);
+    const host_window *w = &g_wins[win];
+    if (!w->hwnd || !e) return;
+    zui_macos_host_set_text_active(w->queue, e->active ? 1 : 0);
+    if (e->active) zwb_win_set_caret(w->id, e->caret[0], e->caret[1], e->caret[2], e->caret[3]);
+    else zwb_win_set_caret(w->id, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
 static void win_ax(uint32_t win, const uint8_t *packed, size_t len, const uint32_t *dropped, size_t dropped_count, int layout_changed, uint32_t focus_index, uint32_t focus_generation) {
-    (void)win;
-    if (!g_queue || !g_window) return;
-    zui_macos_host_set_ax_tree(g_queue, packed, len, dropped, dropped_count);
-    zwb_win_ax_changed(g_window, layout_changed, focus_index, focus_generation);
+    const host_window *w = &g_wins[win];
+    if (!w->hwnd) return;
+    zui_macos_host_set_ax_tree(w->queue, packed, len, dropped, dropped_count);
+    zwb_win_ax_changed(w->id, layout_changed, focus_index, focus_generation);
 }
 
 static void win_wake(void) { zwb_loop_wake(); }
@@ -375,7 +477,7 @@ static int32_t win_info(uint32_t what, char *out, size_t cap) {
 }
 
 static int32_t watch_start(uint32_t slot, uint32_t what, int32_t of) {
-    if (!g_queue) return ZH_UNAVAILABLE;
+    if (!g_open) return ZH_UNAVAILABLE;
     // A handle has 32 bits that count, and the sign goes on.
     return (what == ZH_WATCH_EXIT ? zwb_loop_watch_proc(slot, (uint32_t)of) : zwb_loop_watch_handle(slot, (uint64_t)(int64_t)of)) ? ZH_STOPPED : ZH_OK;
 }
@@ -394,9 +496,10 @@ __attribute__((constructor)) static void win_register(void) {
         .open = win_open, .show = win_show, .close = win_close, .wait = win_wait, .poll = win_poll, .text = win_text, .frames = win_frames,
         .editor = win_editor, .cursor = win_cursor, .title = win_title, .ax = win_ax, .ask = win_ask, .info = win_info, .wake = win_wake,
         .watcher = &watcher,
+        .front = win_front, .stand = win_stand, .place = win_place, .displays = zwb_win_rooms, .native = win_native, .stay = win_stay,
     };
     s.uses = UINT64_MAX;  // nothing has to be declared
-    s.caps = 1ull << 2 | 1ull << 6;  // Clipboard, OpenUrl
+    s.caps = ZH_CAN_MANY_WINDOWS | 1ull << 2 | 1ull << 6;  // Clipboard, OpenUrl
     zh_register(&s);
 }
 #endif
