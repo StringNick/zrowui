@@ -16,6 +16,9 @@
 // In the field for the name of a person, which a generic credential of ours leaves empty.
 static const wchar_t MARK[] = L"zrowui.parts";
 
+// What an entry holds, since Windows 7. The headers of MinGW, which a build on another system uses, still say 512.
+enum { ENTRY_BYTES = 5 * 512 };
+
 static int32_t answer(DWORD e, uint8_t *why, size_t cap) {
     switch (e) {
     case ERROR_SUCCESS: return ZSEC_OK;
@@ -56,7 +59,7 @@ int32_t zsec_entry_read(const uint8_t *target, size_t target_len, uint8_t *out, 
 }
 
 int32_t zsec_entry_write(const uint8_t *target, size_t target_len, const uint8_t *label, size_t label_len, const uint8_t *value, size_t value_len, uint32_t mark, uint8_t *why, size_t why_cap) {
-    if (value_len > CRED_MAX_CREDENTIAL_BLOB_SIZE) return ZSEC_TOO_LARGE;
+    if (value_len > ENTRY_BYTES) return ZSEC_TOO_LARGE;
     wchar_t *t = wide(target, target_len), *shown = wide(label, label_len);
     // The system has room for so many characters, and a cut label is better than no secret.
     if (shown && wcslen(shown) > CRED_MAX_STRING_LENGTH) shown[CRED_MAX_STRING_LENGTH] = 0;
