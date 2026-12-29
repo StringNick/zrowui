@@ -1,5 +1,5 @@
-// Wayland on Linux: the connection, its windows, and one turn of the loop. On it stand the host contract (pkg/host/c/zh.h), with one window and the event queue
-// of ui_host_shim.c, at the end of this file, and the windows of a desktop app in linux_windows.c.
+// Wayland on Linux: the connection, its windows, and one turn of the loop. On it stand the host contract (pkg/host/c/zh.h), with an event queue of
+// ui_host_shim.c for each window, at the end of this file, and the windows of a desktop app in linux_windows.c.
 #if defined(__linux__) && !defined(__ANDROID__)
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -36,6 +36,8 @@ static int g_wake = -1;
 static volatile sig_atomic_t g_signal;
 static uint32_t g_hearing;       // how many want the signals
 static struct sigaction g_old_int, g_old_term;
+static zlx_win *g_raised;        // the window that `g_token` is for
+static void *g_token;
 
 uint64_t zlx_now(void) { return zh_now_ns(); }
 
@@ -95,7 +97,7 @@ static void put_screen(const zlx_win *w) {
     if (look.dark) s.flags |= ZH_SCREEN_DARK;
     if (look.still) s.flags |= ZH_SCREEN_REDUCED_MOTION;
     if (look.contrast) s.flags |= ZH_SCREEN_CONTRAST;
-    zh_put_screen(ZH_FIRST, &s);
+    zh_put_screen(w->hosted, &s);
 }
 
 static void commit(const zlx_win *w) { if (w->mapped) REQ(w->surface, wl_surface_commit); }
@@ -207,7 +209,7 @@ static int on_registry(const void *kind, void *target, uint32_t op, const struct
         { &zlx.seat, &zlx_wl_seat, 8, on_seat }, { &zlx.wm, &zlx_xdg_wm_base, 6, on_wm }, { &zlx.viewporter, &zlx_wp_viewporter, 1, NULL },
         { &zlx.fractions, &zlx_wp_fractional_scale_manager_v1, 1, NULL }, { &zlx.decorations, &zlx_zxdg_decoration_manager_v1, 1, NULL },
         { &zlx.cursor_shapes, &zlx_wp_cursor_shape_manager_v1, 1, NULL }, { &zlx.texts, &zlx_zwp_text_input_manager_v3, 1, NULL },
-        { &zlx.data_devices, &zlx_wl_data_device_manager, 3, NULL },
+        { &zlx.data_devices, &zlx_wl_data_device_manager, 3, NULL }, { &zlx.activation, &zlx_xdg_activation_v1, 1, NULL },
     };
     for (size_t i = 0; i < sizeof wanted / sizeof wanted[0]; i++) {
         if (*wanted[i].at || strcmp(what, wanted[i].iface->name)) continue;
@@ -285,10 +287,6 @@ static int on_xdg_surface(const void *kind, void *target, uint32_t op, const str
     if (op != xdg_surface_EV_configure) return 0;
     bool was_free = !o->maximized && !o->fullscreen && !o->tiled, first = !o->configured;
     bool turned = first || o->active != o->new_active || o->maximized != o->new_max || o->fullscreen != o->new_full, hid = o->suspended != o->new_suspended;
-    if (o->hosted && (o->active != o->new_active || first)) {
-        uint32_t life = o->new_active ? ZH_LIFE_ACTIVE : ZH_LIFE_INACTIVE;
-        zh_push(0, ZH_EV_LIFE, &life, 1, NULL, 0, 0, NULL, 0);
-    }
     o->maximized = o->new_max;
     o->fullscreen = o->new_full;
     o->tiled = o->new_tiled;
@@ -307,7 +305,9 @@ static int on_xdg_surface(const void *kind, void *target, uint32_t op, const str
     zlx_put_size(o);
     // A new size is shown with the frame the app draws for it. The rest would wait for a frame that nobody needs.
     if (same) commit(o);
-    if (!o->hosted && hid) o->calls->on_visibility(o->calls->user);
+    // Seen again: what is on the surface may be old.
+    if (o->hosted && hid) zh_push(o->hosted, o->suspended ? ZH_EV_WAKE : ZH_EV_FRAME, NULL, 0, NULL, 0, 0, NULL, 0);
+    else if (!o->hosted && hid) o->calls->on_visibility(o->calls->user);
     else if (!o->hosted && turned) o->calls->on_state(o->calls->user);
     return 0;
 }
@@ -317,7 +317,7 @@ static int on_frame(const void *kind, void *target, uint32_t op, const struct wl
     zlx_win *w = (zlx_win *)kind;
     WL(wl_proxy_destroy)(w->frame_done);
     w->frame_done = NULL;
-    if (w->frames && w->hosted) zh_push_frame(ZH_FIRST, frame_ms(w));
+    if (w->frames && w->hosted) zh_push_frame(w->hosted, frame_ms(w));
     else if (w->frames) w->calls->on_frame(w->calls->user);
     return 0;
 }
@@ -366,7 +366,7 @@ void zlx_disconnect(void) {
     if (g_connected == 0u || --g_connected > 0u) return;
     zlx_input_close();
     void **globals[] = { &zlx.registry, &zlx.compositor, &zlx.subcompositor, &zlx.shm, &zlx.seat, &zlx.wm, &zlx.viewporter, &zlx.fractions,
-                         &zlx.decorations, &zlx.cursor_shapes, &zlx.texts, &zlx.data_devices };
+                         &zlx.decorations, &zlx.cursor_shapes, &zlx.texts, &zlx.data_devices, &zlx.activation };
     for (size_t i = 0; i < sizeof globals / sizeof globals[0]; i++) zlx_drop(globals[i], -1);
     for (int i = 0; i < MAX_OUTPUTS; i++) if (g_outputs[i].proxy) WL(wl_proxy_destroy)(g_outputs[i].proxy);
     WL(wl_display_flush)(zlx.display);
@@ -410,6 +410,7 @@ static void leave_role(zlx_win *w) {
 void zlx_destroy(zlx_win *w) {
     if (!w || !w->used) return;
     zlx_input_gone(w);
+    if (g_raised == w) { g_raised = NULL; zlx_drop(&g_token, xdg_activation_token_v1_destroy); }
     zlx_frame_close(w);
     leave_role(w);
     zlx_drop(&w->fraction, wp_fractional_scale_v1_destroy);
@@ -464,7 +465,7 @@ static bool hear_wayland(int ms) {
     return WL(wl_display_dispatch_pending)(zlx.display) >= 0;
 }
 
-zlx_win *zlx_open(const zlx_calls *calls, bool hosted, const zlx_wish *wish) {
+zlx_win *zlx_open(const zlx_calls *calls, uint32_t hosted, const zlx_wish *wish) {
     zlx_win *w = NULL;
     for (int i = 0; i < ZLX_WINDOWS && !w; i++) if (!zlx_wins[i].used) w = &zlx_wins[i];
     if (!w || !zlx.display) return NULL;
@@ -499,6 +500,28 @@ void zlx_name(zlx_win *w, const char *title) {
     free(w->title);
     w->title = strdup(title);
     REQ(w->toplevel, xdg_toplevel_set_title, title);
+}
+
+static int on_token(const void *kind, void *target, uint32_t op, const struct wl_message *m, union wl_argument *a) {
+    (void)kind; (void)m;
+    if (op != xdg_activation_token_v1_EV_done) return 0;
+    if (g_raised) REQ(zlx.activation, xdg_activation_v1_activate, a[0].s, g_raised->surface);
+    g_raised = NULL;
+    g_token = NULL;
+    zlx_drop(&target, xdg_activation_token_v1_destroy);
+    return 0;
+}
+
+// The compositor decides, by what the person did last: a token that no press stands behind may do nothing.
+void zlx_raise(zlx_win *w) {
+    if (!zlx.activation || w->active) return;
+    zlx_drop(&g_token, xdg_activation_token_v1_destroy);
+    g_raised = w;
+    g_token = NEW(zlx.activation, xdg_activation_v1_get_activation_token, xdg_activation_token_v1, NULL);
+    zlx_listen(g_token, on_token);
+    if (zlx.seat && zlx.serial) REQ(g_token, xdg_activation_token_v1_set_serial, zlx.serial, zlx.seat);
+    if (zlx.keys) REQ(g_token, xdg_activation_token_v1_set_surface, zlx.keys->surface);
+    REQ(g_token, xdg_activation_token_v1_commit);
 }
 
 void zlx_limits(zlx_win *w, uint32_t min_w, uint32_t min_h, uint32_t max_w, uint32_t max_h) {
@@ -583,11 +606,18 @@ int32_t zlx_turn(uint32_t timeout_ms, struct pollfd *more, uint32_t count) {
 
 // ---- The contract ----
 
-static uint64_t g_queue;         // zui_macos_host_*: events of input for the app
-static zlx_win *g_host;
-static bool g_stopped;
+typedef struct lx_win {
+    uint64_t queue;              // zui_macos_host_*: events of input for the app
+    zlx_win *w;                  // both 0 while no window has the number
+} lx_win;
 
-// ---- Triple-buffered wl_shm CPU boot presenter ----
+static lx_win g_wins[ZH_WINDOWS + 1u];  // by number
+static uint32_t g_open, g_heard, g_life;  // how many there are, whose event was polled last, and ZH_LIFE_* as it was told last
+static bool g_stopped, g_asked;           // a signal asks, the next one stops
+
+// ---- Triple-buffered wl_shm CPU boot presenter, for the first window ----
+
+static zlx_win *boot_win(void) { return g_wins[ZH_FIRST].w; }
 
 enum { ZLX_SHM_SLOTS = 3 };
 typedef struct zlx_shm_slot {
@@ -654,7 +684,7 @@ static int32_t linux_cpu_boot_enabled(void) {
                 strcasecmp(env, "false") == 0 || strcasecmp(env, "no") == 0)) {
         return 0;
     }
-    return (g_host && zlx.shm && !g_shm_retired) ? 1 : 0;
+    return (boot_win() && zlx.shm && !g_shm_retired) ? 1 : 0;
 }
 
 static int32_t linux_cpu_boot_present(uint32_t w, uint32_t h, const float *clear_4, size_t clear_len,
@@ -662,7 +692,8 @@ static int32_t linux_cpu_boot_present(uint32_t w, uint32_t h, const float *clear
                                       const uint32_t *batches_7, size_t batches_len,
                                       const uint8_t *mask_px, size_t mask_len, uint32_t mask_w, uint32_t mask_h,
                                       const uint8_t *color_px, size_t color_len, uint32_t color_w, uint32_t color_h) {
-    if (!g_host || !g_host->surface || !zlx.shm || g_shm_retired) return 0;
+    const zlx_win *win = boot_win();
+    if (!win || !zlx.shm || g_shm_retired) return 0;
     if (w == 0u || h == 0u || !clear_4 || clear_len < 4u || (batches_len % 7u) != 0u) return 0;
     if (instance_count > 0u && instances_ptr == 0u) return 0;
     if (batches_len / 7u > (size_t)UINT32_MAX) return 0;
@@ -689,9 +720,9 @@ static int32_t linux_cpu_boot_present(uint32_t w, uint32_t h, const float *clear
         return 0;
     }
     slot->busy = true;
-    REQ(g_host->surface, wl_surface_attach, slot->buffer, 0, 0);
-    REQ(g_host->surface, wl_surface_damage, 0, 0, 0x7FFFFFFF, 0x7FFFFFFF);
-    REQ(g_host->surface, wl_surface_commit);
+    REQ(win->surface, wl_surface_attach, slot->buffer, 0, 0);
+    REQ(win->surface, wl_surface_damage, 0, 0, 0x7FFFFFFF, 0x7FFFFFFF);
+    REQ(win->surface, wl_surface_commit);
     WL(wl_display_flush)(zlx.display);
     return 1;
 }
@@ -706,75 +737,112 @@ static void linux_cpu_boot_retire(void) {
     }
 }
 
-static void linux_close(uint32_t win) {
-    (void)win;
-    for (int i = 0; i < ZLX_SHM_SLOTS; i++) shm_slot_free(&g_shm_slots[i]);
-    g_shm_retired = false;
-    if (g_host) {
-        zlx_destroy(g_host);
-        zlx_signals(false);
-        zlx_disconnect();
-        g_host = NULL;
-    }
-    if (g_queue) zui_macos_host_destroy(g_queue);
-    g_queue = 0;
-}
-
 static int32_t linux_open(uint32_t win, const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device) {
     (void)flags; (void)gpu_device;
-    if (g_host || !zlx_connect()) return ZH_UNAVAILABLE;
-    g_shm_retired = false;
-    g_queue = zui_macos_host_create();
+    if (!zlx_connect()) return ZH_UNAVAILABLE;
+    lx_win *at = &g_wins[win];
     const zlx_wish wish = { .title = title, .w = w, .h = h, .bg = bg_rgb };
-    g_host = g_queue ? zlx_open((const zlx_calls *)(uintptr_t)zui_macos_host_ptr(g_queue), true, &wish) : NULL;
-    if (!g_host) { zlx_disconnect(); linux_close(win); return ZH_UNAVAILABLE; }
-    g_stopped = false;
+    at->queue = zui_macos_host_create();
+    at->w = at->queue ? zlx_open((const zlx_calls *)(uintptr_t)zui_macos_host_ptr(at->queue), win, &wish) : NULL;
+    if (!at->w) {
+        if (at->queue) zui_macos_host_destroy(at->queue);
+        *at = (lx_win){ 0 };
+        zlx_disconnect();
+        return ZH_UNAVAILABLE;
+    }
+    if (g_open++ == 0u) { g_stopped = g_asked = g_shm_retired = false; g_life = 0u; }
     zlx_signals(true);
-    zh_put_surface(win, g_host->surface, ZH_SURFACE_WAYLAND);
+    zh_put_surface(win, at->w->surface, ZH_SURFACE_WAYLAND);
     return ZH_OK;
 }
 
+static void linux_close(uint32_t win) {
+    lx_win *at = &g_wins[win];
+    if (win == ZH_FIRST) {
+        for (int i = 0; i < ZLX_SHM_SLOTS; i++) shm_slot_free(&g_shm_slots[i]);
+        g_shm_retired = true;
+    }
+    zlx_destroy(at->w);
+    zui_macos_host_destroy(at->queue);
+    *at = (lx_win){ 0 };
+    if (g_heard == win) g_heard = 0u;
+    g_open--;
+    zlx_signals(false);
+    zlx_disconnect();
+}
+
 // The first frame is on the surface, which is what shows a window of Wayland.
-static void linux_show(uint32_t win) { (void)win; if (g_host) g_host->mapped = true; }
+static void linux_show(uint32_t win) { g_wins[win].w->mapped = true; }
+
+// The compositor tells no client where its window stands.
+static uint32_t linux_stand(uint32_t win, float place[4]) { (void)place; return g_wins[win].w->suspended ? 0u : ZH_STAND_SEEN; }
+
+static uint32_t linux_displays(float *rows, uint32_t cap) {
+    zlx_display all[MAX_OUTPUTS];
+    uint32_t n = zlx_displays(all, MAX_OUTPUTS);
+    for (uint32_t i = 0; i < n && i < cap; i++) memcpy(rows + i * 4u, (float[]){ all[i].x, all[i].y, all[i].w, all[i].h }, 4u * sizeof *rows);
+    return n;
+}
+
+// The app is active while one of its windows is. The keys go from one to the next within a turn, and that is not told.
+static void tell_life(void) {
+    uint32_t life = ZH_LIFE_INACTIVE;
+    for (uint32_t win = ZH_FIRST; win <= ZH_WINDOWS; win++) if (g_wins[win].w && g_wins[win].w->active) life = ZH_LIFE_ACTIVE;
+    if (life == g_life) return;
+    g_life = life;
+    zh_push(0, ZH_EV_LIFE, &life, 1, NULL, 0, 0, NULL, 0);
+}
 
 static int32_t linux_wait(uint32_t timeout_ms) {
-    if (!g_host || g_stopped) return ZH_STOPPED;
+    if (!g_open || g_stopped) return ZH_STOPPED;
+    tell_life();
     int32_t turn = zlx_turn(timeout_ms, NULL, 0);
-    if (turn == ZLX_TURN_LOST || turn & ZLX_TURN_SIGNAL) { g_stopped = true; return ZH_STOPPED; }
-    if (turn & ZLX_TURN_WOKEN) put_screen(g_host);  // the desktop may have become dark
+    bool again = turn != ZLX_TURN_LOST && turn & ZLX_TURN_SIGNAL && g_asked;
+    if (turn == ZLX_TURN_LOST || again) { g_stopped = true; return ZH_STOPPED; }
+    if (turn & ZLX_TURN_SIGNAL) { g_asked = true; zh_push(0, ZH_EV_QUIT, (uint32_t[]){ ZH_QUIT_SYSTEM }, 1, NULL, 0, 0, NULL, 0); }
+    // The desktop may have become dark.
+    if (turn & ZLX_TURN_WOKEN) for (uint32_t win = ZH_FIRST; win <= ZH_WINDOWS; win++) if (g_wins[win].w) put_screen(g_wins[win].w);
+    tell_life();
     return ZH_OK;
 }
 
 static int32_t linux_poll(uint32_t *win, uint32_t *u, float *f, uint64_t *ts_ns, uint8_t *chars, uint32_t *chars_len) {
-    *win = ZH_FIRST;
-    return g_queue ? zui_macos_host_poll(g_queue, u, 8, f, 4, ts_ns, chars, 16, chars_len) : ZH_EV_NONE;
+    uint32_t first = 0u;
+    uint64_t place = 0u, at = 0u;
+    for (uint32_t i = ZH_FIRST; i <= ZH_WINDOWS; i++) if (zui_macos_host_waits(g_wins[i].queue, &at) && (!first || at < place)) { place = at; first = i; }
+    if (!first) return ZH_EV_NONE;
+    *win = g_heard = first;
+    return zui_macos_host_poll(g_wins[first].queue, u, 8, f, 4, ts_ns, chars, 16, chars_len);
 }
 
-static int32_t linux_text(uint8_t *out, size_t cap, uint32_t *len) { return g_queue ? zui_macos_host_event_text(g_queue, out, cap, len) : -1; }
-static void linux_frames(uint32_t win, int on) { (void)win; if (g_host) g_host->frames = on != 0; }
-static void linux_cursor(uint32_t win, int kind) { (void)win; if (g_host) zlx_input_cursor(g_host, kind); }
-static void linux_ground(uint32_t win, uint32_t rgb) { (void)win; if (g_host) { zlx_frame_colour(g_host, rgb); commit(g_host); } }
-static void linux_title(uint32_t win, const char *title) { (void)win; if (g_host) zlx_name(g_host, title); }
+static int32_t linux_text(uint8_t *out, size_t cap, uint32_t *len) { return g_heard ? zui_macos_host_event_text(g_wins[g_heard].queue, out, cap, len) : -1; }
+static void linux_frames(uint32_t win, int on) { g_wins[win].w->frames = on != 0; }
+static void linux_cursor(uint32_t win, int kind) { zlx_input_cursor(g_wins[win].w, kind); }
+static void linux_ground(uint32_t win, uint32_t rgb) { zlx_frame_colour(g_wins[win].w, rgb); commit(g_wins[win].w); }
+static void linux_front(uint32_t win) { zlx_raise(g_wins[win].w); }
+static void linux_title(uint32_t win, const char *title) { zlx_name(g_wins[win].w, title); }
 static void *linux_display(void) { return zlx.display; }
 
 static void linux_editor(uint32_t win, const zh_editor *e) {
-    (void)win;
-    if (!g_queue || !e) return;
-    zui_macos_host_set_text_active(g_queue, e->active ? 1 : 0);
-    zlx_input_editor(e->active != 0, (e->traits & ZH_TRAIT_SECURE) != 0, (e->traits & ZH_TRAIT_MULTILINE) != 0, e->caret);
+    if (!e) return;
+    zui_macos_host_set_text_active(g_wins[win].queue, e->active ? 1 : 0);
+    zlx_editor at = { .on = e->active != 0, .secure = (e->traits & ZH_TRAIT_SECURE) != 0, .multiline = (e->traits & ZH_TRAIT_MULTILINE) != 0 };
+    if (at.on) memcpy(at.caret, e->caret, sizeof at.caret);
+    zlx_input_editor(g_wins[win].w, &at);
 }
 
 __attribute__((constructor)) static void linux_register(void) {
     static zh_system s = {
         .open = linux_open, .show = linux_show, .close = linux_close, .wait = linux_wait, .poll = linux_poll, .text = linux_text, .frames = linux_frames,
-        .editor = linux_editor, .cursor = linux_cursor, .ground = linux_ground, .title = linux_title, .ask = zlx_desktop_ask, .info = zlx_desktop_info, .wake = zlx_wake,
+        .editor = linux_editor, .cursor = linux_cursor, .ground = linux_ground, .title = linux_title, .front = linux_front,
+        .stand = linux_stand, .displays = linux_displays, .ask = zlx_desktop_ask, .info = zlx_desktop_info, .wake = zlx_wake,
         .display = linux_display,
         .cpu_boot_enabled = linux_cpu_boot_enabled,
         .cpu_boot_present = linux_cpu_boot_present,
         .cpu_boot_retire = linux_cpu_boot_retire,
     };
     s.uses = UINT64_MAX;  // nothing has to be declared
-    s.caps = 1ull << 2 | 1ull << 6;  // Clipboard, OpenUrl
+    s.caps = ZH_CAN_MANY_WINDOWS | 1ull << 2 | 1ull << 6;  // Clipboard, OpenUrl
     zh_register(&s);
 }
 #endif

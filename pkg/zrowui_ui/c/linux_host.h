@@ -80,10 +80,13 @@ _Static_assert(offsetof(zlx_calls, text_insert) == 15u * sizeof(void *) && offse
 enum { ZLX_PIECES = 4 };
 typedef struct zlx_piece { void *surface, *sub, *viewport; int32_t x, y, w, h; bool shown; } zlx_piece;
 
+// The text field with the caret, which the input method has to know.
+typedef struct zlx_editor { bool on, secure, multiline; float caret[4]; } zlx_editor;
+
 typedef struct zlx_win {
     uint32_t generation;        // of the slot; 0 while no window was in it
     bool used;
-    bool hosted;                // the one window of the host contract: zh_* hears of its size and its life. Any other one calls `calls`
+    uint32_t hosted;            // its number in the host contract: zh_* hears of its size and its life. 0 is another one, which calls `calls`
     const zlx_calls *calls;     // who gets the input
     void *surface, *viewport, *fraction, *xdg_surface, *toplevel, *decoration;
     void *frame_done;           // asked for, not answered
@@ -101,13 +104,14 @@ typedef struct zlx_win {
     zlx_piece pieces[ZLX_PIECES];
     uint32_t hover;
     bool scripted;              // takes events that a test makes up
+    zlx_editor editor;
 } zlx_win;
 enum { ZLX_WINDOWS = 16 };
 extern zlx_win zlx_wins[ZLX_WINDOWS];
 
 // The connection, which all windows share.
 typedef struct zlx_state {
-    void *display, *registry, *compositor, *subcompositor, *shm, *seat, *wm, *viewporter, *fractions, *decorations, *cursor_shapes, *texts, *data_devices;
+    void *display, *registry, *compositor, *subcompositor, *shm, *seat, *wm, *viewporter, *fractions, *decorations, *cursor_shapes, *texts, *data_devices, *activation;
     uint32_t serial;            // of the last press, for what the compositor lets only a person do
     uint32_t press_serial;      // of the last press of a button
     zlx_win *pointer_win;       // the window under the pointer, with its frame
@@ -128,7 +132,7 @@ int zlx_memory(size_t size, void **map);              // a file in memory that a
 bool zlx_connect(void);                               // counted; says on stderr why not
 void zlx_disconnect(void);
 typedef struct zlx_wish { const char *title; uint32_t w, h, min_w, min_h, max_w, max_h, bg; bool maximized, fullscreen; } zlx_wish;
-zlx_win *zlx_open(const zlx_calls *calls, bool hosted, const zlx_wish *wish);  // waits until the compositor has said a size; NULL says why on stderr
+zlx_win *zlx_open(const zlx_calls *calls, uint32_t hosted, const zlx_wish *wish);  // waits until the compositor has said a size; NULL says why on stderr
 void zlx_destroy(zlx_win *w);
 zlx_win *zlx_win_of(void *surface);                   // also for a surface of its frame
 void zlx_put_size(zlx_win *w);
@@ -136,6 +140,7 @@ void zlx_ask_close(zlx_win *w);
 void zlx_limits(zlx_win *w, uint32_t min_w, uint32_t min_h, uint32_t max_w, uint32_t max_h);  // 0 is no limit
 void zlx_name(zlx_win *w, const char *title);
 bool zlx_hide(zlx_win *w);
+void zlx_raise(zlx_win *w);                           // before the others, with the keys, if the compositor lets it
 uint32_t zlx_display_of(const zlx_win *w);            // the id of the first display it is on, 0 for none
 uint32_t zlx_pixels(const zlx_win *w, uint32_t points);
 struct pollfd;
@@ -161,7 +166,7 @@ void zlx_input_seat(uint32_t capabilities);
 void zlx_input_ready(void);                           // all globals are known
 void zlx_input_cursor(zlx_win *w, int kind);
 void zlx_input_gone(const zlx_win *w);                // the window goes away
-void zlx_input_editor(bool on, bool secure, bool multiline, const float *caret);
+void zlx_input_editor(zlx_win *w, const zlx_editor *e);
 uint32_t zlx_input_timers(uint64_t now);              // runs what is due; ms until the next
 int zlx_input_fds(int *fds, int cap);                 // pipes a paste is read from
 void zlx_input_readable(int fd);

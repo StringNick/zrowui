@@ -94,8 +94,7 @@ static zlx_win *g_press_win;        // of the last press of the left button, unt
 
 static void *g_text;               // zwp_text_input_v3
 static zlx_win *g_text_win;        // the window it writes into
-static bool g_text_here, g_text_on, g_text_enabled, g_secure, g_multiline, g_marked;
-static float g_caret[4];
+static bool g_text_here, g_text_enabled, g_marked;
 static char *g_preedit, *g_commit;
 static int32_t g_pre_from, g_pre_to;
 
@@ -366,7 +365,7 @@ static int on_pointer(const void *kind, void *target, uint32_t op, const struct 
 // The host contract knows fingers. In a window of a desktop app one finger is the left button of a mouse.
 static void finger(zlx_win *w, uint32_t action, uint32_t id, float x, float y) {
     static uint32_t first = UINT32_MAX;
-    if (w->hosted) { zh_push_touch(ZH_FIRST, action, id, x, y, 0.0f, zlx_now()); return; }
+    if (w->hosted) { zh_push_touch(w->hosted, action, id, x, y, 0.0f, zlx_now()); return; }
     if (action == ZH_TOUCH_DOWN && first == UINT32_MAX) first = id;
     if (id != first) return;
     g_x = x;
@@ -523,7 +522,8 @@ static int on_keyboard(const void *kind, void *target, uint32_t op, const struct
 
 static void sync_text(bool moved_only) {
     if (!g_text || !g_text_here) return;
-    if (!g_text_on) {
+    const zlx_editor *e = &g_text_win->editor;
+    if (!e->on) {
         if (!g_text_enabled) return;
         g_text_enabled = false;
         REQ(g_text, zwp_text_input_v3_disable);
@@ -535,20 +535,20 @@ static void sync_text(bool moved_only) {
         enum { HINT_HIDDEN = 0x40, HINT_SENSITIVE = 0x80, HINT_MULTILINE = 0x200, PURPOSE_NORMAL = 0, PURPOSE_PASSWORD = 8 };
         g_text_enabled = true;
         REQ(g_text, zwp_text_input_v3_enable);
-        REQ(g_text, zwp_text_input_v3_set_content_type, (g_secure ? HINT_HIDDEN | HINT_SENSITIVE : 0u) | (g_multiline ? HINT_MULTILINE : 0u), g_secure ? PURPOSE_PASSWORD : PURPOSE_NORMAL);
+        REQ(g_text, zwp_text_input_v3_set_content_type, (e->secure ? HINT_HIDDEN | HINT_SENSITIVE : 0u) | (e->multiline ? HINT_MULTILINE : 0u), e->secure ? PURPOSE_PASSWORD : PURPOSE_NORMAL);
     }
-    REQ(g_text, zwp_text_input_v3_set_cursor_rectangle, (int32_t)g_caret[0], (int32_t)g_caret[1], (int32_t)ceilf(g_caret[2]), (int32_t)ceilf(g_caret[3]));
+    REQ(g_text, zwp_text_input_v3_set_cursor_rectangle, (int32_t)e->caret[0], (int32_t)e->caret[1], (int32_t)ceilf(e->caret[2]), (int32_t)ceilf(e->caret[3]));
     REQ(g_text, zwp_text_input_v3_commit);
 }
 
-void zlx_input_editor(bool on, bool secure, bool multiline, const float *caret) {
-    bool same = on == g_text_on && secure == g_secure && multiline == g_multiline;
-    if (same && (!on || !memcmp(caret, g_caret, sizeof g_caret))) return;
-    g_text_on = on;
-    g_secure = secure;
-    g_multiline = multiline;
-    if (on) memcpy(g_caret, caret, sizeof g_caret);
-    else g_marked = false;
+// Each window has its own; the one with the keys counts.
+void zlx_input_editor(zlx_win *w, const zlx_editor *e) {
+    zlx_editor *was = &w->editor;
+    bool same = e->on == was->on && e->secure == was->secure && e->multiline == was->multiline;
+    if (same && (!e->on || !memcmp(e->caret, was->caret, sizeof e->caret))) return;
+    *was = *e;
+    if (g_text_win != w) return;
+    if (!e->on) g_marked = false;
     sync_text(same);
 }
 
@@ -992,7 +992,7 @@ void zlx_input_close(void) {
     keep(&g_commit, NULL);
     free(g_copied);
     g_copied = NULL;
-    g_has_xkb = g_text_here = g_text_on = g_text_enabled = g_marked = g_scrolling = false;
+    g_has_xkb = g_text_here = g_text_enabled = g_marked = g_scrolling = false;
     g_held = g_mods = g_pressed = g_drag_kinds = 0;
     g_new = g_board = g_drag = (offer){ 0 };
     g_drag_win = g_rolled = g_press_win = g_text_win = NULL;

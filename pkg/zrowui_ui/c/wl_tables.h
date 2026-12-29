@@ -41,6 +41,8 @@ extern const struct wl_interface zlx_zxdg_decoration_manager_v1;
 extern const struct wl_interface zlx_zxdg_toplevel_decoration_v1;
 extern const struct wl_interface zlx_zwp_text_input_manager_v3;
 extern const struct wl_interface zlx_zwp_text_input_v3;
+extern const struct wl_interface zlx_xdg_activation_v1;
+extern const struct wl_interface zlx_xdg_activation_token_v1;
 
 // Requests, and events with EV.
 enum {
@@ -76,6 +78,8 @@ enum {
     zxdg_toplevel_decoration_v1_destroy = 0, zxdg_toplevel_decoration_v1_set_mode = 1, zxdg_toplevel_decoration_v1_unset_mode = 2, zxdg_toplevel_decoration_v1_EV_configure = 0,
     zwp_text_input_manager_v3_destroy = 0, zwp_text_input_manager_v3_get_text_input = 1,
     zwp_text_input_v3_destroy = 0, zwp_text_input_v3_enable = 1, zwp_text_input_v3_disable = 2, zwp_text_input_v3_set_surrounding_text = 3, zwp_text_input_v3_set_text_change_cause = 4, zwp_text_input_v3_set_content_type = 5, zwp_text_input_v3_set_cursor_rectangle = 6, zwp_text_input_v3_commit = 7, zwp_text_input_v3_EV_enter = 0, zwp_text_input_v3_EV_leave = 1, zwp_text_input_v3_EV_preedit_string = 2, zwp_text_input_v3_EV_commit_string = 3, zwp_text_input_v3_EV_delete_surrounding_text = 4, zwp_text_input_v3_EV_done = 5,
+    xdg_activation_v1_destroy = 0, xdg_activation_v1_get_activation_token = 1, xdg_activation_v1_activate = 2,
+    xdg_activation_token_v1_set_serial = 0, xdg_activation_token_v1_set_app_id = 1, xdg_activation_token_v1_set_surface = 2, xdg_activation_token_v1_commit = 3, xdg_activation_token_v1_destroy = 4, xdg_activation_token_v1_EV_done = 0,
 };
 
 #ifdef ZLX_TABLES
@@ -508,6 +512,29 @@ static const struct wl_message m_zwp_text_input_v3_events[] = {
     { "done", "u", t_zwp_text_input_v3_events_done },
 };
 const struct wl_interface zlx_zwp_text_input_v3 = { "zwp_text_input_v3", 1, 8, m_zwp_text_input_v3_requests, 6, m_zwp_text_input_v3_events };
+static const struct wl_interface *t_xdg_activation_v1_requests_get_activation_token[] = { &zlx_xdg_activation_token_v1 };
+static const struct wl_interface *t_xdg_activation_v1_requests_activate[] = { NULL, &zlx_wl_surface };
+static const struct wl_message m_xdg_activation_v1_requests[] = {
+    { "destroy", "", NULL },
+    { "get_activation_token", "n", t_xdg_activation_v1_requests_get_activation_token },
+    { "activate", "so", t_xdg_activation_v1_requests_activate },
+};
+const struct wl_interface zlx_xdg_activation_v1 = { "xdg_activation_v1", 1, 3, m_xdg_activation_v1_requests, 0, NULL };
+static const struct wl_interface *t_xdg_activation_token_v1_requests_set_serial[] = { NULL, &zlx_wl_seat };
+static const struct wl_interface *t_xdg_activation_token_v1_requests_set_app_id[] = { NULL };
+static const struct wl_interface *t_xdg_activation_token_v1_requests_set_surface[] = { &zlx_wl_surface };
+static const struct wl_message m_xdg_activation_token_v1_requests[] = {
+    { "set_serial", "uo", t_xdg_activation_token_v1_requests_set_serial },
+    { "set_app_id", "s", t_xdg_activation_token_v1_requests_set_app_id },
+    { "set_surface", "o", t_xdg_activation_token_v1_requests_set_surface },
+    { "commit", "", NULL },
+    { "destroy", "", NULL },
+};
+static const struct wl_interface *t_xdg_activation_token_v1_events_done[] = { NULL };
+static const struct wl_message m_xdg_activation_token_v1_events[] = {
+    { "done", "s", t_xdg_activation_token_v1_events_done },
+};
+const struct wl_interface zlx_xdg_activation_token_v1 = { "xdg_activation_token_v1", 1, 5, m_xdg_activation_token_v1_requests, 1, m_xdg_activation_token_v1_events };
 #endif
 
 #endif

@@ -212,15 +212,13 @@ static void trigger(uint32_t reason) {
 
 // What the input method has to know of the field the caret stands in.
 static void tell_editor(void) {
-    static const float nowhere[4];
-    const zlx_win *w = zlx.keys;
+    zlx_win *w = zlx.keys;
     if (!w || w->hosted) return;
     zlx_rect r = { 0 };
     uint32_t al, an;
     bool on = w->calls->text_state(w->calls->user) != 0u;
     if (on) w->calls->text_rect(w->calls->user, 0u, 0u, &r, &al, &an);
-    const float caret[4] = { r.x, r.y, r.w, r.h };
-    zlx_input_editor(on, false, true, on ? caret : nowhere);
+    zlx_input_editor(w, &(zlx_editor){ .on = on, .multiline = true, .caret = { r.x, r.y, r.w, r.h } });
 }
 
 int32_t zui_lx_loop_step(uint32_t timeout_ms, uint32_t *out_events, uint32_t *out_woke) {

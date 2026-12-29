@@ -48,6 +48,12 @@ An ordinary `if` shows or hides something, and an ordinary `for` draws a list.
 
 `run_text` also hands `update` the text of the field. An app without a text field uses `run`, where `update` gets the state and the message.
 
+## Several windows
+
+An app with more than one window is an `impl Windows<Win, Msg>` for its state, shown with `run_windows`: the state says which windows there are, and they open
+and close after it. `app/notes_demo` is a whole one. On Linux the desktop decides where a window stands, so an app can neither read nor set its place there. The
+desktop also decides whether `desk.front` brings a window forward or only marks it.
+
 ## If something is off
 
 - **Nothing happens on a press.** The control has no message, or `update` handles it without changing the state.

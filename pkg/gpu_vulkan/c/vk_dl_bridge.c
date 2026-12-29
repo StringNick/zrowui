@@ -280,7 +280,9 @@ typedef struct {
     VkResult (ZR_VK_CALL *vkEnumerateInstanceExtensionProperties)(const char *, uint32_t *, ZrVkExtensionProperties *);
 } ZrVkLoader;
 
-typedef struct {
+typedef struct ZrVkInstanceObj {
+    struct ZrVkInstanceObj *next;
+    uint32_t users, api_version, wish; // how many have it, and what it was asked with
     VkInstance handle;
     ZrPFN_vkGetInstanceProcAddr gipa;
     ZrPFN_vkGetDeviceProcAddr gdpa;
@@ -680,10 +682,10 @@ static int has_ext_in(const ZrVkExtensionProperties *exts, uint32_t n, const cha
 #define LOAD_INST(obj, fn) ((obj)->fn = (void *)(uintptr_t)gipa((obj)->handle, #fn))
 #define LOAD_DEV(obj, fn) ((obj)->fn = (void *)(uintptr_t)gdpa((obj)->handle, #fn))
 
-int32_t zr_vk_inst_create(uint64_t loader, uint32_t api_version, int32_t want_validation,
-                          int32_t allow_headless, uint64_t *out_inst,
-                          uint32_t *out_caps_mask, int32_t *out_vk_result,
-                          uint8_t *detail_buf, uint64_t detail_cap, uint64_t *out_detail_len) {
+static int32_t inst_make(uint64_t loader, uint32_t api_version, int32_t want_validation,
+                         int32_t allow_headless, uint64_t *out_inst,
+                         uint32_t *out_caps_mask, int32_t *out_vk_result,
+                         uint8_t *detail_buf, uint64_t detail_cap, uint64_t *out_detail_len) {
     ZrVkLoader *l = (ZrVkLoader *)(uintptr_t)loader;
     if (!l || !out_inst || !out_caps_mask || !out_vk_result) return ZR_VK_BRIDGE_INVALID_ARG;
     *out_inst = 0; *out_caps_mask = 0; *out_vk_result = VK_SUCCESS;
@@ -880,9 +882,62 @@ int32_t zr_vk_inst_create(uint64_t loader, uint32_t api_version, int32_t want_va
     return ZR_VK_BRIDGE_OK;
 }
 
+// One instance for all windows: when the driver of NVIDIA loses one of two, the next frame of a window of the other jumps to 0 in it (seen with
+// 595.104 on Wayland). A thread that prepares a device may ask at the same time.
+#ifdef _WIN32
+static SRWLOCK g_inst_lock = SRWLOCK_INIT;
+static void inst_lock(void) { AcquireSRWLockExclusive(&g_inst_lock); }
+static void inst_unlock(void) { ReleaseSRWLockExclusive(&g_inst_lock); }
+#else
+static pthread_mutex_t g_inst_lock = PTHREAD_MUTEX_INITIALIZER;
+static void inst_lock(void) { (void)pthread_mutex_lock(&g_inst_lock); }
+static void inst_unlock(void) { (void)pthread_mutex_unlock(&g_inst_lock); }
+#endif
+static ZrVkInstanceObj *g_insts; // those that are in use
+
+int32_t zr_vk_inst_create(uint64_t loader, uint32_t api_version, int32_t want_validation,
+                          int32_t allow_headless, uint64_t *out_inst,
+                          uint32_t *out_caps_mask, int32_t *out_vk_result,
+                          uint8_t *detail_buf, uint64_t detail_cap, uint64_t *out_detail_len) {
+    const ZrVkLoader *l = (const ZrVkLoader *)(uintptr_t)loader;
+    if (!l || !out_inst || !out_caps_mask || !out_vk_result) return ZR_VK_BRIDGE_INVALID_ARG;
+    const uint32_t wish = (want_validation ? 1u : 0u) | (allow_headless ? 2u : 0u);
+    inst_lock();
+    for (ZrVkInstanceObj *o = g_insts; o; o = o->next) {
+        if (o->gipa != l->get_instance_proc_addr || o->api_version != api_version || o->wish != wish) continue;
+        o->users++;
+        *out_inst = (uint64_t)(uintptr_t)o;
+        *out_caps_mask = o->caps_mask;
+        *out_vk_result = VK_SUCCESS;
+        if (out_detail_len) *out_detail_len = 0;
+        inst_unlock();
+        return ZR_VK_BRIDGE_OK;
+    }
+    int32_t rc = inst_make(loader, api_version, want_validation, allow_headless, out_inst, out_caps_mask, out_vk_result, detail_buf, detail_cap, out_detail_len);
+    if (rc == ZR_VK_BRIDGE_OK) {
+        ZrVkInstanceObj *o = (ZrVkInstanceObj *)(uintptr_t)*out_inst;
+        o->api_version = api_version;
+        o->wish = wish;
+        o->users = 1u;
+        o->next = g_insts;
+        g_insts = o;
+    }
+    inst_unlock();
+    return rc;
+}
+
 void zr_vk_inst_destroy(uint64_t inst) {
     ZrVkInstanceObj *obj = (ZrVkInstanceObj *)(uintptr_t)inst;
     if (!obj) return;
+    inst_lock();
+    const int last = --obj->users == 0u;
+    if (last) {
+        ZrVkInstanceObj **at = &g_insts;
+        while (*at != obj) at = &(*at)->next;
+        *at = obj->next;
+    }
+    inst_unlock();
+    if (!last) return;
     if (obj->messenger && obj->vkDestroyDebugUtilsMessengerEXT) {
         obj->vkDestroyDebugUtilsMessengerEXT(obj->handle, obj->messenger, NULL);
     }

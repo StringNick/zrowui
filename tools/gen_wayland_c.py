@@ -13,13 +13,14 @@ FILES = [
     "wayland/wayland.xml", "wayland-protocols/stable/xdg-shell/xdg-shell.xml", "wayland-protocols/stable/viewporter/viewporter.xml",
     "wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml", "wayland-protocols/staging/cursor-shape/cursor-shape-v1.xml",
     "wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml", "wayland-protocols/unstable/text-input/text-input-unstable-v3.xml",
+    "wayland-protocols/staging/xdg-activation/xdg-activation-v1.xml",
 ]
 WANTED = [
     "wl_registry", "wl_callback", "wl_compositor", "wl_surface", "wl_region", "wl_subcompositor", "wl_subsurface", "wl_shm", "wl_shm_pool", "wl_buffer", "wl_output",
     "wl_seat", "wl_pointer", "wl_keyboard", "wl_touch", "wl_data_device_manager", "wl_data_device", "wl_data_source", "wl_data_offer",
     "xdg_wm_base", "xdg_surface", "xdg_toplevel", "wp_viewporter", "wp_viewport", "wp_fractional_scale_manager_v1", "wp_fractional_scale_v1",
     "wp_cursor_shape_manager_v1", "wp_cursor_shape_device_v1", "zxdg_decoration_manager_v1", "zxdg_toplevel_decoration_v1",
-    "zwp_text_input_manager_v3", "zwp_text_input_v3",
+    "zwp_text_input_manager_v3", "zwp_text_input_v3", "xdg_activation_v1", "xdg_activation_token_v1",
 ]
 LETTER = {"int": "i", "uint": "u", "fixed": "f", "string": "s", "object": "o", "new_id": "n", "array": "a", "fd": "h"}
 
