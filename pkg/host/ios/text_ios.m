@@ -26,6 +26,7 @@ static NSUInteger at_of(UITextPosition *p) { return ((ZhPosition *)p).at; }
 @property (nonatomic) NSMutableString *shown;
 @property (nonatomic) NSRange sel, marked;     // `marked.location` is NSNotFound when nothing is
 @property (nonatomic) uint32_t sent;
+@property (nonatomic) uint32_t gone;           // the number under which the app was told that the person put the keyboard away
 @property (nonatomic) BOOL on, multiline, going;
 @property (nonatomic) CGRect caret;
 @property (nonatomic) UITextInputStringTokenizer *words;
@@ -53,6 +54,8 @@ static NSUInteger at_of(UITextPosition *p) { return ((ZhPosition *)p).at; }
     static const UIKeyboardType keys[] = { UIKeyboardTypeDefault, UIKeyboardTypeURL, UIKeyboardTypeEmailAddress, UIKeyboardTypeNumberPad, UIKeyboardTypePhonePad, UIKeyboardTypeDecimalPad };
     static const UIReturnKeyType enters[] = { UIReturnKeyDefault, UIReturnKeySend, UIReturnKeySearch, UIReturnKeyGo, UIReturnKeyDone, UIReturnKeyNext };
     if (!e->active) { [self letGo]; return; }
+    // Said before the app heard of that: taken for a new focus, it would bring the keyboard up again.
+    if (!self.on && e->seen < self.gone) return;
     CGRect caret = CGRectMake(e->caret[0], e->caret[1], e->caret[2], e->caret[3]);
     self.caret = caret;
     BOOL literal = (e->traits & ZH_TRAIT_LITERAL) != 0 || (e->traits & ZH_TRAIT_SECURE) != 0;
@@ -108,6 +111,7 @@ static NSUInteger at_of(UITextPosition *p) { return ((ZhPosition *)p).at; }
     if (ok && self.on && !self.going) {
         self.on = NO;
         [self say:NSMakeRange(0, 0) sel:self.sel text:@"" as:ZH_FIELD_HIDDEN];
+        self.gone = self.sent;
     }
     return ok;
 }
