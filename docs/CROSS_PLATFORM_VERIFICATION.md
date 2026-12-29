@@ -17,7 +17,7 @@ All native unit tests across `pkg/platform_wasm`, `pkg/gpu_webgl2`, `pkg/platfor
 
 ### What ran on an Android phone
 
-A Xiaomi phone with Android 17 (API 37), HyperOS, an Adreno GPU and a display of 120 Hz, in December 2026, with release builds of `zrowui pack android`. No other phone and no older Android was tried. An app asked for each ability, and its answer was read from the log.
+A Xiaomi phone with Android 17 (API 37), HyperOS, an Adreno GPU and a display of 120 Hz, in December 2026, with release builds of `zrowui pack android`. No other phone and no older Android was tried. The app [`app/phone_check`](../app/phone_check/main.blood) asked for each ability, and its answer was read from the log.
 
 | What | Seen |
 | --- | --- |
