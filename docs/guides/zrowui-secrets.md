@@ -51,6 +51,7 @@ Not run yet, only written and built or checked by the compiler:
 - Windows
 - an iPhone, or its simulator
 - KWallet and KeePassXC
+- macOS: the question of the system, and what follows when the person refuses
 - on Android: a lost key of the Keystore, a restore to another phone, and the time between a start of the phone and its first unlock
 
 What this guide says about these comes from the code and the documents of the systems. Try them before you rely on them.
