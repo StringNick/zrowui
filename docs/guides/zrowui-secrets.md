@@ -11,7 +11,7 @@ This guide keeps the key of a server.
 
 ## Name the work
 
-The system may ask the person to unlock the keyring, or on macOS whether this program may use an entry that one with another signature made, and that takes as long as it takes. So this is work for a [worker](zrowui-lane.md), never for `update`.
+The system may ask the person to unlock the keyring, or on macOS whether this program may use an entry that one with another signature made, and that takes as long as it takes. So this is work for a [worker](/docs/guide/zrowui-lane/), never for `update`.
 
 ```blood app/guide_examples/secrets.blood#types
 ```

@@ -21,7 +21,7 @@ Files: `subject` (scenarios, `Step` incl. `PointerLeave`/`HoverAt`/`HoverNeutral
 | --- | --- | --- | --- | --- |
 | macOS, iOS | yes | footprint | yes | yes |
 | iOS simulator | yes, of the Mac | footprint | no | no |
-| Linux | where `perf_event_open` is allowed, not in Docker | resident | from the trip points of the kernel | there is no window yet |
+| Linux | where `perf_event_open` is allowed, not in Docker | resident | from the trip points of the kernel | no |
 | Android (tried on an emulator) | mostly refused | resident | Android 11 and newer | no |
 
 The start is one sample of one launch: start the program a few times before you trust it.

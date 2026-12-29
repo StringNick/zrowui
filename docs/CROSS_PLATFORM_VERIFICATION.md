@@ -8,7 +8,7 @@ All native unit tests across `pkg/platform_wasm`, `pkg/gpu_webgl2`, `pkg/platfor
 
 | Target | Packages | Blood Compiler | C / ObjC / Java Shims | Status |
 | --- | --- | --- | --- | --- |
-| **Windows x86_64 & arm64 (Win32 + D3D12 + Vulkan)** | `pkg/platform_windows`, `pkg/gpu_d3d12`, `pkg/gpu_vulkan`, `pkg/text_engine`, `pkg/ffi_shims`, `pkg/ext`, `pkg/measure`, `pkg/zrowui_ui`, `pkg/root_abi`, `app/*` | `blood check` (53/53 packages) -> **OK**; `blood build --target windows-x64 --emit ir` & `--target windows-arm64 --emit ir` (`counter_demo`, `jobs_demo`, `gallery_demo`, `zrowui_cli`) -> **OK** (0 `.m` files, 0 `zmb_*`/`zr_mtl_*`/`zl_*` leaks) | `zig cc -target {x86_64,aarch64}-windows-gnu`: all C shims across 10 FFI packages + HarfBuzz 15.1.0 -> **0 errors**, linked into combined PE32+ DLLs (`2.58 MB` x64, `2.40 MB` arm64) | **Window run on x86_64** (Windows 11, D3D12, RTX 3070 Ti) with programs built on a Mac: typing, clipboard, wheel, menu, live resize, maximize, minimize, Alt+F4. The tests of `text_engine`, `render`, `gpu_d3d12`, `gpu_vulkan`, `engine` and `zrowui_ui` pass there. arm64 is cross-compiled only |
+| **Windows x86_64 & arm64 (Win32 + D3D12 + Vulkan)** | `pkg/platform_windows`, `pkg/gpu_d3d12`, `pkg/gpu_vulkan`, `pkg/text_engine`, `pkg/ffi_shims`, `pkg/ext`, `pkg/measure`, `pkg/zrowui_ui`, `pkg/root_abi`, `app/*` | `blood check` (53/53 packages) -> **OK**; `blood build --target windows-x64 --emit ir` & `--target windows-arm64 --emit ir` (`counter_demo`, `jobs_demo`, `gallery_demo`, `notes_demo`, `zrowui_cli`) -> **OK** (0 `.m` files, 0 `zmb_*`/`zr_mtl_*`/`zl_*` leaks) | `zig cc -target {x86_64,aarch64}-windows-gnu`: all C shims across 10 FFI packages + HarfBuzz 15.1.0 -> **0 errors**, linked into combined PE32+ DLLs (`2.58 MB` x64, `2.40 MB` arm64) | **Window run on x86_64** (Windows 11, D3D12, RTX 3070 Ti) with programs built on a Mac: typing, clipboard, wheel, menu, live resize, maximize, minimize, Alt+F4. `app/notes_demo` with up to four windows, and `pkg/secrets` with the Credential Manager. The tests of `text_engine`, `render`, `gpu_d3d12`, `gpu_vulkan`, `engine` and `zrowui_ui` pass there. arm64 is cross-compiled only |
 | **iOS arm64 (device)** | `pkg/platform_ios`, `pkg/gpu_metal` | `blood build pkg/platform_ios --target aarch64-apple-ios --emit staticlib` -> **OK** | `xcrun --sdk iphoneos clang -arch arm64 -fobjc-arc -c`: `platform_ios/c/*.c`, `uikit/*.m`, `gpu_metal/c/*.{c,m}` -> **0 errors** (11 deprecation warnings in `window_ios.m`) | **Verified** |
 | **iOS arm64 (simulator)** | `pkg/platform_ios`, `pkg/gpu_metal` | Target `ios-sim-arm64` (Blood `0.0.25`): `zrowui pack ios app/phone_demo_mobile --simulator` builds, links and starts on an iPad with iOS 26.0 | `xcrun --sdk iphonesimulator clang -arch arm64 -fobjc-arc -c`: all shims -> **0 errors** (11 deprecation warnings in `window_ios.m`) | **Shims Verified** |
 | **Android arm64 (API 28)** | `pkg/platform_android`, `pkg/gpu_vulkan` | `blood build pkg/root_abi --target aarch64-linux-android --emit cdylib` compiles. The link needs `pkg/text_engine/lib/android-arm64/libzrowui_harfbuzz.a`, which `zrowui run android` and `zrowui pack android` add | NDK 28 `aarch64-linux-android28-clang`: `android_bridge.c`, `vk_dl_bridge.c`, `vk_spv_embed.c` -> **0 errors, 0 warnings**; `javac -cp android-35/android.jar`: all 4 Java files -> **0 errors, 0 warnings** | **Run on a phone** (Xiaomi, Android 17, Adreno, 120 Hz), see [what ran there](#what-ran-on-an-android-phone). A shader of an application, the drop of water of `app/guide_examples`, was drawn there too |
@@ -153,9 +153,22 @@ Run in December 2026 on Pop!_OS 26.04 with a GeForce RTX 3070 Ti and driver 595.
 
 Not run: AMD and Intel cards, GNOME, KDE, an X11 session, a window on a real screen with fractional scale, arm64 with a real card.
 
-The first start on a computer compiles the shaders. No window is shown until the first picture is ready: 1.04 s on this card for a small app
-(release build, median of 5) and 2.19 s on llvmpipe. Later starts take 0.2 to 0.3 s. A new driver, or a zrowui with changed shaders, brings the
-long start back once.
+The processor draws the first pictures of a window, until the graphics device has what the frame needs. Release builds with Blood 0.0.25, 3 starts each,
+from the start of the process to the first picture that the app hands to sway:
+
+| | NVIDIA RTX 3070 Ti | llvmpipe |
+| --- | --- | --- |
+| A small app (`app/window_probe`), first start with empty caches | 10 ms, Vulkan draws after 280 ms | 10 ms, Vulkan draws after 2.9 s |
+| The same later | 11 ms, Vulkan after 259 ms | 11 ms, Vulkan after 280 ms |
+| Without the start by the processor (`ZROWUI_CPU_BOOT=0`), first start | 0.28 s | 0.29 s |
+| The same later | 0.23 s | 0.07 s |
+| Memory (PSS) after 6 to 8 s, first start and later | 135 and 89 MB | 198 and 103 MB |
+
+A press in the first second is answered in 1 to 17 ms (20 starts). A first frame with glass, a shadow, a gradient or a picture waits for Vulkan. Caches are
+empty after an install, a new driver, or a zrowui with changed shaders. Then the first glass stops the pictures once, for about 0.56 s on this card and 1.2 s
+on llvmpipe. Words, borders, shadows and gradients cost no more than 23 ms on the card, and no more than 80 ms on llvmpipe.
+
+Not measured: AMD and Intel cards, and what a real display shows. The times are those of a compositor without a screen.
 
 A program needs the glibc of the system it was built on, or a newer one. Build a release on the oldest distribution you support.
 
