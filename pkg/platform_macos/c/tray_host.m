@@ -297,10 +297,16 @@ ZS_API int32_t zmb_tray_poll_event(uint32_t *out_u32, size_t u32_len, uint64_t *
     return 1;
 }
 
+// 0: the first one there is, for a test that did not make the tray itself.
+static th_slot *test_slot(uint64_t tray) {
+    if (tray) return find_slot_by_raw((zs_tray *)(uintptr_t)tray);
+    for (uint32_t i = 0; i < TH_MAX_TRAYS; i++) if (g_slots[i].raw) return &g_slots[i];
+    return NULL;
+}
+
 ZS_API int32_t zmb_tray_set_automation(uint64_t tray, int32_t on) {
     if (!zs_is_main()) return ZS_NOT_MAIN;
-    if (!tray) return ZS_INVALID;
-    th_slot *slot = find_slot_by_raw((zs_tray *)(uintptr_t)tray);
+    th_slot *slot = test_slot(tray);
     if (!slot) return ZS_INVALID;
     slot->automation = on != 0;
     return ZS_OK;
@@ -309,10 +315,9 @@ ZS_API int32_t zmb_tray_set_automation(uint64_t tray, int32_t on) {
 ZS_API int32_t zmb_tray_test_click(uint64_t tray, uint32_t kind) {
 #if defined(ZR_TEST_HOOKS) || defined(ZR_AUTOMATION_SYNTH)
     if (!zs_is_main()) return ZS_NOT_MAIN;
-    if (!tray) return ZS_INVALID;
-    th_slot *slot = find_slot_by_raw((zs_tray *)(uintptr_t)tray);
+    th_slot *slot = test_slot(tray);
     if (!slot || !slot->automation) return ZS_UNAVAILABLE;
-    return zs_tray_test_click((zs_tray *)(uintptr_t)tray, kind);
+    return zs_tray_test_click(slot->raw, kind);
 #else
     (void)tray; (void)kind;
     return ZS_UNAVAILABLE;
@@ -322,10 +327,9 @@ ZS_API int32_t zmb_tray_test_click(uint64_t tray, uint32_t kind) {
 ZS_API int32_t zmb_tray_test_theme(uint64_t tray, uint32_t mode) {
 #if defined(ZR_TEST_HOOKS) || defined(ZR_AUTOMATION_SYNTH)
     if (!zs_is_main()) return ZS_NOT_MAIN;
-    if (!tray) return ZS_INVALID;
-    th_slot *slot = find_slot_by_raw((zs_tray *)(uintptr_t)tray);
+    th_slot *slot = test_slot(tray);
     if (!slot || !slot->automation) return ZS_UNAVAILABLE;
-    return zs_tray_test_appearance((zs_tray *)(uintptr_t)tray, mode);
+    return zs_tray_test_appearance(slot->raw, mode);
 #else
     (void)tray; (void)mode;
     return ZS_UNAVAILABLE;
@@ -335,12 +339,20 @@ ZS_API int32_t zmb_tray_test_theme(uint64_t tray, uint32_t mode) {
 ZS_API int32_t zmb_tray_test_menu(uint64_t tray, uint32_t command_id) {
 #if defined(ZR_TEST_HOOKS) || defined(ZR_AUTOMATION_SYNTH)
     if (!zs_is_main()) return ZS_NOT_MAIN;
-    if (!tray) return ZS_INVALID;
-    th_slot *slot = find_slot_by_raw((zs_tray *)(uintptr_t)tray);
+    th_slot *slot = test_slot(tray);
     if (!slot || !slot->automation) return ZS_UNAVAILABLE;
-    return zs_tray_test_choose_menu((zs_tray *)(uintptr_t)tray, command_id);
+    return zs_tray_test_choose_menu(slot->raw, command_id);
 #else
     (void)tray; (void)command_id;
+    return ZS_UNAVAILABLE;
+#endif
+}
+
+ZS_API int32_t zmb_tray_test_hide(int32_t on) {
+#if defined(ZR_TEST_HOOKS) || defined(ZR_AUTOMATION_SYNTH)
+    return zs_tray_test_hide(on);
+#else
+    (void)on;
     return ZS_UNAVAILABLE;
 #endif
 }

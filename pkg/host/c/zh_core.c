@@ -402,6 +402,33 @@ void zh_close(uint32_t win) {
     forget_window(win);
 }
 
+static int g_tray;
+static const zh_tray *tray_now(void) { return g_tray ? g_system->tray : NULL; }
+
+int32_t zh_tray_open(void) {
+    if (g_tray) return ZH_OK;
+    if (!g_system || !g_system->tray) return ZH_UNAVAILABLE;
+    int32_t rc = g_system->tray->open();
+    g_tray = rc == ZH_OK;
+    return rc;
+}
+
+void zh_tray_close(void) {
+    const zh_tray *t = tray_now();
+    if (t) t->close();
+    g_tray = 0;
+}
+
+int32_t zh_tray_icon(const uint8_t *png, size_t len, int32_t mask) { const zh_tray *t = tray_now(); return t ? t->icon(png, len, mask) : ZH_UNAVAILABLE; }
+
+void zh_tray_text(const uint8_t *beside, size_t beside_len, const uint8_t *tip, size_t tip_len) {
+    const zh_tray *t = tray_now();
+    if (t) t->text(beside, beside_len, tip, tip_len);
+}
+
+int32_t zh_tray_menu(const uint8_t *rows, size_t len, uint32_t top, int32_t clicks) { const zh_tray *t = tray_now(); return t ? t->menu(rows, len, top, clicks) : ZH_UNAVAILABLE; }
+int32_t zh_tray_place(float *f, size_t fn) { const zh_tray *t = tray_now(); return t && fn >= 8u ? t->place(f) : 0; }
+
 void zh_stay(void) { if (g_system && g_system->stay) g_system->stay(); }
 
 int32_t zh_wait(uint32_t timeout_ms) {

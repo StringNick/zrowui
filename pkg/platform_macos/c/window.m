@@ -387,7 +387,6 @@ static NSWindowStyleMask style_mask_of(uint32_t s) {
 }
 
 // Flyout (style bit 64): a borderless panel that never activates the application. Created once; the class cannot change afterwards.
-enum { ZW_STYLE_VIBRANCY = 32, ZW_STYLE_PANEL = 64, ZW_STYLE_FOCUSABLE = 128, ZW_STYLE_SHADOW = 256, ZW_STYLE_TRANSPARENT = 512, ZW_STYLE_FADE = 1024, ZW_STYLE_INACTIVE = 2048, ZW_STYLE_ALWAYS_ON_TOP = 8192, ZW_STYLE_PASS_THROUGH = 16384 };
 static NSWindowStyleMask panel_mask(void) {
     return NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel;
 }

@@ -39,11 +39,14 @@ enum {
     ZH_EV_KEY = 29,           // a key by its DOM name in text: u = [1 down or 0 up, ZH_MOD_*, repeated]
     ZH_EV_PICTURE = 30,       // the camera has a new picture: ask `zh_take_picture`
     ZH_EV_QUIT = 31,          // the whole app is asked to end: u = [ZH_QUIT_*]. It closes its windows, or goes on and calls `zh_stay`
+    ZH_EV_REOPEN = 32,        // the person clicked the icon of the app, and none of its windows is to be seen
+    ZH_EV_TRAY = 33,          // u = [ZH_TRAY_*, the number of the item]
 };
 
 enum { ZH_TOUCH_DOWN = 0, ZH_TOUCH_MOVE = 1, ZH_TOUCH_UP = 2, ZH_TOUCH_CANCEL = 3 };
 enum { ZH_LIFE_ACTIVE = 1, ZH_LIFE_INACTIVE = 2, ZH_LIFE_BACKGROUND = 3, ZH_LIFE_FOREGROUND = 4, ZH_LIFE_MEMORY_LOW = 5 };
 enum { ZH_QUIT_PERSON = 0, ZH_QUIT_SYSTEM = 1 /* a logout, which may wait for the answer, or a signal */ };
+enum { ZH_TRAY_CLICK = 0, ZH_TRAY_ITEM = 1 };
 enum { ZH_BACK_BEGIN = 0, ZH_BACK_PROGRESS = 1, ZH_BACK_COMMIT = 2, ZH_BACK_CANCEL = 3 };
 enum { ZH_AX_PRESS = 1, ZH_AX_FOCUS = 2, ZH_AX_SCROLL_DOWN = 3, ZH_AX_SCROLL_UP = 4, ZH_AX_SHOW = 5 /* it is read now: bring it into view */ };
 enum { ZH_ANSWER_OK = 0, ZH_ANSWER_DENIED = 1, ZH_ANSWER_CANCELLED = 2, ZH_ANSWER_UNAVAILABLE = 3, ZH_ANSWER_FAILED = 4 };
@@ -90,7 +93,9 @@ enum { ZH_ENTER_DEFAULT = 0, ZH_ENTER_SEND = 1, ZH_ENTER_SEARCH = 2, ZH_ENTER_GO
 enum { ZH_TRAIT_MULTILINE = 1u, ZH_TRAIT_SECURE = 2u, ZH_TRAIT_LITERAL = 4u /* no corrections, no capitals */ };
 
 // Flags of `zh_open`. CAPTURE: what is drawn can be read back. ASKS: the app is asked before the window closes, so the small menu bar has Close Window.
-enum { ZH_OPEN_CAPTURE = 1u, ZH_OPEN_ASKS = 2u };
+// PANEL: it has no frame, is clear where nothing is drawn, and lies over the other apps without taking their place. A press outside and Escape are its
+// close button. `zh_set_place` moves it at any time.
+enum { ZH_OPEN_CAPTURE = 1u, ZH_OPEN_ASKS = 2u, ZH_OPEN_PANEL = 4u };
 
 // ---- What Blood calls, all on the thread of the app ----
 
@@ -115,6 +120,17 @@ void zh_close(uint32_t win);
 int32_t zh_wait(uint32_t timeout_ms);
 // The app goes on although it was asked to end. A logout that waits for it is called off.
 void zh_stay(void);
+// The icon of the app in the menu bar or beside the clock, one at a time. While it is there `zh_wait` goes on without a window too. An error below 0.
+int32_t zh_tray_open(void);
+void zh_tray_close(void);
+// A PNG. `mask`: only its alpha counts, and the system gives the colour.
+int32_t zh_tray_icon(const uint8_t *png, size_t len, int32_t mask);
+// `beside` stands beside the icon where there is room for it.
+void zh_tray_text(const uint8_t *beside, size_t beside_len, const uint8_t *tip, size_t tip_len);
+// `top` rows as `pack_menu` of zrowui_services writes them. `clicks`: a click comes as ZH_EV_TRAY, and only the other button opens the menu.
+int32_t zh_tray_menu(const uint8_t *rows, size_t len, uint32_t top, int32_t clicks);
+// Where the icon is, and the room of the display it is on: f = [x, y, w, h] twice, as `zh_stand` has it. 0: it is not to be seen.
+int32_t zh_tray_place(float *f, size_t fn);
 // The next event of any window, in their order; `win` is the one it belongs to, 0 for the whole app.
 int32_t zh_poll(uint32_t *win, uint32_t *u, size_t un, float *f, size_t fn, uint64_t *ts_ns, uint8_t *chars, size_t cn, uint32_t *chars_len);
 // All of the text of the event polled last.
@@ -200,6 +216,16 @@ enum {
 
 enum { ZH_CAN_MANY_WINDOWS = 1u << 1 };  // the bit of `Ability` that `zh_open` looks at
 
+// NULL in `zh_system` where there is no tray. The functions are called between `open` and `close`.
+typedef struct zh_tray {
+    int32_t (*open)(void);
+    void (*close)(void);
+    int32_t (*icon)(const uint8_t *png, size_t len, int mask);
+    void (*text)(const uint8_t *beside, size_t beside_len, const uint8_t *tip, size_t tip_len);
+    int32_t (*menu)(const uint8_t *rows, size_t len, uint32_t top, int clicks);
+    int32_t (*place)(float f[8]);
+} zh_tray;
+
 typedef struct zh_system {
     uint64_t caps;             // bits of `Ability` (caps.blood), in its order
     uint64_t uses;             // bits of `Use` (permission.blood), in its order
@@ -234,6 +260,7 @@ typedef struct zh_system {
                                 const uint8_t *mask_px, size_t mask_len, uint32_t mask_w, uint32_t mask_h,
                                 const uint8_t *color_px, size_t color_len, uint32_t color_w, uint32_t color_h);
     void (*cpu_boot_retire)(void);
+    const zh_tray *tray;
 } zh_system;
 
 void zh_register(const zh_system *system);

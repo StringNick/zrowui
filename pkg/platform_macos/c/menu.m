@@ -1138,6 +1138,16 @@ int zs_tray_icon(zs_tray *tray, zs_span png, uint32_t templ) {
         return ZS_OK;
     }
 }
+#if defined(ZR_TEST_HOOKS) || defined(ZR_AUTOMATION_SYNTH)
+static bool hidden_trays;
+// TEST ONLY, main thread. A tray made from now on leaves the menu bar before it is drawn there. Its button and menu work; it has no place.
+int zs_tray_test_hide(int on) {
+    if (!zs_is_main()) return ZS_NOT_MAIN;
+    hidden_trays = on != 0;
+    return ZS_OK;
+}
+#endif
+
 int zs_tray_new(zs_span id, zs_span title, zs_span tip, zs_span png, uint32_t templ,
                 void (*event)(void *, uint64_t, uint32_t, uint32_t), void *user, uint64_t handle, zs_tray **out) {
     if (!zs_is_main()) return ZS_NOT_MAIN;
@@ -1169,6 +1179,9 @@ int zs_tray_new(zs_span id, zs_span title, zs_span tip, zs_span png, uint32_t te
         t.dark = tray_dark(t);
         [t.item.button addObserver:t forKeyPath:@"effectiveAppearance" options:0 context:NULL];
         t.observing = YES;
+#if defined(ZR_TEST_HOOKS) || defined(ZR_AUTOMATION_SYNTH)
+        if (hidden_trays) [NSStatusBar.systemStatusBar removeStatusItem:t.item];
+#endif
         *out = (__bridge_retained zs_tray *)t;
         return ZS_OK;
     }

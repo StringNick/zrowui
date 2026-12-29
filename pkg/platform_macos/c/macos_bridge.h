@@ -361,6 +361,7 @@ int32_t zmb_tray_set_automation(uint64_t tray, int32_t on);
 int32_t zmb_tray_test_click(uint64_t tray, uint32_t kind);
 int32_t zmb_tray_test_theme(uint64_t tray, uint32_t mode);
 int32_t zmb_tray_test_menu(uint64_t tray, uint32_t command_id);
+int32_t zmb_tray_test_hide(int32_t on);
 
 int32_t zmb_app_deeplink_available(void);
 int32_t zmb_app_reply_terminate(int32_t accept);

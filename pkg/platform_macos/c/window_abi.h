@@ -10,6 +10,9 @@
 typedef uint64_t zw_id;  // {generation:32 (never 0), slot:32}; 0 is never a window
 enum { ZW_MAX_WINDOWS = 64 };
 
+// `style` beside 1 titled, 2 closable, 4 miniaturizable, 8 resizable.
+enum { ZW_STYLE_VIBRANCY = 32, ZW_STYLE_PANEL = 64, ZW_STYLE_FOCUSABLE = 128, ZW_STYLE_SHADOW = 256, ZW_STYLE_TRANSPARENT = 512, ZW_STYLE_FADE = 1024, ZW_STYLE_INACTIVE = 2048, ZW_STYLE_ALWAYS_ON_TOP = 8192, ZW_STYLE_PASS_THROUGH = 16384 };
+
 // What a window is: the window node's properties (core/windows.zig `Config`), all in points / the wire encodings. Sizes are the content area.
 typedef struct zw_params {
     float width, height;     // content size

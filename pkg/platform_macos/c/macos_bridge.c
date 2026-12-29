@@ -496,10 +496,11 @@ int32_t zmb_win_open(const void *params_raw, const uint8_t *title, size_t title_
     return rc;
 }
 
-// The usual window of an app: titled, closable, resizable, in the middle of the screen.
-int32_t zmb_win_open_plain(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t capture, void *host, void *mtl_device,
+// The usual window of an app: titled, closable, resizable, in the middle of the screen. Or a panel without a frame, which `zmb_win_set_place` places.
+int32_t zmb_win_open_plain(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t capture, uint32_t panel, void *host, void *mtl_device,
                            uint64_t *out_id, void **out_layer) {
-    zw_params p = { .width = (float)w, .height = (float)h, .style = 15u, .bg_rgb = bg_rgb, .capture = capture, .title = title };
+    const uint32_t style = panel ? ZW_STYLE_PANEL | ZW_STYLE_FOCUSABLE | ZW_STYLE_SHADOW | ZW_STYLE_TRANSPARENT : 15u;
+    zw_params p = { .width = (float)w, .height = (float)h, .style = style, .bg_rgb = bg_rgb, .capture = capture, .title = title };
     zw_id id = 0;
     int rc = zw_open(&p, (const zw_host *)host, mtl_device, &id, out_layer);
     *out_id = (uint64_t)id;

@@ -167,6 +167,7 @@ ZS_API int zs_popup_answer(uint64_t token, uint32_t action, uint32_t value, NSSt
 ZS_API uint32_t zs_popups_open(uint64_t *last_token);
 ZS_API int zs_tray_set_manual_click(zs_tray *tray, int manual);
 #if defined(ZR_TEST_HOOKS) || defined(ZR_AUTOMATION_SYNTH)
+ZS_API int zs_tray_test_hide(int on);
 ZS_API int zs_tray_test_click(zs_tray *tray, uint32_t kind);
 ZS_API int zs_tray_test_appearance(zs_tray *tray, uint32_t mode);
 ZS_API int zs_tray_test_choose_menu(zs_tray *tray, uint32_t command_id);
