@@ -1009,17 +1009,6 @@ void zui_macos_host_take_drops(uint64_t handle, uint32_t kinds) {
     h->vtable.drop_perform = zui_drop_perform;
 }
 
-int32_t zui_macos_host_ime_text(uint64_t handle, uint8_t *out, size_t cap, uint32_t *out_len) {
-    zui_macos_host *h = (zui_macos_host *)(uintptr_t)handle;
-    if (!h) return -1;
-    if (out_len) *out_len = h->ime_text_len;
-    if (out && cap > 0 && h->ime_text_len > 0) {
-        size_t n = h->ime_text_len < cap ? h->ime_text_len : cap;
-        memcpy(out, h->ime_text, n);
-    }
-    return 0;
-}
-
 int32_t zui_macos_host_event_text(uint64_t handle, uint8_t *out, size_t cap, uint32_t *out_len) {
     zui_macos_host *h = (zui_macos_host *)(uintptr_t)handle;
     if (!h) return -1;

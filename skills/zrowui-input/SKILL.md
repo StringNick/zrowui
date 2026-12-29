@@ -5,7 +5,7 @@ description: Input and movement by hand in a zrowui interface in Blood. Covers s
 
 # Scrolling, pointer, keys, layers
 
-An event is a message bound to a node. The details come beside it with `run_native_macos_events`: `update(mut state, move msg, move ev: UiEvent) -> bool`, where `true` means "taken, go no further" (`run_native_macos` hears the message alone). `ev.target_id`, `ev.x`/`ev.y` in the window, `ev.local_x` in the node, `ev.box_*`, `ev.key`, `ev.shift`/`ctrl`/`alt`/`meta`, `ev.value`.
+An event is a message bound to a node. The details come beside it with `run_events`: `update(mut state, move msg, move ev: UiEvent) -> bool`, where `true` means "taken, go no further" (`run` hears the message alone). `ev.target_id`, `ev.x`/`ev.y` in the window, `ev.local_x` in the node, `ev.box_*`, `ev.key`, `ev.shift`/`ctrl`/`alt`/`meta`, `ev.value`.
 
 ## Let the engine scroll
 

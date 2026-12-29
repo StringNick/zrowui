@@ -33,7 +33,6 @@ uint64_t zui_macos_host_ptr(uint64_t handle);
 void zui_macos_host_set_text_active(uint64_t handle, int32_t active);
 // The menu bar is zrowui's own: its key equivalents come before the app, which cannot have given them another meaning there.
 void zui_macos_host_set_menu_first(uint64_t handle, int32_t on);
-int32_t zui_macos_host_ime_text(uint64_t handle, uint8_t *out, size_t cap, uint32_t *out_len);
 // Returns 1 if window visibility/occlusion or state changed since the last call (and clears the flag), else 0.
 int32_t zui_macos_host_take_window_changed(uint64_t handle);
 // Publishes the live accessibility node tree snapshot (parents before children) and dropped element IDs for VoiceOver/NSAccessibility.
