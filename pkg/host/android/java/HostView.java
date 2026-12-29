@@ -12,7 +12,6 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.RoundedCorner;
 import android.view.SurfaceHolder;
-import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsAnimation;
@@ -22,9 +21,10 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 
 /** The surface the app draws on, and all that comes in over it: fingers, keys, words, insets, frames. */
-final class HostView extends SurfaceView implements SurfaceHolder.Callback2, Choreographer.FrameCallback {
+final class HostView extends View implements SurfaceHolder.Callback2, Choreographer.FrameCallback {
     final HostTree tree;
     private final AccessibilityManager ax;
+    private SurfaceHolder holder;
     private int w, h;
     private boolean ticking, given;
     private WindowInsets insets;
@@ -37,7 +37,6 @@ final class HostView extends SurfaceView implements SurfaceHolder.Callback2, Cho
         super(c);
         tree = new HostTree(this);
         ax = (AccessibilityManager) c.getSystemService(Context.ACCESSIBILITY_SERVICE);
-        getHolder().addCallback(this);
         setFocusable(true);
         setFocusableInTouchMode(true);
         setDefaultFocusHighlightEnabled(false);
@@ -88,10 +87,11 @@ final class HostView extends SurfaceView implements SurfaceHolder.Callback2, Cho
 
     // ---- The surface ----
 
-    @Override public void surfaceCreated(SurfaceHolder holder) {}
+    @Override public void surfaceCreated(SurfaceHolder holder) { this.holder = holder; }
 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        this.holder = holder;
         boolean fresh = w == 0;
         w = width;
         h = height;
@@ -103,11 +103,13 @@ final class HostView extends SurfaceView implements SurfaceHolder.Callback2, Cho
 
     void giveSurface() {
         if (given) { Host.surfaceAgain(); return; }
+        if (holder == null) return;
         given = true;
-        Host.surface(getHolder().getSurface());
+        Host.surface(holder.getSurface());
     }
 
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
+        this.holder = null;
         w = h = 0;
         if (Host.drawing == this) { Host.drawing = null; Host.surface(null); }
     }

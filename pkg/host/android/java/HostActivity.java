@@ -47,6 +47,7 @@ public class HostActivity extends Activity {
                 : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         w.setAttributes(p);
         view = new HostView(this);
+        w.takeSurface(view);
         setContentView(view);
         edgeToEdge(false);
         showGround(Host.ground);
@@ -73,7 +74,6 @@ public class HostActivity extends Activity {
     /** {@code rgb} is 0xBBGGRR. */
     void showGround(int rgb) {
         int r = rgb & 255, g = (rgb >> 8) & 255, b = (rgb >> 16) & 255;
-        getWindow().getDecorView().setBackgroundColor(Color.rgb(r, g, b));
         edgeToEdge(0.299 * r + 0.587 * g + 0.114 * b >= 128);
     }
 
