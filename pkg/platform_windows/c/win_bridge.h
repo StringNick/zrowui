@@ -109,6 +109,7 @@ uint64_t zwb_win_native_window(uint64_t id);
 uint64_t zwb_win_content_view(uint64_t id);
 uint64_t zwb_win_drag_event(uint64_t id);
 void zwb_win_set_automation(uint64_t id, int32_t on);
+void zwb_win_set_title(uint64_t id, const uint8_t *title, size_t title_len);
 void zwb_win_set_cursor(uint64_t id, int32_t kind);
 int32_t zwb_win_text_secure(uint64_t id, int32_t on);
 void zwb_win_text_discard_marked(uint64_t id);

@@ -889,13 +889,17 @@ int32_t zwb_win_command(uint64_t id, uint32_t cmd, uint32_t arg, float rx, float
     }
 }
 
+void zwb_win_set_title(uint64_t id, const uint8_t *title, size_t title_len) {
+    ZwbWin *w = zwb_win_lookup(id);
+    if (!w || !w->hwnd) return;
+    wchar_t *wt = zwb_utf8_to_wide(title, title_len, NULL);
+    if (wt) { SetWindowTextW(w->hwnd, wt); free(wt); }
+}
+
 void zwb_win_apply(uint64_t id, zw_params params, const uint8_t *title, size_t title_len, uint32_t mask) {
     ZwbWin *w = zwb_win_lookup(id);
     if (!w || !w->hwnd) return;
-    if (mask & ZW_CHG_TITLE) {
-        wchar_t *wt = zwb_utf8_to_wide(title, title_len, NULL);
-        if (wt) { SetWindowTextW(w->hwnd, wt); free(wt); }
-    }
+    if (mask & ZW_CHG_TITLE) zwb_win_set_title(id, title, title_len);
     if (mask & ZW_CHG_LIMITS) {
         w->params.min_w = params.min_w;
         w->params.min_h = params.min_h;

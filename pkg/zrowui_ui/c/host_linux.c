@@ -754,6 +754,7 @@ static int32_t linux_text(uint8_t *out, size_t cap, uint32_t *len) { return g_qu
 static void linux_frames(uint32_t win, int on) { (void)win; if (g_host) g_host->frames = on != 0; }
 static void linux_cursor(uint32_t win, int kind) { (void)win; if (g_host) zlx_input_cursor(g_host, kind); }
 static void linux_ground(uint32_t win, uint32_t rgb) { (void)win; if (g_host) { zlx_frame_colour(g_host, rgb); commit(g_host); } }
+static void linux_title(uint32_t win, const char *title) { (void)win; if (g_host) zlx_name(g_host, title); }
 static void *linux_display(void) { return zlx.display; }
 
 static void linux_editor(uint32_t win, const zh_editor *e) {
@@ -766,7 +767,7 @@ static void linux_editor(uint32_t win, const zh_editor *e) {
 __attribute__((constructor)) static void linux_register(void) {
     static zh_system s = {
         .open = linux_open, .show = linux_show, .close = linux_close, .wait = linux_wait, .poll = linux_poll, .text = linux_text, .frames = linux_frames,
-        .editor = linux_editor, .cursor = linux_cursor, .ground = linux_ground, .ask = zlx_desktop_ask, .info = zlx_desktop_info, .wake = zlx_wake,
+        .editor = linux_editor, .cursor = linux_cursor, .ground = linux_ground, .title = linux_title, .ask = zlx_desktop_ask, .info = zlx_desktop_info, .wake = zlx_wake,
         .display = linux_display,
         .cpu_boot_enabled = linux_cpu_boot_enabled,
         .cpu_boot_present = linux_cpu_boot_present,

@@ -19,6 +19,7 @@
 
 extern int32_t zwb_win_open_plain(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t capture, const void *host, uint64_t *out_id, void **out_hwnd);
 extern void zwb_win_show(uint64_t id);
+extern void zwb_win_set_title(uint64_t id, const uint8_t *title, size_t title_len);
 extern void zwb_win_destroy(uint64_t id);
 extern void zwb_win_size(uint64_t id, uint32_t *w_px, uint32_t *h_px, float *scale);
 extern void zwb_win_set_paused(uint64_t id, int32_t paused);
@@ -183,6 +184,7 @@ static int32_t win_open(uint32_t win, const char *title, uint32_t w, uint32_t h,
 }
 
 static void win_show(uint32_t win) { (void)win; if (g_window) zwb_win_show(g_window); }
+static void win_title(uint32_t win, const char *title) { (void)win; if (g_window) zwb_win_set_title(g_window, (const uint8_t *)title, strlen(title)); }
 
 static void win_close(uint32_t win) {
     (void)win;
@@ -370,7 +372,7 @@ static int32_t win_info(uint32_t what, char *out, size_t cap) {
 __attribute__((constructor)) static void win_register(void) {
     static zh_system s = {
         .open = win_open, .show = win_show, .close = win_close, .wait = win_wait, .poll = win_poll, .text = win_text, .frames = win_frames,
-        .editor = win_editor, .cursor = win_cursor, .ax = win_ax, .ask = win_ask, .info = win_info, .wake = win_wake,
+        .editor = win_editor, .cursor = win_cursor, .title = win_title, .ax = win_ax, .ask = win_ask, .info = win_info, .wake = win_wake,
     };
     s.uses = UINT64_MAX;  // nothing has to be declared
     s.caps = 1ull << 2 | 1ull << 6;  // Clipboard, OpenUrl
