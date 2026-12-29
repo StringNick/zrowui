@@ -1,0 +1,132 @@
+namespace zrowui_update
+
+priv const HDIFF_FILE_LIMIT: u64 = 64u64 * 1024u64 * 1024u64
+
+// HDIFF13 packs most significant groups first. The first continuation bit
+// sits below zero, one (old offset sign) or two (RLE type) tag bits.
+fn hdiff_uint(src: [u8], mut at: u64, more: u8) -> u64 fails { ZstdError } {
+    if (at >= src.len()) { fail .Corrupt }
+    let b = src[at]
+    at += 1u64
+    let value = (b & (more - 1u8)).to_u64()
+    if ((b & more) == 0u8) { return value }
+    // Reject redundant groups, but allow a zero first group when the
+    // following payload cannot fit beside the tag in one byte.
+    if (at >= src.len() || (value == 0u64 && (src[at] & 127u8) < more)) { fail .Corrupt }
+    loop {
+        if (at >= src.len()) { fail .Corrupt }
+        b = src[at]
+        at += 1u64
+        // No field can exceed the largest raw patch. This also bounds
+        // the next multiply and all sums of section lengths in u64.
+        value = value * 128u64 + (b & 127u8).to_u64()
+        if (value > HDIFF_FILE_LIMIT * 2u64 + 1024u64) { fail .Corrupt }
+        if ((b & 128u8) == 0u8) { return value }
+    }
+}
+
+fn hdiff_section_size(raw: [u8], mut at: u64) -> u64 fails { ZstdError } {
+    let n = hdiff_uint(raw, mut at, 128u8)?
+    let compressed = hdiff_uint(raw, mut at, 128u8)?
+    if (compressed != 0u64) { fail .Corrupt }
+    n
+}
+
+struct HdiffRuns {
+    ctrl: u64
+    code: u64
+    left: u64
+    value: u8
+    verbatim: bool
+}
+
+// Runs span the entire output, including literal gaps. Consume but do not
+// add their deltas over gaps. Copy unchanged spans in bulk directly to out.
+fn hdiff_emit(mut runs: HdiffRuns, ctrl: [u8], code: [u8], src: [u8], covered: bool, mut out: Vec<u8>) fails { ZstdError } {
+    let pos = 0u64
+    while pos < src.len() {
+        if (runs.left == 0u64) {
+            if (runs.ctrl >= ctrl.len()) { fail .Corrupt }
+            let kind = ctrl[runs.ctrl] >> 6u8
+            let minus_one = hdiff_uint(ctrl, mut runs.ctrl, 32u8)?
+            runs.left = minus_one + 1u64
+            runs.verbatim = kind == 3u8
+            runs.value = 0u8
+            if (kind == 1u8) { runs.value = 255u8 }
+            if (kind == 2u8) {
+                if (runs.code >= code.len()) { fail .Corrupt }
+                runs.value = code[runs.code]
+                runs.code += 1u64
+            }
+            if (runs.verbatim && runs.left > code.len() - runs.code) { fail .Corrupt }
+        }
+        let n = std.num.min(src.len() - pos, runs.left)
+        if (!covered || (!runs.verbatim && runs.value == 0u8)) {
+            out.push_bytes(src[pos..(pos + n)])
+        } else {
+            for i in 0u64..n {
+                let delta = if runs.verbatim { code[runs.code + i] } else { runs.value }
+                out.push(((src[pos + i].to_u16() + delta.to_u16()) & 255u16).to_u8())
+            }
+        }
+        if (runs.verbatim) { runs.code += n }
+        runs.left -= n
+        pos += n
+    }
+}
+
+// Uncompressed HDiffPatch HDIFF13, after removal of the outer zstd frame.
+// The four sections borrow raw; only the output allocates.
+fn hdiff_apply(raw: [u8], old: [u8], size: u64) -> Vec<u8> fails { ZstdError } {
+    if (size > HDIFF_FILE_LIMIT || old.len() > HDIFF_FILE_LIMIT) { fail .Corrupt }
+    if (raw.len() < 20u64 || raw.len() > size * 2u64 + 1024u64) { fail .Corrupt }
+    let magic: [u8; 9] = [72u8, 68u8, 73u8, 70u8, 70u8, 49u8, 51u8, 38u8, 0u8]
+    if (!bytes_eq(raw[0u64..9u64], magic)) { fail .Corrupt }
+    let at = 9u64
+    let new_size = hdiff_uint(raw, mut at, 128u8)?
+    let old_size = hdiff_uint(raw, mut at, 128u8)?
+    if (new_size != size || old_size != old.len()) { fail .Corrupt }
+    let count = hdiff_uint(raw, mut at, 128u8)?
+    let cover_len = hdiff_section_size(raw, mut at)?
+    let ctrl_len = hdiff_section_size(raw, mut at)?
+    let code_len = hdiff_section_size(raw, mut at)?
+    let literal_len = hdiff_section_size(raw, mut at)?
+    if (cover_len + ctrl_len + code_len + literal_len != raw.len() - at ||
+        count > cover_len / 3u64 || literal_len > size || count > size - literal_len) { fail .Corrupt }
+    let covers = raw[at..(at + cover_len)]
+    let ctrl = raw[(at + cover_len)..(at + cover_len + ctrl_len)]
+    let code = raw[(at + cover_len + ctrl_len)..(raw.len() - literal_len)]
+    let literals = raw[(raw.len() - literal_len)..raw.len()]
+
+    let out: Vec<u8> = Vec.with_capacity_u8(size)
+    let runs = HdiffRuns { ctrl: 0u64, code: 0u64, left: 0u64, value: 0u8, verbatim: false }
+    let c = 0u64
+    let lit = 0u64
+    let base = 0u64
+    for _ in 0u64..count {
+        // Both offsets are relative to the end of the previous cover.
+        if (c >= covers.len()) { fail .Corrupt }
+        let backward = (covers[c] & 128u8) != 0u8
+        let distance = hdiff_uint(covers, mut c, 64u8)?
+        let gap = hdiff_uint(covers, mut c, 128u8)?
+        let n = hdiff_uint(covers, mut c, 128u8)?
+        if (backward) {
+            if (distance == 0u64 || distance > base) { fail .Corrupt }
+            base -= distance
+        } else {
+            if (distance > old.len() - base) { fail .Corrupt }
+            base += distance
+        }
+        if (n == 0u64 || n > old.len() - base || gap > literal_len - lit || gap + n > size - out.len()) {
+            fail .Corrupt
+        }
+        hdiff_emit(mut runs, ctrl, code, literals[lit..(lit + gap)], false, mut out)?
+        hdiff_emit(mut runs, ctrl, code, old[base..(base + n)], true, mut out)?
+        lit += gap
+        base += n
+    }
+    if (c != covers.len() || literal_len - lit != size - out.len()) { fail .Corrupt }
+    hdiff_emit(mut runs, ctrl, code, literals[lit..literal_len], false, mut out)?
+    if (runs.left != 0u64 || runs.ctrl != ctrl_len || runs.code != code_len) { fail .Corrupt }
+    move out
+}
