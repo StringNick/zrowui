@@ -1,6 +1,6 @@
 ---
 name: zrowui-lists
-description: Long lists, streaming transcripts and other views of zrowui that must not be built again in every frame. Covers virtual_list_of, virtual_list_kept, kept(), mount_kept and what a signature has to hold. Use when a list has more than about a hundred rows, when a part of the window changes many times a second, or when zrowui-diagnose reports needless, stale or idle-build.
+description: Long lists, streaming transcripts and other views of zrowui that must not be built again in every frame. Covers virtual_list_of, virtual_list_kept, kept(), mount_kept, what a signature has to hold, and ViewBuilder for a view that is new in every frame. Use when a list has more than about a hundred rows, when a part of the window changes many times a second, or when zrowui-diagnose reports needless, stale or idle-build.
 ---
 
 # Long lists and kept views
@@ -12,6 +12,7 @@ description: Long lists, streaming transcripts and other views of zrowui that mu
 | Rows nobody sees | `virtual_list_of`: only the rows in sight are built |
 | Parts that are as they were | `kept(key)`: the child with this key stays as the last mount left it, with focus, scroll and motion |
 | Both, row by row | `virtual_list_kept` with a version for each row |
+| Nothing can be left out: hundreds of nodes differ in every frame | `ViewBuilder`: the same view tree, written into nodes that are used again |
 
 ## A virtual list
 
@@ -57,6 +58,27 @@ What belongs in a signature:
 | colors, type size, window size | the theme and the size, if the view reads them | |
 
 `update` that is told what it already knows must not raise the version.
+
+## A view that is new in every frame
+
+```blood
+let b: zrowui_ui.ViewBuilder<Msg> = zrowui_ui.ViewBuilder.new<Msg>()     // one, kept beside the state
+b.reset()
+let _ = b.begin_row(wrap)                                                // begin_col, begin_box, begin_scroll
+for i in 0u64..s.cells.len() {
+    let c = b.begin_row(if s.cells[i].up { green } else { red })         // styles made once, before the loop
+    b.set_key_move(c, "cell-$i")
+    let _ = b.text("${s.cells[i].value}", label)
+    b.end()
+}
+b.end()
+sess.mount_builder(mut b)                                                // a window: run_watched_builder
+```
+
+- Take `View` first and measure (`zrowui-measure`). The builder saves the allocations of building, not layout or paint. Rows nobody sees and parts that stay still belong to the lists and kept parts above.
+- Every `begin_*` has its `end`. The number it returns names the node for `set_key_move`, `set_translate`, `set_opacity`, `set_bg`, `on_click` and the other setters until the next `reset`.
+- `b.push_view(view)` puts a ready `View` inside: a button, a virtual list, any component.
+- A setter that is missing: put it into the `Style`, or build that part as a `View` and `push_view` it.
 
 ## Check it
 

@@ -34,6 +34,17 @@ An answer that is being written, a meter, a clock: each change calls `view` for 
 
 The risk is a signature that misses something. Then the screen shows old data. [Diagnosing](/docs/guide/zrowui-diagnose/) compares a kept window with a fully built one and names what is out of date.
 
+## When everything is new in every frame
+
+A trading screen or a set of meters has nothing to keep: every cell is different each time. Then building the view is itself a cost, because each frame makes hundreds of small objects and throws them away. A `ViewBuilder` writes the view into the same memory again and again.
+
+```blood app/guide_examples/lists.blood#builder
+```
+
+Make one builder, keep it beside your state, and call `reset` before each view. Then `sess.mount_builder` takes the place of `sess.mount`. In a window of its own, `run_watched_builder` does both for you. A normal view, such as a button, goes inside with `push_view`.
+
+It is more to write than a normal view, and most screens never need it. Measure first.
+
 ## If something is off
 
 - **The list is empty.** It has no height. Give it `flex_grow(1.0f32).flex_basis(0.0f32).min_height(0.0f32)`.

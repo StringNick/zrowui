@@ -232,20 +232,23 @@ The same scenes as native Mac apps on one machine. Less is better everywhere, an
 
 | | zrowui | Rune | NSH | MyGo |
 | :-- | --: | --: | --: | --: |
-| Start | **212 ms** | 260 ms | 369 ms | 416 ms |
-| Size of the program | **7.8 MB** | 31.7 MB | 10.9 MB | 8.9 MB |
-| 600 cells change, processor time a frame | **1.85 ms** | 3.53 ms | 19.49 ms | 2.00 ms |
-| A document is resized, processor time a frame | **1.03 ms** | 1.94 ms | 2.80 ms | 1.38 ms |
-| A list scrolls, processor time a frame | 0.94 ms | 1.03 ms | **0.74 ms** | 1.05 ms |
-| A list scrolls, instructions a frame | **1.07 M** | 1.65 M | 1.23 M | 2.71 M |
-| 150 cards move, processor time a frame | **1.24 ms** | 5.22 ms | 1.92 ms | 2.08 ms |
-| Text changes its size, processor time a frame | **0.81 ms** | 1.95 ms | 2.24 ms | 2.09 ms |
-| Memory at rest | 45 MB | 54 MB | **23 MB** | 46 MB |
-| Processor time at rest, in a second | 0.10 ms | 0.31 ms | **0.07 ms** | 0.83 ms |
+| Start | **237 ms** | 245 ms | 344 ms | 396 ms |
+| Size of the program | **7.9 MB** | 32.1 MB | 11.0 MB | 9.2 MB |
+| 600 cells change, processor time a frame | **1.27 ms** | 3.89 ms | 21.46 ms | 2.17 ms |
+| A document is resized, processor time a frame | **1.16 ms** | 1.69 ms | 2.52 ms | 1.35 ms |
+| 150 cards move, processor time a frame | **0.82 ms** | 4.74 ms | 1.49 ms | 1.64 ms |
+| Text changes its size, processor time a frame | **0.60 ms** | 1.79 ms | 1.92 ms | 1.63 ms |
+| A list scrolls, processor time a frame | 0.60 ms | 0.79 ms | **0.55 ms** | 0.98 ms |
+| A list scrolls, instructions a frame | **1.00 M** | 1.66 M | 1.16 M | 2.59 M |
+| An answer is being written, processor time a frame | 0.88 ms | 1.41 ms | **0.74 ms** | 1.12 ms |
+| Cards change their order, processor time a frame | 0.83 ms | 1.22 ms | **0.52 ms** | 1.00 ms |
+| Panels blur what is behind them, processor time a frame | 0.73 ms | 1.90 ms | **0.49 ms** | 1.60 ms |
+| Memory at rest | 44 MB | 54 MB | **23 MB** | 46 MB |
+| Processor time at rest, in a second | 0.07 ms | 0.29 ms | **0.05 ms** | 0.89 ms |
 
-zrowui starts first, is the smallest program and needs the fewest instructions a frame in all six moving scenes. NSH takes less memory and processor time at rest, and less processor time a frame in the two lists.
+zrowui starts first, is the smallest program and needs the fewest instructions a frame in seven of the nine moving scenes. NSH, which shows views of macOS, takes less memory and processor time at rest, and less processor time a frame in four of the scenes: the list, the answer, the order and the blur. macOS does the blur for it.
 
-<sub>MacBook Pro, Apple M1 Pro, 32 GB, macOS 27.0, 28 December 2026. Medians of 5 runs, of 21 for the start, of 3 for the cards and the text. Other programs kept the Mac busy, with a load average between 9 and 100 on 10 cores. zrowui 83d5dff, a commit that is part of 0.2.2, and 0.2.3 for the cards and the text, Rune 0.0.1, NSH 0.11.1, MyGo 1.0.0-beta.17. <a href="https://ui.zrow.dev/compare/">All numbers, and how they were measured</a>.</sub>
+<sub>MacBook Pro, Apple M1 Pro, 32 GB, macOS 27.0, 29 December 2026. Medians of 5 runs of 400 frames, of 21 for the start. The four engines took turns. zrowui 0.2.6, Rune 0.0.1, NSH 0.11.1, MyGo 1.0.0-beta.17. <a href="https://ui.zrow.dev/compare/">All numbers, and how they were measured</a>.</sub>
 
 ## Made for agents too
 
