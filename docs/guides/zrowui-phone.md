@@ -35,6 +35,8 @@ zrowui run ios app/my_phone_app --device "iPhone 17 Pro"
 zrowui run android app/my_phone_app
 ```
 
+`--device` also takes the name of a real iPhone. It has to trust the Mac and have Developer Mode on, and Xcode needs a development certificate and a profile for it. If something is missing, the command says what to do.
+
 The package that you run is a small one with a `zrowui.pack.json` and an exported `zrowui_app_main`. `app/phone_demo_mobile` in the repository shows both.
 
 ## If something is off
