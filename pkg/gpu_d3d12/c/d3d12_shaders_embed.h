@@ -2,7 +2,7 @@
 // Cross-compiled from pkg/gpu_vulkan/c/shaders/*.spv with spirv-cross --hlsl --shader-model 51.
 //
 // Root signature register contract (SM 5.1):
-//   Main render (render_vert + render_frag / render_core_frag / render_replace_frag):
+//   Main render (render_vert + render_frag / render_core_frag / render_replace_frag / render_plain_frag):
 //     b0, space0 : cbuffer Push (RenderPush, 16 B, 4 dwords)
 //     t0, space0 : ByteAddressBuffer instances (64 B/row)
 //     t1, space0 : Texture2D<float4> maskAtlas (R8_UNORM)
@@ -35,13 +35,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define ZR_D3D12_HLSL_COUNT 11u
+#define ZR_D3D12_HLSL_COUNT 12u
 #define ZR_D3D12_BUILTIN_EFFECT_COUNT 23u
 
 const char *zr_d3d12_hlsl_render_vert(size_t *out_len);
 const char *zr_d3d12_hlsl_render_frag(size_t *out_len);
 const char *zr_d3d12_hlsl_render_core_frag(size_t *out_len);
 const char *zr_d3d12_hlsl_render_replace_frag(size_t *out_len);
+const char *zr_d3d12_hlsl_render_plain_frag(size_t *out_len);
 const char *zr_d3d12_hlsl_halve_comp(size_t *out_len);
 const char *zr_d3d12_hlsl_fx6a_down_comp(size_t *out_len);
 const char *zr_d3d12_hlsl_fx6a_gaussian_comp(size_t *out_len);

@@ -196,6 +196,9 @@ typedef struct {
     DXGI_FORMAT format;
 } ZrEffectPipe;
 
+// The pipelines that a driver without them in its cache needs up to a second for. Each group is made on a thread of its own.
+enum { ZR_D3D12_PIPES_GENERAL, ZR_D3D12_PIPES_REPLACE, ZR_D3D12_PIPES_EFFECTS, ZR_D3D12_PIPE_GROUPS };
+
 // ---- Shared prep state ----
 
 typedef struct zr_d3d12_prep {
@@ -366,6 +369,7 @@ struct zr_d3d12 {
     ZrBytecode bc_render_ps_general;
     ZrBytecode bc_render_ps_core;
     ZrBytecode bc_render_ps_replace;
+    ZrBytecode bc_render_ps_plain;
     ZrBytecode bc_halve_cs;
     ZrBytecode bc_fx6a_down_cs;
     ZrBytecode bc_fx6a_gaussian_cs;
@@ -375,6 +379,9 @@ struct zr_d3d12 {
 
     // Base PSOs
     CRITICAL_SECTION pipe_lock;
+    HANDLE pipe_threads[ZR_D3D12_PIPE_GROUPS];  // the pipelines of a group may be read when its thread has ended, see zr_d3d12_pipes_ready
+    bool drew;                               // a frame has gone to a window
+    ID3D12PipelineState *pso_plain;          // BGRA8, for a frame with nothing but CLASS_PLAIN
     ID3D12PipelineState *pso_general;        // BGRA8
     ID3D12PipelineState *pso_core;           // BGRA8 opaque
     ID3D12PipelineState *pso_replace;        // BGRA8 dual-source
@@ -464,6 +471,7 @@ struct zr_d3d12_surface {
     bool wide;
     bool transparent;
     bool gate_armed;
+    bool plain;  // the frame is drawn with `pso_plain`
     uint32_t next_slot;
     uint32_t last_slot;
     uint64_t shown_state;
@@ -543,7 +551,7 @@ uint64_t zr_d3d12_fnv1a64(const void *data, size_t len, uint64_t seed);
 uint64_t zr_d3d12_shader_key(const char *hlsl, size_t hlsl_len, const char *entry, const char *profile, const D3D_SHADER_MACRO *macros);
 
 // The shaders every context has. `out` is the place of the bytecode in zr_d3d12.
-#define ZR_D3D12_BASE_SHADERS 10
+#define ZR_D3D12_BASE_SHADERS 11
 typedef struct { const char *tag; const char *(*source)(size_t *len); const char *entry; const char *profile; size_t out; } ZrBaseShader;
 extern const ZrBaseShader zr_d3d12_base_shaders[ZR_D3D12_BASE_SHADERS];
 
@@ -582,7 +590,8 @@ void zr_d3d12_barrier(ID3D12GraphicsCommandList *cmd, ID3D12Resource *res, D3D12
 bool zr_d3d12_compile_cached(const char *cache_dir, const char *tag, const char *hlsl, size_t hlsl_len,
                              const char *entry, const char *profile, const D3D_SHADER_MACRO *macros,
                              ZrBytecode *out_bc, uint32_t *out_archive, char *err, size_t err_cap);
-ID3D12PipelineState *zr_d3d12_pipeline_for(zr_d3d12 *ctx, uint32_t pclass, DXGI_FORMAT fmt);
+ID3D12PipelineState *zr_d3d12_pipeline_for(zr_d3d12 *ctx, uint32_t pclass, DXGI_FORMAT fmt, bool plain);
+bool zr_d3d12_pipes_ready(zr_d3d12 *ctx, int group, bool wait);
 ID3D12PipelineState *zr_d3d12_ensure_replace_pso(zr_d3d12 *ctx, DXGI_FORMAT fmt);
 ID3D12PipelineState *zr_d3d12_ensure_copy_pso(zr_d3d12 *ctx, DXGI_FORMAT fmt);
 bool zr_d3d12_ensure_dcomp(zr_d3d12 *ctx);

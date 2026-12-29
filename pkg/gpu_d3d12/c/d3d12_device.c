@@ -820,8 +820,36 @@ static ID3D12PipelineState *build_cs_pso(zr_d3d12 *ctx, const ZrBytecode *cs, ch
     return pso;
 }
 
+static DWORD WINAPI make_general(LPVOID p) {
+    zr_d3d12 *ctx = p;
+    ctx->pso_general = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_general, DXGI_FORMAT_B8G8R8A8_UNORM, 1, NULL, 0);
+    return 0;
+}
+
+static DWORD WINAPI make_replace(LPVOID p) {
+    zr_d3d12 *ctx = p;
+    ctx->pso_replace = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_replace, DXGI_FORMAT_B8G8R8A8_UNORM, 2, NULL, 0);
+    return 0;
+}
+
+static DWORD WINAPI make_effects(LPVOID p) {
+    zr_d3d12 *ctx = p;
+    ctx->pso_halve = build_cs_pso(ctx, &ctx->bc_halve_cs, NULL, 0);
+    ctx->pso_fx6a_down = build_cs_pso(ctx, &ctx->bc_fx6a_down_cs, NULL, 0);
+    ctx->pso_fx6a_gaussian = build_cs_pso(ctx, &ctx->bc_fx6a_gaussian_cs, NULL, 0);
+    ctx->pso_fx6a_copy = build_gfx_pso(ctx, ctx->rs_copy, &ctx->bc_fx6a_vs, &ctx->bc_fx6a_copy_ps, DXGI_FORMAT_B8G8R8A8_UNORM, 0, NULL, 0);
+    return 0;
+}
+
+// Whether the thread of the group has ended, waiting for it if asked to. A pipeline that could not be made is NULL then.
+bool zr_d3d12_pipes_ready(zr_d3d12 *ctx, int group, bool wait) {
+    HANDLE t = ctx->pipe_threads[group];
+    return !t || WaitForSingleObject(t, wait ? INFINITE : 0) == WAIT_OBJECT_0;
+}
+
 ID3D12PipelineState *zr_d3d12_ensure_replace_pso(zr_d3d12 *ctx, DXGI_FORMAT fmt) {
     bool wide = (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT);
+    if (!wide) zr_d3d12_pipes_ready(ctx, ZR_D3D12_PIPES_REPLACE, true);
     ID3D12PipelineState *cur = wide ? ctx->pso_wide_replace : ctx->pso_replace;
     if (cur) return cur;
     EnterCriticalSection(&ctx->pipe_lock);
@@ -838,6 +866,7 @@ ID3D12PipelineState *zr_d3d12_ensure_replace_pso(zr_d3d12 *ctx, DXGI_FORMAT fmt)
 
 ID3D12PipelineState *zr_d3d12_ensure_copy_pso(zr_d3d12 *ctx, DXGI_FORMAT fmt) {
     bool wide = (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT);
+    zr_d3d12_pipes_ready(ctx, ZR_D3D12_PIPES_EFFECTS, true);
     ID3D12PipelineState *cur = wide ? ctx->pso_fx6a_copy_wide : ctx->pso_fx6a_copy;
     if (cur) return cur;
     EnterCriticalSection(&ctx->pipe_lock);
@@ -894,7 +923,8 @@ static ID3D12PipelineState *build_variant_sync(zr_d3d12 *ctx, uint32_t m) {
     return pso;
 }
 
-ID3D12PipelineState *zr_d3d12_pipeline_for(zr_d3d12 *ctx, uint32_t pclass, DXGI_FORMAT fmt) {
+// `plain`: the whole frame is of CLASS_PLAIN. To change the pipeline between two batches costs more than the small shader saves.
+ID3D12PipelineState *zr_d3d12_pipeline_for(zr_d3d12 *ctx, uint32_t pclass, DXGI_FORMAT fmt, bool plain) {
     if (pclass & ZR_D3D12_CLASS_REPLACE) return zr_d3d12_ensure_replace_pso(ctx, fmt);
     if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
         if (!ctx->pso_wide_general) {
@@ -907,9 +937,11 @@ ID3D12PipelineState *zr_d3d12_pipeline_for(zr_d3d12 *ctx, uint32_t pclass, DXGI_
         }
         return ctx->pso_wide_general;
     }
-    if (!(pclass & ZR_D3D12_SPEC_FLAG)) return ctx->pso_general;
     uint32_t m = pclass & 255u;
-    if (m == ZR_D3D12_CLASS_OPAQUE && ctx->pso_core) return ctx->pso_core;
+    if ((pclass & ZR_D3D12_SPEC_FLAG) && m == ZR_D3D12_CLASS_OPAQUE) return ctx->pso_core;
+    if (plain) return ctx->pso_plain;
+    zr_d3d12_pipes_ready(ctx, ZR_D3D12_PIPES_GENERAL, true);
+    if (!(pclass & ZR_D3D12_SPEC_FLAG)) return ctx->pso_general;
     LONG st = InterlockedCompareExchange(&ctx->variant_state[m], 0, 0);
     if (st == 2) return ctx->pso_variants[m];
     if (st == 3) {
@@ -973,6 +1005,7 @@ const ZrBaseShader zr_d3d12_base_shaders[ZR_D3D12_BASE_SHADERS] = {
     { "render_ps", zr_d3d12_hlsl_render_frag, "ps", "ps_5_1", offsetof(zr_d3d12, bc_render_ps_general) },
     { "render_core_ps", zr_d3d12_hlsl_render_core_frag, "ps_core", "ps_5_1", offsetof(zr_d3d12, bc_render_ps_core) },
     { "render_replace_ps", zr_d3d12_hlsl_render_replace_frag, "ps_replace", "ps_5_1", offsetof(zr_d3d12, bc_render_ps_replace) },
+    { "render_plain_ps", zr_d3d12_hlsl_render_plain_frag, "ps_plain", "ps_5_1", offsetof(zr_d3d12, bc_render_ps_plain) },
     { "halve_cs", zr_d3d12_hlsl_halve_comp, "halve", "cs_5_1", offsetof(zr_d3d12, bc_halve_cs) },
     { "fx6a_down_cs", zr_d3d12_hlsl_fx6a_down_comp, "fx6a_down", "cs_5_1", offsetof(zr_d3d12, bc_fx6a_down_cs) },
     { "fx6a_gauss_cs", zr_d3d12_hlsl_fx6a_gaussian_comp, "fx6a_gaussian", "cs_5_1", offsetof(zr_d3d12, bc_fx6a_gaussian_cs) },
@@ -1112,7 +1145,7 @@ size_t zr_d3d12_prep_function_names(zr_d3d12_prep *prep, char *out, size_t cap) 
     LeaveCriticalSection(&prep->lock);
     if (st != ZR_D3D12_PREP_READY) return 0;
     static const char k_names[] =
-        "effect_probe\neffect_vs\nfx6a_copy\nfx6a_down\nfx6a_gaussian\nfx6a_vs\nhalve\nps\nps_core\nps_replace\nvs\n";
+        "effect_probe\neffect_vs\nfx6a_copy\nfx6a_down\nfx6a_gaussian\nfx6a_vs\nhalve\nps\nps_core\nps_plain\nps_replace\nvs\n";
     size_t n = sizeof(k_names) - 1;
     if (n > cap) n = cap;
     memcpy(out, k_names, n);
@@ -1222,17 +1255,19 @@ static bool load_base_shaders_and_psos(zr_d3d12 *ctx, char *err, size_t err_cap)
             return false;
         }
     }
-    ctx->pso_general = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_general, DXGI_FORMAT_B8G8R8A8_UNORM, 1, err, err_cap);
-    if (!ctx->pso_general) return false;
+    ctx->pso_plain = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_plain, DXGI_FORMAT_B8G8R8A8_UNORM, 1, err, err_cap);
+    if (!ctx->pso_plain) return false;
     ctx->pso_core = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_core, DXGI_FORMAT_B8G8R8A8_UNORM, 0, err, err_cap);
     if (!ctx->pso_core) return false;
-    ctx->pso_replace = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_replace, DXGI_FORMAT_B8G8R8A8_UNORM, 2, err, err_cap);
-    if (!ctx->pso_replace) return false;
-    ctx->pso_halve = build_cs_pso(ctx, &ctx->bc_halve_cs, err, err_cap);
-    ctx->pso_fx6a_down = build_cs_pso(ctx, &ctx->bc_fx6a_down_cs, err, err_cap);
-    ctx->pso_fx6a_gaussian = build_cs_pso(ctx, &ctx->bc_fx6a_gaussian_cs, err, err_cap);
-    ctx->pso_fx6a_copy = build_gfx_pso(ctx, ctx->rs_copy, &ctx->bc_fx6a_vs, &ctx->bc_fx6a_copy_ps, DXGI_FORMAT_B8G8R8A8_UNORM, 0, err, err_cap);
-    return ctx->pso_halve && ctx->pso_fx6a_down && ctx->pso_fx6a_gaussian && ctx->pso_fx6a_copy;
+    // Most first frames need no more than these two, so the window does not wait for the others.
+    static const LPTHREAD_START_ROUTINE make[ZR_D3D12_PIPE_GROUPS] = {
+        [ZR_D3D12_PIPES_GENERAL] = make_general, [ZR_D3D12_PIPES_REPLACE] = make_replace, [ZR_D3D12_PIPES_EFFECTS] = make_effects,
+    };
+    for (int i = 0; i < ZR_D3D12_PIPE_GROUPS; i++) {
+        ctx->pipe_threads[i] = CreateThread(NULL, 0, make[i], ctx, 0, NULL);
+        if (!ctx->pipe_threads[i]) make[i](ctx);
+    }
+    return true;
 }
 
 int32_t zr_d3d12_create(zr_d3d12_prep *prep, uint32_t w, uint32_t h, uint32_t stride,
@@ -1382,6 +1417,11 @@ void zr_d3d12_destroy(zr_d3d12 *ctx) {
     if (!ctx) return;
     if (InterlockedDecrement(&ctx->refs) != 0) return;
 
+    for (int i = 0; i < ZR_D3D12_PIPE_GROUPS; i++) {
+        if (!ctx->pipe_threads[i]) continue;
+        WaitForSingleObject(ctx->pipe_threads[i], INFINITE);
+        CloseHandle(ctx->pipe_threads[i]);
+    }
     zr_d3d12_effect_drain(ctx);
     for (uint32_t i = 0; i < ZR_D3D12_MAX_EFFECTS; i++) {
         if (ctx->effect_slots[i].pipeline != 0) {
@@ -1407,6 +1447,7 @@ void zr_d3d12_destroy(zr_d3d12 *ctx) {
     zr_d3d12_retire_collect(ctx, true);
 
     for (uint32_t i = 0; i < ZR_D3D12_VARIANT_COUNT; i++) ZR_RELEASE(ctx->pso_variants[i]);
+    ZR_RELEASE(ctx->pso_plain);
     ZR_RELEASE(ctx->pso_general);
     ZR_RELEASE(ctx->pso_core);
     ZR_RELEASE(ctx->pso_replace);
@@ -1422,6 +1463,7 @@ void zr_d3d12_destroy(zr_d3d12 *ctx) {
     bc_free(&ctx->bc_render_ps_general);
     bc_free(&ctx->bc_render_ps_core);
     bc_free(&ctx->bc_render_ps_replace);
+    bc_free(&ctx->bc_render_ps_plain);
     bc_free(&ctx->bc_halve_cs);
     bc_free(&ctx->bc_fx6a_down_cs);
     bc_free(&ctx->bc_fx6a_gaussian_cs);

@@ -800,7 +800,7 @@ static void draw_batches(zr_d3d12_surface *s, ID3D12GraphicsCommandList *cmd, ui
             }
             bound_img = x->image;
         }
-        ID3D12PipelineState *pso = zr_d3d12_pipeline_for(ctx, x->pclass, fmt);
+        ID3D12PipelineState *pso = zr_d3d12_pipeline_for(ctx, x->pclass, fmt, s->plain);
         if (!pso) continue;
         if (pso != bound_pso) {
             ID3D12GraphicsCommandList_SetPipelineState(cmd, pso);
@@ -1122,6 +1122,33 @@ static void record_copy_to_readback(ID3D12GraphicsCommandList *cmd, ID3D12Resour
     ID3D12GraphicsCommandList_CopyTextureRegion(cmd, &dloc, 0, 0, 0, &sloc, NULL);
 }
 
+// Chooses the pipeline of the frame and sees that what it needs is there. A window that has shown something goes on with the turn and asks
+// again (ZR_D3D12_BUSY) instead of standing still for a pipeline.
+static int32_t frame_pipes(zr_d3d12_surface *s, const zr_d3d12_batch *batches, uint32_t nbatches, uint32_t nimages, bool window, char *err, size_t err_cap) {
+    zr_d3d12 *ctx = s->ctx;
+    bool general = false, replace = false;
+    s->plain = !ctx->pipes_sync;
+    for (uint32_t b = 0; b < nbatches; b++) {
+        const zr_d3d12_batch *x = &batches[b];
+        if (x->count == 0) continue;
+        if (x->pclass & ZR_D3D12_CLASS_REPLACE) { replace = true; continue; }
+        if ((x->pclass & ZR_D3D12_SPEC_FLAG) && (x->pclass & 255u) == ZR_D3D12_CLASS_OPAQUE) continue;
+        general = true;
+        if (!(x->pclass & ZR_D3D12_SPEC_FLAG) || !(x->pclass & ZR_D3D12_CLASS_PLAIN) || x->image != 0) s->plain = false;
+    }
+    if (s->plain) general = false;
+    const bool effects = nimages > 0 || s->effect_count > 0 || s->nsteps > 0 || s->nshades > 0;
+    const bool wait = !window || !ctx->drew;
+    if ((general && !zr_d3d12_pipes_ready(ctx, ZR_D3D12_PIPES_GENERAL, wait)) || (replace && !zr_d3d12_pipes_ready(ctx, ZR_D3D12_PIPES_REPLACE, wait)) ||
+        (effects && !zr_d3d12_pipes_ready(ctx, ZR_D3D12_PIPES_EFFECTS, wait))) return ZR_D3D12_BUSY;
+    if ((general && !ctx->pso_general) || (replace && !ctx->pso_replace) ||
+        (effects && !(ctx->pso_halve && ctx->pso_fx6a_down && ctx->pso_fx6a_gaussian && ctx->pso_fx6a_copy))) {
+        zr_d3d12_set_err(err, err_cap, "the driver did not make a pipeline of the frame");
+        return ZR_D3D12_COMPILE;
+    }
+    return ZR_D3D12_OK;
+}
+
 static int32_t encode_and_submit(zr_d3d12_surface *s, uint32_t slot,
                                  ID3D12Resource *dst_res, uint32_t dst_rtv, D3D12_RESOURCE_STATES *dst_state,
                                  uint32_t tw, uint32_t th, DXGI_FORMAT fmt,
@@ -1290,6 +1317,8 @@ int32_t zr_d3d12_render(zr_d3d12_surface *s, const void *instances, uint32_t cou
     if (!s || !s->target || !clear_rgba) return ZR_D3D12_INVALID;
     uint32_t slot = s->next_slot;
     if (!wait_slot_ready(s, slot, wait_done ? 5000u : 0u)) return ZR_D3D12_BUSY;
+    int32_t pipes = frame_pipes(s, batches, nbatches, nimages, false, err, err_cap);
+    if (pipes != ZR_D3D12_OK) return pipes;
     return encode_and_submit(s, slot, s->target, s->target_rtv, &s->target_state,
                              s->w, s->h, s->target_fmt,
                              instances, count, batches, nbatches, images, nimages,
@@ -1306,6 +1335,9 @@ int32_t zr_d3d12_present(zr_d3d12_surface *s, const void *instances, uint32_t co
     if (!s || !s->swapchain || !clear_rgba || want_w == 0 || want_h == 0) return ZR_D3D12_INVALID;
     bool want_cap = (mode == ZR_D3D12_PRESENT_CAPTURE);
     if (want_cap && (!capture || capture_cap < (size_t)want_w * (size_t)want_h * 4u)) return ZR_D3D12_INVALID;
+    // Before the buffers get another size: they would be shown empty.
+    int32_t rc = frame_pipes(s, batches, nbatches, nimages, !want_cap, err, err_cap);
+    if (rc != ZR_D3D12_OK) return rc;
 
     DXGI_FORMAT want_fmt = s->wide ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
     if (s->sc_fmt != want_fmt || s->sc_transparent != s->transparent) {
@@ -1357,7 +1389,7 @@ int32_t zr_d3d12_present(zr_d3d12_surface *s, const void *instances, uint32_t co
     if (bb_idx >= ZR_D3D12_FRAMES || !s->sc_bufs[bb_idx]) return ZR_D3D12_BUSY;
 
     D3D12_RESOURCE_STATES bb_state = D3D12_RESOURCE_STATE_PRESENT;
-    int32_t rc = encode_and_submit(s, slot, s->sc_bufs[bb_idx], s->sc_rtvs[bb_idx], &bb_state,
+    rc = encode_and_submit(s, slot, s->sc_bufs[bb_idx], s->sc_rtvs[bb_idx], &bb_state,
                                    s->sc_w, s->sc_h, s->sc_fmt,
                                    instances, count, batches, nbatches, images, nimages,
                                    clear_rgba, true, want_cap, D3D12_RESOURCE_STATE_PRESENT, want_cap,
@@ -1382,6 +1414,7 @@ int32_t zr_d3d12_present(zr_d3d12_surface *s, const void *instances, uint32_t co
         s->ctx->dcomp->lpVtbl->Commit(s->ctx->dcomp);
     }
     zr_d3d12_surface_note_presented(s, cseq, zr_d3d12_now_ns(), ZR_D3D12_TIMING_ESTIMATED);
+    s->ctx->drew = true;
 
     if (want_cap) {
         uint64_t t_rb = zr_d3d12_now_ns();
@@ -1485,7 +1518,9 @@ int32_t zr_d3d12_render_readback_rgba(zr_d3d12_surface *s, const void *instances
     if (out_len < want) return ZR_D3D12_INVALID;
     uint32_t slot = s->next_slot;
     if (!wait_slot_ready(s, slot, 5000u)) return ZR_D3D12_BUSY;
-    int32_t rc = encode_and_submit(s, slot, s->target, s->target_rtv, &s->target_state,
+    int32_t rc = frame_pipes(s, batches, nbatches, nimages, false, err, err_cap);
+    if (rc != ZR_D3D12_OK) return rc;
+    rc = encode_and_submit(s, slot, s->target, s->target_rtv, &s->target_state,
                                    s->w, s->h, s->target_fmt,
                                    instances, count, batches, nbatches, images, nimages,
                                    clear_rgba, false, true, D3D12_RESOURCE_STATE_COMMON, true,

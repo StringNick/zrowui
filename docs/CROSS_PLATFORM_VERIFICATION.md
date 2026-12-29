@@ -173,6 +173,10 @@ zig cc -target x86_64-windows-gnu -O1 tools/windows/hand.c -lgdi32 -luser32 -o t
 powershell -ExecutionPolicy Bypass -File ondesk.ps1 -log out.txt -cmd "hand.exe probe.exe events.log wait 500 click 100 40 type Hi size 700 500 shot a.bmp close"
 ```
 
+The first start of a new program compiles the shaders in the driver. The window comes after 0.33 to 0.39 s then and after 0.25 to 0.31 s later (counter, notes and gallery demo, 3 to 5 starts each under names the driver
+had not seen, Windows 11, GeForce RTX 3070 Ti). Before 0.3.0 the first start took 3.1 to 3.5 s. A frame of plain boxes and text has a small shader of its own, the others are compiled beside it. A first frame that
+already needs one of them, for a shadow or a picture, waits for it: 0.7 s for the largest when it was timed alone.
+
 The tests of the packages run there too, without Visual Studio and without installing anything: `tools/windows/t.cmd` says what lies in its folder, then
 `t.cmd blood pkg fetch` and `t.cmd blood test pkg/host`.
 

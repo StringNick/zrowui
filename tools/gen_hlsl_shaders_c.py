@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-compile the 11 canonical Vulkan SPIR-V shaders into HLSL SM 5.1 via spirv-cross
+"""Cross-compile the 12 canonical Vulkan SPIR-V shaders into HLSL SM 5.1 via spirv-cross
 and emit portable C11 byte arrays in pkg/gpu_d3d12/c/d3d12_shaders_embed.{h,c}.
 
 The builtin effects come the same way from the modules of tools/gen_builtin_effects.py.
@@ -33,6 +33,7 @@ SHADERS = [
     ("render_frag", "render.frag.spv", "frag", "ps", []),
     ("render_core_frag", "render_core.frag.spv", "frag", "ps_core", []),
     ("render_replace_frag", "render_replace.frag.spv", "frag", "ps_replace", []),
+    ("render_plain_frag", "render_plain.frag.spv", "frag", "ps_plain", []),
     ("halve_comp", "halve.comp.spv", "comp", "halve", []),
     ("fx6a_down_comp", "fx6a_down.comp.spv", "comp", "fx6a_down", []),
     ("fx6a_gaussian_comp", "fx6a_gaussian.comp.spv", "comp", "fx6a_gaussian", []),
@@ -91,6 +92,11 @@ def postprocess_hlsl(src: str, filename: str) -> str:
             raise RuntimeError(f"{filename}: the inputs have changed")
         out = out.replace(only, only.replace("    noint", "    float2 v_p : TEXCOORD0;\n    float2 v_tex : TEXCOORD1;\n    noint"))
 
+    if filename == "render_plain.frag.spv" and "float2 v_tex : TEXCOORD1;" not in out:
+        out, places = re.subn(r"(struct SPIRV_Cross_Input\n\{\n    float2 \w+ : TEXCOORD0;\n)", r"\1    float2 v_tex : TEXCOORD1;\n", out)
+        if places != 1:
+            raise RuntimeError(f"{filename}: the inputs have changed")
+
     # 5. SV_InstanceID starts at 0 in every draw, gl_InstanceIndex at the first instance of the draw. That one comes as a fifth root constant.
     if filename == "render.vert.spv" and "first_instance" not in out:
         for old, new in (("    RenderPush _169_push : packoffset(c0);\n", "    RenderPush _169_push : packoffset(c0);\n    uint first_instance : packoffset(c1);\n"),
@@ -136,8 +142,12 @@ def fnv1a64(data: bytes, h: int) -> int:
     return h
 
 
+def spv_digest(filename: str) -> str:
+    return hashlib.sha256((SPV_DIR / filename).read_bytes()).hexdigest()[:16]
+
+
 def check_dxbc() -> int:
-    """The keys are those of zr_d3d12_shader_key: source, entry point and profile."""
+    """Whether the HLSL is made from the SPIR-V that is there, and the bytecode from that HLSL. The keys are those of zr_d3d12_shader_key: source, entry point and profile."""
     want = {}
     for sym, _filename, stage, entry, _extra in SHADERS:
         if sym != "effect_probe_frag":
@@ -156,12 +166,17 @@ def check_dxbc() -> int:
     stale = [name for name, key in keys.items() if key not in have]
     if stale:
         print("no bytecode for " + ", ".join(stale) + ": run tools/windows/dxbc.c on Windows")
-    return 1 if stale else 0
+    text = (OUT_DIR / "d3d12_shaders_embed.c").read_text(encoding="utf-8")
+    old = [filename for _sym, filename, *_ in SHADERS if f"// {filename} (spv={spv_digest(filename)}, " not in text]
+    if old:
+        print("HLSL of another SPIR-V for " + ", ".join(old) + ": run tools/gen_hlsl_shaders_c.py, then tools/windows/dxbc.c on Windows")
+    return 1 if stale or old else 0
 
 
 def main() -> int:
     if "--check" in sys.argv:
         return check_dxbc()
+    # It writes the digest of the SPIR-V too, so it is for a change of the steps after spirv-cross and for nothing else.
     keep = "--keep" in sys.argv
     spirv_cross = Path(os.environ.get("SPIRV_CROSS", str(DEFAULT_SPIRV_CROSS)))
     if len(sys.argv) > 1 and not keep:
@@ -195,7 +210,7 @@ def main() -> int:
         "// Cross-compiled from pkg/gpu_vulkan/c/shaders/*.spv with spirv-cross --hlsl --shader-model 51.",
         "//",
         "// Root signature register contract (SM 5.1):",
-        "//   Main render (render_vert + render_frag / render_core_frag / render_replace_frag):",
+        "//   Main render (render_vert + render_frag / render_core_frag / render_replace_frag / render_plain_frag):",
         "//     b0, space0 : cbuffer Push (RenderPush, 16 B, 4 dwords)",
         "//     t0, space0 : ByteAddressBuffer instances (64 B/row)",
         "//     t1, space0 : Texture2D<float4> maskAtlas (R8_UNORM)",
@@ -263,7 +278,7 @@ def main() -> int:
     ]
 
     for sym, filename, entry, data, digest in generated:
-        c_lines.append(f"// {filename} (entry={entry}, {len(data)} bytes, sha256={digest}...)")
+        c_lines.append(f"// {filename} (spv={spv_digest(filename)}, entry={entry}, {len(data)} bytes, sha256={digest}...)")
         c_lines.append(format_c_byte_array(f"k_hlsl_{sym}", data))
         c_lines.append("")
 
