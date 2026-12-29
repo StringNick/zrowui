@@ -1,4 +1,5 @@
 // Pipelines made on threads of their own, so that no frame waits for a compiler. The last thread writes the cache of the driver to disk.
+#ifndef __wasm__
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -418,3 +419,4 @@ void zr_vk_builder_end(uint64_t builder) {
     free(b->path);
     free(b);
 }
+#endif
