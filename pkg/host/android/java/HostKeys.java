@@ -45,6 +45,8 @@ final class HostKeys {
     private HostKeys() {}
 
     private static SharedPreferences file() { return Host.app.getSharedPreferences("zrowui.secrets", Context.MODE_PRIVATE); }
+    /** What `zrowui_secrets` keeps under another name than that of the app, so that no key of `HostAsk` is one of these. */
+    private static SharedPreferences others() { return Host.app.getSharedPreferences("zrowui.secrets.others", Context.MODE_PRIVATE); }
     private static String text(byte[] b) { return Base64.encodeToString(b, Base64.NO_WRAP); }
     private static byte[] bytes(String s) { return Base64.decode(s, Base64.NO_WRAP); }
 
@@ -98,8 +100,8 @@ final class HostKeys {
         return "g:" + text(wrap.doFinal(once.getEncoded())) + ":" + text(gcm(Cipher.ENCRYPT_MODE, once, new byte[12], data));
     }
 
-    private static void write(String key, String sealed) throws Exception {
-        if (!file().edit().putString(key, sealed).commit()) throw new java.io.IOException();
+    private static void write(SharedPreferences file, String key, String sealed) throws Exception {
+        if (!file.edit().putString(key, sealed).commit()) throw new java.io.IOException();
     }
 
     /** What an unguarded entry holds. Null when it can never be read again: the key is gone, or a new one was made since, as after the files of the app
@@ -129,14 +131,17 @@ final class HostKeys {
         if (!Host.app.getSystemService(UserManager.class).isUserUnlocked()) return said(UNAVAILABLE);
         // Under its own name an app finds what `HostAsk.SecretSet` kept.
         String key = new String(name, StandardCharsets.UTF_8), of = new String(app, StandardCharsets.UTF_8);
-        if (!of.equals(Host.app.getPackageName())) key = of + "/" + key;
+        boolean own = of.equals(Host.app.getPackageName());
+        SharedPreferences file = own ? file() : others();
+        // `of` has no "/" in it, but a name may.
+        if (!own) key = of + "/" + key;
         synchronized (HostKeys.class) {
             try {
-                String s = file().getString(key, null);
+                String s = file.getString(key, null);
                 if (s != null && s.startsWith("g:")) return said(DENIED);
-                if (op == SET) { write(key, seal(value, false)); return said(OK); }
+                if (op == SET) { write(file, key, seal(value, false)); return said(OK); }
                 if (s == null) return said(NONE);
-                if (op != GET) return file().edit().remove(key).commit() ? said(OK) : said(FAILED, Host.utf8("file"));
+                if (op != GET) return file.edit().remove(key).commit() ? said(OK) : said(FAILED, Host.utf8("file"));
                 byte[] b = open(s);
                 if (b == null) return said(NONE);
                 byte[] all = said(OK, b);
@@ -163,7 +168,7 @@ final class HostKeys {
         LINE.execute(() -> {
             try {
                 if (guarded && !Host.app.getSystemService(KeyguardManager.class).isDeviceSecure()) { HostAsks.fail(id, Host.UNAVAILABLE); return; }
-                synchronized (HostKeys.class) { write(key, seal(Host.utf8(value), guarded)); }
+                synchronized (HostKeys.class) { write(file(), key, seal(Host.utf8(value), guarded)); }
                 HostAsks.done(id);
             } catch (Exception e) {
                 HostAsks.fail(id, e);

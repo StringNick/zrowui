@@ -43,4 +43,4 @@ The package never falls back to a file or to memory by itself.
 - `available()` asks nobody and promises nothing: handle the error of the call itself.
 - There is no list of entries, no cache and no sync. Keep the names in your settings.
 - Tests: `Secrets.Memory(.None)`; `Secrets.Memory(.Some(.Denied))` makes every call fail. Never test against your own keyring. The real stores are tried by `pkg/secrets/keychain_tests.blood` (a keychain file of its own), `tools/linux/secrets_check.sh` (a bus and keyring of its own) and `zrowuicheck://secrets/round` of `app/phone_check`.
-- macOS: sign the app the same way each time, or the system asks whether the new program may read the old entry, which `get` answers with `Denied`.
+- macOS may ask the person: to unlock a locked keychain, and whether the app may use an entry that a program with another signature made. The call waits for the answer; a refusal is `Denied`. Sign the app the same way each time and the second question does not come.

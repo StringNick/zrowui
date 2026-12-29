@@ -11,7 +11,7 @@ This guide keeps the key of a server.
 
 ## Name the work
 
-The system may ask the person to unlock the keyring, and that takes as long as it takes. So this is work for a [worker](zrowui-lane.md), never for `update`.
+The system may ask the person to unlock the keyring, or on macOS whether this program may use an entry that one with another signature made, and that takes as long as it takes. So this is work for a [worker](zrowui-lane.md), never for `update`.
 
 ```blood app/guide_examples/secrets.blood#types
 ```
@@ -37,7 +37,7 @@ Do not ask at the start of the app. On Linux a locked keyring has to be opened e
 ## When it does not work
 
 - **Nothing there** is `.None`, not an error. After the files of an app were moved to another Android phone it is `.None` too, because the key that sealed them stayed behind. Ask for the password again.
-- **`Denied`** means the secret is there and the person did not open the keyring. Do not write a new one over it.
+- **`Denied`** means the secret is there and the person did not open the keyring, or did not let the app use the entry. Do not write a new one over it.
 - **`Unavailable`** means there is no keyring, as on a small Linux without a desktop. Nothing is written to a file instead. Say so, and ask again next time.
 
 In a test use `Secrets.Memory(.None)`. It touches nothing of the system.

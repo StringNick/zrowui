@@ -1,4 +1,6 @@
-// macOS and iOS: a generic password of the Keychain, `app` its service and `name` its account. No call ever brings up a question. Any thread.
+// macOS and iOS: a generic password of the Keychain, `app` its service and `name` its account. Any thread.
+// macOS may ask the person, for the password of a locked keychain or for leave to use an entry that a program with another signature made, and the call
+// waits for the answer. A refusal is `ZSEC_DENIED`. Only a switch for the whole process keeps those questions away, and that is not ours to turn.
 #import <Foundation/Foundation.h>
 #import <LocalAuthentication/LocalAuthentication.h>
 #import <Security/Security.h>
@@ -97,7 +99,8 @@ static void put_in(NSMutableDictionary *q) { (void)q; }
 
 // ---- The entries ----
 
-// A worker hears that the person would have to be asked. It does not wait for a question that may be behind another window.
+// For the keychain of iOS, which SecItem searches on macOS too: an entry there that wants a face, a finger or a code is refused without a question. The
+// keychains of macOS that are files, the login keychain among them, do not look at this.
 static LAContext *quiet(void) {
     static Class kind;
     static dispatch_once_t once;
