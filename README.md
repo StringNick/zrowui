@@ -65,7 +65,7 @@ The app I want:
 
 <br>
 
-You need Blood 0.0.26 in `PATH`. In the folder of your package:
+You need Blood 0.0.28 in `PATH`. In the folder of your package:
 
 ```sh
 blood pkg add github:StringNick/zrowui@latest --name zrowui_ui --path pkg/zrowui_ui --caps Clock,Env,Fs,Random,Scheduler,Stdio --allow-ffi

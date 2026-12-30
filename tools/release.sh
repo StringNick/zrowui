@@ -25,6 +25,8 @@ tag=v$version
 other=$(grep -L "version: \"$version\"" pkg/*/package.blood app/*/package.blood || true)
 [ -z "$other" ] || stop "these packages have another version than $version:
 $other"
+toolchain=$(sed -n 's/^const TOOLCHAIN: str = "\(.*\)"$/\1/p' app/zrowui_cli/new_cmd.blood)
+[ -n "$toolchain" ] && grep -Fq "toolchain: \"$toolchain\"" workspace.blood || stop "zrowui new and workspace.blood must pin the same Blood version"
 [ -z "$(git status --porcelain)" ] || stop "commit your changes first"
 [ -z "$(find pkg -type l)" ] || stop "Blood refuses a package with a symlink inside: $(find pkg -type l)"
 

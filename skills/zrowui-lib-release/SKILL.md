@@ -124,7 +124,7 @@ Verify:
 | --- | --- |
 | Missing `--name` in `blood pkg add` | Blood `0.0.26` requires `--name zrowui_ui` when adding a subfolder with `--path pkg/zrowui_ui` if the alias is not inferred; always pass `--name zrowui_ui` explicitly. |
 | Missing `--caps` in `blood pkg add` | Without it the command ends with `exceeds own caps ceiling`. With it the command stops once and prints the `Grant` lines: put them in and run it again. |
-| Transitive `Grant` rules | `Grant` belongs in the consumer's `workspace.blood` (or `package.blood` without a workspace). Fetched packages' `grants` are ignored, and a direct `Dep` may not also have a `Grant`. Run `blood pkg lock` after edits. |
+| Transitive `Grant` rules | In the consumer's `workspace.blood` or standalone `package.blood`, set `source: .Git { url, path }` for zrowui packages and `source: .Blood` for `pty` and `vt`. Do not put a tag or revision in a grant. Blood ignores fetched packages' `grants` and refuses a `Grant` on a direct `Dep`. Run `blood pkg lock` after edits. |
 | Symlinks inside `pkg/` | Blood refuses to load any package containing a symlink (even relative). Never put `CLAUDE.md` symlinks inside `pkg/*`; place them in `pkg/` or repo root. |
 | Hand-editing generated files | Never hand-edit `pkg/ai_harness/skills_docs.blood` or `zrowui-web/public/docs/docs.json`. Always regenerate via `tools/gen_skills_docs.py` and `tools/gen_web_docs.py`. |
 | Stale `repoCommit` after tagging | Run `gen_web_docs.py` again **after** committing release files so `docs.json` pins the final commit SHA, then verify with `--check`. |
