@@ -19,13 +19,21 @@
 
 ## Get started
 
-On a Mac with Apple silicon:
+On Linux, install Git, Clang 16 or later and the HarfBuzz development headers. A window needs a Wayland session and a Vulkan driver. On Debian 13 with Mesa:
+
+```sh
+sudo apt install curl ca-certificates git clang lld llvm libharfbuzz-dev libwayland-client0 libxkbcommon0 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core
+```
+
+Install on Linux with glibc 2.38 or newer (x86-64-v3 or arm64) or a Mac with Apple silicon:
 
 ```sh
 curl -fsSL https://ui.zrow.dev/install.sh | sh
 ```
 
-It puts the `zrowui` tool into `~/.zrowui/bin`, and brings the Blood compiler if you have none. Then make an app and open its window. The first build takes a few minutes.
+The installer puts `zrowui` in `~/.zrowui/bin`. It keeps Blood if it finds it in `PATH` or `~/.blood/bin`. Otherwise it installs Blood 0.0.28. Open a new terminal or run the `export` command it prints. If the latest release is still `v0.3.1`, Linux needs the [source build](#build-the-tool-from-source) below for both the CLI and the app dependency.
+
+Make an app and open its window. The first build takes a few minutes.
 
 ```sh
 zrowui new my-app
@@ -34,7 +42,14 @@ blood pkg lock
 blood run app
 ```
 
-You get a small app that runs, a test, and the skills for your coding agent.
+For a build without a window, replace `blood run app` with:
+
+```sh
+blood test
+blood build app --release -o my-app
+```
+
+The test saves `.shots/app.png`. Run `./my-app` in a desktop session.
 
 <details>
 <summary><b>Start with a coding agent</b></summary>
@@ -79,19 +94,28 @@ The last line gives your agent the guides.
 
 </details>
 
-<details>
-<summary><b>Build the tool from the source</b></summary>
+<details id="build-the-tool-from-source">
+<summary><b>Build the tool from source</b></summary>
 
 <br>
 
 ```sh
-git clone https://github.com/StringNick/zrowui.git && cd zrowui
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.28
+export PATH="$HOME/.blood/bin:$HOME/.zrowui/bin:$PATH"
+git clone --depth 1 https://github.com/StringNick/zrowui.git
+cd zrowui
 blood pkg fetch
 blood build app/zrowui_cli --release -o target/zrowui
-target/zrowui new ../my-app
+mkdir -p "$HOME/.zrowui/bin"
+install -m 755 target/zrowui "$HOME/.zrowui/bin/zrowui"
+cd ..
+zrowui new my-app --rev "$(git -C zrowui rev-parse HEAD)"
+cd my-app
+blood pkg lock
+blood run app
 ```
 
-This works on a Mac. For Linux see [the state of the platforms](#platform-matrix).
+Save the `export` line in your shell profile for future terminals.
 
 </details>
 

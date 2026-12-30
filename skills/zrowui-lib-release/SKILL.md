@@ -47,7 +47,8 @@ python3 tools/gen_skills_docs.py
 blood test                              # split it by package when it is slow: blood test pkg/zrowui_ui
 blood build app/web_demo --target wasm32-unknown-unknown --emit cdylib --opt z -o /tmp/web_demo.wasm   # no test builds for the web; BLOOD_WASM_LD as in step 5
 git add -A && git commit -m "chore(release): vX.Y.Z"
-tools/release.sh check                  # all checks, the tool, its archive and checksum in target/release-vX.Y.Z
+tools/release.sh check                  # native CLI, archive and checksum in target/release-vX.Y.Z
+tools/release.sh check-all              # Apple silicon Mac with Docker for Linux amd64 and arm64
 ```
 
 Try it as a user before it is out. An app made from the commit has to build and pass its test:
@@ -59,7 +60,7 @@ cd /tmp/try && export BLOOD_PKG_ALLOW_LOCAL=1 && blood pkg lock && blood test
 
 ### 4. Publish
 
-Publishing needs the word of the person you work for. Write the notes for people into a file: what is new, what got faster, what to check before updating. Then, on `main`:
+Publishing needs the word of the person you work for. Use an Apple silicon Mac with Docker that runs both Linux architectures. `publish` builds and checks `macos-arm64`, `linux-x86_64` and `linux-arm64` before tagging, then uploads the archives and their SHA-256 files. Write the notes for people into a file. Then, on `main`:
 
 ```sh
 tools/release.sh publish notes.md       # pushes main and the tag, moves `latest`, makes the GitHub release with the tool in it

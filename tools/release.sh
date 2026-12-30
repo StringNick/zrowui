@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds a version of zrowui and publishes it: the tag that apps depend on, and the ready `zrowui` tool that install.sh fetches.
 #
-#   tools/release.sh check            the checks and the tool, nothing leaves this machine
+#   tools/release.sh check            check and package the native tool
+#   tools/release.sh check-all        also build both Linux tools in Docker on an Apple silicon Mac
 #   tools/release.sh publish NOTES    the same, then the tag and the release on GitHub, with the text of the file NOTES
 #
 # The version is the one in app/zrowui_cli/new_cmd.blood. The result is in target/release-vX.Y.Z.
@@ -14,9 +15,9 @@ command -v blood >/dev/null || stop "blood is not in PATH"
 what=${1:-check}
 notes=${2:-}
 case $what in
-  check) ;;
+  check|check-all) ;;
   publish) [ -s "$notes" ] || stop "say which file has the notes of the version" ;;
-  *) stop "check or publish" ;;
+  *) stop "check, check-all or publish" ;;
 esac
 
 version=$(sed -n 's/^const VERSION: str = "\(.*\)"$/\1/p' app/zrowui_cli/new_cmd.blood)
@@ -49,16 +50,23 @@ if [ "$what" = publish ]; then
 fi
 
 out=target/release-$tag
-mkdir -p "$out"
-blood build app/zrowui_cli --release -o "$out/zrowui"
-"$out/zrowui" llms >/dev/null || stop "the tool does not start"
-archive=zrowui-macos-arm64.tar.gz
-[ "$(uname -sm)" = "Darwin arm64" ] || stop "the tool for Macs is built on a Mac with Apple silicon"
-tar -czf "$out/$archive" -C "$out" zrowui -C ../../app/zrowui_cli THIRD_PARTY.md
-(cd "$out" && shasum -a 256 "$archive" >"$archive.sha256")
+sh tools/archive_cli.sh "$out"
+if [ "$what" = check ]; then
+  ls -l "$out"
+  exit 0
+fi
+[ "$(uname -sm)" = "Darwin arm64" ] || stop "build the full release on a Mac with Apple silicon"
+set -- "$out/zrowui-macos-arm64.tar.gz" "$out/zrowui-macos-arm64.tar.gz.sha256"
+for arch in x86_64 arm64; do
+  ZROWUI_LINUX_ARCH=$arch tools/linux/run.sh sh tools/archive_cli.sh "/out/$tag/$arch"
+  archive=zrowui-linux-$arch.tar.gz
+  cp "target/linux/$tag/$arch/$archive" "target/linux/$tag/$arch/$archive.sha256" "$out/"
+  (cd "$out" && shasum -a 256 -c "$archive.sha256")
+  set -- "$@" "$out/$archive" "$out/$archive.sha256"
+done
 ls -l "$out"
 
-if [ "$what" = check ]; then
+if [ "$what" = check-all ]; then
   echo "$tag is ready. To publish it: tools/release.sh publish NOTES"
   exit 0
 fi
@@ -67,4 +75,4 @@ git push origin main "$tag"
 # Apps name `latest`, and their package.lock keeps the commit until `blood pkg update`.
 git tag -f -a latest "$tag^{}" -m "the newest release, moves with every one"
 git push -f origin refs/tags/latest
-gh release create "$tag" "$out/$archive" "$out/$archive.sha256" --repo "$repo" --title "$tag" --notes-file "$notes" --verify-tag
+gh release create "$tag" "$@" --repo "$repo" --title "$tag" --notes-file "$notes" --verify-tag

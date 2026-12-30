@@ -1,8 +1,13 @@
 #ifndef __wasm__
 #include "hb_bridge.h"
 
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <harfbuzz/hb.h>
+#include <harfbuzz/hb-ot.h>
+#else
 #include <hb.h>
 #include <hb-ot.h>
+#endif
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -1256,7 +1261,12 @@ int32_t zr_hb_font_draw_glyph_collect(
     b->len = 0;
     b->status = ZR_HB_OK;
     b->max_ops = (max_ops == 0) ? (1u << 20) : max_ops;
+#if HB_VERSION_ATLEAST(11, 2, 0)
     hb_bool_t ok = hb_font_draw_glyph_or_fail((hb_font_t *)(uintptr_t)font_h, glyph, g_draw_funcs, b);
+#else
+    hb_font_draw_glyph((hb_font_t *)(uintptr_t)font_h, glyph, g_draw_funcs, b);
+    hb_bool_t ok = b->len != 0;
+#endif
     *out_count = b->len;
     *out_drew_ok = ok ? 1 : 0;
     return b->status;
@@ -1347,14 +1357,13 @@ int32_t zr_hb_font_paint_glyph_collect(
     p->max_cmds = (max_cmds == 0) ? (1u << 16) : max_cmds;
     p->max_stops = (max_stops == 0) ? (1u << 16) : max_stops;
     p->max_images = 4096u;
-    hb_bool_t ok = hb_font_paint_glyph_or_fail(
-        (hb_font_t *)(uintptr_t)font_h,
-        glyph,
-        g_paint_funcs,
-        p,
-        palette_index,
-        foreground
-    );
+    hb_font_t *font = (hb_font_t *)(uintptr_t)font_h;
+#if HB_VERSION_ATLEAST(11, 2, 0)
+    hb_bool_t ok = hb_font_paint_glyph_or_fail(font, glyph, g_paint_funcs, p, palette_index, foreground);
+#else
+    hb_font_paint_glyph(font, glyph, g_paint_funcs, p, palette_index, foreground);
+    hb_bool_t ok = p->cmd_len != 0;
+#endif
     *out_painted = ok ? 1 : 0;
     return p->status;
 }
