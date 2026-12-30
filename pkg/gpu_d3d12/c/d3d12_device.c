@@ -848,17 +848,27 @@ static ID3D12PipelineState *build_cs_pso(zr_d3d12 *ctx, const ZrBytecode *cs, ch
     return pso;
 }
 
+static void notify_pipe_wake(zr_d3d12 *ctx) {
+    uint64_t wf = atomic_load_explicit(&ctx->pipe_wake_fn, memory_order_seq_cst);
+    if (wf != 0u) {
+        void (*wake_fn)(void) = (void (*)(void))(uintptr_t)wf;
+        wake_fn();
+    }
+}
+
 static DWORD WINAPI make_general(LPVOID p) {
     zr_d3d12 *ctx = p;
     ctx->pso_general = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_general, DXGI_FORMAT_B8G8R8A8_UNORM, 1, NULL, 0);
-    atomic_store_explicit(&ctx->pipe_ready[ZR_D3D12_PIPES_GENERAL], 1, memory_order_release);
+    atomic_store_explicit(&ctx->pipe_ready[ZR_D3D12_PIPES_GENERAL], 1, memory_order_seq_cst);
+    notify_pipe_wake(ctx);
     return 0;
 }
 
 static DWORD WINAPI make_replace(LPVOID p) {
     zr_d3d12 *ctx = p;
     ctx->pso_replace = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_replace, DXGI_FORMAT_B8G8R8A8_UNORM, 2, NULL, 0);
-    atomic_store_explicit(&ctx->pipe_ready[ZR_D3D12_PIPES_REPLACE], 1, memory_order_release);
+    atomic_store_explicit(&ctx->pipe_ready[ZR_D3D12_PIPES_REPLACE], 1, memory_order_seq_cst);
+    notify_pipe_wake(ctx);
     return 0;
 }
 
@@ -868,20 +878,49 @@ static DWORD WINAPI make_effects(LPVOID p) {
     ctx->pso_fx6a_down = build_cs_pso(ctx, &ctx->bc_fx6a_down_cs, NULL, 0);
     ctx->pso_fx6a_gaussian = build_cs_pso(ctx, &ctx->bc_fx6a_gaussian_cs, NULL, 0);
     ctx->pso_fx6a_copy = build_gfx_pso(ctx, ctx->rs_copy, &ctx->bc_fx6a_vs, &ctx->bc_fx6a_copy_ps, DXGI_FORMAT_B8G8R8A8_UNORM, 0, NULL, 0);
-    atomic_store_explicit(&ctx->pipe_ready[ZR_D3D12_PIPES_EFFECTS], 1, memory_order_release);
+    atomic_store_explicit(&ctx->pipe_ready[ZR_D3D12_PIPES_EFFECTS], 1, memory_order_seq_cst);
+    notify_pipe_wake(ctx);
     return 0;
 }
 
 // Whether the thread of the group has ended, waiting for it if asked to. A pipeline that could not be made is NULL then.
 bool zr_d3d12_pipes_ready(zr_d3d12 *ctx, int group, bool wait) {
-    if (atomic_load_explicit(&ctx->pipe_ready[group], memory_order_acquire) != 0) return true;
+    if (atomic_load_explicit(&ctx->pipe_ready[group], memory_order_seq_cst) != 0) return true;
     HANDLE t = ctx->pipe_threads[group];
     if (!t) return true;
     if (WaitForSingleObject(t, wait ? INFINITE : 0) == WAIT_OBJECT_0) {
-        atomic_store_explicit(&ctx->pipe_ready[group], 1, memory_order_release);
+        atomic_store_explicit(&ctx->pipe_ready[group], 1, memory_order_seq_cst);
         return true;
     }
     return false;
+}
+
+int32_t zr_d3d12_pipes_ready_for(zr_d3d12 *ctx, const zr_d3d12_batch *batches, uint64_t nbatches, uint32_t has_effects, uint64_t wake_fn) {
+    if (!ctx) return 0;
+    if (nbatches > 0u && !batches) return 0;
+    bool general = false, replace = false, has_img = false;
+    bool plain = !atomic_load_explicit(&ctx->pipes_sync, memory_order_acquire);
+    for (uint64_t b = 0; b < nbatches; b++) {
+        const zr_d3d12_batch *x = &batches[b];
+        if (x->count == 0) continue;
+        if (x->image != 0) has_img = true;
+        if (x->pclass & ZR_D3D12_CLASS_REPLACE) { replace = true; continue; }
+        if ((x->pclass & ZR_D3D12_SPEC_FLAG) && (x->pclass & 255u) == ZR_D3D12_CLASS_OPAQUE) continue;
+        general = true;
+        if (!(x->pclass & ZR_D3D12_SPEC_FLAG) || !(x->pclass & ZR_D3D12_CLASS_PLAIN) || x->image != 0) plain = false;
+    }
+    if (plain) general = false;
+    const bool effects = (has_effects != 0u) || has_img;
+    if (!general && !replace && !effects) return 1;
+    if (wake_fn != 0u) {
+        atomic_store_explicit(&ctx->pipe_wake_fn, wake_fn, memory_order_seq_cst);
+    }
+    if ((general && !zr_d3d12_pipes_ready(ctx, ZR_D3D12_PIPES_GENERAL, false)) ||
+        (replace && !zr_d3d12_pipes_ready(ctx, ZR_D3D12_PIPES_REPLACE, false)) ||
+        (effects && !zr_d3d12_pipes_ready(ctx, ZR_D3D12_PIPES_EFFECTS, false))) {
+        return 0;
+    }
+    return 1;
 }
 
 ID3D12PipelineState *zr_d3d12_ensure_replace_pso(zr_d3d12 *ctx, DXGI_FORMAT fmt) {
@@ -1308,8 +1347,8 @@ static bool load_base_shaders_and_psos(zr_d3d12 *ctx, char *err, size_t err_cap)
     return true;
 }
 
-int32_t zr_d3d12_create(zr_d3d12_prep *prep, uint32_t w, uint32_t h, uint32_t stride,
-                        uint32_t max_instances, zr_d3d12 **out, char *err, size_t err_cap) {
+int32_t zr_d3d12_create_with_cache(zr_d3d12_prep *prep, const char *cache_dir, uint32_t w, uint32_t h, uint32_t stride,
+                                   uint32_t max_instances, zr_d3d12 **out, char *err, size_t err_cap) {
     if (!out || w == 0 || h == 0 || w > 16384 || h > 16384 || stride == 0 || max_instances == 0) {
         return ZR_D3D12_INVALID;
     }
@@ -1342,6 +1381,7 @@ int32_t zr_d3d12_create(zr_d3d12_prep *prep, uint32_t w, uint32_t h, uint32_t st
     ctx->img_budget_bytes = ZR_D3D12_IMAGE_BUDGET;
     ctx->img_idle_frames = ZR_D3D12_IMAGE_IDLE_FRAMES;
     ctx->img_frame_budget_bytes = ZR_D3D12_IMAGE_FRAME_BUDGET;
+    atomic_init(&ctx->pipe_wake_fn, 0u);
     InitializeCriticalSection(&ctx->queue_lock);
     InitializeCriticalSection(&ctx->upload_lock);
     InitializeCriticalSection(&ctx->atlas_lock);
@@ -1366,6 +1406,11 @@ int32_t zr_d3d12_create(zr_d3d12_prep *prep, uint32_t w, uint32_t h, uint32_t st
         size_t n = strlen(prep->cache_dir);
         if (n >= sizeof(ctx->cache_dir)) n = sizeof(ctx->cache_dir) - 1;
         memcpy(ctx->cache_dir, prep->cache_dir, n);
+        ctx->cache_dir[n] = '\0';
+    } else if (cache_dir && cache_dir[0] != '\0') {
+        size_t n = strlen(cache_dir);
+        if (n >= sizeof(ctx->cache_dir)) n = sizeof(ctx->cache_dir) - 1;
+        memcpy(ctx->cache_dir, cache_dir, n);
         ctx->cache_dir[n] = '\0';
     } else {
         zr_d3d12_resolve_default_cache_dir(ctx->cache_dir, sizeof(ctx->cache_dir));
@@ -1450,6 +1495,122 @@ int32_t zr_d3d12_create(zr_d3d12_prep *prep, uint32_t w, uint32_t h, uint32_t st
 
     *out = ctx;
     return ZR_D3D12_OK;
+}
+
+int32_t zr_d3d12_create(zr_d3d12_prep *prep, uint32_t w, uint32_t h, uint32_t stride,
+                        uint32_t max_instances, zr_d3d12 **out, char *err, size_t err_cap) {
+    return zr_d3d12_create_with_cache(prep, NULL, w, h, stride, max_instances, out, err, err_cap);
+}
+
+// ---- Background device creation (for CPU-first boot) ----
+
+typedef struct ZrD3D12BgPrepJob {
+    HANDLE thread;
+    int thread_started;
+    _Atomic int32_t state; // 0 = pending, 1 = ready, -1 = failed
+    int32_t status;
+    zr_d3d12 *ctx;
+    uint32_t w;
+    uint32_t h;
+    uint32_t stride;
+    uint32_t max_instances;
+    uint64_t wake_fn;
+    char cache_dir[1024];
+    char err[512];
+} ZrD3D12BgPrepJob;
+
+static void d3d12_bg_prep_join(ZrD3D12BgPrepJob *j) {
+    if (!j->thread_started) return;
+    if (j->thread) {
+        WaitForSingleObject(j->thread, INFINITE);
+        CloseHandle(j->thread);
+        j->thread = NULL;
+    }
+    j->thread_started = 0;
+}
+
+static DWORD WINAPI d3d12_bg_prep_thread_main(LPVOID arg) {
+    ZrD3D12BgPrepJob *j = (ZrD3D12BgPrepJob *)arg;
+    zr_d3d12 *ctx = NULL;
+    int32_t rc = zr_d3d12_create_with_cache(
+        NULL,
+        j->cache_dir[0] != '\0' ? j->cache_dir : NULL,
+        j->w, j->h, j->stride, j->max_instances,
+        &ctx, j->err, sizeof(j->err));
+    j->status = rc;
+    j->ctx = (rc == ZR_D3D12_OK) ? ctx : NULL;
+    int32_t final_state = (rc == ZR_D3D12_OK && ctx != NULL) ? 1 : -1;
+    atomic_store_explicit(&j->state, final_state, memory_order_release);
+    if (j->wake_fn != 0u) {
+        void (*wake_fn)(void) = (void (*)(void))(uintptr_t)j->wake_fn;
+        wake_fn();
+    }
+    return 0;
+}
+
+uint64_t zr_d3d12_bg_prep_start(const char *cache_dir, uint32_t w, uint32_t h, uint32_t stride,
+                                uint32_t max_instances, uint64_t wake_fn) {
+    if (w == 0 || h == 0 || w > 16384 || h > 16384 || stride == 0 || max_instances == 0) return 0u;
+    ZrD3D12BgPrepJob *j = (ZrD3D12BgPrepJob *)calloc(1, sizeof(*j));
+    if (!j) return 0u;
+    j->w = w;
+    j->h = h;
+    j->stride = stride;
+    j->max_instances = max_instances;
+    j->wake_fn = wake_fn;
+    j->status = ZR_D3D12_UNAVAILABLE;
+    atomic_init(&j->state, 0);
+    if (cache_dir && cache_dir[0] != '\0') {
+        size_t n = strlen(cache_dir);
+        if (n >= sizeof(j->cache_dir)) n = sizeof(j->cache_dir) - 1;
+        memcpy(j->cache_dir, cache_dir, n);
+        j->cache_dir[n] = '\0';
+    }
+    j->thread = CreateThread(NULL, 0, d3d12_bg_prep_thread_main, j, 0, NULL);
+    if (!j->thread) {
+        free(j);
+        return 0u;
+    }
+    j->thread_started = 1;
+    return (uint64_t)(uintptr_t)j;
+}
+
+int32_t zr_d3d12_bg_prep_poll(uint64_t job) {
+    if (!job) return -1;
+    ZrD3D12BgPrepJob *j = (ZrD3D12BgPrepJob *)(uintptr_t)job;
+    return (int32_t)atomic_load_explicit(&j->state, memory_order_acquire);
+}
+
+int32_t zr_d3d12_bg_prep_take(uint64_t job, zr_d3d12 **out_ctx, char *err, size_t err_cap) {
+    if (out_ctx) *out_ctx = NULL;
+    if (!job) return ZR_D3D12_INVALID;
+    ZrD3D12BgPrepJob *j = (ZrD3D12BgPrepJob *)(uintptr_t)job;
+    d3d12_bg_prep_join(j);
+    int32_t st = (int32_t)atomic_load_explicit(&j->state, memory_order_acquire);
+    int32_t status = j->status;
+    zr_d3d12 *ctx = j->ctx;
+    j->ctx = NULL;
+    if (st != 1 || status != ZR_D3D12_OK || !ctx || !out_ctx) {
+        zr_d3d12_set_err(err, err_cap, j->err);
+        if (ctx) zr_d3d12_destroy(ctx);
+        free(j);
+        if (!out_ctx) return ZR_D3D12_INVALID;
+        return status != ZR_D3D12_OK ? status : ZR_D3D12_NO_DEVICE;
+    }
+    *out_ctx = ctx;
+    free(j);
+    return ZR_D3D12_OK;
+}
+
+void zr_d3d12_bg_prep_cancel(uint64_t job) {
+    if (!job) return;
+    ZrD3D12BgPrepJob *j = (ZrD3D12BgPrepJob *)(uintptr_t)job;
+    d3d12_bg_prep_join(j);
+    if (j->ctx) {
+        zr_d3d12_destroy(j->ctx);
+        j->ctx = NULL;
+    }
+    free(j);
 }
 
 void zr_d3d12_destroy(zr_d3d12 *ctx) {

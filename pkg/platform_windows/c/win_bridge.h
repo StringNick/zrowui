@@ -78,6 +78,7 @@ uint32_t zwb_win_rooms(float *rows, uint32_t cap);
 uint32_t zwb_win_stand(uint64_t id, float place[4]);
 void zwb_win_set_place(uint64_t id, const float place[4]);
 void zwb_win_show(uint64_t id);
+void zwb_win_set_boot_dib(uint64_t id, const uint8_t *bgra, uint32_t w_px, uint32_t h_px);
 void zwb_win_hide(uint64_t id);
 int32_t zwb_win_focus(uint64_t id);
 int32_t zwb_win_focus_in_app(uint64_t id);

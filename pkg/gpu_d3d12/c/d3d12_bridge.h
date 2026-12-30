@@ -155,6 +155,17 @@ uint64_t zr_d3d12_b_prep_function_names(uint64_t prep, uint8_t *out, uint64_t ca
 void zr_d3d12_b_prep_flush(uint64_t prep);
 void zr_d3d12_b_prep_release(uint64_t prep);
 
+// Background device prep (for CPU-first boot)
+uint64_t zr_d3d12_b_bg_prep_start(const uint8_t *cache_dir, uint64_t cache_dir_len,
+                                  uint32_t w, uint32_t h, uint32_t stride,
+                                  uint32_t max_instances, uint64_t wake_fn);
+int32_t zr_d3d12_b_bg_prep_poll(uint64_t job);
+int32_t zr_d3d12_b_bg_prep_take(uint64_t job, uint64_t *out_ctx,
+                                uint8_t *err_buf, uint64_t err_cap, uint64_t *out_err_len);
+void zr_d3d12_b_bg_prep_cancel(uint64_t job);
+int32_t zr_d3d12_b_pipes_ready_for(uint64_t ctx, const void *batches, uint64_t nbatches,
+                                   uint32_t has_effects, uint64_t wake_fn);
+
 // Device / Context
 int32_t zr_d3d12_b_create(uint64_t prep, uint32_t w, uint32_t h, uint32_t stride, uint32_t max_instances,
                           uint64_t *out_ctx, uint8_t *err_buf, uint64_t err_cap, uint64_t *out_err_len);

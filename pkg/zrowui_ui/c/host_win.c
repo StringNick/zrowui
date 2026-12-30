@@ -15,11 +15,15 @@
 #include "ui_host_shim.h"
 #include "zh.h"
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 extern int32_t zwb_win_open_plain(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t capture, const void *host, uint64_t *out_id, void **out_hwnd);
 extern void zwb_win_show(uint64_t id);
+extern void zwb_win_set_boot_dib(uint64_t id, const uint8_t *bgra, uint32_t w_px, uint32_t h_px);
 extern void zwb_win_set_title(uint64_t id, const uint8_t *title, size_t title_len);
 extern void zwb_win_destroy(uint64_t id);
 extern int32_t zwb_win_focus(uint64_t id);
@@ -92,6 +96,9 @@ static bool g_signaled, g_stopped;
 static uint32_t g_timeout;
 static int32_t g_step;
 static bool g_look, g_active, g_hidden;
+static uint8_t *g_boot_buf;
+static size_t g_boot_cap;
+static bool g_boot_retired;
 
 static host_window *window_of(void *queue) {
     for (uint32_t win = ZH_FIRST; win <= ZH_WINDOWS; win++) if (g_wins[win].hwnd && g_wins[win].queue == (uint64_t)(uintptr_t)queue) return &g_wins[win];
@@ -234,13 +241,13 @@ static bool begin(void) {
     // Without fibers everything works but the live size, and a logout is not held.
     g_pump = g_app ? CreateFiberEx(64u << 10, 1u << 20, FIBER_FLAG_FLOAT_SWITCH, pump, NULL) : NULL;
     g_inside = g_leaving = g_active = g_hidden = g_signaled = g_stopped = false;
-    g_guarded = zwb_guard_start(STALL_SAID_MS, 1) == 0;
+    g_guarded = false;
     return true;
 }
 
 static void end(void) {
     zwb_loop_on_session(NULL);
-    if (g_guarded) zwb_guard_stop();
+    if (g_guarded) { zwb_guard_stop(); g_guarded = false; }
     uint32_t a, b, c, d;
     zwb_loop_pump_end(&a, &b, &c, &d);
     if (g_pump) DeleteFiber(g_pump);
@@ -273,6 +280,7 @@ static int32_t win_open(uint32_t win, const char *title, uint32_t w, uint32_t h,
     g_open++;
     at->hwnd = hwnd;
     at->cursor = -1;
+    if (win == ZH_FIRST) g_boot_retired = false;
     g_look = true;
     put_screen(win, look_now());
     zh_put_surface(win, hwnd, ZH_SURFACE_WIN32);
@@ -291,9 +299,85 @@ static void win_place(uint32_t win, const float place[4]) {
     put_screen(win, look_now());
 }
 
+static bool boot_eq_ci(const char *a, const char *b) {
+    for (; *a && *b; a++, b++) {
+        unsigned char ca = (unsigned char)*a;
+        unsigned char cb = (unsigned char)*b;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) return false;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static int32_t win_cpu_boot_enabled(void) {
+    char env[32];
+    DWORD n = GetEnvironmentVariableA("ZROWUI_CPU_BOOT", env, (DWORD)sizeof(env));
+    if (n > 0u && n < (DWORD)sizeof(env)) {
+        char *p = env;
+        char *e = env + n;
+        while (p < e && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+        while (e > p && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) e--;
+        *e = '\0';
+        if (boot_eq_ci(p, "0") || boot_eq_ci(p, "off") ||
+            boot_eq_ci(p, "false") || boot_eq_ci(p, "no")) {
+            return 0;
+        }
+    }
+    return (g_wins[ZH_FIRST].hwnd != NULL && !g_boot_retired) ? 1 : 0;
+}
+
+static int32_t win_cpu_boot_present(uint32_t w, uint32_t h, const float *clear_4, size_t clear_len,
+                                    uint64_t instances_ptr, uint32_t instance_count,
+                                    const uint32_t *batches_7, size_t batches_len,
+                                    const uint8_t *mask_px, size_t mask_len, uint32_t mask_w, uint32_t mask_h,
+                                    const uint8_t *color_px, size_t color_len, uint32_t color_w, uint32_t color_h) {
+    const host_window *win = &g_wins[ZH_FIRST];
+    if (!win->hwnd || g_boot_retired) return 0;
+    if (w == 0u || h == 0u || !clear_4 || clear_len < 4u || (batches_len % 7u) != 0u) return 0;
+    if (instance_count > 0u && instances_ptr == 0u) return 0;
+    if (batches_len / 7u > (size_t)UINT32_MAX) return 0;
+    if ((uint64_t)w > (uint64_t)INT32_MAX / 4u || (uint64_t)w * (uint64_t)h > (uint64_t)INT32_MAX / 4u) return 0;
+    const void *insts = (const void *)(uintptr_t)instances_ptr;
+    uint32_t batch_count = (uint32_t)(batches_len / 7u);
+    if (!zh_cpu_boot_can_raster(insts, instance_count, batches_7, batch_count)) return 0;
+    size_t need = (size_t)w * (size_t)h * 4u;
+    if (need > g_boot_cap) {
+        zwb_win_set_boot_dib(win->id, NULL, 0u, 0u);
+        uint8_t *nb = (uint8_t *)realloc(g_boot_buf, need);
+        if (!nb) return 0;
+        g_boot_buf = nb;
+        g_boot_cap = need;
+    }
+    if (!zh_cpu_boot_raster(g_boot_buf, w * 4u, w, h, 0 /* BGRA8 */,
+                            clear_4[0], clear_4[1], clear_4[2], clear_4[3],
+                            insts, instance_count, batches_7, batch_count,
+                            mask_px, mask_len, mask_w, mask_h,
+                            color_px, color_len, color_w, color_h)) {
+        return 0;
+    }
+    zwb_win_set_boot_dib(win->id, g_boot_buf, w, h);
+    return 1;
+}
+
+static void win_cpu_boot_retire(void) {
+    g_boot_retired = true;
+    if (g_wins[ZH_FIRST].id) {
+        zwb_win_set_boot_dib(g_wins[ZH_FIRST].id, NULL, 0u, 0u);
+    }
+    free(g_boot_buf);
+    g_boot_buf = NULL;
+    g_boot_cap = 0u;
+}
+
+static void win_cpu_boot_resume(void) {
+    if (g_wins[ZH_FIRST].hwnd) g_boot_retired = false;
+}
+
 static void win_close(uint32_t win) {
     host_window *w = &g_wins[win];
     if (!w->hwnd) return;
+    if (win == ZH_FIRST) win_cpu_boot_retire();
     bool last = g_open == 1u;
     if (g_inside) {
         GUITHREADINFO at = { .cbSize = sizeof at };
@@ -316,6 +400,7 @@ static void win_close(uint32_t win) {
 
 static int32_t win_wait(uint32_t timeout_ms) {
     if (!g_open || g_stopped) return ZH_STOPPED;
+    if (!g_guarded) g_guarded = zwb_guard_start(STALL_SAID_MS, 1) == 0;
     if (g_look) { look_around(); timeout_ms = 0; }
     g_step = 0;
     if (g_pump) {
@@ -495,6 +580,10 @@ __attribute__((constructor)) static void win_register(void) {
     static zh_system s = {
         .open = win_open, .show = win_show, .close = win_close, .wait = win_wait, .poll = win_poll, .text = win_text, .frames = win_frames,
         .editor = win_editor, .cursor = win_cursor, .title = win_title, .ax = win_ax, .ask = win_ask, .info = win_info, .wake = win_wake,
+        .cpu_boot_enabled = win_cpu_boot_enabled,
+        .cpu_boot_present = win_cpu_boot_present,
+        .cpu_boot_retire = win_cpu_boot_retire,
+        .cpu_boot_resume = win_cpu_boot_resume,
         .watcher = &watcher,
         .front = win_front, .stand = win_stand, .place = win_place, .displays = zwb_win_rooms, .native = win_native, .stay = win_stay,
     };

@@ -499,6 +499,29 @@ void zwb_win_set_fullscreen_internal(ZwbWin *w, int enter) {
     zwb_win_emit_state(w);
 }
 
+static void blit_boot_dib_dc(HWND hwnd, HDC dc, const uint8_t *bgra, uint32_t w, uint32_t h) {
+    if (!dc || !bgra || w == 0u || h == 0u) return;
+    RECT cr;
+    if (!GetClientRect(hwnd, &cr)) return;
+    int cw = cr.right - cr.left;
+    int ch = cr.bottom - cr.top;
+    if (cw <= 0 || ch <= 0) return;
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = (LONG)w;
+    bmi.bmiHeader.biHeight = -(LONG)h; // top-down 32bpp BGRA
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    if ((uint32_t)cw == w && (uint32_t)ch == h) {
+        SetDIBitsToDevice(dc, 0, 0, w, h, 0, 0, 0, h, bgra, &bmi, DIB_RGB_COLORS);
+    } else {
+        SetStretchBltMode(dc, COLORONCOLOR);
+        StretchDIBits(dc, 0, 0, cw, ch, 0, 0, (int)w, (int)h, bgra, &bmi, DIB_RGB_COLORS, SRCCOPY);
+    }
+}
+
 static LRESULT CALLBACK win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NCCREATE) {
         CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
@@ -590,7 +613,9 @@ static LRESULT CALLBACK win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC dc = BeginPaint(hwnd, &ps);
-            if (!w->ready && dc) {
+            if (w->boot_bgra && w->boot_w > 0u && w->boot_h > 0u && dc) {
+                blit_boot_dib_dc(hwnd, dc, w->boot_bgra, w->boot_w, w->boot_h);
+            } else if (!w->ready && dc) {
                 uint32_t rgb = w->bg_rgb;
                 COLORREF cr = RGB(rgb & 0xFFu, (rgb >> 8) & 0xFFu, (rgb >> 16) & 0xFFu);
                 HBRUSH br = CreateSolidBrush(cr);
@@ -840,6 +865,22 @@ void zwb_win_show(uint64_t id) {
     zwb_win_emit_state(w);
 }
 
+void zwb_win_set_boot_dib(uint64_t id, const uint8_t *bgra, uint32_t w_px, uint32_t h_px) {
+    ZwbWin *w = zwb_win_lookup(id);
+    if (!w) return;
+    w->boot_bgra = bgra;
+    w->boot_w = bgra ? w_px : 0u;
+    w->boot_h = bgra ? h_px : 0u;
+    if (bgra && w_px > 0u && h_px > 0u && w->hwnd && IsWindowVisible(w->hwnd)) {
+        HDC dc = GetDC(w->hwnd);
+        if (dc) {
+            blit_boot_dib_dc(w->hwnd, dc, bgra, w_px, h_px);
+            ReleaseDC(w->hwnd, dc);
+            ValidateRect(w->hwnd, NULL);
+        }
+    }
+}
+
 void zwb_win_hide(uint64_t id) {
     ZwbWin *w = zwb_win_lookup(id);
     if (!w || !w->hwnd) return;
@@ -1015,6 +1056,9 @@ void zwb_win_destroy(uint64_t id) {
     w->alive = 0;
     w->ready = 0;
     w->paused = 1;
+    w->boot_bgra = NULL;
+    w->boot_w = 0u;
+    w->boot_h = 0u;
     if (hwnd) {
         KillTimer(hwnd, ZWB_TIMER_KEEP);
         KillTimer(hwnd, ZWB_TIMER_FRAME);

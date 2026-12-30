@@ -96,6 +96,45 @@ void zr_d3d12_b_prep_release(uint64_t prep) {
     if (prep) zr_d3d12_prep_release((zr_d3d12_prep *)(uintptr_t)prep);
 }
 
+// ---- Background device prep ----
+
+uint64_t zr_d3d12_b_bg_prep_start(const uint8_t *cache_dir, uint64_t cache_dir_len,
+                                  uint32_t w, uint32_t h, uint32_t stride,
+                                  uint32_t max_instances, uint64_t wake_fn) {
+    char dir_stack[1024];
+    char *dir_heap = NULL;
+    const char *dir_c = copy_cstr(cache_dir, cache_dir_len, dir_stack, sizeof(dir_stack), &dir_heap);
+    uint64_t job = zr_d3d12_bg_prep_start(dir_c, w, h, stride, max_instances, wake_fn);
+    free(dir_heap);
+    return job;
+}
+
+int32_t zr_d3d12_b_bg_prep_poll(uint64_t job) {
+    return zr_d3d12_bg_prep_poll(job);
+}
+
+int32_t zr_d3d12_b_bg_prep_take(uint64_t job, uint64_t *out_ctx,
+                                uint8_t *err_buf, uint64_t err_cap, uint64_t *out_err_len) {
+    if (!out_ctx) return ZR_D3D12_INVALID;
+    *out_ctx = 0;
+    zr_d3d12 *ctx = NULL;
+    char err[512] = {0};
+    int32_t rc = zr_d3d12_bg_prep_take(job, &ctx, err, sizeof(err));
+    copy_err_out(err, err_buf, err_cap, out_err_len);
+    if (rc == ZR_D3D12_OK) *out_ctx = (uint64_t)(uintptr_t)ctx;
+    return rc;
+}
+
+void zr_d3d12_b_bg_prep_cancel(uint64_t job) {
+    zr_d3d12_bg_prep_cancel(job);
+}
+
+int32_t zr_d3d12_b_pipes_ready_for(uint64_t ctx, const void *batches, uint64_t nbatches,
+                                   uint32_t has_effects, uint64_t wake_fn) {
+    if (!ctx) return 0;
+    return zr_d3d12_pipes_ready_for((zr_d3d12 *)(uintptr_t)ctx, (const zr_d3d12_batch *)batches, nbatches, has_effects, wake_fn);
+}
+
 // ---- Device ----
 
 int32_t zr_d3d12_b_create(uint64_t prep, uint32_t w, uint32_t h, uint32_t stride, uint32_t max_instances,

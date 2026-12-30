@@ -115,6 +115,9 @@ typedef struct ZwbWin {
     DWORD saved_ex_style;
     int modal_blocked;
     int secure_input;
+    const uint8_t *boot_bgra;
+    uint32_t boot_w;
+    uint32_t boot_h;
 } ZwbWin;
 
 // ---- Utilities (win_loop.c) ----

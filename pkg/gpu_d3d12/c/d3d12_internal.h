@@ -428,6 +428,7 @@ struct zr_d3d12 {
     CRITICAL_SECTION pipe_lock;
     HANDLE pipe_threads[ZR_D3D12_PIPE_GROUPS];  // the pipelines of a group may be read when its thread has ended, see zr_d3d12_pipes_ready
     _Atomic int pipe_ready[ZR_D3D12_PIPE_GROUPS];
+    _Atomic uint64_t pipe_wake_fn;
     bool drew;                               // a frame has gone to a window
     ID3D12PipelineState *pso_plain;          // BGRA8, for a frame with nothing but CLASS_PLAIN
     ID3D12PipelineState *pso_general;        // BGRA8
@@ -646,6 +647,7 @@ bool zr_d3d12_compile_cached(const char *cache_dir, const char *tag, const char 
                              ZrBytecode *out_bc, uint32_t *out_archive, char *err, size_t err_cap);
 ID3D12PipelineState *zr_d3d12_pipeline_for(zr_d3d12 *ctx, uint32_t pclass, DXGI_FORMAT fmt, bool plain);
 bool zr_d3d12_pipes_ready(zr_d3d12 *ctx, int group, bool wait);
+int32_t zr_d3d12_pipes_ready_for(zr_d3d12 *ctx, const zr_d3d12_batch *batches, uint64_t nbatches, uint32_t has_effects, uint64_t wake_fn);
 ID3D12PipelineState *zr_d3d12_ensure_replace_pso(zr_d3d12 *ctx, DXGI_FORMAT fmt);
 ID3D12PipelineState *zr_d3d12_ensure_copy_pso(zr_d3d12 *ctx, DXGI_FORMAT fmt);
 bool zr_d3d12_ensure_dcomp(zr_d3d12 *ctx);
@@ -661,6 +663,13 @@ void zr_d3d12_prep_release(zr_d3d12_prep *prep);
 
 int32_t zr_d3d12_create(zr_d3d12_prep *prep, uint32_t w, uint32_t h, uint32_t stride,
                         uint32_t max_instances, zr_d3d12 **out, char *err, size_t err_cap);
+int32_t zr_d3d12_create_with_cache(zr_d3d12_prep *prep, const char *cache_dir, uint32_t w, uint32_t h, uint32_t stride,
+                                   uint32_t max_instances, zr_d3d12 **out, char *err, size_t err_cap);
+uint64_t zr_d3d12_bg_prep_start(const char *cache_dir, uint32_t w, uint32_t h, uint32_t stride,
+                                uint32_t max_instances, uint64_t wake_fn);
+int32_t zr_d3d12_bg_prep_poll(uint64_t job);
+int32_t zr_d3d12_bg_prep_take(uint64_t job, zr_d3d12 **out_ctx, char *err, size_t err_cap);
+void zr_d3d12_bg_prep_cancel(uint64_t job);
 void zr_d3d12_destroy(zr_d3d12 *ctx);
 void zr_d3d12_pipelines_configure(zr_d3d12 *ctx, int32_t sync, uint64_t fail_mask);
 void zr_d3d12_pipelines_wait(zr_d3d12 *ctx);
