@@ -224,7 +224,7 @@ static DWORD WINAPI vsync_thread_proc(LPVOID param) {
     (void)param;
     while (atomic_load_explicit(&g_vsync_run, memory_order_acquire)) {
         if (!zwb_win_any_unpaused()) {
-            WaitForSingleObject(g_vsync_wake, 250);
+            WaitForSingleObject(g_vsync_wake, INFINITE);
             continue;
         }
         if (g_dwm_flush) {

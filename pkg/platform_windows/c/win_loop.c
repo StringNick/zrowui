@@ -106,7 +106,9 @@ static wchar_t g_single_class[128];
 
 // MainGuard watchdog state.
 static HANDLE g_guard_thread = NULL;
+static HANDLE g_guard_wake = NULL;
 static _Atomic int32_t g_guard_run = 0;
+static _Atomic int32_t g_guard_sleeping = 0;
 static _Atomic uint64_t g_guard_beat_ns = 0;
 static _Atomic uint32_t g_guard_thresh_ms = 0;
 static _Atomic uint32_t g_guard_say = 0;
@@ -790,19 +792,52 @@ void zwb_main_wait_ms(uint32_t ms) {
 // ---- MainGuard watchdog thread ----
 
 void zwb_guard_beat(void) {
-    atomic_store_explicit(&g_guard_beat_ns, zwb_now_ns(), memory_order_release);
+    atomic_store_explicit(&g_guard_beat_ns, zwb_now_ns(), memory_order_seq_cst);
     atomic_store_explicit(&g_guard_in_stall, 0, memory_order_release);
+    if (atomic_load_explicit(&g_guard_sleeping, memory_order_seq_cst) && g_guard_wake) {
+        if (atomic_exchange_explicit(&g_guard_sleeping, 0, memory_order_acq_rel) != 0) {
+            SetEvent(g_guard_wake);
+        }
+    }
 }
 
 void zwb_guard_rest(void) { atomic_store_explicit(&g_guard_beat_ns, 0, memory_order_release); }
 
 static DWORD WINAPI guard_thread_proc(LPVOID param) {
     (void)param;
+    HANDLE wake = g_guard_wake;
+    int idle_ticks = 0;
     while (atomic_load_explicit(&g_guard_run, memory_order_acquire)) {
-        Sleep(16);
         uint32_t thresh = atomic_load_explicit(&g_guard_thresh_ms, memory_order_acquire);
-        if (thresh == 0) continue;
         uint64_t beat = atomic_load_explicit(&g_guard_beat_ns, memory_order_acquire);
+        if (thresh == 0 || beat == 0) {
+            // Require two consecutive idle polls (~32ms) before entering deep INFINITE sleep
+            // so 60-240Hz animated frames never trigger SetEvent syscalls on every frame wake.
+            if (thresh == 0 || ++idle_ticks >= 2) {
+                atomic_store_explicit(&g_guard_sleeping, 1, memory_order_seq_cst);
+                if (!atomic_load_explicit(&g_guard_run, memory_order_acquire)) {
+                    atomic_store_explicit(&g_guard_sleeping, 0, memory_order_relaxed);
+                    break;
+                }
+                if (thresh != 0 && atomic_load_explicit(&g_guard_beat_ns, memory_order_seq_cst) != 0) {
+                    atomic_store_explicit(&g_guard_sleeping, 0, memory_order_relaxed);
+                    idle_ticks = 0;
+                    continue;
+                }
+                WaitForSingleObject(wake, INFINITE);
+                atomic_store_explicit(&g_guard_sleeping, 0, memory_order_release);
+                idle_ticks = 0;
+                continue;
+            }
+            WaitForSingleObject(wake, 16);
+            continue;
+        }
+        idle_ticks = 0;
+        WaitForSingleObject(wake, 16);
+        if (!atomic_load_explicit(&g_guard_run, memory_order_acquire)) break;
+        thresh = atomic_load_explicit(&g_guard_thresh_ms, memory_order_acquire);
+        if (thresh == 0) continue;
+        beat = atomic_load_explicit(&g_guard_beat_ns, memory_order_acquire);
         if (beat == 0) continue;
         uint64_t now = zwb_now_ns();
         if (now <= beat) continue;
@@ -843,11 +878,18 @@ int32_t zwb_guard_start(uint32_t threshold_ms, uint32_t say) {
     atomic_store_explicit(&g_guard_longest_ms, 0, memory_order_relaxed);
     atomic_store_explicit(&g_guard_last_ms, 0, memory_order_relaxed);
     atomic_store_explicit(&g_guard_in_stall, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_guard_sleeping, 0, memory_order_relaxed);
     zwb_guard_beat();
+    if (!g_guard_wake) {
+        g_guard_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!g_guard_wake) return ZWB_LOOP_FAILED;
+    }
     atomic_store_explicit(&g_guard_run, 1, memory_order_release);
     g_guard_thread = CreateThread(NULL, 0, guard_thread_proc, NULL, 0, NULL);
     if (!g_guard_thread) {
         atomic_store_explicit(&g_guard_run, 0, memory_order_release);
+        CloseHandle(g_guard_wake);
+        g_guard_wake = NULL;
         return ZWB_LOOP_FAILED;
     }
     return ZWB_LOOP_OK;
@@ -856,9 +898,15 @@ int32_t zwb_guard_start(uint32_t threshold_ms, uint32_t say) {
 int32_t zwb_guard_stop(void) {
     if (!g_guard_thread) return ZWB_LOOP_OK;
     atomic_store_explicit(&g_guard_run, 0, memory_order_release);
-    WaitForSingleObject(g_guard_thread, 2000);
-    CloseHandle(g_guard_thread);
-    g_guard_thread = NULL;
+    if (g_guard_wake) SetEvent(g_guard_wake);
+    if (WaitForSingleObject(g_guard_thread, 2000) == WAIT_OBJECT_0) {
+        CloseHandle(g_guard_thread);
+        g_guard_thread = NULL;
+        if (g_guard_wake) {
+            CloseHandle(g_guard_wake);
+            g_guard_wake = NULL;
+        }
+    }
     return ZWB_LOOP_OK;
 }
 
