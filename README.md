@@ -17,6 +17,10 @@
 
 <img src="assets/readme/studio.webp" width="100%" alt="One app changes its corners, colours, look and layout while it runs.">
 
+## What changed in 0.4.0
+
+Desktop packaging and updates moved to **Zrow Ship**. Use `zroship release` for a desktop channel and `zrowui pack ios` or `zrowui pack android` for a mobile build. If you ship both, [split your configuration](upgrades/v0.4.0.txt) before upgrading. The [shipping media guide](docs/guides/zrowui-shipping-media.md) covers screenshots and installer artwork.
+
 ## Get started
 
 On a Mac with Apple silicon:
