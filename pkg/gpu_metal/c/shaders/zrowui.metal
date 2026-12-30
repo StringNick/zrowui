@@ -3282,7 +3282,7 @@ static
 float4 shapeFactors(Inst i, float4 c, thread float& k, const device Instances& _2495, float4 gl_FragCoord, constant Push& _3587, uint v_inst, float2 v_p, const device InstWords& _6404)
 {
     uint row = i.clip & 1073741823u;
-    if ((i.clip & 1073741824u) != 0u)
+    if (kClip && (i.clip & 1073741824u) != 0u)
     {
         Inst m;
         m.rect = _2495.insts[row].rect;

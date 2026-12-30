@@ -204,7 +204,7 @@ static void pic_free_all(ZrPictures *p) {
     id<MTLDevice> device;
     id<MTLLibrary> library;
     MTLRenderPipelineDescriptor *pipeline_desc; // template of the general and the specialized pipelines
-    id<MTLRenderPipelineState> pipeline;
+    id<MTLRenderPipelineState> pipeline_simple; // zero-spill fallback: kFillExt | kBorder | kGlyph
     id<MTLComputePipelineState> halve;
     id<MTLBinaryArchive> archive;               // nil: no cache directory, or the archive could not be made
     NSString *src;
@@ -268,7 +268,9 @@ typedef struct {
     _Atomic bool device_lost;              // set on MTLDeviceWasRemovedNotification / RemovalRequested
     PROFILE(ZrProfileWork profile;) // owner-only CPU encode/upload laps, never touched by callbacks
     id<MTLCommandQueue> queue;
-    id<MTLRenderPipelineState> pipeline;   // BGRA8 general pipeline: every shader path
+    id<MTLRenderPipelineState> pipeline_simple;   // BGRA8 zero-spill fallback: kFillExt | kBorder | kGlyph
+    id<MTLRenderPipelineState> pipeline_no_image; // BGRA8 non-image fallback: all non-image paths (lazy)
+    id<MTLRenderPipelineState> pipeline;          // BGRA8 general pipeline: every shader path incl. kImage (lazy)
     // Separate format-keyed cache entry; float16 ALWAYS blends (no opaque variants).
     id<MTLRenderPipelineState> wide_pipeline;
     id<MTLRenderPipelineState> wide_replace;
@@ -694,12 +696,59 @@ static void queue_variant(ZrMtl *c, uint32_t m) {
 // compiling an eager table of unused variants at startup.
 static id<MTLRenderPipelineState> build_replace_pipeline(ZrMtl *g, MTLPixelFormat fmt);
 
+// Builds a fallback pipeline (`ZR_PS_NO_IMAGE` or `ZR_PS_GENERAL`) lazily on first need, checking the binary archive first.
+// Kept separate from `pipes_built` (which tracks on-demand specialized class variants).
+static id<MTLRenderPipelineState> ensure_fallback_pipeline(ZrMtl *c, uint32_t mask) {
+    id<MTLRenderPipelineState> __strong *slot = (mask == ZR_PS_NO_IMAGE) ? &c->pipeline_no_image : &c->pipeline;
+    if (*slot) return *slot;
+    [c->pipe_lock lock];
+    id<MTLRenderPipelineState> p = *slot;
+    bool closed = c->pipes_closed;
+    [c->pipe_lock unlock];
+    if (p || closed) return p;
+    @autoreleasepool {
+        NSError *e = nil;
+        MTLRenderPipelineDescriptor *d = [c->pipeline_desc copy];
+        d.fragmentFunction = ps_function(c->library, mask, &e);
+        if (d.fragmentFunction) {
+            ZrPrep *pr = c->prep;
+            if (pr) {
+                [pr->lock lock];
+                prep_unpark_locked(pr);
+                if (pr->archive) {
+                    d.binaryArchives = @[pr->archive];
+                    if (pr->archive_loaded)
+                        p = [c->device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&e];
+                    if (!p) {
+                        d.binaryArchives = nil;
+                        p = [c->device newRenderPipelineStateWithDescriptor:d error:&e];
+                        if (p && pr->archive_writable && [pr->archive addRenderPipelineFunctionsWithDescriptor:d error:nil]) pr->archive_dirty = true;
+                    }
+                    prep_park_later_locked(pr);
+                    [pr->lock unlock];
+                } else {
+                    [pr->lock unlock];
+                    p = [c->device newRenderPipelineStateWithDescriptor:d error:&e];
+                }
+            } else {
+                p = [c->device newRenderPipelineStateWithDescriptor:d error:&e];
+            }
+        }
+    }
+    if (!p) return nil;
+    [c->pipe_lock lock];
+    if (!*slot) *slot = p;
+    p = *slot;
+    [c->pipe_lock unlock];
+    return p;
+}
+
 // The pipeline for a batch class. It never waits for a compile: class 0 is the general pipeline; a specialized one that is
-// not built yet is queued and the general one draws meanwhile (same pixels); one that failed to build stays general.
+// not built yet is queued and a minimal-spill fallback draws meanwhile (same pixels); one that failed to build stays on fallback.
 static id<MTLRenderPipelineState> pipeline_for(ZrMtl *c, uint32_t pclass, bool allow_queue_variant) {
     // The backdrop-replace composite (`ps_replace`, dual-source blending): built lazily so webview hole punches work without FX6a passes too.
     if (pclass & ZR_CLASS_REPLACE) return c->fx6a_replace ? c->fx6a_replace : build_replace_pipeline(c, MTLPixelFormatBGRA8Unorm);
-    if (!(pclass & 0x80000000u)) return c->pipeline;
+    if (!(pclass & 0x80000000u)) return ensure_fallback_pipeline(c, ZR_PS_GENERAL);
     uint32_t m = canon_class(pclass & 255u);
     // Ready variants, nearly every call once warm, without the lock (published by the release store of the state).
     if (atomic_load_explicit(&c->vstate[m], memory_order_acquire) == 2) return c->variants[m];
@@ -722,7 +771,9 @@ static id<MTLRenderPipelineState> pipeline_for(ZrMtl *c, uint32_t pclass, bool a
         }
     }
     atomic_fetch_add(&c->pipes_fallbacks, 1);
-    return c->pipeline;
+    if (m == 64u || (m & ~ZR_PS_SIMPLE) == 0u) return c->pipeline_simple;
+    if ((m & 128u) == 0u) return ensure_fallback_pipeline(c, ZR_PS_NO_IMAGE);
+    return ensure_fallback_pipeline(c, ZR_PS_GENERAL);
 }
 
 void zr_mtl_image_stats_get(zr_mtl *ctx, zr_mtl_image_stats *out) {
@@ -2231,10 +2282,11 @@ int zr_mtl_surface_wide(zr_mtl_surface *surface, int on) {
         CGColorSpaceRef space = CGColorSpaceCreateWithName(on ? kCGColorSpaceExtendedSRGB : kCGColorSpaceSRGB);
         if (on && !g->wide_pipeline && !g->wide_failed && space) {
             MTLRenderPipelineDescriptor *d = [g->pipeline_desc copy];
+            NSError *error = nil;
+            d.fragmentFunction = ps_function(g->library, ZR_PS_GENERAL, &error);
             d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
             d.colorAttachments[0].blendingEnabled = YES;
-            NSError *error = nil;
-            g->wide_pipeline = [g->device newRenderPipelineStateWithDescriptor:d error:&error];
+            if (d.fragmentFunction) g->wide_pipeline = [g->device newRenderPipelineStateWithDescriptor:d error:&error];
             g->wide_failed = g->wide_pipeline == nil;
         }
         if (on && (!space || !g->wide_pipeline)) {
