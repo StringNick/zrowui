@@ -84,6 +84,6 @@ The answer is a premultiplied color that replaces what was there. Mix a transluc
 - **`run zrowui shaders` on Linux or Windows only.** The shader was registered with `register_shader_body`.
 - **An old picture after registering again.** A new text under an old name is drawn when the view changes: change a word with it.
 - **Buttons under the effect are dead.** Its node takes the pointer: `Style.pointer_events(.None)`.
-- **Only eight nodes show their shader.** One frame draws at most eight nodes with a `LiveEffect` or a glass material, both together. The number of registered shaders has no limit.
+- **Some shaders are missing.** Read `shader_error()` after the frame for the size and reason. Live effects and glass share eight passes and 64 MiB of temporary textures per frame. A large backdrop uses one pass per tile. A shader that also requests a blurred backdrop uses a continuous half-resolution copy instead. Use `without_backdrop()` only if the shader does not sample the background.
 - **A body that works in the browser and not here.** On Metal the body is the inside of a struct and is read as Metal: no `out` or `inout` parameters, no uniforms, and no lists like `uint[9](..)`. Write a function that answers for each index.
 - `with_images` leaves the backdrop out. For both set `e.inputs = e.inputs | zrowui_core_anim.FX_INPUT_BACKDROP` after it.

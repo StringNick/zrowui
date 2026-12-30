@@ -3,6 +3,12 @@
 // the node is then drawn as a plain one, so no style value ever costs the frame.
 namespace zrowui_render
 
+fn shader_size(b: [f32; 4], scale: f32) -> Option<(u32, u32)> {
+    let rect = zrowui_render_raster.snap_rect(0.0f32, 0.0f32, b[2] * scale, b[3] * scale)
+    if !ext_finite(rect) || std.f32.max(rect[2], rect[3]) >= std.u32.MAX.to_f32() { return .Some((0u32, 0u32)) }
+    .Some((std.f32.max(0.0f32, rect[2]).to_u32(), std.f32.max(0.0f32, rect[3]).to_u32()))
+}
+
 fn walk_owner(
     mut p: Painter,
     ctx: zrowui_core_tree.Context,
@@ -44,11 +50,11 @@ fn walk_owner(
     let layered = placed && world_translates(world) && composed > OPACITY_CUTOFF
     if composed > OPACITY_CUTOFF && !layered && (st.blur > 0.0f32 || material || eff.has_program) {
         // A turned or scaled owner has no layer: an isolation alone is drawn plain with per-op opacity and drops nothing.
-        drop_effect(mut p, ctx, idx, .Geometry)
+        record_drop(mut p, ctx, idx, .Geometry, if eff.has_program { shader_size(b, k) } else { .None })
     }
     if eff.has_content {
         // Content-input custom effect programs are not wired yet: draw the node plain.
-        drop_effect(mut p, ctx, idx, .Backend)
+        record_drop(mut p, ctx, idx, .Backend, shader_size(b, k))
     }
     if layered {
         let saved_tiled = p.effect_tiled
@@ -57,14 +63,15 @@ fn walk_owner(
         let y = oy + world.v[5].to_f32()
         let continuous = zrowui_core_tree.style_continuous_of(st, env.continuous)
         if eff.has_program {
+            let layer_size = shader_size(b, k)
             let cause = emit_shade_layer(
                 mut p, ctx, env, idx, st, continuous, eff.program, eff.program_rid, ox, oy, x, y, b[2], b[3], k,
-                clip_in, composed, mut out,
+                clip_in, composed, mut out, mut layer_size,
             )
             if cause == .None {
                 cull = ext_unbounded()
             } else {
-                drop_effect(mut p, ctx, idx, cause)
+                record_drop(mut p, ctx, idx, cause, layer_size)
             }
         }
         if material {
@@ -211,13 +218,11 @@ fn emit_shade_layer(
     clip_in: [f32; 4],
     composed: f32,
     mut out: zrowui_render_raster.OpList,
+    mut layer_size: Option<(u32, u32)>,
 ) -> EffectCause {
     if !p.allow_effects { return .Count }
     if p.effect_tiled { return .Nested }
     if !ctx.resources.alive(rid, zrowui_core_tree.RES_KIND_EFFECT) { return .Backend }
-    if out.effects.len() >= zrowui_render_raster.MAX_EFFECTS.to_u64() { return .Count }
-    if out.shades.len() >= zrowui_render_raster.MAX_EFFECTS.to_u64() { return .Count }
-    if p.effect_splits >= zrowui_render_raster.MAX_SPLITS { return .Count }
     if !(bw > 0.0f32 && bh > 0.0f32) { return .Geometry }
 
     let rect = non_negative_size(zrowui_render_raster.snap_rect(ox, oy, bw * k, bh * k))
@@ -235,7 +240,6 @@ fn emit_shade_layer(
     if x1 <= shown[0] || y1 <= shown[1] || x0 >= shown[2] || y0 >= shown[3] {
         return .None
     }
-    // Pixels of the layer's texture. Only a program that reads no backdrop may have fewer than the screen: the backdrop is not reduced.
     let pictures = zrowui_core_anim.FX_INPUT_IMAGE0 | zrowui_core_anim.FX_INPUT_IMAGE1
     let alone = pr.inputs != 0u32 && (pr.inputs & (zrowui_core_anim.FX_INPUT_NONE | pictures)) == pr.inputs
     // Such a program over the whole target is drawn into it: every pixel of the screen, no texture and no copy.
@@ -263,23 +267,48 @@ fn emit_shade_layer(
     if dx > side_lim || dy > side_lim { return .Source }
     let w = dx.to_u32()
     let h = dy.to_u32()
+    layer_size = .Some((w, h))
     if w == 0u32 || h == 0u32 { return .Source }
     let (tw, th) = if alone && !direct { fitted_layer(w, h) } else { (w, h) }
-    if !direct && (tw > zrowui_render_raster.TEXTURE_SIDE || th > zrowui_render_raster.TEXTURE_SIDE
-        || tw.to_u64() * th.to_u64() > zrowui_render_raster.TEXTURE_PIXELS)
-    {
-        return .Source
-    }
-
     let inputs = if direct { zrowui_core_anim.FX_INPUT_NONE } else if pr.inputs != 0u32 && !alone { pr.inputs } else { zrowui_render_raster.EFFECT_INPUT_BACKDROP }
     let blurred_shade = (inputs & zrowui_render_raster.EFFECT_INPUT_BACKDROP_BLUR) != 0u32
+    let (sw, sh, reduction) = zrowui_render_raster.shade_extent(tw, th, blurred_shade)
     let sigma = if blurred_shade && pr.blur > 0.0f32 { pr.blur / 2.0f32 * k } else { 0.0f32 }
     if sigma > 64.0f32 { sigma = 64.0f32 }
-    let kr = zrowui_render_raster.effect_kernel(sigma) catch { _ => return .Sigma }
-    let cost_opt = if direct { zrowui_render_raster.effect_direct_cost(tw, th) } else {
-        zrowui_render_raster.effect_shade_cost(tw, th, kr.downsample, kr.radius, blurred_shade)
+    let kr = zrowui_render_raster.effect_kernel(sigma / reduction.to_f32()) catch {
+        zrowui_render_raster.EffectBudgetError.Limit => return .Sigma
     }
-    let .Some(cost) = cost_opt else { return .Source }
+    let tiled = !alone && !blurred_shade && zrowui_render_raster.effect_tiled(false, w, h)
+    let side = zrowui_render_raster.TILE_SIDE
+    let cols = if tiled { (w + side - 1u32) / side } else { 1u32 }
+    let rows = if tiled { (h + side - 1u32) / side } else { 1u32 }
+    let count = cols * rows
+    let tiles = [[0u32; 4]; 8]
+    if count.to_u64() > tiles.len() || p.effect_splits + count > zrowui_render_raster.MAX_SPLITS
+        || std.num.max(out.effects.len(), out.shades.len()) + count.to_u64() > zrowui_render_raster.MAX_EFFECTS.to_u64() {
+        return .Count
+    }
+    let cost = zrowui_render_raster.EffectCost {}
+    for i in 0u32..count {
+        let left = i % cols * side
+        let top = i / cols * side
+        let cw = if tiled { std.num.min(side, w - left) } else { tw }
+        let ch = if tiled { std.num.min(side, h - top) } else { th }
+        tiles[i.to_u64()] = [left, top, cw, ch]
+        let cost_opt = if direct { zrowui_render_raster.effect_direct_cost(cw, ch) } else {
+            zrowui_render_raster.effect_shade_cost(cw, ch, kr.downsample, kr.radius, blurred_shade)
+        }
+        let .Some(c) = cost_opt else { return .Source }
+        while reduction > 1u32 && kr.downsample < zrowui_render_raster.MAX_DOWNSAMPLE && kr.radius > 0u32
+            && (p.effect_bytes + c.bytes > zrowui_render_raster.EFFECT_FRAME_BYTES
+                || p.effect_samples + c.samples > zrowui_render_raster.EFFECT_MAX_SAMPLES) {
+            kr = zrowui_render_raster.effect_kernel_at(kr.sigma, kr.downsample * 2u32)
+            let .Some(smaller) = zrowui_render_raster.effect_shade_cost(cw, ch, kr.downsample, kr.radius, true) else { return .Source }
+            c = smaller
+        }
+        cost.bytes += c.bytes
+        cost.samples += c.samples
+    }
     if p.effect_bytes + cost.bytes > zrowui_render_raster.EFFECT_FRAME_BYTES { return .Scratch }
     if p.effect_samples + cost.samples > zrowui_render_raster.EFFECT_MAX_SAMPLES { return .Samples }
 
@@ -311,58 +340,60 @@ fn emit_shade_layer(
     for wi in 0u64..block.len() { out.blocks.push(block[wi]) }
     let image0 = shade_picture(ctx, pr.image0, mut out)
     let image1 = shade_picture(ctx, pr.image1, mut out)
-    let shade_idx = out.shades.len().to_u32()
-    out.shades.push(zrowui_render_raster.RenderShade {
+    let shade = zrowui_render_raster.RenderShade {
         slot: pr.index,
         generation: pr.generation,
         first: block_first,
         words: words,
         reach: pr.reach,
-        scale: k * tw.to_f32() / w.to_f32(),
+        scale: k * tw.to_f32() / w.to_f32() / reduction.to_f32(),
         time: shade_time,
-        local: [(x0 - x) / k, (y0 - y) / k],
         box: [bw, bh],
         inputs: inputs,
         images: [image0, image1],
-    })
-
-    let cut = LayerCut { x0: x0, y0: y0, w: w, h: h, kernel: kr, tiled: false }
-    let li = out.effects.len()
-    if !direct {
-        out.images.push(zrowui_render_raster.ImageRef {
-            key: 0u64,
-            w: tw,
-            h: th,
-            has_pixels: false,
-            format: .Rgba8,
-            reserved: 0u32,
-        })
     }
-    let first_op = out.ops.len().to_u32()
-    out.effects.push(zrowui_render_raster.RenderEffect {
-        first: first_op,
-        end: first_op,
-        image: if direct { 0u32 } else { out.images.len().to_u32() },
-        kind: zrowui_render_raster.EFFECT_KIND_SHADE,
-        x: x0.to_i32(),
-        y: y0.to_i32(),
-        w: tw,
-        h: th,
-        downsample: kr.downsample,
-        radius: kr.radius,
-        sigma: kr.sigma,
-        tint: 0u32,
-        shade: shade_idx,
-    })
+    let before_composites = out.ops.len().to_u32()
+    let radii = fitted_corners(st, ctx.tree.nodes[idx.to_u64()].vis.has(.Rtl), k, rect[2], rect[3])
+    for tile in tiles[0u64..count.to_u64()] {
+        let (tx, ty) = (x0 + tile[0].to_f32(), y0 + tile[1].to_f32())
+        let (cw, ch) = (tile[2], tile[3])
+        shade.local = [(tx - x) / k, (ty - y) / k]
+        let shade_idx = out.shades.len().to_u32()
+        out.shades.push(shade)
+        let li = out.effects.len()
+        if !direct {
+            out.images.push(zrowui_render_raster.ImageRef {
+                key: 0u64, w: if tiled { cw } else { sw }, h: if tiled { ch } else { sh },
+                has_pixels: false, format: .Rgba8, reserved: 0u32,
+            })
+        }
+        out.effects.push(zrowui_render_raster.RenderEffect {
+            first: before_composites, end: before_composites,
+            image: if direct { 0u32 } else { out.images.len().to_u32() },
+            kind: zrowui_render_raster.EFFECT_KIND_SHADE,
+            x: tx.to_i32(), y: ty.to_i32(), w: cw, h: ch,
+            downsample: kr.downsample, radius: kr.radius, sigma: kr.sigma,
+            tint: 0u32, shade: shade_idx,
+        })
+        if direct { continue }
+        let cut = LayerCut {
+            x0: tx, y0: ty,
+            w: if tiled { cw } else { std.num.max(w, sw * reduction) },
+            h: if tiled { ch } else { std.num.max(h, sh * reduction) },
+            kernel: kr, tiled: false,
+        }
+        if tiled {
+            let clip = zrowui_render_raster.render_op_default(.PushClip)
+            clip.rect = [tx, ty, cw.to_f32(), ch.to_f32()]
+            out.ops.push(clip)
+        }
+        composite_layer(mut out, cut, li, rect, radii, continuous, zrowui_render_raster.encode_opacity(composed))
+        if tiled { out.ops.push(zrowui_render_raster.render_op_default(.PopClip)) }
+    }
     p.effect_bytes += cost.bytes
     p.effect_samples += cost.samples
     p.effect_count += 1u64
     p.work.effect_layers += 1u64
-    p.effect_splits += 1u32
-
-    if !direct {
-        let radii = fitted_corners(st, ctx.tree.nodes[idx.to_u64()].vis.has(.Rtl), k, rect[2], rect[3])
-        composite_layer(mut out, cut, li, rect, radii, continuous, zrowui_render_raster.encode_opacity(composed))
-    }
+    p.effect_splits += count
     .None
 }

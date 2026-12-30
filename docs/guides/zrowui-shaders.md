@@ -84,6 +84,7 @@ Run it several times with a new folder each time, and compare it with a run with
 ## If something is off
 
 - **Nothing is drawn.** Read `shader_error()`. If it is empty, check that the name in `LiveEffect.new` is the name of the file.
+- **A shader disappears in a large window.** Check `shader_error()` after the frame for the layer size and reason. Shaders and glass share eight passes and 64 MiB of temporary textures per frame. A 5120×2880 backdrop takes six tiles and 56.25 MiB. A shader that also asks for blur uses a half-resolution copy to avoid seams. If the shader draws opaque colors without reading the backdrop, use `.without_backdrop()`.
 - **It works on the Mac and not on Linux.** The shader was registered as a text. Compile it and use `register_built_shader`.
 - **The buttons under it are dead.** The node of the shader takes the pointer. Give its style `.pointer_events(.None)`.
 - **Some of many effects are missing.** One frame draws at most eight nodes with glass or a shader of their own. An app can have any number of shaders.
