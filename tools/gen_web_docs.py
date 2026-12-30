@@ -132,6 +132,7 @@ SKILL_CATEGORIES: dict[str, str] = {
     "zrowui-abilities": "Mobile & Release",
     "zrowui-glance": "Mobile & Release",
     "zrowui-release": "Release",
+    "zrowui-shipping-media": "Release",
     "zrowui-lib-release": "Release",
     "zrowui-ts": "TypeScript & C ABI",
 }
@@ -151,11 +152,7 @@ CLI_SUMMARIES: dict[str, str] = {
     "install-skills": "Install packaged Agent Skills and optional llms.txt guides into a project directory.",
     "llms": "Emit compact llms.txt or complete llms-full.txt API reference to stdout or a file.",
     "run": "Build, install, and launch an iOS or Android app package on a device, simulator, or emulator.",
-    "pack": "Package a desktop (macOS/Windows) or mobile (iOS/Android) application bundle.",
-    "install-local": "Build, sign, and install a macOS app bundle locally (for example into /Applications).",
-    "dmg": "Create and optionally sign a macOS DMG installer from a built .app bundle.",
-    "release": "Build, package, optionally notarize, and assemble channel release artifacts.",
-    "assets": "Generate platform icon and asset catalogs for macOS, Windows, Linux, iOS, or Android.",
+    "pack": "Build an iOS or Android app. For desktop bundles use zroship.",
 }
 
 PACKAGE_FALLBACK_SUMMARIES: dict[str, str] = {
@@ -187,7 +184,7 @@ PACKAGE_FALLBACK_SUMMARIES: dict[str, str] = {
     "ext": "Extension ABI 1.5 loader, host API tables, and plugin lifecycle.",
     "update": "Signed self-update verification, tar archives, and RFC 8878 Zstd delta patching.",
     "inspect": "Headless DOM/tree JSON serialization, queries, and inspection helpers.",
-    "pack": "Cross-platform desktop and mobile packaging, signing, DMG, asset generation, and release tooling.",
+    "pack": "iOS and Android app packaging, device deployment and mobile assets.",
     "host": "Shared host abstractions for camera, permissions, back gestures, and system events.",
     "lane": "Structured worker threads (Lane, serve, serve_each, ears) keeping slow work off the UI main thread.",
     "secrets": "Passwords and tokens in the Keychain, the Credential Manager, the Secret Service or the Keystore, with one API.",

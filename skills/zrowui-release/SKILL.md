@@ -1,6 +1,6 @@
 ---
 name: zrowui-release
-description: Release a zrowui app for macOS and let it update itself. Covers zrowui release, latest.json and changelog.json of a channel, deltas from release to release, release notes, build numbers, signing of helpers, and the parts of pkg/pack an app uses to look, load, check and exchange itself. Use when packing a release, writing an updater, or when an update is refused or loads too much.
+description: Release a zrowui app for macOS and let it update itself. Covers zroship release, latest.json and changelog.json of a channel, deltas from release to release, release notes, build numbers, signing of helpers, and the parts of ship_release an app uses to look, load, check and exchange itself. Use when packing a release, writing an updater, or when an update is refused or loads too much.
 ---
 
 # Release and self-update
@@ -8,8 +8,8 @@ description: Release a zrowui app for macOS and let it update itself. Covers zro
 ## Make a release
 
 ```bash
-zrowui release --config zrowui.pack.json --channel canary --notes notes.md --dmg --notarize   # into dist/
-zrowui release … --upload                                                                     # and to the server of "remote"
+zroship release --config zroship.json --channel canary --notes notes.md --dmg --notarize   # into dist/
+zroship release … --upload                                                                     # and to the server of "remote"
 ```
 
 Try it first with `--ad-hoc --out <folder>`: no certificate, no upload. `--build-num` sets the build; without it a release takes the one before plus one.
@@ -24,7 +24,7 @@ Keep `stdout` for the JSON result. Follow `stderr` for timed stages, a reminder 
 | `changelog.json` | version, build, day and `--notes` of every release (each at most 4 KB) |
 
 An app that is five releases behind loads five deltas and applies them in order. The tool needs the release before to make a delta: it is kept in
-`.zrowui-pack/` beside the config. On a machine without that folder the release has no delta and the changelog starts anew, so make all releases of a
+`.zroship/` beside the config. On a machine without that folder the release has no delta and the changelog starts anew, so make all releases of a
 channel in one place.
 
 On Apple Silicon the CLI also tries HDiffPatch + Zstd for changed app files of 64 KiB to 64 MiB. No separate tools are needed. Use
@@ -38,7 +38,7 @@ edges (so a larger window shows no seam).
 
 `"keep": 5` in `updates` keeps the server small: one disk image, one whole archive and the deltas of the five newest releases. What older ones left is
 deleted after the new `latest.json` is up. A program that file still names, because it has not changed since, stays. Only what the tool put there itself
-goes (`published.json` in `.zrowui-pack/`), and a refusal of the server does not fail the release: the next one tries again. The changelog keeps every
+goes (`published.json` in `.zroship/`), and a refusal of the server does not fail the release: the next one tries again. The changelog keeps every
 release. An app further behind loads the archive. Without `keep` everything stays.
 
 The digest in `sha256_resource` is of the **signed** helper. A helper that did not change keeps its signature, so its bytes and the delta stay small.
@@ -54,21 +54,23 @@ What is missing is said before anything is built.
 
 ## An app that updates itself
 
-The app loads the files; `pkg/pack` does the rest and touches no network. In a lane (see `zrowui-lane`):
+The app loads the files; `ship_release` does the rest and touches no network. In a lane (see `zrowui-lane`):
 
 ```blood
-let a = zrowui_pack.parse_channel_app(latest_json)?              // .None: the channel has no app yet
-let files = zrowui_pack.AppFiles.read(app_path)?
+let .Some(a) = ship_release.parse_channel_app(latest_json)? else { return .None }
+if a.build <= installed_build { return .None }
+let files = ship_release.AppFiles.read(app_path)?
 if a.way_from(installed_build) is .Some(links) {
     for l in links { files = (move files).after(l, load(l.url))? }
-} else { files = zrowui_pack.AppFiles.of_archive(a, load(a.full_url))? }
-let staged = zrowui_pack.staged_path(app_path)
+} else { files = ship_release.AppFiles.of_archive(a, load(a.full_url))? }
+let staged = ship_release.staged_path(app_path)
 files.write(staged)?
-zrowui_pack.check_staged(staged, zrowui_pack.signed_as(app_path)?, a.build)?
+ship_release.check_staged_upgrade(staged, ship_release.signed_as(app_path)?, installed_build, a.build)?
+.Some(staged)
 ```
 
 `changed_helpers(app_path, staged)` names the programs that are new: ask before a restart ends their work. As the very last step of the process call
-`exchange_apps(app_path, staged)` and start the app again; delete `staged` (now the old version) at the next start.
+`exchange_apps(app_path, staged)` and start the app again; retain `staged` (now the old version) until the new process passes its health check.
 
 - When a delta does not fit, load the whole archive. Never write into the app that runs.
 - `check_staged` refuses another identifier, another team and another build. An app of another channel with its own identifier is another app.

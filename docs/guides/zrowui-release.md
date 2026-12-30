@@ -1,11 +1,13 @@
-This guide takes a finished macOS app to other people's computers and keeps it up to date there. One command builds the package, signs it and uploads it. The app then finds new versions by itself.
+This guide takes a finished macOS app to other people's computers and keeps it up to date there. One command builds the package, signs it and uploads it. Your app checks for updates using the independent Zrow Ship SDK.
 
-`zrowui release` packs for macOS only. For Windows there is `zrowui pack --platform windows`.
+`zroship release` packs for macOS only. For Windows there is `zroship pack --platform windows`.
+
+Build `zroship` in the Zrow Ship checkout with `blood build app/ship --dev -o target/zroship`. Put that executable on your path. Keep `zrowui pack ios` and `zrowui pack android` for mobile builds. See [shipping media](/docs/guide/zrowui-shipping-media/) for screenshots and installer artwork.
 
 ## Try it first
 
 ```sh
-zrowui release --config zrowui.pack.json --channel canary --ad-hoc --out ./try
+zroship release --config zroship.json --channel canary --ad-hoc --out ./try
 ```
 
 `--ad-hoc` needs no certificate and uploads nothing. You get a folder with everything a real release has.
@@ -15,7 +17,7 @@ The command shows each step and how long it took. While it waits for Apple, it p
 ## A real release
 
 ```sh
-zrowui release --config zrowui.pack.json --channel stable --notes notes.md --dmg --notarize --upload
+zroship release --config zroship.json --channel stable --notes notes.md --dmg --notarize --upload
 ```
 
 For this you need a Developer ID certificate from Apple and a place for the files. The command first checks that it has all it needs, and says what is missing before it builds anything.
@@ -42,14 +44,12 @@ and download the whole archive if necessary.
 
 ## An app that updates itself
 
-You fetch the files, and `zrowui_pack` does the rest. This function makes the new version ready beside the old one:
+Use `ship_release` from the Zrow Ship checkout, not a ZrowUI CLI package. Your app fetches `latest.json` from its trusted channel. Reject an older or equal build and validate download destinations. `parse_channel_app` and `way_from` select the deltas. Use `AppFiles.of_archive` if the installed build has no path to the new one.
 
-```blood app/guide_examples/update.blood#prepare
+Run the download and verification [beside the interface](/docs/guide/zrowui-lane/). Use `check_staged_upgrade` before exchanging the bundles. Keep the previous version until the new process passes its health check. The UI can map byte progress from the worker without knowing how files are patched:
+
+```blood app/guide_examples/update.blood#progress
 ```
-
-It takes the deltas if there is a way from the installed version, and the whole archive if not. `check_staged` refuses an app that somebody else signed. Run it [beside the interface](/docs/guide/zrowui-lane/), because it takes a while.
-
-When the person agrees to a restart, call `exchange_apps` as the last thing before the program ends, and start it again.
 
 ## If something is off
 
