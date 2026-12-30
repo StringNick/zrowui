@@ -1076,7 +1076,15 @@ int zr_mtl_surface_bind(zr_mtl_surface *surface, void *layer, zr_mtl_commit_hook
     ZrSurface *s = (__bridge ZrSurface *)surface;
     if (!s || !layer || s->bound) return ZR_MTL_INVALID;
     CAMetalLayer *l = (__bridge CAMetalLayer *)layer;
-    if (!l.device) l.device = s->c->device;
+    if (!l.device) {
+#if TARGET_OS_IPHONE
+        id<MTLDevice> dev = s->c->device;
+        if (NSThread.isMainThread) l.device = dev;
+        else dispatch_sync(dispatch_get_main_queue(), ^{ if (!l.device) l.device = dev; });
+#else
+        l.device = s->c->device;
+#endif
+    }
     else if (l.device != s->c->device) return ZR_MTL_INVALID; // its drawables would be another device's textures
     s->bound = l;
     s->binds++;

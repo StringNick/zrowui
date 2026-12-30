@@ -4,6 +4,9 @@
 #import <CoreText/CoreText.h>
 #import <Foundation/Foundation.h>
 #if TARGET_OS_IOS
+#if !TARGET_OS_SIMULATOR
+#include <unistd.h>
+#endif
 #include "../ios/zh_ios.h"
 NSString *zh_ios_pasted(void);
 #else
@@ -119,6 +122,12 @@ int32_t zh_apple_info(uint32_t what, char *out, size_t cap) {
         case ZH_INFO_APP_ID: s = b.bundleIdentifier; break;
         case ZH_INFO_APP_VERSION: s = [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"]; break;
         case ZH_INFO_FONT_DIR: {
+#if TARGET_OS_IOS && !TARGET_OS_SIMULATOR
+            if (access("/System/Library/Fonts/Core/SFUI.ttf", R_OK) == 0) {
+                s = @"/System/Library/Fonts";
+                break;
+            }
+#endif
             // The simulator keeps them inside of its own runtime, so the place is asked for.
             CTFontRef f = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 17, NULL);
             NSURL *url = f ? CFBridgingRelease(CTFontCopyAttribute(f, kCTFontURLAttribute)) : nil;

@@ -2164,7 +2164,13 @@ int zr_mtl_present(zr_mtl_surface *surface, const void *instances, uint32_t coun
             }
             PROFILE(uint64_t present_start=profile_start(c->profile);)
             stop_composition(c);
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+            // Pace consecutive 120 Hz ProMotion frames apart so two frames cannot collapse onto the
+            // same VSync while staying safely below 8.33 ms @ 120 Hz and 16.67 ms @ 60 Hz.
+            [cb presentDrawable:drawable afterMinimumDuration:0.006];
+#else
             [cb presentDrawable:drawable];
+#endif
             profile_end(c->profile,P_PRESENT,0,present_start);
             if (gs_mtl) gs_commit_t = CACurrentMediaTime();
             profile_commit(c,cb);
@@ -2253,8 +2259,25 @@ int zr_mtl_surface_wide(zr_mtl_surface *surface, int on) {
 void zr_mtl_surface_set_transparent(zr_mtl_surface *surface, int transparent) {
     ZrSurface *s = (__bridge ZrSurface *)surface;
     if (!s || !s->bound) return;
+    BOOL opaque = transparent ? NO : YES;
+    if (s->bound.opaque == opaque && (!s->composition || !s->composition->root || s->composition->root.opaque == opaque)) return;
+#if TARGET_OS_IPHONE
+    if (!NSThread.isMainThread) {
+        CAMetalLayer *ml = s->bound;
+        CALayer *root = s->composition ? s->composition->root : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                ml.opaque = opaque;
+                if (root) root.opaque = opaque;
+                [CATransaction commit];
+            }
+        });
+        return;
+    }
+#endif
     @autoreleasepool {
-        BOOL opaque = transparent ? NO : YES;
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         s->bound.opaque = opaque;

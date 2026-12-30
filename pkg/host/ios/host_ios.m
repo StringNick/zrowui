@@ -157,7 +157,7 @@ void zh_ios_put_screen(void) {
         proxy.owner = self;
         self.link = [CADisplayLink displayLinkWithTarget:proxy selector:@selector(onFrame:)];
         float hz = (float)self.window.screen.maximumFramesPerSecond;
-        if (hz >= 60) self.link.preferredFrameRateRange = CAFrameRateRangeMake(hz >= 120 ? 80 : 60, hz, hz);
+        if (hz >= 60) self.link.preferredFrameRateRange = CAFrameRateRangeMake(hz >= 120 ? hz : 60, hz, hz);
         [self.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     }
     self.link.paused = !on;
@@ -272,7 +272,8 @@ static void on_main(dispatch_block_t work) { dispatch_async(dispatch_get_main_qu
 static void show_ground(uint32_t rgb) {
     CGFloat r = (rgb & 255u) / 255.0, g = ((rgb >> 8) & 255u) / 255.0, b = ((rgb >> 16) & 255u) / 255.0;
     UIColor *ground = [UIColor colorWithRed:r green:g blue:b alpha:1];
-    g_view.backgroundColor = ground;
+    // Do not set g_view.backgroundColor on a CAMetalLayer-backed UIView: UIKit flips
+    // CAMetalLayer.opaque to NO, which disqualifies Direct-to-Display scanout.
     g_window.backgroundColor = ground;
     // Words of the status bar that can be read on the ground of the app.
     g_controller.bars = 0.299 * r + 0.587 * g + 0.114 * b < 0.5 ? UIStatusBarStyleLightContent : UIStatusBarStyleDarkContent;
