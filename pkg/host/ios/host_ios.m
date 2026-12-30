@@ -288,7 +288,7 @@ static int32_t ios_open(uint32_t win, const char *title, uint32_t w, uint32_t h,
     void (^work)(void) = ^{
         if (g_view.opened) return;
         CAMetalLayer *l = (CAMetalLayer *)g_view.layer;
-        l.device = (__bridge id<MTLDevice>)gpu_device;
+        l.device = gpu_device ? (__bridge id<MTLDevice>)gpu_device : MTLCreateSystemDefaultDevice();
         l.pixelFormat = MTLPixelFormatBGRA8Unorm;
         l.framebufferOnly = (flags & 1u) == 0;
         l.maximumDrawableCount = 3;

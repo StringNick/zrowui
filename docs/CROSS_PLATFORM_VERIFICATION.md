@@ -190,6 +190,9 @@ The first start of a new program compiles the shaders in the driver. The window 
 had not seen, Windows 11, GeForce RTX 3070 Ti). Before 0.3.0 the first start took 3.1 to 3.5 s. A frame of plain boxes and text has a small shader of its own, the others are compiled beside it. A first frame that
 already needs one of them, for a shadow or a picture, waits for it: 0.7 s for the largest when it was timed alone.
 
+Since 0.3.1 the processor draws the first picture and Direct3D 12 gets ready beside it. The counter of `app/compare_bench` then shows its first picture after 33 ms when it has run before (7 starts, 27 to 35 ms; 0.3.0: 264 ms),
+and after 0.29 s at the first start of a new program (3 starts; 0.3.0: 0.59 s in this test, which also empties the caches of the driver). `ZROWUI_CPU_BOOT=0` turns it off.
+
 The tests of the packages run there too, without Visual Studio and without installing anything: `tools/windows/t.cmd` says what lies in its folder, then
 `t.cmd blood pkg fetch` and `t.cmd blood test pkg/host`.
 
