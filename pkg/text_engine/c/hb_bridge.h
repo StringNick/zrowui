@@ -306,6 +306,7 @@ int32_t zr_hb_win_find_font_path(
 );
 int32_t zr_hb_win_fonts_dir(uint8_t *out_path_utf8, size_t out_cap, uint32_t *out_len);
 int32_t zr_hb_win_user_fonts_dir(uint8_t *out_path_utf8, size_t out_cap, uint32_t *out_len);
+int32_t zr_hb_win_file_exists(const uint8_t *path_utf8, size_t path_len);
 
 #ifdef __cplusplus
 }
