@@ -5,6 +5,8 @@
 #include <stdio.h>
 
 static INIT_ONCE g_api_once = INIT_ONCE_STATIC_INIT;
+static INIT_ONCE g_compiler_once = INIT_ONCE_STATIC_INIT;
+static INIT_ONCE g_dcomp_once = INIT_ONCE_STATIC_INIT;
 static ZrD3D12Api g_api;
 
 static volatile LONG g_cache_tmp_seq = 0;
@@ -14,8 +16,6 @@ static BOOL CALLBACK load_api_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     g_api.tried = true;
     g_api.mod_dxgi = LoadLibraryW(L"dxgi.dll");
     g_api.mod_d3d12 = LoadLibraryW(L"d3d12.dll");
-    g_api.mod_compiler = LoadLibraryW(L"d3dcompiler_47.dll");
-    g_api.mod_dcomp = LoadLibraryW(L"dcomp.dll");
 
     if (g_api.mod_dxgi) {
         g_api.create_factory2 = (PFN_ZR_CreateDXGIFactory2)(void *)GetProcAddress(g_api.mod_dxgi, "CreateDXGIFactory2");
@@ -24,15 +24,35 @@ static BOOL CALLBACK load_api_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
         g_api.create_device = (PFN_ZR_D3D12CreateDevice)(void *)GetProcAddress(g_api.mod_d3d12, "D3D12CreateDevice");
         g_api.serialize_rs = (PFN_ZR_D3D12SerializeRootSignature)(void *)GetProcAddress(g_api.mod_d3d12, "D3D12SerializeRootSignature");
     }
+    g_api.ok = (g_api.create_factory2 && g_api.create_device && g_api.serialize_rs);
+    return TRUE;
+}
+
+static BOOL CALLBACK load_compiler_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    g_api.mod_compiler = LoadLibraryW(L"d3dcompiler_47.dll");
     if (g_api.mod_compiler) {
         g_api.compile = (PFN_ZR_D3DCompile)(void *)GetProcAddress(g_api.mod_compiler, "D3DCompile");
         g_api.reflect = (PFN_ZR_D3DReflect)(void *)GetProcAddress(g_api.mod_compiler, "D3DReflect");
     }
+    return TRUE;
+}
+
+static BOOL CALLBACK load_dcomp_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    g_api.mod_dcomp = LoadLibraryW(L"dcomp.dll");
     if (g_api.mod_dcomp) {
         g_api.create_dcomp = (PFN_ZR_DCompositionCreateDevice)(void *)GetProcAddress(g_api.mod_dcomp, "DCompositionCreateDevice");
     }
-    g_api.ok = (g_api.create_factory2 && g_api.create_device && g_api.serialize_rs && g_api.compile);
     return TRUE;
+}
+
+static void ensure_compiler_api(void) {
+    InitOnceExecuteOnce(&g_compiler_once, load_compiler_cb, NULL, NULL);
+}
+
+static void ensure_dcomp_api(void) {
+    InitOnceExecuteOnce(&g_dcomp_once, load_dcomp_cb, NULL, NULL);
 }
 
 const ZrD3D12Api *zr_d3d12_get_api(void) {
@@ -303,17 +323,25 @@ void zr_d3d12_retire_collect(zr_d3d12 *ctx, bool force_all) {
 bool zr_d3d12_wait_fence(zr_d3d12 *ctx, UINT64 val, uint32_t timeout_ms) {
     if (!ctx || !ctx->fence || val == 0) return true;
     if (ID3D12Fence_GetCompletedValue(ctx->fence) >= val) return true;
-    // Per-wait event avoids lost wakeups when multiple threads wait on distinct fence values.
-    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (!ev) return false;
+    if (timeout_ms == 0) return false;
+    HANDLE ev = (HANDLE)InterlockedExchangePointer(&ctx->fence_event, NULL);
+    if (!ev) {
+        ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!ev) return false;
+    }
     HRESULT hr = ID3D12Fence_SetEventOnCompletion(ctx->fence, val, ev);
     if (FAILED(hr)) {
-        CloseHandle(ev);
+        if (InterlockedCompareExchangePointer(&ctx->fence_event, ev, NULL) != NULL) CloseHandle(ev);
         return false;
     }
     DWORD wr = WaitForSingleObject(ev, timeout_ms);
+    if (wr == WAIT_OBJECT_0) {
+        if (InterlockedCompareExchangePointer(&ctx->fence_event, ev, NULL) != NULL) CloseHandle(ev);
+        return true;
+    }
+    // Timed out or failed: a completion callback may still fire on `ev`, so never recycle it.
     CloseHandle(ev);
-    return wr == WAIT_OBJECT_0;
+    return false;
 }
 
 UINT64 zr_d3d12_signal_fence(zr_d3d12 *ctx) {
@@ -403,12 +431,10 @@ static bool dxbc_ahead(uint64_t key, ZrBytecode *out) {
     for (uint32_t i = 0; i < zr_d3d12_dxbc_count; at += zr_d3d12_dxbc_entries[i].len, i++) {
         if (zr_d3d12_dxbc_entries[i].key != key) continue;
         InitOnceExecuteOnce(&g_dxbc_once, unpack_dxbc, NULL, NULL);
-        size_t len = zr_d3d12_dxbc_entries[i].len;
-        uint8_t *own = g_dxbc ? (uint8_t *)malloc(len) : NULL;
-        if (!own) return false;
-        memcpy(own, g_dxbc + at, len);
-        out->bytes = own;
-        out->len = len;
+        if (!g_dxbc) return false;
+        out->bytes = g_dxbc + at;
+        out->len = zr_d3d12_dxbc_entries[i].len;
+        out->borrowed = true;
         return true;
     }
     return false;
@@ -508,9 +534,10 @@ static void cache_write(const char *cache_dir, const char *tag, uint64_t key, co
 }
 
 static void bc_free(ZrBytecode *bc) {
-    free(bc->bytes);
+    if (!bc->borrowed) free(bc->bytes);
     bc->bytes = NULL;
     bc->len = 0;
+    bc->borrowed = false;
 }
 
 bool zr_d3d12_compile_cached(const char *cache_dir, const char *tag, const char *hlsl, size_t hlsl_len,
@@ -529,6 +556,7 @@ bool zr_d3d12_compile_cached(const char *cache_dir, const char *tag, const char 
     }
     if (out_archive) *out_archive = corrupt ? ZR_D3D12_ARCHIVE_CORRUPT : (cache_dir && cache_dir[0] ? ZR_D3D12_ARCHIVE_MISS : ZR_D3D12_ARCHIVE_NONE);
     const ZrD3D12Api *api = zr_d3d12_get_api();
+    ensure_compiler_api();
     if (!api->compile) {
         zr_d3d12_set_err(err, err_cap, "d3dcompiler_47.dll D3DCompile unavailable");
         return false;
@@ -823,12 +851,14 @@ static ID3D12PipelineState *build_cs_pso(zr_d3d12 *ctx, const ZrBytecode *cs, ch
 static DWORD WINAPI make_general(LPVOID p) {
     zr_d3d12 *ctx = p;
     ctx->pso_general = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_general, DXGI_FORMAT_B8G8R8A8_UNORM, 1, NULL, 0);
+    atomic_store_explicit(&ctx->pipe_ready[ZR_D3D12_PIPES_GENERAL], 1, memory_order_release);
     return 0;
 }
 
 static DWORD WINAPI make_replace(LPVOID p) {
     zr_d3d12 *ctx = p;
     ctx->pso_replace = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_replace, DXGI_FORMAT_B8G8R8A8_UNORM, 2, NULL, 0);
+    atomic_store_explicit(&ctx->pipe_ready[ZR_D3D12_PIPES_REPLACE], 1, memory_order_release);
     return 0;
 }
 
@@ -838,13 +868,20 @@ static DWORD WINAPI make_effects(LPVOID p) {
     ctx->pso_fx6a_down = build_cs_pso(ctx, &ctx->bc_fx6a_down_cs, NULL, 0);
     ctx->pso_fx6a_gaussian = build_cs_pso(ctx, &ctx->bc_fx6a_gaussian_cs, NULL, 0);
     ctx->pso_fx6a_copy = build_gfx_pso(ctx, ctx->rs_copy, &ctx->bc_fx6a_vs, &ctx->bc_fx6a_copy_ps, DXGI_FORMAT_B8G8R8A8_UNORM, 0, NULL, 0);
+    atomic_store_explicit(&ctx->pipe_ready[ZR_D3D12_PIPES_EFFECTS], 1, memory_order_release);
     return 0;
 }
 
 // Whether the thread of the group has ended, waiting for it if asked to. A pipeline that could not be made is NULL then.
 bool zr_d3d12_pipes_ready(zr_d3d12 *ctx, int group, bool wait) {
+    if (atomic_load_explicit(&ctx->pipe_ready[group], memory_order_acquire) != 0) return true;
     HANDLE t = ctx->pipe_threads[group];
-    return !t || WaitForSingleObject(t, wait ? INFINITE : 0) == WAIT_OBJECT_0;
+    if (!t) return true;
+    if (WaitForSingleObject(t, wait ? INFINITE : 0) == WAIT_OBJECT_0) {
+        atomic_store_explicit(&ctx->pipe_ready[group], 1, memory_order_release);
+        return true;
+    }
+    return false;
 }
 
 ID3D12PipelineState *zr_d3d12_ensure_replace_pso(zr_d3d12 *ctx, DXGI_FORMAT fmt) {
@@ -942,23 +979,23 @@ ID3D12PipelineState *zr_d3d12_pipeline_for(zr_d3d12 *ctx, uint32_t pclass, DXGI_
     if (plain) return ctx->pso_plain;
     zr_d3d12_pipes_ready(ctx, ZR_D3D12_PIPES_GENERAL, true);
     if (!(pclass & ZR_D3D12_SPEC_FLAG)) return ctx->pso_general;
-    LONG st = InterlockedCompareExchange(&ctx->variant_state[m], 0, 0);
+    int st = atomic_load_explicit(&ctx->variant_state[m], memory_order_acquire);
     if (st == 2) return ctx->pso_variants[m];
-    if (st == 3) {
+    if (st == 3 || !atomic_load_explicit(&ctx->pipes_sync, memory_order_acquire)) {
         InterlockedIncrement(&ctx->pipes_fallbacks);
         return ctx->pso_general;
     }
     EnterCriticalSection(&ctx->pipe_lock);
-    st = ctx->variant_state[m];
+    st = atomic_load_explicit(&ctx->variant_state[m], memory_order_relaxed);
     if (st == 2) {
         ID3D12PipelineState *p = ctx->pso_variants[m];
         LeaveCriticalSection(&ctx->pipe_lock);
         return p;
     }
-    if (st == 0 && ctx->pipes_sync) {
+    if (st == 0 && atomic_load_explicit(&ctx->pipes_sync, memory_order_relaxed)) {
         ID3D12PipelineState *p = build_variant_sync(ctx, m);
         ctx->pso_variants[m] = p;
-        InterlockedExchange(&ctx->variant_state[m], p ? 2 : 3);
+        atomic_store_explicit(&ctx->variant_state[m], p ? 2 : 3, memory_order_release);
         LeaveCriticalSection(&ctx->pipe_lock);
         if (p) return p;
     } else {
@@ -971,7 +1008,7 @@ ID3D12PipelineState *zr_d3d12_pipeline_for(zr_d3d12 *ctx, uint32_t pclass, DXGI_
 void zr_d3d12_pipelines_configure(zr_d3d12 *ctx, int32_t sync, uint64_t fail_mask) {
     if (!ctx) return;
     EnterCriticalSection(&ctx->pipe_lock);
-    ctx->pipes_sync = (sync != 0);
+    atomic_store_explicit(&ctx->pipes_sync, sync != 0 ? 1 : 0, memory_order_release);
     ctx->pipes_fail_mask = fail_mask;
     LeaveCriticalSection(&ctx->pipe_lock);
 }
@@ -992,6 +1029,7 @@ void zr_d3d12_pipeline_stats(zr_d3d12 *ctx, uint32_t *built, uint32_t *failed, u
 bool zr_d3d12_ensure_dcomp(zr_d3d12 *ctx) {
     if (ctx->dcomp) return true;
     const ZrD3D12Api *api = zr_d3d12_get_api();
+    ensure_dcomp_api();
     if (!api->create_dcomp) return false;
     ZrDCompDevice *dev = NULL;
     HRESULT hr = api->create_dcomp(NULL, &ZR_IID_IDCompositionDevice, (void **)&dev);
@@ -1027,7 +1065,7 @@ static DWORD WINAPI prep_thread_main(LPVOID param) {
         prep->state = ZR_D3D12_PREP_FAILED;
         prep->status = ZR_D3D12_UNAVAILABLE;
         prep->ready_ns = zr_d3d12_now_ns() - prep->t_start_ns;
-        zr_d3d12_set_err(prep->err, sizeof(prep->err), "D3D12/DXGI/d3dcompiler_47 DLLs unavailable");
+        zr_d3d12_set_err(prep->err, sizeof(prep->err), "D3D12/DXGI DLLs unavailable");
         LeaveCriticalSection(&prep->lock);
         SetEvent(prep->done_event);
         return 0;
@@ -1278,7 +1316,7 @@ int32_t zr_d3d12_create(zr_d3d12_prep *prep, uint32_t w, uint32_t h, uint32_t st
     *out = NULL;
     const ZrD3D12Api *api = zr_d3d12_get_api();
     if (!api->ok) {
-        zr_d3d12_set_err(err, err_cap, "D3D12/DXGI/d3dcompiler_47 DLLs unavailable");
+        zr_d3d12_set_err(err, err_cap, "D3D12/DXGI DLLs unavailable");
         return ZR_D3D12_NO_DEVICE;
     }
     if (prep) {
@@ -1480,6 +1518,10 @@ void zr_d3d12_destroy(zr_d3d12 *ctx) {
     zr_d3d12_desc_pool_destroy(&ctx->rtv_pool);
     ZR_RELEASE(ctx->upload_list);
     ZR_RELEASE(ctx->upload_alloc);
+    {
+        HANDLE fev = (HANDLE)InterlockedExchangePointer(&ctx->fence_event, NULL);
+        if (fev) CloseHandle(fev);
+    }
     ZR_RELEASE(ctx->fence);
     ZR_RELEASE(ctx->queue);
     ZR_RELEASE(ctx->dcomp);
@@ -1507,6 +1549,7 @@ void zr_d3d12_destroy(zr_d3d12 *ctx) {
 static void reflect_bindings(const ZrBytecode *bc, zr_d3d12_effect_binding *out, uint32_t cap, uint32_t *out_count) {
     if (out_count) *out_count = 0;
     const ZrD3D12Api *api = zr_d3d12_get_api();
+    ensure_compiler_api();
     if (!api->reflect || !bc || !bc->bytes) return;
     ID3D12ShaderReflection *refl = NULL;
     if (FAILED(api->reflect(bc->bytes, bc->len, &ZR_IID_ID3D12ShaderReflection, (void **)&refl)) || !refl) return;

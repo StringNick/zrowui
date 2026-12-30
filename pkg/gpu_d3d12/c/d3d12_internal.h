@@ -22,6 +22,7 @@
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
 #include <d3d12shader.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -47,6 +48,12 @@ _Static_assert(sizeof(zr_d3d12_stats) == 40, "zr_d3d12_stats size mismatch");
 #define ZR_D3D12_RTV_HEAP_SIZE (4u * ZR_D3D12_FRAMES * ZR_D3D12_INDICES + 256u)
 #define ZR_D3D12_CPU_SRV_HEAP_SIZE (2u * ZR_D3D12_RTV_HEAP_SIZE + 4096u)
 #define ZR_D3D12_GPU_DESC_STATIC 64u
+#define ZR_D3D12_GPU_STATIC_EMPTY_IMAGES 0u
+#define ZR_D3D12_GPU_STATIC_ATLAS_BASE 16u
+_Static_assert(ZR_D3D12_GPU_STATIC_EMPTY_IMAGES + ZR_D3D12_MAX_LEVELS <= ZR_D3D12_GPU_STATIC_ATLAS_BASE,
+               "static empty image descriptors overlap atlas descriptors");
+_Static_assert(ZR_D3D12_GPU_STATIC_ATLAS_BASE + 2u * ZR_D3D12_FRAMES <= ZR_D3D12_GPU_DESC_STATIC,
+               "static GPU descriptors exceed reserved static region");
 #define ZR_D3D12_GPU_DESC_SLOT_SIZE 4096u
 #define ZR_D3D12_GPU_DESC_HEAP_SIZE (ZR_D3D12_GPU_DESC_STATIC + ZR_D3D12_FRAMES * ZR_D3D12_GPU_DESC_SLOT_SIZE)
 #define ZR_D3D12_EFFECT_BLOCK_RING_BYTES (256u * 1024u)
@@ -184,6 +191,7 @@ typedef struct {
 typedef struct {
     uint8_t *bytes;
     size_t len;
+    bool borrowed;
 } ZrBytecode;
 
 // ---- Effect PSO wrapper (refcounted) ----
@@ -331,6 +339,7 @@ struct zr_d3d12 {
     ID3D12Device *device;
     ID3D12CommandQueue *queue;
     ID3D12Fence *fence;
+    void *volatile fence_event;
     CRITICAL_SECTION queue_lock;
     UINT64 next_fence_value;
     uint64_t gpu_freq;
@@ -351,6 +360,9 @@ struct zr_d3d12 {
     CRITICAL_SECTION gpu_desc_seg_lock[ZR_D3D12_FRAMES];
     UINT gpu_desc_cursor[ZR_D3D12_FRAMES];
     UINT64 gpu_desc_fence[ZR_D3D12_FRAMES];
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu_empty_images_table;
+    _Atomic uint64_t atlas_gen;
+    uint64_t gpu_atlas_gen[ZR_D3D12_FRAMES];
 
     // Deferred GPU resource retirement queue
     CRITICAL_SECTION retire_lock;
@@ -380,6 +392,7 @@ struct zr_d3d12 {
     // Base PSOs
     CRITICAL_SECTION pipe_lock;
     HANDLE pipe_threads[ZR_D3D12_PIPE_GROUPS];  // the pipelines of a group may be read when its thread has ended, see zr_d3d12_pipes_ready
+    _Atomic int pipe_ready[ZR_D3D12_PIPE_GROUPS];
     bool drew;                               // a frame has gone to a window
     ID3D12PipelineState *pso_plain;          // BGRA8, for a frame with nothing but CLASS_PLAIN
     ID3D12PipelineState *pso_general;        // BGRA8
@@ -393,8 +406,8 @@ struct zr_d3d12 {
     ID3D12PipelineState *pso_fx6a_copy;
     ID3D12PipelineState *pso_fx6a_copy_wide;
     ID3D12PipelineState *pso_variants[ZR_D3D12_VARIANT_COUNT];
-    volatile LONG variant_state[ZR_D3D12_VARIANT_COUNT]; // 0 = empty, 1 = building, 2 = ready, 3 = failed
-    bool pipes_sync;
+    _Atomic int variant_state[ZR_D3D12_VARIANT_COUNT]; // 0 = empty, 1 = building, 2 = ready, 3 = failed
+    _Atomic int pipes_sync;
     uint64_t pipes_fail_mask;
     volatile LONG pipes_built;
     volatile LONG pipes_failed;
@@ -490,6 +503,7 @@ struct zr_d3d12_surface {
     // Timestamp queries (2 per slot = 6 total)
     ID3D12QueryHeap *ts_heap;
     ID3D12Resource *ts_readback;
+    uint64_t *ts_mapped;
 
     // Frame ring
     ZrFrameSlot slots[ZR_D3D12_FRAMES];

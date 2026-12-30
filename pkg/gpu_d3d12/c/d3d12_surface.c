@@ -84,6 +84,13 @@ static bool create_offscreen_target(zr_d3d12_surface *s, uint32_t w, uint32_t h,
     return true;
 }
 
+static bool ensure_offscreen_target(zr_d3d12_surface *s, char *err, size_t err_cap) {
+    DXGI_FORMAT fmt = s->wide ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (s->target && s->target_fmt == fmt) return true;
+    if (s->target) zr_d3d12_surface_wait_idle(s, 2000u);
+    return create_offscreen_target(s, s->w, s->h, fmt, err, err_cap);
+}
+
 static bool ensure_readback_buf(zr_d3d12_surface *s, UINT64 need) {
     if (s->readback_buf && s->readback_cap >= need) return true;
     ZR_RELEASE(s->readback_buf);
@@ -196,19 +203,13 @@ static void record_slot_completion(zr_d3d12_surface *s, uint32_t slot) {
     InterlockedAnd(&s->fx6a_busy, ~(1L << slot));
 
     uint64_t gpu_ns = 0;
-    if (s->ts_readback && s->ctx->gpu_freq > 0) {
-        uint64_t *ts = NULL;
-        D3D12_RANGE rr = { (SIZE_T)(slot * 16u), (SIZE_T)((slot + 1u) * 16u) };
-        if (SUCCEEDED(ID3D12Resource_Map(s->ts_readback, 0, &rr, (void **)&ts)) && ts) {
-            uint64_t t0 = ts[slot * 2u];
-            uint64_t t1 = ts[slot * 2u + 1u];
-            D3D12_RANGE wr = { 0, 0 };
-            ID3D12Resource_Unmap(s->ts_readback, 0, &wr);
-            if (t1 > t0) {
-                uint64_t dt = t1 - t0;
-                uint64_t f = s->ctx->gpu_freq;
-                gpu_ns = (dt / f) * 1000000000ull + ((dt % f) * 1000000000ull) / f;
-            }
+    if (s->ts_mapped && s->ctx->gpu_freq > 0) {
+        uint64_t t0 = s->ts_mapped[slot * 2u];
+        uint64_t t1 = s->ts_mapped[slot * 2u + 1u];
+        if (t1 > t0) {
+            uint64_t dt = t1 - t0;
+            uint64_t f = s->ctx->gpu_freq;
+            gpu_ns = (dt / f) * 1000000000ull + ((dt % f) * 1000000000ull) / f;
         }
     }
     if (fs->is_layer) {
@@ -276,7 +277,11 @@ int32_t zr_d3d12_surface_create_internal(zr_d3d12 *ctx, uint32_t w, uint32_t h, 
     if (!s) return ZR_D3D12_NO_MEMORY;
     s->ctx = ctx;
     s->is_main = is_main;
+    s->w = w;
+    s->h = h;
+    s->target_fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
     s->target_rtv = UINT32_MAX;
+    s->target_state = D3D12_RESOURCE_STATE_COMMON;
     s->fx6a_idle = ZR_D3D12_FRAMES + 1u;
     InitializeCriticalSection(&s->stats_lock);
     for (uint32_t i = 0; i < ZR_D3D12_FRAMES; i++) {
@@ -288,12 +293,7 @@ int32_t zr_d3d12_surface_create_internal(zr_d3d12 *ctx, uint32_t w, uint32_t h, 
         }
     }
 
-    if (!create_offscreen_target(s, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, err, err_cap)) {
-        zr_d3d12_surface_destroy_internal(s, true);
-        return ZR_D3D12_RESOURCE;
-    }
-
-    // Timestamp query heap & readback buffer.
+    // Timestamp query heap & persistently mapped readback buffer.
     D3D12_QUERY_HEAP_DESC qhd;
     memset(&qhd, 0, sizeof(qhd));
     qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
@@ -312,9 +312,18 @@ int32_t zr_d3d12_surface_create_internal(zr_d3d12 *ctx, uint32_t w, uint32_t h, 
         rd.Format = DXGI_FORMAT_UNKNOWN;
         rd.SampleDesc.Count = 1;
         rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        ID3D12Device_CreateCommittedResource(ctx->device, &hp, D3D12_HEAP_FLAG_NONE, &rd,
-                                             D3D12_RESOURCE_STATE_COPY_DEST, NULL,
-                                             &IID_ID3D12Resource, (void **)&s->ts_readback);
+        if (SUCCEEDED(ID3D12Device_CreateCommittedResource(ctx->device, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                           D3D12_RESOURCE_STATE_COPY_DEST, NULL,
+                                                           &IID_ID3D12Resource, (void **)&s->ts_readback)) &&
+            s->ts_readback) {
+            if (FAILED(ID3D12Resource_Map(s->ts_readback, 0, NULL, (void **)&s->ts_mapped)) || !s->ts_mapped) {
+                s->ts_mapped = NULL;
+                ZR_RELEASE(s->ts_readback);
+                ZR_RELEASE(s->ts_heap);
+            }
+        } else {
+            ZR_RELEASE(s->ts_heap);
+        }
     }
 
     for (uint32_t i = 0; i < ZR_D3D12_FRAMES; i++) {
@@ -333,11 +342,6 @@ int32_t zr_d3d12_surface_create_internal(zr_d3d12 *ctx, uint32_t w, uint32_t h, 
             return ZR_D3D12_RESOURCE;
         }
         ID3D12GraphicsCommandList_Close(s->slots[i].cmd);
-        if (!init_effect_cb(s, i)) {
-            zr_d3d12_set_err(err, err_cap, "failed creating effect constant buffer ring");
-            zr_d3d12_surface_destroy_internal(s, true);
-            return ZR_D3D12_RESOURCE;
-        }
     }
 
     if (!is_main) InterlockedIncrement(&ctx->refs);
@@ -367,6 +371,11 @@ void zr_d3d12_surface_destroy_internal(zr_d3d12_surface *s, bool force_main) {
         ZR_RELEASE(s->slots[i].cmd);
         ZR_RELEASE(s->slots[i].alloc);
     }
+    if (s->ts_readback && s->ts_mapped) {
+        D3D12_RANGE wr = { 0, 0 };
+        ID3D12Resource_Unmap(s->ts_readback, 0, &wr);
+        s->ts_mapped = NULL;
+    }
     ZR_RELEASE(s->ts_readback);
     ZR_RELEASE(s->ts_heap);
     ZR_RELEASE(s->readback_buf);
@@ -380,9 +389,9 @@ void zr_d3d12_surface_destroy_internal(zr_d3d12_surface *s, bool force_main) {
 
 int32_t zr_d3d12_resize_target(zr_d3d12_surface *s, uint32_t w, uint32_t h, char *err, size_t err_cap) {
     if (!s || w == 0 || h == 0 || w > 16384 || h > 16384) return ZR_D3D12_INVALID;
-    if (s->w == w && s->h == h && s->target) return ZR_D3D12_OK;
-    zr_d3d12_surface_wait_idle(s, 2000u);
     DXGI_FORMAT fmt = s->wide ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (s->w == w && s->h == h && s->target && s->target_fmt == fmt) return ZR_D3D12_OK;
+    zr_d3d12_surface_wait_idle(s, 2000u);
     if (!create_offscreen_target(s, w, h, fmt, err, err_cap)) return ZR_D3D12_RESOURCE;
     return ZR_D3D12_OK;
 }
@@ -407,7 +416,8 @@ void zr_d3d12_surface_target_bytes(zr_d3d12_surface *s, zr_d3d12_target_bytes *o
     memset(out, 0, sizeof(*out));
     if (!s) return;
     uint64_t bpp = s->wide ? 8ull : 4ull;
-    out->targets = (uint64_t)s->w * (uint64_t)s->h * bpp;
+    uint64_t tbpp = (s->target_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 8ull : 4ull;
+    out->targets = s->target ? ((uint64_t)s->w * (uint64_t)s->h * tbpp) : 0;
     out->drawables = s->swapchain ? ((uint64_t)s->sc_w * (uint64_t)s->sc_h * bpp * ZR_D3D12_FRAMES) : 0;
     uint64_t inst = 0;
     for (uint32_t i = 0; i < ZR_D3D12_FRAMES; i++) {
@@ -721,18 +731,21 @@ void zr_d3d12_surface_effects(zr_d3d12_surface *s, const zr_d3d12_effect *effect
 
 // ---- Drawing helpers ----
 
-static bool bind_atlas_table(zr_d3d12 *ctx, uint32_t desc_seg, ID3D12GraphicsCommandList *cmd) {
-    D3D12_CPU_DESCRIPTOR_HANDLE dst_c;
-    D3D12_GPU_DESCRIPTOR_HANDLE dst_g;
-    if (!zr_d3d12_gpu_ring_alloc_seg(ctx, desc_seg, 2, &dst_c, &dst_g)) return false;
-    D3D12_CPU_DESCRIPTOR_HANDLE c0 = dst_c;
-    D3D12_CPU_DESCRIPTOR_HANDLE c1 = { dst_c.ptr + (SIZE_T)ctx->gpu_desc_inc };
-    ID3D12Device_CopyDescriptorsSimple(ctx->device, 1, c0, zr_d3d12_desc_cpu(&ctx->cpu_srv_pool, ctx->atlas[0].srv_slot),
-                                       D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    ID3D12Device_CopyDescriptorsSimple(ctx->device, 1, c1, zr_d3d12_desc_cpu(&ctx->cpu_srv_pool, ctx->atlas[1].srv_slot),
-                                       D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(cmd, 2, dst_g);
-    return true;
+static D3D12_GPU_DESCRIPTOR_HANDLE prepare_frame_atlas_table(zr_d3d12 *ctx, uint32_t desc_seg) {
+    // Caller holds gpu_desc_seg_lock[desc_seg] and waited for gpu_desc_fence[desc_seg].
+    UINT base = ZR_D3D12_GPU_STATIC_ATLAS_BASE + desc_seg * 2u;
+    uint64_t gen = atomic_load_explicit(&ctx->atlas_gen, memory_order_acquire);
+    if (ctx->gpu_atlas_gen[desc_seg] != gen) {
+        D3D12_CPU_DESCRIPTOR_HANDLE c0 = { ctx->gpu_desc_cpu.ptr + (SIZE_T)base * (SIZE_T)ctx->gpu_desc_inc };
+        D3D12_CPU_DESCRIPTOR_HANDLE c1 = { ctx->gpu_desc_cpu.ptr + (SIZE_T)(base + 1u) * (SIZE_T)ctx->gpu_desc_inc };
+        ID3D12Device_CopyDescriptorsSimple(ctx->device, 1, c0, zr_d3d12_desc_cpu(&ctx->cpu_srv_pool, ctx->atlas[0].srv_slot),
+                                           D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        ID3D12Device_CopyDescriptorsSimple(ctx->device, 1, c1, zr_d3d12_desc_cpu(&ctx->cpu_srv_pool, ctx->atlas[1].srv_slot),
+                                           D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        ctx->gpu_atlas_gen[desc_seg] = gen;
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE g = { ctx->gpu_desc_gpu.ptr + (UINT64)base * (UINT64)ctx->gpu_desc_inc };
+    return g;
 }
 
 static bool bind_image_levels_table(zr_d3d12 *ctx, uint32_t desc_seg, ID3D12GraphicsCommandList *cmd,
@@ -757,6 +770,7 @@ static bool bind_image_levels_table(zr_d3d12 *ctx, uint32_t desc_seg, ID3D12Grap
 }
 
 static void draw_batches(zr_d3d12_surface *s, ID3D12GraphicsCommandList *cmd, uint32_t slot,
+                         D3D12_GPU_DESCRIPTOR_HANDLE atlas_table,
                          uint32_t tw, uint32_t th, int32_t ox, int32_t oy, DXGI_FORMAT fmt,
                          uint32_t inst_count,
                          const zr_d3d12_batch *batches, uint32_t first, uint32_t end,
@@ -771,11 +785,13 @@ static void draw_batches(zr_d3d12_surface *s, ID3D12GraphicsCommandList *cmd, ui
         D3D12_GPU_VIRTUAL_ADDRESS va = ID3D12Resource_GetGPUVirtualAddress(s->slots[slot].inst_buf);
         ID3D12GraphicsCommandList_SetGraphicsRootShaderResourceView(cmd, 1, va);
     }
-    if (!bind_atlas_table(ctx, slot, cmd)) return;
-    if (!bind_image_levels_table(ctx, slot, cmd, NULL, UINT32_MAX)) return;
+    ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(cmd, 2, atlas_table);
+    ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(cmd, 3, ctx->gpu_empty_images_table);
     ID3D12GraphicsCommandList_IASetPrimitiveTopology(cmd, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
 
     ID3D12PipelineState *bound_pso = NULL;
+    bool has_pclass = false;
+    uint32_t last_pclass = 0;
     uint32_t bound_img = 0;
     for (uint32_t b = first; b < end; b++) {
         const zr_d3d12_batch *x = &batches[b];
@@ -800,11 +816,15 @@ static void draw_batches(zr_d3d12_surface *s, ID3D12GraphicsCommandList *cmd, ui
             }
             bound_img = x->image;
         }
-        ID3D12PipelineState *pso = zr_d3d12_pipeline_for(ctx, x->pclass, fmt, s->plain);
-        if (!pso) continue;
-        if (pso != bound_pso) {
-            ID3D12GraphicsCommandList_SetPipelineState(cmd, pso);
-            bound_pso = pso;
+        if (!has_pclass || x->pclass != last_pclass) {
+            ID3D12PipelineState *pso = zr_d3d12_pipeline_for(ctx, x->pclass, fmt, s->plain);
+            if (!pso) continue;
+            last_pclass = x->pclass;
+            has_pclass = true;
+            if (pso != bound_pso) {
+                ID3D12GraphicsCommandList_SetPipelineState(cmd, pso);
+                bound_pso = pso;
+            }
         }
         D3D12_RECT sr = { (LONG)x0, (LONG)y0, (LONG)x1, (LONG)y1 };
         ID3D12GraphicsCommandList_RSSetScissorRects(cmd, 1, &sr);
@@ -814,6 +834,7 @@ static void draw_batches(zr_d3d12_surface *s, ID3D12GraphicsCommandList *cmd, ui
 }
 
 static bool execute_fx6a(zr_d3d12_surface *s, ID3D12GraphicsCommandList *cmd, uint32_t slot,
+                         D3D12_GPU_DESCRIPTOR_HANDLE atlas_table,
                          ID3D12Resource *dst_res, uint32_t dst_rtv, D3D12_RESOURCE_STATES *dst_state,
                          uint32_t tw, uint32_t th, DXGI_FORMAT fmt, uint32_t inst_count,
                          const zr_d3d12_batch *batches, const float clear[4],
@@ -845,7 +866,7 @@ static bool execute_fx6a(zr_d3d12_surface *s, ID3D12GraphicsCommandList *cmd, ui
                     const float z[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
                     ID3D12GraphicsCommandList_ClearRenderTargetView(cmd, rtv, (st->target == 0) ? clear : z, 0, NULL);
                 }
-                draw_batches(s, cmd, slot, tgt->w, tgt->h, st->args.x, st->args.y, fmt, inst_count,
+                draw_batches(s, cmd, slot, atlas_table, tgt->w, tgt->h, st->args.x, st->args.y, fmt, inst_count,
                              batches, st->first, st->end, pics, pub_srvs, npics);
                 break;
             }
@@ -929,7 +950,8 @@ static bool execute_fx6a(zr_d3d12_surface *s, ID3D12GraphicsCommandList *cmd, ui
                     ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(cmd, 0, 8, push, 0);
                     ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(cmd, 1, 12, builtins, 0);
 
-                    if (sh->words > 0 && sh->block != 0 && s->slots[slot].fx_cb_mapped) {
+                    if (sh->words > 0 && sh->block != 0) {
+                        if (!s->slots[slot].fx_cb_mapped && !init_effect_cb(s, slot)) return false;
                         UINT64 sz = (UINT64)sh->words * 4ull;
                         UINT64 aligned = align256(sz);
                         if (cb_off + aligned <= ZR_D3D12_EFFECT_BLOCK_RING_BYTES) {
@@ -1127,7 +1149,7 @@ static void record_copy_to_readback(ID3D12GraphicsCommandList *cmd, ID3D12Resour
 static int32_t frame_pipes(zr_d3d12_surface *s, const zr_d3d12_batch *batches, uint32_t nbatches, uint32_t nimages, bool window, char *err, size_t err_cap) {
     zr_d3d12 *ctx = s->ctx;
     bool general = false, replace = false;
-    s->plain = !ctx->pipes_sync;
+    s->plain = !atomic_load_explicit(&ctx->pipes_sync, memory_order_acquire);
     for (uint32_t b = 0; b < nbatches; b++) {
         const zr_d3d12_batch *x = &batches[b];
         if (x->count == 0) continue;
@@ -1209,12 +1231,14 @@ static int32_t encode_and_submit(zr_d3d12_surface *s, uint32_t slot,
         }
     }
 
+    D3D12_GPU_DESCRIPTOR_HANDLE atlas_table = prepare_frame_atlas_table(ctx, slot);
+
     bool use_fx6a = (s->effect_count > 0 || s->nsteps > 0 || s->nshades > 0);
     if (use_fx6a) {
         s->fx6a_idle = 0;
         fs->had_fx6a = true;
         InterlockedOr(&s->fx6a_busy, (1L << slot));
-        if (!execute_fx6a(s, fs->cmd, slot, dst_res, dst_rtv, dst_state, tw, th, fmt, count,
+        if (!execute_fx6a(s, fs->cmd, slot, atlas_table, dst_res, dst_rtv, dst_state, tw, th, fmt, count,
                           batches, clear_rgba, pics, pub_srvs, nimages)) {
             free(pics); free(pub_srvs);
             zr_d3d12_pic_frame_end(ctx);
@@ -1231,7 +1255,7 @@ static int32_t encode_and_submit(zr_d3d12_surface *s, uint32_t slot,
         ID3D12GraphicsCommandList_OMSetRenderTargets(fs->cmd, 1, &rtv, FALSE, NULL);
         ID3D12GraphicsCommandList_ClearRenderTargetView(fs->cmd, rtv, clear_rgba, 0, NULL);
         if (nbatches > 0) {
-            draw_batches(s, fs->cmd, slot, tw, th, 0, 0, fmt, count, batches, 0, nbatches, pics, pub_srvs, nimages);
+            draw_batches(s, fs->cmd, slot, atlas_table, tw, th, 0, 0, fmt, count, batches, 0, nbatches, pics, pub_srvs, nimages);
         }
         zr_d3d12_fx6a_idle_frame(s);
     }
@@ -1314,7 +1338,8 @@ int32_t zr_d3d12_render(zr_d3d12_surface *s, const void *instances, uint32_t cou
                         const zr_d3d12_image *images, uint32_t nimages,
                         const float clear_rgba[4], bool wait_done,
                         uint64_t *encode_ns, uint64_t *gpu_ns, char *err, size_t err_cap) {
-    if (!s || !s->target || !clear_rgba) return ZR_D3D12_INVALID;
+    if (!s || !clear_rgba) return ZR_D3D12_INVALID;
+    if (!ensure_offscreen_target(s, err, err_cap)) return ZR_D3D12_RESOURCE;
     uint32_t slot = s->next_slot;
     if (!wait_slot_ready(s, slot, wait_done ? 5000u : 0u)) return ZR_D3D12_BUSY;
     int32_t pipes = frame_pipes(s, batches, nbatches, nimages, false, err, err_cap);
@@ -1469,9 +1494,10 @@ static int32_t copy_target_to_staging_sync(zr_d3d12_surface *s, UINT *out_pitch)
 }
 
 int32_t zr_d3d12_readback(zr_d3d12_surface *s, uint8_t *out, size_t out_len) {
-    if (!s || !s->target || !out) return ZR_D3D12_INVALID;
+    if (!s || !out) return ZR_D3D12_INVALID;
     size_t want = (size_t)s->w * (size_t)s->h * 4u;
     if (out_len < want) return ZR_D3D12_INVALID;
+    if (!ensure_offscreen_target(s, NULL, 0)) return ZR_D3D12_RESOURCE;
     UINT pitch = 0;
     int32_t rc = copy_target_to_staging_sync(s, &pitch);
     if (rc != ZR_D3D12_OK) return rc;
@@ -1487,9 +1513,10 @@ int32_t zr_d3d12_readback(zr_d3d12_surface *s, uint8_t *out, size_t out_len) {
 }
 
 int32_t zr_d3d12_readback_rgba(zr_d3d12_surface *s, uint8_t *out, size_t out_len, int32_t straight) {
-    if (!s || !s->target || !out) return ZR_D3D12_INVALID;
+    if (!s || !out) return ZR_D3D12_INVALID;
     size_t want = (size_t)s->w * (size_t)s->h * 4u;
     if (out_len < want) return ZR_D3D12_INVALID;
+    if (!ensure_offscreen_target(s, NULL, 0)) return ZR_D3D12_RESOURCE;
     UINT pitch = 0;
     int32_t rc = copy_target_to_staging_sync(s, &pitch);
     if (rc != ZR_D3D12_OK) return rc;
@@ -1513,9 +1540,10 @@ int32_t zr_d3d12_render_readback_rgba(zr_d3d12_surface *s, const void *instances
                                       const float clear_rgba[4], int32_t straight,
                                       uint8_t *out_rgba, size_t out_len,
                                       uint64_t *encode_ns, uint64_t *gpu_ns, char *err, size_t err_cap) {
-    if (!s || !s->target || !clear_rgba || !out_rgba) return ZR_D3D12_INVALID;
+    if (!s || !clear_rgba || !out_rgba) return ZR_D3D12_INVALID;
     size_t want = (size_t)s->w * (size_t)s->h * 4u;
     if (out_len < want) return ZR_D3D12_INVALID;
+    if (!ensure_offscreen_target(s, err, err_cap)) return ZR_D3D12_RESOURCE;
     uint32_t slot = s->next_slot;
     if (!wait_slot_ready(s, slot, 5000u)) return ZR_D3D12_BUSY;
     int32_t rc = frame_pipes(s, batches, nbatches, nimages, false, err, err_cap);
