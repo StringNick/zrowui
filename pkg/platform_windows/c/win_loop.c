@@ -494,6 +494,7 @@ int32_t zwb_loop_pump_step(uint32_t timeout_ms, uint32_t *out_events, uint32_t *
     if (!g_loop_running) return ZWB_LOOP_UNAVAILABLE;
 
     zwb_guard_beat();
+    zwb_win_attach_pending_dnd();
     uint32_t woke = 0;
     uint32_t events = drain_messages(&woke);
 

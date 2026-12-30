@@ -54,6 +54,8 @@ static pfn_DwmExtendFrameIntoClientArea g_dwm_extend = NULL;
 static pfn_DwmFlush g_dwm_flush = NULL;
 static int g_is_win11 = 0;
 static INIT_ONCE g_init_once = INIT_ONCE_STATIC_INIT;
+static INIT_ONCE g_shcore_once = INIT_ONCE_STATIC_INIT;
+static int g_dnd_pending = 0;
 
 static ZwbWin g_wins[ZW_MAX_WINDOWS];
 static uint32_t g_gens[ZW_MAX_WINDOWS];
@@ -78,10 +80,6 @@ static BOOL CALLBACK win_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
             g_set_dpi_ctx((HANDLE)(intptr_t)-4);
         }
     }
-    HMODULE shcore = LoadLibraryW(L"shcore.dll");
-    if (shcore) {
-        g_get_dpi_mon = (pfn_GetDpiForMonitor)(void *)GetProcAddress(shcore, "GetDpiForMonitor");
-    }
     HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
     if (dwm) {
         g_dwm_set_attr = (pfn_DwmSetWindowAttribute)(void *)GetProcAddress(dwm, "DwmSetWindowAttribute");
@@ -104,6 +102,19 @@ static BOOL CALLBACK win_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     return TRUE;
 }
 
+static BOOL CALLBACK shcore_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    HMODULE shcore = LoadLibraryW(L"shcore.dll");
+    if (shcore) {
+        g_get_dpi_mon = (pfn_GetDpiForMonitor)(void *)GetProcAddress(shcore, "GetDpiForMonitor");
+    }
+    return TRUE;
+}
+
+static void ensure_shcore(void) {
+    InitOnceExecuteOnce(&g_shcore_once, shcore_init_cb, NULL, NULL);
+}
+
 static void ensure_init(void) {
     InitOnceExecuteOnce(&g_init_once, win_init_cb, NULL, NULL);
 }
@@ -119,10 +130,13 @@ void zwb_win_get_dpi_and_scale(HWND hwnd, UINT *out_dpi, float *out_scale) {
     if (hwnd && g_get_dpi_win) {
         UINT d = g_get_dpi_win(hwnd);
         if (d > 0) dpi = d;
-    } else if (hwnd && g_get_dpi_mon) {
-        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
-        UINT dx = 96, dy = 96;
-        if (mon && SUCCEEDED(g_get_dpi_mon(mon, 0, &dx, &dy)) && dx > 0) dpi = dx;
+    } else if (hwnd) {
+        ensure_shcore();
+        if (g_get_dpi_mon) {
+            HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+            UINT dx = 96, dy = 96;
+            if (mon && SUCCEEDED(g_get_dpi_mon(mon, 0, &dx, &dy)) && dx > 0) dpi = dx;
+        }
     } else {
         HDC dc = GetDC(NULL);
         if (dc) {
@@ -291,7 +305,10 @@ static void apply_dwm_attrs(ZwbWin *w) {
                 default: backdrop = ZWB_DWMSBT_MAINWINDOW; break;
             }
         }
-        g_dwm_set_attr(w->hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
+        if ((w->style & ZWB_STYLE_VIBRANCY) != 0 || w->dwm_has_backdrop) {
+            g_dwm_set_attr(w->hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
+            w->dwm_has_backdrop = (backdrop != ZWB_DWMSBT_NONE);
+        }
     }
 
     if (g_dwm_extend) {
@@ -304,7 +321,11 @@ static void apply_dwm_attrs(ZwbWin *w) {
         } else if ((w->style & ZWB_STYLE_FULLSIZE) || (w->style & ZWB_STYLE_SHADOW)) {
             m.cyBottomHeight = 1;
         }
-        g_dwm_extend(w->hwnd, &m);
+        int want_ext = (m.cxLeftWidth | m.cxRightWidth | m.cyTopHeight | m.cyBottomHeight) != 0;
+        if (want_ext || w->dwm_extended) {
+            g_dwm_extend(w->hwnd, &m);
+            w->dwm_extended = want_ext;
+        }
     }
 
     w->corner_radius = (g_is_win11 && (w->style & ZWB_STYLE_TITLED) && !w->fullscreen) ? 8.0f : 0.0f;
@@ -824,11 +845,24 @@ int32_t zwb_win_open(
     w->hwnd = hwnd;
     zwb_win_get_dpi_and_scale(hwnd, NULL, &w->scale);
     apply_dwm_attrs(w);
-    zwb_dnd_attach(w);
+    // Defer OleInitialize + RegisterDragDrop until the first event-loop pump step
+    // so Frame 0 displays before OLE/COM apartment startup.
+    g_dnd_pending = 1;
     w->ready = 1;
     if (out_id) *out_id = id;
     if (out_hwnd) *out_hwnd = (uint64_t)(uintptr_t)hwnd;
     return ZW_OK;
+}
+
+void zwb_win_attach_pending_dnd(void) {
+    if (!g_dnd_pending) return;
+    g_dnd_pending = 0;
+    for (uint32_t i = 0; i < ZW_MAX_WINDOWS; i++) {
+        if (atomic_load_explicit(&g_live_ids[i], memory_order_acquire) != 0 &&
+            g_wins[i].alive && g_wins[i].hwnd && !g_wins[i].drop_registered) {
+            zwb_dnd_attach(&g_wins[i]);
+        }
+    }
 }
 
 int32_t zwb_win_open_plain(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t capture, const void *host, uint64_t *out_id, void **out_hwnd) {
@@ -1111,6 +1145,7 @@ static BOOL CALLBACK enum_disp_cb(HMONITOR mon, HDC dc, LPRECT rc, LPARAM lp) {
     int is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
     if ((ctx->pass_primary && !is_primary) || (!ctx->pass_primary && is_primary)) return TRUE;
     UINT dpi = 96;
+    ensure_shcore();
     if (g_get_dpi_mon) {
         UINT dx = 96, dy = 96;
         if (SUCCEEDED(g_get_dpi_mon(mon, 0, &dx, &dy)) && dx > 0) dpi = dx;

@@ -85,6 +85,8 @@ typedef struct ZwbWin {
     int tracking_mouse;
     int drop_registered;
     void *drop_target;
+    int dwm_extended;
+    int dwm_has_backdrop;
     void *ax_provider;
     float scale;
     float corner_radius;
@@ -151,6 +153,7 @@ void zwb_win_compute_chrome(ZwbWin *w, zw_chrome *out);
 void zwb_win_set_fullscreen_internal(ZwbWin *w, int enter);
 void zwb_win_get_monitor_work_area(HWND hwnd, RECT *out_work, float *out_scale, uint32_t *out_id);
 void zwb_win_refresh_vsync_thread(void);
+void zwb_win_attach_pending_dnd(void);
 int zwb_win_is_key_internal(ZwbWin *w);
 void zwb_win_request_close_internal(ZwbWin *w);
 void zwb_win_bring_all_front(void);
