@@ -16,6 +16,7 @@
 #endif
 
 #include <windows.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -73,11 +74,11 @@ typedef struct ZwbWin {
     HWND hwnd;
     zw_host host;
     zw_params params;
-    int alive;
+    _Atomic int alive;
     int ready;
-    int shown;
-    int hidden;
-    int paused;
+    _Atomic int shown;
+    _Atomic int hidden;
+    _Atomic int paused;
     int keep_drawing;
     int fullscreen;
     int automation;

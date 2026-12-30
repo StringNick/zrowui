@@ -844,6 +844,25 @@ int32_t zwb_win_open(
     }
     w->hwnd = hwnd;
     zwb_win_get_dpi_and_scale(hwnd, NULL, &w->scale);
+    if (fabsf(w->scale - mon_scale) > 0.001f) {
+        int new_px_w = (int)ceilf(req_w * w->scale);
+        int new_px_h = (int)ceilf(req_h * w->scale);
+        RECT new_adj = {0, 0, new_px_w, new_px_h};
+        if (!(params.style & ZWB_STYLE_FULLSIZE)) {
+            add_frame(&new_adj, ws, ex, w->scale);
+        }
+        int new_w = new_adj.right - new_adj.left;
+        int new_h = new_adj.bottom - new_adj.top;
+        int new_x = win_x, new_y = win_y;
+        if (params.has_position) {
+            new_x = (int)(params.x * w->scale);
+            new_y = (int)(params.y * w->scale);
+        } else {
+            new_x = work.left + ((work.right - work.left) - new_w) / 2;
+            new_y = work.top + ((work.bottom - work.top) - new_h) / 2;
+        }
+        SetWindowPos(hwnd, NULL, new_x, new_y, new_w, new_h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     apply_dwm_attrs(w);
     // Defer OleInitialize + RegisterDragDrop until the first event-loop pump step
     // so Frame 0 displays before OLE/COM apartment startup.
@@ -1188,6 +1207,7 @@ typedef struct Rooms {
 } Rooms;
 
 static Room room_of(HMONITOR mon) {
+    ensure_shcore();
     MONITORINFO mi = { .cbSize = sizeof(mi) };
     GetMonitorInfoW(mon, &mi);
     UINT dx = 96, dy = 96;
