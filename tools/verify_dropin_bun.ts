@@ -157,14 +157,6 @@ const lib = dlopen(DYLIB_PATH, {
   zrowui_image_formats: { args: [FFIType.ptr], returns: FFIType.i32 },
   zrowui_vm_tags_get: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
   zrowui_effect_check: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
-  zrowui_update_verify_keys: {
-    args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr],
-    returns: FFIType.i32,
-  },
-  zrowui_update_parse_pointer: {
-    args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr],
-    returns: FFIType.i32,
-  },
   zrowui_debug_counters_get: { args: [FFIType.ptr, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
   zrowui_node_census_get: { args: [FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
   zrowui_inspect_start: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
@@ -384,7 +376,7 @@ assert((s.zrowui_vm_tags_get(ptr(vmBuf), 24, ptr(vmCountBuf)) === 0) !== LINUX, 
 const vmTags = new DataView(vmCountBuf.buffer).getUint32(0, true);
 console.log(`[7] Platform services OK: os=${pdv.getUint32(12, true)}, locale="${locale}", imgFmt=0x${imgFmtMask.toString(16)}, vmTags=${vmTags}`);
 
-// 9. Effect checker (malformed ZEFX refusal) & update verifier / parser
+// 9. Effect checker (malformed ZEFX refusal)
 const badEffect = new Uint8Array(32);
 const effReport = new Uint8Array(16);
 const effRc = s.zrowui_effect_check(ptr(badEffect), badEffect.byteLength, ptr(effReport), 16);
@@ -392,14 +384,7 @@ assert(effRc === 3, `effect_check bad magic expected ST_MALFORMED=3, got ${effRc
 const effReason = new DataView(effReport.buffer).getUint32(0, true);
 assert(effReason !== 0, `effect_check refusal reason should be != 0`);
 
-const badJson = new TextEncoder().encode("{}");
-const outJson = new Uint8Array(1024);
-const outJsonLen = new Uint8Array(4);
-const updRc = s.zrowui_update_verify_keys(ptr(badJson), badJson.byteLength, ptr(outJson), 1024, ptr(outJsonLen));
-assert(updRc === 0, `update_verify_keys expected 0 JSON envelope, got ${updRc}`);
-const updStr = new TextDecoder().decode(outJson.subarray(0, new DataView(outJsonLen.buffer).getUint32(0, true)));
-assert(updStr.includes('"verified":false'), `expected verified:false in ${updStr}`);
-console.log(`[8] effect_check + update_verify_keys OK: effRc=${effRc}/reason=${effReason}, upd=${updStr}`);
+console.log(`[8] effect_check OK: effRc=${effRc}/reason=${effReason}`);
 
 // 10. Debug counters + census + inspector snapshot JSON
 const dcBuf = new Uint8Array(256);

@@ -1,76 +1,62 @@
 ---
 name: zrowui-release
-description: Release a zrowui app for macOS and let it update itself. Covers zrowui release, latest.json and changelog.json of a channel, deltas from release to release, release notes, build numbers, signing of helpers, and the parts of pkg/pack an app uses to look, load, check and exchange itself. Use when packing a release, writing an updater, or when an update is refused or loads too much.
+description: Handoff for desktop app packaging, installers, signing, delta patches, and updates using external tools such as standalone Zroship v0.2.0. Use when shipping desktop apps or choosing between external desktop release tools and mobile zrowui commands. For releasing zrowui itself use zrowui-lib-release.
 ---
 
-# Release and self-update
+# Desktop Releases and Updates
 
-## Make a release
+ZrowUI has no built-in desktop packager or updater and does not depend on Zroship. Package, sign, and update desktop apps with any external tool. One standalone option is [Zroship v0.2.0](https://github.com/StringNick/zroship), which needs no UI framework or hosted service.
 
-```bash
-zrowui release --config zrowui.pack.json --channel canary --notes notes.md --dmg --notarize   # into dist/
-zrowui release … --upload                                                                     # and to the server of "remote"
+Mobile stays in `zrowui`, configured with `zrowui.pack.json` and backed by `zrowui_mobile` (`pkg/mobile`):
+
+- `zrowui run ios|android`
+- `zrowui pack ios|android`
+- `zrowui export ios|android PACKAGE --out NEW_DIR --build-num N` prepares `ios.json` or `android.json` for an external packager. The iOS device bundle is unsigned. Android exports DEX, native libraries, resources and a manifest without using a debug key. Keep the output directory in place. Zroship v0.2.0 does not yet consume these mobile inputs.
+- `zrowui bench ios|android`
+- `zrowui shaders`
+
+## Install standalone Zroship v0.2.0
+
+Prebuilt CLI hosts are macOS 15+ (Apple silicon) and Linux (ARM64 or x86-64, glibc 2.34+):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/StringNick/zroship/v0.2.0/install.sh | sh -s -- --release v0.2.0
+export PATH="$HOME/.local/bin:$PATH"
+zroship --version
 ```
 
-Try it first with `--ad-hoc --out <folder>`: no certificate, no upload. `--build-num` sets the build; without it a release takes the one before plus one.
-`--version` goes before the version of the config, for example
-`0.2.0-canary.1a2b3c4`. Use one source of numbers for a channel, for example `git rev-list --count HEAD`: a build is newer only when its number is higher.
+To build from source instead, run `sh install.sh` in a Zroship checkout with Blood 0.0.28 and native build tools. The v0.2.0 downloads do not include post-0.2.0 CLI commands such as `doctor` or `--update`.
 
-Keep `stdout` for the JSON result. Follow `stderr` for timed stages, a reminder every 30 seconds during a long step, sizes, skipped deltas and uploads. `--verbose` adds details without printing command arguments or child output in progress messages. `--quiet` hides progress, not errors.
+## Common Zroship commands
 
-| File of a channel | Has |
+| Task | Command |
 | --- | --- |
-| `latest.json` | the newest build, the whole archive, the DMG, and up to 32 delta links (`chain_v2` when present, otherwise `chain`) |
-| `changelog.json` | version, build, day and `--notes` of every release (each at most 4 KB) |
+| macOS DMG | `zroship dmg --config zroship.json --app Demo.app --out Demo.dmg --ad-hoc` then `hdiutil verify Demo.dmg` |
+| macOS PKG | `zroship pack macos examples/installer.json -o Demo.pkg` |
+| Windows portable folder | `zroship pack --config portable.json --platform windows --arch x64 --out dist` |
+| Windows NSIS installer | `zroship pack windows examples/windows.json -o Setup.exe` |
+| Windows MSI / MSIX | `zroship pack msi examples/msi.json -o Demo.msi` / `zroship pack msix examples/msix.json -o Demo.msix` |
+| Linux `.deb` / AppImage / RPM | `zroship pack linux examples/linux.json -o Demo.deb` / `appimage` / `rpm` |
+| Icon / asset generation | `zroship assets --config zroship.json --platform all --out icons` |
+| Channel release dry run | `zroship release --config examples/release.json --channel canary --ad-hoc --dry-run` |
+| Local channel release | `zroship release --config zroship.json --channel canary --build-num 1 --no-build --ad-hoc --out dist` |
+| Single-file patch | `zroship delta create old.bin new.bin -o change.zrwd`, `inspect`, `apply old.bin change.zrwd -o restored.bin` |
+| Large-file resumable patch | `zroship stream create old.pak new.pak -o level.patch --block 262144`, `inspect`, `apply old.pak level.patch -o restored.pak --resume level.partial --events` |
 
-An app that is five releases behind loads five deltas and applies them in order. The tool needs the release before to make a delta: it is kept in
-`.zrowui-pack/` beside the config. On a machine without that folder the release has no delta and the changelog starts anew, so make all releases of a
-channel in one place.
+Add `--dmg` to `zroship release` to build a disk image alongside updates. Pass `--metadata-key` and `--metadata-pub` to emit `latest.signed.json`; pin the public key in the client and never fall back to unsigned metadata.
 
-On Apple Silicon the CLI also tries HDiffPatch + Zstd for changed app files of 64 KiB to 64 MiB. No separate tools are needed. Use
-`parse_channel_app` and `way_from`, not a hand-parsed `chain`: the latter stops before a patch that needs the new decoder. Older clients get the
-whole archive instead. Component updates keep the original format.
+## Embedded updater SDK (optional)
 
-The disk image has one name in a channel (`…/canary/Zrow-Code-Canary.dmg`), so a link to it always gives the newest.
-Its window shows an arrow to Applications and "Drag to Applications to install". For a picture of your own set `"background": "path.png"` in `dmg`:
-`window_width` x `window_height` at 2x with 144 DPI, light under the icon names (Finder writes them in black, in the dark theme too) and white at the
-edges (so a larger window shows no seam).
+For custom update UI or headless clients, read Zroship's own documentation instead of vendoring update code into ZrowUI:
 
-`"keep": 5` in `updates` keeps the server small: one disk image, one whole archive and the deltas of the five newest releases. What older ones left is
-deleted after the new `latest.json` is up. A program that file still names, because it has not changed since, stays. Only what the tool put there itself
-goes (`published.json` in `.zrowui-pack/`), and a refusal of the server does not fail the release: the next one tries again. The changelog keeps every
-release. An app further behind loads the archive. Without `keep` everything stays.
+- `README.md` and `skills/zroship-release/SKILL.md` for packaging and channel flags
+- `docs/updater.md` for `ship_updater.Updater` (macOS), signed feeds, and health probes
+- `skills/zroship-update/SKILL.md` for `ship_install.apply_with`, `ship_client.verify_feed`, and custom transports
+- `docs/macos.md`, `docs/windows.md`, and `docs/linux.md` for platform signing and tool prerequisites
 
-The digest in `sha256_resource` is of the **signed** helper. A helper that did not change keeps its signature, so its bytes and the delta stay small.
+## Traps
 
-| From the environment | For |
-| --- | --- |
-| `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` (or `AWS_…`) | `--upload` |
-| `R2_ENDPOINT`, `R2_BUCKET` | where the config names no `remote.endpoint` or `remote.bucket` |
-| `NOTARY_KEYCHAIN_PROFILE`, or `NOTARY_APPLE_ID` + `NOTARY_TEAM_ID` + `NOTARY_PASSWORD` (or `APPLE_…`) | `--notarize` |
-| `SIGN_IDENTITY` | the certificate |
-
-What is missing is said before anything is built.
-
-## An app that updates itself
-
-The app loads the files; `pkg/pack` does the rest and touches no network. In a lane (see `zrowui-lane`):
-
-```blood
-let a = zrowui_pack.parse_channel_app(latest_json)?              // .None: the channel has no app yet
-let files = zrowui_pack.AppFiles.read(app_path)?
-if a.way_from(installed_build) is .Some(links) {
-    for l in links { files = (move files).after(l, load(l.url))? }
-} else { files = zrowui_pack.AppFiles.of_archive(a, load(a.full_url))? }
-let staged = zrowui_pack.staged_path(app_path)
-files.write(staged)?
-zrowui_pack.check_staged(staged, zrowui_pack.signed_as(app_path)?, a.build)?
-```
-
-`changed_helpers(app_path, staged)` names the programs that are new: ask before a restart ends their work. As the very last step of the process call
-`exchange_apps(app_path, staged)` and start the app again; delete `staged` (now the old version) at the next start.
-
-- When a delta does not fit, load the whole archive. Never write into the app that runs.
-- `check_staged` refuses another identifier, another team and another build. An app of another channel with its own identifier is another app.
-- An app on a disk image, or moved by macOS to a read-only place, cannot exchange itself: offer the DMG.
-- Windows has no exchange of folders in one step yet, and `release` packs apps for macOS only.
+- `--ad-hoc` is for local testing only. Sign the `.app` before running `zroship dmg`; the command signs the image, not the app.
+- Keep `.zroship/` between channel releases on the same build host so the next release can build a delta.
+- Use fresh output paths for `delta`, `stream`, and `pack --platform windows`; `dmg` can replace an existing image.
+- `delta` is for single files up to 64 MiB (patches up to 80 MiB). Use `stream` for larger archives.

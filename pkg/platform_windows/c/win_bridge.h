@@ -195,7 +195,6 @@ int32_t zwb_power_keep_awake(int32_t on);
 int32_t zwb_url_check(const uint8_t *url, size_t len);
 int32_t zwb_url_open(const uint8_t *url, size_t len, uint64_t token);
 int32_t zwb_url_reveal(const uint8_t *path, size_t len);
-int32_t zwb_update_http_get(const uint8_t *url, size_t url_len, uint32_t timeout_ms, uint8_t *out, size_t cap, uint64_t *out_len, uint32_t *out_status);
 
 // ---- Audio SoundBank (win_audio.c) ----
 uint64_t zwb_bank_new(void);

@@ -1,11 +1,11 @@
 ---
 name: zrowui-lib-release
-description: Cut a new release of zrowui itself (vX.Y.Z) and publish it on GitHub with the ready `zrowui` tool. Covers versions, ABI hashes, UPGRADE.txt, generated docs, checks, tools/release.sh and the site. Use when releasing zrowui for apps that depend on it. For packaging and self-updating end-user macOS apps or DMGs use zrowui-release.
+description: Cut a new release of zrowui itself (vX.Y.Z) and publish it on GitHub with the ready `zrowui` tool. Covers versions, ABI hashes, UPGRADE.txt, generated docs, checks, tools/release.sh and the site. Use when releasing zrowui for apps that depend on it. For packaging or updating end-user desktop apps (via external tools such as Zroship) see zrowui-release.
 ---
 
 # Release of zrowui (`vX.Y.Z`)
 
-A release is a tag of `github.com/StringNick/zrowui`, which apps depend on, and a GitHub release with the ready `zrowui` tool, which `https://ui.zrow.dev/install.sh` fetches. Do **not** use it to package or ship end-user macOS app bundles/DMGs or channel updaters — use `zrowui-release` for that.
+A release is a tag of `github.com/StringNick/zrowui`, which apps depend on, and a GitHub release with the ready `zrowui` tool, which `https://ui.zrow.dev/install.sh` fetches. Do **not** use it to package or ship end-user desktop apps or updaters — see `zrowui-release` (external tools such as Zroship).
 
 ## Release Checklist
 
@@ -130,4 +130,4 @@ Verify:
 | Hand-editing generated files | Never hand-edit `pkg/ai_harness/skills_docs.blood` or `zrowui-web/public/docs/docs.json`. Always regenerate via `tools/gen_skills_docs.py` and `tools/gen_web_docs.py`. |
 | Stale `repoCommit` after tagging | Run `gen_web_docs.py` again **after** committing release files so `docs.json` pins the final commit SHA, then verify with `--check`. |
 | A tag that has to be corrected | The tag of a version never moves: `package.lock` of every app pins its bytes. Raise the version instead. Only `latest` moves, and `tools/release.sh publish` does it. |
-| Confusing library vs app releases | `zrowui-lib-release` cuts Git tags (`vX.Y.Z`), the ready tool and `UPGRADE.txt`. `zrowui-release` builds/signs/uploads macOS `.app`/`.dmg` channel releases and deltas. |
+| Confusing library vs app releases | `zrowui-lib-release` cuts Git tags (`vX.Y.Z`), the ready tool and `UPGRADE.txt`. `zrowui-release` hands off desktop app packaging and updates to external tools such as standalone Zroship. |

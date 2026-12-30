@@ -8,10 +8,8 @@
 #include <sys/stat.h>
 #include <time.h>
 
-#include "assembler_metadata.h"
 #include "coretext.h"
 #include "imageio.h"
-#include "install_app_parent.h"
 #include "loop.h"
 #include "media.h"
 #include "os_internal.h"
@@ -21,8 +19,6 @@
 #include "services.h"
 #include "stall.h"
 #include "thread_watch.h"
-#include "update_http.h"
-#include "update_signature.h"
 #include "vm_tags.h"
 #include "webview.h"
 #include "window.h"
@@ -70,9 +66,6 @@ extern void zs_color_sampler_stop(void);
 
 extern void zs_drag_out_settle_promise(uint64_t ticket, int ok);
 extern void zs_drag_out_stop(void);
-
-extern int zr_update_package_pin(void);
-extern int zr_update_space_available(int fd, uint64_t *out);
 
 static char *dup_cstr(const uint8_t *s, size_t len) {
     char *out = (char *)malloc(len + 1);
@@ -1157,63 +1150,7 @@ int32_t zmb_alert_cancel_token(uint64_t token) { return zs_alert_cancel_token(to
 void zmb_panels_cancel_all(void) { zs_panels_cancel_all(); }
 int32_t zmb_panel_cancel_token(uint64_t token) { return zs_panel_cancel_token(token); }
 
-// ---- Update / Signature / Install / ExtLoad ----
-int32_t zmb_http_start(const uint8_t *url, size_t url_len, uint64_t expected_size,
-                       uint32_t deadline_seconds, uint64_t *out_src) {
-    zr_http_source *src = NULL;
-    int rc = zr_http_start(url, url_len, expected_size, deadline_seconds, &src);
-    if (out_src) *out_src = (uint64_t)(uintptr_t)src;
-    return rc;
-}
-int32_t zmb_http_start_range(const uint8_t *url, size_t url_len, uint64_t expected_size,
-                             uint32_t deadline_seconds, uint64_t offset,
-                             const uint8_t *val, size_t val_len, uint64_t *out_src) {
-    zr_http_source *src = NULL;
-    int rc = zr_http_start_range(url, url_len, expected_size, deadline_seconds, offset, val, val_len, &src);
-    if (out_src) *out_src = (uint64_t)(uintptr_t)src;
-    return rc;
-}
-int32_t zmb_http_read(uint64_t src, uint8_t *out, size_t cap, uint64_t *out_count) {
-    size_t n = 0;
-    int rc = zr_http_read((zr_http_source *)(uintptr_t)src, out, cap, &n);
-    if (out_count) *out_count = (uint64_t)n;
-    return rc;
-}
-int32_t zmb_http_validator(uint64_t src, uint8_t *out, size_t cap, uint64_t *out_len) {
-    size_t n = 0;
-    int rc = zr_http_validator((zr_http_source *)(uintptr_t)src, out, cap, &n);
-    if (out_len) *out_len = (uint64_t)n;
-    return rc;
-}
-int32_t zmb_http_failure(uint64_t src, uint32_t *out_reason, uint32_t *out_status) {
-    return zr_http_failure((zr_http_source *)(uintptr_t)src, out_reason, out_status);
-}
-int32_t zmb_http_wake_fd(uint64_t src) { return zr_http_wake_fd((zr_http_source *)(uintptr_t)src); }
-void zmb_http_cancel(uint64_t src) { if (src) zr_http_cancel((zr_http_source *)(uintptr_t)src); }
-int32_t zmb_http_destroy(uint64_t src) {
-    if (!src) return ZR_HTTP_EOF;
-    return zr_http_destroy((zr_http_source *)(uintptr_t)src);
-}
-int32_t zmb_update_package_pin(void) { return zr_update_package_pin(); }
-int32_t zmb_update_space_available(int32_t fd, uint64_t *out_bytes) {
-    return zr_update_space_available(fd, out_bytes);
-}
-int32_t zmb_signature_stage_status(int32_t stage_fd, uint64_t expected_build) {
-    return zr_signature_stage_status(stage_fd, expected_build);
-}
-int32_t zmb_assembler_metadata_check(int32_t root_fd, int32_t do_sync,
-                                     uint32_t *out_status, uint32_t *out_op,
-                                     int32_t *out_errno, uint64_t *out_entries) {
-    zr_meta_report r = {0};
-    zr_meta_status st = do_sync ? zr_assembler_metadata_check_and_sync(root_fd, &r)
-                                : zr_assembler_metadata_check(root_fd, &r);
-    if (out_status) *out_status = (uint32_t)r.status;
-    if (out_op) *out_op = (uint32_t)r.operation;
-    if (out_errno) *out_errno = r.system_errno;
-    if (out_entries) *out_entries = (uint64_t)r.entries;
-    return (int32_t)st;
-}
-
+// ---- ExtLoad ----
 int32_t zmb_ext_path_kind(const uint8_t *path, size_t len) {
     char *c = dup_cstr(path, len);
     if (!c) return 3; // missing
@@ -1263,8 +1200,4 @@ uint64_t zmb_ext_frameworks_dir(uint8_t *out, size_t out_cap) {
     }
     CFRelease(url);
     return n;
-}
-
-int32_t zmb_ext_app_parent_allowed(uint32_t mode, uint32_t uid, uint32_t gid) {
-    return zr_app_parent_allowed_fields(mode, uid, gid) ? 1 : 0;
 }

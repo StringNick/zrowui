@@ -47,7 +47,7 @@ try {
     # 3. Run native tests (when host arch matches target arch)
     if (-not $SkipTests) {
         Write-Host "--- Running Blood tests on Windows ($Arch) ---"
-        & blood test pkg/abi pkg/ffi_shims pkg/gpu_core pkg/gpu_d3d12 pkg/gpu_vulkan pkg/window pkg/services pkg/text_engine pkg/terminal pkg/pack pkg/platform_windows pkg/zrowui_ui pkg/root_abi
+        & blood test pkg/abi pkg/ffi_shims pkg/gpu_core pkg/gpu_d3d12 pkg/gpu_vulkan pkg/window pkg/services pkg/text_engine pkg/terminal pkg/mobile pkg/platform_windows pkg/zrowui_ui pkg/root_abi
         if ($LASTEXITCODE -ne 0) { throw "blood test failed" }
     }
 

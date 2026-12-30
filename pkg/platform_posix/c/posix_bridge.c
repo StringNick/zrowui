@@ -1,5 +1,5 @@
 // Real POSIX syscall bridge for zrowui_platform_posix.
-// Uses native <fcntl.h>, <sys/stat.h>, <sys/file.h>, <sys/socket.h>, <sys/mount.h>/<sys/statvfs.h>,
+// Uses native <fcntl.h>, <sys/stat.h>, <sys/file.h>, <sys/socket.h>,
 // <dirent.h>, <poll.h>, <unistd.h>, <errno.h>, <stdlib.h> — zero hardcoded OS flag constants!
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -18,14 +18,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
-#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/random.h>
-#include <sys/vfs.h>
 #endif
 
 #ifndef O_CLOEXEC
@@ -496,49 +494,9 @@ int64_t zr_posix_channel_read(int32_t worker_fd, uint8_t *out, size_t out_len) {
     return (int64_t)read(worker_fd, out, out_len);
 }
 
-int32_t zr_posix_space_blocks(uint64_t blocks, uint64_t block_size, uint64_t *out) {
-    if (!out || block_size == 0) return 1;
-    if (blocks > UINT64_MAX / block_size) return 2;
-    *out = blocks * block_size;
-    return 0;
-}
-
 int32_t zr_posix_clear_nonblock(int32_t fd) {
     int fl = fcntl(fd, F_GETFL);
     if (fl < 0) return -1;
     if ((fl & O_NONBLOCK) == 0) return 0;
     return fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-}
-
-int32_t zr_posix_space_available(int32_t fd, uint64_t *out) {
-    if (!out) return 1;
-    struct statfs info;
-    if (fstatfs(fd, &info) != 0) return 1;
-    if ((int64_t)info.f_bavail <= 0) {
-        *out = 0;
-        return 0;
-    }
-    if ((uint64_t)info.f_bavail > (uint64_t)info.f_blocks) return 1;
-    return zr_posix_space_blocks((uint64_t)info.f_bavail, (uint64_t)info.f_bsize, out);
-}
-
-int32_t zr_posix_span_valid(uint64_t ptr, uint64_t len) {
-    if (ptr == 0u) return len == 0u ? 1 : 0;
-    return ptr <= UINT64_MAX - len ? 1 : 0;
-}
-
-int32_t zr_posix_spans_overlap(uint64_t a_ptr, uint64_t a_len, uint64_t b_ptr, uint64_t b_len) {
-    if (!zr_posix_span_valid(a_ptr, a_len) || !zr_posix_span_valid(b_ptr, b_len)) return 1;
-    if (a_len == 0u || b_len == 0u) return 0;
-    uint64_t ae = a_ptr + a_len;
-    uint64_t be = b_ptr + b_len;
-    return (a_ptr < be && b_ptr < ae) ? 1 : 0;
-}
-
-void zr_posix_mem_read_raw(uint64_t ptr, uint8_t *dst, size_t dst_len) {
-    if (ptr && dst && dst_len > 0) memcpy(dst, (const void *)(uintptr_t)ptr, dst_len);
-}
-
-void zr_posix_mem_write_raw(uint64_t ptr, const uint8_t *src, size_t src_len) {
-    if (ptr && src && src_len > 0) memcpy((void *)(uintptr_t)ptr, src, src_len);
 }

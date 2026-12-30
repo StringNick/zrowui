@@ -228,7 +228,7 @@ A press sends a message, `update` changes the state, and `view` is asked for the
     <td width="50%" valign="top">
       <img src="assets/readme/update.webp" width="100%" alt="One square out of an app flies to the next version.">
       <br><b>An update is only the difference</b><br>
-      The packager signs the app and cuts a patch against the last release. Here 24 KB travel instead of 3.8 MB.<br>
+      Standalone <a href="https://github.com/StringNick/zroship">Zroship</a> (v0.2.0) handles desktop installers and delta updates, or use your own packager.<br>
       <a href="https://ui.zrow.dev/docs/guide/zrowui-release/">Release an app</a>
     </td>
   </tr>
@@ -309,8 +309,8 @@ macOS is the platform we run every day. The others are at different stages.
 | --- | --- | --- |
 | **macOS 15 arm64** (AppKit + Metal) | `pkg/platform_macos`, `pkg/gpu_metal` | Runs live: Retina windows, input methods, screen readers, 23 built-in effects compiled ahead of time |
 | **Web** (WASM + WebGL2) | `pkg/platform_wasm`, `pkg/gpu_webgl2` | Runs live in the demos of [ui.zrow.dev](https://ui.zrow.dev), with a 2D canvas when there is no WebGL2 |
-| **iOS arm64** (UIKit + Metal) | `pkg/platform_ios`, `pkg/gpu_metal` | Touch and safe areas, `zrowui run ios` and `zrowui pack` |
-| **Android arm64** (JNI + Vulkan) | `pkg/platform_android`, `pkg/gpu_vulkan` | Run on a phone with Android 17: touch, the back gesture, the keyboard, notices, camera and sensors. `zrowui run android` and `zrowui pack`. Built-in effects are drawn. So are [shaders of your own](https://ui.zrow.dev/docs/guide/zrowui-shaders/), of which one was seen on that phone |
+| **iOS arm64** (UIKit + Metal) | `pkg/platform_ios`, `pkg/gpu_metal` | Touch and safe areas, `zrowui run ios` and `zrowui pack ios` |
+| **Android arm64** (JNI + Vulkan) | `pkg/platform_android`, `pkg/gpu_vulkan` | Run on a phone with Android 17: touch, the back gesture, the keyboard, notices, camera and sensors. `zrowui run android` and `zrowui pack android`. Built-in effects are drawn. So are [shaders of your own](https://ui.zrow.dev/docs/guide/zrowui-shaders/), of which one was seen on that phone |
 | **Linux x86_64, arm64** (Wayland + Vulkan) | `pkg/platform_linux`, `pkg/gpu_vulkan` | Opens a window on Wayland: keyboard, input methods, touchpad, clipboard, own title bar where the desktop draws none. Run on x86_64 with an NVIDIA card and with Vulkan in software (llvmpipe), under sway, Weston and COSMIC. The first picture of a small app comes after about 10 ms, [measured](docs/CROSS_PLATFORM_VERIFICATION.md#a-window-on-x86_64-with-an-nvidia-card) without a screen; AMD and Intel cards were not run. Several windows, notifications and the trash through `desktop_*`. No X11 session, file dialogs, menu bar, tray or screen readers yet. Built-in effects and [shaders of your own](https://ui.zrow.dev/docs/guide/zrowui-shaders/) are drawn. Without a screen: `tools/linux/run.sh` in Docker |
 | **Windows x86_64, arm64** (Win32 + D3D12) | `pkg/platform_windows`, `pkg/gpu_d3d12` | Opens one or several windows on Windows 11 x86_64: keyboard, clipboard, live resize, built-in effects. `zrowui shaders` writes the HLSL of your own shaders, which was not run there yet. Apps are cross-compiled on a Mac. arm64 is compiled and not run, and screen readers see only the window |
 

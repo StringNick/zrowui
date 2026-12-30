@@ -385,27 +385,8 @@ int32_t zmb_alert_cancel_token(uint64_t token);
 void zmb_panels_cancel_all(void);
 int32_t zmb_panel_cancel_token(uint64_t token);
 
-// ---- Update / Signature / Install / ExtLoad ----
-int32_t zmb_http_start(const uint8_t *url, size_t url_len, uint64_t expected_size,
-                       uint32_t deadline_seconds, uint64_t *out_src);
-int32_t zmb_http_start_range(const uint8_t *url, size_t url_len, uint64_t expected_size,
-                             uint32_t deadline_seconds, uint64_t offset,
-                             const uint8_t *val, size_t val_len, uint64_t *out_src);
-int32_t zmb_http_read(uint64_t src, uint8_t *out, size_t cap, uint64_t *out_count);
-int32_t zmb_http_validator(uint64_t src, uint8_t *out, size_t cap, uint64_t *out_len);
-int32_t zmb_http_failure(uint64_t src, uint32_t *out_reason, uint32_t *out_status);
-int32_t zmb_http_wake_fd(uint64_t src);
-void zmb_http_cancel(uint64_t src);
-int32_t zmb_http_destroy(uint64_t src);
-int32_t zmb_update_package_pin(void);
-int32_t zmb_update_space_available(int32_t fd, uint64_t *out_bytes);
-int32_t zmb_signature_stage_status(int32_t stage_fd, uint64_t expected_build);
-int32_t zmb_assembler_metadata_check(int32_t root_fd, int32_t do_sync,
-                                     uint32_t *out_status, uint32_t *out_op,
-                                     int32_t *out_errno, uint64_t *out_entries);
-
+// ---- ExtLoad ----
 int32_t zmb_ext_path_kind(const uint8_t *path, size_t len);
 uint64_t zmb_ext_canonical(const uint8_t *path, size_t len, uint8_t *out, size_t out_cap);
 uint64_t zmb_ext_executable_path(uint8_t *out, size_t out_cap);
 uint64_t zmb_ext_frameworks_dir(uint8_t *out, size_t out_cap);
-int32_t zmb_ext_app_parent_allowed(uint32_t mode, uint32_t uid, uint32_t gid);

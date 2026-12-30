@@ -1,6 +1,6 @@
 ---
 name: zrowui-ts
-description: Drive libzrowui.dylib (4.5 MB, 120 @export symbols, ABI_HASH 0x9dd9a725) from TypeScript / Bun / Solid via bun:ffi using bindings generated from Blood by zrowui codegen & ext-codegen, zero-copy 256 KiB EventRing, Worker thread hooks, and trap firewall.
+description: Drive libzrowui.dylib (4.5 MB, 112 @export symbols, ABI_HASH 0x9dd9a725) from TypeScript / Bun / Solid via bun:ffi using bindings generated from Blood by zrowui codegen & ext-codegen, zero-copy 256 KiB EventRing, Worker thread hooks, and trap firewall.
 ---
 
 # zrowui-ts (TypeScript / Bun / Solid C ABI Host)
@@ -25,7 +25,7 @@ Never edit `*.gen.ts`, `zrowui_ext.h`, or shader layout headers by hand.
 
 ## 2. Load `libzrowui.dylib` via `bun:ffi`
 
-`libzrowui.dylib` (~4.5 MB, `120` `@export` C ABI functions incl. `zrowui_platform_request/cancel/poll/take`, `zrowui_window_*`, `zrowui_gpu_backend_set`, real macOS shims `servicesBuilt = 0x3ea9f`, `--rt-prefix zrowui_brt`) is a drop-in replacement for the native runtime:
+`libzrowui.dylib` (`112` `@export` C ABI functions incl. `zrowui_platform_request/cancel/poll/take`, `zrowui_window_*`, `zrowui_gpu_backend_set`, real macOS shims `servicesBuilt = 0x3ea9f`, `--rt-prefix zrowui_brt`) is a drop-in replacement for the native runtime:
 
 ```ts
 import { dlopen, FFIType, ptr, toArrayBuffer } from "bun:ffi";
@@ -160,4 +160,4 @@ ZROWUI_DYLIB=target/libzrowui.dylib bun tools/verify_dropin_bun.ts
 ZROWUI_DYLIB=target/libzrowui.dylib bun tools/verify_solid_runtime.ts
 ```
 
-Checks ABI handshake (`0x9dd9a725`, 18 domains), real macOS shims (`servicesBuilt = 0x3ea9f`), 256 KiB zero-copy `EventRing`, Worker `submit_async`, HarfBuzz font registration, Grid layout + Metal render, platform bus (`zrowui_platform_request/cancel/poll/take`), window metrics, inspect snapshot, stale-handle safety, and `zrowui_brt_last_trap_code() === 0`.
+Checks ABI handshake (`0x9dd9a725`, 18 domain slots), real macOS shims (`servicesBuilt = 0x3ea9f`), 256 KiB zero-copy `EventRing`, Worker `submit_async`, HarfBuzz font registration, Grid layout + Metal render, platform bus (`zrowui_platform_request/cancel/poll/take`), window metrics, inspect snapshot, stale-handle safety, and `zrowui_brt_last_trap_code() === 0`.

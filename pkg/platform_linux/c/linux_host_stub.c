@@ -162,7 +162,7 @@ int32_t zr_linux_gio_variant_is_object_path(const uint8_t *path, size_t path_len
     return ZR_LINUX_ERR_UNAVAILABLE;
 }
 
-// Loop / watch / lock / updater / install stubs.
+// Loop / watch / lock stubs.
 int zl_is_main(void) { return 1; }
 int zl_wake(void) { return -1; }
 int zl_trigger(void *user, uint32_t reason, uint32_t arg) { (void)user; (void)reason; (void)arg; return -1; }
@@ -181,25 +181,3 @@ uint64_t zl_watch_ready_mask(void) { return 0; }
 int zl_watch_take(uint32_t slot) { (void)slot; return 0; }
 int zl_thread_unwatch(void) { return 1; }
 int zl_thread_watch_matches(const void *token) { (void)token; return 0; }
-
-int zr_update_package_pin(void) { return 0; }
-int zr_update_space_blocks(uint64_t blocks, uint64_t block_size, uint64_t *out) {
-    if (out == NULL || block_size == 0) return 1;
-    if (blocks > UINT64_MAX / block_size) return 2;
-    *out = blocks * block_size;
-    return 0;
-}
-int zr_update_space_available(int fd, uint64_t *out) {
-    (void)fd;
-    if (out != NULL) *out = 0;
-    return 1;
-}
-int32_t zr_install_health_sender_open(const void *owner) { (void)owner; return 1; }
-int32_t zr_install_health_sender_confirm(const void *owner) { (void)owner; return 1; }
-int32_t zr_install_health_sender_close(const void *owner) { (void)owner; return 1; }
-int zr_install_peer_cred(int sock_fd, int32_t *out_pid, uint32_t *out_uid) {
-    (void)sock_fd;
-    if (out_pid != NULL) *out_pid = -1;
-    if (out_uid != NULL) *out_uid = 0;
-    return -1;
-}

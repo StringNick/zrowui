@@ -82,7 +82,8 @@ zrowui llms [--full] [--out llms.txt]
 | `codegen` | `--out-dir <DIR>` |
 | `ext-init` | `--name <name>` `--out-dir <DIR>` `[--ext-id <id>]` |
 | `ext-codegen` | `--manifest <path-or-dir>` `--out-dir <DIR>` `[--target ts\|c\|all]` `[--platform macos\|windows\|linux]` |
-| `pack` | `[--platform macos\|windows]` `[--arch x64\|arm64]` `[--publisher <id>]` |
+| `run` | `<ios\|android> [PACKAGE \| --config zrowui.pack.json] [--device <name\|id>] [--logs] [--release] [--headless] [--identity <cert> --provision <profile>] [--engine <dir>] [-- ARGS...]` |
+| `pack` | `<ios\|android> [PACKAGE \| --config zrowui.pack.json] [--profile <name>] [--out <dir>] [--simulator] [--build-num <N>] [--engine <dir>]` (desktop packaging is external, e.g. Zroship) |
 | `install-skills` | `[--dir .]` `[--llms]` |
 | `llms` | `[--full]` `[--out <path>]` |
 

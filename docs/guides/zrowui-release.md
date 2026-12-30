@@ -1,57 +1,70 @@
-This guide takes a finished macOS app to other people's computers and keeps it up to date there. One command builds the package, signs it and uploads it. The app then finds new versions by itself.
+ZrowUI does not include a desktop packager or updater. Package, sign, and update desktop apps with an external tool of your choice.
 
-`zrowui release` packs for macOS only. For Windows there is `zrowui pack --platform windows`.
+One standalone option is [Zroship v0.2.0](https://github.com/StringNick/zroship). ZrowUI does not depend on Zroship, and you can swap in another release tool at any time.
 
-## Try it first
+For iOS and Android, keep using `zrowui run`, `zrowui pack ios`, `zrowui pack android`, `zrowui bench ios|android`, and `zrowui shaders` with `zrowui.pack.json`.
 
-```sh
-zrowui release --config zrowui.pack.json --channel canary --ad-hoc --out ./try
-```
+## Export a mobile build
 
-`--ad-hoc` needs no certificate and uploads nothing. You get a folder with everything a real release has.
-
-The command shows each step and how long it took. While it waits for Apple, it prints a reminder every 30 seconds. It also shows archive sizes, why a delta was skipped and which file is uploading. Use `--verbose` for more detail or `--quiet` for errors only. Progress goes to standard error, so you can still save the JSON result with `> result.json`.
-
-## A real release
+Use a new directory for each export. From this checkout, run:
 
 ```sh
-zrowui release --config zrowui.pack.json --channel stable --notes notes.md --dmg --notarize --upload
+zrowui export android app/bench_demo_mobile --build-num 42 --out android-input
+zrowui export ios app/bench_demo_mobile --build-num 42 --out ios-input
 ```
 
-For this you need a Developer ID certificate from Apple and a place for the files. The command first checks that it has all it needs, and says what is missing before it builds anything.
+`android-input/android.json` points to the manifest, resources, DEX and native libraries. No debug key is used. `ios-input/ios.json` points to a device `.app` that still needs distribution signing. Use `--simulator` for a local iOS build instead. The JSON files use absolute paths. Keep the directories in place until packaging finishes.
 
-| Set this | For |
+Pass these inputs to an external packager. The mobile commands in Zroship require a source build after v0.2.0. The pinned CLI below is for desktop releases.
+
+## Install Zroship
+
+On macOS 15+ (Apple silicon) or Linux (ARM64 or x86-64, glibc 2.34+):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/StringNick/zroship/v0.2.0/install.sh | sh -s -- --release v0.2.0
+export PATH="$HOME/.local/bin:$PATH"
+zroship --version
+```
+
+To build from source, run `sh install.sh` inside a Zroship checkout with Blood 0.0.28 and native build tools.
+
+## Build a macOS DMG and try a channel release
+
+Save Zroship's `examples/dmg.json` as `zroship.json` beside `Demo.app`, then run:
+
+```sh
+zroship dmg --config zroship.json --app Demo.app --out Demo.dmg --ad-hoc
+hdiutil verify Demo.dmg
+```
+
+To check a macOS update channel without building or uploading:
+
+```sh
+zroship release --config examples/release.json --channel canary --ad-hoc --dry-run
+```
+
+For a real release, sign your app with a Developer ID certificate before packaging, keep `.zroship/` between runs so deltas can be generated, and pass `--metadata-key` and `--metadata-pub` to produce `latest.signed.json`. Pin the public key in your client.
+
+## Other desktop targets
+
+| Target | Zroship command |
 | --- | --- |
-| `SIGN_IDENTITY` | your certificate |
-| `NOTARY_KEYCHAIN_PROFILE` | the check by Apple, without which macOS warns people |
-| `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | the upload |
+| macOS PKG | `zroship pack macos examples/installer.json -o Demo.pkg` |
+| Windows portable folder | `zroship pack --config portable.json --platform windows --arch x64 --out dist` |
+| Windows NSIS installer | `zroship pack windows examples/windows.json -o Setup.exe` |
+| Windows MSI | `zroship pack msi examples/msi.json -o Demo.msi` |
+| Windows MSIX | `zroship pack msix examples/msix.json -o Demo.msix` |
+| Linux `.deb` | `zroship pack linux examples/linux.json -o Demo.deb` |
+| Linux AppImage | `zroship pack appimage examples/appimage.json -o Demo.AppImage` |
+| Linux RPM | `zroship pack rpm examples/rpm.json -o Demo.rpm` |
+| Icons and assets | `zroship assets --config zroship.json --platform all --out icons` |
 
-## What lands on the server
-
-- The **disk image**, for people who install the app for the first time. Its address stays the same, so you can link to it.
-- `latest.json`, which tells an installed app what the newest version is.
-- **Deltas**. A delta has only what changed since the release before, so an update is small.
-- `changelog.json` with your notes for each version.
-
-The tool keeps the last release beside the config to work out the next delta. So make all releases of a channel on the same machine.
-
-On Apple Silicon the release tool compares HDiffPatch + Zstd with the usual Zstd patches for changed app files from 64 KiB to 64 MiB.
-It keeps the smaller result after checking that the patch reproduces the signed file. There is nothing extra to install.
-`parse_channel_app` reads `chain_v2` when available. Older versions read `chain`, which stops before a patch they cannot apply,
-and download the whole archive if necessary.
-
-## An app that updates itself
-
-You fetch the files, and `zrowui_pack` does the rest. This function makes the new version ready beside the old one:
-
-```blood app/guide_examples/update.blood#prepare
-```
-
-It takes the deltas if there is a way from the installed version, and the whole archive if not. `check_staged` refuses an app that somebody else signed. Run it [beside the interface](/docs/guide/zrowui-lane/), because it takes a while.
-
-When the person agrees to a restart, call `exchange_apps` as the last thing before the program ends, and start it again.
+For standalone binary patches, use `zroship delta create|inspect|apply` (single files up to 64 MiB) or `zroship stream create|inspect|apply` (large archives with `--resume`). For embedding an updater client, see Zroship's `docs/updater.md` and `skills/zroship-update/SKILL.md`.
 
 ## If something is off
 
-- **A new release is not offered.** Its build number is not higher than the installed one.
-- **The update cannot be installed.** The app runs from the disk image. Ask the person to move it to Applications.
+- **macOS warns about an unsigned app.** `--ad-hoc` is for local testing only. Sign the `.app` before running `zroship dmg` and notarize the release.
+- **No delta is created.** Keep `.zroship/` beside the config between channel releases on the same host.
+- **A patch command fails on the output path.** Use fresh output paths for `delta`, `stream`, and `pack --platform windows`.
+- **Checksum check fails or unsigned feed is rejected.** Never fall back to unsigned `latest.json` when using signed channels. Serve `latest.signed.json` and pin the matching public key.

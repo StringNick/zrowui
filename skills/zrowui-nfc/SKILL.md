@@ -71,7 +71,7 @@ The bundle has to be signed with the entitlement below, and a profile whose iden
 <array><string>TAG</string></array>
 ```
 
-`zrowui pack` writes what belongs into the `Info.plist`: the reason, and the application of the NFC Forum for tags that are small computers.
+`zrowui pack ios` writes what belongs into the `Info.plist`: the reason, and the application of the NFC Forum for tags that are small computers.
 
 ## Without a tag
 

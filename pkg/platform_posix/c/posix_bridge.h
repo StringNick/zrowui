@@ -97,15 +97,3 @@ int64_t zr_posix_channel_write(int32_t native_fd, const uint8_t *src, size_t src
 void zr_posix_channel_shutdown_write(int32_t native_fd);
 int32_t zr_posix_channel_close(int32_t fd);
 int64_t zr_posix_channel_read(int32_t worker_fd, uint8_t *out, size_t out_len);
-
-// Free-space preflight (0=ok, 1=invalid/statfs failure, 2=overflow).
-int32_t zr_posix_space_blocks(uint64_t blocks, uint64_t block_size, uint64_t *out);
-int32_t zr_posix_space_available(int32_t fd, uint64_t *out);
-
-// Raw address-range validation helpers.
-int32_t zr_posix_span_valid(uint64_t ptr, uint64_t len);
-int32_t zr_posix_spans_overlap(uint64_t a_ptr, uint64_t a_len, uint64_t b_ptr, uint64_t b_len);
-
-// Optional raw memory helpers for zero-copy ABI adapters (bounds-checked in callers).
-void zr_posix_mem_read_raw(uint64_t ptr, uint8_t *dst, size_t dst_len);
-void zr_posix_mem_write_raw(uint64_t ptr, const uint8_t *src, size_t src_len);

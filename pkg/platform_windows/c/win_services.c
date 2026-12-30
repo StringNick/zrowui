@@ -4,7 +4,6 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
-#include <winhttp.h>
 #include <dwmapi.h>
 #include <stdlib.h>
 #include <string.h>
@@ -622,58 +621,6 @@ int32_t zwb_url_open(const uint8_t *url, size_t len, uint64_t token) {
 
 int32_t zwb_url_reveal(const uint8_t *path, size_t len) {
     return zwb_os_file_reveal(path, len);
-}
-
-int32_t zwb_update_http_get(const uint8_t *url, size_t url_len, uint32_t timeout_ms, uint8_t *out, size_t cap, uint64_t *out_len, uint32_t *out_status) {
-    if (out_len) *out_len = 0;
-    if (out_status) *out_status = 0;
-    if (!url || url_len == 0) return -1;
-    wchar_t *wurl = zwb_utf8_to_wide(url, url_len, NULL);
-    if (!wurl) return -1;
-    URL_COMPONENTS uc;
-    memset(&uc, 0, sizeof(uc));
-    uc.dwStructSize = sizeof(uc);
-    wchar_t host[256] = {0}, path[1024] = {0};
-    uc.lpszHostName = host; uc.dwHostNameLength = 256;
-    uc.lpszUrlPath = path; uc.dwUrlPathLength = 1024;
-    if (!WinHttpCrackUrl(wurl, (DWORD)wcslen(wurl), 0, &uc)) { free(wurl); return -1; }
-    free(wurl);
-    if (uc.nScheme != INTERNET_SCHEME_HTTPS) return -1;
-    if (cap > 0 && !out) return -1;
-
-    HINTERNET ses = WinHttpOpen(L"zrowui/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!ses) return -1;
-    int tmo = timeout_ms ? (int)timeout_ms : 15000;
-    WinHttpSetTimeouts(ses, tmo, tmo, tmo, tmo);
-    HINTERNET con = WinHttpConnect(ses, host, uc.nPort, 0);
-    HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", path[0] ? path : L"/", NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-        WINHTTP_FLAG_SECURE) : NULL;
-    int32_t rc = -1;
-    if (req && WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(req, NULL)) {
-        DWORD status = 0, ssz = sizeof(status);
-        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &ssz, NULL);
-        if (out_status) *out_status = status;
-        size_t total = 0;
-        int overflow = 0;
-        for (;;) {
-            DWORD avail = 0;
-            if (!WinHttpQueryDataAvailable(req, &avail) || avail == 0) break;
-            if ((size_t)avail > cap - total) { overflow = 1; break; }
-            DWORD got = 0;
-            if (!WinHttpReadData(req, out + total, avail, &got) || got == 0) break;
-            total += got;
-        }
-        if (!overflow) {
-            if (out_len) *out_len = (uint64_t)total;
-            rc = 0;
-        } else {
-            rc = -2;
-        }
-    }
-    if (req) WinHttpCloseHandle(req);
-    if (con) WinHttpCloseHandle(con);
-    WinHttpCloseHandle(ses);
-    return rc;
 }
 
 void zwb_services_cleanup(void) {

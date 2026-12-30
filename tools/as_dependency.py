@@ -26,11 +26,10 @@ OWN = {
     "zrowui_gpu_vulkan": {"Fs"},
     "zrowui_lane": {"Clock", "Scheduler"},
     "zrowui_measure": {"Env", "Fs", "Stdio"},
-    "zrowui_pack": {"Clock", "Env", "Fs", "Process", "Stdio"},
+    "zrowui_mobile": {"Clock", "Env", "Fs", "Process", "Stdio"},
     "zrowui_render": {"Fs"},
     "zrowui_terminal": {"Env"},
     "zrowui_ui": {"Env", "Fs", "Scheduler", "Stdio"},
-    "zrowui_update": {"Random"},
 }
 DEP = re.compile(r'Dep \{ name: "(zrowui_\w+)"((?:[^{}]|\{[^{}]*\})*)\}')
 # From, to: byte for byte the same.

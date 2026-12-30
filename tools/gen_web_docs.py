@@ -83,9 +83,8 @@ PACKAGE_CATEGORIES: dict[str, str] = {
     "services": "Windowing & Chrome",
     "terminal": "Windowing & Chrome",
     "ext": "Windowing & Chrome",
-    "update": "Windowing & Chrome",
     "inspect": "Windowing & Chrome",
-    "pack": "Windowing & Chrome",
+    "mobile": "Windowing & Chrome",
     # Platforms
     "platform_macos": "Platforms",
     "platform_windows": "Platforms",
@@ -151,11 +150,8 @@ CLI_SUMMARIES: dict[str, str] = {
     "install-skills": "Install packaged Agent Skills and optional llms.txt guides into a project directory.",
     "llms": "Emit compact llms.txt or complete llms-full.txt API reference to stdout or a file.",
     "run": "Build, install, and launch an iOS or Android app package on a device, simulator, or emulator.",
-    "pack": "Package a desktop (macOS/Windows) or mobile (iOS/Android) application bundle.",
-    "install-local": "Build, sign, and install a macOS app bundle locally (for example into /Applications).",
-    "dmg": "Create and optionally sign a macOS DMG installer from a built .app bundle.",
-    "release": "Build, package, optionally notarize, and assemble channel release artifacts.",
-    "assets": "Generate platform icon and asset catalogs for macOS, Windows, Linux, iOS, or Android.",
+    "pack": "Build an iOS .app or Android .apk.",
+    "export": "Export iOS or Android inputs for external signing and packaging.",
 }
 
 PACKAGE_FALLBACK_SUMMARIES: dict[str, str] = {
@@ -185,9 +181,8 @@ PACKAGE_FALLBACK_SUMMARIES: dict[str, str] = {
     "services": "Audio, clipboard, file drops, media, notifications, and OS service abstractions.",
     "terminal": "Pure-Blood VT parser, PTY IO session management, and TerminalPane view.",
     "ext": "Extension ABI 1.5 loader, host API tables, and plugin lifecycle.",
-    "update": "Signed self-update verification, tar archives, and RFC 8878 Zstd delta patching.",
     "inspect": "Headless DOM/tree JSON serialization, queries, and inspection helpers.",
-    "pack": "Cross-platform desktop and mobile packaging, signing, DMG, asset generation, and release tooling.",
+    "mobile": "Build, run and benchmark mobile apps.",
     "host": "Shared host abstractions for camera, permissions, back gestures, and system events.",
     "lane": "Structured worker threads (Lane, serve, serve_each, ears) keeping slow work off the UI main thread.",
     "secrets": "Passwords and tokens in the Keychain, the Credential Manager, the Secret Service or the Keystore, with one API.",
@@ -205,7 +200,7 @@ PACKAGE_FALLBACK_SUMMARIES: dict[str, str] = {
     "platform_macos": "macOS AppKit host, NSWindow/CAMetalLayer, CoreText, tray, sound bank, IME, and OS services.",
     "platform_windows": "Windows Win32 host, loop wake, tray, sound bank, and OS integrations.",
     "platform_linux": "Linux Wayland host, xkb, D-Bus/AT-SPI2 accessibility, and loop integration.",
-    "platform_posix": "Shared POSIX update HTTP, filesystem, and process helpers.",
+    "platform_posix": "Shared POSIX filesystem and process helpers.",
     "platform_ios": "iOS UIKit host, staticlib bridge, lifecycle, and mobile integrations.",
     "platform_android": "Android JNI host, asset provider, back gesture interception, and Vulkan surface bridge.",
     "platform_wasm": "WASM32 browser host imports and event loop bindings.",
@@ -980,9 +975,7 @@ def build_cli(root: pathlib.Path) -> list[dict[str, Any]]:
             in_main = True
             continue
         if in_main:
-            m = re.search(r'cmd\s*==\s*"([a-z][a-z0-9-]*)"', line)
-            if m:
-                cmd = m.group(1)
+            for cmd in re.findall(r'cmd\s*==\s*"([a-z][a-z0-9-]*)"', line):
                 if cmd not in cmd_line:
                     cmd_order.append(cmd)
                     cmd_line[cmd] = idx

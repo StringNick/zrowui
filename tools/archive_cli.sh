@@ -11,7 +11,7 @@ mkdir -p "$out"
 BLOOD_CPU=generic blood build app/zrowui_cli --release -o "$out/zrowui"
 "$out/zrowui" llms >/dev/null
 archive=zrowui-$platform.tar.gz
-tar -czf "$out/$archive" -C "$out" zrowui -C "$PWD/app/zrowui_cli" THIRD_PARTY.md
+tar -czf "$out/$archive" -C "$out" zrowui -C "$PWD" THIRD-PARTY-NOTICES.md
 cd "$out"
 if command -v sha256sum >/dev/null; then
   sha256sum "$archive" >"$archive.sha256"
