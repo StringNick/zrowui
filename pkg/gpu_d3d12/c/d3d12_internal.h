@@ -231,6 +231,11 @@ typedef struct zr_d3d12_prep {
 
 // ---- Atlas pair ----
 
+#define ZR_D3D12_ATLAS_STAGE_POOL_CAP 8u
+#define ZR_D3D12_ATLAS_STAGE_MIN_BYTES (64u * 1024u)
+#define ZR_D3D12_ATLAS_STAGE_KEEP_MAX (2u * 1024u * 1024u)
+#define ZR_D3D12_ATLAS_BATCH_INLINE 8u
+
 typedef struct {
     ID3D12Resource *tex;
     uint32_t w;
@@ -238,6 +243,36 @@ typedef struct {
     uint32_t srv_slot; // in ctx->cpu_srv_pool
     D3D12_RESOURCE_STATES state;
 } ZrAtlasTex;
+
+typedef struct {
+    ID3D12Resource *buf;
+    uint8_t *mapped;
+    UINT64 cap;
+    UINT64 fence_val; // 0 = idle, UINT64_MAX = queued pending submit, >0 = in-flight until fence_val
+} ZrAtlasStageChunk;
+
+typedef struct {
+    ID3D12Resource *dst_tex; // AddRef'd while queued/recorded
+    uint32_t which;          // 0 = mask, 1 = color
+    uint32_t x;
+    uint32_t y;
+    uint32_t w;
+    uint32_t h;
+    DXGI_FORMAT fmt;
+    UINT pitch;
+    ID3D12Resource *src_buf; // borrowed from atlas_stage_pool if chunk_idx != UINT32_MAX; owned otherwise
+    uint32_t chunk_idx;      // pool index or UINT32_MAX for one-off upload buffer
+} ZrPendingAtlasCopy;
+
+typedef struct {
+    ZrPendingAtlasCopy *items;
+    ZrPendingAtlasCopy inline_items[ZR_D3D12_ATLAS_BATCH_INLINE];
+    uint32_t count;
+    uint32_t cap;
+    bool heap_owned;
+    ID3D12Resource *tex_before[2];
+    D3D12_RESOURCE_STATES state_before[2];
+} ZrAtlasUploadBatch;
 
 typedef struct zr_d3d12_atlas_set {
     ZrAtlasTex tex[2]; // 0 = mask R8_UNORM, 1 = color RGBA8_UNORM
@@ -413,8 +448,13 @@ struct zr_d3d12 {
     volatile LONG pipes_failed;
     volatile LONG pipes_fallbacks;
 
-    // Atlases & empty placeholder texture
+    // Atlases, staged in-command-list atlas uploads, & empty placeholder texture
+    CRITICAL_SECTION atlas_lock;
     ZrAtlasTex atlas[2];
+    ZrAtlasStageChunk atlas_stage_pool[ZR_D3D12_ATLAS_STAGE_POOL_CAP];
+    ZrPendingAtlasCopy *pending_atlas_copies;
+    uint32_t pending_atlas_count;
+    uint32_t pending_atlas_cap;
     ID3D12Resource *empty_tex;
     uint32_t empty_srv_slot;
 
@@ -646,6 +686,11 @@ int32_t zr_d3d12_set_atlas(zr_d3d12 *ctx, uint32_t which, uint32_t w, uint32_t h
 int32_t zr_d3d12_update_atlas(zr_d3d12 *ctx, uint32_t which, uint32_t full_w, uint32_t full_h,
                               uint32_t x, uint32_t y, uint32_t w, uint32_t h, int32_t replace,
                               const uint8_t *pixels, size_t len, char *err, size_t err_cap);
+void zr_d3d12_record_atlas_uploads(zr_d3d12 *ctx, ID3D12GraphicsCommandList *cmd,
+                                   ZrAtlasUploadBatch *batch, uint64_t *out_gen,
+                                   uint32_t out_srv_slots[2]);
+void zr_d3d12_commit_atlas_uploads(zr_d3d12 *ctx, ZrAtlasUploadBatch *batch, UINT64 fence_val);
+void zr_d3d12_abort_atlas_uploads(zr_d3d12 *ctx, ZrAtlasUploadBatch *batch);
 int32_t zr_d3d12_atlas_set_create(zr_d3d12 *ctx, zr_d3d12_atlas_set **out, char *err, size_t err_cap);
 void zr_d3d12_atlas_set_swap(zr_d3d12 *ctx, zr_d3d12_atlas_set *set);
 void zr_d3d12_atlas_set_destroy(zr_d3d12 *ctx, zr_d3d12_atlas_set *set);

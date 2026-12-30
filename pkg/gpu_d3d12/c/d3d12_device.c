@@ -1344,6 +1344,7 @@ int32_t zr_d3d12_create(zr_d3d12_prep *prep, uint32_t w, uint32_t h, uint32_t st
     ctx->img_frame_budget_bytes = ZR_D3D12_IMAGE_FRAME_BUDGET;
     InitializeCriticalSection(&ctx->queue_lock);
     InitializeCriticalSection(&ctx->upload_lock);
+    InitializeCriticalSection(&ctx->atlas_lock);
     InitializeCriticalSection(&ctx->gpu_desc_lock);
     for (uint32_t i = 0; i < ZR_D3D12_FRAMES; i++) {
         InitializeCriticalSection(&ctx->gpu_desc_seg_lock[i]);
@@ -1539,6 +1540,7 @@ void zr_d3d12_destroy(zr_d3d12 *ctx) {
         DeleteCriticalSection(&ctx->gpu_desc_seg_lock[i]);
     }
     DeleteCriticalSection(&ctx->gpu_desc_lock);
+    DeleteCriticalSection(&ctx->atlas_lock);
     DeleteCriticalSection(&ctx->upload_lock);
     DeleteCriticalSection(&ctx->queue_lock);
     free(ctx);

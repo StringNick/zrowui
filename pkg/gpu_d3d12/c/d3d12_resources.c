@@ -135,30 +135,6 @@ static bool upload_subrect_sync(zr_d3d12 *ctx, ID3D12Resource *dst, D3D12_RESOUR
     return ok;
 }
 
-static bool init_atlas_tex(zr_d3d12 *ctx, ZrAtlasTex *a, DXGI_FORMAT fmt, uint32_t bpp, uint32_t w, uint32_t h, const uint8_t *px) {
-    a->srv_slot = UINT32_MAX;
-    ID3D12Resource *tex = create_tex2d(ctx->device, w, h, fmt, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
-    if (!tex) return false;
-    uint32_t slot = UINT32_MAX;
-    if (!zr_d3d12_desc_alloc(&ctx->cpu_srv_pool, &slot)) {
-        ZR_RELEASE(tex);
-        return false;
-    }
-    D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_COPY_DEST;
-    if (!upload_subrect_sync(ctx, tex, &st, fmt, bpp, w, 0, 0, w, h, px)) {
-        zr_d3d12_desc_free(&ctx->cpu_srv_pool, slot);
-        ZR_RELEASE(tex);
-        return false;
-    }
-    create_srv_2d(ctx, tex, fmt, slot);
-    a->tex = tex;
-    a->w = w;
-    a->h = h;
-    a->srv_slot = slot;
-    a->state = st;
-    return true;
-}
-
 static void free_atlas_tex(zr_d3d12 *ctx, ZrAtlasTex *a) {
     if (a->tex) ZR_RELEASE(a->tex);
     if (a->srv_slot != UINT32_MAX) {
@@ -166,6 +142,160 @@ static void free_atlas_tex(zr_d3d12 *ctx, ZrAtlasTex *a) {
         a->srv_slot = UINT32_MAX;
     }
     a->w = a->h = 0;
+}
+
+static UINT64 align_stage_cap(UINT64 need) {
+    UINT64 cap = (need < ZR_D3D12_ATLAS_STAGE_MIN_BYTES) ? ZR_D3D12_ATLAS_STAGE_MIN_BYTES : need;
+    UINT64 gran = 64u * 1024u;
+    cap = (cap + gran - 1u) & ~(gran - 1u);
+    if (cap > ZR_D3D12_ATLAS_STAGE_KEEP_MAX) cap = ZR_D3D12_ATLAS_STAGE_KEEP_MAX;
+    return cap;
+}
+
+static void copy_atlas_rows(uint8_t *dst, UINT pitch, const uint8_t *pixels, uint32_t full_w,
+                            uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bpp) {
+    size_t row_bytes = (size_t)w * (size_t)bpp;
+    size_t src_stride = (size_t)full_w * (size_t)bpp;
+    if (x == 0 && w == full_w && (size_t)pitch == row_bytes) {
+        memcpy(dst, pixels + (size_t)y * src_stride, row_bytes * (size_t)h);
+        return;
+    }
+    for (uint32_t row = 0; row < h; row++) {
+        const uint8_t *src = pixels + ((size_t)(y + row) * src_stride) + ((size_t)x * (size_t)bpp);
+        memcpy(dst + ((size_t)row * (size_t)pitch), src, row_bytes);
+    }
+}
+
+static bool ensure_pending_atlas_cap_locked(zr_d3d12 *ctx, uint32_t need) {
+    if (ctx->pending_atlas_cap >= need) return true;
+    uint32_t ncap = ctx->pending_atlas_cap ? ctx->pending_atlas_cap * 2u : 8u;
+    while (ncap < need) ncap *= 2u;
+    ZrPendingAtlasCopy *np = (ZrPendingAtlasCopy *)realloc(
+        ctx->pending_atlas_copies, (size_t)ncap * sizeof(ZrPendingAtlasCopy));
+    if (!np) return false;
+    ctx->pending_atlas_copies = np;
+    ctx->pending_atlas_cap = ncap;
+    return true;
+}
+
+static bool stage_copy_rows_locked(zr_d3d12 *ctx, UINT64 total, uint32_t full_w,
+                                   uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                                   uint32_t bpp, UINT pitch, const uint8_t *pixels,
+                                   ID3D12Resource **out_buf, uint32_t *out_chunk_idx) {
+    *out_buf = NULL;
+    *out_chunk_idx = UINT32_MAX;
+
+    if (total <= ZR_D3D12_ATLAS_STAGE_KEEP_MAX) {
+        UINT64 completed = ctx->fence ? ID3D12Fence_GetCompletedValue(ctx->fence) : 0;
+        uint32_t best_fit = UINT32_MAX;
+        UINT64 best_cap = UINT64_MAX;
+        uint32_t empty_slot = UINT32_MAX;
+        uint32_t idle_small = UINT32_MAX;
+
+        for (uint32_t i = 0; i < ZR_D3D12_ATLAS_STAGE_POOL_CAP; i++) {
+            ZrAtlasStageChunk *c = &ctx->atlas_stage_pool[i];
+            if (c->fence_val > 0 && c->fence_val != UINT64_MAX && completed >= c->fence_val) {
+                c->fence_val = 0;
+            }
+            if (!c->buf) {
+                if (empty_slot == UINT32_MAX) empty_slot = i;
+            } else if (c->fence_val == 0) {
+                if (c->cap >= total && c->cap < best_cap) {
+                    best_cap = c->cap;
+                    best_fit = i;
+                } else if (idle_small == UINT32_MAX) {
+                    idle_small = i;
+                }
+            }
+        }
+
+        if (best_fit != UINT32_MAX) {
+            ZrAtlasStageChunk *c = &ctx->atlas_stage_pool[best_fit];
+            c->fence_val = UINT64_MAX;
+            copy_atlas_rows(c->mapped, pitch, pixels, full_w, x, y, w, h, bpp);
+            *out_buf = c->buf;
+            *out_chunk_idx = best_fit;
+            return true;
+        }
+
+        uint32_t target_slot = (empty_slot != UINT32_MAX) ? empty_slot : idle_small;
+        if (target_slot != UINT32_MAX) {
+            ZrAtlasStageChunk *c = &ctx->atlas_stage_pool[target_slot];
+            UINT64 alloc_cap = align_stage_cap(total);
+            ID3D12Resource *buf = create_upload_buf(ctx->device, alloc_cap);
+            if (!buf) return false;
+            uint8_t *mapped = NULL;
+            D3D12_RANGE rr = { 0, 0 };
+            if (FAILED(ID3D12Resource_Map(buf, 0, &rr, (void **)&mapped)) || !mapped) {
+                ZR_RELEASE(buf);
+                return false;
+            }
+            if (c->buf) {
+                ID3D12Resource_Unmap(c->buf, 0, NULL);
+                ZR_RELEASE(c->buf);
+            }
+            c->buf = buf;
+            c->mapped = mapped;
+            c->cap = alloc_cap;
+            c->fence_val = UINT64_MAX;
+            copy_atlas_rows(c->mapped, pitch, pixels, full_w, x, y, w, h, bpp);
+            *out_buf = c->buf;
+            *out_chunk_idx = target_slot;
+            return true;
+        }
+    }
+
+    ID3D12Resource *up = create_upload_buf(ctx->device, total);
+    if (!up) return false;
+    uint8_t *mapped = NULL;
+    D3D12_RANGE rr = { 0, 0 };
+    if (FAILED(ID3D12Resource_Map(up, 0, &rr, (void **)&mapped)) || !mapped) {
+        ZR_RELEASE(up);
+        return false;
+    }
+    copy_atlas_rows(mapped, pitch, pixels, full_w, x, y, w, h, bpp);
+    ID3D12Resource_Unmap(up, 0, NULL);
+    *out_buf = up;
+    *out_chunk_idx = UINT32_MAX;
+    return true;
+}
+
+static void release_staged_locked(zr_d3d12 *ctx, ID3D12Resource *src_buf, uint32_t chunk_idx) {
+    if (chunk_idx != UINT32_MAX && chunk_idx < ZR_D3D12_ATLAS_STAGE_POOL_CAP) {
+        ctx->atlas_stage_pool[chunk_idx].fence_val = 0;
+    } else if (src_buf) {
+        IUnknown_Release((IUnknown *)src_buf);
+    }
+}
+
+static void flush_pending_atlas_sync(zr_d3d12 *ctx) {
+    if (!ctx) return;
+    EnterCriticalSection(&ctx->atlas_lock);
+    bool has_pending = (ctx->pending_atlas_count > 0);
+    LeaveCriticalSection(&ctx->atlas_lock);
+    if (!has_pending) return;
+
+    EnterCriticalSection(&ctx->upload_lock);
+    ID3D12CommandAllocator_Reset(ctx->upload_alloc);
+    ID3D12GraphicsCommandList_Reset(ctx->upload_list, ctx->upload_alloc, NULL);
+    ZrAtlasUploadBatch batch;
+    zr_d3d12_record_atlas_uploads(ctx, ctx->upload_list, &batch, NULL, NULL);
+    if (batch.count == 0) {
+        ID3D12GraphicsCommandList_Close(ctx->upload_list);
+        LeaveCriticalSection(&ctx->upload_lock);
+        return;
+    }
+    HRESULT hr = ID3D12GraphicsCommandList_Close(ctx->upload_list);
+    if (SUCCEEDED(hr)) {
+        ID3D12CommandList *lists[1] = { (ID3D12CommandList *)ctx->upload_list };
+        ID3D12CommandQueue_ExecuteCommandLists(ctx->queue, 1, lists);
+        UINT64 fv = zr_d3d12_signal_fence(ctx);
+        zr_d3d12_commit_atlas_uploads(ctx, &batch, fv);
+        if (fv > 0) zr_d3d12_wait_fence(ctx, fv, 5000u);
+    } else {
+        zr_d3d12_abort_atlas_uploads(ctx, &batch);
+    }
+    LeaveCriticalSection(&ctx->upload_lock);
 }
 
 static bool upload_zero_1x1_batch(zr_d3d12 *ctx, ID3D12Resource **dsts, const DXGI_FORMAT *fmts, uint32_t count) {
@@ -329,6 +459,26 @@ void zr_d3d12_destroy_resources(zr_d3d12 *ctx) {
         ctx->pic_cap = 0;
         ctx->pic_count = 0;
     }
+    for (uint32_t i = 0; i < ctx->pending_atlas_count; i++) {
+        ZR_RELEASE(ctx->pending_atlas_copies[i].dst_tex);
+        if (ctx->pending_atlas_copies[i].chunk_idx == UINT32_MAX) {
+            ZR_RELEASE(ctx->pending_atlas_copies[i].src_buf);
+        }
+    }
+    free(ctx->pending_atlas_copies);
+    ctx->pending_atlas_copies = NULL;
+    ctx->pending_atlas_count = 0;
+    ctx->pending_atlas_cap = 0;
+    for (uint32_t i = 0; i < ZR_D3D12_ATLAS_STAGE_POOL_CAP; i++) {
+        ZrAtlasStageChunk *c = &ctx->atlas_stage_pool[i];
+        if (c->buf) {
+            ID3D12Resource_Unmap(c->buf, 0, NULL);
+            ZR_RELEASE(c->buf);
+        }
+        c->mapped = NULL;
+        c->cap = 0;
+        c->fence_val = 0;
+    }
     free_atlas_tex(ctx, &ctx->atlas[0]);
     free_atlas_tex(ctx, &ctx->atlas[1]);
     ZR_RELEASE(ctx->empty_tex);
@@ -344,41 +494,322 @@ int32_t zr_d3d12_set_atlas(zr_d3d12 *ctx, uint32_t which, uint32_t w, uint32_t h
                            const uint8_t *pixels, size_t len, char *err, size_t err_cap) {
     if (!ctx || which > 1 || w == 0 || h == 0 || w > 16384 || h > 16384 || !pixels) return ZR_D3D12_INVALID;
     uint32_t bpp = (which == 1) ? 4u : 1u;
-    if (len < (size_t)w * (size_t)h * bpp) return ZR_D3D12_INVALID;
+    if (len < (size_t)w * (size_t)h * (size_t)bpp) return ZR_D3D12_INVALID;
     DXGI_FORMAT fmt = (which == 1) ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R8_UNORM;
 
-    // Wait for prior frames so releasing the old atlas is hazard-free.
-    if (ctx->next_fence_value > 1) zr_d3d12_wait_fence(ctx, ctx->next_fence_value - 1, 2000u);
-
-    ZrAtlasTex next;
-    memset(&next, 0, sizeof(next));
-    if (!init_atlas_tex(ctx, &next, fmt, bpp, w, h, pixels)) {
-        zr_d3d12_set_err(err, err_cap, "failed uploading glyph atlas");
+    ID3D12Resource *tex = create_tex2d(ctx->device, w, h, fmt, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (!tex) {
+        zr_d3d12_set_err(err, err_cap, "failed creating glyph atlas texture");
         return ZR_D3D12_RESOURCE;
     }
-    free_atlas_tex(ctx, &ctx->atlas[which]);
-    ctx->atlas[which] = next;
+    uint32_t slot = UINT32_MAX;
+    if (!zr_d3d12_desc_alloc(&ctx->cpu_srv_pool, &slot)) {
+        ZR_RELEASE(tex);
+        zr_d3d12_set_err(err, err_cap, "CPU SRV descriptor pool exhausted for glyph atlas");
+        return ZR_D3D12_RESOURCE;
+    }
+    create_srv_2d(ctx, tex, fmt, slot);
+
+    UINT pitch = align_pitch(w * bpp);
+    UINT64 total = (UINT64)pitch * (UINT64)h;
+
+    EnterCriticalSection(&ctx->atlas_lock);
+    if (!ensure_pending_atlas_cap_locked(ctx, ctx->pending_atlas_count + 1u)) {
+        LeaveCriticalSection(&ctx->atlas_lock);
+        zr_d3d12_desc_free(&ctx->cpu_srv_pool, slot);
+        ZR_RELEASE(tex);
+        zr_d3d12_set_err(err, err_cap, "out of memory queueing glyph atlas upload");
+        return ZR_D3D12_NO_MEMORY;
+    }
+    ID3D12Resource *src_buf = NULL;
+    uint32_t chunk_idx = UINT32_MAX;
+    if (!stage_copy_rows_locked(ctx, total, w, 0, 0, w, h, bpp, pitch, pixels, &src_buf, &chunk_idx)) {
+        LeaveCriticalSection(&ctx->atlas_lock);
+        zr_d3d12_desc_free(&ctx->cpu_srv_pool, slot);
+        ZR_RELEASE(tex);
+        zr_d3d12_set_err(err, err_cap, "failed staging glyph atlas upload");
+        return ZR_D3D12_RESOURCE;
+    }
+
+    ZrAtlasTex old = ctx->atlas[which];
+    if (old.tex && ctx->pending_atlas_count > 0) {
+        uint32_t keep = 0;
+        for (uint32_t i = 0; i < ctx->pending_atlas_count; i++) {
+            ZrPendingAtlasCopy pc = ctx->pending_atlas_copies[i];
+            if (pc.dst_tex == old.tex) {
+                release_staged_locked(ctx, pc.src_buf, pc.chunk_idx);
+                ZR_RELEASE(pc.dst_tex);
+            } else {
+                ctx->pending_atlas_copies[keep++] = pc;
+            }
+        }
+        ctx->pending_atlas_count = keep;
+    }
+
+    ctx->atlas[which].tex = tex;
+    ctx->atlas[which].w = w;
+    ctx->atlas[which].h = h;
+    ctx->atlas[which].srv_slot = slot;
+    ctx->atlas[which].state = D3D12_RESOURCE_STATE_COPY_DEST;
     atomic_fetch_add_explicit(&ctx->atlas_gen, 1ull, memory_order_release);
+
+    ZrPendingAtlasCopy *pc = &ctx->pending_atlas_copies[ctx->pending_atlas_count++];
+    pc->dst_tex = tex;
+    IUnknown_AddRef((IUnknown *)tex);
+    pc->which = which;
+    pc->x = 0;
+    pc->y = 0;
+    pc->w = w;
+    pc->h = h;
+    pc->fmt = fmt;
+    pc->pitch = pitch;
+    pc->src_buf = src_buf;
+    pc->chunk_idx = chunk_idx;
+    LeaveCriticalSection(&ctx->atlas_lock);
+
+    // Defer retirement of superseded atlas until next GPU submission finishes; zero CPU stall.
+    zr_d3d12_retire_res(ctx, old.tex, old.srv_slot, UINT32_MAX, UINT32_MAX, 0);
     return ZR_D3D12_OK;
 }
 
 int32_t zr_d3d12_update_atlas(zr_d3d12 *ctx, uint32_t which, uint32_t full_w, uint32_t full_h,
                               uint32_t x, uint32_t y, uint32_t w, uint32_t h, int32_t replace,
                               const uint8_t *pixels, size_t len, char *err, size_t err_cap) {
-    if (!ctx || which > 1 || !pixels || full_w == 0 || full_h == 0) return ZR_D3D12_INVALID;
-    if (replace == 1 || ctx->atlas[which].w != full_w || ctx->atlas[which].h != full_h || !ctx->atlas[which].tex) {
+    if (!ctx || which > 1 || !pixels || full_w == 0 || full_h == 0 || full_w > 16384 || full_h > 16384) {
+        return ZR_D3D12_INVALID;
+    }
+    uint32_t bpp = (which == 1) ? 4u : 1u;
+    if (len < (size_t)full_w * (size_t)full_h * (size_t)bpp) return ZR_D3D12_INVALID;
+
+    if (replace == 1) {
         return zr_d3d12_set_atlas(ctx, which, full_w, full_h, pixels, len, err, err_cap);
     }
-    if (w == 0 || h == 0) return ZR_D3D12_OK;
-    if (x + w > full_w || y + h > full_h) return ZR_D3D12_INVALID;
-    uint32_t bpp = (which == 1) ? 4u : 1u;
-    if (len < (size_t)full_w * (size_t)full_h * bpp) return ZR_D3D12_INVALID;
+    if (w == 0 || h == 0) {
+        EnterCriticalSection(&ctx->atlas_lock);
+        bool need_replace = (!ctx->atlas[which].tex || ctx->atlas[which].w != full_w || ctx->atlas[which].h != full_h);
+        LeaveCriticalSection(&ctx->atlas_lock);
+        if (need_replace) {
+            return zr_d3d12_set_atlas(ctx, which, full_w, full_h, pixels, len, err, err_cap);
+        }
+        return ZR_D3D12_OK;
+    }
+    if ((uint64_t)x + (uint64_t)w > (uint64_t)full_w || (uint64_t)y + (uint64_t)h > (uint64_t)full_h) {
+        return ZR_D3D12_INVALID;
+    }
+
     DXGI_FORMAT fmt = (which == 1) ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R8_UNORM;
-    if (!upload_subrect_sync(ctx, ctx->atlas[which].tex, &ctx->atlas[which].state, fmt, bpp, full_w, x, y, w, h, pixels)) {
-        zr_d3d12_set_err(err, err_cap, "failed updating glyph atlas dirty rect");
+    UINT pitch = align_pitch(w * bpp);
+    UINT64 total = (UINT64)pitch * (UINT64)h;
+
+    EnterCriticalSection(&ctx->atlas_lock);
+    if (!ctx->atlas[which].tex || ctx->atlas[which].w != full_w || ctx->atlas[which].h != full_h) {
+        LeaveCriticalSection(&ctx->atlas_lock);
+        return zr_d3d12_set_atlas(ctx, which, full_w, full_h, pixels, len, err, err_cap);
+    }
+    if (!ensure_pending_atlas_cap_locked(ctx, ctx->pending_atlas_count + 1u)) {
+        LeaveCriticalSection(&ctx->atlas_lock);
+        zr_d3d12_set_err(err, err_cap, "out of memory queueing glyph atlas dirty rect");
+        return ZR_D3D12_NO_MEMORY;
+    }
+    ID3D12Resource *src_buf = NULL;
+    uint32_t chunk_idx = UINT32_MAX;
+    if (!stage_copy_rows_locked(ctx, total, full_w, x, y, w, h, bpp, pitch, pixels, &src_buf, &chunk_idx)) {
+        LeaveCriticalSection(&ctx->atlas_lock);
+        zr_d3d12_set_err(err, err_cap, "failed staging glyph atlas dirty rect");
         return ZR_D3D12_RESOURCE;
     }
+
+    ID3D12Resource *dst_tex = ctx->atlas[which].tex;
+    IUnknown_AddRef((IUnknown *)dst_tex);
+    ZrPendingAtlasCopy *pc = &ctx->pending_atlas_copies[ctx->pending_atlas_count++];
+    pc->dst_tex = dst_tex;
+    pc->which = which;
+    pc->x = x;
+    pc->y = y;
+    pc->w = w;
+    pc->h = h;
+    pc->fmt = fmt;
+    pc->pitch = pitch;
+    pc->src_buf = src_buf;
+    pc->chunk_idx = chunk_idx;
+    LeaveCriticalSection(&ctx->atlas_lock);
     return ZR_D3D12_OK;
+}
+
+void zr_d3d12_record_atlas_uploads(zr_d3d12 *ctx, ID3D12GraphicsCommandList *cmd,
+                                   ZrAtlasUploadBatch *batch, uint64_t *out_gen,
+                                   uint32_t out_srv_slots[2]) {
+    memset(batch, 0, sizeof(*batch));
+    EnterCriticalSection(&ctx->atlas_lock);
+    if (out_gen) *out_gen = atomic_load_explicit(&ctx->atlas_gen, memory_order_acquire);
+    if (out_srv_slots) {
+        out_srv_slots[0] = ctx->atlas[0].srv_slot;
+        out_srv_slots[1] = ctx->atlas[1].srv_slot;
+    }
+    if (ctx->pending_atlas_count == 0) {
+        LeaveCriticalSection(&ctx->atlas_lock);
+        return;
+    }
+
+    batch->count = ctx->pending_atlas_count;
+    if (batch->count <= ZR_D3D12_ATLAS_BATCH_INLINE) {
+        memcpy(batch->inline_items, ctx->pending_atlas_copies,
+               (size_t)batch->count * sizeof(ZrPendingAtlasCopy));
+        batch->items = batch->inline_items;
+        batch->cap = ZR_D3D12_ATLAS_BATCH_INLINE;
+        batch->heap_owned = false;
+        ctx->pending_atlas_count = 0;
+    } else {
+        batch->items = ctx->pending_atlas_copies;
+        batch->cap = ctx->pending_atlas_cap;
+        batch->heap_owned = true;
+        ctx->pending_atlas_copies = NULL;
+        ctx->pending_atlas_count = 0;
+        ctx->pending_atlas_cap = 0;
+    }
+
+    bool touched[2] = { false, false };
+    for (uint32_t w = 0; w < 2; w++) {
+        batch->tex_before[w] = ctx->atlas[w].tex;
+        batch->state_before[w] = ctx->atlas[w].state;
+    }
+    for (uint32_t i = 0; i < batch->count; i++) {
+        uint32_t w = batch->items[i].which;
+        if (w < 2 && batch->items[i].dst_tex == ctx->atlas[w].tex) {
+            touched[w] = true;
+        }
+    }
+
+    D3D12_RESOURCE_BARRIER pre[2];
+    UINT n_pre = 0;
+    for (uint32_t w = 0; w < 2; w++) {
+        if (!touched[w] || !ctx->atlas[w].tex) continue;
+        if (ctx->atlas[w].state != D3D12_RESOURCE_STATE_COPY_DEST) {
+            memset(&pre[n_pre], 0, sizeof(pre[n_pre]));
+            pre[n_pre].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            pre[n_pre].Transition.pResource = ctx->atlas[w].tex;
+            pre[n_pre].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            pre[n_pre].Transition.StateBefore = ctx->atlas[w].state;
+            pre[n_pre].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            n_pre++;
+        }
+    }
+    if (n_pre > 0) {
+        ID3D12GraphicsCommandList_ResourceBarrier(cmd, n_pre, pre);
+    }
+
+    for (uint32_t i = 0; i < batch->count; i++) {
+        const ZrPendingAtlasCopy *pc = &batch->items[i];
+        if (pc->which >= 2 || pc->dst_tex != ctx->atlas[pc->which].tex) continue;
+
+        D3D12_TEXTURE_COPY_LOCATION dloc;
+        memset(&dloc, 0, sizeof(dloc));
+        dloc.pResource = pc->dst_tex;
+        dloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dloc.SubresourceIndex = 0;
+
+        D3D12_TEXTURE_COPY_LOCATION sloc;
+        memset(&sloc, 0, sizeof(sloc));
+        sloc.pResource = pc->src_buf;
+        sloc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        sloc.PlacedFootprint.Offset = 0;
+        sloc.PlacedFootprint.Footprint.Format = pc->fmt;
+        sloc.PlacedFootprint.Footprint.Width = pc->w;
+        sloc.PlacedFootprint.Footprint.Height = pc->h;
+        sloc.PlacedFootprint.Footprint.Depth = 1;
+        sloc.PlacedFootprint.Footprint.RowPitch = pc->pitch;
+
+        D3D12_BOX box = { 0, 0, 0, pc->w, pc->h, 1 };
+        ID3D12GraphicsCommandList_CopyTextureRegion(cmd, &dloc, pc->x, pc->y, 0, &sloc, &box);
+    }
+
+    const D3D12_RESOURCE_STATES srv_st =
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    D3D12_RESOURCE_BARRIER post[2];
+    UINT n_post = 0;
+    for (uint32_t w = 0; w < 2; w++) {
+        if (!touched[w] || !ctx->atlas[w].tex) continue;
+        memset(&post[n_post], 0, sizeof(post[n_post]));
+        post[n_post].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        post[n_post].Transition.pResource = ctx->atlas[w].tex;
+        post[n_post].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        post[n_post].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        post[n_post].Transition.StateAfter = srv_st;
+        n_post++;
+        ctx->atlas[w].state = srv_st;
+    }
+    if (n_post > 0) {
+        ID3D12GraphicsCommandList_ResourceBarrier(cmd, n_post, post);
+    }
+    LeaveCriticalSection(&ctx->atlas_lock);
+}
+
+void zr_d3d12_commit_atlas_uploads(zr_d3d12 *ctx, ZrAtlasUploadBatch *batch, UINT64 fence_val) {
+    if (!ctx || !batch || batch->count == 0) return;
+    if (fence_val > 0) {
+        EnterCriticalSection(&ctx->atlas_lock);
+        for (uint32_t i = 0; i < batch->count; i++) {
+            uint32_t ci = batch->items[i].chunk_idx;
+            if (ci != UINT32_MAX && ci < ZR_D3D12_ATLAS_STAGE_POOL_CAP) {
+                ctx->atlas_stage_pool[ci].fence_val = fence_val;
+            }
+        }
+        LeaveCriticalSection(&ctx->atlas_lock);
+    }
+    for (uint32_t i = 0; i < batch->count; i++) {
+        ZrPendingAtlasCopy *pc = &batch->items[i];
+        ZR_RELEASE(pc->dst_tex);
+        if (pc->chunk_idx == UINT32_MAX && pc->src_buf) {
+            zr_d3d12_retire_res(ctx, pc->src_buf, UINT32_MAX, UINT32_MAX, UINT32_MAX, fence_val);
+            pc->src_buf = NULL;
+        }
+    }
+    if (batch->heap_owned) free(batch->items);
+    memset(batch, 0, sizeof(*batch));
+}
+
+void zr_d3d12_abort_atlas_uploads(zr_d3d12 *ctx, ZrAtlasUploadBatch *batch) {
+    if (!ctx || !batch || batch->count == 0) return;
+    EnterCriticalSection(&ctx->atlas_lock);
+    for (uint32_t w = 0; w < 2; w++) {
+        if (batch->tex_before[w] && ctx->atlas[w].tex == batch->tex_before[w]) {
+            ctx->atlas[w].state = batch->state_before[w];
+        }
+    }
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < batch->count; i++) {
+        ZrPendingAtlasCopy pc = batch->items[i];
+        if (pc.which < 2 && pc.dst_tex == ctx->atlas[pc.which].tex) {
+            batch->items[keep++] = pc;
+        } else {
+            release_staged_locked(ctx, pc.src_buf, pc.chunk_idx);
+            ZR_RELEASE(pc.dst_tex);
+        }
+    }
+    if (keep > 0) {
+        if (batch->heap_owned && ctx->pending_atlas_count == 0 && !ctx->pending_atlas_copies) {
+            ctx->pending_atlas_copies = batch->items;
+            ctx->pending_atlas_count = keep;
+            ctx->pending_atlas_cap = batch->cap;
+            batch->items = NULL;
+            batch->heap_owned = false;
+        } else if (ensure_pending_atlas_cap_locked(ctx, keep + ctx->pending_atlas_count)) {
+            if (ctx->pending_atlas_count > 0) {
+                memmove(ctx->pending_atlas_copies + keep, ctx->pending_atlas_copies,
+                        (size_t)ctx->pending_atlas_count * sizeof(ZrPendingAtlasCopy));
+            }
+            memcpy(ctx->pending_atlas_copies, batch->items, (size_t)keep * sizeof(ZrPendingAtlasCopy));
+            ctx->pending_atlas_count += keep;
+        } else {
+            for (uint32_t i = 0; i < keep; i++) {
+                release_staged_locked(ctx, batch->items[i].src_buf, batch->items[i].chunk_idx);
+                ZR_RELEASE(batch->items[i].dst_tex);
+            }
+        }
+    }
+    LeaveCriticalSection(&ctx->atlas_lock);
+    if (batch->heap_owned) free(batch->items);
+    memset(batch, 0, sizeof(*batch));
 }
 
 int32_t zr_d3d12_atlas_set_create(zr_d3d12 *ctx, zr_d3d12_atlas_set **out, char *err, size_t err_cap) {
@@ -415,12 +846,15 @@ int32_t zr_d3d12_atlas_set_create(zr_d3d12 *ctx, zr_d3d12_atlas_set **out, char 
 
 void zr_d3d12_atlas_set_swap(zr_d3d12 *ctx, zr_d3d12_atlas_set *set) {
     if (!ctx || !set) return;
+    flush_pending_atlas_sync(ctx);
+    EnterCriticalSection(&ctx->atlas_lock);
     for (int i = 0; i < 2; i++) {
         ZrAtlasTex tmp = ctx->atlas[i];
         ctx->atlas[i] = set->tex[i];
         set->tex[i] = tmp;
     }
     atomic_fetch_add_explicit(&ctx->atlas_gen, 1ull, memory_order_release);
+    LeaveCriticalSection(&ctx->atlas_lock);
 }
 
 void zr_d3d12_atlas_set_destroy(zr_d3d12 *ctx, zr_d3d12_atlas_set *set) {

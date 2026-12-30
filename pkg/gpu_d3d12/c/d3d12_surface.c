@@ -731,16 +731,17 @@ void zr_d3d12_surface_effects(zr_d3d12_surface *s, const zr_d3d12_effect *effect
 
 // ---- Drawing helpers ----
 
-static D3D12_GPU_DESCRIPTOR_HANDLE prepare_frame_atlas_table(zr_d3d12 *ctx, uint32_t desc_seg) {
+static D3D12_GPU_DESCRIPTOR_HANDLE prepare_frame_atlas_table(zr_d3d12 *ctx, uint32_t desc_seg,
+                                                             uint64_t gen, const uint32_t srv_slots[2]) {
     // Caller holds gpu_desc_seg_lock[desc_seg] and waited for gpu_desc_fence[desc_seg].
+    // gen and srv_slots were snapshotted under atlas_lock alongside zr_d3d12_record_atlas_uploads.
     UINT base = ZR_D3D12_GPU_STATIC_ATLAS_BASE + desc_seg * 2u;
-    uint64_t gen = atomic_load_explicit(&ctx->atlas_gen, memory_order_acquire);
     if (ctx->gpu_atlas_gen[desc_seg] != gen) {
         D3D12_CPU_DESCRIPTOR_HANDLE c0 = { ctx->gpu_desc_cpu.ptr + (SIZE_T)base * (SIZE_T)ctx->gpu_desc_inc };
         D3D12_CPU_DESCRIPTOR_HANDLE c1 = { ctx->gpu_desc_cpu.ptr + (SIZE_T)(base + 1u) * (SIZE_T)ctx->gpu_desc_inc };
-        ID3D12Device_CopyDescriptorsSimple(ctx->device, 1, c0, zr_d3d12_desc_cpu(&ctx->cpu_srv_pool, ctx->atlas[0].srv_slot),
+        ID3D12Device_CopyDescriptorsSimple(ctx->device, 1, c0, zr_d3d12_desc_cpu(&ctx->cpu_srv_pool, srv_slots[0]),
                                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        ID3D12Device_CopyDescriptorsSimple(ctx->device, 1, c1, zr_d3d12_desc_cpu(&ctx->cpu_srv_pool, ctx->atlas[1].srv_slot),
+        ID3D12Device_CopyDescriptorsSimple(ctx->device, 1, c1, zr_d3d12_desc_cpu(&ctx->cpu_srv_pool, srv_slots[1]),
                                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         ctx->gpu_atlas_gen[desc_seg] = gen;
     }
@@ -1231,7 +1232,11 @@ static int32_t encode_and_submit(zr_d3d12_surface *s, uint32_t slot,
         }
     }
 
-    D3D12_GPU_DESCRIPTOR_HANDLE atlas_table = prepare_frame_atlas_table(ctx, slot);
+    ZrAtlasUploadBatch atlas_batch;
+    uint64_t atlas_gen = 0;
+    uint32_t atlas_srvs[2] = { UINT32_MAX, UINT32_MAX };
+    zr_d3d12_record_atlas_uploads(ctx, fs->cmd, &atlas_batch, &atlas_gen, atlas_srvs);
+    D3D12_GPU_DESCRIPTOR_HANDLE atlas_table = prepare_frame_atlas_table(ctx, slot, atlas_gen, atlas_srvs);
 
     bool use_fx6a = (s->effect_count > 0 || s->nsteps > 0 || s->nshades > 0);
     if (use_fx6a) {
@@ -1241,6 +1246,7 @@ static int32_t encode_and_submit(zr_d3d12_surface *s, uint32_t slot,
         if (!execute_fx6a(s, fs->cmd, slot, atlas_table, dst_res, dst_rtv, dst_state, tw, th, fmt, count,
                           batches, clear_rgba, pics, pub_srvs, nimages)) {
             free(pics); free(pub_srvs);
+            zr_d3d12_abort_atlas_uploads(ctx, &atlas_batch);
             zr_d3d12_pic_frame_end(ctx);
             ID3D12GraphicsCommandList_Close(fs->cmd);
             InterlockedAnd(&s->fx6a_busy, ~(1L << slot));
@@ -1268,6 +1274,7 @@ static int32_t encode_and_submit(zr_d3d12_surface *s, uint32_t slot,
         UINT pitch = align_pitch(tw * bpp);
         UINT64 total = (UINT64)pitch * (UINT64)th;
         if (!ensure_readback_buf(s, total)) {
+            zr_d3d12_abort_atlas_uploads(ctx, &atlas_batch);
             zr_d3d12_pic_frame_end(ctx);
             ID3D12GraphicsCommandList_Close(fs->cmd);
             zr_d3d12_gpu_ring_end(ctx, slot, 0);
@@ -1285,6 +1292,7 @@ static int32_t encode_and_submit(zr_d3d12_surface *s, uint32_t slot,
     }
     HRESULT hr = ID3D12GraphicsCommandList_Close(fs->cmd);
     if (FAILED(hr)) {
+        zr_d3d12_abort_atlas_uploads(ctx, &atlas_batch);
         zr_d3d12_pic_frame_end(ctx);
         zr_d3d12_gpu_ring_end(ctx, slot, 0);
         zr_d3d12_set_err_hr(err, err_cap, "CommandList Close failed", hr);
@@ -1296,6 +1304,7 @@ static int32_t encode_and_submit(zr_d3d12_surface *s, uint32_t slot,
     UINT64 fv = zr_d3d12_signal_fence(ctx);
     ring_fv = fv;
     zr_d3d12_gpu_ring_end(ctx, slot, ring_fv);
+    zr_d3d12_commit_atlas_uploads(ctx, &atlas_batch, fv);
     if (fv == 0) {
         zr_d3d12_pic_frame_end(ctx);
         zr_d3d12_set_err(err, err_cap, "Signal fence failed (device lost?)");
