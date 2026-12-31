@@ -130,6 +130,7 @@ SKILL_CATEGORIES: dict[str, str] = {
     "zrowui-phone": "Mobile & Release",
     "zrowui-abilities": "Mobile & Release",
     "zrowui-glance": "Mobile & Release",
+    "zrowui-shipping-media": "Release",
     "zrowui-release": "Release",
     "zrowui-lib-release": "Release",
     "zrowui-ts": "TypeScript & C ABI",

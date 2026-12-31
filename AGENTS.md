@@ -45,6 +45,7 @@ zrowui is a native UI library in Blood, for macOS, Windows, Linux, iOS, Android 
 | Bluetooth devices near the phone | `skills/zrowui-bluetooth` |
 | NFC tags | `skills/zrowui-nfc` |
 | Live activities, the Dynamic Island, widgets, and their buttons | `skills/zrowui-glance` |
+| Shipping screenshots and installer backgrounds | `skills/zrowui-shipping-media` |
 | Releases, deltas, a changelog, an app that updates itself | `skills/zrowui-release` |
 | Cut a new tagged release of zrowui (version bump, UPGRADE.txt, tags) | `skills/zrowui-lib-release` |
 | An app on iOS or Android: pages, sheets, keyboard, `PhoneStage` | `skills/zrowui-phone` |
