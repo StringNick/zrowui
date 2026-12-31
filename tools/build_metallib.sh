@@ -1,7 +1,7 @@
 #!/bin/sh
 # Optional prebuilt Metal library builder (ZRMTLLB\0 container with SHA-256 of source MSL).
 # Usage: tools/build_metallib.sh [OUT_DIR]
-#        SDK=iphoneos | iphonesimulator tools/build_metallib.sh OUT_DIR   for iOS; the repo keeps only those of macOS
+#        SDK=iphoneos | iphonesimulator tools/build_metallib.sh [OUT_DIR]  (defaults to metallib/<sdk>)
 #        ONLY=shimmer tools/build_metallib.sh   packs one builtin effect and leaves the others as they are
 set -eu
 
@@ -17,15 +17,12 @@ fi
 
 SDK="${SDK:-macosx}"
 case "$SDK" in
-    macosx) FLAGS="-std=macos-metal2.3 -mmacosx-version-min=15.0" ;;
-    iphoneos) FLAGS="-std=ios-metal2.4 -mios-version-min=17.0" ;;
-    iphonesimulator) FLAGS="-std=ios-metal2.4 -mios-simulator-version-min=17.0" ;;
+    macosx) FLAGS="-std=macos-metal2.3 -mmacosx-version-min=15.0"; CANON_OUT="$DEFAULT_OUT" ;;
+    iphoneos) FLAGS="-std=ios-metal2.4 -mios-version-min=17.0"; CANON_OUT="$DEFAULT_OUT/iphoneos" ;;
+    iphonesimulator) FLAGS="-std=ios-metal2.4 -mios-simulator-version-min=17.0"; CANON_OUT="$DEFAULT_OUT/iphonesimulator" ;;
     *) echo "error: unknown SDK $SDK" >&2; exit 1 ;;
 esac
-if [ "$SDK" != macosx ] && [ "$OUT_DIR" = "$DEFAULT_OUT" ]; then
-    echo "error: give a folder for the libraries of $SDK" >&2
-    exit 1
-fi
+OUT_DIR="${1:-$CANON_OUT}"
 
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/zrowui-metallib.XXXXXX")
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -33,7 +30,7 @@ mkdir -p "$OUT_DIR"
 
 # The .c that embeds the libraries carries their digest: without it the build cache keeps the old ones.
 refresh_embed() {
-    [ "$OUT_DIR" != "$DEFAULT_OUT" ] || python3 "$ROOT/tools/gen_metal_shaders_c.py" --embed-only
+    [ "$OUT_DIR" != "$CANON_OUT" ] || python3 "$ROOT/tools/gen_metal_shaders_c.py" --embed-only
 }
 
 pack_one() {
