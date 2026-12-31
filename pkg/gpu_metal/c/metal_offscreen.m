@@ -313,7 +313,11 @@ typedef struct {
     uint64_t *evict_buf; // keys chosen for eviction in a pass (the table is not modified while it is walked)
     uint32_t evict_cap;
     id<MTLTexture> image_empty;
-    id<MTLComputePipelineState> fx6a_down, fx6a_gaussian;
+    id<MTLComputePipelineState> fx6a_down, fx6a_gaussian, fx6a_gauss_paired;
+    bool fx6a_gauss_paired_tried;
+    uint32_t fx6a_gauss_cache_r, fx6a_gauss_cache_n;
+    float fx6a_gauss_cache_s;
+    float fx6a_gauss_cache_pairs[32][2];
     id<MTLRenderPipelineState> fx6a_copy;
     // The backdrop-replace composite (`ps_replace`, dual-source blending): the pipeline of batches with the class bit ZR_CLASS_REPLACE. Built with the
     // effect pipelines (fx6a_pipelines); a missing one fails the frame, it never draws a replace batch source-over.
@@ -460,7 +464,7 @@ static uint64_t composition_bytes(ZrSurface *s);
     uint64_t keep_atlas_gen;
     uint8_t *keep_prefix;                         // the batches, the instances and the pictures below the kept layers, as that frame drew them
     size_t keep_prefix_cap;
-    uint32_t keep_nbatches, keep_ninstances;      // how many of each `keep_prefix` holds
+    uint32_t keep_nbatches, keep_ninstances, keep_miss, keep_skip;      // how many of each `keep_prefix` holds
     PROFILE(zr_profile_sink profile;)
     uint32_t next_slot, last_slot; // next_slot moves only when a frame is committed into a slot (give-backs leave it)
     dispatch_semaphore_t slots; // counts the free frame slots; slots are used round-robin (the queue completes in order)
@@ -488,7 +492,7 @@ static uint64_t composition_bytes(ZrSurface *s);
     uint32_t binds;               // owner thread: how often a layer was bound
     _Atomic uint32_t committed, completed, presented;
     _Atomic uint32_t gpu_errors; // command buffers Metal completed with MTLCommandBufferStatusError, whatever the frame held (never reset)
-    _Atomic uint64_t first_present_ns, last_gpu_ns, epoch_ns, last_present_ns;
+    _Atomic uint64_t first_present_ns, last_gpu_ns, full_gpu_ema_ns, epoch_ns, last_present_ns;
     _Atomic uint32_t timing_last; // 1 + the ZR_MTL_TIMING_* of the newest presented report since the last reset; 0: none yet
     zr_present_slot *_Atomic present_chunks[ZR_PRESENT_CHUNKS];  // presented time (absolute ns) of the first frames, chunked lazily by ZR_PRESENT_CHUNK
     // Always-on metrics: the last ZR_METRIC_RING presentations, by presentation index. The handler stores ts and seq, then the index (the marker).
@@ -1562,6 +1566,7 @@ static id<MTLCommandBuffer> encode_inner(ZrSurface *c, uint32_t slot, id<MTLText
     const uint32_t pd_cseq = has_pdone ? pdone->cseq : 0;
     const bool pd_async = has_pdone && pdone->is_async;
     const bool pd_count_pres = has_pdone && pdone->count_presented;
+    const bool was_dmg = use_dmg;
     const double pd_gs_t = has_pdone ? pdone->gs_commit_t : 0.0;
     ZrMtl *pd_gs_mtl = (has_pdone && g->gpu_stats) ? g : nil;
     _Atomic uint32_t *pd_pa = has_pdone ? pdone->plane_a : NULL;
@@ -1587,7 +1592,15 @@ static id<MTLCommandBuffer> encode_inner(ZrSurface *c, uint32_t slot, id<MTLText
         profile_completed(profile,done);
         double end = done.GPUEndTime;
         double start = done.GPUStartTime;
-        if (end > start) atomic_store(&c->last_gpu_ns, (uint64_t)((end - start) * 1e9));
+        if (end > start) {
+            uint64_t gns = (uint64_t)((end - start) * 1e9);
+            atomic_store(&c->last_gpu_ns, gns);
+            if (!was_dmg && gns > 0 && pd_cseq >= 2u) {
+                uint64_t prev = atomic_load_explicit(&c->full_gpu_ema_ns, memory_order_relaxed);
+                uint64_t next = prev ? ((prev * 3ULL + gns) / 4ULL) : gns;
+                atomic_store_explicit(&c->full_gpu_ema_ns, next, memory_order_relaxed);
+            }
+        }
         if (has_pdone) {
             if (isfinite(end) && end > 0 && end < (double)UINT64_MAX / 1e9) {
                 uint32_t idx = atomic_fetch_add(&c->gpu_ended, 1);
@@ -1989,7 +2002,7 @@ int zr_mtl_present(zr_mtl_surface *surface, const void *instances, uint32_t coun
         if (mode == ZR_MTL_PRESENT_TRANSACTION && !ml.presentsWithTransaction) {
             ml.presentsWithTransaction = YES;
         }
-        if (c->composition && mode == ZR_MTL_PRESENT_ASYNC) ml.presentsWithTransaction = YES;
+        if (c->composition && mode == ZR_MTL_PRESENT_ASYNC && !ml.presentsWithTransaction) ml.presentsWithTransaction = YES;
         const bool window_frame = mode == ZR_MTL_PRESENT_ASYNC && ml.presentsWithTransaction;
         PROFILE(uint64_t drawable_start=profile_start(c->profile);)
         uint64_t wait_start = now_ns();

@@ -533,6 +533,103 @@ static bool fx6a_shade(ZrSurface *s, id<MTLCommandBuffer> cb, id<MTLTexture> sou
 
 // `w` x `h` threads (the part of `target` written). Reuses `*open_comp` (a serial `MTLComputeCommandEncoder`)
 // across consecutive kernel dispatches so Metal tracks RAW texture hazards without encoder recreate overhead.
+
+typedef struct {
+    uint32_t pair_count;
+    uint32_t vertical;
+    uint32_t tint;
+    uint32_t rgba;
+    float pairs[32][2]; // [i] = {offset, weight}, pairs[0].x = 0.0 (center)
+} FX6aGaussPaired;
+
+static id<MTLComputePipelineState> fx6a_gauss_paired_pipe(ZrMtl *g) {
+    os_unfair_lock_lock(&g->fx6a_lock);
+    id<MTLComputePipelineState> p = g->fx6a_gauss_paired;
+    if (!p && !g->fx6a_gauss_paired_tried) {
+        g->fx6a_gauss_paired_tried = true;
+        NSString *src =
+            @"#include <metal_stdlib>\n"
+            @"using namespace metal;\n"
+            @"struct GP { uint pair_count; uint vertical; uint tint; uint rgba; float2 pairs[32]; };\n"
+            @"kernel void fx6a_gauss_p(constant GP& g [[buffer(0)]],\n"
+            @"  texture2d<float, access::write> dst [[texture(0)]],\n"
+            @"  texture2d<float> src [[texture(1)]],\n"
+            @"  uint2 p [[thread_position_in_grid]]) {\n"
+            @"  uint2 ts = uint2(dst.get_width(), dst.get_height());\n"
+            @"  if (p.x >= ts.x || p.y >= ts.y) return;\n"
+            @"  constexpr sampler smp(coord::pixel, filter::linear, address::clamp_to_zero);\n"
+            @"  float2 c = float2(p) + 0.5;\n"
+            @"  float2 dir = g.vertical ? float2(0.0, 1.0) : float2(1.0, 0.0);\n"
+            @"  float4 s0 = src.read(p, 0);\n"
+            @"  float4 sum = g.tint ? (s0 * s0.w) : s0;\n"
+            @"  float wsum = g.tint ? s0.w : 1.0;\n"
+            @"  for (uint i = 1; i < g.pair_count; i++) {\n"
+            @"    float2 ow = g.pairs[i];\n"
+            @"    float w = ow.y;\n"
+            @"    float4 sp = src.sample(smp, c + dir * ow.x);\n"
+            @"    float4 sn = src.sample(smp, c - dir * ow.x);\n"
+            @"    sum += (sp + sn) * w;\n"
+            @"    wsum += g.tint ? ((sp.w + sn.w) * w) : (2.0 * w);\n"
+            @"  }\n"
+            @"  float4 res = wsum > 0.0 ? (sum / wsum) : float4(0.0);\n"
+            @"  if (g.tint && g.vertical) {\n"
+            @"    if (g.rgba == 553648127u) {\n"
+            @"      res = float4(0.1254902035) + res * 0.8745098114;\n"
+            @"    } else {\n"
+            @"      float a = float(g.rgba >> 24) / 255.0;\n"
+            @"      float3 rgb = float3(float(g.rgba & 255u), float((g.rgba >> 8) & 255u), float((g.rgba >> 16) & 255u)) / 255.0;\n"
+            @"      res = float4(rgb * a, a) + res * (1.0 - a);\n"
+            @"    }\n"
+            @"  }\n"
+            @"  dst.write(res, p);\n"
+            @"}\n";
+        NSError *e = nil;
+        id<MTLLibrary> lib = [g->device newLibraryWithSource:src options:nil error:&e];
+        id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"fx6a_gauss_p"] : nil;
+        if (fn) p = [g->device newComputePipelineStateWithFunction:fn error:&e];
+        g->fx6a_gauss_paired = p;
+    }
+    os_unfair_lock_unlock(&g->fx6a_lock);
+    return p;
+}
+
+static uint32_t fx6a_gauss_fill_pairs(ZrMtl *g, uint32_t radius, float sigma, float out_pairs[32][2]) {
+    if (radius > 60) return 0;
+    os_unfair_lock_lock(&g->fx6a_lock);
+    if (g->fx6a_gauss_cache_r == radius && g->fx6a_gauss_cache_s == sigma && g->fx6a_gauss_cache_n > 0) {
+        uint32_t n = g->fx6a_gauss_cache_n;
+        memcpy(out_pairs, g->fx6a_gauss_cache_pairs, n * sizeof(float[2]));
+        os_unfair_lock_unlock(&g->fx6a_lock);
+        return n;
+    }
+    float w[65];
+    w[0] = 1.0f;
+    if (radius > 0 && sigma > 0.0f) {
+        float inv = -0.5f / (sigma * sigma);
+        for (uint32_t i = 1; i <= radius; i++) w[i] = expf((float)(i * i) * inv);
+    }
+    uint32_t n = 1;
+    out_pairs[0][0] = 0.0f;
+    out_pairs[0][1] = 1.0f;
+    for (uint32_t i = 1; i <= radius && n < 32; i += 2) {
+        if (i + 1 <= radius) {
+            float wp = w[i] + w[i + 1];
+            out_pairs[n][0] = (float)i + (wp > 0.0f ? w[i + 1] / wp : 0.0f);
+            out_pairs[n][1] = wp;
+        } else {
+            out_pairs[n][0] = (float)i;
+            out_pairs[n][1] = w[i];
+        }
+        n++;
+    }
+    g->fx6a_gauss_cache_r = radius;
+    g->fx6a_gauss_cache_s = sigma;
+    g->fx6a_gauss_cache_n = n;
+    memcpy(g->fx6a_gauss_cache_pairs, out_pairs, n * sizeof(float[2]));
+    os_unfair_lock_unlock(&g->fx6a_lock);
+    return n;
+}
+
 static bool fx6a_compute(ZrMtl *g, id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pipeline, id<MTLTexture> source, id<MTLTexture> target,
                          FX6aArgs args, uint32_t w, uint32_t h,
                          __strong id<MTLComputeCommandEncoder> *open_comp, __unsafe_unretained id<MTLComputePipelineState> *bound_pipe) {
@@ -671,7 +768,21 @@ static uint32_t fx6a_keep_plan(ZrSurface *s, uint32_t tw, uint32_t th, const zr_
         reuse |= 1u << i;
     }
     // This frame's inputs, for the next frame. A layer reused here was drawn from the same inputs, so the record stays true of its kept texture.
+    if (reuse) {
+        s->keep_miss = 0;
+        s->keep_skip = 0;
+    } else if (keep) {
+        if (s->keep_miss < 100u) s->keep_miss++;
+    }
     if (reuse != keep) {
+        bool skip_copy = (!reuse && s->keep_miss >= 8u && ((++s->keep_skip) & 15u) != 0u);
+        if (skip_copy) {
+            *eligible = 0;
+            os_unfair_lock_lock(&g->fx6a_lock);
+            for (uint32_t i = 0; i < ZR_MTL_KEEP; i++) s->keep_valid[i] = false;
+            os_unfair_lock_unlock(&g->fx6a_lock);
+            return 0;
+        }
         size_t bytes = (size_t)end * (sizeof *batches + sizeof(FX6aPicture)) + (size_t)rows * stride;
         if (bytes > s->keep_prefix_cap) {
             uint8_t *grown = realloc(s->keep_prefix, bytes);
@@ -801,7 +912,13 @@ static id<MTLCommandBuffer> encode_fx6a(ZrSurface *s, uint32_t slot, id<MTLTextu
     failure=@"FX6a missing or deferred image source";
     // CE8c: a shade's image index names one of the frame's pictures (a bad one fails the frame before any picture is made).
     for (uint32_t k=0;k<s->nshades;k++) for (uint32_t j=0;j<2;j++) if (s->shades[k].images[j] > nimages) goto failed;
-    pictures = [resolve_pictures(g,cb,batches,nbatches,images,nimages,s->shades,s->nshades,&changes) mutableCopy];
+    bool any_real_img = false;
+    for (uint32_t ii = 0; ii < nimages; ii++) {
+        if (images[ii].key != 0 || images[ii].pixels != NULL) { any_real_img = true; break; }
+    }
+    if (any_real_img) {
+        pictures = [resolve_pictures(g,cb,batches,nbatches,images,nimages,s->shades,s->nshades,&changes) mutableCopy];
+    }
     if (!pictures && nimages) {
         // Nil means that no batch asked for a picture, not a failure: every effect of the frame is hidden and its batch was culled. Their steps
         // still publish into this list.
@@ -951,6 +1068,38 @@ static id<MTLCommandBuffer> encode_fx6a(ZrSurface *s, uint32_t slot, id<MTLTextu
                 case ZR_MTL_STEP_DRAW: {
                     // flag bit 1: the composite (the canvas's last draw, before present); bit 0: clear the target first.
                     failure = (st->flag & 2) ? @"FX6a final render/composite encoder unavailable" : @"FX6a render encoder unavailable";
+                    // Fuse the final non-clearing canvas composite draw directly with PRESENT into one render pass on `target`.
+                    if (!open && st->target == 0 && !(st->flag & 1) && k + 1 == s->nsteps - 1 &&
+                        s->steps[k + 1].kind == ZR_MTL_STEP_PRESENT && alias[0] != UINT16_MAX) {
+                        id<MTLTexture> canvas = s->scratch[slot][alias[0]];
+                        if (!canvas || canvas.width != target.width || canvas.height != target.height || st->first > st->end || st->end > nbatches) { *rc = ZR_MTL_INVALID; failure = @"FX6a invalid draw step"; steps_ok = false; break; }
+                        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                        rp.colorAttachments[0].texture = target;
+                        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                        if (!enc) { steps_ok = false; break; }
+                        [enc setViewport:(MTLViewport){0, 0, (double)target.width, (double)target.height, 0, 1}];
+                        [enc setRenderPipelineState:g->fx6a_copy];
+                        [enc setFragmentTexture:canvas atIndex:0];
+                        [enc setFragmentSamplerState:g->fx6a_copy_sampler atIndex:0];
+                        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+                        const float push[4] = {(float)target.width, (float)target.height, (float)st->args.x, (float)st->args.y};
+                        uint32_t bi = s->slot_inst[slot];
+                        [enc setVertexBuffer:s->instances[bi] offset:0 atIndex:0];
+                        [enc setFragmentBuffer:s->instances[bi] offset:0 atIndex:0];
+                        [enc setVertexBytes:push length:sizeof push atIndex:1];
+                        [enc setFragmentBytes:push length:sizeof push atIndex:1];
+                        [enc setFragmentTexture:s->c->atlas[0] atIndex:14];
+                        [enc setFragmentTexture:s->c->atlas[1] atIndex:15];
+                        draw_state.bound_pipeline = nil;
+                        draw_state.bound_picture = nil;
+                        draw_state.image_slots_bound = false;
+                        open = enc;
+                        if (!fx6a_draw(s, cb, slot, target, st->args.x, st->args.y, inst_rows, count, batches, st->first, st->end, pictures, false, clear, &open, &draw_state)) { steps_ok = false; break; }
+                        k++; // skip the fused PRESENT step
+                        break;
+                    }
                     uint32_t phys_dst = 0;
                     if (!fx6a_resolve_target(s, slot, k, st->target, need_w, need_h, need_budget, last_use,
                                              alias, phys_live, phys_owner, phys_free_after, phys_w, phys_h, phys_budget, &phys_dst, rc)) {
@@ -984,6 +1133,29 @@ static id<MTLCommandBuffer> encode_fx6a(ZrSurface *s, uint32_t slot, id<MTLTextu
                         if (st->args.radius > 64 || (st->args.radius > 0 && (!isfinite(st->args.sigma) || st->args.sigma <= 0.0f))) { *rc = ZR_MTL_INVALID; failure = @"FX6a invalid gaussian kernel"; steps_ok = false; break; }
                     } else {
                         *rc = ZR_MTL_INVALID; failure = @"FX6a unknown kernel op"; steps_ok = false; break;
+                    }
+                    bool has_replace = false;
+                    for (uint32_t rb = 0; rb < nbatches; rb++) { if (batches[rb].pclass & ZR_CLASS_REPLACE) { has_replace = true; break; } }
+                    bool opaque_ok = !has_replace && s->nshades == 0 && (clear[3] >= 1.0f) && (!s->bound || s->bound.opaque);
+                    if (st->op == ZR_MTL_PASS_GAUSSIAN && st->args.radius <= 60 && (st->args.tint == 0 || opaque_ok)) {
+                        id<MTLComputePipelineState> ppipe = fx6a_gauss_paired_pipe(g);
+                        if (ppipe) {
+                            FX6aGaussPaired gp;
+                            gp.pair_count = fx6a_gauss_fill_pairs(g, st->args.radius, st->args.sigma, gp.pairs);
+                            gp.vertical = st->args.vertical;
+                            gp.tint = st->args.tint;
+                            gp.rgba = st->args.rgba;
+                            if (gp.pair_count > 0 && src_tex != dst_tex && st->w && st->h) {
+                                id<MTLComputeCommandEncoder> enc = open_comp;
+                                if (!enc) { enc = [cb computeCommandEncoder]; if (!enc) { steps_ok = false; break; } open_comp = enc; bound_comp_pipe = nil; }
+                                if (ppipe != bound_comp_pipe) { [enc setComputePipelineState:ppipe]; bound_comp_pipe = ppipe; }
+                                [enc setTexture:dst_tex atIndex:0];
+                                [enc setTexture:src_tex atIndex:1];
+                                [enc setBytes:&gp length:(NSUInteger)(16u + gp.pair_count * 8u) atIndex:0];
+                                [enc dispatchThreads:MTLSizeMake(st->w, st->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                break;
+                            }
+                        }
                     }
                     id<MTLComputePipelineState> pipeline = st->op == ZR_MTL_PASS_DOWN ? g->fx6a_down : g->fx6a_gaussian;
                     if (!fx6a_compute(g, cb, pipeline, src_tex, dst_tex, st->args, st->w, st->h, &open_comp, &bound_comp_pipe)) { steps_ok = false; break; }

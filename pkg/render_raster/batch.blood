@@ -1401,11 +1401,7 @@ fn glyph_shift_of(op_list: OpList, op: RenderOp) -> Option<[f32; 2]> {
     if fx_of(op, op_list.fx.view_of()).paint != .Solid {
         return .None
     }
-    let .Some(t) = translation_of(op_list.transforms.view_of(), op) else { return .None }
-    if t[0] != std.f32.round(t[0]) || t[1] != std.f32.round(t[1]) {
-        return .None
-    }
-    .Some(t)
+    translation_of(op_list.transforms.view_of(), op)
 }
 
 fn move_translations(op_list: OpList, mut out: BatchFrame) -> bool fails { BatchError } {
@@ -1501,6 +1497,154 @@ fn classify_projected(ops: [RenderOp], transforms: [zrowui_core_anim.Mat], mut o
             }
         }
         out.proj.push(flag)
+    }
+}
+
+
+fn coalesce_material_blurs(mut out: BatchFrame) {
+    let ne = out.effects.len()
+    if ne < 2u64 || !out.shades.is_empty() { return }
+    let nb = out.batches.len()
+    let ni = out.instances.len()
+    let drop: [bool; 64] = [false; 64]
+    if ne > 64u64 { return }
+    let any_dropped = false
+    let i: u64 = 0u64
+    while i < ne {
+        let e0 = out.effects[i]
+        if e0.kind != EFFECT_KIND_MATERIAL || e0.first != e0.end || e0.downsample == 0u32
+            || e0.w == 0u32 || e0.h == 0u32 || e0.w % e0.downsample != 0u32 || e0.h % e0.downsample != 0u32
+            || e0.image == 0u32 || e0.first > nb
+        {
+            i += 1u64
+            continue
+        }
+        // Only coalesce top-level materials (not nested inside an open group/layer).
+        let nested = false
+        for prev in 0u64..i {
+            if !drop[prev] && out.effects[prev].end > e0.first {
+                nested = true
+                break
+            }
+        }
+        if nested { i += 1u64; continue }
+        let d = e0.downsample.to_i32()
+        let ux0 = e0.x
+        let uy0 = e0.y
+        let ux1 = e0.x + e0.w.to_i32()
+        let uy1 = e0.y + e0.h.to_i32()
+        let sum_area: u64 = e0.w.to_u64() * e0.h.to_u64()
+        let seg_bounds: [[f32; 4]; 16] = [[0.0f32; 4]; 16]
+        let n_segs: u64 = 0u64
+        let run_end = i + 1u64
+        while run_end < ne && n_segs < 16u64 {
+            let ek = out.effects[run_end]
+            if ek.kind != EFFECT_KIND_MATERIAL || ek.first != ek.end
+                || ek.downsample != e0.downsample || ek.radius != e0.radius
+                || ek.sigma != e0.sigma || ek.tint != e0.tint
+                || ek.w == 0u32 || ek.h == 0u32
+                || ek.w % e0.downsample != 0u32 || ek.h % e0.downsample != 0u32
+                || ek.image == 0u32 || ek.first > nb
+            {
+                break
+            }
+            let prev_first = out.effects[run_end - 1u64].first
+            if ek.first < prev_first { break }
+            let .Some(sb) = batches_drawn_bounds(out.batches.view_of(), out.instances.view_of(), prev_first, ek.first) else { break }
+            seg_bounds[n_segs] = sb
+            let disjoint = true
+            for si in 0u64..(n_segs + 1u64) {
+                if !bounds_disjoint_from_effect(seg_bounds[si], ek) {
+                    disjoint = false
+                    break
+                }
+            }
+            if !disjoint { break }
+            let nx0 = if ek.x < ux0 { ek.x } else { ux0 }
+            let ny0 = if ek.y < uy0 { ek.y } else { uy0 }
+            let ex1 = ek.x + ek.w.to_i32()
+            let ey1 = ek.y + ek.h.to_i32()
+            let nx1 = if ex1 > ux1 { ex1 } else { ux1 }
+            let ny1 = if ey1 > uy1 { ey1 } else { uy1 }
+            if (ek.x - nx0) % d != 0i32 || (ek.y - ny0) % d != 0i32 { break }
+            if (e0.x - nx0) % d != 0i32 || (e0.y - ny0) % d != 0i32 { break }
+            let nw = (nx1 - nx0).to_u32()
+            let nh = (ny1 - ny0).to_u32()
+            if nw > MAX_LAYER_SIDE || nh > MAX_LAYER_SIDE || effect_tiled(false, nw, nh) { break }
+            ux0 = nx0; uy0 = ny0; ux1 = nx1; uy1 = ny1
+            sum_area += ek.w.to_u64() * ek.h.to_u64()
+            n_segs += 1u64
+            run_end += 1u64
+        }
+        let uw = (ux1 - ux0).to_u32()
+        let uh = (uy1 - uy0).to_u32()
+        let union_area = uw.to_u64() * uh.to_u64()
+        if run_end > i + 1u64 && uw % e0.downsample == 0u32 && uh % e0.downsample == 0u32 && union_area * 100u64 <= sum_area * 115u64 {
+            // Verify every referenced batch for e0..run_end is a clean single KIND_IMAGE + KIND_EXT pair
+            // and every member effect matches the union downsample phase.
+            let ok = true
+            for m in i..run_end {
+                let em = out.effects[m]
+                if (em.x - ux0) % d != 0i32 || (em.y - uy0) % d != 0i32 { ok = false; break }
+                let refs: u32 = 0u32
+                for bi in 0u64..nb {
+                    let bt = out.batches[bi]
+                    if bt.image == em.image {
+                        if bt.count != 2u32 || bt.first.to_u64() + 1u64 >= ni { ok = false; break }
+                        let i0 = out.instances[bt.first.to_u64()]
+                        let i1 = out.instances[bt.first.to_u64() + 1u64]
+                        if i0.kind != zrowui_vulkan_gen.KIND_IMAGE.to_f32()
+                            || (i0.clip & zrowui_vulkan_gen.EXT_FLAG) == 0u32
+                            || i1.kind != zrowui_vulkan_gen.KIND_EXT.to_f32()
+                        {
+                            ok = false
+                            break
+                        }
+                        refs += 1u32
+                    }
+                }
+                if !ok || refs == 0u32 { ok = false; break }
+            }
+            if ok {
+                let uw_f = uw.to_f32()
+                let uh_f = uh.to_f32()
+                for m in i..run_end {
+                    let em = out.effects[m]
+                    let ox = (em.x - ux0).to_f32()
+                    let oy = (em.y - uy0).to_f32()
+                    let mw = em.w.to_f32()
+                    let mh = em.h.to_f32()
+                    for bi in 0u64..nb {
+                        if out.batches[bi].image == em.image {
+                            let uv = out.instances[out.batches[bi].first.to_u64() + 1u64].rect
+                            out.instances[out.batches[bi].first.to_u64() + 1u64].rect = [
+                                (ox + uv[0] * mw) / uw_f,
+                                (oy + uv[1] * mh) / uh_f,
+                                (ox + uv[2] * mw) / uw_f,
+                                (oy + uv[3] * mh) / uh_f,
+                            ]
+                            out.batches[bi].image = e0.image
+                        }
+                    }
+                    if m > i {
+                        drop[m] = true
+                        any_dropped = true
+                    }
+                }
+                out.effects[i].x = ux0
+                out.effects[i].y = uy0
+                out.effects[i].w = uw
+                out.effects[i].h = uh
+            }
+        }
+        i = run_end
+    }
+    if any_dropped {
+        let kept: Vec<RenderEffect> = Vec.with_capacity(ne)
+        for i in 0u64..ne {
+            if !drop[i] { kept.push(out.effects[i]) }
+        }
+        out.effects = kept
     }
 }
 
@@ -1803,6 +1947,12 @@ pub fn batch_build(scene: BatchScene, mut out: BatchFrame) -> u32 fails { BatchE
                         out.instances.reserve(end - gi0)
                         let shx = sh[0]
                         let shy = sh[1]
+                        let frac_shift = shx != std.f32.round(shx) || shy != std.f32.round(shy)
+                        let rec_patch = out.record_patch
+                        let prev_inst = out.instances.len()
+                        let g_emitted: u32 = 0u32
+                        let g_batch: u64 = 0u64
+                        let g_single_batch = true
                         let batch_open = run.has_open
                             && out.batches[run.open].image == 0u32
                             && out.batches[run.open].x == cur.scissor.x0.to_u32()
@@ -1823,7 +1973,7 @@ pub fn batch_build(scene: BatchScene, mut out: BatchFrame) -> u32 fails { BatchE
                                 color: color
                                 kind: if g.color { zrowui_vulkan_gen.KIND_COLOR.to_f32() } else { zrowui_vulkan_gen.KIND_MASK.to_f32() }
                                 extra: 0.0f32
-                                border: if g.filter_mask { 1u32 } else { 0u32 }
+                                border: if g.filter_mask || frac_shift { 1u32 } else { 0u32 }
                                 clip: 0u32
                             }
                             if batch_open {
@@ -1842,9 +1992,35 @@ pub fn batch_build(scene: BatchScene, mut out: BatchFrame) -> u32 fails { BatchE
                                     && can_append_batch(out.batches[run.open].class, plain, 0.0f32)
                                 if batch_open { open_lim = join_area_limit(out.batches[run.open].class) }
                             }
+                            if rec_patch {
+                                if g_emitted == 0u32 {
+                                    g_batch = run.open
+                                } else if run.open != g_batch {
+                                    g_single_batch = false
+                                }
+                                g_emitted += 1u32
+                            }
                         }
                         if added > 0u32 {
                             out.batches[run.open].count += added
+                        }
+                        if out.record_patch && g_single_batch && g_emitted > 0u32 && g_batch < out.batches.len()
+                            && prev_inst + g_emitted.to_u64() == out.instances.len()
+                        {
+                            out.patch_ops.push(PatchOp {
+                                op: i.to_u32()
+                                batch: g_batch.to_u32()
+                                inst_first: prev_inst.to_u32()
+                                inst_count: g_emitted
+                                desc: NONE_U32
+                                cov: NONE_U32
+                                ext: NONE_U32
+                                glyph_stride: 1u8
+                                is_proj: false
+                                clipped: !out.scratch_clips.is_empty()
+                                partial_culled: false
+                                all_glyphs_kept: true
+                            })
                         }
                     } else {
                         let clipped = if cur.cont {
@@ -1852,12 +2028,14 @@ pub fn batch_build(scene: BatchScene, mut out: BatchFrame) -> u32 fails { BatchE
                         } else {
                             plain | zrowui_vulkan_gen.CLASS_CLIP
                         }
+                        let frac_shift = sh[0] != std.f32.round(sh[0]) || sh[1] != std.f32.round(sh[1])
                         for gi in op.first.to_u64()..end {
                             let g = glyphs[gi]
                             if g.w == 0u16 || g.h == 0u16 { continue }
                             let inst = glyph_instance(g, color)
                             inst.rect[0] += sh[0]
                             inst.rect[1] += sh[1]
+                            if frac_shift { inst.border |= 1u32 }
                             inst = with_clip_in(inst, cur, shape_buf, cur.scissor)
                             let cls = if zrowui_vulkan_gen.clip_row(inst.clip) != 0u32 { clipped } else { plain }
                             let g_area = quad_area(inst)
@@ -1885,6 +2063,7 @@ pub fn batch_build(scene: BatchScene, mut out: BatchFrame) -> u32 fails { BatchE
                         let n = glyph_rows(op, g, fxs, stops, mut rows)
                         rows[0].rect[0] += sh[0]
                         rows[0].rect[1] += sh[1]
+                        if sh[0] != std.f32.round(sh[0]) || sh[1] != std.f32.round(sh[1]) { rows[0].border |= 1u32 }
                         if n > 1u64 {
                             for a in 0u64..4u64 { rows[1].radii[a] += sh[a % 2u64] }
                         }
@@ -1962,6 +2141,7 @@ pub fn batch_build(scene: BatchScene, mut out: BatchFrame) -> u32 fails { BatchE
         }
     }
     out.record_patch = false
+    coalesce_material_blurs(mut out)
     effect_plan_build_batched(
         mut out.fx_plan,
         out.effects.view_of(),

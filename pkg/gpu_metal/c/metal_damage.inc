@@ -959,7 +959,38 @@ static bool damage_plan(ZrSurface *s, ZrPlane *dst, const void *instances, uint3
     *blit_src_out = nil;
     ZrMtl *g = s->c;
     ZrComposition *p = s->composition;
-    if (p) p->curr_draws_valid = false;
+    if (p) { p->curr_draws_valid = false; p->dmg_skipped = false; }
+    static int force_dmg = -1;
+    if (force_dmg < 0) {
+        const char *fv = getenv("ZROWUI_MAC_FORCE_DAMAGE");
+        force_dmg = (fv && fv[0] && fv[0] != '0') ? 1 : 0;
+    }
+    if (!force_dmg && !g->no_damage && p && s->bound && !s->effect_count && !nimages &&
+        g->device.hasUnifiedMemory && (uint64_t)w * (uint64_t)h <= 4ULL * 1920ULL * 1080ULL) {
+        uint64_t gema = atomic_load_explicit(&s->full_gpu_ema_ns, memory_order_relaxed);
+        // Wait for 4 warm full frames before trusting GPU EMA so cold Frame 0 never traps damage on forever.
+        if (p->full_seen < 4u || (p->dmg_seen >= 120u)) {
+            p->full_seen++;
+            p->dmg_seen = 0u;
+            p->dmg_skipped = true;
+            if (g->gpu_stats) {
+                os_unfair_lock_lock(&g->gpu_stats_lock);
+                g->gs_dmg_full++;
+                os_unfair_lock_unlock(&g->gpu_stats_lock);
+            }
+            return false;
+        }
+        if (gema > 0 && gema < 2500000ULL) {
+            p->dmg_skipped = true;
+            if (g->gpu_stats) {
+                os_unfair_lock_lock(&g->gpu_stats_lock);
+                g->gs_dmg_full++;
+                os_unfair_lock_unlock(&g->gpu_stats_lock);
+            }
+            return false;
+        }
+        p->dmg_seen++;
+    }
     if (g->no_damage || !p || s->effect_count || nimages || !count || count > ZR_DMG_DRAW_CAP || !nbatches ||
         dst->texture.pixelFormat != MTLPixelFormatBGRA8Unorm || g->stride != sizeof(zr_mtl_inst)) {
         if (g->gpu_stats) {
