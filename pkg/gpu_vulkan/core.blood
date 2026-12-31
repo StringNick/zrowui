@@ -38,6 +38,7 @@ pub fn VkImage.empty() -> VkImage {
 pub enum DeadKind {
     Image,
     Buffer,
+    StagingBuffer,
     Framebuffer,
     CmdPool,
     PictureSet,
@@ -81,6 +82,18 @@ pub fn DeadItem.buffer(b: HostBuffer) -> DeadItem {
     }
 }
 
+pub fn DeadItem.staging_buffer(b: HostBuffer) -> DeadItem {
+    DeadItem {
+        kind: .StagingBuffer,
+        handle: b.buffer,
+        view: b.memory,
+        mapped: b.mapped,
+        size: b.size,
+        has_alloc: b.coherent,
+        alloc: VkImage.empty().alloc,
+    }
+}
+
 pub fn DeadItem.simple(kind: DeadKind, handle: u64) -> DeadItem {
     DeadItem {
         kind: kind,
@@ -109,6 +122,25 @@ pub struct AtlasImage {
     pub id: u64
     pub users: u32
     pub retired: bool
+}
+
+const STAGING_POOL_MAX_COUNT: u64 = 8u64
+const STAGING_POOL_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+const STAGING_MIN_ALLOC: u64 = 4096u64
+const STAGING_POW2_CAP: u64 = 1024u64 * 1024u64
+
+pub fn staging_alloc_size(need: u64) -> u64 {
+    if need <= STAGING_MIN_ALLOC {
+        return STAGING_MIN_ALLOC
+    }
+    if need > STAGING_POW2_CAP {
+        return need
+    }
+    let cap = STAGING_MIN_ALLOC
+    while cap < need {
+        cap *= 2u64
+    }
+    cap
 }
 
 /// Pending upload command buffer, staging buffers, and images retired behind it.
@@ -231,6 +263,8 @@ pub struct Core {
     pub archive_bytes: u64
 
     pub uploads: Uploads
+    pub staging_pool: Vec<HostBuffer>
+    pub staging_pool_bytes: u64
     pub queued: Vec<QueuedFrame>
 
     pub atlas_pool: Vec<AtlasImage>
@@ -339,6 +373,8 @@ pub fn Core.new_empty(
         archive: .None,
         archive_bytes: 0u64,
         uploads: Uploads.empty(),
+        staging_pool: Vec.new(),
+        staging_pool_bytes: 0u64,
         queued: Vec.new(),
         atlas_pool: Vec.new(),
         mask_idx: -1i32,
@@ -473,6 +509,60 @@ pub fn Core.free_host_buffer(mut c: Core, b: HostBuffer) needs { VkDlBridgeC } {
     }
 }
 
+fn Core.take_staging(mut c: Core, need: u64) -> HostBuffer needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
+    let best_idx: Option<u64> = .None
+    let best_sz: u64 = std.u64.MAX
+    for i in 0u64..c.staging_pool.len() {
+        let sz = c.staging_pool[i].size
+        if sz >= need && sz < best_sz {
+            best_idx = .Some(i)
+            best_sz = sz
+        }
+    }
+    if best_idx is .Some(i) {
+        let last = c.staging_pool.len() - 1u64
+        let chosen = c.staging_pool[i]
+        c.staging_pool[i] = c.staging_pool[last]
+        let _ = c.staging_pool.pop() catch { _ => chosen }
+        if c.staging_pool_bytes >= chosen.size {
+            c.staging_pool_bytes -= chosen.size
+        } else {
+            c.staging_pool_bytes = 0u64
+        }
+        return chosen
+    }
+    let alloc_sz = staging_alloc_size(need)
+    c.make_host_buffer(
+        alloc_sz,
+        zrowui_vulkan_gen.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        zrowui_vulkan_gen.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    )?
+}
+
+fn Core.recycle_staging(mut c: Core, b: HostBuffer) needs { VkDlBridgeC } {
+    if !c.lost
+        && b.buffer != 0u64
+        && b.memory != 0u64
+        && b.mapped != 0u64
+        && b.size <= STAGING_POOL_MAX_BYTES
+        && c.staging_pool.len() < STAGING_POOL_MAX_COUNT
+        && c.staging_pool_bytes + b.size <= STAGING_POOL_MAX_BYTES
+    {
+        c.staging_pool_bytes += b.size
+        c.staging_pool.push(b)
+    } else {
+        c.free_host_buffer(b)
+    }
+}
+
+pub fn Core.drain_staging_pool(mut c: Core) needs { VkDlBridgeC } {
+    for b in c.staging_pool {
+        c.free_host_buffer(b)
+    }
+    c.staging_pool.clear()
+    c.staging_pool_bytes = 0u64
+}
+
 pub fn Core.flush_buffer(c: Core, b: HostBuffer) needs { VkDlBridgeC } fails { zrowui_gpu_core.GpuError } {
     if b.coherent {
         return
@@ -503,6 +593,13 @@ fn Core.free_dead_item(mut c: Core, item: DeadItem) needs { VkDlBridgeC } {
             mapped: item.mapped,
             size: item.size,
             coherent: false,
+        }),
+        .StagingBuffer => c.recycle_staging(HostBuffer {
+            buffer: item.handle,
+            memory: item.view,
+            mapped: item.mapped,
+            size: item.size,
+            coherent: item.has_alloc,
         }),
         .Framebuffer => VkDlBridgeC.destroy_framebuffer(c.dev, item.handle),
         .CmdPool => VkDlBridgeC.destroy_cmd_pool(c.dev, item.handle),
@@ -590,11 +687,7 @@ pub fn Core.record_upload(
     let row_bytes = w.to_u64() * bpp.to_u64()
     let total = row_bytes * h.to_u64()
     let alloc_sz = if total < 4u64 { 4u64 } else { total }
-    let staging = c.make_host_buffer(
-        alloc_sz,
-        zrowui_vulkan_gen.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        zrowui_vulkan_gen.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-    )?
+    let staging = c.take_staging(alloc_sz)?
     for row in 0u64..h.to_u64() {
         let from = (y.to_u64() + row) * src_stride + x.to_u64() * bpp.to_u64()
         let wr = VkDlBridgeC.mapped_write(staging.mapped, row * row_bytes, src[from..(from + row_bytes)])
@@ -665,11 +758,7 @@ pub fn Core.record_upload_from_ptr(
         fail .Invalid
     }
     let alloc_sz = if total < 4u64 { 4u64 } else { total }
-    let staging = c.make_host_buffer(
-        alloc_sz,
-        zrowui_vulkan_gen.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        zrowui_vulkan_gen.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-    )?
+    let staging = c.take_staging(alloc_sz)?
     let wr = VkDlBridgeC.mapped_write_from_ptr(staging.mapped, 0u64, src_ptr, total)
     if wr != 0i32 {
         c.free_host_buffer(staging)
@@ -1002,7 +1091,7 @@ pub fn Core.submit_with_upload(mut c: Core, sub: Submission, mut up: Uploads, is
     if up.pool != 0u64 {
         c.retire_at(serial, DeadItem.simple(.CmdPool, up.pool))
         for b in up.staging {
-            c.retire_at(serial, DeadItem.buffer(b))
+            c.retire_at(serial, DeadItem.staging_buffer(b))
         }
         up.staging.clear()
     }
@@ -1090,6 +1179,7 @@ fn Core.drop_pre_cache(mut c: Core, is_final: bool) needs { VkDlBridgeC } {
     c.uploads = Uploads.empty()
     c.abandon_upload(mut pending_up)
     c.collect_idle()
+    c.drain_staging_pool()
     c.pics.destroy_pools(c.dev)
     for i in 0u64..c.atlas_pool.len() {
         if c.atlas_pool[i].image.image != 0u64 {

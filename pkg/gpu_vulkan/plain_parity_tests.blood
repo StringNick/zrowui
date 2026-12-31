@@ -399,3 +399,121 @@ test "render_plain parity fixture builds valid plain and general frames and atla
     assert pn.plain && pn.classed && pn.draws
     assert !gn.plain && !gn.classed && gn.draws
 }
+
+
+test "Device.update_atlas updates dirty sub-rect in place and rejects mismatched bounds/size" {
+    provide { VkDlBridgeC, VkSpvC, zrowui_ffi_shims.ThreadShimC, std.sys.Host } {
+        let w: u32 = 64u32
+        let h: u32 = 32u32
+        let d = Device.init(w, h, 64u32) catch { _ => { return } }
+        defer d.deinit()
+
+        let mask1: Vec<u8> = Vec.filled(32u64 * 32u64, 0u8)
+        let color: Vec<u8> = Vec.filled(32u64 * 32u64 * 4u64, 255u8)
+        d.set_atlas(false, 32u32, 32u32, mask1.view_of())?
+        d.set_atlas(true, 32u32, 32u32, color.view_of())?
+        let id1 = d.core.atlas_pool[d.core.mask_idx.to_u64()].id
+
+        // Update only [16..32, 16..32] to 255 while keeping [0..16, 0..16] at 0.
+        let mask2: Vec<u8> = Vec.filled(32u64 * 32u64, 0u8)
+        for y in 16u64..32u64 {
+            for x in 16u64..32u64 {
+                mask2[y * 32u64 + x] = 255u8
+            }
+        }
+        d.update_atlas(false, 16u32, 16u32, 16u32, 16u32, 32u32, mask2.view_of())?
+        assert d.core.atlas_pool[d.core.mask_idx.to_u64()].id == id1
+
+        // Empty sub-rect is a no-op that preserves the atlas image.
+        d.update_atlas(false, 0u32, 0u32, 0u32, 0u32, 32u32, mask2.view_of())?
+        assert d.core.atlas_pool[d.core.mask_idx.to_u64()].id == id1
+
+        // Broken-assumption checks: out-of-bounds or stride mismatch fails cleanly with .Invalid.
+        let oob_rc = try {
+            d.update_atlas(false, 24u32, 0u32, 16u32, 16u32, 32u32, mask2.view_of())?
+            0u32
+        } catch { _ => 1u32 }
+        assert oob_rc == 1u32
+        let stride_rc = try {
+            d.update_atlas(false, 0u32, 0u32, 8u32, 8u32, 16u32, mask2.view_of())?
+            0u32
+        } catch { _ => 1u32 }
+        assert stride_rc == 1u32
+
+        let insts: Vec<zrowui_vulkan_gen.Instance> = Vec.new()
+        insts.push(parity_glyph([0.0f32, 0.0f32, 32.0f32, 32.0f32], [2.0f32, 2.0f32, 12.0f32, 12.0f32], [1.0f32, 1.0f32, 1.0f32, 1.0f32], false, false, 0u32))
+        insts.push(parity_glyph([32.0f32, 0.0f32, 32.0f32, 32.0f32], [18.0f32, 18.0f32, 12.0f32, 12.0f32], [1.0f32, 1.0f32, 1.0f32, 1.0f32], false, false, 0u32))
+        let frame = zrowui_gpu_core.FrameData.empty()
+        frame.instances = insts
+        frame.batches.push(zrowui_gpu_core.Batch {
+            first: 0u32, count: 2u32, x: 0u32, y: 0u32, w: w, h: h, pclass: 0u32, image: 0u32, levels: 0u32,
+        })
+        let clear = zrowui_gpu_core.Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+        let _ = d.main.render_frame(mut d.core, frame, clear)?
+        let nbytes = w.to_u64() * h.to_u64() * 4u64
+        let out: Vec<u8> = Vec.filled(nbytes, 0u8)
+        d.main.read_rgba(mut d.core, mut out.items.slice_mut(0u64, nbytes)) catch { _ => { assert false; return } }
+        let untouched_off = (16u64 * w.to_u64() + 16u64) * 4u64
+        let updated_off = (16u64 * w.to_u64() + 48u64) * 4u64
+        assert out[untouched_off] < 10u8
+        assert out[updated_off] > 245u8
+
+        // Growing the atlas replaces the GPU image cleanly.
+        let grown: Vec<u8> = Vec.filled(32u64 * 64u64, 128u8)
+        d.set_atlas(false, 32u32, 64u32, grown.view_of())?
+        let id2 = d.core.atlas_pool[d.core.mask_idx.to_u64()].id
+        assert id2 != id1
+        let sz = d.core.atlas_size(false)
+        assert sz[0u64] == 32u32 && sz[1u64] == 64u32
+    }
+}
+
+
+test "staging_alloc_size rounds small uploads up to floor/pow2 and passes large sizes through" {
+    assert staging_alloc_size(4u64) == 4096u64
+    assert staging_alloc_size(60u64) == 4096u64
+    assert staging_alloc_size(4096u64) == 4096u64
+    assert staging_alloc_size(4097u64) == 8192u64
+    assert staging_alloc_size(27432u64) == 32768u64
+    assert staging_alloc_size(1048576u64) == 1048576u64
+    assert staging_alloc_size(2000000u64) == 2000000u64
+}
+
+test "Core staging_pool reuses completed staging buffer across update_atlas and drains cleanly" {
+    provide { VkDlBridgeC, VkSpvC, zrowui_ffi_shims.ThreadShimC, std.sys.Host } {
+        let w: u32 = 64u32
+        let h: u32 = 32u32
+        let d = Device.init(w, h, 64u32) catch { _ => { return } }
+        defer d.deinit()
+
+        let mask: Vec<u8> = Vec.filled(32u64 * 32u64, 17u8)
+        let color: Vec<u8> = Vec.filled(32u64 * 32u64 * 4u64, 255u8)
+        d.set_atlas(false, 32u32, 32u32, mask.view_of())?
+        d.set_atlas(true, 32u32, 32u32, color.view_of())?
+        let frame = zrowui_gpu_core.FrameData.empty()
+        let clear = zrowui_gpu_core.Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+        let _ = d.main.render_frame(mut d.core, frame, clear)?
+        let _ = VkDlBridgeC.dev_wait_idle(d.core.dev)
+        d.core.collect_idle()
+        assert d.core.staging_pool.len() >= 1u64
+        let pooled_4k: u64 = 0u64
+        for b in d.core.staging_pool {
+            if b.size == 4096u64 { pooled_4k = b.buffer }
+        }
+        assert pooled_4k != 0u64
+
+        // Small dirty update takes the pooled 4096B buffer and returns it after completion.
+        d.update_atlas(false, 2u32, 2u32, 8u32, 8u32, 32u32, mask.view_of())?
+        let _ = d.main.render_frame(mut d.core, zrowui_gpu_core.FrameData.empty(), clear)?
+        let _ = VkDlBridgeC.dev_wait_idle(d.core.dev)
+        d.core.collect_idle()
+        let saw_same = false
+        for b in d.core.staging_pool {
+            if b.buffer == pooled_4k { saw_same = true }
+        }
+        assert saw_same
+
+        d.core.drain_staging_pool()
+        assert d.core.staging_pool.len() == 0u64 && d.core.staging_pool_bytes == 0u64
+    }
+}
