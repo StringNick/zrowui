@@ -72,7 +72,7 @@ int32_t zwb_win_open(
     zw_params params, const uint8_t *title, size_t title_len,
     uint64_t host_ptr, uint64_t gpu_device,
     uint64_t *out_id, uint64_t *out_hwnd);
-int32_t zwb_win_open_plain(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t capture, const void *host, uint64_t *out_id, void **out_hwnd);
+int32_t zwb_win_open_plain(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t capture, uint32_t titlebar_flags, const void *host, uint64_t *out_id, void **out_hwnd);
 // Places in points, [x, y, w, h] of the content. `stand`: 1 it is to be seen, 2 it is minimized or fills the screen.
 uint32_t zwb_win_rooms(float *rows, uint32_t cap);
 uint32_t zwb_win_stand(uint64_t id, float place[4]);

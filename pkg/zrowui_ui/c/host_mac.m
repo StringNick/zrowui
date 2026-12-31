@@ -5,11 +5,13 @@
 #include "zh.h"
 #include "zh_apple.h"
 
-extern int32_t zmb_win_open_plain(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t capture, uint32_t panel, void *host, void *mtl_device,
+extern int32_t zmb_win_open_plain(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t capture, uint32_t panel, uint32_t titlebar_flags, void *host, void *mtl_device,
                                   uint64_t *out_id, void **out_layer);
 extern void zmb_win_show(uint64_t id);
 extern int32_t zmb_win_focus(uint64_t id);
 extern void zmb_win_set_title(uint64_t id, const char *title);
+extern uint32_t zmb_win_drag_start(uint64_t id);
+extern void zmb_win_chrome_state(uint64_t id, void *out_chrome);
 extern uint32_t zmb_win_stand(uint64_t id, float place[4]);
 extern void zmb_win_set_place(uint64_t id, const float place[4]);
 extern uint32_t zmb_displays_room(float *rows, uint32_t cap);
@@ -60,8 +62,13 @@ enum { STALL_SAID_MS = 250 };
 typedef struct mac_win {
     uint64_t queue, id;  // both 0 while no window has the number
     int cursor;
-    bool ax_on, panel;
+    bool ax_on, panel, titlebar;
 } mac_win;
+
+typedef struct mac_chrome_state {
+    float x, y, w, h, titlebar;
+    uint32_t flags;
+} mac_chrome_state;
 
 static mac_win g_wins[ZH_WINDOWS + 1u];  // by number
 static uint32_t g_open, g_heard;         // how many there are, and whose event was polled last
@@ -75,6 +82,12 @@ static void put_screen(uint32_t win) {
     if (!w->id) return;
     zh_screen_info s = { .text_scale = 1.0f, .flags = 0u };
     zmb_win_size(w->id, &s.w_px, &s.h_px, &s.scale);
+    if (w->titlebar) {
+        mac_chrome_state ch = { 0 };
+        zmb_win_chrome_state(w->id, &ch);
+        if ((ch.flags & 1u) != 0u && ch.x + ch.w > 0.0f) s.caption[0] = ch.x + ch.w;
+        if (ch.titlebar > 0.0f) s.caption[2] = ch.titlebar;
+    }
     NSAppearanceName look = [NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[ NSAppearanceNameAqua, NSAppearanceNameDarkAqua ]];
     if ([look isEqualToString:NSAppearanceNameDarkAqua]) s.flags |= ZH_SCREEN_DARK;
     NSWorkspace *ws = NSWorkspace.sharedWorkspace;
@@ -264,13 +277,17 @@ static void be_an_app(NSApplicationActivationPolicy least) {
 }
 
 static int32_t mac_open(uint32_t win, const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device) {
-    const bool panel = flags & ZH_OPEN_PANEL;
+    const bool panel = (flags & ZH_OPEN_PANEL) != 0u;
+    const bool titlebar = !panel && (flags & ZH_OPEN_TITLEBAR) != 0u;
     be_an_app(panel ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular);
     mac_win *at = &g_wins[win];
-    *at = (mac_win){ .queue = zui_macos_host_create(), .cursor = -1, .panel = panel };
+    *at = (mac_win){ .queue = zui_macos_host_create(), .cursor = -1, .panel = panel, .titlebar = titlebar };
     if (!at->queue) return ZH_UNAVAILABLE;
+    if (!panel) zui_macos_host_take_drops(at->queue, 3u);
+    const uint32_t bar_h = (flags >> ZH_OPEN_TITLEBAR_HEIGHT_SHIFT) & 0xFFu;
+    const uint32_t tb_flags = titlebar ? (1u | (bar_h << 16)) : 0u;
     void *layer = NULL;
-    int32_t rc = zmb_win_open_plain(title, w, h, bg_rgb, flags & ZH_OPEN_CAPTURE, panel, (void *)(uintptr_t)zui_macos_host_ptr(at->queue), gpu_device, &at->id, &layer);
+    int32_t rc = zmb_win_open_plain(title, w, h, bg_rgb, flags & ZH_OPEN_CAPTURE, panel, tb_flags, (void *)(uintptr_t)zui_macos_host_ptr(at->queue), gpu_device, &at->id, &layer);
     if (rc) at->id = 0;
     else if (!begin()) rc = ZH_UNAVAILABLE;
     if (rc) { let_go(win); return rc; }
@@ -289,6 +306,7 @@ static void mac_show(uint32_t win) { zmb_win_show(g_wins[win].id); }
 // A panel does not take the place of the app in front.
 static void mac_front(uint32_t win) { if (g_wins[win].panel) zmb_win_show(g_wins[win].id); else zmb_win_focus(g_wins[win].id); }
 static void mac_title(uint32_t win, const char *title) { zmb_win_set_title(g_wins[win].id, title); }
+static uint32_t mac_window_drag(uint32_t win) { return zmb_win_drag_start(g_wins[win].id); }
 static uint64_t mac_native(uint32_t win) { return g_wins[win].id; }
 static uint32_t mac_stand(uint32_t win, float place[4]) { return zmb_win_stand(g_wins[win].id, place); }
 
@@ -385,8 +403,11 @@ static int32_t mac_poll(uint32_t *win, uint32_t *u, float *f, uint64_t *ts_ns, u
         put_screen(first);
         return ZH_EV_WAKE;
     }
-    // Seen again after it was covered: what is on the layer may be old.
-    if (kind == ZUI_EV_STATE) return u[0] & 1u ? ZH_EV_FRAME : ZH_EV_WAKE;
+    // Seen again after it was covered: what is on the layer may be old. Fullscreen changes titlebar caption insets.
+    if (kind == ZUI_EV_STATE) {
+        if (g_wins[first].titlebar) put_screen(first);
+        return u[0] & 1u ? ZH_EV_FRAME : ZH_EV_WAKE;
+    }
     return kind;
 }
 
@@ -434,7 +455,7 @@ __attribute__((constructor)) static void mac_register(void) {
     static const zh_tray tray = { .open = tray_open, .close = tray_close, .icon = tray_icon, .text = tray_text, .menu = tray_menu, .place = tray_place };
     static const zh_watcher watcher = { .start = watch_start, .stop = watch_stop, .told = watch_told };
     static zh_system s = {
-        .open = mac_open, .show = mac_show, .close = mac_close, .front = mac_front, .title = mac_title, .stand = mac_stand,
+        .open = mac_open, .show = mac_show, .close = mac_close, .front = mac_front, .title = mac_title, .window_drag = mac_window_drag, .stand = mac_stand,
         .place = mac_place, .displays = zmb_displays_room, .native = mac_native, .wait = mac_wait, .stay = mac_stay, .poll = mac_poll, .text = mac_text, .frames = mac_frames,
         .editor = mac_editor, .cursor = mac_cursor, .ax = mac_ax, .ask = zh_apple_ask, .info = zh_apple_info, .wake = mac_wake, .tray = &tray, .menu_bar = mac_menu_bar, .watcher = &watcher,
     };

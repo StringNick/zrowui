@@ -50,7 +50,16 @@ A place that depends on the offset (where a carried tab lands) is computed from 
 
 ## Drag and drop
 
-`draggable(kind, data)` on the source, `drop_target(kind)` on the target, `on_drag_start/move/end` near the source, `on_drag_over/leave` and `on_drop` on the target. A click stays a click until 4 points. The picture in the hand is yours, with `pointer_events(.None)`. Files from Finder use the same targets.
+`draggable(kind, data)` on the source, `drop_target(kind)` on the target, `on_drag_start/move/end` near the source, `on_drag_over/leave` and `on_drop` on the target. A click stays a click until 4 points. The picture in the hand is yours, with `pointer_events(.None)`.
+
+Files dragged into a desktop window from Finder, Explorer or Wayland arrive at `.drop_target(zrowui_ui.OS_FILES)` (and dragged images at `OS_PICTURE`) automatically in `run`, `run_app_jobs` and `run_windows`. Their newline-separated paths arrive in `ev.drag_data` on `on_drop`.
+
+## Integrated title bar and window drag
+
+On desktop hosts (`run`, `run_app_jobs`, `run_windows`), opt in with `AppConfig.default_with(...).with_integrated_titlebar(46.0f32)` (or `Window.with_integrated_titlebar(46.0f32)`):
+
+- Leave room for native window controls using `screen.caption.left` (macOS traffic lights), `screen.caption.right` (Windows caption buttons) and `screen.caption.top` (bar band height). All three drop to `0` in full screen.
+- Mark the bar container with `Style.window_drag(true)`. Interactive controls and children marked `.window_drag(false)` keep their clicks; drags on the bar background move the window and double-clicks zoom it automatically on macOS, Windows and Wayland.
 
 ## Out of the window, and the window itself
 

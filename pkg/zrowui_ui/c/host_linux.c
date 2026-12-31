@@ -447,7 +447,7 @@ static bool take_role(zlx_win *w, bool maximized, bool fullscreen) {
     if (zlx.decorations) {
         w->decoration = NEW(zlx.decorations, zxdg_decoration_manager_v1_get_toplevel_decoration, zxdg_toplevel_decoration_v1, NULL, w->toplevel);
         zlx_listen_for(w->decoration, on_decoration, w);
-        REQ(w->decoration, zxdg_toplevel_decoration_v1_set_mode, 2u);
+        REQ(w->decoration, zxdg_toplevel_decoration_v1_set_mode, w->titlebar ? 1u : 2u);
     }
     // A commit without a picture asks for a size, and only after the answer a picture may come.
     REQ(w->surface, wl_surface_commit);
@@ -489,6 +489,7 @@ zlx_win *zlx_open(const zlx_calls *calls, uint32_t hosted, const zlx_wish *wish)
     w->scale = w->viewport ? output_scale(0) : ceilf(output_scale(0));
     w->max_w = wish->max_w;
     w->max_h = wish->max_h;
+    w->titlebar = wish->titlebar;
     w->title = strdup(wish->title);
     if (take_role(w, wish->maximized, wish->fullscreen)) return w;
     complain("the Wayland compositor does not answer");
@@ -740,11 +741,12 @@ static void linux_cpu_boot_retire(void) {
 static void linux_cpu_boot_resume(void) { if (boot_win()) g_shm_retired = false; }
 
 static int32_t linux_open(uint32_t win, const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device) {
-    (void)flags; (void)gpu_device;
+    (void)gpu_device;
     if (!zlx_connect()) return ZH_UNAVAILABLE;
     lx_win *at = &g_wins[win];
-    const zlx_wish wish = { .title = title, .w = w, .h = h, .bg = bg_rgb };
+    const zlx_wish wish = { .title = title, .w = w, .h = h, .bg = bg_rgb, .titlebar = (flags & ZH_OPEN_TITLEBAR) != 0u };
     at->queue = zui_macos_host_create();
+    if (at->queue) zui_macos_host_take_drops(at->queue, 3u);
     at->w = at->queue ? zlx_open((const zlx_calls *)(uintptr_t)zui_macos_host_ptr(at->queue), win, &wish) : NULL;
     if (!at->w) {
         if (at->queue) zui_macos_host_destroy(at->queue);
@@ -846,11 +848,13 @@ static uint64_t watch_told(void) {
     return told;
 }
 
+static uint32_t linux_window_drag(uint32_t win) { return g_wins[win].w ? zlx_input_carry(g_wins[win].w) : 0u; }
+
 __attribute__((constructor)) static void linux_register(void) {
     static const zh_watcher watcher = { .start = watch_start, .stop = watch_stop, .told = watch_told };
     static zh_system s = {
         .open = linux_open, .show = linux_show, .close = linux_close, .wait = linux_wait, .poll = linux_poll, .text = linux_text, .frames = linux_frames,
-        .editor = linux_editor, .cursor = linux_cursor, .ground = linux_ground, .title = linux_title, .front = linux_front,
+        .editor = linux_editor, .cursor = linux_cursor, .ground = linux_ground, .title = linux_title, .window_drag = linux_window_drag, .front = linux_front,
         .stand = linux_stand, .displays = linux_displays, .ask = zlx_desktop_ask, .info = zlx_desktop_info, .wake = zlx_wake,
         .display = linux_display,
         .cpu_boot_enabled = linux_cpu_boot_enabled,
@@ -860,7 +864,8 @@ __attribute__((constructor)) static void linux_register(void) {
         .watcher = &watcher,
     };
     s.uses = UINT64_MAX;  // nothing has to be declared
-    s.caps = ZH_CAN_MANY_WINDOWS | 1ull << 2 | 1ull << 6;  // Clipboard, OpenUrl
+    // Clipboard, OpenUrl, PickFile, PickFolder, SaveFile, RevealFile
+    s.caps = ZH_CAN_MANY_WINDOWS | (1ull << 2) | (1ull << 6) | (1ull << 17) | (1ull << 38) | (1ull << 39) | (1ull << 40);
     zh_register(&s);
 }
 #endif

@@ -35,6 +35,13 @@ The answers arrive in `system`. With `codes: true` a QR code comes as `Code`.
 
 Ask at the moment when the reason is clear, not when the app starts.
 
+## Files and folders
+
+On macOS, Windows and Linux, `desk.ask` also opens native file and folder dialogs (`PickFile`, `PickFolder`, `SaveFile`) and highlights files in the file manager (`RevealFile`). `PickFile` and `PickFolder` work on iOS too.
+
+```blood app/guide_examples/device.blood#files-desktop
+```
+
 ## More to ask for
 
 | You want | Ask |
@@ -44,10 +51,13 @@ Ask at the moment when the reason is clear, not when the app starts.
 | A sound recording | `RecordSound` |
 | Speech as text | `Listen` |
 | Where the phone is, once | `Locate` |
+| A folder from the system dialog | `PickFolder` |
+| A save path on desktop | `SaveFile` |
+| Show a file in Finder or Explorer | `RevealFile` |
 
 ## Test the no
 
-`PretendHost` answers like a phone, so you can test what happens when somebody refuses:
+`PretendHost` answers like a phone (`PretendHost.phone()`) or a desktop (`PretendHost.desktop()`), so you can test what happens when somebody refuses or picks a folder:
 
 ```blood app/guide_examples/guide_tests.blood#pretend
 ```

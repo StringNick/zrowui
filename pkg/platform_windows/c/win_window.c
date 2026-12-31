@@ -884,10 +884,10 @@ void zwb_win_attach_pending_dnd(void) {
     }
 }
 
-int32_t zwb_win_open_plain(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t capture, const void *host, uint64_t *out_id, void **out_hwnd) {
+int32_t zwb_win_open_plain(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t capture, uint32_t titlebar_flags, const void *host, uint64_t *out_id, void **out_hwnd) {
     zw_params p = {
         .width = (float)w, .height = (float)h, .min_w = 200.0f, .min_h = 120.0f, .bg_rgb = bg_rgb, .capture = capture,
-        .style = ZWB_STYLE_TITLED | ZWB_STYLE_CLOSABLE | ZWB_STYLE_MINI | ZWB_STYLE_RESIZABLE,
+        .style = ZWB_STYLE_TITLED | ZWB_STYLE_CLOSABLE | ZWB_STYLE_MINI | ZWB_STYLE_RESIZABLE | ((titlebar_flags & 1u) ? ZWB_STYLE_FULLSIZE : 0u),
     };
     uint64_t hwnd = 0;
     int32_t rc = zwb_win_open(p, (const uint8_t *)title, strlen(title), (uint64_t)(uintptr_t)host, 0, out_id, &hwnd);

@@ -71,6 +71,7 @@ typedef struct zh_screen_info {
     uint32_t w_px, h_px;
     float scale;                         // pixels in a point
     float safe[4];                       // top, right, bottom, left, in points
+    float caption[3];                    // left, right, top of integrated title bar controls, in points
     float keyboard;                      // what the on-screen keyboard covers from the bottom, in points
     float text_scale;                    // the text size the person chose, 1 is the usual one
     float corner;                        // radius of the display's corners in points, 0 when not known
@@ -97,8 +98,8 @@ enum { ZH_TRAIT_MULTILINE = 1u, ZH_TRAIT_SECURE = 2u, ZH_TRAIT_LITERAL = 4u /* n
 
 // Flags of `zh_open`. CAPTURE: what is drawn can be read back. ASKS: the app is asked before the window closes, so the small menu bar has Close Window.
 // PANEL: it has no frame, is clear where nothing is drawn, and lies over the other apps without taking their place. A press outside and Escape are its
-// close button. `zh_set_place` moves it at any time.
-enum { ZH_OPEN_CAPTURE = 1u, ZH_OPEN_ASKS = 2u, ZH_OPEN_PANEL = 4u };
+// close button. `zh_set_place` moves it at any time. TITLEBAR: integrated transparent title bar (`flags >> 16 & 0xFF` is height in points; 0 is default).
+enum { ZH_OPEN_CAPTURE = 1u, ZH_OPEN_ASKS = 2u, ZH_OPEN_PANEL = 4u, ZH_OPEN_TITLEBAR = 8u, ZH_OPEN_TITLEBAR_HEIGHT_SHIFT = 16u };
 
 // ---- What Blood calls, all on the thread of the app ----
 
@@ -108,6 +109,8 @@ void zh_show(uint32_t win);
 // Before all other windows, with the keys. Nothing for one that was not shown yet.
 void zh_front(uint32_t win);
 void zh_set_title(uint32_t win, const uint8_t *title, size_t title_len);
+// Hands the current left mouse press to the system to move or zoom the window. 0: nothing moved, 1: dragged, 2: zoomed, 3: click.
+uint32_t zh_window_drag(uint32_t win);
 // Where the content of the window stands, f = [x, y, w, h] in points, from the top left of the first display; the answer is bits of ZH_STAND_*. A system
 // that does not tell says SEEN and a width of 0. When it may have changed, ZH_EV_WAKE or ZH_EV_FRAME comes with the window.
 uint32_t zh_stand(uint32_t win, float *f, size_t fn);
@@ -256,6 +259,7 @@ typedef struct zh_system {
     void (*close)(uint32_t win);
     void (*front)(uint32_t win);
     void (*title)(uint32_t win, const char *title);
+    uint32_t (*window_drag)(uint32_t win);
     uint32_t (*stand)(uint32_t win, float place[4]);
     void (*place)(uint32_t win, const float place[4]);
     uint32_t (*displays)(float *rows, uint32_t cap);  // writes up to `cap` rows, returns how many there are

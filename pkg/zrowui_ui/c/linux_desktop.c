@@ -38,6 +38,7 @@ typedef struct bus_iter { void *a[2]; uint32_t b; int c[8]; void *d[4]; } bus_it
     X(void *, dbus_connection_pop_message, (void *c)) \
     X(void, dbus_message_unref, (void *m)) \
     X(uint32_t, dbus_message_is_signal, (void *m, const char *iface, const char *name)) \
+    X(const char *, dbus_message_get_path, (void *m)) \
     X(uint32_t, dbus_message_iter_init, (void *m, bus_iter *i)) \
     X(uint32_t, dbus_message_iter_next, (bus_iter *i)) \
     X(int, dbus_message_iter_get_arg_type, (bus_iter *i)) \
@@ -203,6 +204,201 @@ static bool open_with(char *program, char *what) {
     return true;
 }
 
+// `rc` of these, as `zos_map_status` of Blood reads them.
+enum { OS_OK = 0, OS_INVALID = 1, OS_NO_MEMORY = 3, OS_UNAVAILABLE = 5, OS_NOT_FOUND = 7, OS_DENIED = 9, OS_FAILED = 10 };
+
+int32_t zui_lx_reveal(const char *path, size_t len);
+
+typedef struct lx_chooser_job {
+    uint64_t id;
+    int kind;  // 0: PickFile, 1: PickFolder, 2: SaveFile
+    bool many;
+    char *start;
+    char *name;
+} lx_chooser_job;
+
+static void bus_opt_bool(bus_iter *dict, const char *key, bool val) {
+    bus_iter ent, var;
+    uint32_t b = val ? 1u : 0u;
+    bus.dbus_message_iter_open_container(dict, 'e', NULL, &ent);
+    bus.dbus_message_iter_append_basic(&ent, 's', &key);
+    bus.dbus_message_iter_open_container(&ent, 'v', "b", &var);
+    bus.dbus_message_iter_append_basic(&var, 'b', &b);
+    bus.dbus_message_iter_close_container(&ent, &var);
+    bus.dbus_message_iter_close_container(dict, &ent);
+}
+
+static void bus_opt_str(bus_iter *dict, const char *key, const char *val) {
+    bus_iter ent, var;
+    bus.dbus_message_iter_open_container(dict, 'e', NULL, &ent);
+    bus.dbus_message_iter_append_basic(&ent, 's', &key);
+    bus.dbus_message_iter_open_container(&ent, 'v', "s", &var);
+    bus.dbus_message_iter_append_basic(&var, 's', &val);
+    bus.dbus_message_iter_close_container(&ent, &var);
+    bus.dbus_message_iter_close_container(dict, &ent);
+}
+
+static void bus_opt_bytes(bus_iter *dict, const char *key, const char *val) {
+    bus_iter ent, var, arr;
+    bus.dbus_message_iter_open_container(dict, 'e', NULL, &ent);
+    bus.dbus_message_iter_append_basic(&ent, 's', &key);
+    bus.dbus_message_iter_open_container(&ent, 'v', "ay", &var);
+    bus.dbus_message_iter_open_container(&var, 'a', "y", &arr);
+    for (size_t i = 0; ; i++) {
+        uint8_t byte = (uint8_t)val[i];
+        bus.dbus_message_iter_append_basic(&arr, 'y', &byte);
+        if (!byte) break;
+    }
+    bus.dbus_message_iter_close_container(&var, &arr);
+    bus.dbus_message_iter_close_container(&ent, &var);
+    bus.dbus_message_iter_close_container(dict, &ent);
+}
+
+static char *decode_file_uri(const char *uri) {
+    if (strncmp(uri, "file://", 7) != 0) return NULL;
+    const char *s = uri + 7;
+    if (*s != '/') { while (*s && *s != '/') s++; }
+    if (*s != '/') return NULL;
+    char *out = (char *)malloc(strlen(s) + 1u), *o = out;
+    if (!out) return NULL;
+    while (*s) {
+        if (*s == '%' && s[1] && s[2]) {
+            char hex[3] = { s[1], s[2], 0 };
+            *o++ = (char)strtol(hex, NULL, 16);
+            s += 3;
+        } else *o++ = *s++;
+    }
+    *o = 0;
+    return out;
+}
+
+static void *run_file_chooser(void *arg) {
+    lx_chooser_job *job = (lx_chooser_job *)arg;
+    void *c = bus_connect();
+    if (!c) {
+        zh_push_answer(job->id, ZH_ANSWER_UNAVAILABLE, NULL, 0);
+        zlx_wake();
+        free(job->start); free(job->name); free(job);
+        return NULL;
+    }
+    bus.dbus_bus_add_match(c, "type='signal',interface='org.freedesktop.portal.Request',member='Response'", NULL);
+    bus.dbus_connection_flush(c);
+    const char *method = job->kind == 2 ? "SaveFile" : "OpenFile";
+    const char *title = job->kind == 1 ? "Choose Folder" : job->kind == 2 ? "Save File" : "Choose File";
+    const char *parent = "";
+    void *m = bus.dbus_message_new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.FileChooser", method);
+    if (!m) {
+        bus_leave(c);
+        zh_push_answer(job->id, ZH_ANSWER_FAILED, NULL, 0);
+        zlx_wake();
+        free(job->start); free(job->name); free(job);
+        return NULL;
+    }
+    bus_iter at, opts;
+    bus.dbus_message_iter_init_append(m, &at);
+    bus.dbus_message_iter_append_basic(&at, 's', &parent);
+    bus.dbus_message_iter_append_basic(&at, 's', &title);
+    bus.dbus_message_iter_open_container(&at, 'a', "{sv}", &opts);
+    bus_opt_bool(&opts, "modal", true);
+    if (job->kind == 0) bus_opt_bool(&opts, "multiple", job->many);
+    if (job->kind == 1) bus_opt_bool(&opts, "directory", true);
+    if (job->kind == 2 && job->name && *job->name) bus_opt_str(&opts, "current_name", job->name);
+    if (job->start && *job->start) bus_opt_bytes(&opts, "current_folder", job->start);
+    bus.dbus_message_iter_close_container(&at, &opts);
+    void *reply = bus.dbus_connection_send_with_reply_and_block(c, m, 5000, NULL);
+    bus.dbus_message_unref(m);
+    char *handle_path = NULL;
+    if (reply) {
+        bus_iter ri;
+        if (bus.dbus_message_iter_init(reply, &ri) && bus.dbus_message_iter_get_arg_type(&ri) == 'o') {
+            const char *p = NULL;
+            bus.dbus_message_iter_get_basic(&ri, &p);
+            if (p) handle_path = strdup(p);
+        }
+        bus.dbus_message_unref(reply);
+    }
+    if (!handle_path) {
+        bus_leave(c);
+        zh_push_answer(job->id, ZH_ANSWER_UNAVAILABLE, NULL, 0);
+        zlx_wake();
+        free(job->start); free(job->name); free(job);
+        return NULL;
+    }
+    bool answered = false;
+    while (!answered && bus.dbus_connection_read_write(c, 5000)) {
+        void *sig;
+        while ((sig = bus.dbus_connection_pop_message(c))) {
+            const char *sp = bus.dbus_message_get_path(sig);
+            if (bus.dbus_message_is_signal(sig, "org.freedesktop.portal.Request", "Response") && sp && !strcmp(sp, handle_path)) {
+                bus_iter si;
+                uint32_t resp = 2u;
+                char **paths = NULL;
+                size_t got = 0, cap = 0;
+                if (bus.dbus_message_iter_init(sig, &si) && bus.dbus_message_iter_get_arg_type(&si) == 'u') {
+                    bus.dbus_message_iter_get_basic(&si, &resp);
+                    if (resp == 0u && bus.dbus_message_iter_next(&si) && bus.dbus_message_iter_get_arg_type(&si) == 'a') {
+                        bus_iter dict;
+                        bus.dbus_message_iter_recurse(&si, &dict);
+                        while (bus.dbus_message_iter_get_arg_type(&dict) == 'e') {
+                            bus_iter ent;
+                            bus.dbus_message_iter_recurse(&dict, &ent);
+                            const char *k = NULL;
+                            if (bus.dbus_message_iter_get_arg_type(&ent) == 's') bus.dbus_message_iter_get_basic(&ent, &k);
+                            if (k && !strcmp(k, "uris") && bus.dbus_message_iter_next(&ent) && bus.dbus_message_iter_get_arg_type(&ent) == 'v') {
+                                bus_iter var, arr;
+                                bus.dbus_message_iter_recurse(&ent, &var);
+                                if (bus.dbus_message_iter_get_arg_type(&var) == 'a') {
+                                    bus.dbus_message_iter_recurse(&var, &arr);
+                                    while (bus.dbus_message_iter_get_arg_type(&arr) == 's') {
+                                        const char *u = NULL;
+                                        bus.dbus_message_iter_get_basic(&arr, &u);
+                                        char *dp = u ? decode_file_uri(u) : NULL;
+                                        if (dp) {
+                                            if (got == cap) { cap = cap ? cap * 2u : 4u; char **np = (char **)realloc(paths, cap * sizeof(char *)); if (!np) { free(dp); break; } paths = np; }
+                                            paths[got++] = dp;
+                                        }
+                                        bus.dbus_message_iter_next(&arr);
+                                    }
+                                }
+                            }
+                            bus.dbus_message_iter_next(&dict);
+                        }
+                    }
+                }
+                if (resp == 0u) host_answer_files(job->id, (const char *const *)paths, got, job->kind == 1);
+                else zh_push_answer(job->id, ZH_ANSWER_CANCELLED, NULL, 0);
+                for (size_t i = 0; i < got; i++) free(paths[i]);
+                free(paths);
+                answered = true;
+            }
+            bus.dbus_message_unref(sig);
+        }
+    }
+    if (!answered) zh_push_answer(job->id, ZH_ANSWER_CANCELLED, NULL, 0);
+    zlx_wake();
+    free(handle_path);
+    bus_leave(c);
+    free(job->start); free(job->name); free(job);
+    return NULL;
+}
+
+static int32_t spawn_chooser(uint64_t id, int kind, bool many, const char *start, const char *name) {
+    lx_chooser_job *job = (lx_chooser_job *)calloc(1, sizeof *job);
+    if (!job) return ZH_UNAVAILABLE;
+    job->id = id;
+    job->kind = kind;
+    job->many = many;
+    if (start && *start) job->start = strdup(start);
+    if (name && *name) job->name = strdup(name);
+    pthread_t t;
+    if (pthread_create(&t, NULL, run_file_chooser, job)) {
+        free(job->start); free(job->name); free(job);
+        return ZH_UNAVAILABLE;
+    }
+    pthread_detach(t);
+    return ZH_OK;
+}
+
 int32_t zlx_desktop_ask(uint64_t id, const char *json, size_t len) {
     host_ask ask = host_ask_read(json, len);
     int32_t rc = ZH_UNAVAILABLE;
@@ -213,13 +409,22 @@ int32_t zlx_desktop_ask(uint64_t id, const char *json, size_t len) {
         bool ok = open_with("xdg-open", ask.text);
         zh_push_answer(id, ok ? ZH_ANSWER_OK : ZH_ANSWER_FAILED, ok ? NULL : why, ok ? 0 : sizeof why - 1u);
         rc = ZH_OK;
+    } else if (ask.op && !strcmp(ask.op, "PickFile")) {
+        rc = spawn_chooser(id, 0, ask.many, NULL, NULL);
+    } else if (ask.op && !strcmp(ask.op, "PickFolder")) {
+        rc = spawn_chooser(id, 1, false, ask.start, NULL);
+    } else if (ask.op && !strcmp(ask.op, "SaveFile")) {
+        rc = spawn_chooser(id, 2, false, ask.start, ask.name);
+    } else if (ask.op && ask.path && !strcmp(ask.op, "RevealFile")) {
+        int32_t s = zui_lx_reveal(ask.path, ask.path_len);
+        if (s == OS_OK) zh_push_answer(id, ZH_ANSWER_OK, NULL, 0);
+        else if (s == OS_NOT_FOUND) host_answer_missing(id);
+        else zh_push_answer(id, ZH_ANSWER_FAILED, NULL, 0);
+        rc = ZH_OK;
     }
     host_ask_free(&ask);
     return rc;
 }
-
-// `rc` of these, as `zos_map_status` of Blood reads them.
-enum { OS_OK = 0, OS_INVALID = 1, OS_NO_MEMORY = 3, OS_UNAVAILABLE = 5, OS_NOT_FOUND = 7, OS_DENIED = 9, OS_FAILED = 10 };
 
 // Opens a file or an address, with the program `with` or the one the desktop has for it.
 int32_t zui_lx_open(const char *what, size_t len, const char *with, size_t with_len) {

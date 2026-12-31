@@ -490,10 +490,19 @@ int32_t zmb_win_open(const void *params_raw, const uint8_t *title, size_t title_
 }
 
 // The usual window of an app: titled, closable, resizable, in the middle of the screen. Or a panel without a frame, which `zmb_win_set_place` places.
-int32_t zmb_win_open_plain(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t capture, uint32_t panel, void *host, void *mtl_device,
+int32_t zmb_win_open_plain(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t capture, uint32_t panel, uint32_t titlebar_flags, void *host, void *mtl_device,
                            uint64_t *out_id, void **out_layer) {
-    const uint32_t style = panel ? ZW_STYLE_PANEL | ZW_STYLE_FOCUSABLE | ZW_STYLE_SHADOW | ZW_STYLE_TRANSPARENT : 15u;
+    const uint32_t style = panel ? ZW_STYLE_PANEL | ZW_STYLE_FOCUSABLE | ZW_STYLE_SHADOW | ZW_STYLE_TRANSPARENT
+                                 : (titlebar_flags & 1u ? (15u | 16u) : 15u);
     zw_params p = { .width = (float)w, .height = (float)h, .style = style, .bg_rgb = bg_rgb, .capture = capture, .title = title };
+    if (!panel && (titlebar_flags & 1u)) {
+        const uint32_t bar_h = (titlebar_flags >> 16) & 0xFFu;
+        if (bar_h > 0u) {
+            p.has_traffic = 1u;
+            p.traffic_x = 18.0f;
+            p.traffic_y = bar_h > 14u ? ((float)bar_h - 14.0f) * 0.5f : 0.0f;
+        }
+    }
     zw_id id = 0;
     int rc = zw_open(&p, (const zw_host *)host, mtl_device, &id, out_layer);
     *out_id = (uint64_t)id;

@@ -37,7 +37,14 @@ The source says what it carries, and the target says what it takes. The word `"c
 ```blood app/guide_examples/input.blood#drag
 ```
 
-The data of the source arrives in `ev.value`. A press that moves less than four points stays a click. Files dragged in from the Finder arrive at the same kind of target.
+The data of the source arrives in `ev.value`. A press that moves less than four points stays a click. Files dragged in from Finder, Explorer or Wayland arrive at `.drop_target(zrowui_ui.OS_FILES)` with newline-separated paths in `ev.drag_data`.
+
+## Integrated title bar
+
+Set `.with_integrated_titlebar(46.0f32)` on `AppConfig` or `Window` so your view draws behind transparent window controls. Pad by `screen.caption.left` and `screen.caption.right`, and put `.window_drag(true)` on the bar so empty space moves the window.
+
+```blood app/guide_examples/input.blood#titlebar
+```
 
 To get the event next to the message, start the app with `run_events`. The `true` at the end of `update` means that the event was taken and goes no further.
 

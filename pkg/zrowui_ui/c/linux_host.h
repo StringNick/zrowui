@@ -95,7 +95,7 @@ typedef struct zlx_win {
     uint32_t min_w, min_h, max_w, max_h;  // the least size is never 0; 0 is no largest one
     char *title;
     float scale, said_scale;    // said by the compositor, 0 when it said nothing
-    bool configured, mapped, own_frame, maximized, fullscreen, tiled, active, suspended;
+    bool configured, mapped, own_frame, titlebar, maximized, fullscreen, tiled, active, suspended;
     uint32_t want_w, want_h, float_w, float_h;
     bool new_max, new_full, new_tiled, new_active, new_suspended;
     uint32_t outputs;           // the displays it is on, a bit each
@@ -131,7 +131,7 @@ int zlx_memory(size_t size, void **map);              // a file in memory that a
 // ---- host_linux.c: the connection, its windows, and one turn of the loop ----
 bool zlx_connect(void);                               // counted; says on stderr why not
 void zlx_disconnect(void);
-typedef struct zlx_wish { const char *title; uint32_t w, h, min_w, min_h, max_w, max_h, bg; bool maximized, fullscreen; } zlx_wish;
+typedef struct zlx_wish { const char *title; uint32_t w, h, min_w, min_h, max_w, max_h, bg; bool maximized, fullscreen, titlebar; } zlx_wish;
 zlx_win *zlx_open(const zlx_calls *calls, uint32_t hosted, const zlx_wish *wish);  // waits until the compositor has said a size; NULL says why on stderr
 void zlx_destroy(zlx_win *w);
 zlx_win *zlx_win_of(void *surface);                   // also for a surface of its frame

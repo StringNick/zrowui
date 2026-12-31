@@ -11,7 +11,7 @@ enum { TOP, LEFT, RIGHT, BOTTOM };
 enum { RADIUS = 10, BUTTON_STEP = 32, BUTTON_EDGE = 22, BUTTON_R = 11 };
 enum { EDGE_TOP = 1, EDGE_BOTTOM = 2, EDGE_LEFT = 4, EDGE_RIGHT = 8 };
 
-static bool has_bar(const zlx_win *o) { return o->own_frame && zlx.subcompositor && !o->fullscreen; }
+static bool has_bar(const zlx_win *o) { return o->own_frame && !o->titlebar && zlx.subcompositor && !o->fullscreen; }
 static bool has_edges(const zlx_win *o) { return has_bar(o) && !o->maximized && !o->tiled; }
 uint32_t zlx_frame_bar(const zlx_win *o) { return has_bar(o) ? ZLX_BAR : 0u; }
 

@@ -744,6 +744,9 @@ int zw_open(const zw_params *params, const zw_host *host, void *mtl_device, zw_i
         if (!w->panel) {
             w->window.titlebarAppearsTransparent = (params->style & 16) != 0;
             w->window.titleVisibility = (params->style & 16) ? NSWindowTitleHidden : NSWindowTitleVisible;
+            if (@available(macOS 11.0, *)) {
+                w->window.titlebarSeparatorStyle = (params->style & 16) ? NSTitlebarSeparatorStyleNone : NSTitlebarSeparatorStyleAutomatic;
+            }
         }
         w->helper = [ZrHelper new];
         w->helper->_win = w;

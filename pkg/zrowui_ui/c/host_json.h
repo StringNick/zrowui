@@ -1,7 +1,8 @@
-// The JSON between an app and a host that is written in C alone: a `HostAsk` (pkg/host/system.blood) with at most one text, and the answer `Text`.
+// The JSON between an app and a host written in C alone: a `HostAsk` (pkg/host/system.blood) and its `Text` / `Files` / `Missing` answers.
 #ifndef ZROWUI_HOST_JSON_H
 #define ZROWUI_HOST_JSON_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -18,10 +19,16 @@ static inline uint32_t json_hex4(const char *s) {
     return v & 0xFFFFu;
 }
 
+static inline void json_skip_ws(const char **at, const char *end) {
+    const char *s = *at;
+    while (s < end && (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r')) s++;
+    *at = s;
+}
+
 // The string that starts after the quote at `*at`; `*at` is after its end then. NULL when it does not end.
 static inline char *json_string(const char **at, const char *end, size_t *len) {
     const char *s = *at;
-    char *out = malloc((size_t)(end - s) + 1u), *o = out;
+    char *out = (char *)malloc((size_t)(end - s) + 1u), *o = out;
     if (!out) return NULL;
     while (s < end && *s != '"') {
         if (*s != '\\') { *o++ = *s++; continue; }
@@ -44,41 +51,197 @@ static inline char *json_string(const char **at, const char *end, size_t *len) {
     return out;
 }
 
-typedef struct host_ask { char *op, *text; size_t text_len; } host_ask;
+static inline void json_skip_value(const char **at, const char *end) {
+    json_skip_ws(at, end);
+    const char *s = *at;
+    if (s >= end) return;
+    if (*s == '"') {
+        s++;
+        size_t n = 0;
+        char *tmp = json_string(&s, end, &n);
+        free(tmp);
+        *at = s;
+        return;
+    }
+    if (*s == '[' || *s == '{') {
+        int depth = 0;
+        bool in_str = false;
+        while (s < end) {
+            char c = *s++;
+            if (in_str) {
+                if (c == '\\' && s < end) s++;
+                else if (c == '"') in_str = false;
+            } else if (c == '"') in_str = true;
+            else if (c == '[' || c == '{') depth++;
+            else if (c == ']' || c == '}') { if (--depth <= 0) break; }
+        }
+        *at = s;
+        return;
+    }
+    while (s < end && *s != ',' && *s != '}' && *s != ']' && *s != ' ' && *s != '\t' && *s != '\n' && *s != '\r') s++;
+    *at = s;
+}
 
-// "Paste", or {"Copy":{"text":"..."}} with one field. `op` is NULL when it is neither.
+enum { HOST_ASK_MAX_TYPES = 32 };
+
+typedef struct host_ask {
+    char *op;
+    char *text; size_t text_len;
+    char *start; size_t start_len;
+    char *name; size_t name_len;
+    char *path; size_t path_len;
+    bool many, can_create;
+    char *types[HOST_ASK_MAX_TYPES];
+    size_t types_count;
+} host_ask;
+
+static inline void host_ask_free(host_ask *a) {
+    free(a->op);
+    free(a->text);
+    free(a->start);
+    free(a->name);
+    free(a->path);
+    for (size_t i = 0; i < a->types_count; i++) free(a->types[i]);
+    *a = (host_ask){ 0 };
+}
+
+// Reads "Paste", {"Copy":{"text":"..."}}, {"PickFolder":{"start":"...","can_create":true}}, {"PickFile":{"types":[...],"many":true}},
+// {"SaveFile":{"name":"...","start":"...","types":[...]}}, {"RevealFile":{"path":"..."}}. `op` is NULL on malformed JSON.
 static inline host_ask host_ask_read(const char *json, size_t len) {
     host_ask a = { 0 };
     const char *at = json, *end = json + len;
     size_t n = 0;
-    while (at < end && *at != '"') at++;
-    if (at++ >= end) return a;
-    a.op = json_string(&at, end, &n);
-    while (a.op && at < end && *at != '"') at++;
-    if (!a.op || at >= end) return a;
+    json_skip_ws(&at, end);
+    if (at >= end) return a;
+    if (*at == '"') {
+        at++;
+        a.op = json_string(&at, end, &n);
+        return a;
+    }
+    if (*at != '{') return a;
     at++;
-    char *key = json_string(&at, end, &n);
-    while (key && at < end && *at != '"') at++;
-    if (key && at++ < end) a.text = json_string(&at, end, &a.text_len);
-    free(key);
+    json_skip_ws(&at, end);
+    if (at >= end || *at != '"') return a;
+    at++;
+    a.op = json_string(&at, end, &n);
+    if (!a.op) return a;
+    json_skip_ws(&at, end);
+    if (at >= end || *at != ':') return a;
+    at++;
+    json_skip_ws(&at, end);
+    if (at >= end || *at != '{') return a;
+    at++;
+    while (at < end) {
+        json_skip_ws(&at, end);
+        if (at >= end || *at == '}') break;
+        if (*at == ',') { at++; continue; }
+        if (*at != '"') break;
+        at++;
+        size_t klen = 0;
+        char *key = json_string(&at, end, &klen);
+        if (!key) break;
+        json_skip_ws(&at, end);
+        if (at >= end || *at != ':') { free(key); break; }
+        at++;
+        json_skip_ws(&at, end);
+        if (at < end && *at == '"') {
+            at++;
+            size_t vlen = 0;
+            char *val = json_string(&at, end, &vlen);
+            if (val) {
+                if (!strcmp(key, "text") || !strcmp(key, "url")) { free(a.text); a.text = val; a.text_len = vlen; }
+                else if (!strcmp(key, "start")) { free(a.start); a.start = val; a.start_len = vlen; }
+                else if (!strcmp(key, "name")) { free(a.name); a.name = val; a.name_len = vlen; }
+                else if (!strcmp(key, "path")) { free(a.path); a.path = val; a.path_len = vlen; }
+                else free(val);
+            }
+        } else if (at < end && (*at == 't' || *at == 'f')) {
+            bool b = *at == 't';
+            json_skip_value(&at, end);
+            if (!strcmp(key, "many")) a.many = b;
+            else if (!strcmp(key, "can_create")) a.can_create = b;
+        } else if (at < end && *at == '[' && !strcmp(key, "types")) {
+            at++;
+            while (at < end) {
+                json_skip_ws(&at, end);
+                if (at >= end || *at == ']') { if (at < end) at++; break; }
+                if (*at == ',') { at++; continue; }
+                if (*at == '"') {
+                    at++;
+                    size_t tlen = 0;
+                    char *tv = json_string(&at, end, &tlen);
+                    if (tv) {
+                        if (a.types_count < HOST_ASK_MAX_TYPES) a.types[a.types_count++] = tv;
+                        else free(tv);
+                    }
+                } else json_skip_value(&at, end);
+            }
+        } else {
+            json_skip_value(&at, end);
+        }
+        free(key);
+    }
     return a;
 }
 
-static inline void host_ask_free(host_ask *a) { free(a->op); free(a->text); *a = (host_ask){ 0 }; }
-
-// Answers a `Paste` with this text.
-static inline void host_answer_text(uint64_t id, const char *text, size_t len) {
-    static const char head[] = "{\"Text\":{\"text\":\"", tail[] = "\"}}";
-    char *json = malloc(sizeof head + sizeof tail + len * 6u), *at = json;
-    if (!json) { zh_push_answer(id, ZH_ANSWER_FAILED, NULL, 0); return; }
-    memcpy(at, head, sizeof head - 1u);
-    at += sizeof head - 1u;
+static inline char *json_escape_append(char *at, const char *text, size_t len) {
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)text[i];
         if (c == '"' || c == '\\') { *at++ = '\\'; *at++ = (char)c; }
         else if (c < 0x20u) { static const char hex[] = "0123456789abcdef"; memcpy(at, "\\u00", 4); at[4] = hex[c >> 4]; at[5] = hex[c & 15u]; at += 6; }
         else *at++ = (char)c;
     }
+    return at;
+}
+
+// Answers a `Paste` with this text.
+static inline void host_answer_text(uint64_t id, const char *text, size_t len) {
+    static const char head[] = "{\"Text\":{\"text\":\"", tail[] = "\"}}";
+    char *json = (char *)malloc(sizeof head + sizeof tail + len * 6u), *at = json;
+    if (!json) { zh_push_answer(id, ZH_ANSWER_FAILED, NULL, 0); return; }
+    memcpy(at, head, sizeof head - 1u);
+    at = json_escape_append(at + sizeof head - 1u, text, len);
+    memcpy(at, tail, sizeof tail - 1u);
+    zh_push_answer(id, ZH_ANSWER_OK, json, (size_t)(at - json) + sizeof tail - 1u);
+    free(json);
+}
+
+static inline void host_answer_missing(uint64_t id) {
+    static const char msg[] = "\"Missing\"";
+    zh_push_answer(id, ZH_ANSWER_OK, msg, sizeof msg - 1u);
+}
+
+static inline const char *host_path_base(const char *path) {
+    const char *s1 = strrchr(path, '/'), *s2 = strrchr(path, '\\');
+    const char *s = s1 && s2 ? (s1 > s2 ? s1 : s2) : (s1 ? s1 : s2);
+    return s && s[1] ? s + 1 : path;
+}
+
+static inline void host_answer_files(uint64_t id, const char *const *paths, size_t count, bool is_dir) {
+    if (!count) { zh_push_answer(id, ZH_ANSWER_CANCELLED, NULL, 0); return; }
+    const char *mime = is_dir ? "inode/directory" : "application/octet-stream";
+    size_t mime_len = strlen(mime);
+    size_t cap = 64u;
+    for (size_t i = 0; i < count; i++) {
+        size_t plen = strlen(paths[i]);
+        cap += plen * 12u + mime_len + 64u;
+    }
+    char *json = (char *)malloc(cap), *at = json;
+    if (!json) { zh_push_answer(id, ZH_ANSWER_FAILED, NULL, 0); return; }
+    static const char head[] = "{\"Files\":{\"files\":[";
+    memcpy(at, head, sizeof head - 1u);
+    at += sizeof head - 1u;
+    for (size_t i = 0; i < count; i++) {
+        if (i > 0) *at++ = ',';
+        const char *p = paths[i];
+        const char *base = host_path_base(p);
+        static const char k1[] = "{\"path\":\"", k2[] = "\",\"name\":\"", k3[] = "\",\"mime\":\"", k4[] = "\"}";
+        memcpy(at, k1, sizeof k1 - 1u); at = json_escape_append(at + sizeof k1 - 1u, p, strlen(p));
+        memcpy(at, k2, sizeof k2 - 1u); at = json_escape_append(at + sizeof k2 - 1u, base, strlen(base));
+        memcpy(at, k3, sizeof k3 - 1u); at = json_escape_append(at + sizeof k3 - 1u, mime, mime_len);
+        memcpy(at, k4, sizeof k4 - 1u); at += sizeof k4 - 1u;
+    }
+    static const char tail[] = "]}}";
     memcpy(at, tail, sizeof tail - 1u);
     zh_push_answer(id, ZH_ANSWER_OK, json, (size_t)(at - json) + sizeof tail - 1u);
     free(json);

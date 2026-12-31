@@ -117,5 +117,8 @@ enum {
 #define ZH_CAN_CALENDAR (1ull << 35)
 #define ZH_CAN_BLUETOOTH (1ull << 36)
 #define ZH_CAN_NFC (1ull << 37)
+#define ZH_CAN_PICK_FOLDER (1ull << 38)
+#define ZH_CAN_SAVE_FILE (1ull << 39)
+#define ZH_CAN_REVEAL_FILE (1ull << 40)
 
 #endif

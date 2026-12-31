@@ -13,7 +13,10 @@ UIViewController *zh_ios_front(void);
 #endif
 
 uint64_t zh_apple_pick_caps(void) {
-    uint64_t caps = ZH_CAN_SHARE | ZH_CAN_PICK_PHOTO | ZH_CAN_PICK_FILE;
+    uint64_t caps = ZH_CAN_SHARE | ZH_CAN_PICK_PHOTO | ZH_CAN_PICK_FILE | ZH_CAN_PICK_FOLDER;
+#if !TARGET_OS_IOS
+    caps |= ZH_CAN_SAVE_FILE | ZH_CAN_REVEAL_FILE;
+#endif
 #if TARGET_OS_IOS && ZH_USE_CAMERA
     // The simulator has none.
     if ([AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo]) caps |= ZH_CAN_SCAN_CODE;
@@ -44,7 +47,12 @@ static void answer_files(NSArray<NSDictionary *> *files, zh_answer done) {
 static NSArray<UTType *> *types_of(NSArray<NSString *> *mimes) {
     NSMutableArray *out = [NSMutableArray array];
     for (NSString *m in mimes) {
-        UTType *t = [m isEqualToString:@"image/*"] ? UTTypeImage : [m isEqualToString:@"text/*"] ? UTTypeText : [m isEqualToString:@"video/*"] ? UTTypeMovie : [UTType typeWithMIMEType:m];
+        UTType *t = nil;
+        if ([m hasPrefix:@"."] && m.length > 1) t = [UTType typeWithFilenameExtension:[m substringFromIndex:1]];
+        else if ([m isEqualToString:@"image/*"]) t = UTTypeImage;
+        else if ([m isEqualToString:@"text/*"]) t = UTTypeText;
+        else if ([m isEqualToString:@"video/*"]) t = UTTypeMovie;
+        else t = [UTType typeWithMIMEType:m];
         if (t) [out addObject:t];
     }
     return out;
@@ -66,9 +74,11 @@ static NSURL *keep_copy(NSURL *url) {
 
 @interface ZhPicker : NSObject <PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
 @property (nonatomic, copy) zh_answer done;
+@property (nonatomic) BOOL folder;
 @end
 
 static ZhPicker *g_picker;  // a picker does not hold its delegate
+static NSMutableArray<NSURL *> *g_scoped_dirs;
 
 @implementation ZhPicker
 - (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
@@ -93,7 +103,15 @@ static ZhPicker *g_picker;  // a picker does not hold its delegate
 - (void)documentPicker:(UIDocumentPickerViewController *)c didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     (void)c;
     NSMutableArray *files = [NSMutableArray array];
-    for (NSURL *u in urls) { NSURL *mine = keep_copy(u); if (mine) [files addObject:zh_apple_file(mine)]; }
+    if (self.folder) {
+        if (!g_scoped_dirs) g_scoped_dirs = [NSMutableArray array];
+        for (NSURL *u in urls) {
+            if ([u startAccessingSecurityScopedResource]) [g_scoped_dirs addObject:u];
+            if (u.path.length) [files addObject:@{ @"path" : u.path, @"name" : u.lastPathComponent ?: @"", @"mime" : @"inode/directory" }];
+        }
+    } else {
+        for (NSURL *u in urls) { NSURL *mine = keep_copy(u); if (mine) [files addObject:zh_apple_file(mine)]; }
+    }
     answer_files(files, self.done);
     g_picker = nil;
 }
@@ -120,6 +138,18 @@ static void pick_file(NSArray<UTType *> *types, bool many, zh_answer done) {
     p.allowsMultipleSelection = many;
     g_picker = [ZhPicker new];
     g_picker.done = done;
+    p.delegate = g_picker;
+    [zh_ios_front() presentViewController:p animated:YES completion:nil];
+}
+
+static void pick_folder(NSString *start, zh_answer done) {
+    if (g_picker) { done(ZH_ANSWER_FAILED, @"busy"); return; }
+    UIDocumentPickerViewController *p = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[ UTTypeFolder ]];
+    p.allowsMultipleSelection = NO;
+    if (start.length) p.directoryURL = [NSURL fileURLWithPath:start isDirectory:YES];
+    g_picker = [ZhPicker new];
+    g_picker.done = done;
+    g_picker.folder = YES;
     p.delegate = g_picker;
     [zh_ios_front() presentViewController:p animated:YES completion:nil];
 }
@@ -256,15 +286,71 @@ static void scan(NSString *title, zh_answer done) {
 }
 #endif
 #else
+static NSWindow *sheet_parent(void) {
+    NSWindow *w = NSApp.keyWindow ?: NSApp.mainWindow;
+    return w && w.visible && !w.attachedSheet ? w : nil;
+}
+
+static void set_start_dir(NSSavePanel *p, NSString *start) {
+    BOOL isDir = NO;
+    if (start.length && [NSFileManager.defaultManager fileExistsAtPath:start isDirectory:&isDir] && isDir) {
+        p.directoryURL = [NSURL fileURLWithPath:start isDirectory:YES];
+    }
+}
+
+static void run_panel(NSSavePanel *p, void (^on_done)(NSModalResponse)) {
+    NSWindow *parent = sheet_parent();
+    if (parent) [p beginSheetModalForWindow:parent completionHandler:on_done];
+    else [p beginWithCompletionHandler:on_done];
+}
+
 static void pick(NSArray<UTType *> *types, bool many, zh_answer done) {
     NSOpenPanel *p = [NSOpenPanel openPanel];
     p.allowsMultipleSelection = many;
     if (types.count) p.allowedContentTypes = types;
-    [p beginWithCompletionHandler:^(NSModalResponse r) {
+    run_panel(p, ^(NSModalResponse r) {
         NSMutableArray *files = [NSMutableArray array];
         if (r == NSModalResponseOK) for (NSURL *u in p.URLs) [files addObject:zh_apple_file(u)];
         answer_files(files, done);
-    }];
+    });
+}
+
+static void pick_folder(NSString *start, bool can_create, zh_answer done) {
+    NSOpenPanel *p = [NSOpenPanel openPanel];
+    p.canChooseFiles = NO;
+    p.canChooseDirectories = YES;
+    p.canCreateDirectories = can_create;
+    p.allowsMultipleSelection = NO;
+    set_start_dir(p, start);
+    run_panel(p, ^(NSModalResponse r) {
+        NSMutableArray *files = [NSMutableArray array];
+        if (r == NSModalResponseOK && p.URL.path.length) {
+            [files addObject:@{ @"path" : p.URL.path, @"name" : p.URL.lastPathComponent ?: @"", @"mime" : @"inode/directory" }];
+        }
+        answer_files(files, done);
+    });
+}
+
+static void save_file(NSString *name, NSString *start, NSArray<UTType *> *types, zh_answer done) {
+    NSSavePanel *p = [NSSavePanel savePanel];
+    p.canCreateDirectories = YES;
+    if (name.length) p.nameFieldStringValue = name;
+    if (types.count) p.allowedContentTypes = types;
+    set_start_dir(p, start);
+    run_panel(p, ^(NSModalResponse r) {
+        NSMutableArray *files = [NSMutableArray array];
+        if (r == NSModalResponseOK && p.URL.path.length) [files addObject:zh_apple_file(p.URL)];
+        answer_files(files, done);
+    });
+}
+
+static void reveal_file(NSString *path, zh_answer done) {
+    if (!path.length || ![NSFileManager.defaultManager fileExistsAtPath:path]) {
+        done(ZH_ANSWER_OK, @"Missing");
+        return;
+    }
+    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[ [NSURL fileURLWithPath:path] ]];
+    done(ZH_ANSWER_OK, nil);
 }
 
 @interface ZhShare : NSObject <NSSharingServicePickerDelegate>
@@ -317,6 +403,24 @@ bool zh_apple_pick(NSString *op, NSDictionary *a, zh_answer done) {
 #endif
         return true;
     }
+    if ([op isEqualToString:@"PickFolder"]) {
+#if TARGET_OS_IOS
+        pick_folder(a[@"start"], done);
+#else
+        pick_folder(a[@"start"], [a[@"can_create"] boolValue], done);
+#endif
+        return true;
+    }
+#if !TARGET_OS_IOS
+    if ([op isEqualToString:@"SaveFile"]) {
+        save_file(a[@"name"], a[@"start"], types_of(a[@"types"]), done);
+        return true;
+    }
+    if ([op isEqualToString:@"RevealFile"]) {
+        reveal_file(a[@"path"], done);
+        return true;
+    }
+#endif
 #if TARGET_OS_IOS && ZH_USE_CAMERA
     if ([op isEqualToString:@"TakePhoto"]) { take(false, 0, done); return true; }
     if ([op isEqualToString:@"TakeVideo"]) { take(true, [a[@"max_s"] doubleValue], done); return true; }

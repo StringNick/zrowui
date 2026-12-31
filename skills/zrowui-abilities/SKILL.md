@@ -5,7 +5,15 @@ description: What a zrowui app in Blood asks of a phone, and what the person all
 
 # Abilities of a phone
 
-An app asks with a `HostAsk` on the `desk` that `update` and `system` get. The answer comes later, as `SystemEvent.Answer` with the number that `ask` gave. The same code runs on iOS and Android; on macOS and Linux an ability that is not there is answered `Unavailable`.
+An app asks with a `HostAsk` on the `desk` that `update` and `system` get. The answer comes later, as `SystemEvent.Answer` with the number that `ask` gave. The same code runs on iOS, Android, macOS, Windows and Linux; an ability that a platform does not support is answered `Unavailable`.
+
+## Files, folders and reveal
+
+- `PickFile { types, many }` opens the system file chooser on macOS, Windows, Linux (`org.freedesktop.portal.FileChooser`), iOS and Android. `types` accepts MIME types or `.ext` extensions.
+- `PickFolder { start, can_create }` picks a directory on macOS, Windows, Linux and iOS (`Files` with one entry whose `mime` is `"inode/directory"`, or `Cancelled`). On Android it answers `Unavailable`.
+- `SaveFile { name, start, types }` picks a destination path to write to on desktop (`Ability.SaveFile`); on mobile use `Share { files }` to export a file.
+- `RevealFile { path }` highlights a file or folder in Finder, Explorer or the Linux file manager (`Done`, or `Missing`; `Ability.RevealFile`).
+- For recursive directory watching on desktop use Blood's `watch` package (`blood pkg add watch`) on a `Lane` worker rather than `HostAsk`.
 
 ## Say what it is for
 
@@ -109,7 +117,7 @@ let _ = desk.ask(.StopSound { keep: true })                                     
 
 ## Test it without a phone
 
-`PretendHost` answers as a system would:
+`PretendHost` answers as a system would (`PretendHost.phone()` for mobile, `PretendHost.desktop()` for desktop file dialogs and reveal):
 
 ```blood
 let phone = zrowui_host.PretendHost.phone()

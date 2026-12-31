@@ -59,7 +59,7 @@ View<Msg> (flat arena) -> Reconciler<Msg> (keyed diff) -> EngineContext -> Metal
 
 ## `AppSession<Msg>` & Native macOS Host
 
-- `AppConfig.default_with(title, width, height) -> AppConfig`
+- `AppConfig.default_with(title, width, height) -> AppConfig` (chain `.with_integrated_titlebar(height)` on desktop so the view extends under transparent window controls; read `screen.caption` for button insets and set `Style.window_drag(true)` on drag regions)
 - `AppSession.new<Msg>(config)` / `AppSession.new_with_text<Msg>(config, move tc)` (always `defer sess.close()`)
 - `sess.mount(move view)` — reconciles `View<Msg>` into `EngineContext`
 - `sess.layout_only()` — runs layout without GPU draw
@@ -67,7 +67,7 @@ View<Msg> (flat arena) -> Reconciler<Msg> (keyed diff) -> EngineContext -> Metal
 - `sess.click_test_id(id)`, `sess.hover_test_id(id)`, `sess.click_at(x, y)`, `sess.hover_at(x, y)`, `sess.press_down_at(x, y)`, `sess.release_at(x, y)`, `sess.type_text(input_id, text)` — all return `Vec<Msg>`
 - `sess.box_of_test_id(id) -> Option<[f32; 4]>`, `sess.scroll_content_offset(id) -> Option<(f32, f32)>`, `sess.has_active_modal_layer() -> bool`, `sess.pointer_feedback_stamp() -> u64`, `sess.set_reduced_motion(on)`, `sess.pixel_at(x, y) -> Color`, `sess.render_png() -> Vec<u8>`, `sess.save_png(path)`
 - `diff_rgba_region(a, b, width, x0, y0, x1, y1, threshold) -> u64`
-- **Service bundles**: `zrowui_ui.Headless` (offscreen tests/tools), `zrowui_ui.Native` (window host), `zrowui_ui.Desktop` (native windows + Feel audio/haptics + tray + panels)
+- **Service bundles**: `zrowui_ui.Headless` (offscreen tests/tools), `zrowui_ui.Native` (window host), `zrowui_ui.Desktop` (native windows + Feel audio/haptics + tray)
 - **Runners**: `run<State, Msg>(config, move initial_state, view_fn, update_fn) -> i32`, `run_text` (delivers `text: str` to `update(mut state, move msg, move text)` for `text_input`), `run_events`, `run_jobs`, `run_with_worker` (1-line `Lane` + `HostWake`), `run_with_feel` (integrated `FeelPlayer`), `run_app`, `run_app_jobs`, `run_of` (optional `App.reset_kept(mut s)` for automatic `kept()` rebuild)
 - **Several windows**: `impl Windows<Win, Msg>` says as data which windows there are, `run_windows<State, Win, Msg>(state) -> i32` shows them (macOS, Linux and Windows; a phone opens the first one), and `WindowStage` plays the same app in a test. `Windows.tray` is the icon in the menu bar, see the skill `zrowui-tray`. A whole app: `app/notes_demo`
 - Cross-platform desktop primitives in `zrowui_ui`: `desktop_win_*`, `desktop_caption_insets`, `DesktopClipboard`, `desktop_appearance_read`, `desktop_os_*`, `desktop_primary_modifier` (`"Mod+..."` = Cmd on macOS, Ctrl on Windows/Linux), `DesktopLoopWake`. They run on macOS, Windows and Linux (Wayland); what Wayland leaves to the person answers `DESKTOP_WIN_UNAVAILABLE`, see the head of `pkg/zrowui_ui/desktop_linux.blood`. A function that opens windows needs `DesktopHostC`, or the bundle `Desktop`

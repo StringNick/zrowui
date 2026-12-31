@@ -21,10 +21,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-extern int32_t zwb_win_open_plain(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t capture, const void *host, uint64_t *out_id, void **out_hwnd);
+extern int32_t zwb_win_open_plain(const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t capture, uint32_t titlebar_flags, const void *host, uint64_t *out_id, void **out_hwnd);
 extern void zwb_win_show(uint64_t id);
 extern void zwb_win_set_boot_dib(uint64_t id, const uint8_t *bgra, uint32_t w_px, uint32_t h_px);
 extern void zwb_win_set_title(uint64_t id, const uint8_t *title, size_t title_len);
+extern uint64_t zwb_win_drag_event(uint64_t id);
+extern void zwb_win_chrome_state(uint64_t id, void *out_chrome);
+extern int32_t zwb_panel_open(uint64_t win, uint32_t kind, uint32_t flags, const uint8_t *packed, size_t len, uint32_t type_count, uint64_t *token);
+extern int32_t zwb_panel_poll(uint64_t token, uint8_t *out, size_t cap, int32_t *status, uint32_t *count, uint64_t *need);
+extern int32_t zwb_os_file_reveal(const uint8_t *path, size_t len);
 extern void zwb_win_destroy(uint64_t id);
 extern int32_t zwb_win_focus(uint64_t id);
 extern uint32_t zwb_win_rooms(float *rows, uint32_t cap);
@@ -80,8 +85,20 @@ typedef struct host_window {
     uint64_t queue, id;
     HWND hwnd;                    // NULL: no window has this number
     int cursor;
-    bool frames, minimized;
+    bool frames, minimized, titlebar;
 } host_window;
+
+typedef struct win_chrome_state {
+    float x, y, w, h, titlebar;
+    uint32_t flags;
+} win_chrome_state;
+
+typedef struct win_panel_wait {
+    uint64_t ask_id, token;
+    bool is_dir;
+} win_panel_wait;
+
+static win_panel_wait g_panel_waits[8];
 
 static host_window g_wins[ZH_WINDOWS + 1];  // by number, from ZH_FIRST
 static uint32_t g_open, g_heard;  // how many there are, and whose event was polled last
@@ -128,6 +145,16 @@ static void put_screen(uint32_t win, zh_screen_info s) {
     // Behind the taskbar a window has no size, and the app keeps the one it had.
     if (!w->hwnd || IsIconic(w->hwnd)) return;
     zwb_win_size(w->id, &s.w_px, &s.h_px, &s.scale);
+    if (w->titlebar) {
+        win_chrome_state ch = { 0 };
+        zwb_win_chrome_state(w->id, &ch);
+        if ((ch.flags & 1u) != 0u && ch.w > 0.0f) {
+            float sc = s.scale > 0.0f ? s.scale : 1.0f;
+            float win_w = (float)s.w_px / sc;
+            s.caption[1] = (win_w > ch.x && ch.x > 0.0f) ? (win_w - ch.x) : ch.w;
+        }
+        if (ch.titlebar > 0.0f) s.caption[2] = ch.titlebar;
+    }
     if (zui_macos_host_ax_queried(w->queue)) s.flags |= ZH_SCREEN_AX_ON;
     zh_put_screen(win, &s);
 }
@@ -264,9 +291,11 @@ static void let_go(host_window *w) {
 static int32_t win_open(uint32_t win, const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device) {
     (void)gpu_device;
     if (flags & ZH_OPEN_PANEL) return ZH_UNAVAILABLE;
+    const bool titlebar = (flags & ZH_OPEN_TITLEBAR) != 0u;
     host_window *at = &g_wins[win];
     at->queue = zui_macos_host_create();
     if (!at->queue) return ZH_UNAVAILABLE;
+    zui_macos_host_take_drops(at->queue, 3u);
     memcpy(&g_theirs, (const void *)(uintptr_t)zui_macos_host_ptr(at->queue), sizeof g_theirs);
     window_calls ours = g_theirs;
     ours.f.on_frame = on_frame;
@@ -274,12 +303,14 @@ static int32_t win_open(uint32_t win, const char *title, uint32_t w, uint32_t h,
     ours.f.on_close = on_close;
     ours.f.on_state = on_state;
     void *hwnd = NULL;
-    int32_t rc = zwb_win_open_plain(title, w, h, bg_rgb, flags & ZH_OPEN_CAPTURE, &ours, &at->id, &hwnd);
+    const uint32_t tb_flags = titlebar ? (1u | (flags & (0xFFu << ZH_OPEN_TITLEBAR_HEIGHT_SHIFT))) : 0u;
+    int32_t rc = zwb_win_open_plain(title, w, h, bg_rgb, flags & ZH_OPEN_CAPTURE, tb_flags, &ours, &at->id, &hwnd);
     if (rc) { at->id = 0; let_go(at); return rc; }
     if (!g_open && !begin()) { let_go(at); return ZH_UNAVAILABLE; }
     g_open++;
     at->hwnd = hwnd;
     at->cursor = -1;
+    at->titlebar = titlebar;
     if (win == ZH_FIRST) g_boot_retired = false;
     g_look = true;
     put_screen(win, look_now());
@@ -398,8 +429,11 @@ static void win_close(uint32_t win) {
     g_look = true;
 }
 
+static void poll_panels(void);
+
 static int32_t win_wait(uint32_t timeout_ms) {
     if (!g_open || g_stopped) return ZH_STOPPED;
+    poll_panels();
     if (!g_guarded) g_guarded = zwb_guard_start(STALL_SAID_MS, 1) == 0;
     if (g_look) { look_around(); timeout_ms = 0; }
     g_step = 0;
@@ -415,6 +449,7 @@ static int32_t win_wait(uint32_t timeout_ms) {
         g_step = zwb_loop_pump_step(timeout_ms, &events, &woke);
     }
     if (g_look) look_around();
+    poll_panels();
     return g_step || g_stopped ? ZH_STOPPED : ZH_OK;
 }
 
@@ -495,6 +530,87 @@ static void paste(uint64_t pb, uint64_t id) {
     free(text);
 }
 
+static uint32_t win_window_drag(uint32_t win) {
+    const host_window *w = &g_wins[win];
+    return w->id ? (uint32_t)zwb_win_drag_event(w->id) : 0u;
+}
+
+static size_t pack_str(uint8_t *dst, const char *s, size_t n) {
+    uint32_t u = (uint32_t)n;
+    memcpy(dst, &u, 4);
+    if (n) memcpy(dst + 4, s, n);
+    return 4u + n;
+}
+
+static int32_t start_panel(uint64_t ask_id, uint32_t kind, uint32_t flags, const char *name, size_t name_len, const char *folder, size_t folder_len, bool is_dir) {
+    int slot = -1;
+    for (int i = 0; i < 8; i++) if (!g_panel_waits[i].token) { slot = i; break; }
+    if (slot < 0) return ZH_UNAVAILABLE;
+    size_t total = 20u + name_len + folder_len;
+    uint8_t *packed = (uint8_t *)malloc(total);
+    if (!packed) return ZH_UNAVAILABLE;
+    size_t at = 0;
+    at += pack_str(packed + at, "", 0);
+    at += pack_str(packed + at, "", 0);
+    at += pack_str(packed + at, "", 0);
+    at += pack_str(packed + at, name ? name : "", name_len);
+    at += pack_str(packed + at, folder ? folder : "", folder_len);
+    uint64_t token = 0;
+    uint64_t owner = g_wins[ZH_FIRST].hwnd ? (uint64_t)(uintptr_t)g_wins[ZH_FIRST].hwnd : 0u;
+    int32_t rc = zwb_panel_open(owner, kind, flags, packed, at, 0u, &token);
+    free(packed);
+    if (rc != 0 || !token) return ZH_UNAVAILABLE;
+    g_panel_waits[slot] = (win_panel_wait){ .ask_id = ask_id, .token = token, .is_dir = is_dir };
+    return ZH_OK;
+}
+
+static void poll_panels(void) {
+    for (int i = 0; i < 8; i++) {
+        if (!g_panel_waits[i].token) continue;
+        size_t cap = 4096u;
+        uint8_t *buf = (uint8_t *)malloc(cap);
+        if (!buf) continue;
+        int32_t status = 0, rc = 0;
+        uint32_t count = 0;
+        uint64_t need = 0;
+        for (;;) {
+            rc = zwb_panel_poll(g_panel_waits[i].token, buf, cap, &status, &count, &need);
+            if (rc == 2 && need > cap) {
+                cap = (size_t)need;
+                uint8_t *more = (uint8_t *)realloc(buf, cap);
+                if (!more) { rc = -1; break; }
+                buf = more;
+                continue;
+            }
+            break;
+        }
+        if (rc == 0) { free(buf); continue; }
+        uint64_t ask_id = g_panel_waits[i].ask_id;
+        bool is_dir = g_panel_waits[i].is_dir;
+        g_panel_waits[i] = (win_panel_wait){ 0 };
+        if (rc < 0 || (status != 0 && status != -7)) {
+            zh_push_answer(ask_id, ZH_ANSWER_FAILED, NULL, 0);
+        } else if (status == -7 || count == 0) {
+            zh_push_answer(ask_id, ZH_ANSWER_CANCELLED, NULL, 0);
+        } else {
+            char **paths = (char **)calloc(count, sizeof(char *));
+            size_t got = 0, off = 0;
+            for (uint32_t k = 0; paths && k < count && off + 4u <= need; k++) {
+                uint32_t slen = 0;
+                memcpy(&slen, buf + off, 4);
+                off += 4u;
+                if (off + slen > need) break;
+                paths[got] = (char *)malloc(slen + 1u);
+                if (paths[got]) { memcpy(paths[got], buf + off, slen); paths[got][slen] = 0; got++; }
+                off += slen;
+            }
+            host_answer_files(ask_id, (const char *const *)paths, got, is_dir);
+            if (paths) { for (size_t k = 0; k < got; k++) free(paths[k]); free(paths); }
+        }
+        free(buf);
+    }
+}
+
 static int32_t win_ask(uint64_t id, const char *json, size_t len) {
     host_ask ask = host_ask_read(json, len);
     int32_t rc = ZH_UNAVAILABLE;
@@ -506,6 +622,18 @@ static int32_t win_ask(uint64_t id, const char *json, size_t len) {
         rc = ZH_OK;
     } else if (ask.text && !strcmp(ask.op, "OpenUrl")) {
         zh_push_answer(id, zwb_url_open((const uint8_t *)ask.text, ask.text_len, 0) ? ZH_ANSWER_FAILED : ZH_ANSWER_OK, NULL, 0);
+        rc = ZH_OK;
+    } else if (!strcmp(ask.op, "PickFile")) {
+        rc = start_panel(id, 1u, 2u | (ask.many ? 1u : 0u), NULL, 0u, NULL, 0u, false);
+    } else if (!strcmp(ask.op, "PickFolder")) {
+        rc = start_panel(id, 1u, 4u | (ask.can_create ? 16u : 0u), NULL, 0u, ask.start, ask.start_len, true);
+    } else if (!strcmp(ask.op, "SaveFile")) {
+        rc = start_panel(id, 2u, 16u, ask.name, ask.name_len, ask.start, ask.start_len, false);
+    } else if (ask.path && !strcmp(ask.op, "RevealFile")) {
+        int32_t s = zwb_os_file_reveal((const uint8_t *)ask.path, ask.path_len);
+        if (s == 0) zh_push_answer(id, ZH_ANSWER_OK, NULL, 0);
+        else if (s == 7) host_answer_missing(id);
+        else zh_push_answer(id, ZH_ANSWER_FAILED, NULL, 0);
         rc = ZH_OK;
     }
     if (pb) zwb_pb_close(pb);
@@ -579,7 +707,7 @@ __attribute__((constructor)) static void win_register(void) {
     static const zh_watcher watcher = { .start = watch_start, .stop = watch_stop, .told = watch_told };
     static zh_system s = {
         .open = win_open, .show = win_show, .close = win_close, .wait = win_wait, .poll = win_poll, .text = win_text, .frames = win_frames,
-        .editor = win_editor, .cursor = win_cursor, .title = win_title, .ax = win_ax, .ask = win_ask, .info = win_info, .wake = win_wake,
+        .editor = win_editor, .cursor = win_cursor, .title = win_title, .window_drag = win_window_drag, .ax = win_ax, .ask = win_ask, .info = win_info, .wake = win_wake,
         .cpu_boot_enabled = win_cpu_boot_enabled,
         .cpu_boot_present = win_cpu_boot_present,
         .cpu_boot_retire = win_cpu_boot_retire,
@@ -588,7 +716,8 @@ __attribute__((constructor)) static void win_register(void) {
         .front = win_front, .stand = win_stand, .place = win_place, .displays = zwb_win_rooms, .native = win_native, .stay = win_stay,
     };
     s.uses = UINT64_MAX;  // nothing has to be declared
-    s.caps = ZH_CAN_MANY_WINDOWS | 1ull << 2 | 1ull << 6;  // Clipboard, OpenUrl
+    // Clipboard, OpenUrl, PickFile, PickFolder, SaveFile, RevealFile
+    s.caps = ZH_CAN_MANY_WINDOWS | (1ull << 2) | (1ull << 6) | (1ull << 17) | (1ull << 38) | (1ull << 39) | (1ull << 40);
     zh_register(&s);
 }
 #endif

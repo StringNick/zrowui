@@ -383,6 +383,11 @@ void zh_set_title(uint32_t win, const uint8_t *title, size_t title_len) {
     free(name);
 }
 
+uint32_t zh_window_drag(uint32_t win) {
+    const zh_system *s = system_of(win);
+    return s && s->window_drag ? s->window_drag(win) : 0u;
+}
+
 uint32_t zh_stand(uint32_t win, float *f, size_t fn) {
     if (fn < 4u) return 0;
     memset(f, 0, 4u * sizeof *f);
@@ -540,6 +545,7 @@ void zh_screen(uint32_t win, float *f, size_t fn, uint32_t *u, size_t un) {
     f[0] = s.scale;
     memcpy(f + 1, s.safe, sizeof s.safe);
     f[5] = s.keyboard; f[6] = s.text_scale; f[7] = s.corner;
+    if (fn >= 11u) memcpy(f + 8, s.caption, sizeof s.caption);
     u[0] = s.w_px; u[1] = s.h_px; u[2] = s.flags;
 }
 
