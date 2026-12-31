@@ -18,6 +18,7 @@ extern void zapp_thread_leave(void);
 @property (nonatomic) CGFloat keyboard;
 @property (nonatomic) BOOL asked;            // something reads the accessible tree
 @property (nonatomic) BOOL opened;
+@property (nonatomic) uint32_t animTicks;
 - (void)onFrame:(CADisplayLink *)link;
 @end
 
@@ -148,15 +149,37 @@ void zh_ios_put_screen(void) {
     self.link = nil;
 }
 
-- (void)onFrame:(CADisplayLink *)link { zh_push_frame(ZH_FIRST, (float)(link.duration * 1000)); }
+- (void)onFrame:(CADisplayLink *)link {
+    // Direct-to-Display 120 Hz ProMotion has a 2-VSync (~16.8 ms) presentation pipeline, which
+    // needs 3 drawables during sustained >60 Hz animation. Wait for 3 consecutive DisplayLink ticks
+    // (~25 ms) before promoting 2 -> 3 so 1-2 frame settles (e.g. layout/scroll_end on 30 Hz pages)
+    // and 60 Hz screens stay at 2 drawables (-14 MB on 3x phones).
+    if (self.animTicks < 3) {
+        self.animTicks++;
+        if (self.animTicks == 3) {
+            NSInteger maxHz = (self.window ? self.window.screen : UIScreen.mainScreen).maximumFramesPerSecond;
+            if (maxHz > 60) {
+                CAMetalLayer *l = (CAMetalLayer *)self.layer;
+                if (l.maximumDrawableCount < 3) {
+                    [CATransaction begin];
+                    [CATransaction setDisableActions:YES];
+                    l.maximumDrawableCount = 3;
+                    [CATransaction commit];
+                }
+            }
+        }
+    }
+    zh_push_frame(ZH_FIRST, (float)(link.duration * 1000));
+}
 
 - (void)tick:(BOOL)on {
+    if (!on) self.animTicks = 0;
     if (!self.link) {
         if (!on) return;
         ZhDisplayLinkProxy *proxy = [ZhDisplayLinkProxy new];
         proxy.owner = self;
         self.link = [CADisplayLink displayLinkWithTarget:proxy selector:@selector(onFrame:)];
-        float hz = (float)self.window.screen.maximumFramesPerSecond;
+        float hz = (float)(self.window ? self.window.screen : UIScreen.mainScreen).maximumFramesPerSecond;
         if (hz >= 60) self.link.preferredFrameRateRange = CAFrameRateRangeMake(hz >= 120 ? hz : 60, hz, hz);
         [self.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     }
@@ -291,7 +314,7 @@ static int32_t ios_open(uint32_t win, const char *title, uint32_t w, uint32_t h,
         l.device = gpu_device ? (__bridge id<MTLDevice>)gpu_device : MTLCreateSystemDefaultDevice();
         l.pixelFormat = MTLPixelFormatBGRA8Unorm;
         l.framebufferOnly = (flags & 1u) == 0;
-        l.maximumDrawableCount = 3;
+        l.maximumDrawableCount = 2;
         l.opaque = YES;
         show_ground(bg_rgb);
         g_view.opened = YES;

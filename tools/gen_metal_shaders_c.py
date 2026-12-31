@@ -557,7 +557,14 @@ def combine_metal(native_root: Path, rel_paths: list[str]) -> str:
                     body = filtered[b.start : b.end]
                     units.append(make_by_value_sig(b.name, b.sig, body, filtered, ps_converted_args))
                     units.append("\n")
-                    units.append("".join(ln + "\n" for ln in body).replace("fast::", ""))
+                    body_text = "".join(ln + "\n" for ln in body).replace("fast::", "")
+                    if b.name == "shapeFactors":
+                        body_text = body_text.replace(
+                            "if ((i.clip & 1073741824u) != 0u)",
+                            "if (kClip && (i.clip & 1073741824u) != 0u)",
+                            1,
+                        )
+                    units.append(body_text)
             for sname in ps_struct_order:
                 mappings.append((sname, ns))
         else:

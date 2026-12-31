@@ -43,7 +43,9 @@ static ZrSurface *make_surface(ZrMtl *c, uint32_t w, uint32_t h) {
     os_unfair_lock_unlock(&c->fx6a_lock);
     return listed ? s : nil;
 }
-enum { ZR_PS_GENERAL = 63 | 128 }; // the class bits of the general pipeline: every fragment constant true
+enum { ZR_PS_SIMPLE = 2 | 4 | 16 };  // kFillExt | kBorder | kGlyph: 0 B GPU thread-scratch spill
+enum { ZR_PS_NO_IMAGE = 63 };        // all non-image paths: avoids +3 MB kImage thread-scratch spill
+enum { ZR_PS_GENERAL = 63 | 128 };   // the class bits of the general pipeline: every fragment constant true
 static id<MTLFunction> ps_function(id<MTLLibrary> lib, uint32_t m, NSError **e);
 static id<MTLFunction> ps_function_named(id<MTLLibrary> lib, NSString *name, uint32_t m, NSError **e);
 
@@ -445,7 +447,7 @@ static id<MTLComputePipelineState> ensure_halve(ZrMtl *g) {
 static void prep_general_done(ZrPrep *p, MTLRenderPipelineDescriptor *d, id<MTLRenderPipelineState> st, NSError *e, uint64_t t_pipe, bool tried_hit) {
     if (st) {
         d.binaryArchives = nil;
-        p->pipeline = st;
+        p->pipeline_simple = st;
         if (tried_hit) { // found in the archive (only a lookup under FailOnBinaryArchiveMiss reaches here with tried_hit)
             p->archive_outcome = ZR_MTL_ARCHIVE_HIT;
         } else if (p->archive) {
@@ -485,7 +487,7 @@ static void prep_after_library(ZrPrep *p, id<MTLLibrary> lib) {
     p->library = lib;
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [lib newFunctionWithName:@"vs"];
-    d.fragmentFunction = ps_function(lib, ZR_PS_GENERAL, &e);
+    d.fragmentFunction = ps_function(lib, ZR_PS_SIMPLE, &e);
     if (!d.vertexFunction || !d.fragmentFunction) {
         if (!prep_retry_source(p)) prep_finish(p, ZR_MTL_COMPILE, @"MSL has no vs/ps function");
         return;
@@ -581,7 +583,7 @@ static bool prep_retry_source(ZrPrep *p) {
     p->lib_len = 0;
     p->library = nil;
     p->pipeline_desc = nil;
-    p->pipeline = nil;
+    p->pipeline_simple = nil;
     p->halve = nil;
     // No save has run (only a ready prep saves), so the prebuilt archive is dropped unwritten; the source one is opened as at a start.
     p->archive = nil;
@@ -891,7 +893,7 @@ int zr_mtl_create(const char *msl, size_t msl_len, zr_mtl_prep *prep, uint32_t w
         c->device = p->device;
         c->library = p->library;
         c->pipeline_desc = p->pipeline_desc;
-        c->pipeline = p->pipeline;
+        c->pipeline_simple = p->pipeline_simple;
         c->halve = p->halve;
         c->queue = [c->device newCommandQueue];
         c->pic_out = [NSMutableArray new];
