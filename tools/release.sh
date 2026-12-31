@@ -34,12 +34,19 @@ toolchain=$(sed -n 's/^const TOOLCHAIN: str = "\(.*\)"$/\1/p' app/zrowui_cli/new
 python3 tools/as_dependency.py --check
 python3 tools/gen_skills_docs.py --check
 python3 tools/gen_kit_code.py --check
+python3 tools/gen_metal_shaders_c.py --check
 # No test compiles for an iPhone or its simulator.
 if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
+  embed_tmp=$(mktemp -d "${TMPDIR:-/tmp}/zrowui-embed.XXXXXX")
+  trap 'rm -rf "$embed_tmp"' EXIT
   for sdk in iphoneos:arm64-apple-ios17.4 iphonesimulator:arm64-apple-ios17.4-simulator; do
     xcrun --sdk "${sdk%%:*}" clang -target "${sdk##*:}" -fobjc-arc -fsyntax-only -DZH_BUILDER=1 -Ipkg/gpu_metal/c -Ipkg/host/c -Ipkg/secrets/c \
       pkg/gpu_metal/c/metal_offscreen.m pkg/gpu_metal/c/metal_bridge.c pkg/host/c/*.m pkg/host/c/zh_core.c pkg/host/ios/*.m pkg/secrets/c/secrets_apple.m || stop "it does not compile for ${sdk%%:*}"
+    xcrun --sdk "${sdk%%:*}" clang -target "${sdk##*:}" -c -Wall -Wextra -Werror -Ipkg/gpu_metal/c \
+      pkg/gpu_metal/c/metal_shaders_embed.c -o "$embed_tmp/embed-${sdk%%:*}.o" || stop "metal_shaders_embed.c does not compile for ${sdk%%:*}"
   done
+  rm -rf "$embed_tmp"
+  trap - EXIT
 fi
 
 if [ "$what" = publish ]; then
