@@ -228,7 +228,7 @@ A press sends a message, `update` changes the state, and `view` is asked for the
     <td width="50%" valign="top">
       <img src="assets/readme/update.webp" width="100%" alt="One square out of an app flies to the next version.">
       <br><b>An update is only the difference</b><br>
-      Standalone <a href="https://github.com/StringNick/zroship">Zroship</a> (v0.2.0) handles desktop installers and delta updates, or use your own packager.<br>
+      Standalone <a href="https://github.com/StringNick/zroship">Zroship</a> (v0.3.0) handles desktop installers and delta updates, or use your own packager.<br>
       <a href="https://ui.zrow.dev/docs/guide/zrowui-release/">Release an app</a>
     </td>
   </tr>
@@ -250,29 +250,38 @@ A press sends a message, `update` changes the state, and `view` is asked for the
 
 There is more: [sounds and haptics](https://ui.zrow.dev/docs/guide/zrowui-feel/), [a tray icon with a window of your own views](https://ui.zrow.dev/docs/guide/zrowui-tray/), [work beside the main thread](https://ui.zrow.dev/docs/guide/zrowui-lane/), [Bluetooth, NFC and sensors of a phone](https://ui.zrow.dev/docs/guide/zrowui-abilities/), a terminal, and [a C ABI for TypeScript](https://ui.zrow.dev/docs/guide/zrowui-ts/).
 
-## Next to three other engines
+## Next to Rune, NSH, MyGo and Expo
 
-The same scenes as native Mac apps on one machine. Less is better everywhere, and the best number of a row is bold.
+The same scenes on real hardware. Less is better everywhere, and the best number of a row is bold.
+
+### macOS (Apple M1 Pro, 0.4.1)
 
 | | zrowui | Rune | NSH | MyGo |
 | :-- | --: | --: | --: | --: |
-| Start | **237 ms** | 245 ms | 344 ms | 396 ms |
-| Size of the program | **7.9 MB** | 32.1 MB | 11.0 MB | 9.2 MB |
-| 600 cells change, processor time a frame | **1.27 ms** | 3.89 ms | 21.46 ms | 2.17 ms |
-| A document is resized, processor time a frame | **1.16 ms** | 1.69 ms | 2.52 ms | 1.35 ms |
-| 150 cards move, processor time a frame | **0.82 ms** | 4.74 ms | 1.49 ms | 1.64 ms |
-| Text changes its size, processor time a frame | **0.60 ms** | 1.79 ms | 1.92 ms | 1.63 ms |
-| A list scrolls, processor time a frame | 0.60 ms | 0.79 ms | **0.55 ms** | 0.98 ms |
-| A list scrolls, instructions a frame | **1.00 M** | 1.66 M | 1.16 M | 2.59 M |
-| An answer is being written, processor time a frame | 0.88 ms | 1.41 ms | **0.74 ms** | 1.12 ms |
-| Cards change their order, processor time a frame | 0.83 ms | 1.22 ms | **0.52 ms** | 1.00 ms |
-| Panels blur what is behind them, processor time a frame | 0.73 ms | 1.90 ms | **0.49 ms** | 1.60 ms |
-| Memory at rest | 44 MB | 54 MB | **23 MB** | 46 MB |
-| Processor time at rest, in a second | 0.07 ms | 0.29 ms | **0.05 ms** | 0.89 ms |
+| Warm start | **190 ms** | 214 ms | 256 ms | 310 ms |
+| Size of the program | **7.7 MB** | 33.7 MB | 11.0 MB | 9.4 MB |
+| A list scrolls, instructions a frame | **0.83 M** | 1.62 M | 1.12 M | 2.54 M |
+| 600 cells change, instructions a frame | **7.26 M** | 32.41 M | 69.57 M | 16.26 M |
+| A document is resized, instructions a frame | **2.65 M** | 11.83 M | 9.83 M | 7.21 M |
+| 150 cards move, instructions a frame | **2.94 M** | 36.48 M | 6.97 M | 6.40 M |
+| Text changes its size, instructions a frame | **3.47 M** | 14.60 M | 26.27 M | 11.72 M |
+| Scripts & emoji list, instructions a frame | **1.01 M** | 2.49 M | 1.74 M | 3.36 M |
+| Cards change their order, instructions a frame | **1.97 M** | 6.80 M | 2.12 M | 3.59 M |
+| An answer is being written, instructions a frame | 1.55 M | 5.98 M | **1.37 M** | 4.24 M |
+| Panels blur what is behind them, instructions a frame | 1.37 M | 9.87 M | **1.28 M** | 6.73 M |
+| Memory at rest | 45.7 MB | 42.5 MB | **22.9 MB** | 47.1 MB |
+| Processor time at rest, in a second | 0.06 ms | 0.64 ms | **0.04 ms** | 0.74 ms |
 
-zrowui starts first, is the smallest program and needs the fewest instructions a frame in seven of the nine moving scenes. NSH, which shows views of macOS, takes less memory and processor time at rest, and less processor time a frame in four of the scenes: the list, the answer, the order and the blur. macOS does the blur for it.
+zrowui starts first, is the smallest binary, and needs the fewest instructions a frame in **7 of 9** moving scenes (up to −55% vs 0.2.6). NSH, which shows views of macOS, takes less memory and processor time at rest and is slightly ahead on streamed chat and glass blur (macOS WindowServer does the blur for it).
 
-<sub>MacBook Pro, Apple M1 Pro, 32 GB, macOS 27.0, 29 December 2026. Medians of 5 runs of 400 frames, of 21 for the start. The four engines took turns. zrowui 0.2.6, Rune 0.0.1, NSH 0.11.1, MyGo 1.0.0-beta.17. <a href="https://ui.zrow.dev/compare/">All numbers, and how they were measured</a>.</sub>
+### Linux, iPhone, Android and Windows
+
+- **Linux (Ryzen 7 5700X + RTX 3070 Ti, Wayland 120 Hz, `0.4.1`):** **6.1 ms** warm start / **7.2 ms** first start with empty caches (vs Rune 47 ms, NSH 160 ms, MyGo 415 ms), **6.3 MB** binary, **72.3 MB** idle PSS, and **#1 of 4 on all 9 of 9 moving scenes** by instructions, CPU (`0.25–0.73 ms/frame`), and p99 (**8.2 ms** across all 9). NSH sits at `0.00 ms/s` idle CPU (an NVIDIA driver thread wakes zrowui at `2.53 ms/s`) and uses less peak memory in 6 of 9 scenes.
+- **iPhone 15 Pro Max vs Expo SDK 58 (`0.4.1`, A17 Pro, iOS 27.3.1):** **3.3× less CPU** on streamed chat (`75.6` vs `253.1 ms/s`), **2.4× less CPU** on 60 moving cards at 120 Hz (`195.6` vs `476.8 ms/s`, `0.35%` vs `0.44%` late frames), **0 ms/s** idle CPU and **27.9 MB** idle RAM (vs Expo `20.9 ms/s` and `29.0 MB`), **4.32 MB** IPA (`10.47 MB` `.app` vs `36.51 MB`), and embedded prebuilt Metal shaders cutting cleared-cache startup after first pixel from 283 ms to **133 ms**. Expo uses less memory while 60 cards animate (`45.2` vs `92.8 MB`, mostly fixed Metal drawables and driver buffers) and finishes a cleared-cache start slightly sooner; touch scenes were not run (UI Automation off).
+- **Android vs Expo SDK 58 (`0.3.0`, Xiaomi Adreno 840, 120 Hz):** **167 ms** start (vs 249 ms), **3.1× less CPU** on 60 cards, **61.9 MB** vs `134.4 MB` after 10,000 rows, **7.1 MB** APK (vs 25.1 MB).
+- **Windows (`0.3.1`, Windows 11, RTX 3070 Ti, 143 Hz):** **30.5 ms** warm start (#1 of 4) and **#1 on 9 of 9** moving scenes by cycles and p99. MyGo wins cold first-run start; NSH wins peak memory.
+
+<sub>MacBook Pro, Apple M1 Pro, 32 GB, macOS 27.0, 31 December 2026 (measured at `4c2c164`, load avg 4–14, medians of 21 starts and 5×400 frames; zrowui 0.4.1, Rune `2a85f95`, NSH 0.12.0, MyGo 1.0.0-beta.19). Linux and iPhone measured at `1dfbc77`. <a href="https://ui.zrow.dev/compare/">All numbers, ranges, and how they were measured</a>.</sub>
 
 ## Made for agents too
 
@@ -309,9 +318,9 @@ macOS is the platform we run every day. The others are at different stages.
 | --- | --- | --- |
 | **macOS 15 arm64** (AppKit + Metal) | `pkg/platform_macos`, `pkg/gpu_metal` | Runs live: Retina windows, input methods, screen readers, 23 built-in effects compiled ahead of time |
 | **Web** (WASM + WebGL2) | `pkg/platform_wasm`, `pkg/gpu_webgl2` | Runs live in the demos of [ui.zrow.dev](https://ui.zrow.dev), with a 2D canvas when there is no WebGL2 |
-| **iOS arm64** (UIKit + Metal) | `pkg/platform_ios`, `pkg/gpu_metal` | Touch and safe areas, `zrowui run ios` and `zrowui pack ios` |
-| **Android arm64** (JNI + Vulkan) | `pkg/platform_android`, `pkg/gpu_vulkan` | Run on a phone with Android 17: touch, the back gesture, the keyboard, notices, camera and sensors. `zrowui run android` and `zrowui pack android`. Built-in effects are drawn. So are [shaders of your own](https://ui.zrow.dev/docs/guide/zrowui-shaders/), of which one was seen on that phone |
-| **Linux x86_64, arm64** (Wayland + Vulkan) | `pkg/platform_linux`, `pkg/gpu_vulkan` | Opens a window on Wayland: keyboard, input methods, touchpad, clipboard, own title bar where the desktop draws none. Run on x86_64 with an NVIDIA card and with Vulkan in software (llvmpipe), under sway, Weston and COSMIC. The first picture of a small app comes after about 10 ms, [measured](docs/CROSS_PLATFORM_VERIFICATION.md#a-window-on-x86_64-with-an-nvidia-card) without a screen; AMD and Intel cards were not run. Several windows, notifications and the trash through `desktop_*`. No X11 session, file dialogs, menu bar, tray or screen readers yet. Built-in effects and [shaders of your own](https://ui.zrow.dev/docs/guide/zrowui-shaders/) are drawn. Without a screen: `tools/linux/run.sh` in Docker |
+| **iOS arm64** (UIKit + Metal) | `pkg/platform_ios`, `pkg/gpu_metal` | Verified on a real iPhone 15 Pro Max: 120 Hz ProMotion, Direct-to-Display scanout, embedded prebuilt Metal shaders, touch, safe areas, `zrowui run ios`, `zrowui pack ios`, and `zrowui export ios` |
+| **Android arm64** (JNI + Vulkan) | `pkg/platform_android`, `pkg/gpu_vulkan` | Run on a phone with Android 17: touch, the back gesture, the keyboard, notices, camera and sensors. `zrowui run android`, `zrowui pack android`, and `zrowui export android`. Built-in effects are drawn. So are [shaders of your own](https://ui.zrow.dev/docs/guide/zrowui-shaders/), of which one was seen on that phone |
+| **Linux x86_64, arm64** (Wayland + Vulkan) | `pkg/platform_linux`, `pkg/gpu_vulkan` | Opens a window on Wayland: keyboard, input methods, touchpad, clipboard, own title bar where the desktop draws none. Run on x86_64 with an NVIDIA card and with Vulkan in software (llvmpipe), under sway, Weston and COSMIC. First picture of a small app in **6.1 ms** warm / **7.2 ms** cold ([measured](https://ui.zrow.dev/compare/#linux)); AMD and Intel cards were not run. Several windows, notifications and the trash through `desktop_*`. No X11 session, file dialogs, menu bar, tray or screen readers yet. Built-in effects and [shaders of your own](https://ui.zrow.dev/docs/guide/zrowui-shaders/) are drawn. Without a screen: `tools/linux/run.sh` in Docker |
 | **Windows x86_64, arm64** (Win32 + D3D12) | `pkg/platform_windows`, `pkg/gpu_d3d12` | Opens one or several windows on Windows 11 x86_64: keyboard, clipboard, live resize, built-in effects. `zrowui shaders` writes the HLSL of your own shaders, which was not run there yet. Apps are cross-compiled on a Mac. arm64 is compiled and not run, and screen readers see only the window |
 
 [How each of them was verified](docs/CROSS_PLATFORM_VERIFICATION.md)
