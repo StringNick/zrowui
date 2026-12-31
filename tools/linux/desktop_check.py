@@ -26,7 +26,7 @@ def build():
     out = tmp + "/desktop.so"
     names = ["host_linux", "linux_input", "linux_frame", "linux_desktop", "linux_windows", "ui_host_shim"]
     subprocess.run(["gcc", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-o", out, "-I", SRC, "-I", ROOT + "/pkg/host/c",
-                    *[f"{SRC}/{n}.c" for n in names], ROOT + "/pkg/host/c/zh_core.c", ROOT + "/pkg/host/c/zh_motion.c", "-ldl", "-lm", "-lpthread"], check=True)
+                    *[f"{SRC}/{n}.c" for n in names], ROOT + "/pkg/host/c/zh_core.c", ROOT + "/pkg/host/c/zh_motion.c", ROOT + "/pkg/host/c/zh_cpu_boot.c", "-ldl", "-lm", "-lpthread"], check=True)
     lib = C.CDLL(out)
     u64, u32, i32, p = C.c_uint64, C.c_uint32, C.c_int32, C.c_void_p
     for name, res, args in [
