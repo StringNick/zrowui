@@ -1315,10 +1315,13 @@ float zw_corner_radius(zw_id id, uint32_t as_os) {
         const NSWindowStyleMask m = w->window.styleMask;
         if (!(m & NSWindowStyleMaskTitled) || (m & NSWindowStyleMaskFullScreen)) return 0;
         const uint32_t os = as_os ? as_os : (uint32_t)NSProcessInfo.processInfo.operatingSystemVersion.majorVersion;
+#if defined(__MAC_27_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_27_0
         if (@available(macOS 27.0, *)) {
             NSViewCornerRadii *r = os >= 27 ? w->view.effectiveCornerRadii : nil;
             if (r) return (float)MAX(r.bottomLeft, r.bottomRight);
         }
+#endif
+#if defined(__MAC_26_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_26_0
         if (@available(macOS 26.0, *)) {
             if (os >= 26) {
                 const CGFloat clear = [w->view edgeInsetsForLayoutRegion:[NSViewLayoutRegion safeAreaLayoutRegionWithCornerAdaptation:NSViewLayoutRegionAdaptivityAxisHorizontal]].right -
@@ -1326,6 +1329,7 @@ float zw_corner_radius(zw_id id, uint32_t as_os) {
                 if (clear >= 8 && clear <= 40) return (float)clear;
             }
         }
+#endif
         return os >= 26 ? 16 : 10;
     }
 }

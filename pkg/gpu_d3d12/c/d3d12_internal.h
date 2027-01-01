@@ -139,6 +139,31 @@ static const GUID ZR_IID_ID3D12ShaderReflection = {
     0x5a58797d, 0xa72c, 0x478d, { 0x8b, 0xa2, 0xef, 0xc6, 0xb0, 0xef, 0xe8, 0x8e }
 };
 
+// MSVC Windows SDK COBJMACROS returns structs via an out-pointer parameter; MinGW returns by value.
+static inline D3D12_CPU_DESCRIPTOR_HANDLE zr_d3d12_cpu_start(ID3D12DescriptorHeap *heap) {
+#if defined(_MSC_VER) && !defined(__MINGW32__)
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    h.ptr = 0;
+    ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heap, &h);
+    return h;
+#else
+    return ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heap);
+#endif
+}
+
+static inline D3D12_GPU_DESCRIPTOR_HANDLE zr_d3d12_gpu_start(ID3D12DescriptorHeap *heap) {
+#if defined(_MSC_VER) && !defined(__MINGW32__)
+    D3D12_GPU_DESCRIPTOR_HANDLE h;
+    h.ptr = 0;
+    ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(heap, &h);
+    return h;
+#else
+    return ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(heap);
+#endif
+}
+
+void zr_d3d12_reflect_bindings_impl(void *refl_raw, zr_d3d12_effect_binding *out, uint32_t cap, uint32_t *out_count);
+
 // ---- Dynamic DLL entry points ----
 
 typedef HRESULT (WINAPI *PFN_ZR_D3D12CreateDevice)(IUnknown *adapter, D3D_FEATURE_LEVEL min_level, REFIID riid, void **pp_device);

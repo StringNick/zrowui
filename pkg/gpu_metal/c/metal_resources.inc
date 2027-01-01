@@ -45,6 +45,7 @@ static ZrSurface *make_surface(ZrMtl *c, uint32_t w, uint32_t h) {
 }
 enum { ZR_PS_SIMPLE = 2 | 4 | 16 };  // kFillExt | kBorder | kGlyph: 0 B GPU thread-scratch spill
 enum { ZR_PS_NO_IMAGE = 63 };        // all non-image paths: avoids +3 MB kImage thread-scratch spill
+enum { ZR_PS_IMAGE_SIMPLE = ZR_PS_SIMPLE | 128 }; // kFillExt | kBorder | kGlyph | kImage without shadow/clip/cont
 enum { ZR_PS_GENERAL = 63 | 128 };   // the class bits of the general pipeline: every fragment constant true
 static id<MTLFunction> ps_function(id<MTLLibrary> lib, uint32_t m, NSError **e);
 static id<MTLFunction> ps_function_named(id<MTLLibrary> lib, NSString *name, uint32_t m, NSError **e);
@@ -1560,6 +1561,7 @@ static ZrTexture *make_picture(ZrMtl *g, const zr_mtl_image *im) {
     z->have = 1;
     z->valid = 1;
     z->gen = 0;
+    z->pinned = (im->format != ZR_MTL_IMAGE_LIVE) && ((im->reserved & ZR_MTL_IMAGE_PINNED) != 0u);
     z->total = 1;
     for (uint32_t lw = im->w, lh = im->h; lw > 1 || lh > 1; z->total++) {
         lw = (lw + 1) / 2;
@@ -1570,6 +1572,30 @@ static ZrTexture *make_picture(ZrMtl *g, const zr_mtl_image *im) {
     atomic_fetch_add(&g->img_uploads, 1);
     atomic_fetch_add(&g->img_upload_bytes, (uint64_t)im->w * im->h * bpp);
     return z;
+}
+
+static void note_uploaded(ZrMtl *g, uint64_t key) {
+    if (g->uploaded_count == g->uploaded_cap) {
+        uint32_t nc = g->uploaded_cap ? g->uploaded_cap * 2u : 32u;
+        uint64_t *nb = realloc(g->uploaded_keys, (size_t)nc * sizeof *nb);
+        if (!nb) return;
+        g->uploaded_keys = nb;
+        g->uploaded_cap = nc;
+    }
+    g->uploaded_keys[g->uploaded_count++] = key;
+}
+
+static void drop_mips(ZrMtl *g, ZrTexture *z) {
+    while (z->have > 1) {
+        id<MTLTexture> t = z->levels[--z->have];
+        z->levels[z->have] = nil;
+        if (t) {
+            uint64_t sz = t.allocatedSize;
+            z->bytes -= sz;
+            g->image_bytes -= sz;
+        }
+    }
+    if (z->valid > 1) z->valid = 1;
 }
 
 static void drop_key(ZrMtl *g, uint64_t k) {
@@ -1653,8 +1679,12 @@ static void drain_drops(ZrMtl *g) {
     [g->drop_keys removeAllObjects];
     [g->drop_lock unlock];
     for (NSNumber *k in keys) {
-        if (pic_get(&g->pics, k.unsignedLongLongValue)) atomic_fetch_add(&g->img_dropped, 1);
-        drop_key(g, k.unsignedLongLongValue);
+        uint64_t key = k.unsignedLongLongValue;
+        ZrTexture *z = pic_get(&g->pics, key);
+        if (!z) continue;
+        atomic_fetch_add(&g->img_dropped, 1);
+        if (z->pinned) drop_mips(g, z);
+        else drop_key(g, key);
     }
 }
 
@@ -1703,7 +1733,13 @@ static void evict_pictures(ZrMtl *g) {
         for (uint32_t i = 0; i < p->cap; i++) {
             if (p->slots[i].key == 0) continue;
             ZrTexture *z = (__bridge ZrTexture *)p->slots[i].tex;
-            if (g->image_frame - z->used >= g->image_idle) g->evict_buf[n++] = p->slots[i].key;
+            if (g->image_frame - z->used >= g->image_idle) {
+                if (z->pinned) {
+                    if (z->have > 1) drop_mips(g, z);
+                } else {
+                    g->evict_buf[n++] = p->slots[i].key;
+                }
+            }
         }
         for (uint32_t i = 0; i < n; i++) {
             drop_key(g, g->evict_buf[i]);
@@ -1713,16 +1749,20 @@ static void evict_pictures(ZrMtl *g) {
     while (g->image_bytes > g->image_budget) {
         uint64_t oldest = 0;
         uint64_t used = UINT64_MAX;
+        ZrTexture *oldest_tex = nil;
         for (uint32_t i = 0; i < p->cap; i++) {
             if (p->slots[i].key == 0) continue;
             ZrTexture *z = (__bridge ZrTexture *)p->slots[i].tex;
+            if (z->pinned && z->have <= 1) continue;
             if (z->used < g->image_frame && z->used < used) {
                 used = z->used;
                 oldest = p->slots[i].key;
+                oldest_tex = z;
             }
         }
         if (oldest == 0) return; // everything left is in use by this frame: over budget for the frame
-        drop_key(g, oldest);
+        if (oldest_tex && oldest_tex->pinned) drop_mips(g, oldest_tex);
+        else drop_key(g, oldest);
         atomic_fetch_add(&g->img_evictions, 1);
     }
 }
@@ -1785,6 +1825,10 @@ static NSArray *resolve_pictures(ZrMtl *g, id<MTLCommandBuffer> cb, const zr_mtl
         bool created = false;
         if (z) {
             atomic_fetch_add(&g->img_hits, 1);
+            if (!z->pinned && ((im->reserved & ZR_MTL_IMAGE_PINNED) != 0u)) {
+                z->pinned = true;
+                note_uploaded(g, key);
+            }
             if (z->valid < levels_wanted(z, levels) && g->image_frame_bytes >= g->image_frame_budget) {
                 out[idx - 1] = kDeferredPicture;
                 continue;
@@ -1798,6 +1842,7 @@ static NSArray *resolve_pictures(ZrMtl *g, id<MTLCommandBuffer> cb, const zr_mtl
             }
             if ((z = make_picture(g, im)) == nil) continue;
             if (!pic_put(&g->pics, key, z)) continue; // (out of memory for the table: the batch is left undrawn)
+            if (z->pinned) note_uploaded(g, key);
             g->image_bytes += z->bytes;
             g->image_frame_bytes += (uint64_t)im->w * im->h * image_bpp(im->format);
             created = true;
