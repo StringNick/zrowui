@@ -1,5 +1,5 @@
 // The frame of a window on a desktop that draws none for it (GNOME, Weston): a bar with buttons, a shadow, and edges to pull. Four surfaces around the one of
-// the app, in the color of the app. The lower one lies under the app, which leaves its lower corners out (`zlx_win.cut`), so that the round edge shows there.
+// the app, in the color of the app. The lower one lies under the app, which leaves its lower corners out (`zlx_win.corner_r`), so that the round edge shows there.
 #if defined(__linux__) && !defined(__ANDROID__)
 #include "linux_host.h"
 
@@ -14,6 +14,8 @@ enum { EDGE_TOP = 1, EDGE_BOTTOM = 2, EDGE_LEFT = 4, EDGE_RIGHT = 8 };
 
 static bool has_bar(const zlx_win *o) { return o->own_frame && !o->titlebar && zlx.subcompositor && !o->fullscreen; }
 static bool has_edges(const zlx_win *o) { return has_bar(o) && !o->maximized && !o->tiled; }
+// Only hosted windows sync corner radius per frame; desktop_* windows stay square at the bottom so frame and buffer never diverge.
+static bool has_round_bottom(const zlx_win *o) { return o->hosted != 0u && has_edges(o); }
 uint32_t zlx_frame_bar(const zlx_win *o) { return has_bar(o) ? ZLX_BAR : 0u; }
 
 static float clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
@@ -23,6 +25,7 @@ static float outside(const zlx_win *o, float x, float y) {
     float w = (float)o->w, top = -(float)ZLX_BAR, bottom = (float)o->h, r = has_edges(o) ? (float)RADIUS : 0.0f;
     float cx = w * 0.5f, dx = fabsf(x - cx) - w * 0.5f;
     float dy = y < (top + bottom) * 0.5f ? top - y : y - bottom;
+    if (y >= (top + bottom) * 0.5f && !has_round_bottom(o)) r = 0.0f;
     dx += r;
     dy += r;
     float ax = dx > 0.0f ? dx : 0.0f, ay = dy > 0.0f ? dy : 0.0f;
@@ -128,35 +131,48 @@ static void place(zlx_win *o, zlx_piece *p, int32_t x, int32_t y, int32_t w, int
     draw(o, p);
 }
 
-// Of a pixel on the round edge the frame draws all, so the app leaves out each one that is not whole inside.
-static void put_cut(zlx_win *o) {
-    float r = has_edges(o) ? (float)RADIUS * o->scale : 0.0f, in = r - 0.5f;
-    memset(o->cut, 0, sizeof o->cut);
-    for (uint32_t row = 0; row < ZLX_CUT_ROWS && (float)row + 0.5f < r; row++) {
-        float up = r - (float)row - 0.5f, across = sqrtf(fmaxf(in * in - up * up, 0.0f));
-        o->cut[1 + row] = (uint32_t)fmaxf(ceilf(in - across), 0.0f);
-        if (o->cut[1 + row]) o->cut[0] = row + 1u;
+// Smallest column `n` whose pixel center is fully inside the rounded corner: (r - n - 0.5)^2 + (r - row - 0.5)^2 <= (r - 0.5)^2.
+uint32_t zlx_corner_inset(float radius_px, uint32_t row, uint32_t max_n) {
+    if (!(radius_px > 0.0f) || (float)row + 0.5f >= radius_px) return 0u;
+    float in = radius_px - 0.5f;
+    if (!(in > 0.0f)) return 0u;
+    float in2 = in * in, up = radius_px - (float)row - 0.5f, up2 = up * up;
+    uint32_t n = 0u;
+    while (n < max_n) {
+        float across = radius_px - (float)n - 0.5f;
+        if (across <= 0.0f || across * across + up2 <= in2) break;
+        n++;
     }
+    return n;
 }
 
-bool zlx_frame_cuts(const zlx_win *o) { return o->own_frame && !o->titlebar && zlx.subcompositor; }
+float zlx_frame_corner_radius(const zlx_win *o) { return has_round_bottom(o) ? (float)RADIUS * o->scale : 0.0f; }
 
-// The compositor need not blend where the app covers all. NULL: it finds out for itself.
-static void put_opaque(const zlx_win *o) {
-    void *region = zlx_frame_cuts(o) ? NEW(zlx.compositor, wl_compositor_create_region, wl_region, NULL) : NULL;
-    if (region) REQ(region, wl_region_add, 0, 0, (int32_t)o->w, (int32_t)o->h);
-    if (region && o->cut[0]) {
-        REQ(region, wl_region_subtract, 0, (int32_t)o->h - RADIUS, RADIUS, RADIUS);
-        REQ(region, wl_region_subtract, (int32_t)o->w - RADIUS, (int32_t)o->h - RADIUS, RADIUS, RADIUS);
+// Lets clicks in the cut-out lower corners fall through to the frame subsurface for corner resize.
+static void put_input(const zlx_win *o) {
+    void *region = o->corner_r > 0.0f ? NEW(zlx.compositor, wl_compositor_create_region, wl_region, NULL) : NULL;
+    if (region) {
+        int32_t w = (int32_t)o->w, h = (int32_t)o->h;
+        REQ(region, wl_region_add, 0, 0, w, h);
+        float r = (float)RADIUS;
+        for (uint32_t row = 0u; row < (uint32_t)RADIUS && (int32_t)row < h; row++) {
+            float up = r - (float)row - 0.5f, inside = sqrtf(fmaxf(r * r - up * up, 0.0f));
+            int32_t out = (int32_t)floorf(fmaxf(r - inside, 0.0f));
+            if (out > w / 2) out = w / 2;
+            if (out <= 0) continue;
+            REQ(region, wl_region_subtract, 0, h - 1 - (int32_t)row, out, 1);
+            REQ(region, wl_region_subtract, w - out, h - 1 - (int32_t)row, out, 1);
+        }
     }
-    REQ(o->surface, wl_surface_set_opaque_region, region);
+    REQ(o->surface, wl_surface_set_input_region, region);
     zlx_drop(&region, wl_region_destroy);
 }
 
 void zlx_frame_put(zlx_win *o) {
-    int32_t m = has_edges(o) ? ZLX_MARGIN : 0, w = (int32_t)o->w, h = (int32_t)o->h, under = m ? RADIUS : 0;
-    put_cut(o);
-    put_opaque(o);
+    int32_t m = has_edges(o) ? ZLX_MARGIN : 0, w = (int32_t)o->w, h = (int32_t)o->h, under = (m && has_round_bottom(o)) ? RADIUS : 0;
+    o->corner_r = zlx_frame_corner_radius(o);
+    REQ(o->surface, wl_surface_set_opaque_region, NULL);
+    put_input(o);
     if (!has_bar(o)) { m = 0; place(o, &o->pieces[TOP], 0, 0, 0, 0); }
     else place(o, &o->pieces[TOP], -m, -ZLX_BAR - m, w + 2 * m, ZLX_BAR + m);
     place(o, &o->pieces[LEFT], -m, 0, m, h - under);
@@ -179,7 +195,7 @@ void zlx_frame_hover(zlx_win *o, uint32_t hit) {
     if (hit == o->hover) return;
     o->hover = hit;
     redraw(o);
-    if (o->mapped) REQ(o->surface, wl_surface_commit);
+    if (o->mapped && !o->recut_pending) REQ(o->surface, wl_surface_commit);
 }
 
 uint32_t zlx_frame_hit(const zlx_win *o, void *surface, float x, float y) {
@@ -197,6 +213,14 @@ uint32_t zlx_frame_hit(const zlx_win *o, void *surface, float x, float y) {
             if ((edge & (EDGE_LEFT | EDGE_RIGHT)) && wy < -(float)ZLX_BAR + CORNER) edge |= EDGE_TOP;
             if ((edge & (EDGE_LEFT | EDGE_RIGHT)) && wy > h - CORNER) edge |= EDGE_BOTTOM;
             if (edge) return edge;
+        }
+        if (i != TOP) {
+            if (i == BOTTOM && has_edges(o) && wy >= h - CORNER) {
+                if (wx < CORNER) return EDGE_BOTTOM | EDGE_LEFT;
+                if (wx >= w - CORNER) return EDGE_BOTTOM | EDGE_RIGHT;
+                if (wy >= h) return EDGE_BOTTOM;
+            }
+            return ZLX_HIT_NONE;
         }
         for (uint32_t hit = ZLX_HIT_MIN; hit <= ZLX_HIT_CLOSE; hit++) if (fabsf(wx - button_x(o, hit)) <= BUTTON_STEP * 0.5f) return hit;
         return ZLX_HIT_MOVE;

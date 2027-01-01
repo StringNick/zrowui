@@ -77,7 +77,7 @@ _Static_assert(offsetof(zlx_calls, text_insert) == 15u * sizeof(void *) && offse
                offsetof(zlx_calls, key_route) == 27u * sizeof(void *), "the slots of zw_host");
 
 // One of the four surfaces of the frame that is drawn here.
-enum { ZLX_PIECES = 4, ZLX_CUT_ROWS = 80 };
+enum { ZLX_PIECES = 4 };
 typedef struct zlx_piece { void *surface, *sub, *viewport; int32_t x, y, w, h; bool shown; } zlx_piece;
 
 // The text field with the caret, which the input method has to know.
@@ -102,7 +102,8 @@ typedef struct zlx_win {
     uint32_t bg;                // 0xBBGGRR
     int cursor;
     zlx_piece pieces[ZLX_PIECES];
-    uint32_t cut[1 + ZLX_CUT_ROWS];  // what the app leaves out of its picture at the lower corners: how many rows, then the pixels at each end, from the lowest row up
+    float corner_r;             // lower corner radius in physical pixels when we draw the frame; 0 leaves corners square
+    bool recut_pending;         // true after corner shape changed until the next frame buffer is presented
     uint32_t hover;
     bool scripted;              // takes events that a test makes up
     zlx_editor editor;
@@ -164,7 +165,8 @@ enum { ZLX_BAR = 36, ZLX_MARGIN = 14 };
 enum { ZLX_HIT_NONE = 0, ZLX_HIT_MOVE = 16, ZLX_HIT_MIN = 17, ZLX_HIT_MAX = 18, ZLX_HIT_CLOSE = 19 };  // 1..10 are the edges of xdg_toplevel.resize
 uint32_t zlx_frame_bar(const zlx_win *w);             // points the bar takes now
 void zlx_frame_put(zlx_win *w);                       // after a change of the size, the scale or the state; shown with the next commit
-bool zlx_frame_cuts(const zlx_win *w);                 // whether the app is to leave out `cut`, now or at another size
+float zlx_frame_corner_radius(const zlx_win *w);      // lower corner radius in physical pixels; 0 when square
+uint32_t zlx_corner_inset(float radius_px, uint32_t row, uint32_t max_n);  // pixels to leave out on each side of bottom `row`
 void zlx_frame_colour(zlx_win *w, uint32_t bg);
 uint32_t zlx_frame_hit(const zlx_win *w, void *surface, float x, float y);
 void zlx_frame_hover(zlx_win *w, uint32_t hit);

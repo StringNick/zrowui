@@ -298,17 +298,17 @@ static int on_xdg_surface(const void *kind, void *target, uint32_t op, const str
     uint32_t bar = zlx_frame_bar(o), w = o->w, h = o->h;
     if (o->want_w && o->want_h) { w = o->want_w; h = o->want_h > bar ? o->want_h - bar : 1u; }
     else if (is_free && !was_free && o->float_w) { w = o->float_w; h = o->float_h; }
-    bool same = w == o->w && h == o->h, was_cut = o->cut[0] != 0u;
+    bool same = w == o->w && h == o->h, was_rounded = o->corner_r > 0.0f;
     o->w = w;
     o->h = h;
     o->configured = true;
     REQ(o->xdg_surface, xdg_surface_ack_configure, a[0].u);
     zlx_put_size(o);
-    // A new size is shown with the frame the app draws for it. The rest would wait for a frame that nobody needs.
-    if (same) commit(o);
+    // Hold commits across corner-shape changes until the app presents a matching buffer (even if repeated configures arrive).
+    bool recut = !first && was_rounded != (o->corner_r > 0.0f);
+    if (recut) o->recut_pending = true;
+    if (same && !o->recut_pending) commit(o);
     // Seen again: what is on the surface may be old.
-    // So is a picture with other corners.
-    bool recut = same && !first && was_cut != (o->cut[0] != 0u);
     if (o->hosted && (hid || recut)) zh_push(o->hosted, o->suspended ? ZH_EV_WAKE : ZH_EV_FRAME, NULL, 0, NULL, 0, 0, NULL, 0);
     else if (!o->hosted && (hid || recut)) o->calls->on_visibility(o->calls->user);
     else if (!o->hosted && turned) o->calls->on_state(o->calls->user);
@@ -565,14 +565,17 @@ static int32_t lost(void) {
 int32_t zlx_turn(uint32_t timeout_ms, struct pollfd *more, uint32_t count) {
     enum { PASTES = 6, OWN = 2 + PASTES, MORE = 64 };
     if (count > MORE) count = MORE;
+    bool retry_recut = false;
     // An empty commit carries the question for the next frame, whether or not a frame was drawn just now.
     for (int i = 0; i < ZLX_WINDOWS; i++) {
         zlx_win *w = &zlx_wins[i];
         if (!w->used || !w->frames || w->frame_done || !w->mapped) continue;
+        if (w->recut_pending) { retry_recut = true; continue; }
         w->frame_done = NEW(w->surface, wl_surface_frame, wl_callback, NULL);
         zlx_listen_for(w->frame_done, on_frame, w);
         commit(w);
     }
+    if (retry_recut && timeout_ms > 8u) timeout_ms = 8u;
     while (WL(wl_display_prepare_read)(zlx.display) != 0) {
         if (WL(wl_display_dispatch_pending)(zlx.display) < 0) return lost();
         timeout_ms = 0;
@@ -595,6 +598,13 @@ int32_t zlx_turn(uint32_t timeout_ms, struct pollfd *more, uint32_t count) {
         out |= ZLX_TURN_INPUT;
     } else WL(wl_display_cancel_read)(zlx.display);
     if (WL(wl_display_dispatch_pending)(zlx.display) < 0) return lost();
+    if (n == 0 && retry_recut) {
+        for (int i = 0; i < ZLX_WINDOWS; i++) {
+            zlx_win *w = &zlx_wins[i];
+            if (w->used && w->frames && w->recut_pending && w->hosted) zh_push(w->hosted, ZH_EV_FRAME, NULL, 0, NULL, 0, 0, NULL, 0);
+        }
+        out |= ZLX_TURN_WOKEN;
+    }
     if (n > 0 && (fds[1].revents & POLLIN)) {
         uint64_t times;
         ssize_t got = read(g_wake, &times, sizeof times);
@@ -723,11 +733,17 @@ static int32_t linux_cpu_boot_present(uint32_t w, uint32_t h, const float *clear
                             color_px, color_len, color_w, color_h)) {
         return 0;
     }
-    for (uint32_t row = 0; row < win->cut[0] && row < h; row++) {
-        uint32_t *line = (uint32_t *)slot->map + (size_t)(h - 1u - row) * w, n = win->cut[1 + row] < w ? win->cut[1 + row] : w;
-        memset(line, 0, n * 4u);
-        memset(line + w - n, 0, n * 4u);
+    if (win->corner_r > 0.0f) {
+        float max_r = (float)(w < h ? w : h) * 0.5f, r = win->corner_r < max_r ? win->corner_r : max_r;
+        for (uint32_t row = 0; (float)row + 0.5f < r && row < h; row++) {
+            uint32_t n = zlx_corner_inset(r, row, w / 2u);
+            if (!n) continue;
+            uint32_t *line = (uint32_t *)slot->map + (size_t)(h - 1u - row) * w;
+            memset(line, 0, n * 4u);
+            memset(line + w - n, 0, n * 4u);
+        }
     }
+    ((zlx_win *)win)->recut_pending = false;
     slot->busy = true;
     REQ(win->surface, wl_surface_attach, slot->buffer, 0, 0);
     REQ(win->surface, wl_surface_damage, 0, 0, 0x7FFFFFFF, 0x7FFFFFFF);
@@ -830,11 +846,12 @@ static int32_t linux_poll(uint32_t *win, uint32_t *u, float *f, uint64_t *ts_ns,
 static int32_t linux_text(uint8_t *out, size_t cap, uint32_t *len) { return g_heard ? zui_macos_host_event_text(g_wins[g_heard].queue, out, cap, len) : -1; }
 static void linux_frames(uint32_t win, int on) { g_wins[win].w->frames = on != 0; }
 static void linux_cursor(uint32_t win, int kind) { zlx_input_cursor(g_wins[win].w, kind); }
-static void linux_ground(uint32_t win, uint32_t rgb) { zlx_frame_colour(g_wins[win].w, rgb); commit(g_wins[win].w); }
+static void linux_ground(uint32_t win, uint32_t rgb) { zlx_frame_colour(g_wins[win].w, rgb); if (!g_wins[win].w->recut_pending) commit(g_wins[win].w); }
 static void linux_front(uint32_t win) { zlx_raise(g_wins[win].w); }
 static void linux_title(uint32_t win, const char *title) { zlx_name(g_wins[win].w, title); }
 static void *linux_display(void) { return zlx.display; }
-static const uint32_t *linux_cut(uint32_t win) { const zlx_win *w = g_wins[win].w; return w && zlx_frame_cuts(w) ? w->cut : NULL; }
+static float linux_corner_radius(uint32_t win) { const zlx_win *w = g_wins[win].w; return w ? zlx_frame_corner_radius(w) : 0.0f; }
+static void linux_presented(uint32_t win) { if (g_wins[win].w) g_wins[win].w->recut_pending = false; }
 
 static void linux_editor(uint32_t win, const zh_editor *e) {
     if (!e) return;
@@ -866,12 +883,13 @@ static void linux_register_once(void) {
         .editor = linux_editor, .cursor = linux_cursor, .ground = linux_ground, .title = linux_title, .window_drag = linux_window_drag, .front = linux_front,
         .stand = linux_stand, .displays = linux_displays, .ask = zlx_desktop_ask, .info = zlx_desktop_info, .wake = zlx_wake,
         .display = linux_display,
-        .cut = linux_cut,
         .cpu_boot_enabled = linux_cpu_boot_enabled,
         .cpu_boot_present = linux_cpu_boot_present,
         .cpu_boot_retire = linux_cpu_boot_retire,
         .cpu_boot_resume = linux_cpu_boot_resume,
         .watcher = &watcher,
+        .corner_radius = linux_corner_radius,
+        .presented = linux_presented,
     };
     s.uses = UINT64_MAX;  // nothing has to be declared
     // Clipboard, OpenUrl, PickFile, PickFolder, SaveFile, RevealFile

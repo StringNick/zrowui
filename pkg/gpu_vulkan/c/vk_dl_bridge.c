@@ -402,7 +402,6 @@ typedef struct {
     void (ZR_VK_CALL *vkCmdCopyBufferToImage)(VkCommandBuffer, VkNonDispatchable, VkNonDispatchable, VkImageLayout, uint32_t, const ZrVkBufferImageCopy *);
     void (ZR_VK_CALL *vkCmdCopyImageToBuffer)(VkCommandBuffer, VkNonDispatchable, VkImageLayout, VkNonDispatchable, uint32_t, const ZrVkBufferImageCopy *);
     void (ZR_VK_CALL *vkCmdCopyImage)(VkCommandBuffer, VkNonDispatchable, VkImageLayout, VkNonDispatchable, VkImageLayout, uint32_t, const ZrVkImageCopy *);
-    void (ZR_VK_CALL *vkCmdClearColorImage)(VkCommandBuffer, VkNonDispatchable, VkImageLayout, const float *, uint32_t, const ZrVkImageSubresourceRange *);
     void (ZR_VK_CALL *vkCmdBlitImage)(VkCommandBuffer, VkNonDispatchable, VkImageLayout, VkNonDispatchable, VkImageLayout, uint32_t, const ZrVkImageBlit *, int32_t);
     void (ZR_VK_CALL *vkCmdBeginRenderPass)(VkCommandBuffer, const ZrVkRenderPassBeginInfo *, int32_t);
     void (ZR_VK_CALL *vkCmdEndRenderPass)(VkCommandBuffer);
@@ -1243,7 +1242,6 @@ int32_t zr_vk_dev_create(uint64_t inst, uint64_t phys, uint32_t queue_family,
     LOAD_DEV(d, vkCmdCopyBufferToImage);
     LOAD_DEV(d, vkCmdCopyImageToBuffer);
     LOAD_DEV(d, vkCmdCopyImage);
-    LOAD_DEV(d, vkCmdClearColorImage);
     LOAD_DEV(d, vkCmdBlitImage);
     LOAD_DEV(d, vkCmdBeginRenderPass);
     LOAD_DEV(d, vkCmdEndRenderPass);
@@ -2636,35 +2634,52 @@ void zr_vk_cmd_copy_image_to_buf(uint64_t dev, uint64_t cb, uint64_t image, uint
 }
 
 // Both have the size `w` x `h`; `convert` when their formats differ. `src` is in TRANSFER_SRC, `dst` in TRANSFER_DST.
-// `cut` is 0 or the address of uint32_t[1 + rows]: how many of the lowest rows are shorter, then how many pixels each leaves out at both ends, from the
-// lowest up. Those are transparent in `dst`.
-void zr_vk_cmd_image_to_image(uint64_t dev, uint64_t cb, uint64_t src, uint64_t dst, uint32_t w, uint32_t h, int32_t convert, uint64_t cut) {
+void zr_vk_cmd_image_to_image(uint64_t dev, uint64_t cb, uint64_t src, uint64_t dst, uint32_t w, uint32_t h, int32_t convert) {
     ZrVkDeviceObj *d = (ZrVkDeviceObj *)(uintptr_t)dev;
     if (!d || !cb || !src || !dst) return;
-    enum { MOST = 80 };
-    VkCommandBuffer to = (VkCommandBuffer)(uintptr_t)cb;
-    const uint32_t *short_rows = (const uint32_t *)(uintptr_t)cut;
-    uint32_t rows = short_rows ? short_rows[0] : 0u, n = 0u;
-    if (rows > MOST) rows = MOST;
-    if (rows > h) rows = h;
-    if (rows) {
-        const float nothing[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        const ZrVkImageSubresourceRange all = { 1u, 0u, 1u, 0u, 1u };
-        d->vkCmdClearColorImage(to, dst, 7, nothing, 1, &all);
-        zr_vk_cmd_image_barrier(dev, cb, 0x1000u /* TRANSFER */, 0x1000u, 0x1000u /* TRANSFER_WRITE */, 0x1000u, 7, 7, dst);
+    if (convert) {
+        ZrVkImageBlit b = { { 1u, 0u, 0u, 1u }, { { 0, 0, 0 }, { (int32_t)w, (int32_t)h, 1 } }, { 1u, 0u, 0u, 1u }, { { 0, 0, 0 }, { (int32_t)w, (int32_t)h, 1 } } };
+        d->vkCmdBlitImage((VkCommandBuffer)(uintptr_t)cb, src, 6, dst, 7, 1, &b, 0 /* NEAREST */);
+    } else {
+        ZrVkImageCopy c = { { 1u, 0u, 0u, 1u }, { 0, 0, 0 }, { 1u, 0u, 0u, 1u }, { 0, 0, 0 }, { w, h, 1u } };
+        d->vkCmdCopyImage((VkCommandBuffer)(uintptr_t)cb, src, 6, dst, 7, 1, &c);
     }
-    ZrVkImageCopy copies[1 + MOST];
-    ZrVkImageBlit blits[1 + MOST];
-    for (uint32_t i = 0u; i <= rows; i++) {
-        int32_t x = i ? (int32_t)(short_rows[i] < w ? short_rows[i] : w) : 0, y = i ? (int32_t)(h - i) : 0;
-        int32_t right = (int32_t)w - x, below = i ? y + 1 : (int32_t)(h - rows);
-        if (right <= x || below <= y) continue;
-        copies[n] = (ZrVkImageCopy){ { 1u, 0u, 0u, 1u }, { x, y, 0 }, { 1u, 0u, 0u, 1u }, { x, y, 0 }, { (uint32_t)(right - x), (uint32_t)(below - y), 1u } };
-        blits[n++] = (ZrVkImageBlit){ { 1u, 0u, 0u, 1u }, { { x, y, 0 }, { right, below, 1 } }, { 1u, 0u, 0u, 1u }, { { x, y, 0 }, { right, below, 1 } } };
+}
+
+// Clears pixels outside rounded lower corners of radius `radius_px` in `dst` (layout TRANSFER_DST_OPTIMAL, `w` x `h`, 4 bytes/px).
+// `zero_buf` must be a TRANSFER_SRC buffer of zero bytes; at most `zero_bytes / 4` rows/pixels per corner are cleared.
+void zr_vk_cmd_clear_bottom_corners(uint64_t dev, uint64_t cb, uint64_t zero_buf, uint32_t zero_bytes,
+                                    uint64_t dst, uint32_t w, uint32_t h, float radius_px) {
+    ZrVkDeviceObj *d = (ZrVkDeviceObj *)(uintptr_t)dev;
+    if (!d || !d->vkCmdCopyBufferToImage || !cb || !zero_buf || !dst || !w || !h || !(radius_px > 0.0f)) return;
+    uint32_t cap_px = zero_bytes / 4u;
+    enum { MAX_ROWS = 256 };
+    if (cap_px > MAX_ROWS) cap_px = MAX_ROWS;
+    if (cap_px == 0u) return;
+    float max_r = (float)(w < h ? w : h) * 0.5f;
+    float r = radius_px < max_r ? radius_px : max_r;
+    if (r > (float)cap_px) r = (float)cap_px;
+    float in = r - 0.5f;
+    if (!(in > 0.0f)) return;
+    float in2 = in * in;
+    ZrVkBufferImageCopy regs[2 * MAX_ROWS];
+    uint32_t count = 0u;
+    for (uint32_t row = 0u; row < MAX_ROWS && (float)row + 0.5f < r && row < h; row++) {
+        float up = r - (float)row - 0.5f, up2 = up * up;
+        uint32_t n = 0u;
+        while (n < cap_px && n < w / 2u) {
+            float across = r - (float)n - 0.5f;
+            if (across <= 0.0f || across * across + up2 <= in2) break;
+            n++;
+        }
+        if (n == 0u) continue;
+        int32_t y = (int32_t)(h - 1u - row);
+        regs[count++] = (ZrVkBufferImageCopy){ 0u, 0u, 0u, { 1u, 0u, 0u, 1u }, { 0, y, 0 }, { n, 1u, 1u } };
+        regs[count++] = (ZrVkBufferImageCopy){ 0u, 0u, 0u, { 1u, 0u, 0u, 1u }, { (int32_t)(w - n), y, 0 }, { n, 1u, 1u } };
     }
-    if (!n) return;
-    if (convert) d->vkCmdBlitImage(to, src, 6, dst, 7, n, blits, 0 /* NEAREST */);
-    else d->vkCmdCopyImage(to, src, 6, dst, 7, n, copies);
+    if (count == 0u) return;
+    zr_vk_cmd_image_barrier(dev, cb, 0x1000u /* TRANSFER */, 0x1000u, 0x1000u /* TRANSFER_WRITE */, 0x1000u, 7, 7, dst);
+    d->vkCmdCopyBufferToImage((VkCommandBuffer)(uintptr_t)cb, zero_buf, dst, 7, count, regs);
 }
 
 void zr_vk_cmd_begin_render_pass(uint64_t dev, uint64_t cb, uint64_t rp, uint64_t fb,
