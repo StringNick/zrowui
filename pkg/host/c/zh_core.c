@@ -357,6 +357,16 @@ static char *c_text(const uint8_t *text, size_t len) {
     return out;
 }
 
+static char g_app_id[256];
+
+void zh_set_app_id(const uint8_t *id, size_t id_len) {
+    size_t n = id_len < sizeof g_app_id && !(id_len && memchr(id, 0, id_len)) ? id_len : 0u;
+    if (n) memcpy(g_app_id, id, n);
+    g_app_id[n] = 0;
+}
+
+const char *zh_app_id(void) { return g_app_id; }
+
 int32_t zh_open(const uint8_t *title, size_t title_len, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, uint64_t gpu_device) {
     if (!g_system || !g_system->open) return ZH_UNAVAILABLE;
     uint32_t most = g_system->caps & ZH_CAN_MANY_WINDOWS ? ZH_WINDOWS : 1u, win = ZH_FIRST;

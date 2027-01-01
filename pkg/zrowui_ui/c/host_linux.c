@@ -354,7 +354,8 @@ static bool load_wayland(void) {
     return zlx_load("libwayland-client.so.0", rows, sizeof rows / sizeof rows[0]);
 }
 
-static void app_id(char *out, size_t cap) {
+void zlx_app_id(char *out, size_t cap) {
+    if (*zh_app_id()) { snprintf(out, cap, "%s", zh_app_id()); return; }
     char path[1024];
     ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1u);
     path[n > 0 ? n : 0] = 0;
@@ -438,7 +439,7 @@ static bool take_role(zlx_win *w, bool maximized, bool fullscreen) {
     w->toplevel = NEW(w->xdg_surface, xdg_surface_get_toplevel, xdg_toplevel, NULL);
     zlx_listen_for(w->toplevel, on_toplevel, w);
     char id[256];
-    app_id(id, sizeof id);
+    zlx_app_id(id, sizeof id);
     REQ(w->toplevel, xdg_toplevel_set_app_id, id);
     REQ(w->toplevel, xdg_toplevel_set_title, w->title ? w->title : "");
     put_limits(w);

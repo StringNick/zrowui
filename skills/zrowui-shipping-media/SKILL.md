@@ -89,6 +89,23 @@ zroship assets --config zroship.json --platform macos --out "$OUT/assets-macos" 
 | `ios` | `AppIcon.appiconset/` (`Contents.json`, `AppIcon-1024.png`, optional `-dark`/`-tinted`), `LaunchScreen.storyboard`, `SplashBackground.colorset/Contents.json`, optional `SplashLogo.imageset/` | `1024x1024` master PNGs from `icons.source` (plus `icons.ios_dark`, `icons.ios_tinted`) |
 | `android` | `res/mipmap-{mdpi,hdpi,xhdpi,xxhdpi,xxxhdpi}/ic_launcher.png`, adaptive foreground/monochrome, `res/mipmap-anydpi-v26/ic_launcher.xml`, night variants, `res/values/styles_splash.xml`, `res/values-night/styles_splash.xml`, optional `res/drawable/splash_icon.png` | Launcher `48, 72, 96, 144, 192` px; foreground `108, 162, 216, 324, 432` px |
 
+### Icon on Linux
+
+GNOME, KDE and the other Wayland desktops take the name and icon of a running app from an installed `<app id>.desktop`, matched by the id of its window. A window cannot bring a picture along.
+
+- Set the id: `AppConfig.default_with(...).with_app_id("org.example.Notes")`, with `run_windows` the method `app_id` of `Windows`, with a loop of your own `desktop_set_app_id` before the first window. `host_info(.AppId)` gives it back.
+- Without one the id is the file name of the program. That matches a package that installs `/usr/bin/notes` and `notes.desktop`, but never `blood run`, whose program has another name each time.
+- The `.desktop` file is named exactly like the id, or has the line `StartupWMClass=<app id>`. Do not set an id when your packager names the file after the program, unless you add that line.
+- While developing put one into `~/.local/share/applications/org.example.Notes.desktop`:
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Notes
+Exec=/path/to/notes
+Icon=/path/to/icon.png
+```
+
 For macOS DMG backgrounds, `zroship dmg` accepts `dmg.background` in `zroship.json` (defaults: `window_width: 600`, `window_height: 380`, `icon_size: 120`, `app_pos: [165, 190]`, `apps_pos: [435, 190]`). Supply a PNG at `window_width * 2` by `window_height * 2` and 144 DPI (`pHYs` = `5669` px/m). Keep it light behind icon labels because Finder draws DMG icon names in black even in Dark Mode, and keep edges white to avoid seams.
 
 Verify dimensions and DPI on macOS before shipping:

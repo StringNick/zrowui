@@ -59,7 +59,7 @@ View<Msg> (flat arena) -> Reconciler<Msg> (keyed diff) -> EngineContext -> Metal
 
 ## `AppSession<Msg>` & Native macOS Host
 
-- `AppConfig.default_with(title, width, height) -> AppConfig` (chain `.with_integrated_titlebar(height)` on desktop so the view extends under transparent window controls; read `screen.caption` for button insets and set `Style.window_drag(true)` on drag regions)
+- `AppConfig.default_with(title, width, height) -> AppConfig` (chain `.with_integrated_titlebar(height)` on desktop so the view extends under transparent window controls; read `screen.caption` for button insets and set `Style.window_drag(true)` on drag regions; `.with_app_id("org.example.Notes")` names the app for the Linux desktop, see "Icon on Linux" in `zrowui-shipping-media`)
 - `AppSession.new<Msg>(config)` / `AppSession.new_with_text<Msg>(config, move tc)` (always `defer sess.close()`)
 - `sess.mount(move view)` — reconciles `View<Msg>` into `EngineContext`
 - `sess.layout_only()` — runs layout without GPU draw
