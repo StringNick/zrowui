@@ -95,7 +95,7 @@ GNOME, KDE and the other Wayland desktops take the name and icon of a running ap
 
 - Set the id: `AppConfig.default_with(...).with_app_id("org.example.Notes")`, with `run_windows` the method `app_id` of `Windows`, with a loop of your own `desktop_set_app_id` before the first window. `host_info(.AppId)` gives it back.
 - Without one the id is the file name of the program. That matches a package that installs `/usr/bin/notes` and `notes.desktop`, but never `blood run`, whose program has another name each time.
-- The `.desktop` file is named exactly like the id, or has the line `StartupWMClass=<app id>`. Do not set an id when your packager names the file after the program, unless you add that line.
+- The `.desktop` file is named exactly like the id (`<app id>.desktop`; keep the id at most 247 bytes so the filename fits within 255 bytes). Do not set an id when your packager names the file after the program; `StartupWMClass=<app id>` mainly helps X11/XWayland, while Wayland desktops match the filename.
 - While developing put one into `~/.local/share/applications/org.example.Notes.desktop`:
 
 ```ini

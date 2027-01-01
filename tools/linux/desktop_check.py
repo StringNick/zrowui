@@ -90,8 +90,19 @@ def app_id():
 
 program = os.path.basename(os.readlink("/proc/self/exe")).encode()
 check(app_id() == program, "without an id it is the file name of the program")
-for given, want in [(b"org.example.Notes", b"org.example.Notes"), (b"x" * 255, b"x" * 255), (b"x" * 256, program), (b"a\0b", program), (b"", program)]:
-    lib.zh_set_app_id(given, len(given))
+for given, n, want in [
+    (b"org.example.Notes", 17, b"org.example.Notes"),
+    (b"x" * 255, 255, b"x" * 255),
+    (b"x" * 256, 256, program),
+    (b"a\0b", 3, program),
+    (b"org/example", 11, program),
+    (b"a\nb", 3, program),
+    (b"a\x1fb", 3, program),
+    (b"a\x7fb", 3, program),
+    (None, 1, program),
+    (b"", 0, program),
+]:
+    lib.zh_set_app_id(given, n)
     check(app_id() == want, f"the id {given!r}")
 
 

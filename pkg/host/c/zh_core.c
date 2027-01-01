@@ -406,8 +406,17 @@ static char *c_text(const uint8_t *text, size_t len) {
 
 static char g_app_id[256];
 
+static int valid_app_id(const uint8_t *id, size_t len) {
+    if (!id || len == 0u || len >= sizeof g_app_id) return 0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = id[i];
+        if (c < 0x20u || c == 0x7fu || c == '/') return 0;
+    }
+    return 1;
+}
+
 void zh_set_app_id(const uint8_t *id, size_t id_len) {
-    size_t n = id_len < sizeof g_app_id && !(id_len && memchr(id, 0, id_len)) ? id_len : 0u;
+    size_t n = valid_app_id(id, id_len) ? id_len : 0u;
     if (n) memcpy(g_app_id, id, n);
     g_app_id[n] = 0;
 }
