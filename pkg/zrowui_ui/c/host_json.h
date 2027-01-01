@@ -28,25 +28,32 @@ static inline void json_skip_ws(const char **at, const char *end) {
 // The string that starts after the quote at `*at`; `*at` is after its end then. NULL when it does not end.
 static inline char *json_string(const char **at, const char *end, size_t *len) {
     const char *s = *at;
-    char *out = (char *)malloc((size_t)(end - s) + 1u), *o = out;
+    const char *scan = s;
+    while (scan < end && *scan != '"') {
+        if (*scan == '\\') {
+            if (++scan >= end) return NULL;
+        }
+        scan++;
+    }
+    if (scan >= end) return NULL;
+    char *out = (char *)malloc((size_t)(scan - s) + 1u), *o = out;
     if (!out) return NULL;
-    while (s < end && *s != '"') {
+    while (s < scan) {
         if (*s != '\\') { *o++ = *s++; continue; }
-        if (++s >= end) break;
+        if (++s >= scan) { free(out); return NULL; }
         char c = *s++;
         if (c != 'u') { *o++ = c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c == 'b' ? '\b' : c == 'f' ? '\f' : c; continue; }
-        if (end - s < 4) break;
+        if (scan - s < 4) { free(out); return NULL; }
         uint32_t v = json_hex4(s);
         s += 4;
-        if (v >= 0xD800u && v < 0xDC00u && end - s >= 6 && s[0] == '\\' && s[1] == 'u') { v = 0x10000u + ((v - 0xD800u) << 10) + ((json_hex4(s + 2) - 0xDC00u) & 0x3FFu); s += 6; }
+        if (v >= 0xD800u && v < 0xDC00u && scan - s >= 6 && s[0] == '\\' && s[1] == 'u') { v = 0x10000u + ((v - 0xD800u) << 10) + ((json_hex4(s + 2) - 0xDC00u) & 0x3FFu); s += 6; }
         if (v < 0x80u) *o++ = (char)v;
         else if (v < 0x800u) { *o++ = (char)(0xC0u | v >> 6); *o++ = (char)(0x80u | (v & 63u)); }
         else if (v < 0x10000u) { *o++ = (char)(0xE0u | v >> 12); *o++ = (char)(0x80u | (v >> 6 & 63u)); *o++ = (char)(0x80u | (v & 63u)); }
         else { *o++ = (char)(0xF0u | v >> 18); *o++ = (char)(0x80u | (v >> 12 & 63u)); *o++ = (char)(0x80u | (v >> 6 & 63u)); *o++ = (char)(0x80u | (v & 63u)); }
     }
-    if (s >= end) { free(out); return NULL; }
     *o = 0;
-    *at = s + 1;
+    *at = scan + 1;
     *len = (size_t)(o - out);
     return out;
 }
@@ -82,8 +89,6 @@ static inline void json_skip_value(const char **at, const char *end) {
     *at = s;
 }
 
-enum { HOST_ASK_MAX_TYPES = 32 };
-
 typedef struct host_ask {
     char *op;
     char *text; size_t text_len;
@@ -91,8 +96,9 @@ typedef struct host_ask {
     char *name; size_t name_len;
     char *path; size_t path_len;
     bool many, can_create;
-    char *types[HOST_ASK_MAX_TYPES];
+    char **types;
     size_t types_count;
+    size_t types_cap;
 } host_ask;
 
 static inline void host_ask_free(host_ask *a) {
@@ -102,6 +108,7 @@ static inline void host_ask_free(host_ask *a) {
     free(a->name);
     free(a->path);
     for (size_t i = 0; i < a->types_count; i++) free(a->types[i]);
+    free(a->types);
     *a = (host_ask){ 0 };
 }
 
@@ -170,10 +177,17 @@ static inline host_ask host_ask_read(const char *json, size_t len) {
                     at++;
                     size_t tlen = 0;
                     char *tv = json_string(&at, end, &tlen);
-                    if (tv) {
-                        if (a.types_count < HOST_ASK_MAX_TYPES) a.types[a.types_count++] = tv;
-                        else free(tv);
+                    if (!tv) { free(key); host_ask_free(&a); return a; }
+                    if (memchr(tv, '\0', tlen) != NULL) { free(tv); continue; }
+                    if (a.types_count == a.types_cap) {
+                        size_t next = a.types_cap ? a.types_cap * 2u : 8u;
+                        char **grown = (next > a.types_cap && next <= SIZE_MAX / sizeof(char *))
+                            ? (char **)realloc(a.types, next * sizeof(char *)) : NULL;
+                        if (!grown) { free(tv); free(key); host_ask_free(&a); return a; }
+                        a.types = grown;
+                        a.types_cap = next;
                     }
+                    a.types[a.types_count++] = tv;
                 } else json_skip_value(&at, end);
             }
         } else {

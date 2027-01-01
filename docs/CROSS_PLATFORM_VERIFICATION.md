@@ -74,7 +74,7 @@ tools/verify_windows.sh
 ```
 
 ```powershell
-# Windows 10/11 x64 host (VS Developer PowerShell + Clang 16+ + lld-link + Blood 0.0.28):
+# Windows 10/11 x64 host (VS Developer PowerShell + Clang 16+ + lld-link + Blood 0.0.29):
 .\tools\build_windows_ci.ps1 -Arch x64
 .\tools\build_windows_ci.ps1 -Arch arm64 -SkipTests
 ```
@@ -133,6 +133,9 @@ tools/linux/run.sh blood test pkg/platform_linux pkg/gpu_vulkan pkg/text_engine
 
 # A window by hand: under a compositor of wlroots `hand` moves the mouse, types and drags.
 blood build app/window_probe --dev -o /tmp/probe && /tmp/probe
+
+# What the file dialogs ask of the desktop portal, with a portal that is played on a bus of its own. No dialog opens.
+/usr/bin/python3 tools/linux/chooser_check.py
 ```
 
 ### A window on x86_64 with an NVIDIA card
@@ -150,8 +153,13 @@ Run in December 2026 on Pop!_OS 26.04 with a GeForce RTX 3070 Ti and driver 595.
 - A shader of an application, `app/guide_examples/lens_app`, in a window under sway on the card and on llvmpipe. A test picture with its words, the
   time, the ground and two pictures differs from the one on a Mac by 1 of 255 at most, on both.
 - The tests of `gpu_vulkan`, `ffi_shims`, `platform_linux`, `render` and `zrowui_ui` pass on the card and on llvmpipe.
+- **The frame that the app draws itself**: `python3 tools/linux/frame_check.py` lays it and the picture of the app over each other, pixel by pixel, at
+  seven scales and in each state of a window. It needs no compositor.
 
-Not run: AMD and Intel cards, GNOME, KDE, an X11 session, a window on a real screen with fractional scale, arm64 with a real card.
+In January 2027 `counter_demo` ran on GNOME Shell 46 without a screen, with an Intel Iris Xe and Mesa 25.2.8, at 1 and 1.25: its corners are round
+while it floats, and square when it is maximized, fullscreen or as high as the screen.
+
+Not run: AMD cards, the rest of the list above on Intel and GNOME, KDE, an X11 session, a window on a real screen with fractional scale, arm64 with a real card.
 
 The processor draws the first pictures of a window, until the graphics device has what the frame needs. Release builds with Blood 0.0.25, 3 starts each,
 from the start of the process to the first picture that the app hands to sway:
