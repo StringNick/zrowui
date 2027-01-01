@@ -142,6 +142,14 @@ static int run(char **a) {
 #endif
 }
 
+static int takes_next_arg(const char *x) {
+    return is(x, "-o") || is(x, "-L") || is(x, "-l") || is(x, "-I") || is(x, "-isystem")
+        || is(x, "-iquote") || is(x, "-idirafter") || is(x, "-imacros") || is(x, "-isysroot")
+        || is(x, "-include") || is(x, "-MF") || is(x, "-MT") || is(x, "-MQ") || is(x, "-x")
+        || is(x, "-D") || is(x, "-U") || is(x, "-B") || is(x, "-T") || is(x, "-mllvm")
+        || is(x, "-target") || is(x, "-Xlinker");
+}
+
 int main(int n, char **a) {
     const char *zig = getenv("ZIG");
     char **out = calloc((size_t)n + 8u, sizeof *out);
@@ -149,11 +157,20 @@ int main(int n, char **a) {
     int at = 0, lib_dir_count = 0, compile = 0, cpp = 0, asks = n > 1 && is(a[1], "-v"), oom = 0;
     if (!out || !lib_dirs) { free(out); free(lib_dirs); fprintf(stderr, "cc: out of memory\n"); return 1; }
     for (int i = 1; i < n; i++) {
+        if (is(a[i], "-Xclang") && i + 1 < n) {
+            if (is(a[i + 1], "-header-include-file") && i + 3 < n && is(a[i + 2], "-Xclang")) i += 3;
+            else i += 1;
+            continue;
+        }
+        if (takes_next_arg(a[i]) && i + 1 < n) {
+            if (is(a[i], "-L")) lib_dirs[lib_dir_count++] = a[i + 1];
+            i++;
+            continue;
+        }
         if (is(a[i], "-c") || is(a[i], "-E")) compile = 1;
         if (ends(a[i], ".cc")) cpp = 1;
         if (is(a[i], "--version") || starts(a[i], "-print-prog-name")) asks = 1;
         if (starts(a[i], "-L") && a[i][2]) lib_dirs[lib_dir_count++] = a[i] + 2;
-        else if (is(a[i], "-L") && i + 1 < n) { lib_dirs[lib_dir_count++] = a[i + 1]; i++; }
     }
     out[at++] = (char *)(zig ? zig : "zig");
     out[at++] = cpp ? "c++" : "cc";
@@ -168,6 +185,12 @@ int main(int n, char **a) {
         if (is(x, "-Xclang") && i + 1 < n) {
             if (is(a[i + 1], "-header-include-file") && i + 3 < n && is(a[i + 2], "-Xclang")) i += 3;
             else i += 1;
+            continue;
+        }
+        if (takes_next_arg(x) && i + 1 < n) {
+            // Forward paired options and their operands verbatim so e.g. -o lib/windows-x64/zrowui_harfbuzz.lib is never rewritten.
+            out[at++] = x;
+            out[at++] = a[++i];
             continue;
         }
         if (is(x, "--")) continue;

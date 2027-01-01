@@ -259,7 +259,14 @@ EOF
     # Confirm truncated -Xclang followed by a real flag does not swallow the unrelated arg
     ZIG="$zig_bin" "$wincc" "$cc_dir/main.o" -L"$cc_dir/vendor/lib/windows-x64" zrowui_harfbuzz.lib -Xclang -header-include-file -lfoo -o "$cc_dir/t_xclang_noswallow.exe"
     file "$cc_dir/t_xclang_noswallow.exe" | grep -q "PE32+" || { echo "FAIL: t_xclang_noswallow.exe is not PE32+" >&2; exit 1; }
-    echo "  passed 13 wincc regression link checks (PE32+)"
+    # Confirm option operand -o <dir>/lib/windows-x64/zrowui_harfbuzz.lib is never redirected onto the sibling -gnu archive
+    mkdir -p "$cc_dir/out_guard/lib/windows-x64" "$cc_dir/out_guard/lib/windows-x64-gnu"
+    cp "$hb_gnu" "$cc_dir/out_guard/lib/windows-x64-gnu/libzrowui_harfbuzz.a"
+    out_target="$cc_dir/out_guard/lib/windows-x64/zrowui_harfbuzz.lib"
+    ZIG="$zig_bin" "$wincc" "$cc_dir/hb_only.o" -L"$cc_dir/vendor/lib/windows-x64" -lzrowui_harfbuzz -o "$out_target"
+    file "$out_target" | grep -q "PE32+" || { echo "FAIL: -o operand $out_target was not written as PE32+" >&2; exit 1; }
+    cmp -s "$hb_gnu" "$cc_dir/out_guard/lib/windows-x64-gnu/libzrowui_harfbuzz.a" || { echo "FAIL: sibling -gnu archive was modified by -o rewrite" >&2; exit 1; }
+    echo "  passed 14 wincc regression link checks (PE32+)"
 }
 
 if [ "$RUN_C" = "1" ]; then
