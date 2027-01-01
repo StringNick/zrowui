@@ -215,7 +215,16 @@ typedef struct lx_chooser_job {
     bool many;
     char *start;
     char *name;
+    char *types[HOST_ASK_MAX_TYPES];
+    size_t types_count;
 } lx_chooser_job;
+
+static void chooser_free(lx_chooser_job *job) {
+    free(job->start);
+    free(job->name);
+    for (size_t i = 0; i < job->types_count; i++) free(job->types[i]);
+    free(job);
+}
 
 static void bus_opt_bool(bus_iter *dict, const char *key, bool val) {
     bus_iter ent, var;
@@ -254,6 +263,65 @@ static void bus_opt_bytes(bus_iter *dict, const char *key, const char *val) {
     bus.dbus_message_iter_close_container(dict, &ent);
 }
 
+// An ending as `.json`, or a MIME type as `video/mp4` or `image/*`. Anything else is no type: one bad rule makes the portal refuse the whole ask.
+static bool is_type(const char *t) { return *t == '.' ? t[1] != 0 : strchr(t, '/') != NULL; }
+
+// One filter with all the types, named after them: `*.json, video/mp4`. None when there is no type, or when one of them is any file.
+static void bus_opt_filters(bus_iter *dict, char *const *types, size_t count) {
+    size_t good = 0, longest = 0, all = 1;
+    for (size_t i = 0; i < count; i++) {
+        if (!strcmp(types[i], "*/*")) return;
+        if (!is_type(types[i])) continue;
+        size_t n = strlen(types[i]);
+        good++;
+        all += n + 3u;
+        if (n > longest) longest = n;
+    }
+    if (!good) return;
+    char *label = (char *)malloc(all), *glob = (char *)malloc(longest * 4u + 2u), *to = label;
+    if (!label || !glob) { free(label); free(glob); return; }
+    for (size_t i = 0; i < count; i++) {
+        if (is_type(types[i])) to += sprintf(to, "%s%s%s", to == label ? "" : ", ", *types[i] == '.' ? "*" : "", types[i]);
+    }
+    const char *key = "filters";
+    bus_iter ent, var, list, filter, rules, rule;
+    bus.dbus_message_iter_open_container(dict, 'e', NULL, &ent);
+    bus.dbus_message_iter_append_basic(&ent, 's', &key);
+    bus.dbus_message_iter_open_container(&ent, 'v', "a(sa(us))", &var);
+    bus.dbus_message_iter_open_container(&var, 'a', "(sa(us))", &list);
+    bus.dbus_message_iter_open_container(&list, 'r', NULL, &filter);
+    bus.dbus_message_iter_append_basic(&filter, 's', &label);
+    bus.dbus_message_iter_open_container(&filter, 'a', "(us)", &rules);
+    for (size_t i = 0; i < count; i++) {
+        if (!is_type(types[i])) continue;
+        uint32_t kind = *types[i] == '.' ? 0u : 1u;  // a glob, or a MIME type
+        const char *value = types[i];
+        if (kind == 0u) {
+            // The portal tells `.MP4` from `.mp4`, so a letter stands for both.
+            char *g = glob;
+            *g++ = '*';
+            for (const char *c = types[i]; *c; c++) {
+                char low = (char)(*c | 32);
+                if (low >= 'a' && low <= 'z') { *g++ = '['; *g++ = low; *g++ = (char)(low - 32); *g++ = ']'; }
+                else *g++ = *c;
+            }
+            *g = 0;
+            value = glob;
+        }
+        bus.dbus_message_iter_open_container(&rules, 'r', NULL, &rule);
+        bus.dbus_message_iter_append_basic(&rule, 'u', &kind);
+        bus.dbus_message_iter_append_basic(&rule, 's', &value);
+        bus.dbus_message_iter_close_container(&rules, &rule);
+    }
+    bus.dbus_message_iter_close_container(&filter, &rules);
+    bus.dbus_message_iter_close_container(&list, &filter);
+    bus.dbus_message_iter_close_container(&var, &list);
+    bus.dbus_message_iter_close_container(&ent, &var);
+    bus.dbus_message_iter_close_container(dict, &ent);
+    free(label);
+    free(glob);
+}
+
 static char *decode_file_uri(const char *uri) {
     if (strncmp(uri, "file://", 7) != 0) return NULL;
     const char *s = uri + 7;
@@ -278,7 +346,7 @@ static void *run_file_chooser(void *arg) {
     if (!c) {
         zh_push_answer(job->id, ZH_ANSWER_UNAVAILABLE, NULL, 0);
         zlx_wake();
-        free(job->start); free(job->name); free(job);
+        chooser_free(job);
         return NULL;
     }
     bus.dbus_bus_add_match(c, "type='signal',interface='org.freedesktop.portal.Request',member='Response'", NULL);
@@ -291,7 +359,7 @@ static void *run_file_chooser(void *arg) {
         bus_leave(c);
         zh_push_answer(job->id, ZH_ANSWER_FAILED, NULL, 0);
         zlx_wake();
-        free(job->start); free(job->name); free(job);
+        chooser_free(job);
         return NULL;
     }
     bus_iter at, opts;
@@ -304,6 +372,7 @@ static void *run_file_chooser(void *arg) {
     if (job->kind == 1) bus_opt_bool(&opts, "directory", true);
     if (job->kind == 2 && job->name && *job->name) bus_opt_str(&opts, "current_name", job->name);
     if (job->start && *job->start) bus_opt_bytes(&opts, "current_folder", job->start);
+    bus_opt_filters(&opts, job->types, job->types_count);
     bus.dbus_message_iter_close_container(&at, &opts);
     void *reply = bus.dbus_connection_send_with_reply_and_block(c, m, 5000, NULL);
     bus.dbus_message_unref(m);
@@ -321,7 +390,7 @@ static void *run_file_chooser(void *arg) {
         bus_leave(c);
         zh_push_answer(job->id, ZH_ANSWER_UNAVAILABLE, NULL, 0);
         zlx_wake();
-        free(job->start); free(job->name); free(job);
+        chooser_free(job);
         return NULL;
     }
     bool answered = false;
@@ -378,11 +447,12 @@ static void *run_file_chooser(void *arg) {
     zlx_wake();
     free(handle_path);
     bus_leave(c);
-    free(job->start); free(job->name); free(job);
+    chooser_free(job);
     return NULL;
 }
 
-static int32_t spawn_chooser(uint64_t id, int kind, bool many, const char *start, const char *name) {
+// Takes the types out of `ask`.
+static int32_t spawn_chooser(uint64_t id, int kind, bool many, const char *start, const char *name, host_ask *ask) {
     lx_chooser_job *job = (lx_chooser_job *)calloc(1, sizeof *job);
     if (!job) return ZH_UNAVAILABLE;
     job->id = id;
@@ -390,9 +460,14 @@ static int32_t spawn_chooser(uint64_t id, int kind, bool many, const char *start
     job->many = many;
     if (start && *start) job->start = strdup(start);
     if (name && *name) job->name = strdup(name);
+    if (kind != 1) {
+        memcpy(job->types, ask->types, sizeof job->types);
+        job->types_count = ask->types_count;
+        ask->types_count = 0;
+    }
     pthread_t t;
     if (pthread_create(&t, NULL, run_file_chooser, job)) {
-        free(job->start); free(job->name); free(job);
+        chooser_free(job);
         return ZH_UNAVAILABLE;
     }
     pthread_detach(t);
@@ -410,11 +485,11 @@ int32_t zlx_desktop_ask(uint64_t id, const char *json, size_t len) {
         zh_push_answer(id, ok ? ZH_ANSWER_OK : ZH_ANSWER_FAILED, ok ? NULL : why, ok ? 0 : sizeof why - 1u);
         rc = ZH_OK;
     } else if (ask.op && !strcmp(ask.op, "PickFile")) {
-        rc = spawn_chooser(id, 0, ask.many, NULL, NULL);
+        rc = spawn_chooser(id, 0, ask.many, NULL, NULL, &ask);
     } else if (ask.op && !strcmp(ask.op, "PickFolder")) {
-        rc = spawn_chooser(id, 1, false, ask.start, NULL);
+        rc = spawn_chooser(id, 1, false, ask.start, NULL, &ask);
     } else if (ask.op && !strcmp(ask.op, "SaveFile")) {
-        rc = spawn_chooser(id, 2, false, ask.start, ask.name);
+        rc = spawn_chooser(id, 2, false, ask.start, ask.name, &ask);
     } else if (ask.op && ask.path && !strcmp(ask.op, "RevealFile")) {
         int32_t s = zui_lx_reveal(ask.path, ask.path_len);
         if (s == OS_OK) zh_push_answer(id, ZH_ANSWER_OK, NULL, 0);
