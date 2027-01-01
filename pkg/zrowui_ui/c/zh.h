@@ -159,6 +159,8 @@ int32_t zh_text(uint8_t *out, size_t cap, uint32_t *len);
 uint64_t zh_surface(uint32_t win, uint32_t *kind, uint32_t *generation);
 // The connection a surface of Wayland belongs to, 0 for the others.
 uint64_t zh_surface_display(void);
+// Bottom corner radius in physical pixels when the app draws the window frame; 0 leaves corners square.
+float zh_surface_corner_radius(uint32_t win);
 // The app holds nothing of any surface up to `generation` any more. The system may be waiting for this.
 void zh_surface_done(uint32_t win, uint32_t generation);
 // A frame of this size is on its way to the display.
@@ -294,6 +296,8 @@ typedef struct zh_system {
     const zh_tray *tray;
     int32_t (*menu_bar)(const uint8_t *rows, size_t len, uint32_t top, const uint32_t *states, size_t words);
     const zh_watcher *watcher;
+    float (*corner_radius)(uint32_t win);  // `zh_surface_corner_radius`; appended to preserve earlier offsets
+    void (*presented)(uint32_t win);       // called after a frame was presented to the window
 } zh_system;
 
 void zh_register(const zh_system *system);

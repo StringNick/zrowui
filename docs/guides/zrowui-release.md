@@ -1,6 +1,6 @@
 ZrowUI does not include a desktop packager or updater. Package, sign, and update desktop apps with an external tool of your choice.
 
-One standalone option is [Zroship v0.3.0](https://github.com/StringNick/zroship). ZrowUI does not depend on Zroship, and you can swap in another release tool at any time.
+One standalone option is [Zroship v0.3.1](https://github.com/StringNick/zroship). ZrowUI does not depend on Zroship, and you can swap in another release tool at any time.
 
 For iOS and Android, keep using `zrowui run`, `zrowui pack ios`, `zrowui pack android`, `zrowui bench ios|android`, and `zrowui shaders` with `zrowui.pack.json`.
 
@@ -15,7 +15,7 @@ zrowui export ios app/bench_demo_mobile --build-num 42 --out ios-input
 
 `android-input/android.json` points to the manifest, resources, DEX and native libraries. No debug key is used. `ios-input/ios.json` points to a device `.app` that still needs distribution signing. Use `--simulator` for a local iOS build instead. The JSON files use absolute paths. Keep the directories in place until packaging finishes.
 
-Pass these inputs to an external packager such as Zroship v0.3.0:
+Pass these inputs to an external packager such as Zroship v0.3.1:
 
 ```sh
 zroship doctor ios --json
@@ -27,19 +27,19 @@ zroship pack android --config android-input/android.json --format aab --out Demo
 zroship release android --channel internal --package com.example.app --file Demo.aab --dry-run
 ```
 
-Replace `--dry-run` with `--upload` only when you intend to submit the signed build to App Store Connect or Google Play. See Zroship's [TestFlight guide](https://github.com/StringNick/zroship/blob/v0.3.0/docs/testflight.md) and [Android release guide](https://github.com/StringNick/zroship/blob/v0.3.0/docs/android-release.md).
+Replace `--dry-run` with `--upload` only when you intend to submit the signed build to App Store Connect or Google Play. See Zroship's [TestFlight guide](https://github.com/StringNick/zroship/blob/v0.3.1/docs/testflight.md) and [Android release guide](https://github.com/StringNick/zroship/blob/v0.3.1/docs/android-release.md).
 
 ## Install Zroship
 
 On macOS 15+ (Apple silicon) or Linux (ARM64 or x86-64, glibc 2.34+):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/StringNick/zroship/v0.3.0/install.sh | sh -s -- --release v0.3.0
+curl -fsSL https://raw.githubusercontent.com/StringNick/zroship/v0.3.1/install.sh | sh -s -- --release v0.3.1
 export PATH="$HOME/.local/bin:$PATH"
 zroship --version
 ```
 
-To build from source, run `sh install.sh` inside a Zroship checkout with Blood 0.0.28 and native build tools.
+To build from source, run `sh install.sh` inside a Zroship checkout with Blood 0.0.29 and native build tools.
 
 ## Build a macOS DMG and try a channel release
 

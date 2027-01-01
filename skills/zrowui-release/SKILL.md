@@ -1,31 +1,31 @@
 ---
 name: zrowui-release
-description: Handoff for desktop app packaging, installers, signing, delta patches, mobile store delivery, and updates using external tools such as standalone Zroship v0.3.0. Use when shipping apps or choosing between external release tools and mobile zrowui commands. For releasing zrowui itself use zrowui-lib-release.
+description: Handoff for desktop app packaging, installers, signing, delta patches, mobile store delivery, and updates using external tools such as standalone Zroship v0.3.1. Use when shipping apps or choosing between external release tools and mobile zrowui commands. For releasing zrowui itself use zrowui-lib-release.
 ---
 
 # Desktop Releases and Updates
 
-ZrowUI has no built-in desktop packager or updater and does not depend on Zroship. Package, sign, and update desktop apps with any external tool. One standalone option is [Zroship v0.3.0](https://github.com/StringNick/zroship), which needs no UI framework or hosted service.
+ZrowUI has no built-in desktop packager or updater and does not depend on Zroship. Package, sign, and update desktop apps with any external tool. One standalone option is [Zroship v0.3.1](https://github.com/StringNick/zroship), which needs no UI framework or hosted service.
 
 Mobile stays in `zrowui`, configured with `zrowui.pack.json` and backed by `zrowui_mobile` (`pkg/mobile`):
 
 - `zrowui run ios|android`
 - `zrowui pack ios|android`
-- `zrowui export ios|android PACKAGE --out NEW_DIR --build-num N` prepares `ios.json` or `android.json` for an external packager. The iOS device bundle is unsigned. Android exports DEX, native libraries, resources and a manifest without using a debug key. Keep the output directory in place. Zroship v0.3.0 consumes these inputs via `zroship build|pack ios|android` and uploads finished store artifacts via `zroship release ios|android`.
+- `zrowui export ios|android PACKAGE --out NEW_DIR --build-num N` prepares `ios.json` or `android.json` for an external packager. The iOS device bundle is unsigned. Android exports DEX, native libraries, resources and a manifest without using a debug key. Keep the output directory in place. Zroship v0.3.1 consumes these inputs via `zroship build|pack ios|android` and uploads finished store artifacts via `zroship release ios|android`.
 - `zrowui bench ios|android`
 - `zrowui shaders`
 
-## Install standalone Zroship v0.3.0
+## Install standalone Zroship v0.3.1
 
 Prebuilt CLI hosts are macOS 15+ (Apple silicon) and Linux (ARM64 or x86-64, glibc 2.34+):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/StringNick/zroship/v0.3.0/install.sh | sh -s -- --release v0.3.0
+curl -fsSL https://raw.githubusercontent.com/StringNick/zroship/v0.3.1/install.sh | sh -s -- --release v0.3.1
 export PATH="$HOME/.local/bin:$PATH"
 zroship --version
 ```
 
-To build from source instead, run `sh install.sh` in a Zroship checkout with Blood 0.0.28 and native build tools.
+To build from source instead, run `sh install.sh` in a Zroship checkout with Blood 0.0.29 and native build tools.
 
 ## Common Zroship commands
 

@@ -10,6 +10,7 @@
 #if !(defined(__APPLE__) && TARGET_OS_IPHONE) || defined(ZH_BUILDER)
 #include "zh.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -121,7 +122,52 @@ typedef struct zh_event {
     uint32_t text_len;
 } zh_event;
 
-static const zh_system *g_system;
+static _Atomic(const zh_system *) g_system;
+
+static inline const zh_system *load_system(void) {
+    return atomic_load_explicit(&g_system, memory_order_acquire);
+}
+
+#if defined(_WIN32)
+#if defined(_MSC_VER)
+void zh_host_auto_register_none(void) {}
+extern void zh_host_auto_register(void);
+#if defined(_M_IX86)
+#pragma comment(linker, "/alternatename:_zh_host_auto_register=_zh_host_auto_register_none")
+#else
+#pragma comment(linker, "/alternatename:zh_host_auto_register=zh_host_auto_register_none")
+#endif
+#else
+__attribute__((weak)) void zh_host_auto_register(void) {}
+#endif
+static INIT_ONCE g_system_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK run_auto_register_win(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    if (!load_system()) zh_host_auto_register();
+    return TRUE;
+}
+static inline void ensure_system(void) {
+    if (!load_system()) InitOnceExecuteOnce(&g_system_once, run_auto_register_win, NULL, NULL);
+}
+#elif (defined(__APPLE__) && !TARGET_OS_IPHONE) || (defined(__linux__) && !defined(__ANDROID__))
+__attribute__((weak)) void zh_host_auto_register(void) {}
+static pthread_once_t g_system_once = PTHREAD_ONCE_INIT;
+static void run_auto_register(void) {
+    if (!load_system()) zh_host_auto_register();
+}
+static inline void ensure_system(void) {
+    if (!load_system()) pthread_once(&g_system_once, run_auto_register);
+}
+#else
+static inline void ensure_system(void) {}
+#endif
+
+static inline const zh_system *current_system(void) {
+    ensure_system();
+    return load_system();
+}
 
 // Grows, so that nothing the system said is ever dropped. Moves, frames and screens are folded, so it stays short.
 static zh_event *g_ring;
@@ -148,7 +194,7 @@ static zh_window *window_at(uint32_t win) { return win && win <= ZH_WINDOWS ? &g
 // Windows open and close on the thread of the app, which is the only one that asks here.
 static const zh_system *system_of(uint32_t win) {
     zh_window *w = window_at(win);
-    return w && w->open ? g_system : NULL;
+    return w && w->open ? load_system() : NULL;
 }
 
 uint64_t zh_now_ns(void) {
@@ -170,7 +216,7 @@ uint64_t zh_now_ns(void) {
 #endif
 }
 
-void zh_register(const zh_system *system) { g_system = system; }
+void zh_register(const zh_system *system) { atomic_store_explicit(&g_system, system, memory_order_release); }
 
 static zh_event *newest(void) { return g_len ? &g_ring[(g_head + g_len - 1u) % g_cap] : NULL; }
 
@@ -192,7 +238,8 @@ static zh_event *slot(void) {
 
 static void nudge(void) {
     zh_cond_signal(&g_more);
-    if (g_system && g_system->wake) g_system->wake();
+    const zh_system *s = load_system();
+    if (s && s->wake) s->wake();
 }
 
 static void push_locked(uint32_t win, int32_t kind, const uint32_t *u, uint32_t un, const float *f, uint32_t fn, uint64_t ts_ns, const char *text, size_t text_len) {
@@ -368,14 +415,15 @@ void zh_set_app_id(const uint8_t *id, size_t id_len) {
 const char *zh_app_id(void) { return g_app_id; }
 
 int32_t zh_open(const uint8_t *title, size_t title_len, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, uint64_t gpu_device) {
-    if (!g_system || !g_system->open) return ZH_UNAVAILABLE;
-    uint32_t most = g_system->caps & ZH_CAN_MANY_WINDOWS ? ZH_WINDOWS : 1u, win = ZH_FIRST;
+    const zh_system *s = current_system();
+    if (!s || !s->open) return ZH_UNAVAILABLE;
+    uint32_t most = s->caps & ZH_CAN_MANY_WINDOWS ? ZH_WINDOWS : 1u, win = ZH_FIRST;
     while (win <= most && g_windows[win].open) win++;
     char *name = win <= most ? c_text(title, title_len) : NULL;
     if (!name) return ZH_UNAVAILABLE;
     g_windows[win].open = 1;
     g_windows[win].ground = NO_GROUND;
-    int32_t rc = g_system->open(win, name, w, h, bg_rgb, flags, (void *)(uintptr_t)gpu_device);
+    int32_t rc = s->open(win, name, w, h, bg_rgb, flags, (void *)(uintptr_t)gpu_device);
     free(name);
     if (rc == ZH_OK) return (int32_t)win;
     forget_window(win);
@@ -407,7 +455,7 @@ uint32_t zh_stand(uint32_t win, float *f, size_t fn) {
 }
 
 void zh_set_place(uint32_t win, const float *f, size_t fn) { const zh_system *s = system_of(win); if (s && s->place && fn >= 4u) s->place(win, f); }
-uint32_t zh_displays(float *f, size_t fn) { return g_system && g_system->displays ? g_system->displays(f, fn / 4u > UINT32_MAX ? UINT32_MAX : (uint32_t)(fn / 4u)) : 0u; }
+uint32_t zh_displays(float *f, size_t fn) { const zh_system *s = current_system(); return s && s->displays ? s->displays(f, fn / 4u > UINT32_MAX ? UINT32_MAX : (uint32_t)(fn / 4u)) : 0u; }
 uint64_t zh_native(uint32_t win) { const zh_system *s = system_of(win); return s && s->native ? s->native(win) : 0u; }
 
 void zh_close(uint32_t win) {
@@ -418,12 +466,13 @@ void zh_close(uint32_t win) {
 }
 
 static int g_tray;
-static const zh_tray *tray_now(void) { return g_tray ? g_system->tray : NULL; }
+static const zh_tray *tray_now(void) { const zh_system *s = load_system(); return g_tray && s ? s->tray : NULL; }
 
 int32_t zh_tray_open(void) {
     if (g_tray) return ZH_OK;
-    if (!g_system || !g_system->tray) return ZH_UNAVAILABLE;
-    int32_t rc = g_system->tray->open();
+    const zh_system *s = current_system();
+    if (!s || !s->tray) return ZH_UNAVAILABLE;
+    int32_t rc = s->tray->open();
     g_tray = rc == ZH_OK;
     return rc;
 }
@@ -444,19 +493,20 @@ void zh_tray_text(const uint8_t *beside, size_t beside_len, const uint8_t *tip, 
 int32_t zh_tray_menu(const uint8_t *rows, size_t len, uint32_t top, int32_t clicks) { const zh_tray *t = tray_now(); return t ? t->menu(rows, len, top, clicks) : ZH_UNAVAILABLE; }
 int32_t zh_tray_place(float *f, size_t fn) { const zh_tray *t = tray_now(); return t && fn >= 8u ? t->place(f) : 0; }
 
-int32_t zh_menu_bar(const uint8_t *rows, size_t len, uint32_t top, const uint32_t *states, size_t words) { return g_system && g_system->menu_bar ? g_system->menu_bar(rows, len, top, states, words) : ZH_UNAVAILABLE; }
+int32_t zh_menu_bar(const uint8_t *rows, size_t len, uint32_t top, const uint32_t *states, size_t words) { const zh_system *s = current_system(); return s && s->menu_bar ? s->menu_bar(rows, len, top, states, words) : ZH_UNAVAILABLE; }
 
-int32_t zh_watch(uint32_t slot, uint32_t what, int32_t of) { return g_system && g_system->watcher && slot < ZH_WATCHES ? g_system->watcher->start(slot, what, of) : ZH_UNAVAILABLE; }
-void zh_watch_stop(uint32_t slot) { if (g_system && g_system->watcher && slot < ZH_WATCHES) g_system->watcher->stop(slot); }
-uint64_t zh_watched(void) { return g_system && g_system->watcher ? g_system->watcher->told() : 0u; }
+int32_t zh_watch(uint32_t slot, uint32_t what, int32_t of) { const zh_system *s = current_system(); return s && s->watcher && slot < ZH_WATCHES ? s->watcher->start(slot, what, of) : ZH_UNAVAILABLE; }
+void zh_watch_stop(uint32_t slot) { const zh_system *s = current_system(); if (s && s->watcher && slot < ZH_WATCHES) s->watcher->stop(slot); }
+uint64_t zh_watched(void) { const zh_system *s = current_system(); return s && s->watcher ? s->watcher->told() : 0u; }
 
-void zh_stay(void) { if (g_system && g_system->stay) g_system->stay(); }
+void zh_stay(void) { const zh_system *s = current_system(); if (s && s->stay) s->stay(); }
 
 int32_t zh_wait(uint32_t timeout_ms) {
+    const zh_system *s = current_system();
     zh_lock_acquire();
     int ready = g_len || g_woken || g_stopped;
     int stopped = g_stopped;
-    if (!ready && !(g_system && g_system->wait)) {
+    if (!ready && !(s && s->wait)) {
         zh_deadline_t until = after_ms(timeout_ms);
         int rc = 0;
         while (!g_len && !g_woken && !g_stopped && rc == 0) rc = zh_cond_wait_until(&g_more, until);
@@ -466,7 +516,8 @@ int32_t zh_wait(uint32_t timeout_ms) {
     g_woken = 0;
     zh_lock_release();
     if (stopped) return ZH_STOPPED;
-    if (g_system && g_system->wait) return g_system->wait(ready ? 0u : timeout_ms);
+    s = load_system();
+    if (s && s->wait) return s->wait(ready ? 0u : timeout_ms);
     return ZH_OK;
 }
 
@@ -494,7 +545,8 @@ int32_t zh_poll(uint32_t *win, uint32_t *u, size_t un, float *f, size_t fn, uint
     }
     g_last_is_system = 1;
     zh_lock_release();
-    return g_system && g_system->poll ? g_system->poll(win, u, f, ts_ns, chars, chars_len) : ZH_EV_NONE;
+    const zh_system *s = current_system();
+    return s && s->poll ? s->poll(win, u, f, ts_ns, chars, chars_len) : ZH_EV_NONE;
 }
 
 int32_t zh_text(uint8_t *out, size_t cap, uint32_t *len) {
@@ -502,7 +554,8 @@ int32_t zh_text(uint8_t *out, size_t cap, uint32_t *len) {
     int is_sys = g_last_is_system;
     if (is_sys) {
         zh_lock_release();
-        return g_system && g_system->text ? g_system->text(out, cap, len) : (*len = 0, 0);
+        const zh_system *s = current_system();
+        return s && s->text ? s->text(out, cap, len) : (*len = 0, 0);
     }
     uint32_t n = g_last_len;
     if (len) *len = n;
@@ -525,7 +578,8 @@ uint64_t zh_surface(uint32_t win, uint32_t *kind, uint32_t *generation) {
     return s;
 }
 
-uint64_t zh_surface_display(void) { return g_system && g_system->display ? (uint64_t)(uintptr_t)g_system->display() : 0u; }
+uint64_t zh_surface_display(void) { const zh_system *s = current_system(); return s && s->display ? (uint64_t)(uintptr_t)s->display() : 0u; }
+float zh_surface_corner_radius(uint32_t win) { const zh_system *s = system_of(win); return s && s->corner_radius ? s->corner_radius(win) : 0.0f; }
 
 void zh_surface_done(uint32_t win, uint32_t generation) {
     zh_window *w = window_at(win);
@@ -544,6 +598,8 @@ void zh_presented(uint32_t win, uint32_t w_px, uint32_t h_px) {
     w->shown_h = h_px;
     zh_cond_broadcast(&g_settled);
     zh_lock_release();
+    const zh_system *s = system_of(win);
+    if (s && s->presented) s->presented(win);
 }
 
 void zh_screen(uint32_t win, float *f, size_t fn, uint32_t *u, size_t un) {
@@ -584,8 +640,8 @@ void zh_set_ax(uint32_t win, const uint8_t *packed, size_t packed_len, const uin
     if (s && s->ax) s->ax(win, packed, packed_len, dropped, dropped_count, layout_changed, focus_index, focus_generation);
 }
 
-uint64_t zh_caps(void) { return g_system ? g_system->caps : 0u; }
-uint64_t zh_uses(void) { return g_system ? g_system->uses : UINT64_MAX; }
+uint64_t zh_caps(void) { const zh_system *s = current_system(); return s ? s->caps : 0u; }
+uint64_t zh_uses(void) { const zh_system *s = current_system(); return s ? s->uses : UINT64_MAX; }
 
 int64_t zh_unix_ms(void) {
     struct timespec t;
@@ -606,12 +662,14 @@ void zh_log(const uint8_t *text, size_t len) {
 }
 
 int32_t zh_ask(uint64_t id, const uint8_t *json, size_t len) {
-    return g_system && g_system->ask ? g_system->ask(id, (const char *)json, len) : ZH_UNAVAILABLE;
+    const zh_system *s = current_system();
+    return s && s->ask ? s->ask(id, (const char *)json, len) : ZH_UNAVAILABLE;
 }
 
 int32_t zh_info(uint32_t what, uint8_t *out, size_t cap, uint32_t *len) {
     char buf[4096];
-    int32_t n = g_system && g_system->info ? g_system->info(what, buf, sizeof buf) : 0;
+    const zh_system *s = current_system();
+    int32_t n = s && s->info ? s->info(what, buf, sizeof buf) : 0;
     if (n < 0) n = 0;
     *len = (uint32_t)n;
     if (out && cap && n) memcpy(out, buf, cap < (size_t)n ? cap : (size_t)n);
@@ -629,7 +687,8 @@ uint64_t zh_wake_fn_ptr(void) { return (uint64_t)(uintptr_t)&zh_wake; }
 uint64_t zh_u32_ptr(const uint32_t *buf, size_t len) { (void)len; return (uint64_t)(uintptr_t)buf; }
 
 int32_t zh_cpu_boot_enabled(void) {
-    return g_system && g_system->cpu_boot_enabled ? g_system->cpu_boot_enabled() : 0;
+    const zh_system *s = current_system();
+    return s && s->cpu_boot_enabled ? s->cpu_boot_enabled() : 0;
 }
 
 int32_t zh_cpu_boot_present(uint32_t w, uint32_t h, const float *clear_4, size_t clear_len,
@@ -637,18 +696,21 @@ int32_t zh_cpu_boot_present(uint32_t w, uint32_t h, const float *clear_4, size_t
                             const uint32_t *batches_7, size_t batches_len,
                             const uint8_t *mask_px, size_t mask_len, uint32_t mask_w, uint32_t mask_h,
                             const uint8_t *color_px, size_t color_len, uint32_t color_w, uint32_t color_h) {
-    if (!g_system || !g_system->cpu_boot_present) return 0;
-    return g_system->cpu_boot_present(w, h, clear_4, clear_len, instances_ptr, instance_count,
-                                      batches_7, batches_len, mask_px, mask_len, mask_w, mask_h,
-                                      color_px, color_len, color_w, color_h);
+    const zh_system *s = current_system();
+    if (!s || !s->cpu_boot_present) return 0;
+    return s->cpu_boot_present(w, h, clear_4, clear_len, instances_ptr, instance_count,
+                               batches_7, batches_len, mask_px, mask_len, mask_w, mask_h,
+                               color_px, color_len, color_w, color_h);
 }
 
 void zh_cpu_boot_retire(void) {
-    if (g_system && g_system->cpu_boot_retire) g_system->cpu_boot_retire();
+    const zh_system *s = current_system();
+    if (s && s->cpu_boot_retire) s->cpu_boot_retire();
 }
 
 void zh_cpu_boot_resume(void) {
-    if (g_system && g_system->cpu_boot_resume) g_system->cpu_boot_resume();
+    const zh_system *s = current_system();
+    if (s && s->cpu_boot_resume) s->cpu_boot_resume();
 }
 
 int32_t zh_cpu_boot_raster_rgba(uint8_t *out_rgba, size_t out_len, uint32_t w, uint32_t h,
