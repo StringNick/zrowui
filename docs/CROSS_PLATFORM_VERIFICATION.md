@@ -189,6 +189,14 @@ BLOOD_CC=$PWD/target/wincc blood build app/notes_demo --release --target windows
 zig cc -target x86_64-windows-gnu -O1 tools/windows/hand.c -lgdi32 -luser32 -o target/hand.exe
 ```
 
+That builds a member of this workspace. An app in a repository of its own, which fetches zrowui as a dependency, is built with
+
+```sh
+ZIG=~/zig/zig tools/windows/build_app.py ~/hello/app -o hello.exe
+```
+
+from a checkout of the version the app names. Blood takes no C++ from a fetched package, so the app is copied in as a member for it.
+
 ```powershell
 # There, over ssh: a window has to start in the session of who sits at the screen.
 powershell -ExecutionPolicy Bypass -File ondesk.ps1 -log out.txt -cmd "hand.exe probe.exe events.log wait 500 click 100 40 type Hi size 700 500 shot a.bmp close"
