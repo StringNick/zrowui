@@ -228,7 +228,7 @@ A press sends a message, `update` changes the state, and `view` is asked for the
     <td width="50%" valign="top">
       <img src="assets/readme/update.webp" width="100%" alt="One square out of an app flies to the next version.">
       <br><b>An update is only the difference</b><br>
-      Standalone <a href="https://github.com/StringNick/zroship">Zroship</a> (v0.3.0) handles desktop installers and delta updates, or use your own packager.<br>
+      Standalone <a href="https://github.com/StringNick/zroship">Zroship</a> (v0.3.1) handles desktop installers and delta updates, or use your own packager.<br>
       <a href="https://ui.zrow.dev/docs/guide/zrowui-release/">Release an app</a>
     </td>
   </tr>
