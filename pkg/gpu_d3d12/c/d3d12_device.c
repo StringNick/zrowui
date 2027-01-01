@@ -71,17 +71,7 @@ uint64_t zr_d3d12_now_ns(void) {
     return (q / f) * 1000000000ull + ((q % f) * 1000000000ull) / f;
 }
 
-static void zr_d3d12_diag_log(const char *msg) {
-    const char *p = getenv("ZROWUI_D3D12_LOG");
-    if (!p || !p[0]) return;
-    FILE *f = fopen(p, "a");
-    if (!f) return;
-    fprintf(f, "%s\n", msg ? msg : "(null)");
-    fclose(f);
-}
-
 void zr_d3d12_set_err(char *err, size_t cap, const char *msg) {
-    zr_d3d12_diag_log(msg);
     if (!err || cap == 0) return;
     if (!msg) { err[0] = '\0'; return; }
     size_t n = strlen(msg);
@@ -91,14 +81,8 @@ void zr_d3d12_set_err(char *err, size_t cap, const char *msg) {
 }
 
 void zr_d3d12_set_err_hr(char *err, size_t cap, const char *prefix, HRESULT hr) {
-    char tmp[512];
-    snprintf(tmp, sizeof(tmp), "%s (HRESULT 0x%08lx)", prefix ? prefix : "D3D12 error", (unsigned long)hr);
-    zr_d3d12_diag_log(tmp);
     if (!err || cap == 0) return;
-    size_t n = strlen(tmp);
-    if (n >= cap) n = cap - 1;
-    memcpy(err, tmp, n);
-    err[n] = '\0';
+    snprintf(err, cap, "%s (HRESULT 0x%08lx)", prefix ? prefix : "D3D12 error", (unsigned long)hr);
 }
 
 int32_t zr_d3d12_hr_status(HRESULT hr, zr_d3d12 *ctx) {
@@ -340,10 +324,11 @@ bool zr_d3d12_wait_fence(zr_d3d12 *ctx, UINT64 val, uint32_t timeout_ms) {
     if (!ctx || !ctx->fence || val == 0) return true;
     if (ID3D12Fence_GetCompletedValue(ctx->fence) >= val) return true;
     if (timeout_ms == 0) return false;
-    uint32_t eff_ms = timeout_ms;
-    bool diag = (getenv("ZROWUI_D3D12_LOG") != NULL);
-    if (diag && eff_ms == 5000u) eff_ms = 30000u;
-    uint64_t t0 = diag ? zr_d3d12_now_ns() : 0;
+    // Software WARP compiles complex shaders on the CPU at first draw (~5.5s on 4-vCPU runners),
+    // so keep the 5s limit for hardware GPUs while giving WARP headroom to finish cleanly.
+    if (ctx->using_warp && timeout_ms >= 5000u && timeout_ms < 30000u) {
+        timeout_ms = 30000u;
+    }
     HANDLE ev = (HANDLE)InterlockedExchangePointer(&ctx->fence_event, NULL);
     if (!ev) {
         ev = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -354,19 +339,7 @@ bool zr_d3d12_wait_fence(zr_d3d12 *ctx, UINT64 val, uint32_t timeout_ms) {
         if (InterlockedCompareExchangePointer(&ctx->fence_event, ev, NULL) != NULL) CloseHandle(ev);
         return false;
     }
-    DWORD wr = WaitForSingleObject(ev, eff_ms);
-    if (diag) {
-        uint64_t ms = (zr_d3d12_now_ns() - t0) / 1000000ull;
-        if (ms > 500ull || wr != WAIT_OBJECT_0) {
-            char msg[256];
-            UINT64 comp = ID3D12Fence_GetCompletedValue(ctx->fence);
-            HRESULT rem = ctx->device ? ID3D12Device_GetDeviceRemovedReason(ctx->device) : 0;
-            snprintf(msg, sizeof(msg), "wait_fence val=%llu comp=%llu wr=%lu ms=%llu rem=0x%08lx warp=%d",
-                     (unsigned long long)val, (unsigned long long)comp, (unsigned long)wr,
-                     (unsigned long long)ms, (unsigned long)rem, ctx->using_warp ? 1 : 0);
-            zr_d3d12_diag_log(msg);
-        }
-    }
+    DWORD wr = WaitForSingleObject(ev, timeout_ms);
     if (wr == WAIT_OBJECT_0) {
         if (InterlockedCompareExchangePointer(&ctx->fence_event, ev, NULL) != NULL) CloseHandle(ev);
         return true;
@@ -605,7 +578,6 @@ bool zr_d3d12_compile_cached(const char *cache_dir, const char *tag, const char 
                 size_t n = mlen < err_cap - 1 ? mlen : err_cap - 1;
                 memcpy(err, m, n);
                 err[n] = '\0';
-                zr_d3d12_diag_log(err);
             }
             ZR_RELEASE(msgs);
         } else {
@@ -891,9 +863,7 @@ static void notify_pipe_wake(zr_d3d12 *ctx) {
 
 static DWORD WINAPI make_general(LPVOID p) {
     zr_d3d12 *ctx = p;
-    char e[256] = {0};
-    ctx->pso_general = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_general, DXGI_FORMAT_B8G8R8A8_UNORM, 1, e, sizeof(e));
-    if (!ctx->pso_general) zr_d3d12_diag_log("make_general returned NULL");
+    ctx->pso_general = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_general, DXGI_FORMAT_B8G8R8A8_UNORM, 1, NULL, 0);
     atomic_store_explicit(&ctx->pipe_ready[ZR_D3D12_PIPES_GENERAL], 1, memory_order_seq_cst);
     notify_pipe_wake(ctx);
     return 0;
@@ -901,9 +871,7 @@ static DWORD WINAPI make_general(LPVOID p) {
 
 static DWORD WINAPI make_replace(LPVOID p) {
     zr_d3d12 *ctx = p;
-    char e[256] = {0};
-    ctx->pso_replace = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_replace, DXGI_FORMAT_B8G8R8A8_UNORM, 2, e, sizeof(e));
-    if (!ctx->pso_replace) zr_d3d12_diag_log("make_replace returned NULL");
+    ctx->pso_replace = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_replace, DXGI_FORMAT_B8G8R8A8_UNORM, 2, NULL, 0);
     atomic_store_explicit(&ctx->pipe_ready[ZR_D3D12_PIPES_REPLACE], 1, memory_order_seq_cst);
     notify_pipe_wake(ctx);
     return 0;
@@ -911,12 +879,10 @@ static DWORD WINAPI make_replace(LPVOID p) {
 
 static DWORD WINAPI make_effects(LPVOID p) {
     zr_d3d12 *ctx = p;
-    char e[256] = {0};
-    ctx->pso_halve = build_cs_pso(ctx, &ctx->bc_halve_cs, e, sizeof(e));
-    ctx->pso_fx6a_down = build_cs_pso(ctx, &ctx->bc_fx6a_down_cs, e, sizeof(e));
-    ctx->pso_fx6a_gaussian = build_cs_pso(ctx, &ctx->bc_fx6a_gaussian_cs, e, sizeof(e));
-    ctx->pso_fx6a_copy = build_gfx_pso(ctx, ctx->rs_copy, &ctx->bc_fx6a_vs, &ctx->bc_fx6a_copy_ps, DXGI_FORMAT_B8G8R8A8_UNORM, 0, e, sizeof(e));
-    if (!(ctx->pso_halve && ctx->pso_fx6a_down && ctx->pso_fx6a_gaussian && ctx->pso_fx6a_copy)) zr_d3d12_diag_log("make_effects incomplete");
+    ctx->pso_halve = build_cs_pso(ctx, &ctx->bc_halve_cs, NULL, 0);
+    ctx->pso_fx6a_down = build_cs_pso(ctx, &ctx->bc_fx6a_down_cs, NULL, 0);
+    ctx->pso_fx6a_gaussian = build_cs_pso(ctx, &ctx->bc_fx6a_gaussian_cs, NULL, 0);
+    ctx->pso_fx6a_copy = build_gfx_pso(ctx, ctx->rs_copy, &ctx->bc_fx6a_vs, &ctx->bc_fx6a_copy_ps, DXGI_FORMAT_B8G8R8A8_UNORM, 0, NULL, 0);
     atomic_store_explicit(&ctx->pipe_ready[ZR_D3D12_PIPES_EFFECTS], 1, memory_order_seq_cst);
     notify_pipe_wake(ctx);
     return 0;
