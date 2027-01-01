@@ -52,6 +52,8 @@ To get the event next to the message, start the app with `run_events`. The `true
 
 Buttons and fields are reached with Tab without any work. `autofocus()` puts the cursor into a field when it appears, `with_focus_trap(true)` keeps Tab inside a dialog, and `roving` makes a group of tabs one stop with the arrow keys inside.
 
+A terminal or a code editor wants Tab for itself. Put `takes_tab()` on it, and Tab comes to `on_key_down` like any other key. Return `true` to keep it. Return `false` and the focus moves on as usual. Leave people a way out, for example Escape and then Tab, or someone without a mouse is stuck there.
+
 ## If something is off
 
 - **It does not scroll.** The area has no limit, see above.

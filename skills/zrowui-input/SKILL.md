@@ -45,6 +45,7 @@ A place that depends on the offset (where a carried tab lands) is computed from 
 - `on_key("Meta+K", msg)`: one chord, taken. `on_key_down(msg)`: every key; goes from the focus to the parents until an update returns `true`. A key that was taken types no text.
 - `key_scope()` on a panel keeps key presses and releases, Enter submission and arrow navigation from reaching parents. It does not consume the key: a field still gets text. Use `with_focus_trap(true)` separately for Tab.
 - `autofocus()` takes focus on mount and gives it back on removal. In a nested menu put it on the field. A host that sets focus from state should leave it alone while `sess.focus_in_layer()` is true.
+- Tab and Shift+Tab move the focus and never reach `on_key_down`. Where the app needs them (completion in a terminal, indentation in an editor) put `takes_tab()` on the node or a parent of it: they come to `on_key_down` first, and one the update does not take (`false`, always so with `run`) still moves the focus. Do not take every Tab without another way out by keyboard.
 - `roving(axis)` on a group: one stop for Tab, arrows inside.
 - Fields: `on_change`, `on_submit`, `multiline(max_height, enter)`; text of an input method comes by itself.
 
