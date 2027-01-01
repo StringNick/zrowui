@@ -12,7 +12,8 @@ param(
     [ValidateSet("x64", "arm64")]
     [string]$Arch = "x64",
     [switch]$Release,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$SkipDemos
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,7 +39,8 @@ try {
     & blood build pkg/root_abi --target $BloodTarget --emit cdylib --rt-prefix zrowui_brt @BuildFlags -o (Join-Path $OutDir "zrowui.dll")
     if ($LASTEXITCODE -ne 0) { throw "zrowui.dll build failed" }
 
-    foreach ($app in @("counter_demo", "jobs_demo", "gallery_demo", "bench_demo", "zrowui_cli")) {
+    $apps = if ($SkipDemos) { @("zrowui_cli") } else { @("counter_demo", "jobs_demo", "gallery_demo", "bench_demo", "zrowui_cli") }
+    foreach ($app in $apps) {
         Write-Host "--- Building $app.exe ($BloodTarget) ---"
         & blood build "app/$app" --target $BloodTarget @BuildFlags -o (Join-Path $OutDir "$app.exe")
         if ($LASTEXITCODE -ne 0) { throw "$app.exe build failed" }
