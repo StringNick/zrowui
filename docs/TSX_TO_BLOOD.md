@@ -42,7 +42,7 @@ while sess.next_delivery() is .Some(d) {
 |---|---|
 | `kind: On`, `target_id: str` (test id of the node that owns the handler) | all |
 | `x y` window, `local_x local_y` in the node, `box_x box_y box_w box_h` | pointer, click, context menu |
-| `button` (0 left, 1 right, 2 middle), `buttons` held, `click_count`, `cancelled` | pointer, click |
+| `button` (0 left, 1 right, 2 middle), `buttons` held (1 left, 2 right, 4 middle, added up), `click_count`, `cancelled` | pointer, click |
 | `shift ctrl alt meta` | pointer, key, wheel |
 | `key` (`"Enter"`, `"ArrowDown"`, `"a"`), `code: u32`, `repeat`, `from_text_field` | key |
 | `from_keyboard` (Menu key, Shift+F10: open at the node, not at `x y`) | context menu |
