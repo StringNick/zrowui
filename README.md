@@ -80,7 +80,7 @@ The app I want:
 
 <br>
 
-You need Blood 0.0.29 in `PATH`. In the folder of your package:
+You need Blood 0.0.28 in `PATH` for `@latest` (`v0.4.1`), or Blood 0.0.29 for `main`. In the folder of your package:
 
 ```sh
 blood pkg add github:StringNick/zrowui@latest --name zrowui_ui --path pkg/zrowui_ui --caps Clock,Env,Fs,Scheduler,Stdio --allow-ffi
