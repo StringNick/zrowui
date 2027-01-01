@@ -340,6 +340,10 @@ bool zr_d3d12_wait_fence(zr_d3d12 *ctx, UINT64 val, uint32_t timeout_ms) {
     if (!ctx || !ctx->fence || val == 0) return true;
     if (ID3D12Fence_GetCompletedValue(ctx->fence) >= val) return true;
     if (timeout_ms == 0) return false;
+    uint32_t eff_ms = timeout_ms;
+    bool diag = (getenv("ZROWUI_D3D12_LOG") != NULL);
+    if (diag && eff_ms == 5000u) eff_ms = 30000u;
+    uint64_t t0 = diag ? zr_d3d12_now_ns() : 0;
     HANDLE ev = (HANDLE)InterlockedExchangePointer(&ctx->fence_event, NULL);
     if (!ev) {
         ev = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -350,7 +354,19 @@ bool zr_d3d12_wait_fence(zr_d3d12 *ctx, UINT64 val, uint32_t timeout_ms) {
         if (InterlockedCompareExchangePointer(&ctx->fence_event, ev, NULL) != NULL) CloseHandle(ev);
         return false;
     }
-    DWORD wr = WaitForSingleObject(ev, timeout_ms);
+    DWORD wr = WaitForSingleObject(ev, eff_ms);
+    if (diag) {
+        uint64_t ms = (zr_d3d12_now_ns() - t0) / 1000000ull;
+        if (ms > 500ull || wr != WAIT_OBJECT_0) {
+            char msg[256];
+            UINT64 comp = ID3D12Fence_GetCompletedValue(ctx->fence);
+            HRESULT rem = ctx->device ? ID3D12Device_GetDeviceRemovedReason(ctx->device) : 0;
+            snprintf(msg, sizeof(msg), "wait_fence val=%llu comp=%llu wr=%lu ms=%llu rem=0x%08lx warp=%d",
+                     (unsigned long long)val, (unsigned long long)comp, (unsigned long)wr,
+                     (unsigned long long)ms, (unsigned long)rem, ctx->using_warp ? 1 : 0);
+            zr_d3d12_diag_log(msg);
+        }
+    }
     if (wr == WAIT_OBJECT_0) {
         if (InterlockedCompareExchangePointer(&ctx->fence_event, ev, NULL) != NULL) CloseHandle(ev);
         return true;
