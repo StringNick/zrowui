@@ -214,7 +214,6 @@ build_windows() {
         -fvisibility=hidden \
         -fvisibility-inlines-hidden \
         -D__USE_MINGW_ANSI_STDIO=0 \
-        -mno-stack-arg-probe \
         -Wno-everything \
         -I"$HB_SRC" \
         "-ffile-prefix-map=$HB_SRC=harfbuzz" \

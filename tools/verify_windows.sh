@@ -184,6 +184,84 @@ check_ir_target() {
     done
 }
 
+check_win_cc() {
+    echo "=== [wincc] Testing tools/windows/cc.c rewrite & -L preservation ==="
+    cc_dir="$TMP/wincc_test"
+    mkdir -p "$cc_dir/vendor/lib/windows-x64" "$cc_dir/vendor/lib/windows-x64-gnu"
+    wincc="$cc_dir/wincc"
+    host_cc="${CC:-cc}"
+    "$host_cc" -O2 -Wall -Wextra -Werror tools/windows/cc.c -o "$wincc"
+    zig cc -target x86_64-windows-gnu -O2 -Wall -Wextra -Werror tools/windows/cc.c -o "$cc_dir/cc.exe"
+
+    hb_gnu="pkg/text_engine/lib/windows-x64-gnu/libzrowui_harfbuzz.a"
+    if [ ! -f "$hb_gnu" ]; then
+        echo "FAIL: missing $hb_gnu" >&2
+        exit 1
+    fi
+    cp "$hb_gnu" "$cc_dir/vendor/lib/windows-x64-gnu/libzrowui_harfbuzz.a"
+    # Poison the MSVC .lib so linking fails if cc.c fails to substitute the GNU archive.
+    printf 'not a gnu archive\n' > "$cc_dir/vendor/lib/windows-x64/zrowui_harfbuzz.lib"
+    # Place libfoo.a ONLY in windows-x64 so rewriting -L to -gnu breaks -lfoo.
+    cat > "$cc_dir/foo.c" <<'EOF'
+int zr_test_foo(void) { return 42; }
+EOF
+    zig cc -target x86_64-windows-gnu -c "$cc_dir/foo.c" -o "$cc_dir/foo.o"
+    zig ar rcs "$cc_dir/vendor/lib/windows-x64/libfoo.a" "$cc_dir/foo.o"
+
+    cat > "$cc_dir/main.c" <<'EOF'
+extern void *hb_buffer_create(void);
+extern void hb_buffer_destroy(void *);
+extern int zr_test_foo(void);
+int main(void) {
+    void *b = hb_buffer_create();
+    if (b) hb_buffer_destroy(b);
+    return (b && zr_test_foo() == 42) ? 0 : 1;
+}
+EOF
+    cat > "$cc_dir/hb_only.c" <<'EOF'
+extern void *hb_buffer_create(void);
+extern void hb_buffer_destroy(void *);
+int main(void) {
+    void *b = hb_buffer_create();
+    if (b) hb_buffer_destroy(b);
+    return b ? 0 : 1;
+}
+EOF
+    zig_bin=$(command -v zig)
+    ZIG="$zig_bin" "$wincc" -c "$cc_dir/main.c" -o "$cc_dir/main.o"
+    ZIG="$zig_bin" "$wincc" -c "$cc_dir/hb_only.c" -o "$cc_dir/hb_only.o"
+
+    # Joined -L<dir> + zrowui_harfbuzz.lib + -lfoo (proves -L preserved for libfoo.a)
+    ZIG="$zig_bin" "$wincc" "$cc_dir/main.o" -L"$cc_dir/vendor/lib/windows-x64" zrowui_harfbuzz.lib -lfoo -o "$cc_dir/t_joined.exe"
+    # Separate -L <dir> + -lzrowui_harfbuzz + -lfoo
+    ZIG="$zig_bin" "$wincc" "$cc_dir/main.o" -L "$cc_dir/vendor/lib/windows-x64/" -lzrowui_harfbuzz -lfoo -o "$cc_dir/t_sep.exe"
+    # Bare relative lib/windows-x64 (joined and separate) + -lfoo
+    (cd "$cc_dir/vendor" && ZIG="$zig_bin" "$wincc" "$cc_dir/main.o" -Llib/windows-x64 -lzrowui_harfbuzz -lfoo -o "$cc_dir/t_rel_joined.exe")
+    (cd "$cc_dir/vendor" && ZIG="$zig_bin" "$wincc" "$cc_dir/main.o" -L lib/windows-x64 zrowui_harfbuzz.lib -lfoo -o "$cc_dir/t_rel_sep.exe")
+    # Explicit direct path .../lib/windows-x64/zrowui_harfbuzz.lib
+    ZIG="$zig_bin" "$wincc" "$cc_dir/hb_only.o" "$cc_dir/vendor/lib/windows-x64/zrowui_harfbuzz.lib" -o "$cc_dir/t_direct.exe"
+    # Mixed '/' and '\' separators
+    ZIG="$zig_bin" "$wincc" "$cc_dir/hb_only.o" -L"$cc_dir/vendor/lib\\windows-x64" zrowui_harfbuzz.lib -o "$cc_dir/t_mixed_dir.exe"
+    ZIG="$zig_bin" "$wincc" "$cc_dir/hb_only.o" "$cc_dir/vendor/lib\\windows-x64/zrowui_harfbuzz.lib" -o "$cc_dir/t_mixed_path.exe"
+    # Case variant (portable across case-insensitive macOS and case-sensitive Linux)
+    [ -e "$cc_dir/vendor/LIB" ] || ln -s lib "$cc_dir/vendor/LIB"
+    ZIG="$zig_bin" "$wincc" "$cc_dir/hb_only.o" -L"$cc_dir/vendor/LIB/Windows-X64" -lzrowui_harfbuzz -o "$cc_dir/t_case_dir.exe"
+    ZIG="$zig_bin" "$wincc" "$cc_dir/hb_only.o" "$cc_dir/vendor/LIB/Windows-X64/ZRowUI_HarfBuzz.LIB" -o "$cc_dir/t_case_path.exe"
+    # Already pointing at windows-x64-gnu must not double-rewrite
+    ZIG="$zig_bin" "$wincc" "$cc_dir/hb_only.o" -L"$cc_dir/vendor/lib/windows-x64-gnu" -lzrowui_harfbuzz -o "$cc_dir/t_gnu_direct.exe"
+    # -Xclang -header-include-file bounds handling (complete 4-arg form + truncated trailing form)
+    ZIG="$zig_bin" "$wincc" "$cc_dir/hb_only.o" -L"$cc_dir/vendor/lib/windows-x64" -lzrowui_harfbuzz -Xclang -header-include-file -Xclang dummy.pch -o "$cc_dir/t_xclang4.exe"
+    ZIG="$zig_bin" "$wincc" "$cc_dir/hb_only.o" -L"$cc_dir/vendor/lib/windows-x64" -lzrowui_harfbuzz -o "$cc_dir/t_xclang_trunc.exe" -Xclang -header-include-file
+    # Confirm every linked output is a valid PE32+ executable
+    for exe in "$cc_dir"/t_*.exe; do
+        file "$exe" | grep -q "PE32+" || { echo "FAIL: $exe is not PE32+" >&2; exit 1; }
+    done
+    # Confirm truncated -Xclang followed by a real flag does not swallow the unrelated arg
+    ZIG="$zig_bin" "$wincc" "$cc_dir/main.o" -L"$cc_dir/vendor/lib/windows-x64" zrowui_harfbuzz.lib -Xclang -header-include-file -lfoo -o "$cc_dir/t_xclang_noswallow.exe"
+    file "$cc_dir/t_xclang_noswallow.exe" | grep -q "PE32+" || { echo "FAIL: t_xclang_noswallow.exe is not PE32+" >&2; exit 1; }
+    echo "  passed 13 wincc regression link checks (PE32+)"
+}
+
 if [ "$RUN_C" = "1" ]; then
     # The bytecode made on Windows belongs to the shaders of now.
     PYTHONDONTWRITEBYTECODE=1 python3 tools/gen_hlsl_shaders_c.py --check
@@ -194,6 +272,7 @@ if [ "$RUN_C" = "1" ]; then
     wait $arm64 || bad=1
     cat "$TMP/x64.log" "$TMP/arm64.log"
     [ "$bad" = 0 ] || exit 1
+    check_win_cc
 fi
 
 if [ "$RUN_IR" = "1" ]; then

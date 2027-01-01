@@ -37,6 +37,109 @@ SHARED = [("pkg/host/c/zh.h", "pkg/zrowui_ui/c/zh.h"), ("pkg/host/c/zh_apple.h",
 OUTSIDE = re.compile(r'^\s*#\s*(?:include|import)\s+"(\.\./[^"]+)"', re.M)
 STARTER = ROOT / "app/zrowui_cli/starter_rights.blood"
 CAPS = re.compile(r",?\s*caps:\s*\[([^\]]*)\]")
+FORBIDDEN_C_SOURCE_EXTS = (".cc", ".cpp", ".cxx", ".mm")
+
+
+def skip_ws_and_comments(text: str, i: int) -> int:
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c.isspace():
+            i += 1
+        elif text.startswith("//", i):
+            nl = text.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+        elif text.startswith("/*", i):
+            i += 2
+            depth = 1
+            while i < n and depth > 0:
+                if text.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif text.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+        else:
+            break
+    return i
+
+
+def read_quoted_string(text: str, i: int) -> tuple[str, int] | None:
+    """Reads a normal `"..."` or raw `r#*"..."#*` string starting at index `i`."""
+    n = len(text)
+    if i < n and text[i] == '"':
+        i += 1
+        buf = []
+        while i < n:
+            ch = text[i]
+            if ch == "\\" and i + 1 < n:
+                buf.append(text[i + 1])
+                i += 2
+            elif ch == '"':
+                return "".join(buf), i + 1
+            else:
+                buf.append(ch)
+                i += 1
+        return "".join(buf), n
+    if i < n and text[i] == "r":
+        j = i + 1
+        hashes = 0
+        while j < n and text[j] == "#":
+            hashes += 1
+            j += 1
+        if j < n and text[j] == '"':
+            end_delim = '"' + ("#" * hashes)
+            end = text.find(end_delim, j + 1)
+            if end < 0:
+                return text[j + 1 :], n
+            return text[j + 1 : end], end + len(end_delim)
+    return None
+
+
+def iter_c_sources(text: str):
+    """Yields every quoted string inside a real `c_sources: [...]` list, skipping comments and strings."""
+    n = len(text)
+    i = 0
+    while i < n:
+        i = skip_ws_and_comments(text, i)
+        if i >= n:
+            break
+        s = read_quoted_string(text, i)
+        if s is not None:
+            i = s[1]
+            continue
+        ch = text[i]
+        if ch.isalpha() or ch == "_":
+            start = i
+            while i < n and (text[i].isalnum() or text[i] == "_"):
+                i += 1
+            if text[start:i] != "c_sources":
+                continue
+            j = skip_ws_and_comments(text, i)
+            if j >= n or text[j] != ":":
+                continue
+            j = skip_ws_and_comments(text, j + 1)
+            if j >= n or text[j] != "[":
+                continue
+            j += 1
+            while j < n:
+                j = skip_ws_and_comments(text, j)
+                if j >= n:
+                    break
+                if text[j] == "]":
+                    j += 1
+                    break
+                item = read_quoted_string(text, j)
+                if item is not None:
+                    yield item[0]
+                    j = item[1]
+                else:
+                    j += 1
+            i = j
+        else:
+            i += 1
 
 
 def said(caps: set, c_code: bool) -> str:
@@ -123,11 +226,10 @@ def main() -> int:
                 (ROOT / copy).write_bytes(text)
     for path, text in files.items():
         if path.parent.parent.name == "pkg":
-            for m in re.finditer(r"c_sources\s*:\s*\[([^\]]*)\]", text):
-                for src in re.findall(r'"([^"]+)"', m.group(1)):
-                    if src.endswith((".cc", ".cpp", ".cxx", ".mm")):
-                        print(f"{path.relative_to(ROOT)} lists C++/ObjC++ source '{src}' in c_sources; use pure C or a prebuilt library")
-                        return 1
+            for src in iter_c_sources(text):
+                if src.lower().endswith(FORBIDDEN_C_SOURCE_EXTS):
+                    print(f"{path.relative_to(ROOT)} lists C++/ObjC++ source '{src}' in c_sources; use pure C or a prebuilt library")
+                    return 1
     for path in sorted(p for p in ROOT.glob("pkg/*/**/*") if p.suffix in (".c", ".h", ".m", ".mm", ".cpp")):
         package = ROOT / "pkg" / path.relative_to(ROOT / "pkg").parts[0]
         text = path.read_text(errors="replace")

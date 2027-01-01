@@ -134,28 +134,29 @@ void zr_d3d12_reflect_bindings_impl(
     if (out_count) *out_count = count;
     uint32_t n = count < cap ? count : cap;
     for (uint32_t i = 0; i < n; i++) {
+        zr_d3d12_effect_binding *dst = &out[i];
+        memset(dst, 0, sizeof(*dst));
+        dst->type = ZR_D3D12_BINDING_OTHER;
         ZrD3D12ShaderInputBindDesc bd;
         memset(&bd, 0, sizeof(bd));
         if (FAILED(refl->lpVtbl->GetResourceBindingDesc(refl, i, &bd))) continue;
-        zr_d3d12_effect_binding *dst = &out[i];
-        memset(dst, 0, sizeof(*dst));
         dst->index = bd.BindPoint;
         if (bd.Type == ZR_D3D_SIT_CBUFFER) {
             dst->type = ZR_D3D12_BINDING_BUFFER;
-            ZrD3D12ShaderReflectionConstantBuffer *cb = refl->lpVtbl->GetConstantBufferByName(refl, bd.Name);
-            if (cb) {
-                ZrD3D12ShaderBufferDesc cbd;
-                memset(&cbd, 0, sizeof(cbd));
-                if (SUCCEEDED(cb->lpVtbl->GetDesc(cb, &cbd))) {
-                    dst->size = cbd.Size;
+            if (bd.Name) {
+                ZrD3D12ShaderReflectionConstantBuffer *cb = refl->lpVtbl->GetConstantBufferByName(refl, bd.Name);
+                if (cb) {
+                    ZrD3D12ShaderBufferDesc cbd;
+                    memset(&cbd, 0, sizeof(cbd));
+                    if (SUCCEEDED(cb->lpVtbl->GetDesc(cb, &cbd))) {
+                        dst->size = cbd.Size;
+                    }
                 }
             }
         } else if (bd.Type == ZR_D3D_SIT_TEXTURE) {
             dst->type = ZR_D3D12_BINDING_TEXTURE;
         } else if (bd.Type == ZR_D3D_SIT_SAMPLER) {
             dst->type = ZR_D3D12_BINDING_SAMPLER;
-        } else {
-            dst->type = ZR_D3D12_BINDING_OTHER;
         }
         if (bd.Name) {
             size_t nl = strlen(bd.Name);
