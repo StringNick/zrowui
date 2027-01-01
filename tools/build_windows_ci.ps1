@@ -33,16 +33,17 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "blood check failed" }
 
     # 2. Build native Windows binaries & C ABI DLL
-    $BuildFlags = if ($Release) { @("--release", "--opt", "3", "--lto", "thin") } else { @("--dev") }
+    # Keep [string[]] typed and pass without @splat (PowerShell unwraps 1-element arrays from `if`).
+    [string[]]$BuildFlags = if ($Release) { @("--release", "--opt", "3", "--lto", "thin") } else { @("--dev") }
 
     Write-Host "--- Building zrowui.dll (pkg/root_abi cdylib) ---"
-    & blood build pkg/root_abi --target $BloodTarget --emit cdylib --rt-prefix zrowui_brt @BuildFlags -o (Join-Path $OutDir "zrowui.dll")
+    & blood build pkg/root_abi --target $BloodTarget --emit cdylib --rt-prefix zrowui_brt $BuildFlags -o (Join-Path $OutDir "zrowui.dll")
     if ($LASTEXITCODE -ne 0) { throw "zrowui.dll build failed" }
 
     $apps = if ($SkipDemos) { @("zrowui_cli") } else { @("counter_demo", "jobs_demo", "gallery_demo", "bench_demo", "zrowui_cli") }
     foreach ($app in $apps) {
         Write-Host "--- Building $app.exe ($BloodTarget) ---"
-        & blood build "app/$app" --target $BloodTarget @BuildFlags -o (Join-Path $OutDir "$app.exe")
+        & blood build "app/$app" --target $BloodTarget $BuildFlags -o (Join-Path $OutDir "$app.exe")
         if ($LASTEXITCODE -ne 0) { throw "$app.exe build failed" }
     }
 
