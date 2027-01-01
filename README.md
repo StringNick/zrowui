@@ -31,7 +31,7 @@ Install on Linux with glibc 2.38 or newer (x86-64-v3 or arm64) or a Mac with App
 curl -fsSL https://ui.zrow.dev/install.sh | sh
 ```
 
-The installer puts `zrowui` in `~/.zrowui/bin`. It keeps Blood if it finds it in `PATH` or `~/.blood/bin`. Otherwise it installs Blood 0.0.28. Open a new terminal or run the `export` command it prints.
+The installer puts `zrowui` in `~/.zrowui/bin`. It keeps Blood if it finds it in `PATH` or `~/.blood/bin`. Otherwise it installs Blood 0.0.29. Open a new terminal or run the `export` command it prints.
 
 Make an app and open its window. The first build takes a few minutes.
 
@@ -80,7 +80,7 @@ The app I want:
 
 <br>
 
-You need Blood 0.0.28 in `PATH` for `@latest` (`v0.4.1`), or Blood 0.0.29 for `main`. In the folder of your package:
+You need Blood 0.0.29 in `PATH`. In the folder of your package:
 
 ```sh
 blood pkg add github:StringNick/zrowui@latest --name zrowui_ui --path pkg/zrowui_ui --caps Clock,Env,Fs,Scheduler,Stdio --allow-ffi
