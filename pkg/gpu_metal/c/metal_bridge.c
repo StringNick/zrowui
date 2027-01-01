@@ -313,6 +313,11 @@ void zr_mtl_b_image_retain_only(uint64_t ctx, const uint64_t *keys, uint64_t n) 
     if (ctx) zr_mtl_image_retain_only((zr_mtl *)(uintptr_t)ctx, n > 0 ? keys : NULL, (uint32_t)n);
 }
 
+uint32_t zr_mtl_b_image_take_uploaded(uint64_t ctx, uint64_t *out, uint64_t cap) {
+    if (!ctx || !out || cap == 0) return 0;
+    return zr_mtl_image_take_uploaded((zr_mtl *)(uintptr_t)ctx, out, cap > UINT32_MAX ? UINT32_MAX : (uint32_t)cap);
+}
+
 int32_t zr_mtl_b_image_update(uint64_t ctx, uint64_t key, uint32_t w, uint32_t h, uint32_t format,
                               const uint8_t *pixels, uint64_t pixels_len) {
     if (!ctx || !pixels) return 0;
