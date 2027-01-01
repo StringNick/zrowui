@@ -31,7 +31,7 @@ Install on Linux with glibc 2.38 or newer (x86-64-v3 or arm64) or a Mac with App
 curl -fsSL https://ui.zrow.dev/install.sh | sh
 ```
 
-The installer puts `zrowui` in `~/.zrowui/bin`. It keeps Blood if it finds it in `PATH` or `~/.blood/bin`. Otherwise it installs Blood 0.0.28. Open a new terminal or run the `export` command it prints.
+The installer puts `zrowui` in `~/.zrowui/bin`. It keeps Blood if it finds it in `PATH` or `~/.blood/bin`. Otherwise it installs Blood 0.0.29. Open a new terminal or run the `export` command it prints.
 
 Make an app and open its window. The first build takes a few minutes.
 
@@ -80,7 +80,7 @@ The app I want:
 
 <br>
 
-You need Blood 0.0.28 in `PATH`. In the folder of your package:
+You need Blood 0.0.29 in `PATH`. In the folder of your package:
 
 ```sh
 blood pkg add github:StringNick/zrowui@latest --name zrowui_ui --path pkg/zrowui_ui --caps Clock,Env,Fs,Scheduler,Stdio --allow-ffi
@@ -100,7 +100,7 @@ The last line gives your agent the guides.
 <br>
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.28
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.29
 export PATH="$HOME/.blood/bin:$HOME/.zrowui/bin:$PATH"
 git clone --depth 1 https://github.com/StringNick/zrowui.git
 cd zrowui
@@ -228,7 +228,7 @@ A press sends a message, `update` changes the state, and `view` is asked for the
     <td width="50%" valign="top">
       <img src="assets/readme/update.webp" width="100%" alt="One square out of an app flies to the next version.">
       <br><b>An update is only the difference</b><br>
-      Standalone <a href="https://github.com/StringNick/zroship">Zroship</a> (v0.3.0) handles desktop installers and delta updates, or use your own packager.<br>
+      Standalone <a href="https://github.com/StringNick/zroship">Zroship</a> (v0.3.1) handles desktop installers and delta updates, or use your own packager.<br>
       <a href="https://ui.zrow.dev/docs/guide/zrowui-release/">Release an app</a>
     </td>
   </tr>
@@ -320,7 +320,7 @@ macOS is the platform we run every day. The others are at different stages.
 | **Web** (WASM + WebGL2) | `pkg/platform_wasm`, `pkg/gpu_webgl2` | Runs live in the demos of [ui.zrow.dev](https://ui.zrow.dev), with a 2D canvas when there is no WebGL2 |
 | **iOS arm64** (UIKit + Metal) | `pkg/platform_ios`, `pkg/gpu_metal` | Verified on a real iPhone 15 Pro Max: 120 Hz ProMotion, Direct-to-Display scanout, embedded prebuilt Metal shaders, touch, safe areas, `zrowui run ios`, `zrowui pack ios`, and `zrowui export ios` |
 | **Android arm64** (JNI + Vulkan) | `pkg/platform_android`, `pkg/gpu_vulkan` | Run on a phone with Android 17: touch, the back gesture, the keyboard, notices, camera and sensors. `zrowui run android`, `zrowui pack android`, and `zrowui export android`. Built-in effects are drawn. So are [shaders of your own](https://ui.zrow.dev/docs/guide/zrowui-shaders/), of which one was seen on that phone |
-| **Linux x86_64, arm64** (Wayland + Vulkan) | `pkg/platform_linux`, `pkg/gpu_vulkan` | Opens a window on Wayland: keyboard, input methods, touchpad, clipboard, own title bar where the desktop draws none. Run on x86_64 with an NVIDIA card and with Vulkan in software (llvmpipe), under sway, Weston and COSMIC. First picture of a small app in **6.1 ms** warm / **7.2 ms** cold ([measured](https://ui.zrow.dev/compare/#linux)); AMD and Intel cards were not run. Several windows, notifications and the trash through `desktop_*`. No X11 session, file dialogs, menu bar, tray or screen readers yet. Built-in effects and [shaders of your own](https://ui.zrow.dev/docs/guide/zrowui-shaders/) are drawn. Without a screen: `tools/linux/run.sh` in Docker |
+| **Linux x86_64, arm64** (Wayland + Vulkan) | `pkg/platform_linux`, `pkg/gpu_vulkan` | Opens a window on Wayland: keyboard, input methods, touchpad, clipboard, own title bar where the desktop draws none. Run on x86_64 with an NVIDIA card and with Vulkan in software (llvmpipe), under sway, Weston and COSMIC. First picture of a small app in **6.1 ms** warm / **7.2 ms** cold ([measured](https://ui.zrow.dev/compare/#linux)); AMD and Intel cards were not run. Several windows, notifications and the trash through `desktop_*`. File dialogs through the desktop portal. No X11 session, menu bar, tray or screen readers yet. Built-in effects and [shaders of your own](https://ui.zrow.dev/docs/guide/zrowui-shaders/) are drawn. Without a screen: `tools/linux/run.sh` in Docker |
 | **Windows x86_64, arm64** (Win32 + D3D12) | `pkg/platform_windows`, `pkg/gpu_d3d12` | Opens one or several windows on Windows 11 x86_64: keyboard, clipboard, live resize, built-in effects. `zrowui shaders` writes the HLSL of your own shaders, which was not run there yet. Apps are cross-compiled on a Mac. arm64 is compiled and not run, and screen readers see only the window |
 
 [How each of them was verified](docs/CROSS_PLATFORM_VERIFICATION.md)

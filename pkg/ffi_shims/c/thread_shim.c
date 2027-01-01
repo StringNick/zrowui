@@ -77,6 +77,7 @@ typedef struct ZrowuiThreadStart {
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 
 typedef struct ZrowuiThreadHandle {
     HANDLE handle;
@@ -85,27 +86,79 @@ typedef struct ZrowuiThreadHandle {
     volatile LONG state; /* 0 = running, 1 = exited, 2 = detached */
 } ZrowuiThreadHandle;
 
-static INIT_ONCE g_win_init_once = INIT_ONCE_STATIC_INIT;
+static INIT_ONCE g_qpc_init_once = INIT_ONCE_STATIC_INIT;
 static LARGE_INTEGER g_qpc_freq;
+static INIT_ONCE g_main_tid_once = INIT_ONCE_STATIC_INIT;
 static DWORD g_main_tid = 0;
 
-static BOOL CALLBACK win_thread_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+static BOOL CALLBACK win_qpc_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once;
     (void)param;
     (void)ctx;
     QueryPerformanceFrequency(&g_qpc_freq);
-    if (g_main_tid == 0) {
-        g_main_tid = GetCurrentThreadId();
-    }
     return TRUE;
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((constructor))
-static void zrowui_capture_main_tid(void) {
-    g_main_tid = GetCurrentThreadId();
+// Finds the process's earliest live thread without a loader constructor.
+// Fails closed (returns 0) on snapshot or access errors so a worker is never cached as main.
+static DWORD win_find_main_tid(void) {
+    DWORD pid = GetCurrentProcessId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    THREADENTRY32 te;
+    te.dwSize = sizeof(te);
+    DWORD best_tid = 0;
+    ULONGLONG best_ct = ~0ull;
+    int incomplete = 0;
+    const DWORD need_size = (DWORD)(FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(te.th32OwnerProcessID));
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.dwSize < need_size || te.th32OwnerProcessID != pid) {
+                te.dwSize = sizeof(te);
+                continue;
+            }
+            HANDLE th = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+            if (th == NULL) {
+                if (GetLastError() != ERROR_INVALID_PARAMETER) {
+                    incomplete = 1;
+                    break;
+                }
+                te.dwSize = sizeof(te);
+                continue;
+            }
+            FILETIME ct, et, kt, ut;
+            if (GetThreadTimes(th, &ct, &et, &kt, &ut)) {
+                ULONGLONG t = ((ULONGLONG)ct.dwHighDateTime << 32) | (ULONGLONG)ct.dwLowDateTime;
+                if (best_tid == 0 || t < best_ct) {
+                    best_ct = t;
+                    best_tid = te.th32ThreadID;
+                }
+            } else {
+                incomplete = 1;
+                CloseHandle(th);
+                break;
+            }
+            CloseHandle(th);
+            te.dwSize = sizeof(te);
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+    return incomplete ? 0 : best_tid;
 }
-#endif
+
+static BOOL CALLBACK win_main_tid_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    DWORD tid = win_find_main_tid();
+    if (tid == 0) {
+        return FALSE;
+    }
+    g_main_tid = tid;
+    return TRUE;
+}
 
 static DWORD WINAPI thread_trampoline(LPVOID arg) {
     ZrowuiThreadHandle *h = (ZrowuiThreadHandle *)arg;
@@ -195,7 +248,9 @@ int32_t zrowui_shim_thread_detach(uint64_t handle) {
 }
 
 int32_t zrowui_shim_thread_is_main(void) {
-    InitOnceExecuteOnce(&g_win_init_once, win_thread_init, NULL, NULL);
+    if (!InitOnceExecuteOnce(&g_main_tid_once, win_main_tid_init, NULL, NULL) || g_main_tid == 0) {
+        return 0;
+    }
     return (GetCurrentThreadId() == g_main_tid) ? 1 : 0;
 }
 
@@ -204,7 +259,7 @@ uint64_t zrowui_shim_thread_self_id(void) {
 }
 
 uint64_t zrowui_shim_monotonic_ns(void) {
-    InitOnceExecuteOnce(&g_win_init_once, win_thread_init, NULL, NULL);
+    InitOnceExecuteOnce(&g_qpc_init_once, win_qpc_init, NULL, NULL);
     LARGE_INTEGER now;
     if (g_qpc_freq.QuadPart <= 0 || !QueryPerformanceCounter(&now)) {
         return 0;
