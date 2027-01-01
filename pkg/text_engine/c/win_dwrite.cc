@@ -1,3 +1,5 @@
+// DirectWrite system font lookup for Windows.
+// Compiled as C++ because the Microsoft Windows SDK's <dwrite.h> is C++-only.
 #include "hb_bridge.h"
 
 #ifdef _WIN32
@@ -10,12 +12,6 @@
 #endif
 #ifndef _UNICODE
 #define _UNICODE
-#endif
-#ifndef CINTERFACE
-#define CINTERFACE
-#endif
-#ifndef COBJMACROS
-#define COBJMACROS
 #endif
 
 #include <windows.h>
@@ -64,14 +60,14 @@ static BOOL CALLBACK init_dwrite_factory(PINIT_ONCE once, PVOID param, PVOID *ct
     memcpy(&create_fn, &proc, sizeof(create_fn));
 
     IUnknown *unk = NULL;
-    HRESULT hr = create_fn(DWRITE_FACTORY_TYPE_SHARED, &ZR_IID_IDWriteFactory, &unk);
+    HRESULT hr = create_fn(DWRITE_FACTORY_TYPE_SHARED, ZR_IID_IDWriteFactory, &unk);
     if (FAILED(hr) || unk == NULL) {
         FreeLibrary(mod);
         return TRUE;
     }
-    IDWriteFactory *factory = (IDWriteFactory *)unk;
+    IDWriteFactory *factory = reinterpret_cast<IDWriteFactory *>(unk);
     IDWriteFontCollection *collection = NULL;
-    hr = IDWriteFactory_GetSystemFontCollection(factory, &collection, FALSE);
+    hr = factory->GetSystemFontCollection(&collection, FALSE);
     if (FAILED(hr) || collection == NULL) {
         collection = NULL;
     }
@@ -194,7 +190,7 @@ static DWRITE_FONT_WEIGHT map_dwrite_weight(uint16_t weight) {
     return (DWRITE_FONT_WEIGHT)weight;
 }
 
-int32_t zr_hb_win_find_font_path(
+extern "C" int32_t zr_hb_win_find_font_path(
     const uint8_t *family_utf8,
     size_t family_len,
     uint16_t weight,
@@ -237,104 +233,104 @@ int32_t zr_hb_win_find_font_path(
     wchar_t stack_path[512];
     wchar_t *path_buf = NULL;
 
-    UINT32 fam_index = 0;
-    BOOL exists = FALSE;
-    HRESULT hr = IDWriteFontCollection_FindFamilyName(collection, wfam, &fam_index, &exists);
-    if (FAILED(hr) || !exists) {
-        rc = -3;
-        goto cleanup;
-    }
+    do {
+        UINT32 fam_index = 0;
+        BOOL exists = FALSE;
+        HRESULT hr = collection->FindFamilyName(wfam, &fam_index, &exists);
+        if (FAILED(hr) || !exists) {
+            rc = -3;
+            break;
+        }
 
-    hr = IDWriteFontCollection_GetFontFamily(collection, fam_index, &family);
-    if (FAILED(hr) || family == NULL) {
-        goto cleanup;
-    }
+        hr = collection->GetFontFamily(fam_index, &family);
+        if (FAILED(hr) || family == NULL) {
+            break;
+        }
 
-    DWRITE_FONT_STYLE style = (italic != 0) ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
-    hr = IDWriteFontFamily_GetFirstMatchingFont(
-        family,
-        map_dwrite_weight(weight),
-        DWRITE_FONT_STRETCH_NORMAL,
-        style,
-        &font
-    );
-    if (FAILED(hr) || font == NULL) {
-        rc = -3;
-        goto cleanup;
-    }
+        DWRITE_FONT_STYLE style = (italic != 0) ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
+        hr = family->GetFirstMatchingFont(
+            map_dwrite_weight(weight),
+            DWRITE_FONT_STRETCH_NORMAL,
+            style,
+            &font
+        );
+        if (FAILED(hr) || font == NULL) {
+            rc = -3;
+            break;
+        }
 
-    hr = IDWriteFont_CreateFontFace(font, &face);
-    if (FAILED(hr) || face == NULL) {
-        goto cleanup;
-    }
+        hr = font->CreateFontFace(&face);
+        if (FAILED(hr) || face == NULL) {
+            break;
+        }
 
-    hr = IDWriteFontFace_GetFiles(face, &file_count, NULL);
-    if (FAILED(hr) || file_count == 0) {
-        goto cleanup;
-    }
+        hr = face->GetFiles(&file_count, NULL);
+        if (FAILED(hr) || file_count == 0) {
+            break;
+        }
 
-    files = (file_count <= 4u) ? stack_files : (IDWriteFontFile **)calloc(file_count, sizeof(IDWriteFontFile *));
-    if (files == NULL) {
-        goto cleanup;
-    }
-    hr = IDWriteFontFace_GetFiles(face, &file_count, files);
-    if (FAILED(hr) || file_count == 0 || files[0] == NULL) {
-        goto cleanup;
-    }
+        files = (file_count <= 4u) ? stack_files : (IDWriteFontFile **)calloc(file_count, sizeof(IDWriteFontFile *));
+        if (files == NULL) {
+            break;
+        }
+        hr = face->GetFiles(&file_count, files);
+        if (FAILED(hr) || file_count == 0 || files[0] == NULL) {
+            break;
+        }
 
-    hr = IDWriteFontFile_GetLoader(files[0], &loader);
-    if (FAILED(hr) || loader == NULL) {
-        goto cleanup;
-    }
+        hr = files[0]->GetLoader(&loader);
+        if (FAILED(hr) || loader == NULL) {
+            break;
+        }
 
-    hr = IDWriteFontFileLoader_QueryInterface(loader, &ZR_IID_IDWriteLocalFontFileLoader, (void **)&local_loader);
-    if (FAILED(hr) || local_loader == NULL) {
-        goto cleanup;
-    }
+        hr = loader->QueryInterface(ZR_IID_IDWriteLocalFontFileLoader, reinterpret_cast<void **>(&local_loader));
+        if (FAILED(hr) || local_loader == NULL) {
+            break;
+        }
 
-    const void *ref_key = NULL;
-    UINT32 ref_key_size = 0;
-    hr = IDWriteFontFile_GetReferenceKey(files[0], &ref_key, &ref_key_size);
-    if (FAILED(hr) || ref_key == NULL) {
-        goto cleanup;
-    }
+        const void *ref_key = NULL;
+        UINT32 ref_key_size = 0;
+        hr = files[0]->GetReferenceKey(&ref_key, &ref_key_size);
+        if (FAILED(hr) || ref_key == NULL) {
+            break;
+        }
 
-    UINT32 wpath_len = 0;
-    hr = IDWriteLocalFontFileLoader_GetFilePathLengthFromKey(local_loader, ref_key, ref_key_size, &wpath_len);
-    if (FAILED(hr) || wpath_len == 0 || wpath_len >= (UINT32)INT_MAX) {
-        goto cleanup;
-    }
+        UINT32 wpath_len = 0;
+        hr = local_loader->GetFilePathLengthFromKey(ref_key, ref_key_size, &wpath_len);
+        if (FAILED(hr) || wpath_len == 0 || wpath_len >= (UINT32)INT_MAX) {
+            break;
+        }
 
-    size_t buf_elems = (size_t)wpath_len + 1u;
-    path_buf = (buf_elems <= 512u) ? stack_path : (wchar_t *)malloc(buf_elems * sizeof(wchar_t));
-    if (path_buf == NULL) {
-        goto cleanup;
-    }
+        size_t buf_elems = (size_t)wpath_len + 1u;
+        path_buf = (buf_elems <= 512u) ? stack_path : (wchar_t *)malloc(buf_elems * sizeof(wchar_t));
+        if (path_buf == NULL) {
+            break;
+        }
 
-    hr = IDWriteLocalFontFileLoader_GetFilePathFromKey(local_loader, ref_key, ref_key_size, path_buf, wpath_len + 1u);
-    if (FAILED(hr)) {
-        goto cleanup;
-    }
+        hr = local_loader->GetFilePathFromKey(ref_key, ref_key_size, path_buf, wpath_len + 1u);
+        if (FAILED(hr)) {
+            break;
+        }
 
-    rc = wide_to_utf8_out(path_buf, (size_t)wpath_len, out_path_utf8, out_cap, out_len);
-    if (rc == 0) {
-        *out_face_index = (uint32_t)IDWriteFontFace_GetIndex(face);
-    }
+        rc = wide_to_utf8_out(path_buf, (size_t)wpath_len, out_path_utf8, out_cap, out_len);
+        if (rc == 0) {
+            *out_face_index = (uint32_t)face->GetIndex();
+        }
+    } while (0);
 
-cleanup:
     if (path_buf != NULL && path_buf != stack_path) {
         free(path_buf);
     }
     if (local_loader != NULL) {
-        IDWriteLocalFontFileLoader_Release(local_loader);
+        local_loader->Release();
     }
     if (loader != NULL) {
-        IDWriteFontFileLoader_Release(loader);
+        loader->Release();
     }
     if (files != NULL) {
         for (UINT32 i = 0; i < file_count; ++i) {
             if (files[i] != NULL) {
-                IDWriteFontFile_Release(files[i]);
+                files[i]->Release();
             }
         }
         if (files != stack_files) {
@@ -342,13 +338,13 @@ cleanup:
         }
     }
     if (face != NULL) {
-        IDWriteFontFace_Release(face);
+        face->Release();
     }
     if (font != NULL) {
-        IDWriteFont_Release(font);
+        font->Release();
     }
     if (family != NULL) {
-        IDWriteFontFamily_Release(family);
+        family->Release();
     }
     if (wfam != stack_fam) {
         free(wfam);
@@ -356,7 +352,7 @@ cleanup:
     return rc;
 }
 
-int32_t zr_hb_win_fonts_dir(uint8_t *out_path_utf8, size_t out_cap, uint32_t *out_len) {
+extern "C" int32_t zr_hb_win_fonts_dir(uint8_t *out_path_utf8, size_t out_cap, uint32_t *out_len) {
     if (out_len == NULL) {
         return -1;
     }
@@ -389,7 +385,7 @@ int32_t zr_hb_win_fonts_dir(uint8_t *out_path_utf8, size_t out_cap, uint32_t *ou
     return rc;
 }
 
-int32_t zr_hb_win_user_fonts_dir(uint8_t *out_path_utf8, size_t out_cap, uint32_t *out_len) {
+extern "C" int32_t zr_hb_win_user_fonts_dir(uint8_t *out_path_utf8, size_t out_cap, uint32_t *out_len) {
     if (out_len == NULL) {
         return -1;
     }
@@ -422,7 +418,7 @@ int32_t zr_hb_win_user_fonts_dir(uint8_t *out_path_utf8, size_t out_cap, uint32_
     return rc;
 }
 
-int32_t zr_hb_win_file_exists(const uint8_t *path_utf8, size_t path_len) {
+extern "C" int32_t zr_hb_win_file_exists(const uint8_t *path_utf8, size_t path_len) {
     if (path_utf8 == NULL || path_len == 0) {
         return 0;
     }
@@ -443,7 +439,7 @@ int32_t zr_hb_win_file_exists(const uint8_t *path_utf8, size_t path_len) {
 
 #else
 
-int32_t zr_hb_win_find_font_path(
+extern "C" int32_t zr_hb_win_find_font_path(
     const uint8_t *family_utf8,
     size_t family_len,
     uint16_t weight,
@@ -460,19 +456,19 @@ int32_t zr_hb_win_find_font_path(
     return -2;
 }
 
-int32_t zr_hb_win_fonts_dir(uint8_t *out_path_utf8, size_t out_cap, uint32_t *out_len) {
+extern "C" int32_t zr_hb_win_fonts_dir(uint8_t *out_path_utf8, size_t out_cap, uint32_t *out_len) {
     (void)out_path_utf8; (void)out_cap;
     if (out_len != NULL) *out_len = 0;
     return -2;
 }
 
-int32_t zr_hb_win_user_fonts_dir(uint8_t *out_path_utf8, size_t out_cap, uint32_t *out_len) {
+extern "C" int32_t zr_hb_win_user_fonts_dir(uint8_t *out_path_utf8, size_t out_cap, uint32_t *out_len) {
     (void)out_path_utf8; (void)out_cap;
     if (out_len != NULL) *out_len = 0;
     return -2;
 }
 
-int32_t zr_hb_win_file_exists(const uint8_t *path_utf8, size_t path_len) {
+extern "C" int32_t zr_hb_win_file_exists(const uint8_t *path_utf8, size_t path_len) {
     (void)path_utf8; (void)path_len;
     return 0;
 }
