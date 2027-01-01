@@ -121,6 +121,13 @@ def main() -> int:
             print(("old  " if check else "copied  ") + copy)
             if not check:
                 (ROOT / copy).write_bytes(text)
+    for path, text in files.items():
+        if path.parent.parent.name == "pkg":
+            for m in re.finditer(r"c_sources\s*:\s*\[([^\]]*)\]", text):
+                for src in re.findall(r'"([^"]+)"', m.group(1)):
+                    if src.endswith((".cc", ".cpp", ".cxx", ".mm")):
+                        print(f"{path.relative_to(ROOT)} lists C++/ObjC++ source '{src}' in c_sources; use pure C or a prebuilt library")
+                        return 1
     for path in sorted(p for p in ROOT.glob("pkg/*/**/*") if p.suffix in (".c", ".h", ".m", ".mm", ".cpp")):
         package = ROOT / "pkg" / path.relative_to(ROOT / "pkg").parts[0]
         text = path.read_text(errors="replace")

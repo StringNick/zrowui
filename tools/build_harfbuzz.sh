@@ -150,10 +150,9 @@ build_posix() {
 }
 
 build_windows() {
-    zig_triple="$1"
-    msvc_triple="$2"
-    out_path="${OUT_LIB:-$OUT_DIR/zrowui_harfbuzz.lib}"
-    mkdir -p "$(dirname "$out_path")"
+    win_arch="$1"
+    zig_triple="$2"
+    msvc_triple="$3"
 
     HOST_OS="$(uname -s)"
     case "$HOST_OS" in
@@ -167,20 +166,28 @@ build_windows() {
                     echo "error: native Windows build requires llvm-lib or lib" >&2
                     exit 1
                 fi
-                echo "Building $(basename "$out_path") for $TARGET (clang++ --target=$msvc_triple $OPT)..."
+                out_path="${OUT_LIB:-$OUT_DIR/${win_arch}/zrowui_harfbuzz.lib}"
+                mkdir -p "$(dirname "$out_path")"
+                echo "Building $(basename "$out_path") for $TARGET (clang++ --target=$msvc_triple $OPT -g0)..."
                 clang++ \
                     "--target=$msvc_triple" \
                     -fms-runtime-lib=dll \
-                    -std=c++11 \
+                    -std=c++14 \
                     "$OPT" \
+                    -g0 \
                     -fno-exceptions \
                     -fno-rtti \
+                    -D_CRT_SECURE_NO_WARNINGS \
                     -Wno-everything \
                     -I"$HB_SRC" \
+                    "-ffile-prefix-map=$HB_SRC=harfbuzz" \
                     -c "$HB_SRC/harfbuzz.cc" \
                     -o "$TMP_DIR/harfbuzz.obj"
+                if command -v llvm-objcopy >/dev/null 2>&1; then
+                    llvm-objcopy "--remove-section=.debug\$S" "$TMP_DIR/harfbuzz.obj"
+                fi
                 rm -f "$TMP_DIR/out.lib"
-                "$LIB_TOOL" "/out:$TMP_DIR/out.lib" "$TMP_DIR/harfbuzz.obj"
+                (cd "$TMP_DIR" && "$LIB_TOOL" /out:out.lib harfbuzz.obj)
                 mv "$TMP_DIR/out.lib" "$out_path"
                 echo "Built $out_path ($(wc -c < "$out_path" | tr -d ' ') bytes)"
                 return
@@ -193,12 +200,15 @@ build_windows() {
         exit 1
     fi
 
-    echo "Building $(basename "$out_path") for $TARGET (zig c++ -target $zig_triple $OPT)..."
+    out_path="${OUT_LIB:-$OUT_DIR/${win_arch}-gnu/libzrowui_harfbuzz.a}"
+    mkdir -p "$(dirname "$out_path")"
+    echo "Building $(basename "$out_path") for $TARGET (zig c++ -target $zig_triple $OPT -g0)..."
     # No -DHAVE_PTHREAD=1 so HarfBuzz uses Win32 CRITICAL_SECTION natively.
     zig c++ \
         -target "$zig_triple" \
         -std=c++11 \
         "$OPT" \
+        -g0 \
         -fno-exceptions \
         -fno-rtti \
         -fvisibility=hidden \
@@ -207,18 +217,22 @@ build_windows() {
         -mno-stack-arg-probe \
         -Wno-everything \
         -I"$HB_SRC" \
+        "-ffile-prefix-map=$HB_SRC=harfbuzz" \
         -c "$HB_SRC/harfbuzz.cc" \
         -o "$TMP_DIR/harfbuzz.o"
 
+    if command -v llvm-objcopy >/dev/null 2>&1; then
+        llvm-objcopy "--remove-section=.debug\$S" "$TMP_DIR/harfbuzz.o"
+    fi
     case "$out_path" in
         *.lib)
             rm -f "$TMP_DIR/out.lib"
-            zig lib "/out:$TMP_DIR/out.lib" "$TMP_DIR/harfbuzz.o"
+            (cd "$TMP_DIR" && zig lib /out:out.lib harfbuzz.o)
             mv "$TMP_DIR/out.lib" "$out_path"
             ;;
         *)
             rm -f "$TMP_DIR/out.a"
-            zig ar rcs "$TMP_DIR/out.a" "$TMP_DIR/harfbuzz.o"
+            (cd "$TMP_DIR" && zig ar rcs out.a harfbuzz.o)
             mv "$TMP_DIR/out.a" "$out_path"
             ;;
     esac
@@ -264,10 +278,10 @@ case "$TARGET" in
         fi
         ;;
     windows-x64)
-        build_windows "x86_64-windows-gnu" "x86_64-pc-windows-msvc"
+        build_windows "windows-x64" "x86_64-windows-gnu" "x86_64-pc-windows-msvc"
         ;;
     windows-arm64)
-        build_windows "aarch64-windows-gnu" "aarch64-pc-windows-msvc"
+        build_windows "windows-arm64" "aarch64-windows-gnu" "aarch64-pc-windows-msvc"
         ;;
     *)
         echo "error: unsupported target '$TARGET' (expected macos-arm64|linux-x64|linux-arm64|windows-x64|windows-arm64|ios-arm64|ios-sim-arm64|android-arm64|android-x64)" >&2

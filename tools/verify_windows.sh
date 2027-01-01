@@ -88,9 +88,9 @@ check_c_arch() {
     compile_pkg text "-Ipkg/text_engine/c -Ipkg/text_engine/c/harfbuzz" \
         pkg/text_engine/c/hb_bridge.c \
         pkg/text_engine/c/dl_bridge.c
-    zig c++ -target "${zig_target}" -O2 -Wall -Wextra -DWIN32_LEAN_AND_MEAN -DUNICODE -D_UNICODE -Ipkg/text_engine/c -c pkg/text_engine/c/win_dwrite.cc -o "$obj_dir/win_dwrite.o" &
-    pids="$pids $!"
-    zig c++ -target "${zig_target}" -O2 -w -Ipkg/text_engine/c -c pkg/text_engine/c/harfbuzz_source.cc -o "$obj_dir/harfbuzz.o" &
+    # Pure-C DirectWrite shim must compile cleanly under -Wall -Wextra -Werror.
+    # shellcheck disable=SC2086
+    zig cc $COMMON_FLAGS -Werror -Ipkg/text_engine/c -c pkg/text_engine/c/win_dwrite.c -o "$obj_dir/win_dwrite.o" &
     pids="$pids $!"
 
     compile_pkg host "-Ipkg/host/c" \
@@ -113,7 +113,9 @@ check_c_arch() {
         pkg/gpu_d3d12/c/d3d12_resources.c \
         pkg/gpu_d3d12/c/d3d12_surface.c \
         pkg/gpu_d3d12/c/d3d12_bridge.c
-    zig c++ -target "${zig_target}" -O2 -Wall -Wextra -DWIN32_LEAN_AND_MEAN -DUNICODE -D_UNICODE -Ipkg/gpu_d3d12/c -c pkg/gpu_d3d12/c/d3d12_reflect.cc -o "$obj_dir/d3d12_reflect.o" &
+    # Pure-C D3D12 shader reflection shim must compile cleanly under -Wall -Wextra -Werror.
+    # shellcheck disable=SC2086
+    zig cc $COMMON_FLAGS -Werror -Ipkg/gpu_d3d12/c -c pkg/gpu_d3d12/c/d3d12_reflect.c -o "$obj_dir/d3d12_reflect.o" &
     pids="$pids $!"
 
     compile_pkg win "-Ipkg/platform_windows/c" \
@@ -137,11 +139,17 @@ check_c_arch() {
     obj_count=$(ls -1 "$obj_dir"/*.o | wc -l | tr -d ' ')
     echo "  compiled ${obj_count} COFF objects (${arch_name})"
 
+    hb_lib_dir="pkg/text_engine/lib/windows-${arch_name}-gnu"
+    if [ ! -f "$hb_lib_dir/libzrowui_harfbuzz.a" ]; then
+        echo "FAIL: missing prebuilt HarfBuzz archive $hb_lib_dir/libzrowui_harfbuzz.a (run tools/build_harfbuzz.sh --target windows-${arch_name})" >&2
+        exit 1
+    fi
+
     dll_out="$TMP/zrowui_shims_${arch_name}.dll"
     # Link every Windows package together into one PE32+ DLL to prove zero collisions
     # and zero unresolved Win32/COM/D3D12/DirectWrite/WASAPI/UIA/HarfBuzz symbols.
     # shellcheck disable=SC2086
-    zig cc -target "${zig_target}" -shared "$obj_dir"/*.o -lc++ \
+    zig cc -target "${zig_target}" -shared "$obj_dir"/*.o -L"$hb_lib_dir" -lzrowui_harfbuzz -lc++ \
         -luser32 -lgdi32 -ldwmapi -lshell32 -lole32 -loleaut32 -luuid \
         -limm32 -ladvapi32 -lshcore -luxtheme -lmmdevapi -lavrt \
         -luiautomationcore -lwinhttp -lbcrypt -lpsapi -lws2_32 -lkernel32 \
