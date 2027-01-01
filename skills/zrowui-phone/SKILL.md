@@ -13,6 +13,7 @@ impl zrowui_ui.App<Msg> for State {
     fn view(mut s: State, screen: zrowui_host.Screen) -> zrowui_ui.View<Msg> { ... }
     fn update(mut s: State, move msg: Msg, move ev: zrowui_ui.UiEvent, mut desk: zrowui_host.Desk) { ... }
     fn system(mut s: State, move e: zrowui_host.SystemEvent, mut desk: zrowui_host.Desk) { ... }   // alarms, answers of the system, life of the app
+    fn answers(mut s: State, mut desk: zrowui_host.Desk) -> bool { false }                    // on each wake, before the frame; drain lanes here, not in settle
     fn settle(mut s: State, mut sess: zrowui_ui.AppSession<Msg>) -> bool { false }             // after layout; true: build once more
 }
 
@@ -21,6 +22,7 @@ pub fn app_main() -> i32 { provide { zrowui_ui.Native, std.sys.Host } { zrowui_u
 ```
 
 - `desk` is all an app asks of the system: `after(ms)` for a timer (`forget(id)` stops it), `ask(HostAsk)`, `haptic(kind)` (switches, tabs, sliders and pulls are felt without it, see zrowui-feel), `now_ms` for differences, `unix_ms` for the time the person reads. Take the time from it, never from a clock, or the app cannot be filmed.
+- Drain background workers (`zrowui_lane.LaneDesk.poll()`) in `answers`, never in `settle`: `settle` runs only on dirty or moving frames and has no `Desk`, whereas `answers` runs on every wake before the frame (including at rest) and can call `desk.after`, `desk.ask`, or `desk.haptic`. Return `true` only when state changed so an empty wake builds and draws nothing. See `zrowui-lane` for the boxed `LaneDesk` pattern.
 - A `virtual_list` has its `virtual_sync` in `settle`.
 - Keep `app_main` in a package of its own beside a `zrowui.pack.json` (`app/phone_demo_mobile`), and the state and views in a library, so that the stage can load them.
 - `zrowui run <ios|android> <package> --device <name> [--headless] [--logs] [--release]`. On iOS the name is that of a simulator or of an iPhone, which has to trust the Mac and to have Developer Mode on. The certificate and the profile are looked for; `--identity` and `--provision` name them. What is missing is said before the build.

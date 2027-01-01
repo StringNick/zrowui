@@ -94,6 +94,27 @@ Several questions that belong together (create, upload, then send) are **one** r
 
 `run_windows_jobs<State, Win, Msg, Job>(state, asks, jobs)` is `run_windows` with the lane; the threads and the end are as above. `update` of `Windows` has no lane, so the state keeps what it wants done: `asks: fn(mut State) -> Vec<Job>` takes it out once in each turn (`std.mem.replace(mut s.jobs, [])`). An answer comes to `Windows.update` with `from: .None` and an empty event. A descriptor or a process to wait for needs no worker: `run_windows_with`, see the skill `zrowui`.
 
+## With an `App` (`run_of`, `PhoneStage`)
+
+Drain a lane in `App.answers(mut s, mut desk) -> bool`, never in `settle` (`settle` runs only on dirty or moving frames and has no `Desk`). Box the linear `LaneDesk` with `std.hot.try_box_new` so `State` stays non-linear (`std.Storable`), then wake the loop with `zrowui_host.HostWake` (`LoopWake`). Return `true` only when an answer arrived; an empty wake builds and draws nothing.
+
+```blood
+const DESK_KEY: std.hot.BoxKey<zrowui_lane.LaneDesk<Job, Msg>> = std.hot.box_key<zrowui_lane.LaneDesk<Job, Msg>>()
+
+fn answers(mut s: State, mut desk: zrowui_host.Desk) -> bool {
+    let .Claimed(ticket) = std.hot.try_box_ticket<zrowui_lane.LaneDesk<Job, Msg>>(s.lane_box, DESK_KEY) else { return false }
+    let (lease, lane) = std.hot.box_open<zrowui_lane.LaneDesk<Job, Msg>>(move ticket)
+    let got = lane.poll()
+    std.hot.box_restore<zrowui_lane.LaneDesk<Job, Msg>>(move lease, move lane)
+    let changed = false
+    for m in move got {
+        s.apply(move m, mut desk)
+        changed = true
+    }
+    changed
+}
+```
+
 ## With a loop of your own
 
 An app that does not use `run_jobs` keeps the `LaneDesk` and asks it once a turn: `for a in move desk.poll() { apply(mut state, move a) }` (or `desk.poll_up_to(cap)` to bound work per frame). `desk.send_urgent(ask)` jumps ahead of queued normal asks. An answer wakes the loop (`LoopWake`). `desk.busy()` is true while something is on its way.

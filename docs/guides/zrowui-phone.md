@@ -9,7 +9,7 @@ A phone app implements `App`. It has the `view` and `update` that you know, and 
 ```blood app/guide_examples/phone.blood#app
 ```
 
-`desk` is how the app asks the phone for something, here for a small tap in the hand.
+`desk` is how the app asks the phone for something, here for a small tap in the hand. If the app has a background worker (`zrowui_lane`), drain its answers in `App.answers(mut s, mut desk) -> bool` rather than `settle`: `answers` runs on every wake (including at rest) and can set timers, show notices, or trigger haptics. Return `true` only when the view must rebuild.
 
 ## Pages
 
