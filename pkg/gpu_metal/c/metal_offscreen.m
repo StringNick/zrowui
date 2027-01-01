@@ -98,6 +98,7 @@ enum { ZR_MAX_LEVELS = 14 }; // 8192 on a side is 13 halvings
     uint64_t used;          // ZrMtl image_frame of the last draw
     uint64_t mark;          // ZrMtl image_frame in which a ZrChange of it was recorded
     id owner;               // of a live picture: what keeps the memory of the texture
+    bool pinned;            // level 0 is the sole copy (CPU copy dropped after upload ACK)
 }
 @end
 @implementation ZrTexture
@@ -270,6 +271,7 @@ typedef struct {
     id<MTLCommandQueue> queue;
     id<MTLRenderPipelineState> pipeline_simple;   // BGRA8 zero-spill fallback: kFillExt | kBorder | kGlyph
     id<MTLRenderPipelineState> pipeline_no_image; // BGRA8 non-image fallback: all non-image paths (lazy)
+    id<MTLRenderPipelineState> pipeline_image_simple; // BGRA8 image fallback without shadow/clip/cont (lazy)
     id<MTLRenderPipelineState> pipeline;          // BGRA8 general pipeline: every shader path incl. kImage (lazy)
     // Separate format-keyed cache entry; float16 ALWAYS blends (no opaque variants).
     id<MTLRenderPipelineState> wide_pipeline;
@@ -356,6 +358,8 @@ typedef struct {
     // Keys whose command buffer failed (a Metal thread appends, the render thread drops them at its next frame); under `drop_lock`.
     NSLock *drop_lock;
     NSMutableArray<NSNumber *> *drop_keys;
+    uint64_t *uploaded_keys; // pinned keys whose L0 texture was created and inserted into `pics` (under `img_lock`)
+    uint32_t uploaded_count, uploaded_cap;
     uint64_t image_frame_bytes, image_frame_budget; // texture bytes made so far in this frame, and the most a frame starts new work under
     _Atomic uint32_t has_pic_work;
 #ifdef ZR_TEST_HOOKS
@@ -397,6 +401,7 @@ static void gpu_stats_flush_locked(ZrMtl *g);
     }
     pic_free_all(&pics);
     free(evict_buf);
+    free(uploaded_keys);
     os_unfair_lock_lock(&fx_slots_lock);
     for (uint32_t i = 0; i < ZR_MTL_MAX_EFFECTS; i++) {
         if (fx_slots[i].pipeline) {
@@ -703,7 +708,10 @@ static id<MTLRenderPipelineState> build_replace_pipeline(ZrMtl *g, MTLPixelForma
 // Builds a fallback pipeline (`ZR_PS_NO_IMAGE` or `ZR_PS_GENERAL`) lazily on first need, checking the binary archive first.
 // Kept separate from `pipes_built` (which tracks on-demand specialized class variants).
 static id<MTLRenderPipelineState> ensure_fallback_pipeline(ZrMtl *c, uint32_t mask) {
-    id<MTLRenderPipelineState> __strong *slot = (mask == ZR_PS_NO_IMAGE) ? &c->pipeline_no_image : &c->pipeline;
+    id<MTLRenderPipelineState> __strong *slot =
+        (mask == ZR_PS_NO_IMAGE) ? &c->pipeline_no_image :
+        (mask == ZR_PS_IMAGE_SIMPLE) ? &c->pipeline_image_simple :
+        &c->pipeline;
     if (*slot) return *slot;
     [c->pipe_lock lock];
     id<MTLRenderPipelineState> p = *slot;
@@ -777,6 +785,7 @@ static id<MTLRenderPipelineState> pipeline_for(ZrMtl *c, uint32_t pclass, bool a
     atomic_fetch_add(&c->pipes_fallbacks, 1);
     if (m == 64u || (m & ~ZR_PS_SIMPLE) == 0u) return c->pipeline_simple;
     if ((m & 128u) == 0u) return ensure_fallback_pipeline(c, ZR_PS_NO_IMAGE);
+    if ((m & ~ZR_PS_IMAGE_SIMPLE) == 0u) return ensure_fallback_pipeline(c, ZR_PS_IMAGE_SIMPLE);
     return ensure_fallback_pipeline(c, ZR_PS_GENERAL);
 }
 
@@ -864,6 +873,25 @@ void zr_mtl_image_retain_only(zr_mtl *ctx, const uint64_t *keys, uint32_t n) {
     }
 }
 
+uint32_t zr_mtl_image_take_uploaded(zr_mtl *ctx, uint64_t *out, uint32_t cap) {
+    ZrMtl *c = (__bridge ZrMtl *)ctx;
+    if (!c || !out || cap == 0) return 0;
+    uint32_t n = 0;
+    @autoreleasepool {
+        [c->img_lock lock];
+        if (c->uploaded_count > 0) {
+            n = c->uploaded_count < cap ? c->uploaded_count : cap;
+            memcpy(out, c->uploaded_keys, (size_t)n * sizeof *out);
+            if (n < c->uploaded_count) {
+                memmove(c->uploaded_keys, c->uploaded_keys + n, (size_t)(c->uploaded_count - n) * sizeof *out);
+            }
+            c->uploaded_count -= n;
+        }
+        [c->img_lock unlock];
+    }
+    return n;
+}
+
 int zr_mtl_image_update(zr_mtl *ctx, uint64_t key, uint32_t w, uint32_t h, uint32_t format, const uint8_t *pixels, size_t len) {
     ZrMtl *c = (__bridge ZrMtl *)ctx;
     const uint32_t bpp = image_bpp(format);
@@ -885,6 +913,18 @@ int zr_mtl_image_update(zr_mtl *ctx, uint64_t key, uint32_t w, uint32_t h, uint3
                 z->gen++;
                 atomic_fetch_add(&c->img_upload_bytes, (uint64_t)w * h * bpp);
                 updated = 1;
+            } else if (z->pinned) {
+                zr_mtl_image rep = { .key = key, .w = w, .h = h, .pixels = pixels, .format = format, .reserved = ZR_MTL_IMAGE_PINNED };
+                ZrTexture *nz = make_picture(c, &rep);
+                if (nz) {
+                    nz->gen = z->gen + 1;
+                    nz->used = z->used;
+                    drop_key(c, key);
+                    if (pic_put(&c->pics, key, nz)) {
+                        c->image_bytes += nz->bytes;
+                        updated = 1;
+                    }
+                }
             } else {
                 drop_key(c, key);
             }

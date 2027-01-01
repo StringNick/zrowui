@@ -1,0 +1,712 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_TEST_TIMEOUT_MS: "180000"
+  OBJS_CACHE_EPOCH: "e1"
+
+jobs:
+  checks:
+    name: Static & generator checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check symlinks, versions, and toolchain pin
+        run: |
+          set -eu
+          test -z "$(find pkg -type l)" || { echo "Blood refuses a package with a symlink inside:"; find pkg -type l; exit 1; }
+          version=$(sed -n 's/^const VERSION: str = "\(.*\)"$/\1/p' app/zrowui_cli/new_cmd.blood)
+          test -n "$version"
+          other=$(grep -L "version: \"$version\"" pkg/*/package.blood app/*/package.blood || true)
+          test -z "$other" || { echo "Version mismatch against $version:"; echo "$other"; exit 1; }
+          toolchain=$(sed -n 's/^const TOOLCHAIN: str = "\(.*\)"$/\1/p' app/zrowui_cli/new_cmd.blood)
+          test -n "$toolchain" && grep -Fq "toolchain: \"$toolchain\"" workspace.blood
+          case "$toolchain" in
+            *[!0-9.]*|'') echo "Invalid toolchain version: $toolchain"; exit 1 ;;
+          esac
+          printf '%s\n' "$toolchain" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+
+      - name: Check generated files and dependency rights
+        run: |
+          set -eu
+          python3 tools/as_dependency.py --check
+          python3 tools/gen_skills_docs.py --check
+          python3 tools/gen_kit_code.py --check
+          python3 tools/gen_hlsl_shaders_c.py --check
+          python3 tools/gen_metal_shaders_c.py --check
+
+  linux:
+    name: Linux (${{ matrix.arch }})
+    needs: [checks]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build and software Vulkan dependencies
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates clang curl fonts-dejavu-core fonts-noto-core git \
+            libc++-dev libvulkan1 lld llvm mesa-vulkan-drivers procps rsync \
+            vulkan-tools xz-utils zstd libharfbuzz-dev libwayland-dev libxkbcommon-dev
+
+      - name: Verify software Vulkan initializes
+        run: |
+          set -eu
+          vulkaninfo --summary | tee /tmp/vk-summary.txt
+          grep -qiE "llvmpipe|LAVAPIPE|deviceType.*CPU|GPU0" /tmp/vk-summary.txt
+
+      - name: Resolve Blood version, cache directory, and keys
+        id: meta
+        env:
+          ARCH: ${{ matrix.arch }}
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          set -eu
+          ver=$(sed -n 's/^ *toolchain: "\(.*\)".*/\1/p' workspace.blood | head -n 1)
+          printf '%s\n' "$ver" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || {
+            echo "Invalid toolchain pin in workspace.blood: '$ver'" >&2
+            exit 1
+          }
+          cache_dir="${RUNNER_TEMP}/blood-cache"
+          mkdir -p "$cache_dir/v1/pkgs" "$cache_dir/objs"
+          cc_sig=$(clang --version | head -n 1 | sha256sum | cut -c1-12)
+          printf 'BLOOD_VERSION=%s\n' "$ver" >> "$GITHUB_ENV"
+          printf 'BLOOD_CACHE_DIR=%s\n' "$cache_dir" >> "$GITHUB_ENV"
+          printf 'BLOOD_TOOLCHAIN_DIR=%s/.blood/toolchains/v%s\n' "$HOME" "$ver" >> "$GITHUB_ENV"
+          printf 'version=%s\n' "$ver" >> "$GITHUB_OUTPUT"
+          printf 'toolchain-key=zrowui-blood-bin-v1-linux-%s-%s\n' "$ARCH" "$ver" >> "$GITHUB_OUTPUT"
+          printf 'pkgs-key=zrowui-blood-pkgs-v1-linux-%s-%s-%s\n' "$ARCH" "$ver" "$(sha256sum package.lock | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          printf 'objs-key=zrowui-blood-objs-v1-linux-%s-%s-%s-%s-%s\n' "$ARCH" "$ver" "$RUNNER_LABEL" "$cc_sig" "$OBJS_CACHE_EPOCH" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Blood toolchain cache
+        id: restore-bin
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.BLOOD_TOOLCHAIN_DIR }}
+          key: ${{ steps.meta.outputs.toolchain-key }}
+
+      - name: Restore Blood packages cache (excluding git mirrors)
+        id: restore-pkgs
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ env.BLOOD_CACHE_DIR }}/v1/pkgs
+            !${{ env.BLOOD_CACHE_DIR }}/v1/pkgs/git
+            !${{ env.BLOOD_CACHE_DIR }}/v1/pkgs/.fetch.*
+          key: ${{ steps.meta.outputs.pkgs-key }}
+
+      - name: Restore Blood object cache
+        id: restore-objs
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.BLOOD_CACHE_DIR }}/objs
+          key: ${{ steps.meta.outputs.objs-key }}
+
+      - name: Install Blood
+        run: |
+          set -eu
+          ver_re=$(printf '%s' "$BLOOD_VERSION" | sed 's/\./\\./g')
+          if [ ! -x "$BLOOD_TOOLCHAIN_DIR/blood" ] || ! "$BLOOD_TOOLCHAIN_DIR/blood" --version | grep -Eq "(^|[^0-9])${ver_re}([^0-9]|$)"; then
+            rm -rf "$BLOOD_TOOLCHAIN_DIR"
+            curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/blood-install.sh
+            sh /tmp/blood-install.sh --root "$HOME/.blood" --version "$BLOOD_VERSION"
+            rm -f /tmp/blood-install.sh
+          fi
+          printf '%s\n' "$BLOOD_TOOLCHAIN_DIR" >> "$GITHUB_PATH"
+          "$BLOOD_TOOLCHAIN_DIR/blood" --version | grep -Eq "(^|[^0-9])${ver_re}([^0-9]|$)"
+
+      - name: Fetch packages and check workspace
+        run: |
+          set -eu
+          blood pkg fetch
+          blood check
+
+      - name: Run Linux tests (software Vulkan)
+        run: |
+          set -eu
+          blood test \
+            pkg/abi pkg/ffi_shims pkg/gpu_core pkg/gpu_d3d12 pkg/gpu_vulkan \
+            pkg/platform_linux pkg/platform_wasm pkg/gpu_webgl2 \
+            pkg/window pkg/services pkg/text_engine pkg/render pkg/engine \
+            pkg/terminal pkg/mobile pkg/zrowui_ui pkg/root_abi app/zrowui_cli
+
+      - name: Smoke-build zrowui CLI
+        run: |
+          set -eu
+          blood build app/zrowui_cli --dev -o target/zrowui
+          ./target/zrowui --version
+          ./target/zrowui llms >/dev/null
+
+      - name: Check cache sizes before saving (main push only)
+        id: sizes
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          set -eu
+          bin_kb=$(du -sk "$BLOOD_TOOLCHAIN_DIR" | cut -f1)
+          pkgs_kb=$(find "$BLOOD_CACHE_DIR/v1/pkgs" -mindepth 1 -maxdepth 1 ! -name 'git' ! -name '.fetch.*' -exec du -sk {} + 2>/dev/null | awk '{s+=$1} END {print s+0}')
+          objs_kb=$(du -sk "$BLOOD_CACHE_DIR/objs" 2>/dev/null | cut -f1 || echo 0)
+          echo "bin=${bin_kb} KiB (cap 327680), pkgs=${pkgs_kb} KiB (cap 65536), objs=${objs_kb} KiB (cap 524288)"
+          [ "$bin_kb" -le 327680 ] && echo "bin-ok=true" >> "$GITHUB_OUTPUT" || echo "bin-ok=false" >> "$GITHUB_OUTPUT"
+          [ "$pkgs_kb" -le 65536 ] && echo "pkgs-ok=true" >> "$GITHUB_OUTPUT" || echo "pkgs-ok=false" >> "$GITHUB_OUTPUT"
+          [ "$objs_kb" -le 524288 ] && echo "objs-ok=true" >> "$GITHUB_OUTPUT" || echo "objs-ok=false" >> "$GITHUB_OUTPUT"
+
+      - name: Save Blood toolchain cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-bin.outputs.cache-hit != 'true' && steps.sizes.outputs.bin-ok == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.BLOOD_TOOLCHAIN_DIR }}
+          key: ${{ steps.meta.outputs.toolchain-key }}
+
+      - name: Save Blood packages cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-pkgs.outputs.cache-hit != 'true' && steps.sizes.outputs.pkgs-ok == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ env.BLOOD_CACHE_DIR }}/v1/pkgs
+            !${{ env.BLOOD_CACHE_DIR }}/v1/pkgs/git
+            !${{ env.BLOOD_CACHE_DIR }}/v1/pkgs/.fetch.*
+          key: ${{ steps.meta.outputs.pkgs-key }}
+
+      - name: Save Blood object cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-objs.outputs.cache-hit != 'true' && steps.sizes.outputs.objs-ok == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.BLOOD_CACHE_DIR }}/objs
+          key: ${{ steps.meta.outputs.objs-key }}
+
+  android:
+    name: Android (arm64 compile)
+    needs: [checks]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install minimal Linux tools
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates clang curl git lld llvm xz-utils zstd
+
+      - name: Locate Android NDK and resolve Blood metadata
+        id: meta
+        run: |
+          set -eu
+          ndk=""
+          for cand in "${ANDROID_NDK_LATEST_HOME:-}" "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}"; do
+            if [ -n "$cand" ] && [ -d "$cand/toolchains/llvm/prebuilt" ]; then
+              ndk="$cand"
+              break
+            fi
+          done
+          test -n "$ndk" || { echo "No Android NDK found in ANDROID_NDK_LATEST_HOME / ANDROID_NDK_HOME / ANDROID_NDK_ROOT" >&2; exit 1; }
+          printf 'ANDROID_NDK_HOME=%s\n' "$ndk" >> "$GITHUB_ENV"
+          echo "Using ANDROID_NDK_HOME=$ndk"
+          ver=$(sed -n 's/^ *toolchain: "\(.*\)".*/\1/p' workspace.blood | head -n 1)
+          printf '%s\n' "$ver" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || {
+            echo "Invalid toolchain pin in workspace.blood: '$ver'" >&2
+            exit 1
+          }
+          cache_dir="${RUNNER_TEMP}/blood-cache"
+          mkdir -p "$cache_dir/v1/pkgs" "$cache_dir/objs"
+          printf 'BLOOD_VERSION=%s\n' "$ver" >> "$GITHUB_ENV"
+          printf 'BLOOD_CACHE_DIR=%s\n' "$cache_dir" >> "$GITHUB_ENV"
+          printf 'BLOOD_TOOLCHAIN_DIR=%s/.blood/toolchains/v%s\n' "$HOME" "$ver" >> "$GITHUB_ENV"
+          printf 'toolchain-key=zrowui-blood-bin-v1-linux-x86_64-%s\n' "$ver" >> "$GITHUB_OUTPUT"
+          printf 'pkgs-key=zrowui-blood-pkgs-v1-linux-x86_64-%s-%s\n' "$ver" "$(sha256sum package.lock | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Blood toolchain cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.BLOOD_TOOLCHAIN_DIR }}
+          key: ${{ steps.meta.outputs.toolchain-key }}
+
+      - name: Restore Blood packages cache (excluding git mirrors)
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ env.BLOOD_CACHE_DIR }}/v1/pkgs
+            !${{ env.BLOOD_CACHE_DIR }}/v1/pkgs/git
+            !${{ env.BLOOD_CACHE_DIR }}/v1/pkgs/.fetch.*
+          key: ${{ steps.meta.outputs.pkgs-key }}
+
+      - name: Install Blood
+        run: |
+          set -eu
+          ver_re=$(printf '%s' "$BLOOD_VERSION" | sed 's/\./\\./g')
+          if [ ! -x "$BLOOD_TOOLCHAIN_DIR/blood" ] || ! "$BLOOD_TOOLCHAIN_DIR/blood" --version | grep -Eq "(^|[^0-9])${ver_re}([^0-9]|$)"; then
+            rm -rf "$BLOOD_TOOLCHAIN_DIR"
+            curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/blood-install.sh
+            sh /tmp/blood-install.sh --root "$HOME/.blood" --version "$BLOOD_VERSION"
+            rm -f /tmp/blood-install.sh
+          fi
+          printf '%s\n' "$BLOOD_TOOLCHAIN_DIR" >> "$GITHUB_PATH"
+          "$BLOOD_TOOLCHAIN_DIR/blood" --version | grep -Eq "(^|[^0-9])${ver_re}([^0-9]|$)"
+
+      - name: Fetch packages and build Android arm64 library
+        run: |
+          set -eu
+          blood pkg fetch
+          sh pkg/platform_android/tools/build_android_arm64.sh target/android-arm64
+          test -s target/android-arm64/libzrowui.so
+          ls -lh target/android-arm64/libzrowui.so
+          file target/android-arm64/libzrowui.so
+
+  windows:
+    name: Windows (x64)
+    needs: [checks, linux]
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Visual Studio x64 environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: x64
+
+      - name: Select LLVM clang, clang++, lld-link, and lib tool
+        id: tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $candidates = @()
+          if ($env:VSINSTALLDIR) {
+            $candidates += (Join-Path $env:VSINSTALLDIR "VC\Tools\Llvm\x64\bin")
+          }
+          $candidates += "C:\Program Files\LLVM\bin"
+          foreach ($dir in $candidates) {
+            if (Test-Path (Join-Path $dir "clang.exe")) {
+              $env:PATH = "$dir;$env:PATH"
+              Add-Content -Path $env:GITHUB_PATH -Value $dir
+              break
+            }
+          }
+          $clang = (Get-Command clang.exe -ErrorAction Stop).Source
+          $clangxx = (Get-Command clang++.exe -ErrorAction Stop).Source
+          $lld = (Get-Command lld-link.exe -ErrorAction Stop).Source
+          $libTool = (Get-Command llvm-lib.exe -ErrorAction SilentlyContinue) ?? (Get-Command lib.exe -ErrorAction Stop)
+          Write-Host "Using clang: $clang"
+          Write-Host "Using clang++: $clangxx"
+          Write-Host "Using lld-link: $lld"
+          Write-Host "Using lib tool: $($libTool.Source)"
+          $ccLines = @(& $clang --version)
+          if ($LASTEXITCODE -ne 0) { throw "clang --version failed with exit code $LASTEXITCODE" }
+          $ccVerLine = [string]$ccLines[0]
+          if ($ccVerLine -notmatch 'version\s+(\d+)\.') { throw "Could not parse clang version from: $ccVerLine" }
+          if ([int]$Matches[1] -lt 16) { throw "Clang >= 16 required, got: $ccVerLine" }
+          & $clangxx --version
+          if ($LASTEXITCODE -ne 0) { throw "clang++ --version failed with exit code $LASTEXITCODE" }
+          & $lld --version
+          if ($LASTEXITCODE -ne 0) { throw "lld-link --version failed with exit code $LASTEXITCODE" }
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          $ccHash = [System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($ccVerLine))).Replace("-", "").ToLowerInvariant().Substring(0, 12)
+          Add-Content -Path $env:GITHUB_ENV -Value "BLOOD_CC=$clang"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "cc-sig=$ccHash"
+
+      - name: Resolve Blood version, cache directory, and keys
+        id: meta
+        shell: pwsh
+        env:
+          CC_SIG: ${{ steps.tools.outputs.cc-sig }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $match = Select-String -Path workspace.blood -Pattern 'toolchain:\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $match) { throw "No toolchain pin found in workspace.blood" }
+          $ver = $match.Matches[0].Groups[1].Value
+          if ($ver -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw "Invalid toolchain pin in workspace.blood: '$ver'"
+          }
+          $cacheDir = Join-Path $env:RUNNER_TEMP "blood-cache"
+          $toolchainDir = Join-Path $env:USERPROFILE ".blood\toolchains\v$ver"
+          New-Item -ItemType Directory -Force -Path (Join-Path $cacheDir "v1\pkgs") | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $cacheDir "objs") | Out-Null
+          $lockHash = (Get-FileHash -Path package.lock -Algorithm SHA256).Hash.ToLowerInvariant().Substring(0, 16)
+          Add-Content -Path $env:GITHUB_ENV -Value "BLOOD_VERSION=$ver"
+          Add-Content -Path $env:GITHUB_ENV -Value "BLOOD_CACHE_DIR=$cacheDir"
+          Add-Content -Path $env:GITHUB_ENV -Value "BLOOD_TOOLCHAIN_DIR=$toolchainDir"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "toolchain-key=zrowui-blood-bin-v1-windows-x64-$ver"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "pkgs-key=zrowui-blood-pkgs-v1-windows-x64-$ver-$lockHash"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "objs-key=zrowui-blood-objs-v1-windows-x64-$ver-windows-2025-$env:CC_SIG-$env:OBJS_CACHE_EPOCH"
+
+      - name: Restore Blood toolchain cache
+        id: restore-bin
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.BLOOD_TOOLCHAIN_DIR }}
+          key: ${{ steps.meta.outputs.toolchain-key }}
+
+      - name: Restore Blood packages cache (excluding git mirrors)
+        id: restore-pkgs
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ env.BLOOD_CACHE_DIR }}/v1/pkgs
+            !${{ env.BLOOD_CACHE_DIR }}/v1/pkgs/git
+            !${{ env.BLOOD_CACHE_DIR }}/v1/pkgs/.fetch.*
+          key: ${{ steps.meta.outputs.pkgs-key }}
+
+      - name: Restore Blood object cache
+        id: restore-objs
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.BLOOD_CACHE_DIR }}/objs
+          key: ${{ steps.meta.outputs.objs-key }}
+
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:BLOOD_VERSION
+          $toolchainDir = $env:BLOOD_TOOLCHAIN_DIR
+          $verPattern = "(^|[^0-9])$([regex]::Escape($ver))([^0-9]|$)"
+          $bloodExe = Get-ChildItem -Path $toolchainDir -Recurse -Filter blood.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          $valid = $false
+          if ($bloodExe) {
+            $out = (& $bloodExe.FullName --version 2>&1 | Out-String)
+            if ($LASTEXITCODE -eq 0 -and $out -match $verPattern) { $valid = $true }
+          }
+          if (-not $valid) {
+            if (Test-Path $toolchainDir) { Remove-Item -Path $toolchainDir -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $toolchainDir | Out-Null
+            $base = "https://github.com/anomalyco/blood/releases/download/v$ver"
+            $archiveName = "blood-$ver-windows-x86_64.zip"
+            $zipPath = Join-Path $env:RUNNER_TEMP $archiveName
+            $sumsPath = Join-Path $env:RUNNER_TEMP "SHA256SUMS.txt"
+            Invoke-WebRequest -Uri "$base/$archiveName" -OutFile $zipPath
+            Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile $sumsPath
+            $sumLine = Get-Content $sumsPath | Where-Object { $_ -match "\s+\*?$([regex]::Escape($archiveName))$" } | Select-Object -First 1
+            if (-not $sumLine) { throw "Checksum entry missing for $archiveName" }
+            $expected = ($sumLine -split '\s+')[0].ToLowerInvariant()
+            $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) { throw "SHA-256 mismatch for ${archiveName}: expected $expected, got $actual" }
+            Expand-Archive -Path $zipPath -DestinationPath $toolchainDir -Force
+            Remove-Item -Path $zipPath, $sumsPath -Force -ErrorAction SilentlyContinue
+            $bloodExe = Get-ChildItem -Path $toolchainDir -Recurse -Filter blood.exe | Select-Object -First 1
+          }
+          if (-not $bloodExe) { throw "blood.exe not found under $toolchainDir" }
+          $out = (& $bloodExe.FullName --version 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch $verPattern) {
+            throw "Unexpected blood version output: $out"
+          }
+          Write-Host $out.Trim()
+          Add-Content -Path $env:GITHUB_PATH -Value $bloodExe.DirectoryName
+
+      - name: Fetch packages, build Windows targets, and run tests
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          ZROWUI_D3D12_WARP: "1"
+        run: |
+          $ErrorActionPreference = "Stop"
+          Write-Host "OS: $([System.Environment]::OSVersion.VersionString)"
+          Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion | Format-Table -AutoSize
+          Get-Item "C:\Windows\System32\d3d12.dll","C:\Windows\System32\d3d10warp.dll","C:\Windows\System32\d3dcompiler_47.dll" -ErrorAction SilentlyContinue | Select-Object Name, @{N='Version';E={$_.VersionInfo.FileVersion}} | Format-Table -AutoSize
+          Write-Host "Fonts count: $((Get-ChildItem C:\Windows\Fonts -ErrorAction SilentlyContinue | Measure-Object).Count)"
+          & blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch failed with exit code $LASTEXITCODE" }
+          if ($env:EVENT_NAME -eq "push" -and $env:GIT_REF -eq "refs/heads/main") {
+            .\tools\build_windows_ci.ps1 -Arch x64
+          } else {
+            .\tools\build_windows_ci.ps1 -Arch x64 -SkipDemos
+          }
+          & .\target\windows-x64\zrowui_cli.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "zrowui_cli.exe --version failed with exit code $LASTEXITCODE" }
+          & .\target\windows-x64\zrowui_cli.exe llms > $null
+          if ($LASTEXITCODE -ne 0) { throw "zrowui_cli.exe llms failed with exit code $LASTEXITCODE" }
+
+      - name: Check cache sizes before saving (main push only)
+        id: sizes
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Get-DirBytes([string]$Path, [string[]]$ExcludeNames = @()) {
+            if (-not (Test-Path $Path)) { return [long]0 }
+            $total = [long]0
+            Get-ChildItem -Path $Path -Force | Where-Object {
+              $name = $_.Name
+              $skip = $false
+              foreach ($pat in $ExcludeNames) { if ($name -like $pat) { $skip = $true; break } }
+              -not $skip
+            } | ForEach-Object {
+              if ($_.PSIsContainer) {
+                $sum = (Get-ChildItem -Path $_.FullName -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+                if ($null -ne $sum) { $total += [long]$sum }
+              } else {
+                $total += [long]$_.Length
+              }
+            }
+            return $total
+          }
+          $binBytes = Get-DirBytes $env:BLOOD_TOOLCHAIN_DIR
+          $pkgsBytes = Get-DirBytes (Join-Path $env:BLOOD_CACHE_DIR "v1\pkgs") @("git", ".fetch.*")
+          $objsBytes = Get-DirBytes (Join-Path $env:BLOOD_CACHE_DIR "objs")
+          Write-Host "bin=$binBytes bytes (cap 335544320), pkgs=$pkgsBytes bytes (cap 67108864), objs=$objsBytes bytes (cap 536870912)"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "bin-ok=$(if ($binBytes -le 335544320) { 'true' } else { 'false' })"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "pkgs-ok=$(if ($pkgsBytes -le 67108864) { 'true' } else { 'false' })"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "objs-ok=$(if ($objsBytes -le 536870912) { 'true' } else { 'false' })"
+
+      - name: Save Blood toolchain cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-bin.outputs.cache-hit != 'true' && steps.sizes.outputs.bin-ok == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.BLOOD_TOOLCHAIN_DIR }}
+          key: ${{ steps.meta.outputs.toolchain-key }}
+
+      - name: Save Blood packages cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-pkgs.outputs.cache-hit != 'true' && steps.sizes.outputs.pkgs-ok == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ env.BLOOD_CACHE_DIR }}/v1/pkgs
+            !${{ env.BLOOD_CACHE_DIR }}/v1/pkgs/git
+            !${{ env.BLOOD_CACHE_DIR }}/v1/pkgs/.fetch.*
+          key: ${{ steps.meta.outputs.pkgs-key }}
+
+      - name: Save Blood object cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-objs.outputs.cache-hit != 'true' && steps.sizes.outputs.objs-ok == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.BLOOD_CACHE_DIR }}/objs
+          key: ${{ steps.meta.outputs.objs-key }}
+
+  macos:
+    name: macOS (arm64)
+    needs: [checks, linux]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check host GPU availability (diagnostics)
+        id: gpu
+        run: |
+          set -eu
+          system_profiler SPDisplaysDataType | head -n 40 || true
+          cat > "${RUNNER_TEMP}/metal-probe.swift" <<'SWIFT'
+          import Metal
+          if let dev = MTLCreateSystemDefaultDevice() {
+              print("METAL_DEVICE=\(dev.name)")
+          } else {
+              print("METAL_DEVICE=NONE")
+          }
+          SWIFT
+          swiftc -framework Metal -framework CoreGraphics "${RUNNER_TEMP}/metal-probe.swift" -o "${RUNNER_TEMP}/metal-probe"
+          probe_out=$("${RUNNER_TEMP}/metal-probe")
+          echo "$probe_out"
+          if printf '%s\n' "$probe_out" | grep -q '^METAL_DEVICE=NONE$'; then
+            echo "has-metal=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No Metal GPU device available on this macos-15 runner; live pkg/gpu_metal GPU tests will be skipped."
+          else
+            echo "has-metal=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve Blood version, cache directory, and keys
+        id: meta
+        run: |
+          set -eu
+          ver=$(sed -n 's/^ *toolchain: "\(.*\)".*/\1/p' workspace.blood | head -n 1)
+          printf '%s\n' "$ver" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || {
+            echo "Invalid toolchain pin in workspace.blood: '$ver'" >&2
+            exit 1
+          }
+          cache_dir="${RUNNER_TEMP}/blood-cache"
+          mkdir -p "$cache_dir/v1/pkgs" "$cache_dir/objs"
+          cc_sig=$( (clang --version | head -n 1; xcrun --show-sdk-version 2>/dev/null || true) | shasum -a 256 | cut -c1-12 )
+          printf 'BLOOD_VERSION=%s\n' "$ver" >> "$GITHUB_ENV"
+          printf 'BLOOD_CACHE_DIR=%s\n' "$cache_dir" >> "$GITHUB_ENV"
+          printf 'BLOOD_TOOLCHAIN_DIR=%s/.blood/toolchains/v%s\n' "$HOME" "$ver" >> "$GITHUB_ENV"
+          printf 'toolchain-key=zrowui-blood-bin-v1-macos-arm64-%s\n' "$ver" >> "$GITHUB_OUTPUT"
+          printf 'pkgs-key=zrowui-blood-pkgs-v1-macos-arm64-%s-%s\n' "$ver" "$(shasum -a 256 package.lock | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          printf 'objs-key=zrowui-blood-objs-v1-macos-arm64-%s-macos-15-%s-%s\n' "$ver" "$cc_sig" "$OBJS_CACHE_EPOCH" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Blood toolchain cache
+        id: restore-bin
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.BLOOD_TOOLCHAIN_DIR }}
+          key: ${{ steps.meta.outputs.toolchain-key }}
+
+      - name: Restore Blood packages cache (excluding git mirrors)
+        id: restore-pkgs
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ env.BLOOD_CACHE_DIR }}/v1/pkgs
+            !${{ env.BLOOD_CACHE_DIR }}/v1/pkgs/git
+            !${{ env.BLOOD_CACHE_DIR }}/v1/pkgs/.fetch.*
+          key: ${{ steps.meta.outputs.pkgs-key }}
+
+      - name: Restore Blood object cache
+        id: restore-objs
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.BLOOD_CACHE_DIR }}/objs
+          key: ${{ steps.meta.outputs.objs-key }}
+
+      - name: Install Blood
+        run: |
+          set -eu
+          ver_re=$(printf '%s' "$BLOOD_VERSION" | sed 's/\./\\./g')
+          if [ ! -x "$BLOOD_TOOLCHAIN_DIR/blood" ] || ! "$BLOOD_TOOLCHAIN_DIR/blood" --version | grep -Eq "(^|[^0-9])${ver_re}([^0-9]|$)"; then
+            rm -rf "$BLOOD_TOOLCHAIN_DIR"
+            curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/blood-install.sh
+            sh /tmp/blood-install.sh --root "$HOME/.blood" --version "$BLOOD_VERSION"
+            rm -f /tmp/blood-install.sh
+          fi
+          printf '%s\n' "$BLOOD_TOOLCHAIN_DIR" >> "$GITHUB_PATH"
+          "$BLOOD_TOOLCHAIN_DIR/blood" --version | grep -Eq "(^|[^0-9])${ver_re}([^0-9]|$)"
+
+      - name: Fetch packages and check workspace
+        run: |
+          set -eu
+          blood pkg fetch
+          blood check
+
+      - name: Syntax-check iOS Objective-C and shader embed
+        run: |
+          set -eu
+          if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
+            embed_tmp=$(mktemp -d "${TMPDIR:-/tmp}/zrowui-embed.XXXXXX")
+            trap 'rm -rf "$embed_tmp"' EXIT
+            for sdk in iphoneos:arm64-apple-ios17.4 iphonesimulator:arm64-apple-ios17.4-simulator; do
+              xcrun --sdk "${sdk%%:*}" clang -target "${sdk##*:}" -fobjc-arc -fsyntax-only -DZH_BUILDER=1 \
+                -Ipkg/gpu_metal/c -Ipkg/host/c -Ipkg/secrets/c \
+                pkg/gpu_metal/c/metal_offscreen.m pkg/gpu_metal/c/metal_bridge.c \
+                pkg/host/c/*.m pkg/host/c/zh_core.c pkg/host/ios/*.m pkg/secrets/c/secrets_apple.m
+              xcrun --sdk "${sdk%%:*}" clang -target "${sdk##*:}" -c -Wall -Wextra -Werror \
+                -Ipkg/gpu_metal/c pkg/gpu_metal/c/metal_shaders_embed.c -o "$embed_tmp/embed-${sdk%%:*}.o"
+            done
+          fi
+
+      - name: Run macOS tests
+        env:
+          HAS_METAL: ${{ steps.gpu.outputs.has-metal }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          pkgs = [
+              "pkg/abi", "pkg/ffi_shims", "pkg/gpu_core", "pkg/gpu_d3d12", "pkg/gpu_vulkan",
+              "pkg/platform_macos",
+          ]
+          if os.environ.get("HAS_METAL") == "true":
+              pkgs.append("pkg/gpu_metal")
+          pkgs += [
+              "pkg/window", "pkg/services", "pkg/text_engine", "pkg/render", "pkg/engine",
+              "pkg/terminal", "pkg/mobile", "pkg/zrowui_ui", "pkg/root_abi", "app/zrowui_cli",
+          ]
+
+          # Headless macos-15 VM quirks (no WindowServer / Apple Paravirtual device / shared-VM stall jitter).
+          skip = {
+              "zrowui_gpu_metal.LIVE METAL GPU: soft single-flight recycles one instance buffer across rapid async presents",
+              "zrowui_platform_macos.LIVE macOS: NativeTray create, icon, title, tooltip, menu, info, simulated events, poll, close",
+              "zrowui_platform_macos.LIVE macOS: the guard names what holds the main thread between two turns of the loop",
+              "zrowui_ui.LIVE macOS: Tray.create with RGBA icon, menu, screen lookup, and Flyout positioning",
+              "zrowui_ui.LIVE macOS: `run` draws one frame for hover, press and focus, and none while the pointer moves inside a button or rests",
+              "zrowui_ui.LIVE macOS: the mouse of the system reaches each window, what lights up is drawn at once, and the close button closes",
+              "zrowui_ui.LIVE macOS: two windows at rest sleep: nothing wakes the loop in five seconds, and nothing is drawn",
+          }
+
+          listed = subprocess.check_output(["blood", "test", *pkgs, "--list"], text=True)
+          selected = []
+          skipped_found = []
+          for line in listed.splitlines():
+              m = re.match(r"^(.+?)\s+\(depth \d+, [^)]+\)\s*$", line)
+              if not m:
+                  continue
+              name = m.group(1)
+              if name in skip:
+                  skipped_found.append(name)
+              else:
+                  selected.append(name)
+
+          if not selected:
+              sys.exit("No macOS tests matched after filtering")
+          for name in skipped_found:
+              print(f"::warning::Skipping headless-incompatible macOS CI test: {name}")
+          print(f"Running {len(selected)} macOS tests ({len(skipped_found)} skipped for headless macos-15 VM)")
+
+          cmd = ["blood", "test", *pkgs, "--exact"]
+          for name in selected:
+              cmd.extend(["-k", name])
+          raise SystemExit(subprocess.run(cmd).returncode)
+          PY
+
+      - name: Smoke-build zrowui CLI
+        run: |
+          set -eu
+          blood build app/zrowui_cli --dev -o target/zrowui
+          ./target/zrowui --version
+          ./target/zrowui llms >/dev/null
+
+      - name: Check cache sizes before saving (main push only)
+        id: sizes
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          set -eu
+          bin_kb=$(du -sk "$BLOOD_TOOLCHAIN_DIR" | cut -f1)
+          pkgs_kb=$(find "$BLOOD_CACHE_DIR/v1/pkgs" -mindepth 1 -maxdepth 1 ! -name 'git' ! -name '.fetch.*' -exec du -sk {} + 2>/dev/null | awk '{s+=$1} END {print s+0}')
+          objs_kb=$(du -sk "$BLOOD_CACHE_DIR/objs" 2>/dev/null | cut -f1 || echo 0)
+          echo "bin=${bin_kb} KiB (cap 327680), pkgs=${pkgs_kb} KiB (cap 65536), objs=${objs_kb} KiB (cap 524288)"
+          [ "$bin_kb" -le 327680 ] && echo "bin-ok=true" >> "$GITHUB_OUTPUT" || echo "bin-ok=false" >> "$GITHUB_OUTPUT"
+          [ "$pkgs_kb" -le 65536 ] && echo "pkgs-ok=true" >> "$GITHUB_OUTPUT" || echo "pkgs-ok=false" >> "$GITHUB_OUTPUT"
+          [ "$objs_kb" -le 524288 ] && echo "objs-ok=true" >> "$GITHUB_OUTPUT" || echo "objs-ok=false" >> "$GITHUB_OUTPUT"
+
+      - name: Save Blood toolchain cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-bin.outputs.cache-hit != 'true' && steps.sizes.outputs.bin-ok == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.BLOOD_TOOLCHAIN_DIR }}
+          key: ${{ steps.meta.outputs.toolchain-key }}
+
+      - name: Save Blood packages cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-pkgs.outputs.cache-hit != 'true' && steps.sizes.outputs.pkgs-ok == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ env.BLOOD_CACHE_DIR }}/v1/pkgs
+            !${{ env.BLOOD_CACHE_DIR }}/v1/pkgs/git
+            !${{ env.BLOOD_CACHE_DIR }}/v1/pkgs/.fetch.*
+          key: ${{ steps.meta.outputs.pkgs-key }}
+
+      - name: Save Blood object cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-objs.outputs.cache-hit != 'true' && steps.sizes.outputs.objs-ok == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.BLOOD_CACHE_DIR }}/objs
+          key: ${{ steps.meta.outputs.objs-key }}

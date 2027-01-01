@@ -1,3 +1,5 @@
+// DirectWrite system font lookup for Windows.
+// Pure C using private COM vtables so builds never require a C++ compiler or C++-only <dwrite.h>.
 #include "hb_bridge.h"
 
 #ifdef _WIN32
@@ -11,15 +13,9 @@
 #ifndef _UNICODE
 #define _UNICODE
 #endif
-#ifndef CINTERFACE
-#define CINTERFACE
-#endif
-#ifndef COBJMACROS
-#define COBJMACROS
-#endif
 
 #include <windows.h>
-#include <dwrite.h>
+#include <unknwn.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,16 +31,179 @@ static const GUID ZR_IID_IDWriteLocalFontFileLoader = {
     { 0xa2u, 0xecu, 0xd8u, 0x62u, 0x08u, 0xf7u, 0xc0u, 0xa2u }
 };
 
+// DirectWrite enum values (matching Windows SDK <dwrite.h>).
+typedef enum ZrDWriteFactoryType {
+    ZR_DWRITE_FACTORY_TYPE_SHARED = 0
+} ZrDWriteFactoryType;
+
+typedef enum ZrDWriteFontWeight {
+    ZR_DWRITE_FONT_WEIGHT_NORMAL = 400
+} ZrDWriteFontWeight;
+
+typedef enum ZrDWriteFontStretch {
+    ZR_DWRITE_FONT_STRETCH_NORMAL = 5
+} ZrDWriteFontStretch;
+
+typedef enum ZrDWriteFontStyle {
+    ZR_DWRITE_FONT_STYLE_NORMAL = 0,
+    ZR_DWRITE_FONT_STYLE_ITALIC = 2
+} ZrDWriteFontStyle;
+
+// Private pure-C DirectWrite COM vtables (exact Windows SDK slot order, including all inherited slots).
+typedef struct ZrDWriteFactory ZrDWriteFactory;
+typedef struct ZrDWriteFontCollection ZrDWriteFontCollection;
+typedef struct ZrDWriteFontFamily ZrDWriteFontFamily;
+typedef struct ZrDWriteFont ZrDWriteFont;
+typedef struct ZrDWriteFontFace ZrDWriteFontFace;
+typedef struct ZrDWriteFontFile ZrDWriteFontFile;
+typedef struct ZrDWriteFontFileLoader ZrDWriteFontFileLoader;
+typedef struct ZrDWriteLocalFontFileLoader ZrDWriteLocalFontFileLoader;
+
+typedef struct ZrDWriteFactoryVtbl {
+    // IUnknown (slots 0..2)
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(ZrDWriteFactory *self, REFIID riid, void **ppv);
+    ULONG (STDMETHODCALLTYPE *AddRef)(ZrDWriteFactory *self);
+    ULONG (STDMETHODCALLTYPE *Release)(ZrDWriteFactory *self);
+    // IDWriteFactory (slots 3..7)
+    HRESULT (STDMETHODCALLTYPE *GetSystemFontCollection)(ZrDWriteFactory *self, ZrDWriteFontCollection **collection, BOOL check_for_updates);
+    HRESULT (STDMETHODCALLTYPE *CreateCustomFontCollection)(ZrDWriteFactory *self, void *loader, const void *key, UINT32 key_size, ZrDWriteFontCollection **collection);
+    HRESULT (STDMETHODCALLTYPE *RegisterFontCollectionLoader)(ZrDWriteFactory *self, void *loader);
+    HRESULT (STDMETHODCALLTYPE *UnregisterFontCollectionLoader)(ZrDWriteFactory *self, void *loader);
+    HRESULT (STDMETHODCALLTYPE *CreateFontFileReference)(ZrDWriteFactory *self, const WCHAR *path, const FILETIME *writetime, ZrDWriteFontFile **font_file);
+} ZrDWriteFactoryVtbl;
+
+struct ZrDWriteFactory {
+    const ZrDWriteFactoryVtbl *lpVtbl;
+};
+
+typedef struct ZrDWriteFontCollectionVtbl {
+    // IUnknown (slots 0..2)
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(ZrDWriteFontCollection *self, REFIID riid, void **ppv);
+    ULONG (STDMETHODCALLTYPE *AddRef)(ZrDWriteFontCollection *self);
+    ULONG (STDMETHODCALLTYPE *Release)(ZrDWriteFontCollection *self);
+    // IDWriteFontCollection (slots 3..6)
+    UINT32 (STDMETHODCALLTYPE *GetFontFamilyCount)(ZrDWriteFontCollection *self);
+    HRESULT (STDMETHODCALLTYPE *GetFontFamily)(ZrDWriteFontCollection *self, UINT32 index, ZrDWriteFontFamily **family);
+    HRESULT (STDMETHODCALLTYPE *FindFamilyName)(ZrDWriteFontCollection *self, const WCHAR *name, UINT32 *index, BOOL *exists);
+    HRESULT (STDMETHODCALLTYPE *GetFontFromFontFace)(ZrDWriteFontCollection *self, ZrDWriteFontFace *face, ZrDWriteFont **font);
+} ZrDWriteFontCollectionVtbl;
+
+struct ZrDWriteFontCollection {
+    const ZrDWriteFontCollectionVtbl *lpVtbl;
+};
+
+typedef struct ZrDWriteFontFamilyVtbl {
+    // IUnknown (slots 0..2)
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(ZrDWriteFontFamily *self, REFIID riid, void **ppv);
+    ULONG (STDMETHODCALLTYPE *AddRef)(ZrDWriteFontFamily *self);
+    ULONG (STDMETHODCALLTYPE *Release)(ZrDWriteFontFamily *self);
+    // IDWriteFontList (slots 3..5)
+    HRESULT (STDMETHODCALLTYPE *GetFontCollection)(ZrDWriteFontFamily *self, ZrDWriteFontCollection **collection);
+    UINT32 (STDMETHODCALLTYPE *GetFontCount)(ZrDWriteFontFamily *self);
+    HRESULT (STDMETHODCALLTYPE *GetFont)(ZrDWriteFontFamily *self, UINT32 index, ZrDWriteFont **font);
+    // IDWriteFontFamily (slots 6..8)
+    HRESULT (STDMETHODCALLTYPE *GetFamilyNames)(ZrDWriteFontFamily *self, void **names);
+    HRESULT (STDMETHODCALLTYPE *GetFirstMatchingFont)(ZrDWriteFontFamily *self, ZrDWriteFontWeight weight, ZrDWriteFontStretch stretch, ZrDWriteFontStyle style, ZrDWriteFont **font);
+    HRESULT (STDMETHODCALLTYPE *GetMatchingFonts)(ZrDWriteFontFamily *self, ZrDWriteFontWeight weight, ZrDWriteFontStretch stretch, ZrDWriteFontStyle style, void **fonts);
+} ZrDWriteFontFamilyVtbl;
+
+struct ZrDWriteFontFamily {
+    const ZrDWriteFontFamilyVtbl *lpVtbl;
+};
+
+typedef struct ZrDWriteFontVtbl {
+    // IUnknown (slots 0..2)
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(ZrDWriteFont *self, REFIID riid, void **ppv);
+    ULONG (STDMETHODCALLTYPE *AddRef)(ZrDWriteFont *self);
+    ULONG (STDMETHODCALLTYPE *Release)(ZrDWriteFont *self);
+    // IDWriteFont (slots 3..13)
+    HRESULT (STDMETHODCALLTYPE *GetFontFamily)(ZrDWriteFont *self, ZrDWriteFontFamily **family);
+    ZrDWriteFontWeight (STDMETHODCALLTYPE *GetWeight)(ZrDWriteFont *self);
+    ZrDWriteFontStretch (STDMETHODCALLTYPE *GetStretch)(ZrDWriteFont *self);
+    ZrDWriteFontStyle (STDMETHODCALLTYPE *GetStyle)(ZrDWriteFont *self);
+    BOOL (STDMETHODCALLTYPE *IsSymbolFont)(ZrDWriteFont *self);
+    HRESULT (STDMETHODCALLTYPE *GetFaceNames)(ZrDWriteFont *self, void **names);
+    HRESULT (STDMETHODCALLTYPE *GetInformationalStrings)(ZrDWriteFont *self, int string_id, void **strings, BOOL *exists);
+    int (STDMETHODCALLTYPE *GetSimulations)(ZrDWriteFont *self);
+    void (STDMETHODCALLTYPE *GetMetrics)(ZrDWriteFont *self, void *metrics);
+    HRESULT (STDMETHODCALLTYPE *HasCharacter)(ZrDWriteFont *self, UINT32 value, BOOL *exists);
+    HRESULT (STDMETHODCALLTYPE *CreateFontFace)(ZrDWriteFont *self, ZrDWriteFontFace **face);
+} ZrDWriteFontVtbl;
+
+struct ZrDWriteFont {
+    const ZrDWriteFontVtbl *lpVtbl;
+};
+
+typedef struct ZrDWriteFontFaceVtbl {
+    // IUnknown (slots 0..2)
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(ZrDWriteFontFace *self, REFIID riid, void **ppv);
+    ULONG (STDMETHODCALLTYPE *AddRef)(ZrDWriteFontFace *self);
+    ULONG (STDMETHODCALLTYPE *Release)(ZrDWriteFontFace *self);
+    // IDWriteFontFace (slots 3..5)
+    int (STDMETHODCALLTYPE *GetType)(ZrDWriteFontFace *self);
+    HRESULT (STDMETHODCALLTYPE *GetFiles)(ZrDWriteFontFace *self, UINT32 *number_of_files, ZrDWriteFontFile **font_files);
+    UINT32 (STDMETHODCALLTYPE *GetIndex)(ZrDWriteFontFace *self);
+} ZrDWriteFontFaceVtbl;
+
+struct ZrDWriteFontFace {
+    const ZrDWriteFontFaceVtbl *lpVtbl;
+};
+
+typedef struct ZrDWriteFontFileVtbl {
+    // IUnknown (slots 0..2)
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(ZrDWriteFontFile *self, REFIID riid, void **ppv);
+    ULONG (STDMETHODCALLTYPE *AddRef)(ZrDWriteFontFile *self);
+    ULONG (STDMETHODCALLTYPE *Release)(ZrDWriteFontFile *self);
+    // IDWriteFontFile (slots 3..5)
+    HRESULT (STDMETHODCALLTYPE *GetReferenceKey)(ZrDWriteFontFile *self, const void **key, UINT32 *key_size);
+    HRESULT (STDMETHODCALLTYPE *GetLoader)(ZrDWriteFontFile *self, ZrDWriteFontFileLoader **loader);
+    HRESULT (STDMETHODCALLTYPE *Analyze)(ZrDWriteFontFile *self, BOOL *is_supported, int *file_type, int *face_type, UINT32 *faces_num);
+} ZrDWriteFontFileVtbl;
+
+struct ZrDWriteFontFile {
+    const ZrDWriteFontFileVtbl *lpVtbl;
+};
+
+typedef struct ZrDWriteFontFileLoaderVtbl {
+    // IUnknown (slots 0..2)
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(ZrDWriteFontFileLoader *self, REFIID riid, void **ppv);
+    ULONG (STDMETHODCALLTYPE *AddRef)(ZrDWriteFontFileLoader *self);
+    ULONG (STDMETHODCALLTYPE *Release)(ZrDWriteFontFileLoader *self);
+    // IDWriteFontFileLoader (slot 3)
+    HRESULT (STDMETHODCALLTYPE *CreateStreamFromKey)(ZrDWriteFontFileLoader *self, const void *key, UINT32 key_size, void **stream);
+} ZrDWriteFontFileLoaderVtbl;
+
+struct ZrDWriteFontFileLoader {
+    const ZrDWriteFontFileLoaderVtbl *lpVtbl;
+};
+
+typedef struct ZrDWriteLocalFontFileLoaderVtbl {
+    // IUnknown (slots 0..2)
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(ZrDWriteLocalFontFileLoader *self, REFIID riid, void **ppv);
+    ULONG (STDMETHODCALLTYPE *AddRef)(ZrDWriteLocalFontFileLoader *self);
+    ULONG (STDMETHODCALLTYPE *Release)(ZrDWriteLocalFontFileLoader *self);
+    // IDWriteFontFileLoader (slot 3)
+    HRESULT (STDMETHODCALLTYPE *CreateStreamFromKey)(ZrDWriteLocalFontFileLoader *self, const void *key, UINT32 key_size, void **stream);
+    // IDWriteLocalFontFileLoader (slots 4..6)
+    HRESULT (STDMETHODCALLTYPE *GetFilePathLengthFromKey)(ZrDWriteLocalFontFileLoader *self, const void *key, UINT32 key_size, UINT32 *length);
+    HRESULT (STDMETHODCALLTYPE *GetFilePathFromKey)(ZrDWriteLocalFontFileLoader *self, const void *key, UINT32 key_size, WCHAR *path, UINT32 length);
+    HRESULT (STDMETHODCALLTYPE *GetLastWriteTimeFromKey)(ZrDWriteLocalFontFileLoader *self, const void *key, UINT32 key_size, FILETIME *writetime);
+} ZrDWriteLocalFontFileLoaderVtbl;
+
+struct ZrDWriteLocalFontFileLoader {
+    const ZrDWriteLocalFontFileLoaderVtbl *lpVtbl;
+};
+
 typedef HRESULT (WINAPI *ZrDWriteCreateFactoryFn)(
-    DWRITE_FACTORY_TYPE factory_type,
+    ZrDWriteFactoryType factory_type,
     REFIID iid,
     IUnknown **factory
 );
 
 static INIT_ONCE g_dwrite_once = INIT_ONCE_STATIC_INIT;
 static HMODULE g_dwrite_mod = NULL;
-static IDWriteFactory *g_dwrite_factory = NULL;
-static IDWriteFontCollection *g_dwrite_collection = NULL;
+static ZrDWriteFactory *g_dwrite_factory = NULL;
+static ZrDWriteFontCollection *g_dwrite_collection = NULL;
 
 static BOOL CALLBACK init_dwrite_factory(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once;
@@ -64,14 +223,14 @@ static BOOL CALLBACK init_dwrite_factory(PINIT_ONCE once, PVOID param, PVOID *ct
     memcpy(&create_fn, &proc, sizeof(create_fn));
 
     IUnknown *unk = NULL;
-    HRESULT hr = create_fn(DWRITE_FACTORY_TYPE_SHARED, &ZR_IID_IDWriteFactory, &unk);
+    HRESULT hr = create_fn(ZR_DWRITE_FACTORY_TYPE_SHARED, &ZR_IID_IDWriteFactory, &unk);
     if (FAILED(hr) || unk == NULL) {
         FreeLibrary(mod);
         return TRUE;
     }
-    IDWriteFactory *factory = (IDWriteFactory *)unk;
-    IDWriteFontCollection *collection = NULL;
-    hr = IDWriteFactory_GetSystemFontCollection(factory, &collection, FALSE);
+    ZrDWriteFactory *factory = (ZrDWriteFactory *)unk;
+    ZrDWriteFontCollection *collection = NULL;
+    hr = factory->lpVtbl->GetSystemFontCollection(factory, &collection, FALSE);
     if (FAILED(hr) || collection == NULL) {
         collection = NULL;
     }
@@ -81,7 +240,7 @@ static BOOL CALLBACK init_dwrite_factory(PINIT_ONCE once, PVOID param, PVOID *ct
     return TRUE;
 }
 
-static IDWriteFactory *get_dwrite_factory(void) {
+static ZrDWriteFactory *get_dwrite_factory(void) {
     InitOnceExecuteOnce(&g_dwrite_once, init_dwrite_factory, NULL, NULL);
     return g_dwrite_factory;
 }
@@ -184,14 +343,14 @@ static int32_t append_wide_suffix(
     return rc;
 }
 
-static DWRITE_FONT_WEIGHT map_dwrite_weight(uint16_t weight) {
+static ZrDWriteFontWeight map_dwrite_weight(uint16_t weight) {
     if (weight == 0) {
-        return DWRITE_FONT_WEIGHT_NORMAL;
+        return ZR_DWRITE_FONT_WEIGHT_NORMAL;
     }
     if (weight > 999u) {
-        return (DWRITE_FONT_WEIGHT)999;
+        return (ZrDWriteFontWeight)999;
     }
-    return (DWRITE_FONT_WEIGHT)weight;
+    return (ZrDWriteFontWeight)weight;
 }
 
 int32_t zr_hb_win_find_font_path(
@@ -210,11 +369,11 @@ int32_t zr_hb_win_find_font_path(
     *out_len = 0;
     *out_face_index = 0;
 
-    IDWriteFactory *factory = get_dwrite_factory();
+    ZrDWriteFactory *factory = get_dwrite_factory();
     if (factory == NULL) {
         return -2;
     }
-    IDWriteFontCollection *collection = g_dwrite_collection;
+    ZrDWriteFontCollection *collection = g_dwrite_collection;
     if (collection == NULL) {
         return -4;
     }
@@ -226,115 +385,118 @@ int32_t zr_hb_win_find_font_path(
     }
 
     int32_t rc = -4;
-    IDWriteFontFamily *family = NULL;
-    IDWriteFont *font = NULL;
-    IDWriteFontFace *face = NULL;
-    IDWriteFontFile **files = NULL;
-    IDWriteFontFile *stack_files[4] = { NULL, NULL, NULL, NULL };
+    ZrDWriteFontFamily *family = NULL;
+    ZrDWriteFont *font = NULL;
+    ZrDWriteFontFace *face = NULL;
+    ZrDWriteFontFile **files = NULL;
+    ZrDWriteFontFile *stack_files[4] = { NULL, NULL, NULL, NULL };
     UINT32 file_count = 0;
-    IDWriteFontFileLoader *loader = NULL;
-    IDWriteLocalFontFileLoader *local_loader = NULL;
+    ZrDWriteFontFileLoader *loader = NULL;
+    ZrDWriteLocalFontFileLoader *local_loader = NULL;
     wchar_t stack_path[512];
     wchar_t *path_buf = NULL;
 
-    UINT32 fam_index = 0;
-    BOOL exists = FALSE;
-    HRESULT hr = IDWriteFontCollection_FindFamilyName(collection, wfam, &fam_index, &exists);
-    if (FAILED(hr) || !exists) {
-        rc = -3;
-        goto cleanup;
-    }
+    do {
+        UINT32 fam_index = 0;
+        BOOL exists = FALSE;
+        HRESULT hr = collection->lpVtbl->FindFamilyName(collection, wfam, &fam_index, &exists);
+        if (FAILED(hr) || !exists) {
+            rc = -3;
+            break;
+        }
 
-    hr = IDWriteFontCollection_GetFontFamily(collection, fam_index, &family);
-    if (FAILED(hr) || family == NULL) {
-        goto cleanup;
-    }
+        hr = collection->lpVtbl->GetFontFamily(collection, fam_index, &family);
+        if (FAILED(hr) || family == NULL) {
+            break;
+        }
 
-    DWRITE_FONT_STYLE style = (italic != 0) ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
-    hr = IDWriteFontFamily_GetFirstMatchingFont(
-        family,
-        map_dwrite_weight(weight),
-        DWRITE_FONT_STRETCH_NORMAL,
-        style,
-        &font
-    );
-    if (FAILED(hr) || font == NULL) {
-        rc = -3;
-        goto cleanup;
-    }
+        ZrDWriteFontStyle style = (italic != 0) ? ZR_DWRITE_FONT_STYLE_ITALIC : ZR_DWRITE_FONT_STYLE_NORMAL;
+        hr = family->lpVtbl->GetFirstMatchingFont(
+            family,
+            map_dwrite_weight(weight),
+            ZR_DWRITE_FONT_STRETCH_NORMAL,
+            style,
+            &font
+        );
+        if (FAILED(hr) || font == NULL) {
+            rc = -3;
+            break;
+        }
 
-    hr = IDWriteFont_CreateFontFace(font, &face);
-    if (FAILED(hr) || face == NULL) {
-        goto cleanup;
-    }
+        hr = font->lpVtbl->CreateFontFace(font, &face);
+        if (FAILED(hr) || face == NULL) {
+            break;
+        }
 
-    hr = IDWriteFontFace_GetFiles(face, &file_count, NULL);
-    if (FAILED(hr) || file_count == 0) {
-        goto cleanup;
-    }
+        hr = face->lpVtbl->GetFiles(face, &file_count, NULL);
+        if (FAILED(hr) || file_count == 0) {
+            break;
+        }
 
-    files = (file_count <= 4u) ? stack_files : (IDWriteFontFile **)calloc(file_count, sizeof(IDWriteFontFile *));
-    if (files == NULL) {
-        goto cleanup;
-    }
-    hr = IDWriteFontFace_GetFiles(face, &file_count, files);
-    if (FAILED(hr) || file_count == 0 || files[0] == NULL) {
-        goto cleanup;
-    }
+        files = (file_count <= 4u) ? stack_files : (ZrDWriteFontFile **)calloc(file_count, sizeof(ZrDWriteFontFile *));
+        if (files == NULL) {
+            break;
+        }
+        hr = face->lpVtbl->GetFiles(face, &file_count, files);
+        if (FAILED(hr) || file_count == 0 || files[0] == NULL) {
+            break;
+        }
 
-    hr = IDWriteFontFile_GetLoader(files[0], &loader);
-    if (FAILED(hr) || loader == NULL) {
-        goto cleanup;
-    }
+        hr = files[0]->lpVtbl->GetLoader(files[0], &loader);
+        if (FAILED(hr) || loader == NULL) {
+            break;
+        }
 
-    hr = IDWriteFontFileLoader_QueryInterface(loader, &ZR_IID_IDWriteLocalFontFileLoader, (void **)&local_loader);
-    if (FAILED(hr) || local_loader == NULL) {
-        goto cleanup;
-    }
+        void *local_loader_raw = NULL;
+        hr = loader->lpVtbl->QueryInterface(loader, &ZR_IID_IDWriteLocalFontFileLoader, &local_loader_raw);
+        if (FAILED(hr) || local_loader_raw == NULL) {
+            break;
+        }
+        local_loader = (ZrDWriteLocalFontFileLoader *)local_loader_raw;
 
-    const void *ref_key = NULL;
-    UINT32 ref_key_size = 0;
-    hr = IDWriteFontFile_GetReferenceKey(files[0], &ref_key, &ref_key_size);
-    if (FAILED(hr) || ref_key == NULL) {
-        goto cleanup;
-    }
+        const void *ref_key = NULL;
+        UINT32 ref_key_size = 0;
+        hr = files[0]->lpVtbl->GetReferenceKey(files[0], &ref_key, &ref_key_size);
+        if (FAILED(hr) || ref_key == NULL) {
+            break;
+        }
 
-    UINT32 wpath_len = 0;
-    hr = IDWriteLocalFontFileLoader_GetFilePathLengthFromKey(local_loader, ref_key, ref_key_size, &wpath_len);
-    if (FAILED(hr) || wpath_len == 0 || wpath_len >= (UINT32)INT_MAX) {
-        goto cleanup;
-    }
+        UINT32 wpath_len = 0;
+        hr = local_loader->lpVtbl->GetFilePathLengthFromKey(local_loader, ref_key, ref_key_size, &wpath_len);
+        if (FAILED(hr) || wpath_len == 0 || wpath_len >= (UINT32)INT_MAX) {
+            break;
+        }
 
-    size_t buf_elems = (size_t)wpath_len + 1u;
-    path_buf = (buf_elems <= 512u) ? stack_path : (wchar_t *)malloc(buf_elems * sizeof(wchar_t));
-    if (path_buf == NULL) {
-        goto cleanup;
-    }
+        size_t buf_elems = (size_t)wpath_len + 1u;
+        path_buf = (buf_elems <= 512u) ? stack_path : (wchar_t *)malloc(buf_elems * sizeof(wchar_t));
+        if (path_buf == NULL) {
+            break;
+        }
 
-    hr = IDWriteLocalFontFileLoader_GetFilePathFromKey(local_loader, ref_key, ref_key_size, path_buf, wpath_len + 1u);
-    if (FAILED(hr)) {
-        goto cleanup;
-    }
+        hr = local_loader->lpVtbl->GetFilePathFromKey(local_loader, ref_key, ref_key_size, path_buf, wpath_len + 1u);
+        if (FAILED(hr)) {
+            break;
+        }
 
-    rc = wide_to_utf8_out(path_buf, (size_t)wpath_len, out_path_utf8, out_cap, out_len);
-    if (rc == 0) {
-        *out_face_index = (uint32_t)IDWriteFontFace_GetIndex(face);
-    }
+        rc = wide_to_utf8_out(path_buf, (size_t)wpath_len, out_path_utf8, out_cap, out_len);
+        if (rc == 0) {
+            *out_face_index = (uint32_t)face->lpVtbl->GetIndex(face);
+        }
+    } while (0);
 
-cleanup:
     if (path_buf != NULL && path_buf != stack_path) {
         free(path_buf);
     }
     if (local_loader != NULL) {
-        IDWriteLocalFontFileLoader_Release(local_loader);
+        local_loader->lpVtbl->Release(local_loader);
     }
     if (loader != NULL) {
-        IDWriteFontFileLoader_Release(loader);
+        loader->lpVtbl->Release(loader);
     }
     if (files != NULL) {
         for (UINT32 i = 0; i < file_count; ++i) {
             if (files[i] != NULL) {
-                IDWriteFontFile_Release(files[i]);
+                files[i]->lpVtbl->Release(files[i]);
             }
         }
         if (files != stack_files) {
@@ -342,13 +504,13 @@ cleanup:
         }
     }
     if (face != NULL) {
-        IDWriteFontFace_Release(face);
+        face->lpVtbl->Release(face);
     }
     if (font != NULL) {
-        IDWriteFont_Release(font);
+        font->lpVtbl->Release(font);
     }
     if (family != NULL) {
-        IDWriteFontFamily_Release(family);
+        family->lpVtbl->Release(family);
     }
     if (wfam != stack_fam) {
         free(wfam);

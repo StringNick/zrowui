@@ -215,6 +215,8 @@ typedef struct {
 } zr_mtl_live;
 
 enum { ZR_MTL_IMAGE_RGBA8 = 0, ZR_MTL_IMAGE_R8 = 1, ZR_MTL_IMAGE_LIVE = 2 };
+enum { ZR_MTL_IMAGE_PINNED = 1 }; // bit 0 of zr_mtl_image.reserved when format != ZR_MTL_IMAGE_LIVE
+uint32_t zr_mtl_image_take_uploaded(zr_mtl *ctx, uint64_t *out, uint32_t cap);
 
 enum { ZR_MTL_IMAGE_IDLE_FRAMES = 120, ZR_MTL_IMAGE_MAX_SIDE = 8192 };
 #define ZR_MTL_IMAGE_BUDGET (96ull << 20)

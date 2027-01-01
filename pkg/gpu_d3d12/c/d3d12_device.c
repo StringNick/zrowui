@@ -161,9 +161,9 @@ bool zr_d3d12_desc_pool_init(ID3D12Device *dev, ZrDescPool *p, D3D12_DESCRIPTOR_
         DeleteCriticalSection(&p->lock);
         return false;
     }
-    p->cpu_start = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(p->heap);
+    p->cpu_start = zr_d3d12_cpu_start(p->heap);
     if (shader_visible) {
-        p->gpu_start = ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(p->heap);
+        p->gpu_start = zr_d3d12_gpu_start(p->heap);
     }
     p->inc = ID3D12Device_GetDescriptorHandleIncrementSize(dev, type);
     p->capacity = capacity;
@@ -324,6 +324,11 @@ bool zr_d3d12_wait_fence(zr_d3d12 *ctx, UINT64 val, uint32_t timeout_ms) {
     if (!ctx || !ctx->fence || val == 0) return true;
     if (ID3D12Fence_GetCompletedValue(ctx->fence) >= val) return true;
     if (timeout_ms == 0) return false;
+    // Software WARP compiles complex shaders on the CPU at first draw (~5.5s on 4-vCPU runners),
+    // so keep the 5s limit for hardware GPUs while giving WARP headroom to finish cleanly.
+    if (ctx->using_warp && timeout_ms >= 5000u && timeout_ms < 30000u) {
+        timeout_ms = 30000u;
+    }
     HANDLE ev = (HANDLE)InterlockedExchangePointer(&ctx->fence_event, NULL);
     if (!ev) {
         ev = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -1470,8 +1475,8 @@ int32_t zr_d3d12_create_with_cache(zr_d3d12_prep *prep, const char *cache_dir, u
         zr_d3d12_destroy(ctx);
         return ZR_D3D12_RESOURCE;
     }
-    ctx->gpu_desc_cpu = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(ctx->gpu_desc_heap);
-    ctx->gpu_desc_gpu = ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(ctx->gpu_desc_heap);
+    ctx->gpu_desc_cpu = zr_d3d12_cpu_start(ctx->gpu_desc_heap);
+    ctx->gpu_desc_gpu = zr_d3d12_gpu_start(ctx->gpu_desc_heap);
     ctx->gpu_desc_inc = ID3D12Device_GetDescriptorHandleIncrementSize(ctx->device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
     if (!init_root_signatures(ctx, err, err_cap)) {
@@ -1714,48 +1719,9 @@ static void reflect_bindings(const ZrBytecode *bc, zr_d3d12_effect_binding *out,
     const ZrD3D12Api *api = zr_d3d12_get_api();
     ensure_compiler_api();
     if (!api->reflect || !bc || !bc->bytes) return;
-    ID3D12ShaderReflection *refl = NULL;
-    if (FAILED(api->reflect(bc->bytes, bc->len, &ZR_IID_ID3D12ShaderReflection, (void **)&refl)) || !refl) return;
-    D3D12_SHADER_DESC sd;
-    memset(&sd, 0, sizeof(sd));
-    if (FAILED(ID3D12ShaderReflection_GetDesc(refl, &sd))) {
-        ZR_RELEASE(refl);
-        return;
-    }
-    uint32_t count = sd.BoundResources;
-    if (out_count) *out_count = count;
-    uint32_t n = count < cap ? count : cap;
-    for (uint32_t i = 0; i < n; i++) {
-        D3D12_SHADER_INPUT_BIND_DESC bd;
-        memset(&bd, 0, sizeof(bd));
-        if (FAILED(ID3D12ShaderReflection_GetResourceBindingDesc(refl, i, &bd))) continue;
-        zr_d3d12_effect_binding *dst = &out[i];
-        memset(dst, 0, sizeof(*dst));
-        dst->index = bd.BindPoint;
-        if (bd.Type == D3D_SIT_CBUFFER) {
-            dst->type = ZR_D3D12_BINDING_BUFFER;
-            ID3D12ShaderReflectionConstantBuffer *cb = ID3D12ShaderReflection_GetConstantBufferByName(refl, bd.Name);
-            if (cb) {
-                D3D12_SHADER_BUFFER_DESC cbd;
-                memset(&cbd, 0, sizeof(cbd));
-                if (SUCCEEDED(ID3D12ShaderReflectionConstantBuffer_GetDesc(cb, &cbd))) {
-                    dst->size = cbd.Size;
-                }
-            }
-        } else if (bd.Type == D3D_SIT_TEXTURE) {
-            dst->type = ZR_D3D12_BINDING_TEXTURE;
-        } else if (bd.Type == D3D_SIT_SAMPLER) {
-            dst->type = ZR_D3D12_BINDING_SAMPLER;
-        } else {
-            dst->type = ZR_D3D12_BINDING_OTHER;
-        }
-        if (bd.Name) {
-            size_t nl = strlen(bd.Name);
-            if (nl >= sizeof(dst->name)) nl = sizeof(dst->name) - 1;
-            memcpy(dst->name, bd.Name, nl);
-        }
-    }
-    ZR_RELEASE(refl);
+    void *refl = NULL;
+    if (FAILED(api->reflect(bc->bytes, bc->len, &ZR_IID_ID3D12ShaderReflection, &refl)) || !refl) return;
+    zr_d3d12_reflect_bindings_impl(refl, out, cap, out_count);
 }
 
 static int32_t effect_build_internal(zr_d3d12 *ctx, const char *hlsl, size_t len, const char *entry,
