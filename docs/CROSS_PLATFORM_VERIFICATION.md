@@ -133,6 +133,9 @@ tools/linux/run.sh blood test pkg/platform_linux pkg/gpu_vulkan pkg/text_engine
 
 # A window by hand: under a compositor of wlroots `hand` moves the mouse, types and drags.
 blood build app/window_probe --dev -o /tmp/probe && /tmp/probe
+
+# What the file dialogs ask of the desktop portal, with a portal that is played on a bus of its own. No dialog opens.
+/usr/bin/python3 tools/linux/chooser_check.py
 ```
 
 ### A window on x86_64 with an NVIDIA card
