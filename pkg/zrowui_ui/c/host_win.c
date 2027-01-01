@@ -703,7 +703,10 @@ static uint64_t watch_told(void) {
     return told;
 }
 
-__attribute__((constructor)) static void win_register(void) {
+static BOOL CALLBACK win_register_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
     static const zh_watcher watcher = { .start = watch_start, .stop = watch_stop, .told = watch_told };
     static zh_system s = {
         .open = win_open, .show = win_show, .close = win_close, .wait = win_wait, .poll = win_poll, .text = win_text, .frames = win_frames,
@@ -719,5 +722,11 @@ __attribute__((constructor)) static void win_register(void) {
     // Clipboard, OpenUrl, PickFile, PickFolder, SaveFile, RevealFile
     s.caps = ZH_CAN_MANY_WINDOWS | (1ull << 2) | (1ull << 6) | (1ull << 17) | (1ull << 38) | (1ull << 39) | (1ull << 40);
     zh_register(&s);
+    return TRUE;
+}
+
+void zh_host_auto_register(void) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, win_register_once, NULL, NULL);
 }
 #endif

@@ -15,6 +15,7 @@
 #include <limits.h>
 #include <math.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -850,7 +851,7 @@ static uint64_t watch_told(void) {
 
 static uint32_t linux_window_drag(uint32_t win) { return g_wins[win].w ? zlx_input_carry(g_wins[win].w) : 0u; }
 
-__attribute__((constructor)) static void linux_register(void) {
+static void linux_register_once(void) {
     static const zh_watcher watcher = { .start = watch_start, .stop = watch_stop, .told = watch_told };
     static zh_system s = {
         .open = linux_open, .show = linux_show, .close = linux_close, .wait = linux_wait, .poll = linux_poll, .text = linux_text, .frames = linux_frames,
@@ -867,5 +868,10 @@ __attribute__((constructor)) static void linux_register(void) {
     // Clipboard, OpenUrl, PickFile, PickFolder, SaveFile, RevealFile
     s.caps = ZH_CAN_MANY_WINDOWS | (1ull << 2) | (1ull << 6) | (1ull << 17) | (1ull << 38) | (1ull << 39) | (1ull << 40);
     zh_register(&s);
+}
+
+void zh_host_auto_register(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, linux_register_once);
 }
 #endif

@@ -451,7 +451,7 @@ static uint64_t watch_told(void) {
     return told;
 }
 
-__attribute__((constructor)) static void mac_register(void) {
+static void mac_register_once(void) {
     static const zh_tray tray = { .open = tray_open, .close = tray_close, .icon = tray_icon, .text = tray_text, .menu = tray_menu, .place = tray_place };
     static const zh_watcher watcher = { .start = watch_start, .stop = watch_stop, .told = watch_told };
     static zh_system s = {
@@ -459,8 +459,15 @@ __attribute__((constructor)) static void mac_register(void) {
         .place = mac_place, .displays = zmb_displays_room, .native = mac_native, .wait = mac_wait, .stay = mac_stay, .poll = mac_poll, .text = mac_text, .frames = mac_frames,
         .editor = mac_editor, .cursor = mac_cursor, .ax = mac_ax, .ask = zh_apple_ask, .info = zh_apple_info, .wake = mac_wake, .tray = &tray, .menu_bar = mac_menu_bar, .watcher = &watcher,
     };
-    s.uses = zh_apple_uses();
-    s.caps = zh_apple_caps();
-    if ([NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleURLTypes"]) s.caps |= ZH_CAN_LINKS;
+    @autoreleasepool {
+        s.uses = zh_apple_uses();
+        s.caps = zh_apple_caps();
+        if ([NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleURLTypes"]) s.caps |= ZH_CAN_LINKS;
+    }
     zh_register(&s);
+}
+
+void zh_host_auto_register(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ mac_register_once(); });
 }
