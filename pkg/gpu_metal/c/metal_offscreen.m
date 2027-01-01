@@ -297,6 +297,7 @@ typedef struct {
     bool pipes_sync;                            // tests: build at the first use instead of queueing
     uint64_t pipes_fail_mask;                   // tests: classes whose build is made to fail
     _Atomic uint32_t pipes_built, pipes_failed, pipes_fallbacks;
+    _Atomic uint32_t fx_archive_hits, fx_archive_misses, fx_archive_inserts;
     // Shared by every surface. A frame binds the textures that are current when it is encoded and the command buffer
     // retains them, so replacing one here (a font or atlas reset, growth) never touches a frame already in flight.
     id<MTLTexture> atlas[2]; // 0 mask R8, 1 color RGBA8
@@ -622,6 +623,45 @@ static uint32_t canon_class(uint32_t m) {
     return ((m & 64u) && !(m & 128u)) ? 64u : m;
 }
 
+// Looks up `d` in the binary archive under `pr->lock`, clears `d.binaryArchives` before unlock, compiles cold with no lock held on a miss,
+// and re-acquires `pr->lock` briefly to insert the compiled pipeline into the archive and reschedule parking.
+static id<MTLRenderPipelineState> build_render_pipeline_cached(ZrPrep *pr, id<MTLDevice> device,
+                                                               MTLRenderPipelineDescriptor *d, NSError **err) {
+    id<MTLRenderPipelineState> p = nil;
+    bool can_add = false;
+    if (pr) {
+        [pr->lock lock];
+        prep_unpark_locked(pr);
+        if (pr->archive) {
+            can_add = pr->archive_writable;
+            if (pr->archive_loaded) {
+                d.binaryArchives = @[pr->archive];
+                p = [device newRenderPipelineStateWithDescriptor:d
+                                                         options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                      reflection:nil
+                                                           error:err];
+                d.binaryArchives = nil;
+                if (!p && err) *err = nil;
+            }
+            prep_park_later_locked(pr);
+        }
+        [pr->lock unlock];
+    }
+    if (!p) {
+        p = [device newRenderPipelineStateWithDescriptor:d error:err];
+        if (p && pr && can_add) {
+            [pr->lock lock];
+            prep_unpark_locked(pr);
+            if (pr->archive && pr->archive_writable) {
+                if ([pr->archive addRenderPipelineFunctionsWithDescriptor:d error:nil]) pr->archive_dirty = true;
+                prep_park_later_locked(pr);
+            }
+            [pr->lock unlock];
+        }
+    }
+    return p;
+}
+
 // Builds the pipeline of class bits `m` and records it (ready or failed). Runs on `pipe_queue`, or on the caller in sync mode.
 static void build_variant(ZrMtl *c, uint32_t m) {
     @autoreleasepool {
@@ -645,29 +685,7 @@ static void build_variant(ZrMtl *c, uint32_t m) {
                 if (closed) atomic_store_explicit(&c->vstate[m], 0, memory_order_release);
                 [c->pipe_lock unlock];
                 if (closed) return;
-                ZrPrep *pr = c->prep;
-                // An MTLBinaryArchive is not safe to look up in while another thread adds to it or serializes it (prep_save runs on the
-                // save queue): the lookup, the compile and the add are one critical section under the prep's lock. A parked archive is
-                // opened again first.
-                [pr->lock lock];
-                prep_unpark_locked(pr);
-                if (pr->archive) {
-                    d.binaryArchives = @[pr->archive];
-                    // Found in the archive: no compile, nothing to write. A miss compiles and goes into the archive (saved after the warm-up,
-                    // or when the archive is parked).
-                    if (pr->archive_loaded)
-                        p = [c->device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&e];
-                    if (!p) {
-                        d.binaryArchives = nil;
-                        p = [c->device newRenderPipelineStateWithDescriptor:d error:&e];
-                        if (p && pr->archive_writable && [pr->archive addRenderPipelineFunctionsWithDescriptor:d error:nil]) pr->archive_dirty = true;
-                    }
-                    prep_park_later_locked(pr);
-                    [pr->lock unlock];
-                } else {
-                    [pr->lock unlock];
-                    p = [c->device newRenderPipelineStateWithDescriptor:d error:&e];
-                }
+                p = build_render_pipeline_cached(c->prep, c->device, d, &e);
             }
         }
         [c->pipe_lock lock];
@@ -715,28 +733,7 @@ static id<MTLRenderPipelineState> ensure_fallback_pipeline(ZrMtl *c, uint32_t ma
         MTLRenderPipelineDescriptor *d = [c->pipeline_desc copy];
         d.fragmentFunction = ps_function(c->library, mask, &e);
         if (d.fragmentFunction) {
-            ZrPrep *pr = c->prep;
-            if (pr) {
-                [pr->lock lock];
-                prep_unpark_locked(pr);
-                if (pr->archive) {
-                    d.binaryArchives = @[pr->archive];
-                    if (pr->archive_loaded)
-                        p = [c->device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&e];
-                    if (!p) {
-                        d.binaryArchives = nil;
-                        p = [c->device newRenderPipelineStateWithDescriptor:d error:&e];
-                        if (p && pr->archive_writable && [pr->archive addRenderPipelineFunctionsWithDescriptor:d error:nil]) pr->archive_dirty = true;
-                    }
-                    prep_park_later_locked(pr);
-                    [pr->lock unlock];
-                } else {
-                    [pr->lock unlock];
-                    p = [c->device newRenderPipelineStateWithDescriptor:d error:&e];
-                }
-            } else {
-                p = [c->device newRenderPipelineStateWithDescriptor:d error:&e];
-            }
+            p = build_render_pipeline_cached(c->prep, c->device, d, &e);
         }
     }
     if (!p) return nil;
@@ -2596,9 +2593,14 @@ void zr_mtl_destroy(zr_mtl *ctx) {
         [c->pipe_lock unlock];
         dispatch_sync(c->pipe_queue, ^{
         });
-        // The warm-up's archive write was queued behind them: drain it too, so no write of this context's prep runs after the destroy.
-        if (c->prep) dispatch_sync(c->prep->save_queue, ^{
-        });
+        // Drain any prior archive save and synchronously flush dirty pipelines added by effects/variants before teardown,
+        // even when teardown happens within ZR_MTL_ARCHIVE_PARK_MS or without an explicit flush().
+        if (c->prep) {
+            ZrPrep *pr = c->prep;
+            dispatch_sync(pr->save_queue, ^{
+                prep_save(pr);
+            });
+        }
         c->main = nil;
         c = (ZrMtl *)CFBridgingRelease(ctx);
         c = nil;

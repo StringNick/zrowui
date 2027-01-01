@@ -153,6 +153,7 @@ int32_t zr_mtl_b_effect_build_prebuilt(uint64_t ctx, const uint8_t *lib, uint64_
 void zr_mtl_b_effect_pipeline_release(uint64_t pipeline);
 void zr_mtl_b_effect_pipeline_retain(uint64_t pipeline);
 void zr_mtl_b_effect_drain(uint64_t ctx);
+void zr_mtl_b_effect_archive_stats(uint64_t ctx, uint32_t *hits, uint32_t *misses, uint32_t *inserts);
 
 // Synchronous effect compile (does not contend with async slots).
 int32_t zr_mtl_b_effect_compile_sync(uint64_t ctx, const uint8_t *msl, uint64_t msl_len,

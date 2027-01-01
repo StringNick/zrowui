@@ -44,39 +44,94 @@ static int effect_pipeline(ZrMtl *g, id<MTLLibrary> lib, zr_mtl_effect_binding *
         set_err(err, err_cap, @"effect vertex stage or fragment entry point missing");
         return ZR_MTL_COMPILE;
     }
+    bool want_refl = (count != NULL) || (out != NULL && cap > 0);
+    MTLPipelineOption refl_opts = want_refl ? (MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo) : MTLPipelineOptionNone;
     uint64_t t_pipe = prep_now();
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = vert;
     d.fragmentFunction = frag;
     d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     prep_blend(d);
+    ZrPrep *pr = g->prep;
+    bool had_archive = false;
+    bool can_add = false;
+    bool archive_hit = false;
+    id<MTLRenderPipelineState> st = nil;
     MTLRenderPipelineReflection *r = nil;
-    id<MTLRenderPipelineState> st = [g->device newRenderPipelineStateWithDescriptor:d
-                                                                             options:MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo
-                                                                          reflection:&r
-                                                                               error:&e];
+    if (pr) {
+        // MTLBinaryArchive is not safe to look up in while another thread adds to it or serializes it.
+        // Keep the lock only around unpark/lookup/add so cold compiles on effect_queue stay concurrent.
+        [pr->lock lock];
+        prep_unpark_locked(pr);
+        if (pr->archive) {
+            had_archive = true;
+            can_add = pr->archive_writable;
+            if (pr->archive_loaded) {
+                d.binaryArchives = @[pr->archive];
+                st = [g->device newRenderPipelineStateWithDescriptor:d
+                                                             options:MTLPipelineOptionFailOnBinaryArchiveMiss | refl_opts
+                                                          reflection:(want_refl ? &r : nil)
+                                                               error:&e];
+                d.binaryArchives = nil;
+                if (st && (!want_refl || r)) {
+                    archive_hit = true;
+                } else {
+                    st = nil;
+                    r = nil;
+                    e = nil;
+                }
+            }
+            prep_park_later_locked(pr);
+        }
+        [pr->lock unlock];
+    }
+    if (archive_hit) {
+        atomic_fetch_add(&g->fx_archive_hits, 1);
+    } else if (!st) {
+        st = [g->device newRenderPipelineStateWithDescriptor:d
+                                                     options:refl_opts
+                                                  reflection:(want_refl ? &r : nil)
+                                                       error:&e];
+        if (st && (!want_refl || r) && had_archive) {
+            atomic_fetch_add(&g->fx_archive_misses, 1);
+            if (pr && can_add) {
+                [pr->lock lock];
+                prep_unpark_locked(pr);
+                if (pr->archive && pr->archive_writable) {
+                    if ([pr->archive addRenderPipelineFunctionsWithDescriptor:d error:nil]) {
+                        pr->archive_dirty = true;
+                        atomic_fetch_add(&g->fx_archive_inserts, 1);
+                    }
+                    prep_park_later_locked(pr);
+                }
+                [pr->lock unlock];
+            }
+        }
+    }
     if (pipeline_ns) *pipeline_ns = prep_now() - t_pipe;
-    if (!st || !r) {
+    if (!st || (want_refl && !r)) {
         set_err(err, err_cap, e ? e.localizedDescription : @"effect pipeline refused");
         return ZR_MTL_COMPILE;
     }
-    NSArray<id<MTLBinding>> *bindings = r.fragmentBindings;
-    if (count) *count = (uint32_t)bindings.count;
-    if (bindings.count > cap) return ZR_MTL_LIMIT;
-    for (NSUInteger i = 0; i < bindings.count; i++) {
-        id<MTLBinding> b = bindings[i];
-        zr_mtl_effect_binding *o = &out[i];
-        switch (b.type) {
-            case MTLBindingTypeBuffer: o->type = ZR_MTL_BINDING_BUFFER; break;
-            case MTLBindingTypeTexture: o->type = ZR_MTL_BINDING_TEXTURE; break;
-            case MTLBindingTypeSampler: o->type = ZR_MTL_BINDING_SAMPLER; break;
-            default: o->type = ZR_MTL_BINDING_OTHER; break;
+    if (want_refl) {
+        NSArray<id<MTLBinding>> *bindings = r.fragmentBindings;
+        if (count) *count = (uint32_t)bindings.count;
+        if (bindings.count > cap) return ZR_MTL_LIMIT;
+        for (NSUInteger i = 0; i < bindings.count; i++) {
+            id<MTLBinding> b = bindings[i];
+            zr_mtl_effect_binding *o = &out[i];
+            switch (b.type) {
+                case MTLBindingTypeBuffer: o->type = ZR_MTL_BINDING_BUFFER; break;
+                case MTLBindingTypeTexture: o->type = ZR_MTL_BINDING_TEXTURE; break;
+                case MTLBindingTypeSampler: o->type = ZR_MTL_BINDING_SAMPLER; break;
+                default: o->type = ZR_MTL_BINDING_OTHER; break;
+            }
+            o->index = (uint32_t)b.index;
+            o->size = b.type == MTLBindingTypeBuffer ? (uint32_t)((id<MTLBufferBinding>)b).bufferDataSize : 0;
+            memset(o->name, 0, sizeof o->name);
+            const char *name = b.name.UTF8String;
+            if (name) strlcpy(o->name, name, sizeof o->name);
         }
-        o->index = (uint32_t)b.index;
-        o->size = b.type == MTLBindingTypeBuffer ? (uint32_t)((id<MTLBufferBinding>)b).bufferDataSize : 0;
-        memset(o->name, 0, sizeof o->name);
-        const char *name = b.name.UTF8String;
-        if (name) strlcpy(o->name, name, sizeof o->name);
     }
     if (pipeline) *pipeline = (__bridge_retained void *)st;
     return ZR_MTL_OK;
@@ -329,4 +384,12 @@ int zr_mtl_effect_take_slot(zr_mtl *ctx, uint32_t slot, int *out_status, void **
 void zr_mtl_effect_drain(zr_mtl *ctx) {
     ZrMtl *g = (__bridge ZrMtl *)ctx;
     if (g && g->effect_group) dispatch_group_wait(g->effect_group, DISPATCH_TIME_FOREVER);
+}
+
+void zr_mtl_effect_archive_stats(zr_mtl *ctx, uint32_t *hits, uint32_t *misses, uint32_t *inserts) {
+    ZrMtl *g = (__bridge ZrMtl *)ctx;
+    if (!g) return;
+    if (hits) *hits = atomic_load(&g->fx_archive_hits);
+    if (misses) *misses = atomic_load(&g->fx_archive_misses);
+    if (inserts) *inserts = atomic_load(&g->fx_archive_inserts);
 }

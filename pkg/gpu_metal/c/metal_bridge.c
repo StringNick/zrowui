@@ -673,6 +673,10 @@ void zr_mtl_b_effect_drain(uint64_t ctx) {
     if (ctx) zr_mtl_effect_drain((zr_mtl *)(uintptr_t)ctx);
 }
 
+void zr_mtl_b_effect_archive_stats(uint64_t ctx, uint32_t *hits, uint32_t *misses, uint32_t *inserts) {
+    if (ctx) zr_mtl_effect_archive_stats((zr_mtl *)(uintptr_t)ctx, hits, misses, inserts);
+}
+
 int32_t zr_mtl_b_effect_compile_sync(uint64_t ctx, const uint8_t *msl, uint64_t msl_len,
                                      uint64_t *out_pipeline,
                                      uint8_t *err_buf, uint64_t err_cap, uint64_t *out_err_len) {

@@ -141,6 +141,20 @@ typedef struct {
     uint64_t archive_bytes;
 } zr_d3d12_prep_info;
 
+typedef struct {
+    uint32_t enabled;
+    uint32_t archive;
+    uint32_t hits;
+    uint32_t misses;
+    uint32_t stores;
+    uint32_t errors;
+    uint64_t bytes;
+    uint64_t init_ns;
+    uint64_t load_ns;
+    uint64_t create_ns;
+    uint64_t save_ns;
+} zr_d3d12_pso_cache_stats;
+
 typedef void (*zr_d3d12_commit_hook)(void *user, uint32_t cseq, uint32_t phase, uint32_t w, uint32_t h);
 
 // Prep
@@ -176,6 +190,10 @@ uint64_t zr_d3d12_b_main_surface(uint64_t ctx);
 void zr_d3d12_b_pipelines_configure(uint64_t ctx, int32_t sync, uint64_t fail_mask);
 void zr_d3d12_b_pipelines_wait(uint64_t ctx);
 void zr_d3d12_b_pipeline_stats(uint64_t ctx, uint32_t *built, uint32_t *failed, uint32_t *fallbacks);
+void zr_d3d12_b_pso_cache_stats(uint64_t ctx, uint32_t *out_enabled, uint32_t *out_archive,
+                                uint32_t *out_hits, uint32_t *out_misses, uint32_t *out_stores,
+                                uint32_t *out_errors, uint64_t *out_bytes, uint64_t *out_init_ns,
+                                uint64_t *out_load_ns, uint64_t *out_create_ns, uint64_t *out_save_ns);
 
 // Atlas & images
 int32_t zr_d3d12_b_set_atlas(uint64_t ctx, uint32_t which, uint32_t w, uint32_t h,
