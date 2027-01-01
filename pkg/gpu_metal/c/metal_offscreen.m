@@ -785,7 +785,10 @@ static id<MTLRenderPipelineState> pipeline_for(ZrMtl *c, uint32_t pclass, bool a
     atomic_fetch_add(&c->pipes_fallbacks, 1);
     if (m == 64u || (m & ~ZR_PS_SIMPLE) == 0u) return c->pipeline_simple;
     if ((m & 128u) == 0u) return ensure_fallback_pipeline(c, ZR_PS_NO_IMAGE);
-    if ((m & ~ZR_PS_IMAGE_SIMPLE) == 0u) return ensure_fallback_pipeline(c, ZR_PS_IMAGE_SIMPLE);
+    if ((m & ~ZR_PS_IMAGE_SIMPLE) == 0u) {
+        id<MTLRenderPipelineState> ip = ensure_fallback_pipeline(c, ZR_PS_IMAGE_SIMPLE);
+        if (ip) return ip;
+    }
     return ensure_fallback_pipeline(c, ZR_PS_GENERAL);
 }
 
@@ -924,6 +927,8 @@ int zr_mtl_image_update(zr_mtl *ctx, uint64_t key, uint32_t w, uint32_t h, uint3
                         c->image_bytes += nz->bytes;
                         updated = 1;
                     }
+                } else {
+                    drop_key(c, key);
                 }
             } else {
                 drop_key(c, key);
@@ -2040,12 +2045,15 @@ static int aborted_commit(ZrSurface *c, uint32_t cseq, uint32_t w, uint32_t h, c
 
 #include "metal_composition.inc"
 
+enum { ZR_MTL_PRESENT_IOSURFACE = 3u };
+
 int zr_mtl_present(zr_mtl_surface *surface, const void *instances, uint32_t count, const zr_mtl_batch *batches, uint32_t nbatches,
                    const zr_mtl_image *images, uint32_t nimages, const float clear[4], uint32_t want_w, uint32_t want_h, uint32_t mode,
                    uint8_t *capture, size_t capture_cap, uint32_t *cw, uint32_t *ch, uint64_t *encode_ns, char *err, size_t err_cap) {
     ZrSurface *c = (__bridge ZrSurface *)surface;
     if (!c || !c->bound || !clear || (count && !instances) || !grow_max_instances(c->c, count) || (nbatches && !batches) || (nimages && !images) ||
-        mode > ZR_MTL_PRESENT_CAPTURE || (mode == ZR_MTL_PRESENT_CAPTURE && !capture) || want_w == 0 || want_h == 0 || want_w > 16384 ||
+        mode > ZR_MTL_PRESENT_IOSURFACE || (mode == ZR_MTL_PRESENT_CAPTURE && !capture) ||
+        (mode == ZR_MTL_PRESENT_IOSURFACE && (!capture || capture_cap < 8)) || want_w == 0 || want_h == 0 || want_w > 16384 ||
         want_h > 16384) {
         set_err(err, err_cap, @"invalid render arguments, too many instances, or no layer bound");
         return ZR_MTL_INVALID;
@@ -2059,6 +2067,50 @@ int zr_mtl_present(zr_mtl_surface *surface, const void *instances, uint32_t coun
         uint64_t t0 = now_ns();
         atomic_store(&c->last_readback_ns, 0);
         CAMetalLayer *ml = c->bound;
+        if (mode == ZR_MTL_PRESENT_IOSURFACE) {
+#if TARGET_OS_IPHONE
+            const char *env = getenv("ZROWUI_IOS_IDLE_PARK");
+            if (env && strcmp(env, "0") == 0) return ZR_MTL_INVALID;
+            if (ml.pixelFormat != MTLPixelFormatBGRA8Unorm) return ZR_MTL_INVALID;
+            size_t bpr = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, (size_t)want_w * 4);
+            if (bpr * (size_t)want_h > (32u << 20)) return ZR_MTL_INVALID;
+            if (!batches_ok(batches, nbatches, count, want_w + 2 * c->effect_pad, want_h + 2 * c->effect_pad, nimages)) return ZR_MTL_INVALID;
+            uint32_t slot = 0;
+            if (acquire(c, 50 * (int64_t)NSEC_PER_MSEC, &slot) != ZR_MTL_OK) return ZR_MTL_BUSY;
+            NSDictionary *props = @{
+                (__bridge NSString *)kIOSurfaceWidth: @(want_w),
+                (__bridge NSString *)kIOSurfaceHeight: @(want_h),
+                (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+                (__bridge NSString *)kIOSurfaceBytesPerRow: @(bpr),
+                (__bridge NSString *)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
+            };
+            IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+            if (!surf) { dispatch_semaphore_signal(c->slots); return ZR_MTL_FRAME; }
+            CFStringRef srgb = kCGColorSpaceSRGB;
+            IOSurfaceSetValue(surf, kIOSurfaceColorSpace, srgb);
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:want_w height:want_h mipmapped:NO];
+            td.storageMode = MTLStorageModeShared;
+            td.usage = MTLTextureUsageRenderTarget;
+            id<MTLTexture> tex = [c->c->device newTextureWithDescriptor:td iosurface:surf plane:0];
+            if (!tex) { CFRelease(surf); dispatch_semaphore_signal(c->slots); return ZR_MTL_FRAME; }
+            bool pdone_used = false;
+            int rc = 0;
+            id<MTLCommandBuffer> cb = encode(c, slot, tex, want_w, want_h, instances, count, batches, nbatches, images, nimages, clear, NULL, NULL, &pdone_used, err, err_cap, &rc);
+            if (!cb) { CFRelease(surf); return rc; }
+            atomic_fetch_add(&c->committed, 1);
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) { CFRelease(surf); return ZR_MTL_FRAME; }
+            uint64_t raw = (uint64_t)(uintptr_t)surf;
+            memcpy(capture, &raw, 8);
+            if (cw) *cw = want_w;
+            if (ch) *ch = want_h;
+            if (encode_ns) *encode_ns = now_ns() - t0;
+            return ZR_MTL_OK;
+#else
+            return ZR_MTL_INVALID;
+#endif
+        }
         // The window shim owns the drawable size (it sets it on resize, and the window reads it back as its size): a frame laid out for another size
         // is not drawn into it. Busy: the window draws again at its next tick, at the size it then reads.
         if (ml.drawableSize.width != want_w || ml.drawableSize.height != want_h) {

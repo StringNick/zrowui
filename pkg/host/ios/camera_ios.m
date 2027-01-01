@@ -356,7 +356,7 @@ static ZhCamera *the_camera(void) {
     if (g_camera) return g_camera;
     g_camera = [ZhCamera new];
     g_camera.onPicture = ^(CVPixelBufferRef b) {
-        id<MTLDevice> gpu = ((CAMetalLayer *)zh_ios_view().layer).device;
+        id<MTLDevice> gpu = (id<MTLDevice>)zh_ios_gpu_device();
         show(b, gpu);
     };
     g_camera.onCode = ^(NSString *s) { zh_apple_event(@"Code", @{ @"text" : s }); };

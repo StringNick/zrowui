@@ -179,6 +179,7 @@ void zh_set_cursor(uint32_t win, int32_t kind);
 void zh_set_back(uint32_t win, int32_t on);
 // The color of the app under the bars of the system: 0xBBGGRR.
 void zh_set_ground(uint32_t win, uint32_t rgb);
+int32_t zh_park(uint32_t win, uint64_t iosurface, uint32_t w, uint32_t h, uint32_t mode);
 void zh_set_ax(uint32_t win, const uint8_t *packed, size_t packed_len, const uint32_t *dropped, size_t dropped_count, int32_t layout_changed, uint32_t focus_index, uint32_t focus_generation);
 uint64_t zh_caps(void);
 // What the app has declared in `mobile.uses`; all bits where nothing has to be declared.
@@ -311,6 +312,10 @@ typedef struct zh_system {
     uint64_t (*window_native)(uint64_t win_id);
     void (*poll_answers)(void);
     void (*cancel_panels)(void);
+    // Optional (iOS): parks the window on a single IOSurface (mode 0, takes ownership of retained IOSurfaceRef),
+    // unparks to a fresh CAMetalLayer (mode 1), clears the idle overlay after first scheduled present (mode 2),
+    // or probes support (mode 3). Returns 1 when handled/supported, 0 otherwise.
+    int32_t (*park)(uint32_t win, uint64_t iosurface, uint32_t w, uint32_t h, uint32_t mode);
 } zh_system;
 
 void zh_register(const zh_system *system);

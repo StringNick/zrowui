@@ -388,6 +388,16 @@ struct HostLoop {
     generation: u32
     shown: bool
     frames_on: bool
+    park_enabled: bool
+    parked: bool
+    unpark_requested: bool
+    clear_idle_after_present: bool
+    clear_idle_committed: u32
+    clear_idle_errors: u32
+    clear_idle_submits: u64
+    clear_idle_deadline_ns: u64
+    clear_idle_retries: u32
+    frames_on_layer: u64
     back_on: bool
     cursor_kind: i32
     ground_rgb: Option<u32>
@@ -404,7 +414,7 @@ struct HostLoop {
 fn HostLoop.new(win: u32) -> HostLoop {
     HostLoop {
         win: win, ticked: false, closed: false, gpu_ready: false, cpu_boot: false, gpu_bg_started: false, vk_refused: .None, no_gpu: false, pending_surface: 0u64, pending_kind: 0u32,
-        surface: 0u64, generation: 0u32, shown: false, frames_on: false, back_on: false, cursor_kind: -1i32, ground_rgb: .None, drawn_ns: 0u64, pasting: false,
+        surface: 0u64, generation: 0u32, shown: false, frames_on: false, park_enabled: false, parked: false, unpark_requested: false, clear_idle_after_present: false, clear_idle_committed: 0u32, clear_idle_errors: 0u32, clear_idle_submits: 0u64, clear_idle_deadline_ns: 0u64, clear_idle_retries: 0u32, frames_on_layer: 0u64, back_on: false, cursor_kind: -1i32, ground_rgb: .None, drawn_ns: 0u64, pasting: false,
         editor: EditorSync.new(), touch: Touch.new(), feel: PhoneFeel.new(), camera: zrowui_host.CameraWatch.new(),
     }
 }
@@ -665,9 +675,63 @@ fn follow_surface<Msg>(mut sess: AppSession<Msg>, mut l: HostLoop) needs { Nativ
 
 /// Binds `native`, or notes that the device does not take it. Android takes a surface away and gives another one, so there the next one is waited for;
 /// elsewhere a window keeps its surface, and nothing would ever draw it (`show_frame`).
+fn arm_idle_clear(mut l: HostLoop, st: zrowui_gpu_core.LayerStats, submits: u64, now_ns: u64) {
+    l.clear_idle_after_present = true
+    l.clear_idle_committed = st.committed
+    l.clear_idle_errors = st.gpu_errors
+    l.clear_idle_submits = submits
+    l.clear_idle_deadline_ns = now_ns + 120_000_000u64
+    l.clear_idle_retries = 0u32
+}
+
+/// Evaluates whether a covered unpark may remove `idleLayer` (`1`), should resubmit (`2`), or wait (`0`).
+/// Gates on `completed > committed` (ordered GPU completion past all pre-baseline work) and never drops
+/// the cover on timeout alone, so a failed or stalled draw cannot expose a blank layer.
+fn step_idle_clear(mut l: HostLoop, st: zrowui_gpu_core.LayerStats, submits: u64, now_ns: u64) -> u32 {
+    if !l.clear_idle_after_present { return 0u32 }
+    if submits > l.clear_idle_submits && st.completed > l.clear_idle_committed && st.gpu_errors == l.clear_idle_errors {
+        l.clear_idle_after_present = false
+        return 1u32
+    }
+    if now_ns >= l.clear_idle_deadline_ns && l.clear_idle_retries < 3u32 {
+        l.clear_idle_retries += 1u32
+        let wait_ms = match l.clear_idle_retries {
+            1u32 => 120u64,
+            2u32 => 250u64,
+            _ => 500u64,
+        }
+        l.clear_idle_committed = st.committed
+        l.clear_idle_errors = st.gpu_errors
+        l.clear_idle_submits = submits
+        l.clear_idle_deadline_ns = now_ns + wait_ms * 1_000_000u64
+        return 2u32
+    }
+    if l.clear_idle_retries >= 3u32 && st.gpu_errors != l.clear_idle_errors {
+        // Rebaseline without restarting retries so a final error after exhaustion cannot hide later clean frames.
+        // Request one bounded recovery submit on the first late error even if a later frame already drained to 6/6.
+        let need_recovery = l.clear_idle_retries == 3u32
+        l.clear_idle_committed = st.committed
+        l.clear_idle_errors = st.gpu_errors
+        l.clear_idle_submits = submits
+        if need_recovery {
+            l.clear_idle_retries = 4u32
+            return 2u32
+        }
+    }
+    0u32
+}
+
 fn take_surface<Msg>(mut sess: AppSession<Msg>, mut l: HostLoop, native: u64, kind: u32) needs { Native } {
     if native != 0u64 {
-        if sess.bind_surface(l.win, native, kind) { l.surface = native }
+        if sess.bind_surface(l.win, native, kind) {
+            l.surface = native
+            l.frames_on_layer = 0u64
+            if l.parked || l.clear_idle_after_present {
+                l.parked = false
+                l.unpark_requested = false
+                arm_idle_clear(mut l, sess.engine.renderer.layer_stats(), sess.engine.renderer.counters.gpu_submits, zrowui_ffi_shims.monotonic_ns())
+            }
+        }
         else if kind != zrowui_host.SURFACE_ANDROID { l.vk_refused = .Some(l.generation) }
     }
     sess.engine.renderer.needs_frame = true
@@ -769,10 +833,14 @@ fn show_frame<Msg: std.Clone + std.Storable>(mut sess: AppSession<Msg>, mut l: H
     l.drawn_ns = zrowui_ffi_shims.monotonic_ns()
     let given = watch.before(sess.engine)
     let drawn = false
+    let kept_before = sess.engine.renderer.counters.kept_presents
     if l.cpu_boot && l.pending_surface != 0u64 {
         if !show_boot(mut sess, mut l, laid_out, mut drawn) { return false }
     } else if l.surface != 0u64 { drawn = present_now(mut sess, l.win, laid_out) }
     if drawn {
+        if sess.engine.renderer.counters.kept_presents == kept_before {
+            l.frames_on_layer += 1u64
+        }
         let _ = sess.follow_selection(mut l.touch)
         serve_menu<Msg>(mut sess, mut l, screen.caps)
         zrowui_host.HostC.presented(l.win, sess.config.width, sess.config.height)
@@ -884,6 +952,7 @@ fn watched_loop<State: std.Storable, Msg: std.Clone + std.Storable>(
     let win = opened.to_u32()
     defer zrowui_host.HostC.close(win)
     let l = HostLoop.new(win)
+    l.park_enabled = (std.os.target() is .MacOs) && (zrowui_host.HostC.park(win, 0u64, 0u32, 0u32, 3u32) == 1i32)
     l.cpu_boot = sess.can_cpu_boot(zrowui_host.HostC.cpu_boot_enabled() != 0i32)
     let ev = HostEvent.new()
     defer end_surface(mut sess, mut l)
@@ -920,6 +989,24 @@ fn watched_loop<State: std.Storable, Msg: std.Clone + std.Storable>(
         }
         for e in move serve_camera<Msg>(mut sess, mut l, desk.screen.caps) { system(mut state[0], move e, mut desk); dirty = true }
         if !serve_surface(mut sess, mut l) { say_no_gpu(false); return -4i32 }
+        if l.clear_idle_after_present && l.surface != 0u64 {
+            let now_ns = zrowui_ffi_shims.monotonic_ns()
+            let st_idle = sess.engine.renderer.layer_stats()
+            let submits_idle = sess.engine.renderer.counters.gpu_submits
+            let act = step_idle_clear(mut l, st_idle, submits_idle, now_ns)
+            if act == 1u32 {
+                let _ = zrowui_host.HostC.park(l.win, 0u64, 0u32, 0u32, 2u32)
+            } else if act == 2u32 {
+                sess.engine.renderer.keep.shown_state = 0u64
+                sess.engine.renderer.needs_frame = true
+            } else if l.clear_idle_retries >= 3u32 && dirty {
+                arm_idle_clear(mut l, st_idle, submits_idle, now_ns)
+            }
+        }
+        if l.parked && !l.unpark_requested && (dirty || sess.engine.renderer.wants_another_frame() || l.touch.is_thrown()) {
+            l.unpark_requested = true
+            let _ = zrowui_host.HostC.park(l.win, 0u64, 0u32, 0u32, 1u32)
+        }
         if sess.wakes_now() { sess.engine.renderer.needs_frame = true }
         let watch_grew = false
         if (dirty || sess.engine.renderer.wants_another_frame()) && l.is_due() {
@@ -971,6 +1058,42 @@ fn watched_loop<State: std.Storable, Msg: std.Clone + std.Storable>(
         // Closed by the events of this turn: nothing may come any more that would end a sleep.
         if l.closed { break }
         let rest = until_ms(if l.frames_on { TICK_LATE_MS } else { sess.rest_ms(l.touch.next_wake_ns(), REST_MS) }, desk.next_alarm())
+        if l.clear_idle_after_present && l.surface != 0u64 {
+            let now_wait = zrowui_ffi_shims.monotonic_ns()
+            let st_wait = sess.engine.renderer.layer_stats()
+            let submits_wait = sess.engine.renderer.counters.gpu_submits
+            let act_wait = step_idle_clear(mut l, st_wait, submits_wait, now_wait)
+            if act_wait == 1u32 {
+                let _ = zrowui_host.HostC.park(l.win, 0u64, 0u32, 0u32, 2u32)
+            } else if act_wait == 2u32 {
+                sess.engine.renderer.keep.shown_state = 0u64
+                sess.engine.renderer.needs_frame = true
+                continue
+            } else if l.clear_idle_retries < 3u32 || now_wait < l.clear_idle_deadline_ns {
+                rest = std.num.min(rest, 16u32)
+            } else if st_wait.completed < st_wait.committed {
+                rest = std.num.min(rest, 50u32)
+            }
+        } else if l.park_enabled && !l.parked && l.surface != 0u64 && !l.frames_on && l.frames_on_layer >= 2u64
+            && !dirty && !sess.engine.renderer.wants_another_frame() && !l.touch.is_thrown() && !l.closed
+        {
+            let now_ns = zrowui_ffi_shims.monotonic_ns()
+            let elapsed_ms = if now_ns > l.drawn_ns { (now_ns - l.drawn_ns) / 1_000_000u64 } else { 0u64 }
+            if elapsed_ms >= 400u64 {
+                let surf = sess.park_iosurface()
+                if surf != 0u64 {
+                    sess.release_surface()
+                    l.surface = 0u64
+                    l.parked = true
+                    l.frames_on_layer = 0u64
+                    let _ = zrowui_host.HostC.park(l.win, surf, sess.config.width, sess.config.height, 0u32)
+                } else {
+                    l.frames_on_layer = 0u64
+                }
+            } else {
+                rest = std.num.min(rest, (400u64 - elapsed_ms + 5u64).to_u32())
+            }
+        }
         if zrowui_host.HostC.wait(std.num.min(rest, wake_ms)) != zrowui_host.OK { break }
     }
     0i32

@@ -3,6 +3,9 @@
 #import <QuartzCore/QuartzCore.h>
 
 #include "zh_ios.h"
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
 
 // The library of the app: its `main`, and what a thread that Blood did not start has to call around it.
 extern int32_t zrowui_app_main(void);
@@ -10,6 +13,16 @@ extern int32_t zapp_thread_enter(void);
 extern void zapp_thread_leave(void);
 
 @interface ZhView : UIView
+@property (nonatomic) CAMetalLayer *metalLayer;
+@property (nonatomic) CALayer *idleLayer;
+@property (atomic) id<MTLDevice> gpuDevice;
+@property (nonatomic) MTLPixelFormat layerFormat;
+@property (nonatomic) BOOL layerFramebufferOnly;
+@property (nonatomic) BOOL layerOpaque;
+@property (atomic) double cachedPeriod;
+@property (atomic) BOOL inBackground;
+@property (atomic) BOOL ticking;
+@property (atomic) BOOL parked;
 @property (nonatomic) CADisplayLink *link;
 @property (nonatomic) ZhTextInput *input;
 @property (nonatomic) ZhAxTree *tree;
@@ -20,6 +33,7 @@ extern void zapp_thread_leave(void);
 @property (nonatomic) BOOL opened;
 @property (nonatomic) uint32_t animTicks;
 - (void)onFrame:(CADisplayLink *)link;
+- (void)ensureMetalLayer;
 @end
 
 @interface ZhController : UIViewController
@@ -44,6 +58,7 @@ static UIWindow *g_window;
 static ZhBackPan *g_back;
 
 UIView *zh_ios_view(void) { return g_view; }
+id zh_ios_gpu_device(void) { return g_view.gpuDevice; }
 ZhTextInput *zh_ios_input(void) { return g_view.input; }
 UIViewController *zh_ios_controller(void) { return g_controller; }
 UIViewController *zh_ios_front(void) {
@@ -91,13 +106,30 @@ void zh_ios_put_screen(void) {
 }
 @end
 
-@implementation ZhView
+static _Atomic uint64_t g_park_gen = 0;
+static _Atomic uint32_t g_unpark_pending = 0;
 
-+ (Class)layerClass { return CAMetalLayer.class; }
+static BOOL ios_idle_park_enabled(void) {
+    static int s_enabled = -1;
+    if (s_enabled < 0) {
+        const char *env = getenv("ZROWUI_IOS_IDLE_PARK");
+        s_enabled = (env && strcmp(env, "0") == 0) ? 0 : 1;
+    }
+    return s_enabled != 0;
+}
+
+@implementation ZhView
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.multipleTouchEnabled = YES;
+    self.layerFormat = MTLPixelFormatBGRA8Unorm;
+    self.layerOpaque = YES;
+    self.layerFramebufferOnly = YES;
+    self.metalLayer = [CAMetalLayer layer];
+    self.metalLayer.frame = self.bounds;
+    self.metalLayer.opaque = YES;
+    [self.layer insertSublayer:self.metalLayer atIndex:0];
     self.fingers = [NSMapTable strongToStrongObjectsMapTable];
     self.tree = [ZhAxTree new];
     self.input = [[ZhTextInput alloc] initWithFrame:self.bounds];
@@ -119,20 +151,77 @@ void zh_ios_put_screen(void) {
 - (void)looksChanged { zh_ios_put_screen(); }
 - (void)safeAreaInsetsDidChange { [super safeAreaInsetsDidChange]; zh_ios_put_screen(); }
 
+- (void)configureMetalLayer:(CAMetalLayer *)l {
+    CGFloat scale = self.window ? self.window.screen.scale : (self.contentScaleFactor > 0 ? self.contentScaleFactor : UIScreen.mainScreen.scale);
+    l.device = self.gpuDevice;
+    l.pixelFormat = self.layerFormat;
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (srgb) {
+        l.colorspace = srgb;
+        CGColorSpaceRelease(srgb);
+    }
+    l.framebufferOnly = self.layerFramebufferOnly;
+    l.maximumDrawableCount = 2;
+    l.opaque = self.layerOpaque;
+    l.presentsWithTransaction = NO;
+    l.frame = self.bounds;
+    l.contentsScale = scale;
+    CGSize px = CGSizeMake(llround(self.bounds.size.width * scale), llround(self.bounds.size.height * scale));
+    if (px.width >= 1 && px.height >= 1) l.drawableSize = px;
+}
+
+// Main thread only. Creates a fresh CAMetalLayer below any parked idleLayer so unpark never flashes black.
+- (void)ensureMetalLayer {
+    atomic_store(&g_unpark_pending, 0);
+    if (self.metalLayer) return;
+    if (!self.opened || self.inBackground || !self.gpuDevice) return;
+    atomic_fetch_add(&g_park_gen, 1);
+    CAMetalLayer *ml = [CAMetalLayer layer];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [self configureMetalLayer:ml];
+    [self.layer insertSublayer:ml atIndex:0];
+    [CATransaction commit];
+    [CATransaction flush];
+    self.metalLayer = ml;
+    self.parked = NO;
+    zh_put_surface(ZH_FIRST, (__bridge void *)ml, ZH_SURFACE_METAL);
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CAMetalLayer *l = (CAMetalLayer *)self.layer;
+    if (self.opened && !self.inBackground && !self.metalLayer) [self ensureMetalLayer];
+    CAMetalLayer *l = self.metalLayer;
     CGFloat scale = self.window ? self.window.screen.scale : 1;
+    NSInteger maxHz = (self.window ? self.window.screen : UIScreen.mainScreen).maximumFramesPerSecond;
+    self.cachedPeriod = maxHz > 0 ? 1.0 / (double)maxHz : 0.0;
     self.contentScaleFactor = scale;
+    if (!l) {
+        if (self.idleLayer) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            self.idleLayer.frame = self.bounds;
+            self.idleLayer.contentsScale = scale;
+            [CATransaction commit];
+        }
+        zh_ios_put_screen();
+        return;
+    }
     CGSize px = CGSizeMake(llround(self.bounds.size.width * scale), llround(self.bounds.size.height * scale));
     BOOL turned = self.opened && !CGSizeEqualToSize(l.drawableSize, px);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    l.frame = self.bounds;
+    l.contentsScale = scale;
     if (px.width >= 1 && px.height >= 1) l.drawableSize = px;
+    [CATransaction commit];
     zh_ios_put_screen();
     // The rotation shows the old and the new picture over each other: the new one has to be there when it begins.
-    if (turned && UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) zh_wait_presented(ZH_FIRST, (uint32_t)px.width, (uint32_t)px.height, 120);
+    if (turned && !self.inBackground) zh_wait_presented(ZH_FIRST, (uint32_t)px.width, (uint32_t)px.height, 120);
 }
 
 - (void)keyboardMoves:(NSNotification *)n {
+    if (self.opened && !self.inBackground && !self.metalLayer) [self ensureMetalLayer];
     CGRect to = [n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
     CGRect over = CGRectIntersection(self.bounds, [self convertRect:to fromCoordinateSpace:self.window.screen.coordinateSpace]);
     BOOL hides = [n.name isEqualToString:UIKeyboardWillHideNotification] || CGRectIsNull(over);
@@ -159,8 +248,8 @@ void zh_ios_put_screen(void) {
         if (self.animTicks == 3) {
             NSInteger maxHz = (self.window ? self.window.screen : UIScreen.mainScreen).maximumFramesPerSecond;
             if (maxHz > 60) {
-                CAMetalLayer *l = (CAMetalLayer *)self.layer;
-                if (l.maximumDrawableCount < 3) {
+                CAMetalLayer *l = self.metalLayer;
+                if (l && l.maximumDrawableCount < 3) {
                     [CATransaction begin];
                     [CATransaction setDisableActions:YES];
                     l.maximumDrawableCount = 3;
@@ -173,11 +262,13 @@ void zh_ios_put_screen(void) {
 }
 
 - (void)tick:(BOOL)on {
+    self.ticking = on;
+    if (on && self.opened && !self.inBackground && !self.metalLayer) [self ensureMetalLayer];
     if (!on) {
         self.animTicks = 0;
         if (self.opened) {
-            CAMetalLayer *l = (CAMetalLayer *)self.layer;
-            if (l.maximumDrawableCount > 2) {
+            CAMetalLayer *l = self.metalLayer;
+            if (l && l.maximumDrawableCount > 2) {
                 [CATransaction begin];
                 [CATransaction setDisableActions:YES];
                 l.maximumDrawableCount = 2;
@@ -214,7 +305,7 @@ void zh_ios_put_screen(void) {
     }
 }
 
-- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { (void)event; [self give:touches as:ZH_TOUCH_DOWN]; }
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { (void)event; if (self.opened && !self.inBackground && !self.metalLayer) [self ensureMetalLayer]; [self give:touches as:ZH_TOUCH_DOWN]; }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { (void)event; [self give:touches as:ZH_TOUCH_MOVE]; }
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { (void)event; [self give:touches as:ZH_TOUCH_UP]; }
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { (void)event; [self give:touches as:ZH_TOUCH_CANCEL]; }
@@ -233,7 +324,7 @@ void zh_ios_put_screen(void) {
 
 - (BOOL)canBecomeFirstResponder { return YES; }
 // What the field has not taken goes on to the system, which types it: taken here it would count as done.
-- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event { if (self.input.isFirstResponder || !zh_ios_keys(presses, YES, NO)) [super pressesBegan:presses withEvent:event]; }
+- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event { if (self.opened && !self.inBackground && !self.metalLayer) [self ensureMetalLayer]; if (self.input.isFirstResponder || !zh_ios_keys(presses, YES, NO)) [super pressesBegan:presses withEvent:event]; }
 - (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event { if (self.input.isFirstResponder || !zh_ios_keys(presses, NO, NO)) [super pressesEnded:presses withEvent:event]; }
 
 // ---- VoiceOver ----
@@ -316,20 +407,86 @@ static void show_ground(uint32_t rgb) {
 
 static void ios_ground(uint32_t win, uint32_t rgb) { (void)win; on_main(^{ show_ground(rgb); }); }
 
+static int32_t ios_park(uint32_t win, uint64_t iosurface, uint32_t w, uint32_t h, uint32_t mode) {
+    (void)win; (void)w; (void)h;
+    if (mode == 3u) return ios_idle_park_enabled() ? 1 : 0;
+    if (mode == 1u) {
+        if (atomic_exchange(&g_unpark_pending, 1) != 0) return 1;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            atomic_store(&g_unpark_pending, 0);
+            if (g_view && g_view.opened && !g_view.inBackground) [g_view ensureMetalLayer];
+        });
+        return 1;
+    }
+    if (mode == 2u) {
+        uint64_t gen = atomic_load(&g_park_gen);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!g_view || atomic_load(&g_park_gen) != gen || !g_view.metalLayer || !g_view.idleLayer) return;
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            CALayer *old = g_view.idleLayer;
+            g_view.idleLayer = nil;
+            old.contents = nil;
+            [old removeFromSuperlayer];
+            [CATransaction commit];
+            [CATransaction flush];
+        });
+        return 1;
+    }
+    if (mode == 0u) {
+        if (!iosurface) return 0;
+        IOSurfaceRef surf = (IOSurfaceRef)(uintptr_t)iosurface;
+        uint64_t gen = atomic_load(&g_park_gen);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!g_view || atomic_load(&g_park_gen) != gen || !g_view.opened || g_view.inBackground || g_view.ticking || !g_view.metalLayer) {
+                CFRelease(surf);
+                // Guarantee the app thread receives a live CAMetalLayer because it already released the previous one.
+                if (g_view && g_view.opened && !g_view.inBackground) {
+                    if (g_view.metalLayer) zh_put_surface(ZH_FIRST, (__bridge void *)g_view.metalLayer, ZH_SURFACE_METAL);
+                    else [g_view ensureMetalLayer];
+                }
+                return;
+            }
+            CAMetalLayer *ml = g_view.metalLayer;
+            CALayer *il = g_view.idleLayer ? g_view.idleLayer : [CALayer layer];
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            il.opaque = g_view.layerOpaque;
+            il.frame = g_view.bounds;
+            il.contentsScale = ml.contentsScale;
+            il.contents = (__bridge id)surf;
+            if (!il.superlayer) [g_view.layer insertSublayer:il above:ml];
+            [ml removeFromSuperlayer];
+            g_view.metalLayer = nil;
+            g_view.idleLayer = il;
+            g_view.parked = YES;
+            [CATransaction commit];
+            [CATransaction flush];
+            CFRelease(surf);
+        });
+        return 1;
+    }
+    return 0;
+}
+
 static int32_t ios_open(uint32_t win, const char *title, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, void *gpu_device) {
     (void)title; (void)w; (void)h;
     __block int32_t rc = ZH_UNAVAILABLE;
     void (^work)(void) = ^{
         if (g_view.opened) return;
-        CAMetalLayer *l = (CAMetalLayer *)g_view.layer;
-        l.device = gpu_device ? (__bridge id<MTLDevice>)gpu_device : MTLCreateSystemDefaultDevice();
-        l.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        l.framebufferOnly = (flags & 1u) == 0;
-        l.maximumDrawableCount = 2;
-        l.opaque = YES;
+        g_view.gpuDevice = gpu_device ? (__bridge id<MTLDevice>)gpu_device : MTLCreateSystemDefaultDevice();
+        g_view.layerFormat = MTLPixelFormatBGRA8Unorm;
+        g_view.layerFramebufferOnly = (flags & 1u) == 0;
+        g_view.layerOpaque = YES;
+        g_view.inBackground = (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground);
+        if (!g_view.metalLayer) {
+            g_view.metalLayer = [CAMetalLayer layer];
+            [g_view.layer insertSublayer:g_view.metalLayer atIndex:0];
+        }
+        [g_view configureMetalLayer:g_view.metalLayer];
         show_ground(bg_rgb);
         g_view.opened = YES;
-        if (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) zh_put_surface(win, (__bridge void *)l, ZH_SURFACE_METAL);
+        if (!g_view.inBackground) zh_put_surface(win, (__bridge void *)g_view.metalLayer, ZH_SURFACE_METAL);
         rc = ZH_OK;
     };
     if (NSThread.isMainThread) work();
@@ -340,7 +497,22 @@ static int32_t ios_open(uint32_t win, const char *title, uint32_t w, uint32_t h,
 // The app may open its window again: a benchmark does it for each of its scenarios.
 static void ios_close(uint32_t win) {
     (void)win;
-    void (^work)(void) = ^{ g_view.opened = NO; [g_view tick:NO]; };
+    void (^work)(void) = ^{
+        atomic_fetch_add(&g_park_gen, 1);
+        atomic_store(&g_unpark_pending, 0);
+        g_view.opened = NO;
+        g_view.parked = NO;
+        [g_view tick:NO];
+        if (g_view.idleLayer) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            CALayer *old = g_view.idleLayer;
+            g_view.idleLayer = nil;
+            old.contents = nil;
+            [old removeFromSuperlayer];
+            [CATransaction commit];
+        }
+    };
     if (NSThread.isMainThread) work();
     else dispatch_sync(dispatch_get_main_queue(), work);
 }
@@ -371,6 +543,7 @@ static void ios_ax(uint32_t win, const uint8_t *packed, size_t len, const uint32
 
 static zh_system g_ios = {
     .open = ios_open, .close = ios_close, .frames = ios_frames, .editor = ios_editor, .back = ios_back, .ground = ios_ground, .ax = ios_ax, .ask = zh_apple_ask, .info = zh_apple_info,
+    .park = ios_park,
 };
 
 // ---- The app ----
@@ -382,11 +555,14 @@ static void app_ended(int32_t code) {
 }
 
 static void take_links(NSSet<UIOpenURLContext *> *urls) {
+    BOOL any = NO;
     for (UIOpenURLContext *c in urls) {
         if (zh_ios_live_tap(c.URL)) continue;
         NSData *d = [NSJSONSerialization dataWithJSONObject:@{ @"Link" : @{ @"url" : c.URL.absoluteString } } options:0 error:NULL];
         zh_push_system(d.bytes, d.length);
+        any = YES;
     }
+    if (any && g_view && g_view.opened && !g_view.inBackground && !g_view.metalLayer) [g_view ensureMetalLayer];
 }
 
 // The app starts with its window. A button of a notice and a message from a server start it without one; the window comes later or never.
@@ -428,15 +604,20 @@ static void start_app(void) {
 - (void)sceneWillResignActive:(UIScene *)scene { (void)scene; life(ZH_LIFE_INACTIVE); }
 - (void)sceneDidEnterBackground:(UIScene *)scene {
     (void)scene;
+    g_view.inBackground = YES;
     life(ZH_LIFE_BACKGROUND);
     // Work for the GPU from here on would end the process. The app has also heard of the background when this comes back.
     if (g_view.opened) zh_take_surface(ZH_FIRST, 2000);
 }
 - (void)sceneWillEnterForeground:(UIScene *)scene {
     (void)scene;
+    g_view.inBackground = NO;
     life(ZH_LIFE_FOREGROUND);
     zh_ios_put_screen();
-    if (g_view.opened) zh_put_surface(ZH_FIRST, (__bridge void *)g_view.layer, ZH_SURFACE_METAL);
+    if (g_view.opened) {
+        if (g_view.metalLayer) zh_put_surface(ZH_FIRST, (__bridge void *)g_view.metalLayer, ZH_SURFACE_METAL);
+        else [g_view ensureMetalLayer];
+    }
 }
 @end
 
