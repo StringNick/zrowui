@@ -211,6 +211,8 @@ void zr_vk_cmd_buffer_barrier(uint64_t dev, uint64_t cb, uint32_t src_stage, uin
 void zr_vk_cmd_copy_buf_to_image(uint64_t dev, uint64_t cb, uint64_t buf, uint64_t image,
                                  int32_t x, int32_t y, uint32_t w, uint32_t h);
 void zr_vk_cmd_image_to_image(uint64_t dev, uint64_t cb, uint64_t src, uint64_t dst, uint32_t w, uint32_t h, int32_t convert);
+void zr_vk_cmd_clear_bottom_corners(uint64_t dev, uint64_t cb, uint64_t zero_buf, uint32_t zero_bytes,
+                                    uint64_t dst, uint32_t w, uint32_t h, float radius_px);
 void zr_vk_cmd_copy_image_to_buf(uint64_t dev, uint64_t cb, uint64_t image, uint64_t buf,
                                  uint32_t w, uint32_t h);
 void zr_vk_cmd_begin_render_pass(uint64_t dev, uint64_t cb, uint64_t rp, uint64_t fb,

@@ -569,6 +569,7 @@ uint64_t zh_surface(uint32_t win, uint32_t *kind, uint32_t *generation) {
 }
 
 uint64_t zh_surface_display(void) { const zh_system *s = current_system(); return s && s->display ? (uint64_t)(uintptr_t)s->display() : 0u; }
+float zh_surface_corner_radius(uint32_t win) { const zh_system *s = system_of(win); return s && s->corner_radius ? s->corner_radius(win) : 0.0f; }
 
 void zh_surface_done(uint32_t win, uint32_t generation) {
     zh_window *w = window_at(win);
@@ -587,6 +588,8 @@ void zh_presented(uint32_t win, uint32_t w_px, uint32_t h_px) {
     w->shown_h = h_px;
     zh_cond_broadcast(&g_settled);
     zh_lock_release();
+    const zh_system *s = system_of(win);
+    if (s && s->presented) s->presented(win);
 }
 
 void zh_screen(uint32_t win, float *f, size_t fn, uint32_t *u, size_t un) {
