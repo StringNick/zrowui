@@ -159,14 +159,27 @@ enum Act<Msg> {
     None
     Send(Msg)
     Input(zrowui_engine.HostInput)
+    ImePreedit { text: str, from: u32, to: u32 }
+    ImeCommit
+    Touch { kind: zrowui_ui.TouchKind, id: u32, x: f32, y: f32 }
+    Dpr { scale: f32 }
     Key(str)
     Type(str)
     Focus(str)
-    Size { width: u32, height: u32 }
+    Size { width: u32, height: u32, w_pt: f32, h_pt: f32 }
     /// The source with this number speaks, for the time `n`.
     Tell { source: u64, n: u64 }
     /// As many ticks as it takes.
     Rest
+}
+
+/// Rescales `sess.config` to `next_scale` while preserving logical window size in points.
+priv fn apply_dpr<Msg>(mut sess: zrowui_ui.AppSession<Msg>, mut cur_scale: f32, logical_w: f32, logical_h: f32, next_scale: f32) {
+    let next = if next_scale > 0.0f32 { next_scale } else { 1.0f32 }
+    sess.config.scale = next
+    sess.config.width = std.num.max((logical_w * next + 0.5f32).to_u32(), 1u32)
+    sess.config.height = std.num.max((logical_h * next + 0.5f32).to_u32(), 1u32)
+    cur_scale = next
 }
 
 /// The longest wait for something to come to rest.
@@ -192,6 +205,11 @@ priv linear struct Player<State, Msg> {
     tick_ns: u64
     /// The app moved something by its own clock in the last tick.
     changed: bool
+    /// Touch momentum, hold timer, or pull-to-close still awaits a turn.
+    touch_awake: bool
+    /// Authoritative logical window size in points so repeated DPR/resize steps never compound rounding.
+    logical_w: f32
+    logical_h: f32
     /// Thousands of instructions of handing a picture that is there to the GPU and reading it back.
     readback: u64
     start_bytes: u64
@@ -318,7 +336,7 @@ priv fn Player.bars_run<State: std.Storable, Msg>(p: Player<State, Msg>) -> bool
 priv fn Player.ticks_of<State: std.Storable, Msg>(p: Player<State, Msg>, ms: u64) -> u64 { std.num.max((ms * 1_000_000u64 + p.tick_ns / 2u64) / p.tick_ns, 1u64) }
 
 priv fn Player.moves<State: std.Storable, Msg>(p: Player<State, Msg>) -> bool {
-    p.changed || p.t.sess.engine.renderer.wants_another_frame() || p.t.sess.reconciler.has_pending(p.t.sess.engine)
+    p.changed || p.touch_awake || p.t.sess.engine.renderer.wants_another_frame() || p.t.sess.reconciler.has_pending(p.t.sess.engine)
 }
 
 /// The middle of the visible part of a node.
@@ -439,6 +457,24 @@ priv fn Player.acts_of<State: std.Storable, Msg: std.Clone>(mut p: Player<State,
             }
             out.push(.Input(at_point(.PointerUp, b[0], b[1], 1u32)))
         }
+        .ImePreedit { text, from, to } => out.push(.ImePreedit { text: text.clone(), from: from, to: to }),
+        .ImeCommit => out.push(.ImeCommit),
+        .TouchTap(id) => {
+            let q = p.point(at, id)?
+            out.push(.Touch { kind: .Down, id: 1u32, x: q[0], y: q[1] })
+            out.push(.Touch { kind: .Up, id: 1u32, x: q[0], y: q[1] })
+        }
+        .TouchScroll { over, dx, dy, ms } => {
+            let q = p.point(at, over)?
+            out.push(.Touch { kind: .Down, id: 1u32, x: q[0], y: q[1] })
+            let n = p.ticks_of(ms.to_u64())
+            for i in 1u64..n + 1u64 {
+                let k = i.to_f32() / n.to_f32()
+                out.push(.Touch { kind: .Move, id: 1u32, x: q[0] - dx * k, y: q[1] - dy * k })
+            }
+            out.push(.Touch { kind: .Up, id: 1u32, x: q[0] - dx, y: q[1] - dy })
+        }
+        .Dpr { scale } => out.push(.Dpr { scale: scale }),
         .Key(chord) => out.push(.Key(chord.clone())),
         .Type(text) => {
             let i = 0u64
@@ -451,12 +487,15 @@ priv fn Player.acts_of<State: std.Storable, Msg: std.Clone>(mut p: Player<State,
         }
         .Focus(id) => out.push(.Focus(id.clone())),
         .Resize { width, height, ms } => {
-            let (w0, h0) = (p.t.sess.config.width.to_f32(), p.t.sess.config.height.to_f32())
-            let (w1, h1) = (width.to_f32() * p.options.scale, height.to_f32() * p.options.scale)
+            let sc = if p.t.sess.config.scale > 0.0f32 { p.t.sess.config.scale } else { p.options.scale }
+            let (w0_pt, h0_pt) = (p.logical_w, p.logical_h)
+            let (w1_pt, h1_pt) = (width.to_f32(), height.to_f32())
             let n = p.ticks_of(ms.to_u64())
             for i in 1u64..n + 1u64 {
                 let k = i.to_f32() / n.to_f32()
-                out.push(.Size { width: (w0 + (w1 - w0) * k).to_u32(), height: (h0 + (h1 - h0) * k).to_u32() })
+                let wp = w0_pt + (w1_pt - w0_pt) * k
+                let hp = h0_pt + (h1_pt - h0_pt) * k
+                out.push(.Size { width: std.num.max((wp * sc + 0.5f32).to_u32(), 1u32), height: std.num.max((hp * sc + 0.5f32).to_u32(), 1u32), w_pt: wp, h_pt: hp })
             }
         }
         .Beside { index, n } => out.push(.Tell { source: index, n: n }),
@@ -508,7 +547,7 @@ pub fn play<State: std.Storable, Msg: std.Clone + std.Storable>(
     zrowui_ffi_shims.EventRingC, zrowui_ffi_shims.ThreadShimC, zrowui_text_engine.HbC, zrowui_gpu_metal.MetalC, zrowui_gpu_metal.MetalShadersC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_d3d12.D3D12ShadersC,
     zrowui_gpu_vulkan.VkDlBridgeC, zrowui_gpu_vulkan.VkSpvC, std.sys.Fs, ProcessCountersC,
 } fails { PlayError } {
-    let cfg = zrowui_ui.AppConfig.default_with(s.name, (s.width.to_f32() * o.scale).to_u32(), (s.height.to_f32() * o.scale).to_u32())
+    let cfg = zrowui_ui.AppConfig.default_with(s.name, std.num.max((s.width.to_f32() * o.scale + 0.5f32).to_u32(), 1u32), std.num.max((s.height.to_f32() * o.scale + 0.5f32).to_u32(), 1u32))
     cfg.scale = o.scale
     cfg.clear_color = s.ground
     cfg.font_dir = o.font_dir.clone()
@@ -525,8 +564,11 @@ pub fn play<State: std.Storable, Msg: std.Clone + std.Storable>(
     let hover_tracker = HoverStyleTracker.new()
     let rebuilt_state: Map<u32, u16> = Map.new()
     let last_kept_slots: Set<u32> = Set.new()
+    let touch = zrowui_ui.Touch.new()
+    let cur_scale = if o.scale > 0.0f32 { o.scale } else { 1.0f32 }
     let p: Player<State, Msg> = Player {
-        t: zrowui_ui.UiDriver.new<Msg>(move sess), state: [make(count)], clock_ns: 1_000_000_000u64, tick_ns: tick_ns, changed: false, readback: 0u64, start_bytes: 0u64,
+        t: zrowui_ui.UiDriver.new<Msg>(move sess), state: [make(count)], clock_ns: 1_000_000_000u64, tick_ns: tick_ns, changed: false,
+        touch_awake: false, logical_w: s.width.to_f32(), logical_h: s.height.to_f32(), readback: 0u64, start_bytes: 0u64,
         beside: [(Beside { name: b.name.clone(), every_ms: b.every_ms, tell: b.tell }, 0u64) for b in s.beside], since: 0u64, stage: .Open, step: 0u64, source: 0u64, acts: [], act: 0u64,
         rest_most: (if scenario.endless { ENDLESS_MS } else { REST_MOST_MS }) * 1_000_000u64 / tick_ns, resting: .None, options: o.clone(),
         out: Played {
@@ -558,6 +600,13 @@ pub fn play<State: std.Storable, Msg: std.Clone + std.Storable>(
                 .None | .Rest => {},
                 .Send(msg) => { let _ = take(mut p.t.sess, mut p.state[0], .Message(move msg)); dirty = true },
                 .Input(ev) => events.push(move ev),
+                .ImePreedit { text, from, to } => { let _ = p.t.sess.set_preedit(text, from, to) },
+                .ImeCommit => { p.t.sess.commit_preedit() },
+                .Touch { kind, id, x, y } => {
+                    p.t.now_ns += 1_000u64
+                    p.t.sess.take_touch(mut touch, kind, id, x, y, p.t.now_ns)
+                },
+                .Dpr { scale } => { apply_dpr<Msg>(mut p.t.sess, mut cur_scale, p.logical_w, p.logical_h, scale); dirty = true },
                 .Key(chord) => { for ev in zrowui_ui.chord_inputs(chord, 0u64) { events.push(ev.clone()) } },
                 .Type(text) => { for ev in zrowui_ui.text_inputs(text, 0u64) { events.push(ev.clone()) } },
                 .Tell { source, n } => if source < p.beside.len() { p.source = source; let tell = p.beside[source].0.tell; tell(mut p.state[0], n); dirty = true },
@@ -569,7 +618,7 @@ pub fn play<State: std.Storable, Msg: std.Clone + std.Storable>(
                     }
                     let _ = p.t.sess.run(.Focus { id: id.clone() })
                 },
-                .Size { width, height } => { p.t.sess.config.width = width; p.t.sess.config.height = height; dirty = true },
+                .Size { width, height, w_pt, h_pt } => { p.t.sess.config.width = width; p.t.sess.config.height = height; p.logical_w = w_pt; p.logical_h = h_pt; dirty = true },
             }
             for i in 0u64..events.len() {
                 p.t.now_ns += 1_000u64
@@ -578,6 +627,8 @@ pub fn play<State: std.Storable, Msg: std.Clone + std.Storable>(
                 if events[i].kind is .Wheel { p.t.sess.engine.renderer.needs_frame = true }
                 if take(mut p.t.sess, mut p.state[0], .Input(move ev)) { dirty = true }
             }
+            if touch.next_wake_ns().is_some() { p.t.sess.touch_turn(mut touch, p.t.now_ns) }
+            p.touch_awake = touch.next_wake_ns().is_some()
             if speaks {
                 p.since += p.tick_ns
                 for i in 0u64..p.beside.len() {
@@ -741,7 +792,7 @@ pub fn play<State: std.Storable, Msg: std.Clone + std.Storable>(
         peak_bytes: ProcessCountersC.footprint_peak(),
     }
     let Player {
-        t, state: _s, clock_ns: _c, tick_ns: _t, changed: _h, readback: _r, start_bytes: _u, beside: _b, since: _e, stage: _g, step: _p, source: _q, acts: _a, act: _i, rest_most: _m, resting: _l,
+        t, state: _s, clock_ns: _c, tick_ns: _t, changed: _h, touch_awake: _ta, logical_w: _lw, logical_h: _lh, readback: _r, start_bytes: _u, beside: _b, since: _e, stage: _g, step: _p, source: _q, acts: _a, act: _i, rest_most: _m, resting: _l,
         options: _o, out,
     } = move p
     t.close()

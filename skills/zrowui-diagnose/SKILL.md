@@ -81,7 +81,7 @@ Hit geometry is compared after the same lazy publication as a real hit. A clean 
 
 ## Fuzz an interface
 
-The fuzzer inspects live DOM targets on each step and drives clicks, hovers, scrolls, key chords, adversarial text, `beside` events, resizes, and multi-step reversible round-trips (`Hover -> PointerLeave`, `Hover -> Click -> Click -> PointerLeave`, `PressDown -> PressUpAt -> PointerLeave`, `PressDown -> PointerCancel`, `Focus -> blur`, `Scroll -> Scroll back`, `Resize -> restore`).
+The fuzzer inspects live DOM targets on each step and drives clicks, hovers, scrolls, drags (preferring matching `draggable`/`drop_target` pairs), touch taps and flings, IME preedit/commit/cancel, key chords, adversarial text, `beside` events, resizes, DPR changes (disable with `.no_dpr()`), and multi-step reversible round-trips (`Hover -> PointerLeave`, `Hover -> Click -> Click -> PointerLeave`, `PressDown -> PressUpAt -> PointerLeave`, `PressDown -> PointerCancel`, `Focus -> blur`, `Focus -> ImePreedit -> ImeCommit/cancel`, `Scroll -> Scroll back`, `Drag -> reverse/PointerLeave`, `TouchTap/TouchScroll -> Rest`, `Resize -> restore`, `Dpr -> restore`).
 
 ```sh
 target/bench --fuzz --fuzz-steps 60 --fuzz-seed 1      # flags: --fuzz-full, --fuzz-no-audit, --fuzz-no-kept, --fuzz-no-identity, --fuzz-no-invariants, --fuzz-leak

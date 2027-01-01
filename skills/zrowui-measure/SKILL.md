@@ -67,7 +67,7 @@ For stateful UI fuzzing on the same subject, call `fuzz`, `fuzz_with`, or `fuzz_
 - Two sizes, a small and a very large one: only then `grows` can be told.
 - Window size and clear background: `.window(w, h)` and `.ground(color)` (default white).
 - `subject.meanwhile("an agent reports", 40u32, fn)`: happens every 40 ms beside the steps, for streams. `fn(mut State, n)`, `n` counts.
-- Steps go through the same input as a window: `Click`, `ClickAt`, `DoubleClick`, `Hover`, `HoverAt`, `HoverNeutral`, `PointerLeave`, `PointerCancel`, `PressDown`, `PressUpAt`, `Scroll`, `Drag`, `Key("Meta+K")`, `Type`, `Focus`, `Resize`, `Send(msg)`, `Beside`, `Wait(ms)`, `Rest`. Names are test ids. `HoverNeutral` moves to unoccupied window space (or leaves), `PointerLeave` sends `PointerExit`, and `Beside` runs a `Subject.beside` callback.
+- Steps go through the same input as a window: `Click`, `ClickAt`, `DoubleClick`, `Hover`, `HoverAt`, `HoverNeutral`, `PointerLeave`, `PointerCancel`, `PressDown`, `PressUpAt`, `Scroll`, `Drag`, `ImePreedit`, `ImeCommit`, `TouchTap`, `TouchScroll`, `Dpr`, `Key("Meta+K")`, `Type`, `Focus`, `Resize`, `Send(msg)`, `Beside`, `Wait(ms)`, `Rest`. Names are test ids. `HoverNeutral` moves to unoccupied window space (or leaves), `PointerLeave` sends `PointerExit`, and `Beside` runs a `Subject.beside` callback. `Dpr` is not supported under `--window` and fails explicitly there.
 - Opt-in visual return contracts: `Scenario.expect_returns(["row-1"])`. Targeted suppression: `Scenario.suppress_diag(code, element_prefix)`.
 - A caret or a spinner on screen: `.endless_motion()`. Meant to jump: `.may_jump(["toast-"])`.
 - Data comes from the count alone: no clock, no random number, no file. `uneven` tells when it does not.
