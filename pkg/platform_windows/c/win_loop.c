@@ -390,8 +390,8 @@ static int format_single_class(const uint8_t *name, size_t len, wchar_t out_cls[
     }
     san[k] = L'\0';
     if (k == 0) return 0;
-    if (out_cls) snwprintf(out_cls, 128, L"ZrowuiMsgWindow_%ls", san);
-    if (out_mutex) snwprintf(out_mutex, 192, L"Local\\ZrowuiSingle_%ls", san);
+    if (out_cls) swprintf(out_cls, 128, L"ZrowuiMsgWindow_%ls", san);
+    if (out_mutex) swprintf(out_mutex, 192, L"Local\\ZrowuiSingle_%ls", san);
     return 1;
 }
 
