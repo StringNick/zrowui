@@ -53,8 +53,9 @@ try {
         # Run the 12 non-terminal packages without -k filters (avoids Windows 32 KiB CreateProcess limit).
         $mainPkgs = @(
             "pkg/abi", "pkg/ffi_shims", "pkg/gpu_core", "pkg/gpu_d3d12", "pkg/gpu_vulkan",
-            "pkg/window", "pkg/services", "pkg/text_engine", "pkg/mobile",
-            "pkg/platform_windows", "pkg/zrowui_ui", "pkg/root_abi"
+            "pkg/window", "pkg/services", "pkg/text_engine", "pkg/render", "pkg/mobile",
+            "pkg/platform_windows", "pkg/zrowui_ui", "pkg/root_abi", "app/zrowui_cli",
+            "app/guide_examples"
         )
         & blood test $mainPkgs
         if ($LASTEXITCODE -ne 0) { throw "blood test failed (core packages)" }
