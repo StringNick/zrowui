@@ -69,6 +69,22 @@ zroship assets --config zroship.json --platform macos --out "$OUT/assets-macos" 
 | `ios` | `AppIcon.appiconset/` (`1024x1024` universal, optional dark/tinted), `LaunchScreen.storyboard`, `SplashBackground.colorset/Contents.json`, optional `SplashLogo.imageset/` | Driven by `icons.source`, `icons.ios_dark`, `icons.ios_tinted` |
 | `android` | `res/mipmap-*/ic_launcher.png`, adaptive foreground/monochrome, `res/mipmap-anydpi-v26/ic_launcher.xml`, night variants, `res/values/styles_splash.xml`, `res/values-night/styles_splash.xml`, optional `res/drawable/splash_icon.png` | Launcher `48`..`192` px, foreground `108`..`432` px |
 
+### The icon on Linux
+
+On Linux the taskbar finds the icon of a running app by name. The app says its id, and the desktop looks for an installed file with that name: `org.example.Notes.desktop`.
+
+Give the app its id with `.with_app_id("org.example.Notes")` on `AppConfig`, and name the file the same. If the two differ, you see a generic icon.
+
+If you set no id, zrowui uses the file name of the program. That is enough when your package installs `notes` and `notes.desktop`. It is not enough for `blood run`, which gives the program a new name each time. To see your icon while you work, set an id and put this file into `~/.local/share/applications`:
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Notes
+Exec=/path/to/notes
+Icon=/path/to/icon.png
+```
+
 For macOS disk images, set `dmg.background` in `zroship.json` (defaults `600x380` window, `120` icon size, `app_pos: [165, 190]`, `apps_pos: [435, 190]`). Provide a PNG at `window_width * 2` by `window_height * 2` and 144 DPI (`pHYs` = `5669` px/m). Keep the area behind icon labels light because Finder renders DMG icon names in black in Dark Mode too, and keep edges white to avoid seams.
 
 Verify dimensions, DPI, and dry-run packing before shipping:

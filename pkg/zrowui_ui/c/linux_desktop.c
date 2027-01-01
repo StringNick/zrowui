@@ -813,6 +813,7 @@ int32_t zlx_desktop_info(uint32_t what, char *out, size_t cap) {
             for (char *p = s; *p; p++) if (*p == '_') *p = '-';
             break;
         }
+        case ZH_INFO_APP_ID: zlx_app_id(s, sizeof s); break;
         case ZH_INFO_LAUNCH: arguments(s, sizeof s); break;
         default: break;
     }

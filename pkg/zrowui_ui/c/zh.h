@@ -104,6 +104,10 @@ enum { ZH_OPEN_CAPTURE = 1u, ZH_OPEN_ASKS = 2u, ZH_OPEN_PANEL = 4u, ZH_OPEN_TITL
 // ---- What Blood calls, all on the thread of the app ----
 
 // The number of the new window, or an error below 0. A system without `Ability.ManyWindows` has one at a time.
+// The id of the app, for a system that reads it from the window and not from a bundle: Linux. Before the first `zh_open`. One that is NULL, empty, longer
+// than 255 bytes, or has '/' or an ASCII control byte (including 0) counts as none. `zh_app_id` is "" then.
+void zh_set_app_id(const uint8_t *id, size_t id_len);
+const char *zh_app_id(void);
 int32_t zh_open(const uint8_t *title, size_t title_len, uint32_t w, uint32_t h, uint32_t bg_rgb, uint32_t flags, uint64_t gpu_device);
 void zh_show(uint32_t win);
 // Before all other windows, with the keys. Nothing for one that was not shown yet.
