@@ -198,6 +198,8 @@ void zlx_desktop_start(void);
 bool zlx_desktop_wait(uint32_t ms);                   // for the first answer
 zlx_look zlx_desktop_look(void);
 int32_t zlx_desktop_ask(uint64_t id, const char *json, size_t len);
+// What the app calls itself (`zh_set_app_id`), or the file name of the program.
+void zlx_app_id(char *out, size_t cap);
 int32_t zlx_desktop_info(uint32_t what, char *out, size_t cap);
 
 #endif
