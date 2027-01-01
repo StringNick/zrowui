@@ -40,7 +40,6 @@ ASSET_DESCRIPTIONS = {
     "libzrowui-linux-x86_64.tar.gz": "C ABI library (`libzrowui.so` + `zrowui.h`) — Linux x86_64",
     "libzrowui-linux-arm64.tar.gz": "C ABI library (`libzrowui.so` + `zrowui.h`) — Linux arm64",
     "libzrowui-windows-x86_64.zip": "C ABI library (`zrowui.dll` + `zrowui.h`) — Windows x86_64",
-    "zrowui-harfbuzz-windows-x64.zip": "Prebuilt HarfBuzz static lib (`zrowui_harfbuzz.lib`) — Windows x64",
     "zrowui_demo.wasm": "Web demo module (WASM32 + WebGL2)",
 }
 

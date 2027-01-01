@@ -6,12 +6,10 @@
     Produces in OutDir:
       - zrowui-windows-x86_64.zip + .sha256
       - libzrowui-windows-x86_64.zip + .sha256
-      - zrowui-harfbuzz-windows-x64.zip + .sha256
 #>
 param(
     [Parameter(Mandatory = $true)]
-    [string]$OutDir,
-    [switch]$SkipHarfbuzz
+    [string]$OutDir
 )
 
 $ErrorActionPreference = "Stop"
@@ -82,30 +80,6 @@ assert c == 18, f"unexpected domain_count: {c}"
         if (Test-Path $libZip) { Remove-Item $libZip -Force }
         Compress-Archive -Path (Join-Path $libDir "*") -DestinationPath $libZip -Force
         Write-Sha256File $libZip
-
-        # 3. Prebuilt HarfBuzz static lib for Windows x64
-        if (-not $SkipHarfbuzz) {
-            $hbDir = Join-Path $Stage "harfbuzz"
-            New-Item -ItemType Directory -Force -Path $hbDir | Out-Null
-            $hbLib = Join-Path $hbDir "zrowui_harfbuzz.lib"
-            $bash = (Get-Command bash.exe -ErrorAction SilentlyContinue)
-            if (-not $bash) {
-                $gitBash = "C:\Program Files\Git\bin\bash.exe"
-                if (-not (Test-Path $gitBash)) { throw "bash.exe not found for tools/build_harfbuzz.sh" }
-                $bash = Get-Command $gitBash
-            }
-            Write-Host "--- Building zrowui_harfbuzz.lib (windows-x64) ---"
-            $hbLibPosix = ($hbLib -replace '\\', '/')
-            & $bash.Source tools/build_harfbuzz.sh --target windows-x64 --out $hbLibPosix
-            if ($LASTEXITCODE -ne 0) { throw "build_harfbuzz.sh failed with exit code $LASTEXITCODE" }
-            if (-not (Test-Path $hbLib)) { throw "Expected HarfBuzz lib missing: $hbLib" }
-            Copy-Item "THIRD-PARTY-NOTICES.md" $hbDir
-            Copy-Item "pkg\text_engine\c\harfbuzz\COPYING" (Join-Path $hbDir "HARFBUZZ-COPYING")
-            $hbZip = Join-Path $OutAbs "zrowui-harfbuzz-windows-x64.zip"
-            if (Test-Path $hbZip) { Remove-Item $hbZip -Force }
-            Compress-Archive -Path (Join-Path $hbDir "*") -DestinationPath $hbZip -Force
-            Write-Sha256File $hbZip
-        }
 
         Write-Host "PASS: Windows release artifacts written to $OutAbs"
     } finally {
