@@ -60,11 +60,15 @@ cd /tmp/try && export BLOOD_PKG_ALLOW_LOCAL=1 && blood pkg lock && blood test
 
 ### 4. Publish
 
-Publishing needs the word of the person you work for. Use an Apple silicon Mac with Docker that runs both Linux architectures. `publish` builds and checks `macos-arm64`, `linux-x86_64` and `linux-arm64` before tagging, then uploads the archives and their SHA-256 files. Write the notes for people into a file. Then, on `main`:
+Publishing needs the word of the person you work for. Local `tools/release.sh publish` is retired so it cannot race CI or move `latest` before assets exist. After the release PR merges to `main`, push the immutable version tag:
 
 ```sh
-tools/release.sh publish notes.md       # pushes main and the tag, moves `latest`, makes the GitHub release with the tool in it
+git checkout main && git pull --ff-only
+git tag -a vX.Y.Z -m "zrowui vX.Y.Z"
+git push origin vX.Y.Z
 ```
+
+`.github/workflows/release.yml` validates the tag against `workspace.blood`, all `package.blood` files, `app/zrowui_cli/new_cmd.blood`, generator checks, and `upgrades/vX.Y.Z.txt`; builds `zrowui` CLI and `libzrowui` (`macos-arm64`, `linux-x86_64`, `linux-arm64`, `windows-x86_64`), `zrowui-harfbuzz-windows-x64.zip`, and `zrowui_demo.wasm` with SHA-256 files; optionally signs and notarizes macOS artifacts when Apple Developer ID secrets are set in the `release` GitHub Environment; renders release notes from `upgrades/vX.Y.Z.txt` plus categorized commits (`.github/release.yml`); publishes from a draft only after all 20 assets verify; and CAS-moves the `latest` git tag only for a newer stable release.
 
 ### 5. The site
 
@@ -129,5 +133,5 @@ Verify:
 | Symlinks inside `pkg/` | Blood refuses to load any package containing a symlink (even relative). Never put `CLAUDE.md` symlinks inside `pkg/*`; place them in `pkg/` or repo root. |
 | Hand-editing generated files | Never hand-edit `pkg/ai_harness/skills_docs.blood` or `zrowui-web/public/docs/docs.json`. Always regenerate via `tools/gen_skills_docs.py` and `tools/gen_web_docs.py`. |
 | Stale `repoCommit` after tagging | Run `gen_web_docs.py` again **after** committing release files so `docs.json` pins the final commit SHA, then verify with `--check`. |
-| A tag that has to be corrected | The tag of a version never moves: `package.lock` of every app pins its bytes. Raise the version instead. Only `latest` moves, and `tools/release.sh publish` does it. |
+| A tag that has to be corrected | The tag of a version never moves: `package.lock` of every app pins its bytes. Raise the version instead. Only `latest` moves, and `.github/workflows/release.yml` CAS-moves it for newer stable releases. |
 | Confusing library vs app releases | `zrowui-lib-release` cuts Git tags (`vX.Y.Z`), the ready tool and `UPGRADE.txt`. `zrowui-release` hands off desktop app packaging and updates to external tools such as standalone Zroship. |

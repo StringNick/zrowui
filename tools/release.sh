@@ -3,7 +3,8 @@
 #
 #   tools/release.sh check            check and package the native tool
 #   tools/release.sh check-all        also build both Linux tools in Docker on an Apple silicon Mac
-#   tools/release.sh publish NOTES    the same, then the tag and the release on GitHub, with the text of the file NOTES
+#
+# Publishing runs in GitHub Actions (.github/workflows/release.yml) when you push a `vX.Y.Z` tag.
 #
 # The version is the one in app/zrowui_cli/new_cmd.blood. The result is in target/release-vX.Y.Z.
 set -eu
@@ -13,11 +14,10 @@ stop() { echo "release: $1" >&2; exit 1; }
 command -v blood >/dev/null || stop "blood is not in PATH"
 
 what=${1:-check}
-notes=${2:-}
 case $what in
   check|check-all) ;;
-  publish) [ -s "$notes" ] || stop "say which file has the notes of the version" ;;
-  *) stop "check, check-all or publish" ;;
+  publish) stop "local publishing is retired; push a vX.Y.Z tag on main to trigger .github/workflows/release.yml" ;;
+  *) stop "check or check-all (publishing runs via GitHub Actions on vX.Y.Z tags)" ;;
 esac
 
 version=$(sed -n 's/^const VERSION: str = "\(.*\)"$/\1/p' app/zrowui_cli/new_cmd.blood)
@@ -49,37 +49,18 @@ if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
   trap - EXIT
 fi
 
-if [ "$what" = publish ]; then
-  [ "$(git branch --show-current)" = main ] || stop "publish from main"
-  ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null || stop "$tag is there already. The tag of a version never moves: raise the version"
-  repo=$(git remote get-url origin | sed -E 's#^(git@github.com:|https://github.com/)##; s#\.git$##')
-  gh repo view "$repo" --json name >/dev/null || stop "gh cannot see $repo"
-fi
-
 out=target/release-$tag
 sh tools/archive_cli.sh "$out"
 if [ "$what" = check ]; then
   ls -l "$out"
   exit 0
 fi
-[ "$(uname -sm)" = "Darwin arm64" ] || stop "build the full release on a Mac with Apple silicon"
-set -- "$out/zrowui-macos-arm64.tar.gz" "$out/zrowui-macos-arm64.tar.gz.sha256"
+[ "$(uname -sm)" = "Darwin arm64" ] || stop "build the full local check on a Mac with Apple silicon"
 for arch in x86_64 arm64; do
   ZROWUI_LINUX_ARCH=$arch tools/linux/run.sh sh tools/archive_cli.sh "/out/$tag/$arch"
   archive=zrowui-linux-$arch.tar.gz
   cp "target/linux/$tag/$arch/$archive" "target/linux/$tag/$arch/$archive.sha256" "$out/"
   (cd "$out" && shasum -a 256 -c "$archive.sha256")
-  set -- "$@" "$out/$archive" "$out/$archive.sha256"
 done
 ls -l "$out"
-
-if [ "$what" = check-all ]; then
-  echo "$tag is ready. To publish it: tools/release.sh publish NOTES"
-  exit 0
-fi
-git tag -a "$tag" -m "zrowui $tag"
-git push origin main "$tag"
-# Apps name `latest`, and their package.lock keeps the commit until `blood pkg update`.
-git tag -f -a latest "$tag^{}" -m "the newest release, moves with every one"
-git push -f origin refs/tags/latest
-gh release create "$tag" "$@" --repo "$repo" --title "$tag" --notes-file "$notes" --verify-tag
+echo "$tag local check is ready. Push tag $tag on main to run .github/workflows/release.yml and publish."
