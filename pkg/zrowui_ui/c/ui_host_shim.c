@@ -9,6 +9,9 @@
 // Provided by pkg/platform_macos/c/loop.m, pkg/platform_windows/c/win_loop.c or linux_windows.c
 // (no-op returning -1 when no loop is running).
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && TARGET_OS_OSX
 extern int zl_wake(void);
 static inline int zui_platform_wake(void) { return zl_wake(); }
 #elif defined(_WIN32)
