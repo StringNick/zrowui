@@ -201,6 +201,7 @@ One paragraph in one text node: it wraps as if it had no runs, and a word in ano
 |---|---|
 | nested `<Text style>` | `TextRun.new(from, to)` with `.color(c)`, `.weight(600u32)`, `.bold()`, `.italic()`, `.mono()`, `.size(pt)`, `.letter_spacing(pt)`, `.raise(pt)` |
 | inline code, a mention | `.chip(background, radius, pad_x)`: the padding takes room in the line, so the words around keep their distance |
+| inline file icon | `.icon(key, bytes, size, gap)`: cached `VZEC` v1 vector icon (shares `vector_icon`'s cache; empty `bytes` reuses a mounted key, layer RGBA preserved, `0 < size <= 64`, `0 <= gap <= 64`, `rich_text` only). Wrapped with its first grapheme and skipped on copy |
 | `textDecorationLine` | `.underline()`, `.strike()`; `.underline_as(LineLook { color: .Some(c), thickness: 1.0f32 })` |
 | `<Text onPress>`, `<a href>` | `.link(id)` on the run, V `.on_link(msg)` on the text or on any container around it; the cursor is a hand there. A press that selects text is no click on a link. `sess.link_at(x, y)` for a context menu |
 
