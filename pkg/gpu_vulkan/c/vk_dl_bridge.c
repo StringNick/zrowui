@@ -2646,6 +2646,42 @@ void zr_vk_cmd_image_to_image(uint64_t dev, uint64_t cb, uint64_t src, uint64_t 
     }
 }
 
+// Clears pixels outside rounded lower corners of radius `radius_px` in `dst` (layout TRANSFER_DST_OPTIMAL, `w` x `h`, 4 bytes/px).
+// `zero_buf` must be a TRANSFER_SRC buffer of zero bytes; at most `zero_bytes / 4` rows/pixels per corner are cleared.
+void zr_vk_cmd_clear_bottom_corners(uint64_t dev, uint64_t cb, uint64_t zero_buf, uint32_t zero_bytes,
+                                    uint64_t dst, uint32_t w, uint32_t h, float radius_px) {
+    ZrVkDeviceObj *d = (ZrVkDeviceObj *)(uintptr_t)dev;
+    if (!d || !d->vkCmdCopyBufferToImage || !cb || !zero_buf || !dst || !w || !h || !(radius_px > 0.0f)) return;
+    uint32_t cap_px = zero_bytes / 4u;
+    enum { MAX_ROWS = 256 };
+    if (cap_px > MAX_ROWS) cap_px = MAX_ROWS;
+    if (cap_px == 0u) return;
+    float max_r = (float)(w < h ? w : h) * 0.5f;
+    float r = radius_px < max_r ? radius_px : max_r;
+    if (r > (float)cap_px) r = (float)cap_px;
+    float in = r - 0.5f;
+    if (!(in > 0.0f)) return;
+    float in2 = in * in;
+    ZrVkBufferImageCopy regs[2 * MAX_ROWS];
+    uint32_t count = 0u;
+    for (uint32_t row = 0u; row < MAX_ROWS && (float)row + 0.5f < r && row < h; row++) {
+        float up = r - (float)row - 0.5f, up2 = up * up;
+        uint32_t n = 0u;
+        while (n < cap_px && n < w / 2u) {
+            float across = r - (float)n - 0.5f;
+            if (across <= 0.0f || across * across + up2 <= in2) break;
+            n++;
+        }
+        if (n == 0u) continue;
+        int32_t y = (int32_t)(h - 1u - row);
+        regs[count++] = (ZrVkBufferImageCopy){ 0u, 0u, 0u, { 1u, 0u, 0u, 1u }, { 0, y, 0 }, { n, 1u, 1u } };
+        regs[count++] = (ZrVkBufferImageCopy){ 0u, 0u, 0u, { 1u, 0u, 0u, 1u }, { (int32_t)(w - n), y, 0 }, { n, 1u, 1u } };
+    }
+    if (count == 0u) return;
+    zr_vk_cmd_image_barrier(dev, cb, 0x1000u /* TRANSFER */, 0x1000u, 0x1000u /* TRANSFER_WRITE */, 0x1000u, 7, 7, dst);
+    d->vkCmdCopyBufferToImage((VkCommandBuffer)(uintptr_t)cb, zero_buf, dst, 7, count, regs);
+}
+
 void zr_vk_cmd_begin_render_pass(uint64_t dev, uint64_t cb, uint64_t rp, uint64_t fb,
                                  uint32_t w, uint32_t h, float cr, float cg, float cb_c, float ca) {
     ZrVkDeviceObj *d = (ZrVkDeviceObj *)(uintptr_t)dev;
