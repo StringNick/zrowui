@@ -173,7 +173,18 @@ void zh_ios_put_screen(void) {
 }
 
 - (void)tick:(BOOL)on {
-    if (!on) self.animTicks = 0;
+    if (!on) {
+        self.animTicks = 0;
+        if (self.opened) {
+            CAMetalLayer *l = (CAMetalLayer *)self.layer;
+            if (l.maximumDrawableCount > 2) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                l.maximumDrawableCount = 2;
+                [CATransaction commit];
+            }
+        }
+    }
     if (!self.link) {
         if (!on) return;
         ZhDisplayLinkProxy *proxy = [ZhDisplayLinkProxy new];
