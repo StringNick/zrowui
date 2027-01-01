@@ -80,7 +80,7 @@ The app I want:
 
 <br>
 
-You need Blood 0.0.28 in `PATH`. In the folder of your package:
+You need Blood 0.0.29 in `PATH`. In the folder of your package:
 
 ```sh
 blood pkg add github:StringNick/zrowui@latest --name zrowui_ui --path pkg/zrowui_ui --caps Clock,Env,Fs,Scheduler,Stdio --allow-ffi
@@ -100,7 +100,7 @@ The last line gives your agent the guides.
 <br>
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.28
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.29
 export PATH="$HOME/.blood/bin:$HOME/.zrowui/bin:$PATH"
 git clone --depth 1 https://github.com/StringNick/zrowui.git
 cd zrowui

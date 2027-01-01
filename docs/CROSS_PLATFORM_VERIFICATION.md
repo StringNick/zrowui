@@ -74,7 +74,7 @@ tools/verify_windows.sh
 ```
 
 ```powershell
-# Windows 10/11 x64 host (VS Developer PowerShell + Clang 16+ + lld-link + Blood 0.0.28):
+# Windows 10/11 x64 host (VS Developer PowerShell + Clang 16+ + lld-link + Blood 0.0.29):
 .\tools\build_windows_ci.ps1 -Arch x64
 .\tools\build_windows_ci.ps1 -Arch arm64 -SkipTests
 ```
