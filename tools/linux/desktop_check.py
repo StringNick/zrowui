@@ -32,6 +32,7 @@ def build():
     for name, res, args in [
         ("zui_macos_host_create", u64, []), ("zui_macos_host_ptr", u64, [u64]), ("zui_macos_host_set_text_active", None, [u64, i32]),
         ("zui_macos_host_poll", i32, [u64, p, C.c_size_t, p, C.c_size_t, p, p, C.c_size_t, p]),
+        ("zh_set_app_id", None, [C.c_char_p, C.c_size_t]), ("zlx_app_id", None, [p, C.c_size_t]), ("zlx_desktop_info", i32, [u32, p, C.c_size_t]),
         ("zlx_input_files", p, [C.c_char_p, C.c_size_t, p, p]),
         ("zui_lx_trash", i32, [C.c_char_p, C.c_size_t, p, C.c_size_t, p]), ("zui_lx_reveal", i32, [C.c_char_p, C.c_size_t]),
         ("zui_lx_open", i32, [C.c_char_p, C.c_size_t, C.c_char_p, C.c_size_t]),
@@ -76,6 +77,33 @@ check(files_of(b"# a remark\r\nfile://localhost/x\r\nfile://other/y\r\nhttps://z
 check(files_of(b"file:///bad%zz\nfile:///nul%00x\nfile:///cut%4") == [], "what cannot be read is left out")
 check(files_of(b"") == [], "nothing")
 check(files_of("file:///%D1%84".encode()) == ["/ф".encode()], "letters that are no ASCII")
+
+
+def app_id():
+    out = C.create_string_buffer(256)
+    lib.zlx_app_id(out, 256)
+    told = C.create_string_buffer(4096)
+    n = lib.zlx_desktop_info(4, told, 4096)
+    check(told.raw[:n] == out.value, "the app is told the id its windows have")
+    return out.value
+
+
+program = os.path.basename(os.readlink("/proc/self/exe")).encode()
+check(app_id() == program, "without an id it is the file name of the program")
+for given, n, want in [
+    (b"org.example.Notes", 17, b"org.example.Notes"),
+    (b"x" * 255, 255, b"x" * 255),
+    (b"x" * 256, 256, program),
+    (b"a\0b", 3, program),
+    (b"org/example", 11, program),
+    (b"a\nb", 3, program),
+    (b"a\x1fb", 3, program),
+    (b"a\x7fb", 3, program),
+    (None, 1, program),
+    (b"", 0, program),
+]:
+    lib.zh_set_app_id(given, n)
+    check(app_id() == want, f"the id {given!r}")
 
 
 def trash(path):
