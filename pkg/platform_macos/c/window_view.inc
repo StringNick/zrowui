@@ -106,6 +106,7 @@ static void copy_chars(char out[16], NSString *s) {
 }
 
 @implementation ZrView
+#if defined(__MAC_27_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_27_0
 // The view fills the window, so a corner concentric with its container is the window's own (zw_corner_radius).
 - (NSViewCornerConfiguration *)cornerConfiguration API_AVAILABLE(macos(27.0)) {
     return [NSViewCornerConfiguration configurationWithRadius:NSViewCornerRadius.containerConcentricRadius];
@@ -114,6 +115,7 @@ static void copy_chars(char out[16], NSString *s) {
     [super viewDidChangeEffectiveCornerRadii];
     notify_state(_win);
 }
+#endif
 - (BOOL)zrCanCompose {
     ZrWin *w = _win;
     if (!w || !w->ready || w->webview_count || w->window.inLiveResize) return NO;
