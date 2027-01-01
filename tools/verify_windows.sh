@@ -113,6 +113,8 @@ check_c_arch() {
         pkg/gpu_d3d12/c/d3d12_resources.c \
         pkg/gpu_d3d12/c/d3d12_surface.c \
         pkg/gpu_d3d12/c/d3d12_bridge.c
+    zig c++ -target "${zig_target}" -O2 -Wall -Wextra -DWIN32_LEAN_AND_MEAN -DUNICODE -D_UNICODE -Ipkg/gpu_d3d12/c -c pkg/gpu_d3d12/c/d3d12_reflect.cc -o "$obj_dir/d3d12_reflect.o" &
+    pids="$pids $!"
 
     compile_pkg win "-Ipkg/platform_windows/c" \
         pkg/platform_windows/c/win_loop.c \
