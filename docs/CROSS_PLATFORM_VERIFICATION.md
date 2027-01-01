@@ -74,7 +74,7 @@ tools/verify_windows.sh
 ```
 
 ```powershell
-# Windows 10/11 x64 host (VS Developer PowerShell + Clang 16+ + lld-link + Blood 0.0.28):
+# Windows 10/11 x64 host (VS Developer PowerShell + Clang 16+ + lld-link + Blood 0.0.29):
 .\tools\build_windows_ci.ps1 -Arch x64
 .\tools\build_windows_ci.ps1 -Arch arm64 -SkipTests
 ```
@@ -133,6 +133,9 @@ tools/linux/run.sh blood test pkg/platform_linux pkg/gpu_vulkan pkg/text_engine
 
 # A window by hand: under a compositor of wlroots `hand` moves the mouse, types and drags.
 blood build app/window_probe --dev -o /tmp/probe && /tmp/probe
+
+# What the file dialogs ask of the desktop portal, with a portal that is played on a bus of its own. No dialog opens.
+/usr/bin/python3 tools/linux/chooser_check.py
 ```
 
 ### A window on x86_64 with an NVIDIA card

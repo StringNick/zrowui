@@ -39,6 +39,8 @@ Ask at the moment when the reason is clear, not when the app starts.
 
 On macOS, Windows and Linux, `desk.ask` also opens native file and folder dialogs (`PickFile`, `PickFolder`, `SaveFile`) and highlights files in the file manager (`RevealFile`). `PickFile` and `PickFolder` work on iOS too.
 
+`types` says which files the dialog shows, as `.md` or `image/png`. Leave it empty for any file. Windows shows every file for now, and Linux desktop portals may not enforce filters either, so check the name you get before you read the file.
+
 ```blood app/guide_examples/device.blood#files-desktop
 ```
 
