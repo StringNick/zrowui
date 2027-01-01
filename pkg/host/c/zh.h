@@ -188,6 +188,16 @@ int64_t zh_unix_ms(void);
 void zh_log(const uint8_t *text, size_t len);
 // `json` is a `HostAsk`. The answer comes as ZH_EV_ANSWER with `id`. Not ZH_OK: no answer will come.
 int32_t zh_ask(uint64_t id, const uint8_t *json, size_t len);
+// Removes and returns the oldest queued ZH_EV_ANSWER without consuming other events or calling window poll.
+// 0: none waiting. 1: popped into `out` (`*len` bytes). 2: `out` is shorter than `*len`, nothing removed.
+int32_t zh_poll_answer(uint64_t *id, uint32_t *status, uint8_t *out, size_t cap, uint32_t *len);
+// Resolves a desktop window id (`desktop_win_open`) to its native handle (`NSWindow *` or `HWND`), or 0.
+uint64_t zh_window_native(uint64_t win_id);
+// Cancels active `HostAsk` file panels (all, or those attached as sheets to `native_window`).
+void zh_panels_cancel_all(void);
+void zh_panels_window_closing(uint64_t native_window);
+// Tests: while on, macOS `HostAsk` file panels track cancellation/ownership without presenting AppKit sheets.
+void zh_panels_test_hidden(int32_t on);
 // The newest picture of the camera, size = [w, h]: what the renderer takes as a live image. 0 when there is none since the last call. It stays good
 // until two more were taken, or `zh_drop_pictures`, so that a frame on the GPU still has it.
 uint64_t zh_take_picture(uint32_t *size, size_t n);
@@ -298,6 +308,9 @@ typedef struct zh_system {
     const zh_watcher *watcher;
     float (*corner_radius)(uint32_t win);  // `zh_surface_corner_radius`; appended to preserve earlier offsets
     void (*presented)(uint32_t win);       // called after a frame was presented to the window
+    uint64_t (*window_native)(uint64_t win_id);
+    void (*poll_answers)(void);
+    void (*cancel_panels)(void);
 } zh_system;
 
 void zh_register(const zh_system *system);

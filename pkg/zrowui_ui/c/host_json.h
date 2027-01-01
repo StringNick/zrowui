@@ -95,6 +95,9 @@ typedef struct host_ask {
     char *start; size_t start_len;
     char *name; size_t name_len;
     char *path; size_t path_len;
+    char *prompt; size_t prompt_len;
+    char *message; size_t message_len;
+    uint64_t window_id;
     bool many, can_create;
     char **types;
     size_t types_count;
@@ -107,12 +110,14 @@ static inline void host_ask_free(host_ask *a) {
     free(a->start);
     free(a->name);
     free(a->path);
+    free(a->prompt);
+    free(a->message);
     for (size_t i = 0; i < a->types_count; i++) free(a->types[i]);
     free(a->types);
     *a = (host_ask){ 0 };
 }
 
-// Reads "Paste", {"Copy":{"text":"..."}}, {"PickFolder":{"start":"...","can_create":true}}, {"PickFile":{"types":[...],"many":true}},
+// Reads "Paste", {"Copy":{"text":"..."}}, {"PickFolder":{"start":"...","can_create":true,...}}, {"PickFile":{"types":[...],"many":true,...}},
 // {"SaveFile":{"name":"...","start":"...","types":[...]}}, {"RevealFile":{"path":"..."}}. `op` is NULL on malformed JSON.
 static inline host_ask host_ask_read(const char *json, size_t len) {
     host_ask a = { 0 };
@@ -160,6 +165,8 @@ static inline host_ask host_ask_read(const char *json, size_t len) {
                 else if (!strcmp(key, "start")) { free(a.start); a.start = val; a.start_len = vlen; }
                 else if (!strcmp(key, "name")) { free(a.name); a.name = val; a.name_len = vlen; }
                 else if (!strcmp(key, "path")) { free(a.path); a.path = val; a.path_len = vlen; }
+                else if (!strcmp(key, "prompt")) { free(a.prompt); a.prompt = val; a.prompt_len = vlen; }
+                else if (!strcmp(key, "message")) { free(a.message); a.message = val; a.message_len = vlen; }
                 else free(val);
             }
         } else if (at < end && (*at == 't' || *at == 'f')) {
@@ -167,6 +174,20 @@ static inline host_ask host_ask_read(const char *json, size_t len) {
             json_skip_value(&at, end);
             if (!strcmp(key, "many")) a.many = b;
             else if (!strcmp(key, "can_create")) a.can_create = b;
+        } else if (at < end && *at >= '0' && *at <= '9') {
+            const char *digits = at;
+            json_skip_value(&at, end);
+            if (!strcmp(key, "window_id")) {
+                uint64_t u = 0;
+                bool ok = digits < at;
+                for (const char *p = digits; ok && p < at; p++) {
+                    if (*p < '0' || *p > '9') { ok = false; break; }
+                    uint64_t d = (uint64_t)(*p - '0');
+                    if (u > (UINT64_MAX - d) / 10u) ok = false;
+                    else u = u * 10u + d;
+                }
+                if (ok) a.window_id = u;
+            }
         } else if (at < end && *at == '[' && !strcmp(key, "types")) {
             at++;
             while (at < end) {

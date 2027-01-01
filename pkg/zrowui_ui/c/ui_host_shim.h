@@ -106,4 +106,8 @@ int64_t zui_dl_call_view_render(
     size_t out_cap
 );
 
+// Forwards desktop panel cancellation into `zrowui_host` without widening callers' `needs { DesktopHostC }`.
+void zui_host_panels_cancel_all(void);
+void zui_host_panels_window_closing(uint64_t native_window);
+
 #endif

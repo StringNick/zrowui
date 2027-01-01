@@ -216,6 +216,8 @@ typedef struct lx_chooser_job {
     bool many;
     char *start;
     char *name;
+    char *prompt;
+    char *message;
     char **types;
     size_t types_count;
 } lx_chooser_job;
@@ -223,6 +225,8 @@ typedef struct lx_chooser_job {
 static void chooser_free(lx_chooser_job *job) {
     free(job->start);
     free(job->name);
+    free(job->prompt);
+    free(job->message);
     for (size_t i = 0; i < job->types_count; i++) free(job->types[i]);
     free(job->types);
     free(job);
@@ -403,7 +407,7 @@ static void *run_file_chooser(void *arg) {
     bus.dbus_bus_add_match(c, "type='signal',interface='org.freedesktop.portal.Request',member='Response'", NULL);
     bus.dbus_connection_flush(c);
     const char *method = job->kind == 2 ? "SaveFile" : "OpenFile";
-    const char *title = job->kind == 1 ? "Choose Folder" : job->kind == 2 ? "Save File" : "Choose File";
+    const char *title = job->message && *job->message ? job->message : (job->kind == 1 ? "Choose Folder" : job->kind == 2 ? "Save File" : "Choose File");
     const char *parent = "";
     void *m = bus.dbus_message_new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.FileChooser", method);
     if (!m) {
@@ -421,6 +425,7 @@ static void *run_file_chooser(void *arg) {
         built = bus_opt_bool(&opts, "modal", true);
         if (built && job->kind == 0) built = bus_opt_bool(&opts, "multiple", job->many);
         if (built && job->kind == 1) built = bus_opt_bool(&opts, "directory", true);
+        if (built && job->prompt && *job->prompt) built = bus_opt_str(&opts, "accept_label", job->prompt);
         if (built && job->kind == 2 && job->name && *job->name) built = bus_opt_str(&opts, "current_name", job->name);
         if (built && job->start && *job->start) built = bus_opt_bytes(&opts, "current_folder", job->start);
         if (built) built = bus_opt_filters(&opts, job->types, job->types_count);
@@ -514,7 +519,7 @@ static void *run_file_chooser(void *arg) {
 }
 
 // Takes the types out of `ask`.
-static int32_t spawn_chooser(uint64_t id, int kind, bool many, const char *start, const char *name, host_ask *ask) {
+static int32_t spawn_chooser(uint64_t id, int kind, bool many, const char *start, const char *name, const char *prompt, const char *message, host_ask *ask) {
     lx_chooser_job *job = (lx_chooser_job *)calloc(1, sizeof *job);
     if (!job) return ZH_UNAVAILABLE;
     job->id = id;
@@ -522,6 +527,8 @@ static int32_t spawn_chooser(uint64_t id, int kind, bool many, const char *start
     job->many = many;
     if (start && *start) job->start = strdup(start);
     if (name && *name) job->name = strdup(name);
+    if (prompt && *prompt) job->prompt = strdup(prompt);
+    if (message && *message) job->message = strdup(message);
     if (kind != 1) {
         job->types = ask->types;
         job->types_count = ask->types_count;
@@ -549,11 +556,11 @@ int32_t zlx_desktop_ask(uint64_t id, const char *json, size_t len) {
         zh_push_answer(id, ok ? ZH_ANSWER_OK : ZH_ANSWER_FAILED, ok ? NULL : why, ok ? 0 : sizeof why - 1u);
         rc = ZH_OK;
     } else if (ask.op && !strcmp(ask.op, "PickFile")) {
-        rc = spawn_chooser(id, 0, ask.many, NULL, NULL, &ask);
+        rc = spawn_chooser(id, 0, ask.many, ask.start, NULL, ask.prompt, ask.message, &ask);
     } else if (ask.op && !strcmp(ask.op, "PickFolder")) {
-        rc = spawn_chooser(id, 1, false, ask.start, NULL, &ask);
+        rc = spawn_chooser(id, 1, false, ask.start, NULL, ask.prompt, ask.message, &ask);
     } else if (ask.op && !strcmp(ask.op, "SaveFile")) {
-        rc = spawn_chooser(id, 2, false, ask.start, ask.name, &ask);
+        rc = spawn_chooser(id, 2, false, ask.start, ask.name, NULL, NULL, &ask);
     } else if (ask.op && ask.path && !strcmp(ask.op, "RevealFile")) {
         int32_t s = zui_lx_reveal(ask.path, ask.path_len);
         if (s == OS_OK) zh_push_answer(id, ZH_ANSWER_OK, NULL, 0);

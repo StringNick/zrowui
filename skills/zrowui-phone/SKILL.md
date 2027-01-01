@@ -24,6 +24,7 @@ pub fn app_main() -> i32 { provide { zrowui_ui.Native, std.sys.Host } { zrowui_u
 - A `virtual_list` has its `virtual_sync` in `settle`.
 - Keep `app_main` in a package of its own beside a `zrowui.pack.json` (`app/phone_demo_mobile`), and the state and views in a library, so that the stage can load them.
 - `zrowui run <ios|android> <package> --device <name> [--headless] [--logs] [--release]`. On iOS the name is that of a simulator or of an iPhone, which has to trust the Mac and to have Developer Mode on. The certificate and the profile are looked for; `--identity` and `--provision` name them. What is missing is said before the build.
+- A dependency can ship a prebuilt static archive via `Ffi.links` (`Link { target: "ios-arm64" | "ios-sim-arm64" | "android-arm64", lib_dirs: ["lib/<target>"], libs: ["foo"] }`, or short `"ios"` / `"android"`), without system libraries such as `c++` (the mobile host links those). Blood 0.0.29 bundles `libfoo.a` into `libapp.a` on all three targets; on a build failure `zrowui` prints a hint naming the target.
 
 ## Layout
 

@@ -9,6 +9,9 @@
 // Provided by pkg/platform_macos/c/loop.m, pkg/platform_windows/c/win_loop.c or linux_windows.c
 // (no-op returning -1 when no loop is running).
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && TARGET_OS_OSX
 extern int zl_wake(void);
 static inline int zui_platform_wake(void) { return zl_wake(); }
 #elif defined(_WIN32)
@@ -1212,4 +1215,10 @@ int64_t zui_dl_call_view_render(
     typedef int64_t (*fn_t)(const uint8_t *, size_t, uint8_t *, size_t);
     return ((fn_t)(uintptr_t)fn_ptr)(state_ptr, state_len, out_ptr, out_cap);
 }
+
+extern void zh_panels_cancel_all(void);
+extern void zh_panels_window_closing(uint64_t native_window);
+
+void zui_host_panels_cancel_all(void) { zh_panels_cancel_all(); }
+void zui_host_panels_window_closing(uint64_t native_window) { zh_panels_window_closing(native_window); }
 #endif

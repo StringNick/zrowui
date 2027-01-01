@@ -58,6 +58,16 @@ static NSArray<UTType *> *types_of(NSArray<NSString *> *mimes) {
     return out;
 }
 
+static NSString *opt_str(id v) {
+    return [v isKindOfClass:NSString.class] && [v length] ? (NSString *)v : nil;
+}
+
+#if !TARGET_OS_IOS
+static uint64_t opt_u64(id v) {
+    return [v isKindOfClass:NSNumber.class] ? [v unsignedLongLongValue] : 0ull;
+}
+#endif
+
 #if TARGET_OS_IOS
 // A place for a file the app gets. It has a folder of its own, so that it keeps its name.
 NSURL *zh_apple_place(NSString *name) {
@@ -132,10 +142,11 @@ static void pick_photo(bool many, zh_answer done) {
     [zh_ios_front() presentViewController:p animated:YES completion:nil];
 }
 
-static void pick_file(NSArray<UTType *> *types, bool many, zh_answer done) {
+static void pick_file(NSArray<UTType *> *types, bool many, NSString *start, zh_answer done) {
     if (g_picker) { done(ZH_ANSWER_FAILED, @"busy"); return; }
     UIDocumentPickerViewController *p = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types.count ? types : @[ UTTypeItem ] asCopy:YES];
     p.allowsMultipleSelection = many;
+    if (start.length) p.directoryURL = [NSURL fileURLWithPath:start isDirectory:YES];
     g_picker = [ZhPicker new];
     g_picker.done = done;
     p.delegate = g_picker;
@@ -286,7 +297,44 @@ static void scan(NSString *title, zh_answer done) {
 }
 #endif
 #else
-static NSWindow *sheet_parent(void) {
+@interface ZhPanelAsk : NSObject
+@property (nonatomic, strong) NSSavePanel *panel;
+@property (nonatomic, weak) NSWindow *parent;
+@property (nonatomic, copy) zh_answer done;
+@property (nonatomic, copy) NSArray<NSDictionary *> *(^read_files)(NSSavePanel *p);
+@property (nonatomic) BOOL finished;
+@property (nonatomic) BOOL hidden;
+@end
+
+@implementation ZhPanelAsk
+@end
+
+static NSMutableArray<ZhPanelAsk *> *g_open_panels;
+static bool g_pick_hidden;
+
+static bool has_open_panel_on(NSWindow *w) {
+    for (ZhPanelAsk *entry in g_open_panels) {
+        if (!entry.finished && entry.parent == w) return true;
+    }
+    return false;
+}
+
+static NSWindow *sheet_parent(uint64_t window_id, bool *out_unavailable, bool *out_busy) {
+    *out_unavailable = false;
+    *out_busy = false;
+    if (window_id != 0ull) {
+        uint64_t raw = zh_window_native(window_id);
+        NSWindow *w = raw ? (__bridge NSWindow *)(void *)(uintptr_t)raw : nil;
+        if (!w || (!g_pick_hidden && !w.isVisible)) {
+            *out_unavailable = true;
+            return nil;
+        }
+        if ((!g_pick_hidden && w.attachedSheet != nil) || (g_pick_hidden && has_open_panel_on(w))) {
+            *out_busy = true;
+            return nil;
+        }
+        return w;
+    }
     NSWindow *w = NSApp.keyWindow ?: NSApp.mainWindow;
     return w && w.visible && !w.attachedSheet ? w : nil;
 }
@@ -298,49 +346,129 @@ static void set_start_dir(NSSavePanel *p, NSString *start) {
     }
 }
 
-static void run_panel(NSSavePanel *p, void (^on_done)(NSModalResponse)) {
-    NSWindow *parent = sheet_parent();
-    if (parent) [p beginSheetModalForWindow:parent completionHandler:on_done];
-    else [p beginWithCompletionHandler:on_done];
+static void configure_panel(NSSavePanel *p, NSString *start, NSString *prompt, NSString *message) {
+    set_start_dir(p, start);
+    if (prompt.length) p.prompt = prompt;
+    if (message.length) p.message = message;
 }
 
-static void pick(NSArray<UTType *> *types, bool many, zh_answer done) {
+static void finish_panel(ZhPanelAsk *entry, NSModalResponse r) {
+    if (!entry || entry.finished) return;
+    entry.finished = YES;
+    [g_open_panels removeObject:entry];
+    NSSavePanel *p = entry.panel;
+    zh_answer done = entry.done;
+    NSArray<NSDictionary *> *(^read_files)(NSSavePanel *) = entry.read_files;
+    entry.panel = nil;
+    entry.parent = nil;
+    entry.done = nil;
+    entry.read_files = nil;
+    if (!done) return;
+    NSArray<NSDictionary *> *files = (r == NSModalResponseOK && p && read_files) ? read_files(p) : @[];
+    answer_files(files, done);
+}
+
+static void cancel_panel_entry(ZhPanelAsk *entry) {
+    if (!entry || entry.finished) return;
+    NSSavePanel *p = entry.panel;
+    NSWindow *parent = entry.parent;
+    BOOL hidden = entry.hidden;
+    if (!hidden && p) {
+        if (parent) [parent endSheet:p returnCode:NSModalResponseCancel];
+        else [p cancel:nil];
+    }
+    finish_panel(entry, NSModalResponseCancel);
+}
+
+void zh_apple_pick_cancel_all(void) {
+    if (!NSThread.isMainThread || !g_open_panels.count) return;
+    for (ZhPanelAsk *entry in [g_open_panels copy]) cancel_panel_entry(entry);
+}
+
+void zh_apple_pick_window_closing(void *native_window) {
+    if (!NSThread.isMainThread || !native_window || !g_open_panels.count) return;
+    NSWindow *w = (__bridge NSWindow *)native_window;
+    for (ZhPanelAsk *entry in [g_open_panels copy]) {
+        if (entry.parent == w) cancel_panel_entry(entry);
+    }
+}
+
+void zh_apple_pick_test_hidden(int on) {
+    if (!NSThread.isMainThread) return;
+    g_pick_hidden = on != 0;
+}
+
+static void run_panel(NSSavePanel *p, NSWindow *parent, zh_answer done, NSArray<NSDictionary *> *(^read_files)(NSSavePanel *p)) {
+    if (!g_open_panels) g_open_panels = [NSMutableArray array];
+    ZhPanelAsk *entry = [ZhPanelAsk new];
+    entry.panel = p;
+    entry.parent = parent;
+    entry.done = done;
+    entry.read_files = read_files;
+    entry.hidden = g_pick_hidden;
+    [g_open_panels addObject:entry];
+    if (g_pick_hidden) return;
+    if (parent) [p beginSheetModalForWindow:parent completionHandler:^(NSModalResponse r) { finish_panel(entry, r); }];
+    else [p beginWithCompletionHandler:^(NSModalResponse r) { finish_panel(entry, r); }];
+}
+
+static NSWindow *resolve_parent_or_reply(uint64_t window_id, zh_answer done, bool *ok) {
+    bool unavailable = false, busy = false;
+    NSWindow *parent = sheet_parent(window_id, &unavailable, &busy);
+    if (unavailable) { done(ZH_ANSWER_UNAVAILABLE, nil); *ok = false; return nil; }
+    if (busy) { done(ZH_ANSWER_FAILED, @"busy"); *ok = false; return nil; }
+    *ok = true;
+    return parent;
+}
+
+static void pick(NSArray<UTType *> *types, bool many, NSString *start, uint64_t window_id, NSString *prompt, NSString *message, zh_answer done) {
+    bool ok = false;
+    NSWindow *parent = resolve_parent_or_reply(window_id, done, &ok);
+    if (!ok) return;
+    if (g_pick_hidden) { run_panel(nil, parent, done, nil); return; }
     NSOpenPanel *p = [NSOpenPanel openPanel];
+    p.canChooseFiles = YES;
+    p.canChooseDirectories = NO;
     p.allowsMultipleSelection = many;
     if (types.count) p.allowedContentTypes = types;
-    run_panel(p, ^(NSModalResponse r) {
+    configure_panel(p, start, prompt, message);
+    run_panel(p, parent, done, ^NSArray<NSDictionary *> *(NSSavePanel *panel) {
         NSMutableArray *files = [NSMutableArray array];
-        if (r == NSModalResponseOK) for (NSURL *u in p.URLs) [files addObject:zh_apple_file(u)];
-        answer_files(files, done);
+        for (NSURL *u in ((NSOpenPanel *)panel).URLs) [files addObject:zh_apple_file(u)];
+        return files;
     });
 }
 
-static void pick_folder(NSString *start, bool can_create, zh_answer done) {
+static void pick_folder(NSString *start, bool can_create, uint64_t window_id, NSString *prompt, NSString *message, zh_answer done) {
+    bool ok = false;
+    NSWindow *parent = resolve_parent_or_reply(window_id, done, &ok);
+    if (!ok) return;
+    if (g_pick_hidden) { run_panel(nil, parent, done, nil); return; }
     NSOpenPanel *p = [NSOpenPanel openPanel];
     p.canChooseFiles = NO;
     p.canChooseDirectories = YES;
     p.canCreateDirectories = can_create;
     p.allowsMultipleSelection = NO;
-    set_start_dir(p, start);
-    run_panel(p, ^(NSModalResponse r) {
-        NSMutableArray *files = [NSMutableArray array];
-        if (r == NSModalResponseOK && p.URL.path.length) {
-            [files addObject:@{ @"path" : p.URL.path, @"name" : p.URL.lastPathComponent ?: @"", @"mime" : @"inode/directory" }];
-        }
-        answer_files(files, done);
+    configure_panel(p, start, prompt, message);
+    run_panel(p, parent, done, ^NSArray<NSDictionary *> *(NSSavePanel *panel) {
+        if (!panel.URL.path.length) return @[];
+        return @[ @{ @"path" : panel.URL.path, @"name" : panel.URL.lastPathComponent ?: @"", @"mime" : @"inode/directory" } ];
     });
 }
 
 static void save_file(NSString *name, NSString *start, NSArray<UTType *> *types, zh_answer done) {
+    bool ok = false;
+    NSWindow *parent = resolve_parent_or_reply(0ull, done, &ok);
+    if (!ok) return;
+    if (g_pick_hidden) { run_panel(nil, parent, done, nil); return; }
     NSSavePanel *p = [NSSavePanel savePanel];
     p.canCreateDirectories = YES;
     if (name.length) p.nameFieldStringValue = name;
     if (types.count) p.allowedContentTypes = types;
-    set_start_dir(p, start);
-    run_panel(p, ^(NSModalResponse r) {
-        NSMutableArray *files = [NSMutableArray array];
-        if (r == NSModalResponseOK && p.URL.path.length) [files addObject:zh_apple_file(p.URL)];
-        answer_files(files, done);
+    configure_panel(p, start, nil, nil);
+    run_panel(p, parent, done, ^NSArray<NSDictionary *> *(NSSavePanel *panel) {
+        if (!panel.URL.path.length) return @[];
+        return @[ zh_apple_file(panel.URL) ];
     });
 }
 
@@ -391,29 +519,29 @@ bool zh_apple_pick(NSString *op, NSDictionary *a, zh_answer done) {
 #if TARGET_OS_IOS
         pick_photo([a[@"many"] boolValue], done);
 #else
-        pick(@[ UTTypeImage ], [a[@"many"] boolValue], done);
+        pick(@[ UTTypeImage ], [a[@"many"] boolValue], nil, 0ull, nil, nil, done);
 #endif
         return true;
     }
     if ([op isEqualToString:@"PickFile"]) {
 #if TARGET_OS_IOS
-        pick_file(types_of(a[@"types"]), [a[@"many"] boolValue], done);
+        pick_file(types_of(a[@"types"]), [a[@"many"] boolValue], opt_str(a[@"start"]), done);
 #else
-        pick(types_of(a[@"types"]), [a[@"many"] boolValue], done);
+        pick(types_of(a[@"types"]), [a[@"many"] boolValue], opt_str(a[@"start"]), opt_u64(a[@"window_id"]), opt_str(a[@"prompt"]), opt_str(a[@"message"]), done);
 #endif
         return true;
     }
     if ([op isEqualToString:@"PickFolder"]) {
 #if TARGET_OS_IOS
-        pick_folder(a[@"start"], done);
+        pick_folder(opt_str(a[@"start"]), done);
 #else
-        pick_folder(a[@"start"], [a[@"can_create"] boolValue], done);
+        pick_folder(opt_str(a[@"start"]), [a[@"can_create"] boolValue], opt_u64(a[@"window_id"]), opt_str(a[@"prompt"]), opt_str(a[@"message"]), done);
 #endif
         return true;
     }
 #if !TARGET_OS_IOS
     if ([op isEqualToString:@"SaveFile"]) {
-        save_file(a[@"name"], a[@"start"], types_of(a[@"types"]), done);
+        save_file(opt_str(a[@"name"]), opt_str(a[@"start"]), types_of(a[@"types"]), done);
         return true;
     }
     if ([op isEqualToString:@"RevealFile"]) {
