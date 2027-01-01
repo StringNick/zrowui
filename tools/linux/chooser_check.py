@@ -15,19 +15,26 @@ BUS = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration
 <policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>"""
 GLOB, MIME = 0, 1
 
-# What the app asks, the method of the portal, and the rules that have to come with it. None: no filters at all.
+MANY_EXTS = [f".t{i:02d}" for i in range(33)]
+MANY_GLOBS = [(GLOB, f"*.[tT]{i:02d}") for i in range(33)]
+
+# What the app asks, the method of the portal, expected filter (None: no filters at all), and expected extra options.
 CASES = [
-    ("a type and an ending", {"PickFile": {"types": ["video/mp4", ".json"], "many": False}}, "OpenFile", ("video/mp4, *.json", [(MIME, "video/mp4"), (GLOB, "*.[jJ][sS][oO][nN]")])),
-    ("a family of types, and many files", {"PickFile": {"types": ["image/*"], "many": True}}, "OpenFile", ("image/*", [(MIME, "image/*")])),
-    ("an ending with two dots and a digit", {"PickFile": {"types": [".tar.7z"], "many": False}}, "OpenFile", ("*.tar.7z", [(GLOB, "*.[tT][aA][rR].7[zZ]")])),
-    ("letters that are no ASCII", {"PickFile": {"types": [".фon"], "many": False}}, "OpenFile", ("*.фon", [(GLOB, "*.ф[oO][nN]")])),
-    ("where to save", {"SaveFile": {"name": "out.mp4", "start": "/tmp", "types": [".mp4"]}}, "SaveFile", ("*.mp4", [(GLOB, "*.[mM][pP]4")])),
-    ("what is no type is left out", {"PickFile": {"types": ["", ".", "json", ".md"], "many": False}}, "OpenFile", ("*.md", [(GLOB, "*.[mM][dD]")])),
-    ("nothing that is a type", {"PickFile": {"types": ["", "json"], "many": False}}, "OpenFile", None),
-    ("any file", {"PickFile": {"types": [], "many": False}}, "OpenFile", None),
-    ("any file beside a type", {"PickFile": {"types": [".md", "*/*"], "many": False}}, "OpenFile", None),
-    ("any place to save", {"SaveFile": {"name": "a", "start": "", "types": []}}, "SaveFile", None),
-    ("a folder", {"PickFolder": {"start": "/tmp", "can_create": True}}, "OpenFile", None),
+    ("a type and an ending", {"PickFile": {"types": ["video/mp4", ".json"], "many": False}}, "OpenFile", ("video/mp4, *.json", [(MIME, "video/mp4"), (GLOB, "*.[jJ][sS][oO][nN]")]), {"multiple": False}),
+    ("a family of types, and many files", {"PickFile": {"types": ["image/*"], "many": True}}, "OpenFile", ("image/*", [(MIME, "image/*")]), {"multiple": True}),
+    ("an ending with two dots and a digit", {"PickFile": {"types": [".tar.7z"], "many": False}}, "OpenFile", ("*.tar.7z", [(GLOB, "*.[tT][aA][rR].7[zZ]")]), {}),
+    ("letters that are no ASCII", {"PickFile": {"types": [".фon"], "many": False}}, "OpenFile", ("*.фon", [(GLOB, "*.ф[oO][nN]")]), {}),
+    ("where to save", {"SaveFile": {"name": "out.mp4", "start": "/tmp", "types": [".mp4"]}}, "SaveFile", ("*.mp4", [(GLOB, "*.[mM][pP]4")]), {"current_name": "out.mp4", "current_folder": b"/tmp\0"}),
+    ("what is no type is left out", {"PickFile": {"types": ["", ".", "json", ".md"], "many": False}}, "OpenFile", ("*.md", [(GLOB, "*.[mM][dD]")]), {}),
+    ("malformed MIME and glob metacharacters are left out", {"PickFile": {"types": ["/", "image/", "/png", "a/b/c", "*/png", "!/png", "image/.", "a" * 128 + "/png", "text/plain; charset=utf-8", "bad type/x", ".*", "..", ".a[b]", ".a?", ".a b", "image/svg+xml", ".md"], "many": False}}, "OpenFile", ("image/svg+xml, *.md", [(MIME, "image/svg+xml"), (GLOB, "*.[mM][dD]")]), {}),
+    ("embedded NUL in any-file token does not disable filters", {"PickFile": {"types": [".md", "*/*\u0000junk"], "many": False}}, "OpenFile", ("*.md", [(GLOB, "*.[mM][dD]")]), {}),
+    ("any file after 32 entries still disables filters", {"PickFile": {"types": [".md"] * 32 + ["*/*"], "many": False}}, "OpenFile", None, {}),
+    ("more than 32 types are all kept", {"PickFile": {"types": MANY_EXTS, "many": False}}, "OpenFile", (", ".join("*" + e for e in MANY_EXTS), MANY_GLOBS), {}),
+    ("nothing that is a type", {"PickFile": {"types": ["", "json"], "many": False}}, "OpenFile", None, {}),
+    ("any file", {"PickFile": {"types": [], "many": False}}, "OpenFile", None, {}),
+    ("any file beside a type", {"PickFile": {"types": [".md", "*/*"], "many": False}}, "OpenFile", None, {}),
+    ("any place to save", {"SaveFile": {"name": "a", "start": "", "types": []}}, "SaveFile", None, {"current_name": "a"}),
+    ("a folder", {"PickFolder": {"start": "/tmp", "can_create": True}}, "OpenFile", None, {"directory": True, "current_folder": b"/tmp\0"}),
 ]
 
 
@@ -49,9 +56,13 @@ def inside(tmp):
         def take(self, method, options):
             asked.append((method, options))
             request = Request(bus, f"/request/{len(asked)}")
-            # 1: the person left the dialog.
-            GLib.timeout_add(20, lambda: request.Response(1, dbus.Dictionary({}, signature="sv")))
-            GLib.timeout_add(60, loop.quit)
+            if len(asked) == 1:
+                # 0: picked a file with a percent-encoded space.
+                results = dbus.Dictionary({"uris": dbus.Array(["file:///tmp/a%20b.md"], signature="s")}, signature="sv")
+                GLib.timeout_add(20, lambda: request.Response(0, results))
+            else:
+                # 1: the person left the dialog.
+                GLib.timeout_add(20, lambda: request.Response(1, dbus.Dictionary({}, signature="sv")))
             return dbus.ObjectPath(f"/request/{len(asked)}")
 
         @dbus.service.method(PORTAL + "FileChooser", in_signature="ssa{sv}", out_signature="o")
@@ -63,14 +74,42 @@ def inside(tmp):
     desktop = Desktop(bus, "/org/freedesktop/portal/desktop")
     lib = C.CDLL(tmp + "/chooser.so")
     lib.zlx_desktop_ask.restype, lib.zlx_desktop_ask.argtypes = C.c_int32, [C.c_uint64, C.c_char_p, C.c_size_t]
+    lib.zh_poll.restype = C.c_int32
+    lib.zh_poll.argtypes = [C.POINTER(C.c_uint32), C.POINTER(C.c_uint32), C.c_size_t, C.POINTER(C.c_float), C.c_size_t, C.POINTER(C.c_uint64), C.c_char_p, C.c_size_t, C.POINTER(C.c_uint32)]
+    lib.zh_text.restype = C.c_int32
+    lib.zh_text.argtypes = [C.c_char_p, C.c_size_t, C.POINTER(C.c_uint32)]
+    def pop_answer():
+        win, u, f, ts, chars, clen = C.c_uint32(), (C.c_uint32 * 8)(), (C.c_float * 4)(), C.c_uint64(), C.create_string_buffer(16), C.c_uint32()
+        ev = lib.zh_poll(C.byref(win), u, 8, f, 4, C.byref(ts), chars, 16, C.byref(clen))
+        buf, tlen = C.create_string_buffer(4096), C.c_uint32()
+        lib.zh_text(buf, len(buf), C.byref(tlen))
+        return ev, u[0] | (u[1] << 32), u[2], buf.raw[:tlen.value].decode()
     bad = 0
-    for i, (what, ask, method, wanted) in enumerate(CASES):
+    for i, (what, ask, method, wanted, extra) in enumerate(CASES):
         text = json.dumps(ask, ensure_ascii=False).encode()
         before = len(asked)
-        late = GLib.timeout_add(5000, loop.quit)
+        answer, timed_out = [], []
+        def poll_until_answered():
+            while True:
+                ev, aid, status, body = pop_answer()
+                if ev != 26:
+                    return True
+                if aid != i + 1:
+                    continue
+                answer.append((ev, aid, status, body))
+                loop.quit()
+                return False
+        def on_timeout():
+            timed_out.append(True)
+            loop.quit()
+            return False
+        poller = GLib.timeout_add(10, poll_until_answered)
+        late = GLib.timeout_add(5000, on_timeout)
         if lib.zlx_desktop_ask(i + 1, text, len(text)) == 0:
             loop.run()
-        if len(asked) > before:
+        if not answer:
+            GLib.source_remove(poller)
+        if not timed_out:
             GLib.source_remove(late)
         got = "the portal was not asked"
         if len(asked) > before:
@@ -81,6 +120,24 @@ def inside(tmp):
                 got = f"{len(f)} filters of {f.signature}"
                 if len(f) == 1 and f.signature == "(sa(us))": got = (str(f[0][0]), [(int(k), str(v)) for k, v in f[0][1]])
             if used != method: got = f"{used} with {got}"
+            for k, expected in extra.items():
+                if k not in options:
+                    got = f"missing {k}"
+                    break
+                actual = bytes(options[k]) if isinstance(expected, bytes) else bool(options[k]) if isinstance(expected, bool) else str(options[k])
+                if actual != expected:
+                    got = f"{k}={actual!r} (wanted {expected!r})"
+                    break
+            if got == wanted:
+                if not answer:
+                    got = "timed out waiting for answer"
+                else:
+                    ev, aid, status, body = answer[0]
+                    want_status = 0 if i == 0 else 2
+                    if ev != 26 or aid != i + 1 or status != want_status:
+                        got = f"answer ev={ev} id={aid} status={status} body={body!r}"
+                    elif i == 0 and json.loads(body)["Files"]["files"][0]["path"] != "/tmp/a b.md":
+                        got = f"bad decoded path in {body!r}"
         good = got == wanted
         bad += not good
         print(f"ok    {what}" if good else f"FAIL  {what}: wanted {wanted}, got {got}")

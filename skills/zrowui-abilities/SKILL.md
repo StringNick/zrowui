@@ -9,7 +9,7 @@ An app asks with a `HostAsk` on the `desk` that `update` and `system` get. The a
 
 ## Files, folders and reveal
 
-- `PickFile { types, many }` opens the system file chooser on macOS, Windows, Linux (`org.freedesktop.portal.FileChooser`), iOS and Android. `types` accepts MIME types (`video/mp4`, `image/*`) or `.ext` extensions; empty means any file. Windows shows every file whatever `types` says, so check the ending of what comes back.
+- `PickFile { types, many }` opens the system file chooser on macOS, Windows, Linux (`org.freedesktop.portal.FileChooser`), iOS and Android. `types` accepts MIME types (`video/mp4`, `image/*`) or `.ext` extensions; empty means any file. Windows shows every file whatever `types` says, and Linux desktop portals may ignore or widen filters, so check the ending of what comes back.
 - `PickFolder { start, can_create }` picks a directory on macOS, Windows, Linux and iOS (`Files` with one entry whose `mime` is `"inode/directory"`, or `Cancelled`). On Android it answers `Unavailable`.
 - `SaveFile { name, start, types }` picks a destination path to write to on desktop (`Ability.SaveFile`); on mobile use `Share { files }` to export a file.
 - `RevealFile { path }` highlights a file or folder in Finder, Explorer or the Linux file manager (`Done`, or `Missing`; `Ability.RevealFile`).
