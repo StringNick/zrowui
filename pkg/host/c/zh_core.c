@@ -653,6 +653,73 @@ int32_t zh_ask(uint64_t id, const uint8_t *json, size_t len) {
     return s && s->ask ? s->ask(id, (const char *)json, len) : ZH_UNAVAILABLE;
 }
 
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+extern void zh_apple_pick_cancel_all(void);
+extern void zh_apple_pick_window_closing(void *native_window);
+extern void zh_apple_pick_test_hidden(int on);
+#endif
+
+int32_t zh_poll_answer(uint64_t *id, uint32_t *status, uint8_t *out, size_t cap, uint32_t *len) {
+    if (!id || !status || !len) return 0;
+    *id = 0;
+    *status = 0;
+    *len = 0;
+    const zh_system *s = load_system();
+    if (s && s->poll_answers) s->poll_answers();
+    zh_lock_acquire();
+    for (uint32_t i = 0; i < g_len; i++) {
+        uint32_t idx = (g_head + i) % g_cap;
+        zh_event *e = &g_ring[idx];
+        if (e->kind != ZH_EV_ANSWER) continue;
+        *id = (uint64_t)e->u[0] | ((uint64_t)e->u[1] << 32);
+        *status = e->u[2];
+        *len = e->text_len;
+        if (e->text_len > cap) {
+            zh_lock_release();
+            return 2;
+        }
+        if (e->text_len && out) memcpy(out, e->text, e->text_len);
+        zh_event popped = *e;
+        for (uint32_t j = i; j + 1u < g_len; j++) {
+            g_ring[(g_head + j) % g_cap] = g_ring[(g_head + j + 1u) % g_cap];
+        }
+        g_len--;
+        zh_lock_release();
+        free(popped.text);
+        return 1;
+    }
+    zh_lock_release();
+    return 0;
+}
+
+uint64_t zh_window_native(uint64_t win_id) {
+    const zh_system *s = current_system();
+    return s && s->window_native ? s->window_native(win_id) : 0u;
+}
+
+void zh_panels_cancel_all(void) {
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+    zh_apple_pick_cancel_all();
+#endif
+    const zh_system *s = load_system();
+    if (s && s->cancel_panels) s->cancel_panels();
+}
+
+void zh_panels_window_closing(uint64_t native_window) {
+    if (!native_window) return;
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+    zh_apple_pick_window_closing((void *)(uintptr_t)native_window);
+#endif
+}
+
+void zh_panels_test_hidden(int32_t on) {
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+    zh_apple_pick_test_hidden(on != 0);
+#else
+    (void)on;
+#endif
+}
+
 int32_t zh_info(uint32_t what, uint8_t *out, size_t cap, uint32_t *len) {
     char buf[4096];
     const zh_system *s = current_system();

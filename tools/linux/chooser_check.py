@@ -35,6 +35,8 @@ CASES = [
     ("any file beside a type", {"PickFile": {"types": [".md", "*/*"], "many": False}}, "OpenFile", None, {}),
     ("any place to save", {"SaveFile": {"name": "a", "start": "", "types": []}}, "SaveFile", None, {"current_name": "a"}),
     ("a folder", {"PickFolder": {"start": "/tmp", "can_create": True}}, "OpenFile", None, {"directory": True, "current_folder": b"/tmp\0"}),
+    ("a file with start, prompt, message and window_id", {"PickFile": {"types": [".md"], "many": True, "start": "/tmp", "window_id": 7, "prompt": "Attach", "message": "Choose files"}}, "OpenFile", ("*.md", [(GLOB, "*.[mM][dD]")]), {"multiple": True, "current_folder": b"/tmp\0", "accept_label": "Attach", "_title": "Choose files"}),
+    ("a folder with prompt, message and window_id", {"PickFolder": {"start": "/tmp", "can_create": True, "window_id": 7, "prompt": "Open", "message": "Choose folder"}}, "OpenFile", None, {"directory": True, "current_folder": b"/tmp\0", "accept_label": "Open", "_title": "Choose folder"}),
 ]
 
 
@@ -53,8 +55,8 @@ def inside(tmp):
         def Response(self, status, results): pass
 
     class Desktop(dbus.service.Object):
-        def take(self, method, options):
-            asked.append((method, options))
+        def take(self, method, title, options):
+            asked.append((method, title, options))
             request = Request(bus, f"/request/{len(asked)}")
             if len(asked) == 1:
                 # 0: picked a file with a percent-encoded space.
@@ -66,10 +68,10 @@ def inside(tmp):
             return dbus.ObjectPath(f"/request/{len(asked)}")
 
         @dbus.service.method(PORTAL + "FileChooser", in_signature="ssa{sv}", out_signature="o")
-        def OpenFile(self, parent, title, options): return self.take("OpenFile", options)
+        def OpenFile(self, parent, title, options): return self.take("OpenFile", title, options)
 
         @dbus.service.method(PORTAL + "FileChooser", in_signature="ssa{sv}", out_signature="o")
-        def SaveFile(self, parent, title, options): return self.take("SaveFile", options)
+        def SaveFile(self, parent, title, options): return self.take("SaveFile", title, options)
 
     desktop = Desktop(bus, "/org/freedesktop/portal/desktop")
     lib = C.CDLL(tmp + "/chooser.so")
@@ -113,7 +115,7 @@ def inside(tmp):
             GLib.source_remove(late)
         got = "the portal was not asked"
         if len(asked) > before:
-            used, options = asked[-1]
+            used, title, options = asked[-1]
             got = None
             if "filters" in options:
                 f = options["filters"]
@@ -121,6 +123,11 @@ def inside(tmp):
                 if len(f) == 1 and f.signature == "(sa(us))": got = (str(f[0][0]), [(int(k), str(v)) for k, v in f[0][1]])
             if used != method: got = f"{used} with {got}"
             for k, expected in extra.items():
+                if k == "_title":
+                    if str(title) != expected:
+                        got = f"title={str(title)!r} (wanted {expected!r})"
+                        break
+                    continue
                 if k not in options:
                     got = f"missing {k}"
                     break

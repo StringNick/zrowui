@@ -41,6 +41,7 @@ extern int32_t zmb_app_lifecycle_poll(uint32_t *out_words, size_t words, uint8_t
 extern int32_t zmb_app_termination_pending(void);
 extern int32_t zmb_app_reply_terminate(int32_t accept);
 extern int32_t zmb_win_is_key(uint64_t id);
+extern uint64_t zmb_win_native_window(uint64_t id);
 extern int32_t zmb_menu_new(uint64_t *out_menu);
 extern int32_t zmb_menu_update(uint64_t menu, const uint8_t *packed, size_t len, uint32_t top, uint32_t *changes);
 extern int32_t zmb_menu_install_bar(uint64_t menu);
@@ -223,7 +224,11 @@ static int32_t mac_menu_bar(const uint8_t *rows, size_t len, uint32_t top, const
 
 static void let_go(uint32_t win) {
     mac_win *w = &g_wins[win];
-    if (w->id) zmb_win_destroy(w->id);
+    if (w->id) {
+        uint64_t native = zmb_win_native_window(w->id);
+        if (native) zh_apple_pick_window_closing((void *)(uintptr_t)native);
+        zmb_win_destroy(w->id);
+    }
     zui_macos_host_destroy(w->queue);
     *w = (mac_win){ 0 };
     if (g_heard == win) g_heard = 0;
@@ -458,6 +463,7 @@ static void mac_register_once(void) {
         .open = mac_open, .show = mac_show, .close = mac_close, .front = mac_front, .title = mac_title, .window_drag = mac_window_drag, .stand = mac_stand,
         .place = mac_place, .displays = zmb_displays_room, .native = mac_native, .wait = mac_wait, .stay = mac_stay, .poll = mac_poll, .text = mac_text, .frames = mac_frames,
         .editor = mac_editor, .cursor = mac_cursor, .ax = mac_ax, .ask = zh_apple_ask, .info = zh_apple_info, .wake = mac_wake, .tray = &tray, .menu_bar = mac_menu_bar, .watcher = &watcher,
+        .window_native = zmb_win_native_window,
     };
     @autoreleasepool {
         s.uses = zh_apple_uses();

@@ -29,6 +29,8 @@ extern uint64_t zwb_win_drag_event(uint64_t id);
 extern void zwb_win_chrome_state(uint64_t id, void *out_chrome);
 extern int32_t zwb_panel_open(uint64_t win, uint32_t kind, uint32_t flags, const uint8_t *packed, size_t len, uint32_t type_count, uint64_t *token);
 extern int32_t zwb_panel_poll(uint64_t token, uint8_t *out, size_t cap, int32_t *status, uint32_t *count, uint64_t *need);
+extern void zwb_panels_cancel_all(void);
+extern uint64_t zwb_win_native_window(uint64_t id);
 extern int32_t zwb_os_file_reveal(const uint8_t *path, size_t len);
 extern void zwb_win_destroy(uint64_t id);
 extern int32_t zwb_win_focus(uint64_t id);
@@ -542,21 +544,48 @@ static size_t pack_str(uint8_t *dst, const char *s, size_t n) {
     return 4u + n;
 }
 
-static int32_t start_panel(uint64_t ask_id, uint32_t kind, uint32_t flags, const char *name, size_t name_len, const char *folder, size_t folder_len, bool is_dir) {
+static int32_t start_panel(
+    uint64_t ask_id,
+    uint32_t kind,
+    uint32_t flags,
+    uint64_t window_id,
+    const char *prompt,
+    size_t prompt_len,
+    const char *message,
+    size_t message_len,
+    const char *name,
+    size_t name_len,
+    const char *folder,
+    size_t folder_len,
+    bool is_dir
+) {
     int slot = -1;
     for (int i = 0; i < 8; i++) if (!g_panel_waits[i].token) { slot = i; break; }
     if (slot < 0) return ZH_UNAVAILABLE;
-    size_t total = 20u + name_len + folder_len;
+    uint64_t owner = 0u;
+    if (window_id) {
+        owner = zwb_win_native_window(window_id);
+        if (!owner) return ZH_UNAVAILABLE;
+    } else {
+        owner = g_wins[ZH_FIRST].hwnd ? (uint64_t)(uintptr_t)g_wins[ZH_FIRST].hwnd : 0u;
+    }
+    if (message_len > SIZE_MAX - 20u || prompt_len > SIZE_MAX - 20u - message_len
+        || name_len > SIZE_MAX - 20u - message_len - prompt_len
+        || folder_len > SIZE_MAX - 20u - message_len - prompt_len - name_len) {
+        return ZH_UNAVAILABLE;
+    }
+    size_t total = 20u + message_len + prompt_len + name_len + folder_len;
     uint8_t *packed = (uint8_t *)malloc(total);
     if (!packed) return ZH_UNAVAILABLE;
     size_t at = 0;
+    // win_services.c maps slot 0 to SetTitle (message), skips slot 1, slot 2 to SetOkButtonLabel (prompt),
+    // slot 3 to SetFileName (name), and slot 4 to SetFolder (start folder).
+    at += pack_str(packed + at, message ? message : "", message_len);
     at += pack_str(packed + at, "", 0);
-    at += pack_str(packed + at, "", 0);
-    at += pack_str(packed + at, "", 0);
+    at += pack_str(packed + at, prompt ? prompt : "", prompt_len);
     at += pack_str(packed + at, name ? name : "", name_len);
     at += pack_str(packed + at, folder ? folder : "", folder_len);
     uint64_t token = 0;
-    uint64_t owner = g_wins[ZH_FIRST].hwnd ? (uint64_t)(uintptr_t)g_wins[ZH_FIRST].hwnd : 0u;
     int32_t rc = zwb_panel_open(owner, kind, flags, packed, at, 0u, &token);
     free(packed);
     if (rc != 0 || !token) return ZH_UNAVAILABLE;
@@ -615,7 +644,7 @@ static int32_t win_ask(uint64_t id, const char *json, size_t len) {
     host_ask ask = host_ask_read(json, len);
     int32_t rc = ZH_UNAVAILABLE;
     uint64_t pb = 0;
-    if (!ask.op) return rc;
+    if (!ask.op) { host_ask_free(&ask); return rc; }
     if (!strcmp(ask.op, "Paste") && !zwb_pb_open(0, NULL, 0, &pb)) { paste(pb, id); rc = ZH_OK; }
     else if (ask.text && !strcmp(ask.op, "Copy") && !zwb_pb_open(0, NULL, 0, &pb)) {
         zh_push_answer(id, copy(pb, ask.text, ask.text_len) ? ZH_ANSWER_FAILED : ZH_ANSWER_OK, NULL, 0);
@@ -624,11 +653,11 @@ static int32_t win_ask(uint64_t id, const char *json, size_t len) {
         zh_push_answer(id, zwb_url_open((const uint8_t *)ask.text, ask.text_len, 0) ? ZH_ANSWER_FAILED : ZH_ANSWER_OK, NULL, 0);
         rc = ZH_OK;
     } else if (!strcmp(ask.op, "PickFile")) {
-        rc = start_panel(id, 1u, 2u | (ask.many ? 1u : 0u), NULL, 0u, NULL, 0u, false);
+        rc = start_panel(id, 1u, 2u | (ask.many ? 1u : 0u), ask.window_id, ask.prompt, ask.prompt_len, ask.message, ask.message_len, NULL, 0u, ask.start, ask.start_len, false);
     } else if (!strcmp(ask.op, "PickFolder")) {
-        rc = start_panel(id, 1u, 4u | (ask.can_create ? 16u : 0u), NULL, 0u, ask.start, ask.start_len, true);
+        rc = start_panel(id, 1u, 4u | (ask.can_create ? 16u : 0u), ask.window_id, ask.prompt, ask.prompt_len, ask.message, ask.message_len, NULL, 0u, ask.start, ask.start_len, true);
     } else if (!strcmp(ask.op, "SaveFile")) {
-        rc = start_panel(id, 2u, 16u, ask.name, ask.name_len, ask.start, ask.start_len, false);
+        rc = start_panel(id, 2u, 16u, 0u, NULL, 0u, NULL, 0u, ask.name, ask.name_len, ask.start, ask.start_len, false);
     } else if (ask.path && !strcmp(ask.op, "RevealFile")) {
         int32_t s = zwb_os_file_reveal((const uint8_t *)ask.path, ask.path_len);
         if (s == 0) zh_push_answer(id, ZH_ANSWER_OK, NULL, 0);
@@ -717,6 +746,7 @@ static BOOL CALLBACK win_register_once(PINIT_ONCE once, PVOID param, PVOID *ctx)
         .cpu_boot_resume = win_cpu_boot_resume,
         .watcher = &watcher,
         .front = win_front, .stand = win_stand, .place = win_place, .displays = zwb_win_rooms, .native = win_native, .stay = win_stay,
+        .window_native = zwb_win_native_window, .poll_answers = poll_panels, .cancel_panels = zwb_panels_cancel_all,
     };
     s.uses = UINT64_MAX;  // nothing has to be declared
     // Clipboard, OpenUrl, PickFile, PickFolder, SaveFile, RevealFile

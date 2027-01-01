@@ -39,7 +39,9 @@ Ask at the moment when the reason is clear, not when the app starts.
 
 On macOS, Windows and Linux, `desk.ask` also opens native file and folder dialogs (`PickFile`, `PickFolder`, `SaveFile`) and highlights files in the file manager (`RevealFile`). `PickFile` and `PickFolder` work on iOS too.
 
-`types` says which files the dialog shows, as `.md` or `image/png`. Leave it empty for any file. Windows shows every file for now, and Linux desktop portals may not enforce filters either, so check the name you get before you read the file.
+`types` says which files the dialog shows, as `.md` or `image/png`. Leave it empty for any file. `start` picks the opening folder, `window_id` attaches the sheet to a specific desktop window (`0` uses the active window), and `prompt` and `message` override the confirm button and explanatory text where supported. Windows shows every file for now, and Linux desktop portals may not enforce filters either, so check the name you get before you read the file.
+
+A custom desktop host that does not run `zrowui_ui.run` can send asks with `zrowui_host.send_ask(id, ask, zrowui_host.host_caps())` and drain replies with `zrowui_host.poll_answer()` without touching other system or window events. `desktop_panels_cancel_all()` cancels open macOS sheets right away. On Windows, cancellation stops dialogs that have not opened yet.
 
 ```blood app/guide_examples/device.blood#files-desktop
 ```
