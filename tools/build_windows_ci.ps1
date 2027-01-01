@@ -50,8 +50,51 @@ try {
     # 3. Run native tests (when host arch matches target arch)
     if (-not $SkipTests) {
         Write-Host "--- Running Blood tests on Windows ($Arch) ---"
-        & blood test pkg/abi pkg/ffi_shims pkg/gpu_core pkg/gpu_d3d12 pkg/gpu_vulkan pkg/window pkg/services pkg/text_engine pkg/terminal pkg/mobile pkg/platform_windows pkg/zrowui_ui pkg/root_abi
-        if ($LASTEXITCODE -ne 0) { throw "blood test failed" }
+        # Run the 12 non-terminal packages without -k filters (avoids Windows 32 KiB CreateProcess limit).
+        $mainPkgs = @(
+            "pkg/abi", "pkg/ffi_shims", "pkg/gpu_core", "pkg/gpu_d3d12", "pkg/gpu_vulkan",
+            "pkg/window", "pkg/services", "pkg/text_engine", "pkg/mobile",
+            "pkg/platform_windows", "pkg/zrowui_ui", "pkg/root_abi"
+        )
+        & blood test $mainPkgs
+        if ($LASTEXITCODE -ne 0) { throw "blood test failed (core packages)" }
+
+        # POSIX /bin/sh PTY tests cannot run on native Windows; filter only pkg/terminal.
+        $posixSkip = [System.Collections.Generic.HashSet[string]]::new([string[]]@(
+            "zrowui_terminal.end-to-end: live /bin/sh PTY -> vt.Terminal -> PaintSink via FakeHost + attachment_text",
+            "zrowui_terminal.live /bin/sh PTY: OSC 52;? clipboard reply, CMD_KILL, and CMD_CLOSE + Exit event",
+            "zrowui_terminal.live /bin/sh PTY: createPty, write, non-blocking drain into vt, resize, clearScreen, io_ready, close",
+            "zrowui_terminal.regression: pty_write_nonblock returns Again on EAGAIN and preserves IoSession queue"
+        ))
+        $listed = & blood test pkg/terminal --list
+        if ($LASTEXITCODE -ne 0) { throw "blood test pkg/terminal --list failed" }
+        $selected = [System.Collections.Generic.List[string]]::new()
+        $skipped = [System.Collections.Generic.List[string]]::new()
+        foreach ($line in $listed) {
+            if ($line -match '^(.+?)\s+\(depth \d+, [^)]+\)\s*$') {
+                $name = $Matches[1]
+                if ($posixSkip.Contains($name)) {
+                    $skipped.Add($name)
+                } else {
+                    $selected.Add($name)
+                }
+            }
+        }
+        if ($selected.Count -eq 0) { throw "No pkg/terminal tests selected after filtering" }
+        foreach ($name in $skipped) {
+            Write-Host "WARNING: Skipping POSIX /bin/sh PTY test on Windows: $name"
+        }
+        Write-Host "Running $($selected.Count) pkg/terminal tests ($($skipped.Count) POSIX-only skipped)"
+        $testArgs = [System.Collections.Generic.List[string]]::new()
+        $testArgs.Add("test")
+        $testArgs.Add("pkg/terminal")
+        $testArgs.Add("--exact")
+        foreach ($name in $selected) {
+            $testArgs.Add("-k")
+            $testArgs.Add($name)
+        }
+        & blood $testArgs
+        if ($LASTEXITCODE -ne 0) { throw "blood test failed (pkg/terminal)" }
     }
 
     Write-Host "PASS: Windows $Arch build complete -> $OutDir"
