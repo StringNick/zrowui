@@ -516,6 +516,7 @@ uint64_t zh_surface(uint32_t win, uint32_t *kind, uint32_t *generation) {
 }
 
 uint64_t zh_surface_display(void) { return g_system && g_system->display ? (uint64_t)(uintptr_t)g_system->display() : 0u; }
+uint64_t zh_surface_cut(uint32_t win) { return g_system && g_system->cut && win >= ZH_FIRST && win <= ZH_WINDOWS ? (uint64_t)(uintptr_t)g_system->cut(win) : 0u; }
 
 void zh_surface_done(uint32_t win, uint32_t generation) {
     zh_window *w = window_at(win);

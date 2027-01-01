@@ -146,6 +146,10 @@ uint32_t zui_lx_win_carry(uint64_t id) { zlx_win *w = win_at(id); return w ? zlx
 void zui_lx_win_unmark(uint64_t id) { zlx_win *w = win_at(id); if (w) zlx_input_unmark(w); }
 int32_t zui_lx_win_ask_close(uint64_t id) { zlx_win *w = win_at(id); if (!w) return WIN_FAILED; zlx_ask_close(w); return WIN_OK; }
 void zui_lx_win_automation(uint64_t id, uint32_t on) { zlx_win *w = win_at(id); if (w) w->scripted = on != 0u; }
+uint64_t zui_lx_win_cut(uint64_t surface) {
+    const zlx_win *w = zlx_win_of((void *)(uintptr_t)surface);
+    return w && zlx_frame_cuts(w) ? (uint64_t)(uintptr_t)w->cut : 0u;
+}
 uint64_t zui_lx_display(void) { return (uint64_t)(uintptr_t)zlx.display; }
 
 // `cmd` as the menu knows it: 1 minimize, 2 zoom, 3 full screen.

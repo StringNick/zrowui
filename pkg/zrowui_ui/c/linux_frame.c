@@ -1,9 +1,10 @@
 // The frame of a window on a desktop that draws none for it (GNOME, Weston): a bar with buttons, a shadow, and edges to pull. Four surfaces around the one of
-// the app, in the color of the app.
+// the app, in the color of the app. The lower one lies under the app, which leaves its lower corners out (`zlx_win.cut`), so that the round edge shows there.
 #if defined(__linux__) && !defined(__ANDROID__)
 #include "linux_host.h"
 
 #include <math.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -17,12 +18,11 @@ uint32_t zlx_frame_bar(const zlx_win *o) { return has_bar(o) ? ZLX_BAR : 0u; }
 
 static float clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
 
-// How far a point is outside of the window, whose upper corners are round.
+// How far a point is outside of the window, whose corners are round.
 static float outside(const zlx_win *o, float x, float y) {
     float w = (float)o->w, top = -(float)ZLX_BAR, bottom = (float)o->h, r = has_edges(o) ? (float)RADIUS : 0.0f;
     float cx = w * 0.5f, dx = fabsf(x - cx) - w * 0.5f;
     float dy = y < (top + bottom) * 0.5f ? top - y : y - bottom;
-    if (y >= (top + bottom) * 0.5f) r = 0.0f;
     dx += r;
     dy += r;
     float ax = dx > 0.0f ? dx : 0.0f, ay = dy > 0.0f ? dy : 0.0f;
@@ -122,18 +122,46 @@ static void place(zlx_win *o, zlx_piece *p, int32_t x, int32_t y, int32_t w, int
         p->sub = NEW(zlx.subcompositor, wl_subcompositor_get_subsurface, wl_subsurface, NULL, p->surface, o->surface);
         if (zlx.viewporter) p->viewport = NEW(zlx.viewporter, wp_viewporter_get_viewport, wp_viewport, NULL, p->surface);
     }
+    if (p == &o->pieces[BOTTOM]) REQ(p->sub, wl_subsurface_place_below, o->surface);
     *p = (zlx_piece){ p->surface, p->sub, p->viewport, x, y, w, h, p->shown };
     REQ(p->sub, wl_subsurface_set_position, x, y);
     draw(o, p);
 }
 
+// Of a pixel on the round edge the frame draws all, so the app leaves out each one that is not whole inside.
+static void put_cut(zlx_win *o) {
+    float r = has_edges(o) ? (float)RADIUS * o->scale : 0.0f, in = r - 0.5f;
+    memset(o->cut, 0, sizeof o->cut);
+    for (uint32_t row = 0; row < ZLX_CUT_ROWS && (float)row + 0.5f < r; row++) {
+        float up = r - (float)row - 0.5f, across = sqrtf(fmaxf(in * in - up * up, 0.0f));
+        o->cut[1 + row] = (uint32_t)fmaxf(ceilf(in - across), 0.0f);
+        if (o->cut[1 + row]) o->cut[0] = row + 1u;
+    }
+}
+
+bool zlx_frame_cuts(const zlx_win *o) { return o->own_frame && !o->titlebar && zlx.subcompositor; }
+
+// The compositor need not blend where the app covers all. NULL: it finds out for itself.
+static void put_opaque(const zlx_win *o) {
+    void *region = zlx_frame_cuts(o) ? NEW(zlx.compositor, wl_compositor_create_region, wl_region, NULL) : NULL;
+    if (region) REQ(region, wl_region_add, 0, 0, (int32_t)o->w, (int32_t)o->h);
+    if (region && o->cut[0]) {
+        REQ(region, wl_region_subtract, 0, (int32_t)o->h - RADIUS, RADIUS, RADIUS);
+        REQ(region, wl_region_subtract, (int32_t)o->w - RADIUS, (int32_t)o->h - RADIUS, RADIUS, RADIUS);
+    }
+    REQ(o->surface, wl_surface_set_opaque_region, region);
+    zlx_drop(&region, wl_region_destroy);
+}
+
 void zlx_frame_put(zlx_win *o) {
-    int32_t m = has_edges(o) ? ZLX_MARGIN : 0, w = (int32_t)o->w, h = (int32_t)o->h;
+    int32_t m = has_edges(o) ? ZLX_MARGIN : 0, w = (int32_t)o->w, h = (int32_t)o->h, under = m ? RADIUS : 0;
+    put_cut(o);
+    put_opaque(o);
     if (!has_bar(o)) { m = 0; place(o, &o->pieces[TOP], 0, 0, 0, 0); }
     else place(o, &o->pieces[TOP], -m, -ZLX_BAR - m, w + 2 * m, ZLX_BAR + m);
-    place(o, &o->pieces[LEFT], -m, 0, m, h);
-    place(o, &o->pieces[RIGHT], w, 0, m, h);
-    place(o, &o->pieces[BOTTOM], -m, h, w + 2 * m, m);
+    place(o, &o->pieces[LEFT], -m, 0, m, h - under);
+    place(o, &o->pieces[RIGHT], w, 0, m, h - under);
+    place(o, &o->pieces[BOTTOM], -m, h - under, w + 2 * m, m + under);
 }
 
 // The bar alone. The next commit of the window shows it.
@@ -143,6 +171,7 @@ void zlx_frame_colour(zlx_win *o, uint32_t bg) {
     if (bg == o->bg) return;
     o->bg = bg;
     redraw(o);
+    if (o->pieces[BOTTOM].shown) draw(o, &o->pieces[BOTTOM]);
 }
 
 void zlx_frame_hover(zlx_win *o, uint32_t hit) {
