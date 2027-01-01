@@ -777,6 +777,15 @@ static int ensure_win_class(void) {
     return 1;
 }
 
+// In the middle of what the taskbar leaves free. A window that is larger than that gets smaller: its title bar would be above the screen, where no hand reaches it.
+static void center_in_work(const RECT *work, int *x, int *y, int *w, int *h) {
+    int room_w = work->right - work->left, room_h = work->bottom - work->top;
+    if (*w > room_w) *w = room_w;
+    if (*h > room_h) *h = room_h;
+    *x = work->left + (room_w - *w) / 2;
+    *y = work->top + (room_h - *h) / 2;
+}
+
 int32_t zwb_win_open(
     zw_params params, const uint8_t *title, size_t title_len,
     uint64_t host_ptr, uint64_t gpu_device,
@@ -829,8 +838,7 @@ int32_t zwb_win_open(
         win_x = (int)(params.x * mon_scale);
         win_y = (int)(params.y * mon_scale);
     } else {
-        win_x = work.left + ((work.right - work.left) - win_w) / 2;
-        win_y = work.top + ((work.bottom - work.top) - win_h) / 2;
+        center_in_work(&work, &win_x, &win_y, &win_w, &win_h);
     }
 
     HWND hwnd = CreateWindowExW(
@@ -858,8 +866,7 @@ int32_t zwb_win_open(
             new_x = (int)(params.x * w->scale);
             new_y = (int)(params.y * w->scale);
         } else {
-            new_x = work.left + ((work.right - work.left) - new_w) / 2;
-            new_y = work.top + ((work.bottom - work.top) - new_h) / 2;
+            center_in_work(&work, &new_x, &new_y, &new_w, &new_h);
         }
         SetWindowPos(hwnd, NULL, new_x, new_y, new_w, new_h, SWP_NOZORDER | SWP_NOACTIVATE);
     }
