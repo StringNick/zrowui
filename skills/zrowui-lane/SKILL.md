@@ -94,6 +94,97 @@ Several questions that belong together (create, upload, then send) are **one** r
 
 `run_windows_jobs<State, Win, Msg, Job>(state, asks, jobs)` is `run_windows` with the lane; the threads and the end are as above. `update` of `Windows` has no lane, so the state keeps what it wants done: `asks: fn(mut State) -> Vec<Job>` takes it out once in each turn (`std.mem.replace(mut s.jobs, [])`). An answer comes to `Windows.update` with `from: .None` and an empty event. A descriptor or a process to wait for needs no worker: `run_windows_with`, see the skill `zrowui`.
 
+## With an `App` (`run_of`, `PhoneStage`)
+
+Drain a lane in `App.answers(mut s, mut desk) -> bool`, never in `settle` (`settle` runs only on dirty, animating, or first frames in both `run_of` and `PhoneStage`, and has no `Desk`). Box the linear `LaneDesk` with `std.hot.try_box_new` so `WordsApp` stays non-linear (`std.Storable`), then wake the loop with `zrowui_host.HostWake` (`LoopWake`). Return `true` only when state changed; returning `false` asks for no rebuild, so a resting app builds and draws nothing unless something else already dirtied the views (input, a due timer such as `after(0)`, or a system event — arming `desk.after` alone builds nothing on that turn, while a delivered `desk.ask` answer calls `App.system` and marks the frame dirty). `run_of` does not own the lane, so call `jobs.stop()` before `worker.join_ok()`, then take out and close the boxed `LaneDesk` before `jobs.close()`.
+
+The compiling example below comes verbatim from `app/guide_examples/lane.blood` (alongside `Job`, `WordsMsg`, `Words`, `beside`, and `words_view`):
+
+```blood
+const WORDS_DESK_KEY: std.hot.BoxKey<zrowui_lane.LaneDesk<Job, WordsMsg>> = std.hot.box_key<zrowui_lane.LaneDesk<Job, WordsMsg>>()
+
+pub struct WordsApp {
+    pub lane_box: u64
+    pub path: str
+    pub line: str
+}
+
+fn WordsApp.apply(mut s: WordsApp, move msg: WordsMsg, mut _desk: zrowui_host.Desk) {
+    match move msg {
+        .Count => {
+            s.line = "Reading…"
+            let .Claimed(ticket) = std.hot.try_box_ticket<zrowui_lane.LaneDesk<Job, WordsMsg>>(s.lane_box, WORDS_DESK_KEY) else { return }
+            let (lease, lane) = std.hot.box_open<zrowui_lane.LaneDesk<Job, WordsMsg>>(move ticket)
+            let _ = lane.send(.CountWords(s.path.clone()))
+            std.hot.box_restore<zrowui_lane.LaneDesk<Job, WordsMsg>>(move lease, move lane)
+        }
+        .Counted(n) => s.line = "$n words"
+        .Failed(why) => s.line = why
+    }
+}
+
+impl zrowui_ui.App<WordsMsg> for WordsApp {
+    fn view(mut s: WordsApp, _screen: zrowui_host.Screen) -> zrowui_ui.View<WordsMsg> {
+        words_view(Words { path: s.path.clone(), line: s.line.clone() })
+    }
+    fn update(mut s: WordsApp, move msg: WordsMsg, move _ev: zrowui_ui.UiEvent, mut desk: zrowui_host.Desk) {
+        s.apply(move msg, mut desk)
+    }
+    fn system(mut _s: WordsApp, move _e: zrowui_host.SystemEvent, mut _desk: zrowui_host.Desk) {}
+    fn answers(mut s: WordsApp, mut desk: zrowui_host.Desk) -> bool {
+        let .Claimed(ticket) = std.hot.try_box_ticket<zrowui_lane.LaneDesk<Job, WordsMsg>>(s.lane_box, WORDS_DESK_KEY) else { return false }
+        let (lease, lane) = std.hot.box_open<zrowui_lane.LaneDesk<Job, WordsMsg>>(move ticket)
+        let got = lane.poll()
+        std.hot.box_restore<zrowui_lane.LaneDesk<Job, WordsMsg>>(move lease, move lane)
+        let changed = false
+        for m in move got {
+            s.apply(move m, mut desk)
+            changed = true
+        }
+        changed
+    }
+}
+
+pub fn box_words_lane(move d: zrowui_lane.LaneDesk<Job, WordsMsg>) -> u64 {
+    match std.hot.try_box_new<zrowui_lane.LaneDesk<Job, WordsMsg>>(move d) {
+        .Ok(h) => h,
+        .Err(back) => { back.close(); 0u64 },
+    }
+}
+
+pub fn close_words_lane(handle: u64) {
+    if handle != 0u64 {
+        if std.hot.try_box_into_inner<zrowui_lane.LaneDesk<Job, WordsMsg>>(handle) is .Some(d) {
+            d.close()
+        }
+    }
+}
+
+pub fn run_words_app(path: str) -> i32 needs {
+    zrowui_ui.Native, zrowui_host.HostWakeC, std.sys.Fs, std.tasks.Tasks,
+} {
+    provide { zrowui_host.HostWake } {
+        let jobs: zrowui_lane.Lane<Job, WordsMsg> = zrowui_lane.Lane.new()
+        let port = jobs.port
+        let lane_box = box_words_lane(jobs.desk())
+        let rc = 0i32
+        scope {
+            let worker = fork { beside(port) }
+            // `run_of` does not own the lane: stop it before joining the worker.
+            rc = zrowui_ui.run_of<WordsApp, WordsMsg>(
+                zrowui_ui.AppConfig.default_with("Words", 480u32, 320u32),
+                WordsApp { lane_box: lane_box, path: path.clone(), line: "" },
+            )
+            jobs.stop()
+            worker.join_ok()
+        }
+        close_words_lane(lane_box)
+        jobs.close()
+        rc
+    }
+}
+```
+
 ## With a loop of your own
 
 An app that does not use `run_jobs` keeps the `LaneDesk` and asks it once a turn: `for a in move desk.poll() { apply(mut state, move a) }` (or `desk.poll_up_to(cap)` to bound work per frame). `desk.send_urgent(ask)` jumps ahead of queued normal asks. An answer wakes the loop (`LoopWake`). `desk.busy()` is true while something is on its way.

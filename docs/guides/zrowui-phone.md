@@ -9,7 +9,7 @@ A phone app implements `App`. It has the `view` and `update` that you know, and 
 ```blood app/guide_examples/phone.blood#app
 ```
 
-`desk` is how the app asks the phone for something, here for a small tap in the hand.
+`desk` is how the app asks the phone for something, here for a small tap in the hand. If the app has a background worker (`zrowui_lane`), drain its answers in `App.answers(mut s, mut desk) -> bool` rather than `settle`: `answers` runs on every wake before the frame (including at rest) and can call `desk.after`, `desk.ask`, or `desk.haptic`. Return `true` only when the view must rebuild (returning `false` builds nothing unless something else already dirtied the views — input, a due timer such as `after(0)`, or a system event; `desk.after` alone builds nothing on the arming turn, while a delivered `desk.ask` answer runs `system` and marks the frame dirty).
 
 ## Pages
 
