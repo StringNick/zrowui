@@ -633,6 +633,10 @@ void zh_set_ground(uint32_t win, uint32_t rgb) {
     s->ground(win, rgb);
 }
 void zh_set_cursor(uint32_t win, int32_t kind) { const zh_system *s = system_of(win); if (s && s->cursor) s->cursor(win, kind); }
+int32_t zh_park(uint32_t win, uint64_t iosurface, uint32_t w, uint32_t h, uint32_t mode) {
+    const zh_system *s = system_of(win);
+    return (s && s->park) ? s->park(win, iosurface, w, h, mode) : 0;
+}
 
 void zh_set_editor(uint32_t win, const uint32_t *u, size_t un, const float *f, size_t fn, const uint8_t *text, size_t text_len) {
     const zh_system *s = system_of(win);

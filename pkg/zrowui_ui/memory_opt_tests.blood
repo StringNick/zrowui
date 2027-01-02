@@ -157,7 +157,8 @@ test "PIXELS: pinned image drops CPU copy on ACK, survives idle frames, handles 
         ]))
         let _ = s.step_frame()?
         // Only Metal currently handles IMAGE_PINNED ACK and frees the CPU copy; Vulkan/D3D12 retain it as fallback.
-        if std.os.target() is .MacOs {
+        let pins = s.engine.renderer.gpu.pins_images()
+        if pins {
             assert payload_len_of(s, id_fit) == 0u64
             assert payload_cap_of(s, id_fit) == 0u64
         } else {
@@ -171,7 +172,7 @@ test "PIXELS: pinned image drops CPU copy on ACK, survives idle frames, handles 
         // Resize-update while pinned updates texture without retaining CPU copy (Metal) or updates CPU copy (others).
         let blue = make_solid_rgba(24u32, 24u32, 30u8, 120u8, 240u8, 255u8)
         assert s.update_image_rgba(id_fit, 24u32, 24u32, blue.view_of())
-        if std.os.target() is .MacOs {
+        if pins {
             assert payload_len_of(s, id_fit) == 0u64
         } else {
             assert payload_len_of(s, id_fit) == 24u64 * 24u64 * 4u64
@@ -270,6 +271,84 @@ test "PIXELS: opaque sibling occlusion skips covered photo upload and preserves 
     }
 }
 
+test "idle park clear: completed past committed, mid-failure retry race, never clears on timeout" {
+    let l = HostLoop.new(1u32)
+    let st0 = zrowui_gpu_core.LayerStats { committed: 2u32, completed: 2u32, presented: 0u32, gpu_errors: 0u32, first_present_ns: 0u64, last_gpu_ns: 1u64, last_present_ns: 0u64 }
+    arm_idle_clear(mut l, st0, 2u64, 1000u64)
+    assert step_idle_clear(mut l, st0, 2u64, 50_000_000u64) == 0u32
+    // An old/unrelated completion without a new submit must not drop the cover.
+    let st_old = zrowui_gpu_core.LayerStats { committed: 3u32, completed: 3u32, presented: 0u32, gpu_errors: 0u32, first_present_ns: 0u64, last_gpu_ns: 1u64, last_present_ns: 0u64 }
+    assert step_idle_clear(mut l, st_old, 2u64, 50_000_000u64) == 0u32
+    // Mid-failure interleaving: gpu_errors incremented before completed for committed=3.
+    let st_mid_err = zrowui_gpu_core.LayerStats { committed: 3u32, completed: 2u32, presented: 0u32, gpu_errors: 1u32, first_present_ns: 0u64, last_gpu_ns: 1u64, last_present_ns: 0u64 }
+    assert step_idle_clear(mut l, st_mid_err, 3u64, 50_000_000u64) == 0u32
+    // Retry 1 snapshots committed=3, errors=1, submits=3 (120 ms backoff).
+    assert step_idle_clear(mut l, st_mid_err, 3u64, 120_001_000u64) == 2u32
+    // Retry 1 submits (submits=4, committed=4), then the OLD failure finishes (completed=3, errors=1).
+    // Must NOT clear because completed (3) is not past pre-retry committed (3).
+    let st_old_done = zrowui_gpu_core.LayerStats { committed: 4u32, completed: 3u32, presented: 0u32, gpu_errors: 1u32, first_present_ns: 0u64, last_gpu_ns: 1u64, last_present_ns: 0u64 }
+    assert step_idle_clear(mut l, st_old_done, 4u64, 130_000_000u64) == 0u32
+    // Exhausted retries back off and NEVER drop the valid cover on timeout alone.
+    assert step_idle_clear(mut l, st_old_done, 4u64, 240_001_000u64) == 2u32
+    assert step_idle_clear(mut l, st_old_done, 4u64, 490_001_000u64) == 2u32
+    assert step_idle_clear(mut l, st_old_done, 4u64, 990_001_000u64) == 0u32
+    assert l.clear_idle_after_present
+    assert l.clear_idle_retries == 3u32
+    // Late error on frame 5 followed by frame 6 completing between polls: first error observation is already 6/6.
+    // Rebaselines past committed=6 and triggers ONE bounded recovery submit (retries=4) regardless of in-flight count.
+    let st_final_err_done = zrowui_gpu_core.LayerStats { committed: 6u32, completed: 6u32, presented: 0u32, gpu_errors: 2u32, first_present_ns: 0u64, last_gpu_ns: 1u64, last_present_ns: 0u64 }
+    assert step_idle_clear(mut l, st_final_err_done, 6u64, 1_000_000_000u64) == 2u32
+    assert l.clear_idle_after_present
+    assert l.clear_idle_retries == 4u32
+    // Still covered while awaiting recovery frame 7; a second failed frame 7 advances counters and rebaselines without restarting retries.
+    let st_second_err = zrowui_gpu_core.LayerStats { committed: 7u32, completed: 7u32, presented: 0u32, gpu_errors: 3u32, first_present_ns: 0u64, last_gpu_ns: 1u64, last_present_ns: 0u64 }
+    assert step_idle_clear(mut l, st_second_err, 7u64, 1_020_000_000u64) == 0u32
+    assert l.clear_idle_retries == 4u32
+    // A subsequent clean frame 8 clears without needing a rebind or dirty re-arm.
+    let st_late_anim_ok = zrowui_gpu_core.LayerStats { committed: 8u32, completed: 8u32, presented: 0u32, gpu_errors: 3u32, first_present_ns: 0u64, last_gpu_ns: 1u64, last_present_ns: 0u64 }
+    assert step_idle_clear(mut l, st_late_anim_ok, 8u64, 1_050_000_000u64) == 1u32
+    assert !l.clear_idle_after_present
+    // Background-interrupted rebind re-arms baseline and resets retry budget.
+    arm_idle_clear(mut l, st_late_anim_ok, 8u64, 1_100_000_000u64)
+    assert l.clear_idle_retries == 0u32
+    assert step_idle_clear(mut l, st_late_anim_ok, 8u64, 1_110_000_000u64) == 0u32
+    // Clean GPU completion past committed=8 clears even when occluded CAMetalLayer keeps presented == 0 and first_present_ns == 0.
+    let st_ok = zrowui_gpu_core.LayerStats { committed: 9u32, completed: 9u32, presented: 0u32, gpu_errors: 3u32, first_present_ns: 0u64, last_gpu_ns: 1u64, last_present_ns: 0u64 }
+    assert step_idle_clear(mut l, st_ok, 9u64, 1_120_000_000u64) == 1u32
+    assert !l.clear_idle_after_present
+}
+
+test "memory: update_image_rgba keeps gpu_pinned across Vulkan->Metal switch and refused switch keeps backend fields" {
+    provide {
+        zrowui_ffi_shims.EventRingC, zrowui_ffi_shims.ThreadShimC, zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_metal.MetalShadersC, zrowui_gpu_d3d12.D3D12ShadersC,
+        zrowui_gpu_vulkan.VkDlBridgeC, zrowui_gpu_vulkan.VkSpvC, std.sys.Host,
+    } {
+        let cfg = AppConfig.default_with("pin-vk-switch", 64u32, 64u32)
+        cfg.gpu_backend = .Vulkan
+        let s = AppSession.new<MemOptMsg>(cfg)?
+        defer s.close()
+        let px: Vec<u8> = Vec.filled(64u64, 128u8)
+        let id = s.upload_image_rgba(4u32, 4u32, px.view_of())
+        assert id != 0u64
+        let px2: Vec<u8> = Vec.filled(64u64, 200u8)
+        assert s.engine.update_image_rgba(id, 4u32, 4u32, px2.view_of())
+        assert s.engine.image_payloads[0u64].gpu_pinned
+        assert s.engine.image_payloads[0u64].pixels.len() == 64u64
+        // Switch back to Metal while pixels are still present: allowed, and pin request stays true for Metal upload.
+        s.set_gpu_backend(.Metal)
+        assert s.gpu_backend == .Metal
+        assert s.config.gpu_backend == .Metal
+        assert s.engine.image_payloads[0u64].gpu_pinned
+        // Simulate an already-ACKed GPU-only pinned image: switch refusal must keep both public backend selectors synced.
+        s.engine.image_payloads[0u64].pixels = []
+        s.set_gpu_backend(.Vulkan)
+        assert s.gpu_backend == .Metal
+        assert s.config.gpu_backend == .Metal
+        assert s.engine.gpu_backend() == .Metal
+    }
+}
+
 test "memory: ASCII ellipsis cache key separation, non-ASCII fallback, and 1.25x slab growth" {
     provide {
         zrowui_ffi_shims.EventRingC, zrowui_ffi_shims.ThreadShimC, zrowui_text_engine.HbC,
@@ -315,6 +394,61 @@ test "memory: ASCII ellipsis cache key separation, non-ASCII fallback, and 1.25x
         let idx_off = s.reconciler.nodes[sl_off.to_u64()].handle.index.to_u64()
         assert s.engine.text_leaves[idx_off].key != key_on
         assert s.engine.text_leaves[idx_off].narrow[0] == s.engine.text_leaves[idx_off].natural[0]
+
+        // Regression: .no_wrap().max_lines(2).ellipsis() MUST keep its width-dependent TextProfile.
+        s.mount(col<MemOptMsg>(Style.new().size(320.0f32, 240.0f32), [
+            text<MemOptMsg>("Alpha beta gamma delta epsilon zeta", Style.new().font_size(14.0f32).no_wrap().max_lines(2u32).ellipsis()).with_test_id("ell-2"),
+            text<MemOptMsg>("C++", Style.new().font_size(14.0f32)).with_test_id("cpp-txt"),
+        ]))
+        let _ = s.step_frame()?
+        let .Some(sl_e2) = s.reconciler.find_slot_by_test_id("ell-2") else { assert false; return }
+        let idx_e2 = s.reconciler.nodes[sl_e2.to_u64()].handle.index.to_u64()
+        assert !s.engine.text_leaves[idx_e2].profile.is_empty()
+        // Regression: "C++" contains adjacent '+' (UAX#14 Pr/Pr breakable), so it MUST keep its profile.
+        let .Some(sl_cpp) = s.reconciler.find_slot_by_test_id("cpp-txt") else { assert false; return }
+        let idx_cpp = s.reconciler.nodes[sl_cpp.to_u64()].handle.index.to_u64()
+        assert !s.engine.text_leaves[idx_cpp].profile.is_empty()
+        // Regression: upload_image_rgba_fit rejects overflowing dimensions cleanly.
+        let tiny = make_solid_rgba(2u32, 2u32, 1u8, 2u8, 3u8, 255u8)
+        assert s.upload_image_rgba_fit(0x8000_0000u32, 0x8000_0000u32, tiny.view_of(), 64u32, 64u32) == 0u64
+    }
+}
+
+test "PIXELS: opacity(0) and bordered solid siblings do not occlude photo behind them" {
+    provide {
+        zrowui_ffi_shims.EventRingC, zrowui_ffi_shims.ThreadShimC, zrowui_text_engine.HbC,
+        zrowui_gpu_metal.MetalC, zrowui_gpu_d3d12.D3D12C, zrowui_gpu_metal.MetalShadersC, zrowui_gpu_d3d12.D3D12ShadersC,
+        zrowui_gpu_vulkan.VkDlBridgeC, zrowui_gpu_vulkan.VkSpvC, std.sys.Host,
+    } {
+        let cfg = AppConfig.default_with("occ-reg", 64u32, 64u32)
+        cfg.clear_color = rgb(10u8, 12u8, 16u8)
+        let s = AppSession.new<MemOptMsg>(cfg)?
+        defer s.close()
+        let red = make_solid_rgba(32u32, 32u32, 240u8, 20u8, 20u8, 255u8)
+        let id = s.upload_image_rgba_owned(32u32, 32u32, move red)
+        // Invisible opacity(0) full-size solid cover must NOT cull the photo behind it.
+        s.mount(box_view<MemOptMsg>(Style.new().size(64.0f32, 64.0f32).clip(true), [
+            image_view<MemOptMsg>(id, Style.new().position(.Absolute).left(0.0f32).top(0.0f32).size(64.0f32, 64.0f32)),
+            box_view<MemOptMsg>(Style.new().position(.Absolute).left(0.0f32).top(0.0f32).size(64.0f32, 64.0f32).background_color(rgb(0u8, 200u8, 0u8)).opacity(0.0f32), []),
+        ]))
+        let _ = s.step_frame()?
+        let p_op = s.pixel_at(32u32, 32u32)
+        assert p_op.r > 200u8 && p_op.g < 40u8
+        // Solid padding-box background with a transparent border must NOT cull the photo behind the border ring.
+        s.mount(box_view<MemOptMsg>(Style.new().size(64.0f32, 64.0f32).clip(true), [
+            image_view<MemOptMsg>(id, Style.new().position(.Absolute).left(0.0f32).top(0.0f32).size(64.0f32, 64.0f32)),
+            box_view<MemOptMsg>(Style.new().position(.Absolute).left(0.0f32).top(0.0f32).size(64.0f32, 64.0f32).background_color(rgb(0u8, 200u8, 0u8)).border(8.0f32, rgba(0u8, 0u8, 0u8, 0u8)), []).with_test_id("bd-cov"),
+        ]))
+        let .Some(bd_slot) = s.reconciler.find_slot_by_test_id("bd-cov") else { assert false; return }
+        let bd_h = s.reconciler.nodes[bd_slot.to_u64()].handle
+        let _ = s.engine.set_style_prop(bd_h, zrowui_core_tree.PROP_BACKGROUND_CLIP, 1u64)
+        let _ = s.step_frame()?
+        let p_bd = s.pixel_at(2u32, 32u32)
+        assert p_bd.r > 200u8 && p_bd.g < 40u8
+        s.queue_free_image(id)
+        s.mount(box_view<MemOptMsg>(Style.new().size(64.0f32, 64.0f32).background_color(rgb(10u8, 12u8, 16u8)), []))
+        let _ = s.step_frame()?
+        assert mem_picture_stats(s).textures == 0u64
     }
 }
 

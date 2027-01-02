@@ -20,6 +20,7 @@
 @end
 
 UIView *zh_ios_view(void);
+id zh_ios_gpu_device(void);
 ZhTextInput *zh_ios_input(void);
 UIViewController *zh_ios_controller(void);
 void zh_ios_put_screen(void);

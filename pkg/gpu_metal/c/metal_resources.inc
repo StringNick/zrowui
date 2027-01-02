@@ -1115,7 +1115,10 @@ void zr_mtl_surface_reset(zr_mtl_surface *surface) {
         s->keep_count = 0;
         if (wait_idle(s, 0) == 0) s->readback = nil;
         if (s->bound) {
+#if !TARGET_OS_IPHONE
+            // App-thread mutation of CAMetalLayer.presentsWithTransaction on iOS breaks D2D and can stall occluded unpark presentation.
             s->bound.presentsWithTransaction = YES;
+#endif
             s->binds++;
         }
     }
