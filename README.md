@@ -25,13 +25,23 @@ On Linux, install Git, Clang 16 or later and the HarfBuzz development headers. A
 sudo apt install curl ca-certificates git clang lld llvm libharfbuzz-dev libwayland-client0 libxkbcommon0 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core
 ```
 
+On Windows 10/11 x64, install Git, Visual Studio Build Tools (C++ x64 workload and Windows SDK), and LLVM (`clang.exe` and `lld-link.exe`). Set `BLOOD_CC` to `C:\Program Files\LLVM\bin\clang.exe` if Clang is not already configured as the C compiler.
+
 Install on Linux with glibc 2.38 or newer (x86-64-v3 or arm64) or a Mac with Apple silicon:
 
 ```sh
 curl -fsSL https://ui.zrow.dev/install.sh | sh
 ```
 
-The installer puts `zrowui` in `~/.zrowui/bin`. It keeps Blood if it finds it in `PATH` or `~/.blood/bin`. Otherwise it installs Blood 0.0.29. Open a new terminal or run the `export` command it prints.
+Install on Windows (PowerShell x64):
+
+```powershell
+irm https://ui.zrow.dev/install.ps1 | iex
+```
+
+Prebuilt `zrowui-windows-x86_64.zip` release archives start with the release after `v0.4.2`; until then, build from source below.
+
+The installer puts `zrowui` in `~/.zrowui/bin` (`%USERPROFILE%\.zrowui\bin` on Windows). It keeps Blood if it finds it in `PATH` or `~/.blood/bin`. Otherwise it installs Blood 0.0.29 (`%USERPROFILE%\.blood\toolchains\v0.0.29\bin` on Windows). Open a new terminal or run the `export` command it prints.
 
 Make an app and open its window. The first build takes a few minutes.
 
@@ -62,7 +72,9 @@ Paste this into Claude Code, Codex, Cursor or another one, and say what you want
 Make a native app with zrowui, a UI framework for the Blood language.
 
 1. Install the tools: curl -fsSL https://ui.zrow.dev/install.sh | sh
-   Then put ~/.zrowui/bin and ~/.blood/bin in PATH.
+   On Windows (PowerShell x64): irm https://ui.zrow.dev/install.ps1 | iex
+   (If no prebuilt Windows zip exists yet for the latest release, build from source in README.md.)
+   Then put ~/.zrowui/bin and ~/.blood/bin (or the Windows Blood toolchain bin) in PATH.
 2. Run: zrowui new my-app && cd my-app && blood pkg lock
    You get a small app that runs, a test, and the zrowui skills in .agents/skills.
    The first build takes a few minutes.
@@ -116,6 +128,40 @@ blood run app
 ```
 
 Save the `export` line in your shell profile for future terminals.
+
+On Windows (PowerShell x64, with Git, VS Build Tools C++ x64 + Windows SDK, and LLVM installed):
+
+```powershell
+$env:BLOOD_CC = "C:\Program Files\LLVM\bin\clang.exe"
+$ver = "0.0.29"
+$base = "https://github.com/anomalyco/blood/releases/download/v$ver"
+$zip = "$env:TEMP\blood-$ver-windows-x86_64.zip"
+$sums = "$env:TEMP\blood-SHA256SUMS.txt"
+$dir = "$env:USERPROFILE\.blood\toolchains\v$ver"
+Invoke-WebRequest "$base/blood-$ver-windows-x86_64.zip" -OutFile $zip
+Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile $sums
+$want = ((Get-Content $sums | Where-Object { $_ -match "\s+\*?blood-$ver-windows-x86_64\.zip$" } | Select-Object -First 1) -split '\s+')[0]
+if (-not $want -or (Get-FileHash $zip -Algorithm SHA256).Hash -ine $want) { throw "SHA-256 mismatch" }
+Expand-Archive $zip -DestinationPath $dir -Force
+Remove-Item $zip, $sums
+$bloodBin = (Get-ChildItem $dir -Recurse -Filter blood.exe | Select-Object -First 1).DirectoryName
+$env:PATH = "$bloodBin;$env:USERPROFILE\.zrowui\bin;$env:PATH"
+
+git clone --depth 1 https://github.com/StringNick/zrowui.git
+cd zrowui
+blood pkg fetch
+blood build app\zrowui_cli --release -o target\zrowui.exe
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.zrowui\bin" | Out-Null
+Copy-Item target\zrowui.exe "$env:USERPROFILE\.zrowui\bin\zrowui.exe" -Force
+cd ..
+zrowui new my-app --rev "$(git -C zrowui rev-parse HEAD)"
+cd my-app
+blood pkg lock
+blood build app --release -o my-app.exe
+.\my-app.exe
+```
+
+Add `$bloodBin` and `$env:USERPROFILE\.zrowui\bin` (and `BLOOD_CC`) to your user environment variables for future terminals.
 
 </details>
 
@@ -321,7 +367,7 @@ macOS is the platform we run every day. The others are at different stages.
 | **iOS arm64** (UIKit + Metal) | `pkg/platform_ios`, `pkg/gpu_metal` | Verified on a real iPhone 15 Pro Max: 120 Hz ProMotion, Direct-to-Display scanout, embedded prebuilt Metal shaders, touch, safe areas, `zrowui run ios`, `zrowui pack ios`, and `zrowui export ios` |
 | **Android arm64** (JNI + Vulkan) | `pkg/platform_android`, `pkg/gpu_vulkan` | Run on a phone with Android 17: touch, the back gesture, the keyboard, notices, camera and sensors. `zrowui run android`, `zrowui pack android`, and `zrowui export android`. Built-in effects are drawn. So are [shaders of your own](https://ui.zrow.dev/docs/guide/zrowui-shaders/), of which one was seen on that phone |
 | **Linux x86_64, arm64** (Wayland + Vulkan) | `pkg/platform_linux`, `pkg/gpu_vulkan` | Opens a window on Wayland: keyboard, input methods, touchpad, clipboard, own title bar where the desktop draws none. Run on x86_64 with an NVIDIA card and with Vulkan in software (llvmpipe), under sway, Weston and COSMIC. First picture of a small app in **6.1 ms** warm / **7.2 ms** cold ([measured](https://ui.zrow.dev/compare/#linux)); AMD and Intel cards were not run. Several windows, notifications and the trash through `desktop_*`. File dialogs through the desktop portal. No X11 session, menu bar, tray or screen readers yet. Built-in effects and [shaders of your own](https://ui.zrow.dev/docs/guide/zrowui-shaders/) are drawn. Without a screen: `tools/linux/run.sh` in Docker |
-| **Windows x86_64, arm64** (Win32 + D3D12) | `pkg/platform_windows`, `pkg/gpu_d3d12` | Opens one or several windows on Windows 11 x86_64: keyboard, clipboard, live resize, built-in effects. `zrowui shaders` writes the HLSL of your own shaders, which was not run there yet. Apps are cross-compiled on a Mac. arm64 is compiled and not run, and screen readers see only the window |
+| **Windows x86_64, arm64** (Win32 + D3D12) | `pkg/platform_windows`, `pkg/gpu_d3d12` | Opens one or several windows on Windows 11 x86_64: keyboard, clipboard, multi-button mouse capture, live resize, DPI 100–200% clamping, tray icons (`TaskbarCreated` recovery), built-in effects. Builds natively on Windows (VS Build Tools + LLVM + Blood 0.0.29) or cross-compiles on macOS/Linux via `tools/windows/cc.c`. `zrowui shaders` writes the HLSL of your own shaders, which was not run there yet. arm64 is compiled and not run, and screen readers see only the window |
 
 [How each of them was verified](docs/CROSS_PLATFORM_VERIFICATION.md)
 
@@ -330,6 +376,7 @@ macOS is the platform we run every day. The others are at different stages.
 ```sh
 blood run app/counter_demo      # opens a window
 blood test pkg/zrowui_ui        # tests of the UI package
+# On Windows (Developer PowerShell): .\tools\build_windows_ci.ps1 -Arch x64
 ```
 
 | Folder | What is in it |
