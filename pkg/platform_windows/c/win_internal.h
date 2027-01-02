@@ -182,6 +182,7 @@ int zwb_menu_dispatch_accel(const zw_input *in);
 HICON zwb_program_icon(void);
 HICON zwb_icon_from_rgba(const uint8_t *rgba, uint32_t w, uint32_t h);
 int zwb_tray_notify_balloon(const wchar_t *title, const wchar_t *body);
+void zwb_tray_taskbar_created(void);
 
 // ---- Hotkey & Services hooks (win_services.c) ----
 int zwb_hotkey_handle_msg(WPARAM wp, LPARAM lp);

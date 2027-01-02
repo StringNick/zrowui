@@ -143,6 +143,7 @@ int32_t zwb_pb_hold(uint64_t pb, uint32_t kind, uint64_t *need);
 int32_t zwb_held_take(uint8_t *out, size_t cap);
 
 // ---- Tray, Taskbar Badge & Menus (win_tray_menu.c) ----
+int32_t zwb_tray_shell_available(void);
 int32_t zwb_tray_create(const uint8_t *id, size_t id_len, const uint8_t *title, size_t title_len, const uint8_t *tip, size_t tip_len, uint64_t *out_raw, uint64_t *out_tray_id);
 void zwb_tray_close(uint64_t tray);
 int32_t zwb_tray_icon(uint64_t tray, const uint8_t *png, size_t len, uint32_t templ);
