@@ -32,7 +32,10 @@ An ordinary function does the job and returns a message. It knows nothing about 
 ```blood app/guide_examples/words/main.blood#main
 ```
 
-In an `App` run by `run_of` or `PhoneStage`, drain the lane in `App.answers(mut s, mut desk) -> bool`, not in `settle` (`settle` only runs on dirty or moving frames and has no `Desk`). Box the `LaneDesk` with `std.hot.try_box_new` and return `true` only when an answer arrived.
+In an `App` run by `run_of` or `PhoneStage`, drain the lane in `App.answers(mut s, mut desk) -> bool`, not in `settle` (`settle` only runs on dirty, animating, or first frames and has no `Desk`). Box the `LaneDesk` with `std.hot.try_box_new`, return `true` only when state changed, stop the lane before joining the worker (`run_of` does not own the lane), and close the box before `jobs.close()`:
+
+```blood app/guide_examples/lane.blood#app-answers
+```
 
 `app/jobs_demo` in the repository is a larger program of the same kind.
 
