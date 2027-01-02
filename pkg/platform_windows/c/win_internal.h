@@ -84,6 +84,7 @@ typedef struct ZwbWin {
     int automation;
     int cursor_kind;
     int tracking_mouse;
+    uint32_t mouse_buttons_down;
     int drop_registered;
     void *drop_target;
     int dwm_extended;
