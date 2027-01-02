@@ -772,6 +772,7 @@ static int ensure_win_class(void) {
     wc.hInstance = GetModuleHandleW(NULL);
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
     wc.lpszClassName = kWinClassName;
+    wc.hIcon = zwb_program_icon();
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 0;
     g_win_class_reg = 1;
     return 1;
