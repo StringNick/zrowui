@@ -180,9 +180,9 @@ static void tray_sync_nid(ZwbTray *t, DWORD msg) {
     nid.cbSize = sizeof(nid);
     nid.hWnd = hwnd;
     nid.uID = t->uid;
-    nid.uFlags = NIF_MESSAGE | NIF_TIP | (t->icon ? NIF_ICON : 0);
     nid.uCallbackMessage = ZWB_WM_TRAY_CALLBACK;
     nid.hIcon = t->icon ? t->icon : zwb_program_icon();
+    nid.uFlags = NIF_MESSAGE | NIF_TIP | (nid.hIcon ? NIF_ICON : 0);
     wcsncpy(nid.szTip, t->tip, 127);
     if (Shell_NotifyIconW(msg, &nid) && msg == NIM_ADD) {
         t->added = 1;
