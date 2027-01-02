@@ -181,7 +181,7 @@ int zwb_menu_dispatch_accel(const zw_input *in);
 // The icon of the program (`windows: Windows { icon, .. }` in package.blood), or the plain one of Windows. Not to be destroyed.
 HICON zwb_program_icon(void);
 HICON zwb_icon_from_rgba(const uint8_t *rgba, uint32_t w, uint32_t h);
-void zwb_tray_notify_balloon(const wchar_t *title, const wchar_t *body);
+int zwb_tray_notify_balloon(const wchar_t *title, const wchar_t *body);
 
 // ---- Hotkey & Services hooks (win_services.c) ----
 int zwb_hotkey_handle_msg(WPARAM wp, LPARAM lp);

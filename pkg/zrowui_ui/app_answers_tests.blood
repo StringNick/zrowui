@@ -1,0 +1,575 @@
+// Tests for `App.answers`: draining background worker results on each wake before the frame in both `PhoneStage` and `run_of_watched` (the adapter shared with `run_of`).
+namespace zrowui_ui
+
+const ANSWER_DESK_KEY: std.hot.BoxKey<zrowui_lane.LaneDesk<str, str>> = std.hot.box_key<zrowui_lane.LaneDesk<str, str>>()
+
+fn answer_atom_load(s: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 { s.with(|a: std.sync.Atomic<u64>| a.load(.Acquire)) }
+fn answer_atom_store(s: std.sync.Shared<std.sync.Atomic<u64>>, v: u64) { s.with(|a: std.sync.Atomic<u64>| a.store(v, .Release)) }
+fn answer_atom_inc(s: std.sync.Shared<std.sync.Atomic<u64>>) { s.with(|a: std.sync.Atomic<u64>| { let _ = a.fetch_add(1u64, .AcqRel) }) }
+
+fn wait_until_ge(
+    flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    want: u64,
+    stop: std.sync.Shared<std.sync.Atomic<u64>>,
+    deadline_ns: u64,
+) -> u64 needs { std.sys.Clock } {
+    loop () {
+        if answer_atom_load(flag) >= want { return 0u64 }
+        if answer_atom_load(stop) != 0u64 { return 1u64 }
+        if std.sys.Clock.now() >= deadline_ns { return 2u64 }
+        std.time.sleep(std.time.millis(1i64))
+    }
+}
+
+fn driver_err_text(code: u64) -> str {
+    match code {
+        0u64 => "ok",
+        11u64 => "loop stopped before frame 0 was ready",
+        12u64 => "timed out waiting for frame 0 (phase >= 1)",
+        21u64 => "loop stopped before empty wake ran App.answers",
+        22u64 => "timed out waiting for empty wake to invoke App.answers",
+        31u64 => "loop stopped before worker queued first answer",
+        32u64 => "timed out waiting for worker to queue first answer",
+        41u64 => "loop stopped before pilot asked to arm timer",
+        42u64 => "timed out waiting for pilot to ask to arm timer (timer_go)",
+        51u64 => "loop stopped before worker queued arm-timer command",
+        52u64 => "timed out waiting for worker to queue arm-timer command",
+        61u64 => "loop stopped before pilot asked for 100-wake burst",
+        62u64 => "timed out waiting for pilot to ask for 100-wake burst (burst_go)",
+        71u64 => "loop stopped before worker queued all 100 burst answers",
+        72u64 => "timed out waiting for worker to queue all 100 burst answers",
+        _ => "driver error $code",
+    }
+}
+
+fn pilot_err_text(code: u64) -> str {
+    match code {
+        0u64 => "ok",
+        1u64 => "window did not open (win_test_hear returned 0)",
+        2u64 => "timed out waiting for frame 0 to draw",
+        3u64 => "timed out waiting for worker answer (from-worker)",
+        4u64 => "timed out waiting for desk timer to fire",
+        5u64 => "timed out waiting for driver burst acknowledgement (burst_done)",
+        6u64 => "timed out waiting for 100-wake burst to deliver",
+        _ => "pilot error $code",
+    }
+}
+
+linear struct AnswerStats {
+    answer_calls: std.sync.Shared<std.sync.Atomic<u64>>
+    views: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+const ANSWER_STATS_KEY: std.hot.BoxKey<AnswerStats> = std.hot.box_key<AnswerStats>()
+
+fn AnswerStats.close(move st: AnswerStats) {
+    let AnswerStats { answer_calls, views } = move st
+    std.sync.Shared.release(move answer_calls)
+    std.sync.Shared.release(move views)
+}
+
+fn inc_answer_calls(handle: u64) {
+    if handle == 0u64 { return }
+    let .Claimed(ticket) = std.hot.try_box_ticket<AnswerStats>(handle, ANSWER_STATS_KEY) else { return }
+    let (lease, st) = std.hot.box_open<AnswerStats>(move ticket)
+    answer_atom_inc(st.answer_calls)
+    std.hot.box_restore<AnswerStats>(move lease, move st)
+}
+
+fn inc_views(handle: u64) {
+    if handle == 0u64 { return }
+    let .Claimed(ticket) = std.hot.try_box_ticket<AnswerStats>(handle, ANSWER_STATS_KEY) else { return }
+    let (lease, st) = std.hot.box_open<AnswerStats>(move ticket)
+    answer_atom_inc(st.views)
+    std.hot.box_restore<AnswerStats>(move lease, move st)
+}
+
+@derive(Copy, Eq, Show)
+enum AnswerMsg { Idle }
+
+struct AnswerApp {
+    lane_box: u64
+    stats_box: u64
+    label: str
+    count: u64
+    timer_id: u64
+    timer_fired: bool
+    ask_answers: u64
+    schedule_ms: u32
+    auto_timer: bool
+    ask_on_answer: bool
+}
+
+fn AnswerApp.new(lane_box: u64, stats_box: u64, schedule_ms: u32, auto_timer: bool, ask_on_answer: bool) -> AnswerApp {
+    AnswerApp {
+        lane_box: lane_box,
+        stats_box: stats_box,
+        label: "resting",
+        count: 0u64,
+        timer_id: 0u64,
+        timer_fired: false,
+        ask_answers: 0u64,
+        schedule_ms: schedule_ms,
+        auto_timer: auto_timer,
+        ask_on_answer: ask_on_answer,
+    }
+}
+
+impl App<AnswerMsg> for AnswerApp {
+    fn view(mut s: AnswerApp, _screen: zrowui_host.Screen) -> View<AnswerMsg> {
+        inc_views(s.stats_box)
+        let tag = if s.timer_fired { "timer-fired" } else { s.label.clone() }
+        col<AnswerMsg>(Style.new().size(240.0f32, 120.0f32), [
+            text<AnswerMsg>(tag, Style.new()).with_test_id(tag),
+            text<AnswerMsg>("${s.count}", Style.new()).with_test_id("count-${s.count}"),
+        ])
+    }
+    fn update(mut _s: AnswerApp, move _msg: AnswerMsg, move _ev: UiEvent, mut _desk: zrowui_host.Desk) {}
+    fn system(mut s: AnswerApp, move e: zrowui_host.SystemEvent, mut _desk: zrowui_host.Desk) {
+        if e is .Answer { id, .. } {
+            if s.timer_id != 0u64 && id == s.timer_id {
+                s.timer_fired = true
+                s.timer_id = 0u64
+            } else {
+                s.ask_answers += 1u64
+            }
+        }
+    }
+    fn answers(mut s: AnswerApp, mut desk: zrowui_host.Desk) -> bool {
+        inc_answer_calls(s.stats_box)
+        if s.lane_box == 0u64 { return false }
+        let .Claimed(ticket) = std.hot.try_box_ticket<zrowui_lane.LaneDesk<str, str>>(s.lane_box, ANSWER_DESK_KEY) else { return false }
+        let (lease, lane) = std.hot.box_open<zrowui_lane.LaneDesk<str, str>>(move ticket)
+        let got = lane.poll()
+        std.hot.box_restore<zrowui_lane.LaneDesk<str, str>>(move lease, move lane)
+        let changed = false
+        for word in move got {
+            if word == "arm-timer" {
+                if s.timer_id == 0u64 { s.timer_id = desk.after(s.schedule_ms) }
+            } else if word == "arm-timer-and-ask" {
+                if s.timer_id == 0u64 { s.timer_id = desk.after(s.schedule_ms) }
+                let _ = desk.ask(.Badge { count: 7u32 })
+            } else {
+                s.label = word
+                s.count += 1u64
+                changed = true
+            }
+        }
+        if changed && s.auto_timer && s.schedule_ms > 0u32 && s.timer_id == 0u64 {
+            s.timer_id = desk.after(s.schedule_ms)
+        }
+        if changed && s.ask_on_answer {
+            let _ = desk.ask(.Badge { count: s.count.to_u32() })
+        }
+        changed
+    }
+}
+
+fn box_lane(move d: zrowui_lane.LaneDesk<str, str>) -> u64 {
+    match std.hot.try_box_new<zrowui_lane.LaneDesk<str, str>>(move d) {
+        .Ok(h) => h,
+        .Err(back) => { back.close(); 0u64 },
+    }
+}
+
+fn close_boxed_lane(handle: u64) {
+    if handle != 0u64 {
+        if std.hot.try_box_into_inner<zrowui_lane.LaneDesk<str, str>>(handle) is .Some(d) {
+            d.close()
+        }
+    }
+}
+
+fn box_stats(move st: AnswerStats) -> u64 {
+    match std.hot.try_box_new<AnswerStats>(move st) {
+        .Ok(h) => h,
+        .Err(back) => { back.close(); 0u64 },
+    }
+}
+
+fn close_boxed_stats(handle: u64) {
+    if handle != 0u64 {
+        if std.hot.try_box_into_inner<AnswerStats>(handle) is .Some(st) {
+            st.close()
+        }
+    }
+}
+
+fn answer_stage(lane_box: u64, stats_box: u64, schedule_ms: u32, auto_timer: bool, ask_on_answer: bool) -> PhoneStage<AnswerApp, AnswerMsg> needs { Native, std.sys.Fs, std.sys.Stdio } fails { StageError } {
+    let screen = zrowui_host.Screen.phone(390.0f32, 844.0f32)
+    screen.scale = 1.0f32
+    PhoneStage.new<AnswerApp, AnswerMsg>(AnswerApp.new(lane_box, stats_box, schedule_ms, auto_timer, ask_on_answer), screen)?
+}
+
+test "PhoneStage calls App.answers at rest, skips rebuild and draw on empty wake, shows lane answer without input, asks desk, and fires timer" {
+    provide { Native, std.sys.Host, zrowui_lane.LoopWakeQuiet } {
+        let jobs: zrowui_lane.Lane<str, str> = zrowui_lane.Lane.new()
+        let sender = jobs.desk()
+        let lane_box = box_lane(jobs.desk())
+        let calls = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let views = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let stats_box = box_stats(AnswerStats { answer_calls: calls.share(), views: views.share() })
+        defer {
+            close_boxed_lane(lane_box)
+            close_boxed_stats(stats_box)
+            std.sync.Shared.release(move calls)
+            std.sync.Shared.release(move views)
+            sender.close()
+            jobs.close()
+        }
+        let p = answer_stage(lane_box, stats_box, 100u32, true, true)?
+        defer p.close()
+        p.rest()?
+        assert p.shows("resting") && p.shows("count-0")
+        let builds_idle = p.sess.reconciler.total_reconciles
+        let views_idle = answer_atom_load(views)
+        let frames_idle = p.sess.frame_count
+        // Empty wakes: answers returns false, nothing rebuilds, nothing renders.
+        p.turn()?
+        p.turn()?
+        assert p.sess.reconciler.total_reconciles == builds_idle
+        assert answer_atom_load(views) == views_idle
+        assert p.sess.frame_count == frames_idle
+        assert p.asked.is_empty()
+
+        // Worker answers through a Lane; App.answers drains it with no touch/input.
+        assert sender.send("hello")
+        jobs.stop()
+        zrowui_lane.serve(jobs.port) { move job => "from-$job" }
+
+        p.turn()?
+        assert p.shows("from-hello") && p.shows("count-1")
+        assert p.sess.reconciler.total_reconciles == builds_idle + 1u64
+        assert p.sess.frame_count == frames_idle + 1u64
+        assert p.asked == [.Badge { count: 1u32 }]
+        // Timer scheduled from App.answers has not fired yet.
+        assert !p.states[0].timer_fired
+        p.wait(150u32)?
+        assert p.states[0].timer_fired && p.shows("timer-fired")
+    }
+}
+
+test "PhoneStage serves a timer and an ask set by App.answers even when it returns false" {
+    provide { Native, std.sys.Host, zrowui_lane.LoopWakeQuiet } {
+        let jobs: zrowui_lane.Lane<str, str> = zrowui_lane.Lane.new()
+        let sender = jobs.desk()
+        let lane_box = box_lane(jobs.desk())
+        let calls = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let views = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let stats_box = box_stats(AnswerStats { answer_calls: calls.share(), views: views.share() })
+        defer {
+            close_boxed_lane(lane_box)
+            close_boxed_stats(stats_box)
+            std.sync.Shared.release(move calls)
+            std.sync.Shared.release(move views)
+            sender.close()
+            jobs.close()
+        }
+        let p = answer_stage(lane_box, stats_box, 100u32, false, false)?
+        defer p.close()
+        p.rest()?
+        let builds_idle = p.sess.reconciler.total_reconciles
+        let views_idle = answer_atom_load(views)
+        let frames_idle = p.sess.frame_count
+
+        // Case A: answers returns false and sets only a timer -> nothing built or drawn on the arming turn, then timer fires.
+        assert sender.send("arm-timer")
+        jobs.stop()
+        zrowui_lane.serve(jobs.port) { move job => job }
+        p.turn()?
+        assert p.desk.next_alarm().is_some()
+        assert !p.states[0].timer_fired
+        assert p.sess.reconciler.total_reconciles == builds_idle
+        assert answer_atom_load(views) == views_idle
+        assert p.sess.frame_count == frames_idle
+        p.wait(150u32)?
+        assert p.states[0].timer_fired && p.shows("timer-fired")
+
+        // Case B: answers returns false and sets both a timer and an ask -> both are served.
+        // Note: delivering the ask's .Answer to App.system sets dirty = true (matching watched_loop:548,922) because App.system returns ().
+        let jobs_a: zrowui_lane.Lane<str, str> = zrowui_lane.Lane.new()
+        let sender_a = jobs_a.desk()
+        let lane_a_box = box_lane(jobs_a.desk())
+        defer {
+            close_boxed_lane(lane_a_box)
+            sender_a.close()
+            jobs_a.close()
+        }
+        let p2 = PhoneStage.new<AnswerApp, AnswerMsg>(AnswerApp.new(lane_a_box, stats_box, 100u32, false, false), zrowui_host.Screen.phone(390.0f32, 844.0f32))?
+        defer p2.close()
+        p2.rest()?
+        assert sender_a.send("arm-timer-and-ask")
+        jobs_a.stop()
+        zrowui_lane.serve(jobs_a.port) { move job => job }
+        p2.turn()?
+        assert p2.asked == [.Badge { count: 7u32 }]
+        assert p2.states[0].ask_answers == 1u64
+        assert p2.desk.next_alarm().is_some()
+        assert !p2.states[0].timer_fired
+        p2.wait(150u32)?
+        assert p2.states[0].timer_fired && p2.shows("timer-fired")
+    }
+}
+
+test "PhoneStage coalesces 100 queued worker answers into one build and one drawn frame" {
+    provide { Native, std.sys.Host, zrowui_lane.LoopWakeQuiet } {
+        let jobs: zrowui_lane.Lane<str, str> = zrowui_lane.Lane.new()
+        let sender = jobs.desk()
+        let lane_box = box_lane(jobs.desk())
+        let calls = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let views = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let stats_box = box_stats(AnswerStats { answer_calls: calls.share(), views: views.share() })
+        defer {
+            close_boxed_lane(lane_box)
+            close_boxed_stats(stats_box)
+            std.sync.Shared.release(move calls)
+            std.sync.Shared.release(move views)
+            sender.close()
+            jobs.close()
+        }
+        let p = answer_stage(lane_box, stats_box, 0u32, false, false)?
+        defer p.close()
+        p.rest()?
+        let builds_before = p.sess.reconciler.total_reconciles
+        let calls_before = answer_atom_load(calls)
+        let frames_before = p.sess.frame_count
+        for i in 1u64..101u64 {
+            assert sender.send("$i")
+        }
+        jobs.stop()
+        zrowui_lane.serve(jobs.port) { move job => "msg-$job" }
+        p.turn()?
+        assert answer_atom_load(calls) == calls_before + 1u64
+        assert p.sess.reconciler.total_reconciles == builds_before + 1u64
+        assert p.sess.frame_count == frames_before + 1u64
+        assert p.shows("msg-100") && p.shows("count-100")
+    }
+}
+
+fn ack_worker(
+    port: std.sync.Channel<zrowui_lane.LaneWorker<str, str>>,
+    queued: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { zrowui_lane.LoopWake } {
+    let .Some(l) = zrowui_lane.LaneWorker.at(port) else { return }
+    defer l.close()
+    while l.next() is .Some(job) {
+        l.answer(job)
+        // Acknowledge strictly after `l.answer` has enqueued the reply and called `LoopWake.wake()`.
+        answer_atom_inc(queued)
+    }
+}
+
+fn driver_fail(
+    driver_err: std.sync.Shared<std.sync.Atomic<u64>>,
+    code: u64,
+) needs { zrowui_host.HostWakeC } {
+    answer_atom_store(driver_err, code)
+    // Wake the loop so a pilot waiting in `.Rest` exits promptly instead of sleeping for REST_MS (60 s).
+    zrowui_host.HostWakeC.wake()
+}
+
+fn live_driver(
+    send_ch: std.sync.Channel<zrowui_lane.LaneDesk<str, str>>,
+    stop: std.sync.Shared<std.sync.Atomic<u64>>,
+    driver_err: std.sync.Shared<std.sync.Atomic<u64>>,
+    phase: std.sync.Shared<std.sync.Atomic<u64>>,
+    calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    queued: std.sync.Shared<std.sync.Atomic<u64>>,
+    timer_go: std.sync.Shared<std.sync.Atomic<u64>>,
+    burst_go: std.sync.Shared<std.sync.Atomic<u64>>,
+    burst_done: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { zrowui_host.HostWakeC, std.sys.Clock } {
+    let sender = send_ch.recv() catch { std.sync.ChannelClosed => return }
+    defer sender.close()
+    let ten_s = 10_000_000_000u64
+    let five_s = 5_000_000_000u64
+
+    let w = wait_until_ge(phase, 1u64, stop, std.sys.Clock.now() + ten_s)
+    if w != 0u64 { driver_fail(driver_err, 10u64 + w); return }
+
+    // Empty wake: confirm App.answers runs on wake (silence/no-draw is proved deterministically in PhoneStage).
+    let calls_before_empty = answer_atom_load(calls)
+    zrowui_host.HostWakeC.wake()
+    let w = wait_until_ge(calls, calls_before_empty + 1u64, stop, std.sys.Clock.now() + five_s)
+    if w != 0u64 { driver_fail(driver_err, 20u64 + w); return }
+
+    // First worker answer (does not arm the timer yet so the pilot reads builds_after_one without racing a timer).
+    let _ = sender.send("from-worker")
+    let w = wait_until_ge(queued, 1u64, stop, std.sys.Clock.now() + five_s)
+    if w != 0u64 { driver_fail(driver_err, 30u64 + w); return }
+
+    // Wait until the pilot has recorded builds_after_one, then ask App.answers to arm the 60 ms timer while returning false.
+    let w = wait_until_ge(timer_go, 1u64, stop, std.sys.Clock.now() + ten_s)
+    if w != 0u64 { driver_fail(driver_err, 40u64 + w); return }
+    let _ = sender.send("arm-timer")
+    let w = wait_until_ge(queued, 2u64, stop, std.sys.Clock.now() + five_s)
+    if w != 0u64 { driver_fail(driver_err, 50u64 + w); return }
+
+    // Wait until the pilot observes the timer firing, then enqueue 100 answers and wait for post-enqueue acks.
+    let w = wait_until_ge(burst_go, 1u64, stop, std.sys.Clock.now() + ten_s)
+    if w != 0u64 { driver_fail(driver_err, 60u64 + w); return }
+    for i in 1u64..101u64 {
+        let _ = sender.send("burst-$i")
+    }
+    let w = wait_until_ge(queued, 102u64, stop, std.sys.Clock.now() + ten_s)
+    if w != 0u64 { driver_fail(driver_err, 70u64 + w); return }
+    answer_atom_store(burst_done, 1u64)
+    zrowui_host.HostWakeC.wake()
+}
+
+test "LIVE macOS: run_of_watched wakes from rest on App.answers, handles empty wake, fires desk timer, and delivers 100 queued answers" {
+    provide { Native, std.sys.Host, zrowui_platform_macos.MacosC, zrowui_host.HostWakeC, zrowui_host.HostWake, std.tasks.PoolTasks } {
+        if !(std.os.target() is .MacOs) { return }
+        let jobs: zrowui_lane.Lane<str, str> = zrowui_lane.Lane.new()
+        let send_ch: std.sync.Channel<zrowui_lane.LaneDesk<str, str>> = std.sync.Channel.unbounded()
+        let send_tx = send_ch.sink()
+        let send_ok = match send_tx.send(jobs.desk()) { .Ok(()) => true, .Err(.Full { item }) | .Err(.Closed { item }) => { item.close(); false } }
+        std.sync.Sink.release(move send_tx)
+        assert send_ok
+        let port = jobs.port
+        let lane_box = box_lane(jobs.desk())
+        let calls = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let views = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let stats_box = box_stats(AnswerStats { answer_calls: calls.share(), views: views.share() })
+
+        let stop = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let stop_d = stop.share()
+        let driver_err = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let driver_err_d = driver_err.share()
+        let calls_d = calls.share()
+        let phase = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let phase_d = phase.share()
+        let queued = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let queued_w = queued.share()
+        let queued_d = queued.share()
+        let timer_go = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let timer_go_d = timer_go.share()
+        let burst_go = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let burst_go_d = burst_go.share()
+        let burst_done = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let burst_done_d = burst_done.share()
+
+        let (win, builds_idle, frames_idle, builds_after_one, frames_after_one, builds_after_timer, frames_after_timer, builds_after_burst, frames_after_burst) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let (saw_worker, saw_timer, saw_burst, timer_seen, pilot_err) = (false, false, false, false, 0u64)
+        let overall_deadline = std.sys.Clock.now() + 15_000_000_000u64
+
+        let cfg = AppConfig.default_with("Answers", 240u32, 120u32)
+        cfg.capture_readable = false
+        let watch = WindowWatch.new(false)
+        let rc = 0i32
+        scope {
+            let worker = fork { ack_worker(port, queued_w) }
+            let driver = fork {
+                live_driver(send_ch, stop_d, driver_err_d, phase_d, calls_d, queued_d, timer_go_d, burst_go_d, burst_done_d)
+            }
+            rc = run_of_watched<AnswerApp, AnswerMsg>(
+                cfg,
+                AnswerApp.new(lane_box, stats_box, 60u32, false, false),
+                mut watch,
+                { mut sess, mut st, mut _w =>
+                    if answer_atom_load(driver_err) != 0u64 { return .Leave }
+                    let p = answer_atom_load(phase)
+                    if std.sys.Clock.now() >= overall_deadline {
+                        pilot_err = match p {
+                            0u64 => 2u64,
+                            1u64 => 3u64,
+                            2u64 => 4u64,
+                            _ => 6u64,
+                        }
+                        return .Leave
+                    }
+                    if win == 0u64 {
+                        win = zrowui_platform_macos.MacosC.win_test_hear(0u64)
+                        if win == 0u64 {
+                            pilot_err = 1u64
+                            return .Leave
+                        }
+                        zrowui_platform_macos.MacosC.win_set_automation(win, 1i32)
+                    }
+                    if p == 0u64 {
+                        if sess.frame_count == 0u64 { return .Again { ms: 20u32 } }
+                        builds_idle = sess.reconciler.total_reconciles
+                        frames_idle = sess.frame_count
+                        answer_atom_store(phase, 1u64)
+                        return .Rest
+                    }
+                    if p == 1u64 && st.count == 1u64 {
+                        if sess.frame_count == frames_idle { return .Again { ms: 20u32 } }
+                        saw_worker = st.label == "from-worker"
+                        builds_after_one = sess.reconciler.total_reconciles
+                        frames_after_one = sess.frame_count
+                        answer_atom_store(phase, 2u64)
+                        // Arm the 60 ms timer strictly after builds_after_one and frames_after_one are recorded.
+                        answer_atom_store(timer_go, 1u64)
+                        return .Rest
+                    }
+                    if p == 2u64 && st.timer_fired {
+                        if !timer_seen {
+                            timer_seen = true
+                            return .Again { ms: 20u32 }
+                        }
+                        saw_timer = st.count == 1u64 && st.label == "from-worker"
+                        builds_after_timer = sess.reconciler.total_reconciles
+                        frames_after_timer = sess.frame_count
+                        answer_atom_store(phase, 3u64)
+                        answer_atom_store(burst_go, 1u64)
+                        let bw = wait_until_ge(burst_done, 1u64, stop, std.sys.Clock.now() + 5_000_000_000u64)
+                        if bw != 0u64 {
+                            pilot_err = 5u64
+                            return .Leave
+                        }
+                        return .Rest
+                    }
+                    if p == 3u64 && st.count == 101u64 {
+                        saw_burst = st.label == "burst-100"
+                        answer_atom_store(phase, 4u64)
+                        return .Again { ms: 20u32 }
+                    }
+                    if p == 4u64 {
+                        builds_after_burst = sess.reconciler.total_reconciles
+                        frames_after_burst = sess.frame_count
+                        return .Leave
+                    }
+                    .Again { ms: 20u32 }
+                },
+            )
+            // Always unblock driver and worker as soon as run_of_watched returns (including early GPU/window failure).
+            answer_atom_store(stop, 1u64)
+            jobs.stop()
+            driver.join_ok()
+            worker.join_ok()
+        }
+        std.sync.Channel.close_drain(move send_ch, |move d| { d.close() })
+        close_boxed_lane(lane_box)
+        close_boxed_stats(stats_box)
+        jobs.close()
+        let got_driver_err = answer_atom_load(driver_err)
+        let got_queued = answer_atom_load(queued)
+        std.sync.Shared.release(move stop_d)
+        std.sync.Shared.release(move driver_err_d)
+        std.sync.Shared.release(move calls_d)
+        std.sync.Shared.release(move phase_d)
+        std.sync.Shared.release(move queued_w)
+        std.sync.Shared.release(move queued_d)
+        std.sync.Shared.release(move timer_go_d)
+        std.sync.Shared.release(move burst_go_d)
+        std.sync.Shared.release(move burst_done_d)
+        std.sync.Shared.release(move stop)
+        std.sync.Shared.release(move driver_err)
+        std.sync.Shared.release(move calls)
+        std.sync.Shared.release(move views)
+        std.sync.Shared.release(move phase)
+        std.sync.Shared.release(move queued)
+        std.sync.Shared.release(move timer_go)
+        std.sync.Shared.release(move burst_go)
+        std.sync.Shared.release(move burst_done)
+        if rc != 0i32 { std.sys.Stdio.eprintln("run_of_watched returned $rc"); assert false }
+        if pilot_err != 0u64 { std.sys.Stdio.eprintln("pilot failed: ${pilot_err_text(pilot_err)}"); assert false }
+        if got_driver_err != 0u64 { std.sys.Stdio.eprintln("driver failed: ${driver_err_text(got_driver_err)}"); assert false }
+        assert saw_worker && saw_timer && saw_burst
+        assert got_queued >= 102u64
+        assert builds_after_one > builds_idle && frames_after_one > frames_idle
+        assert builds_after_timer > builds_after_one
+        assert builds_after_burst > builds_after_timer && frames_after_burst > frames_after_timer
+    }
+}
