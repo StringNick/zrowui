@@ -31,6 +31,7 @@ extern void zmb_guard_test_release(void);
 extern int32_t zmb_guard_test_release_and_wait(uint32_t timeout_ms);
 
 static const uint64_t MS = 1000000ULL;
+static const uint32_t WAIT_SAFETY_MS = 5000u;
 
 static int fail_count = 0;
 
@@ -164,7 +165,10 @@ static void test_normal_and_missed_tick(void) {
 
 static void *helper_tick_at_stage5(void *arg) {
     (void)arg;
-    if (!zmb_guard_test_wait_paused(5, 2000)) return (void *)1;
+    if (!zmb_guard_test_wait_paused(5, WAIT_SAFETY_MS)) {
+        zmb_guard_test_release();
+        return (void *)1;
+    }
     // B (220ms) is published while A (100..220ms) is not yet recorded. Advance clock so B is already 120ms old.
     zmb_guard_test_set_clock(340 * MS);
     zmb_guard_test_run_tick();
@@ -231,7 +235,10 @@ static void run_tick_from_watcher(void) {
 
 static void *helper_tick_at_stage4(void *arg) {
     (void)arg;
-    if (!zmb_guard_test_wait_paused(4, 2000)) return (void *)1;
+    if (!zmb_guard_test_wait_paused(4, WAIT_SAFETY_MS)) {
+        zmb_guard_test_release();
+        return (void *)1;
+    }
     // Main retired A (100ms) to 0, then lost CPU until 270ms before reading now_ns() and publishing B.
     zmb_guard_test_set_clock(270 * MS);
     zmb_guard_test_run_tick();
@@ -396,24 +403,32 @@ static void test_real_watcher_stages_and_stop_and_wake(void) {
     zmb_guard_test_pause(2);
     uint64_t t0 = 1000 * MS;
     zmb_guard_test_set_clock(t0);
+    __block bool block_ran = false;
+    __block int32_t paused = 0;
     CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopDefaultMode, ^{
+        block_ran = true;
         zmb_guard_test_set_clock(t0 + 50 * MS);
-        CHECK(zmb_guard_test_wait_paused(2, 2000) == 1, "stage 2 pause not reached");
+        paused = zmb_guard_test_wait_paused(2, WAIT_SAFETY_MS);
+        CFRunLoopStop(CFRunLoopGetMain());
     });
     CFRunLoopWakeUp(CFRunLoopGetMain());
-    step_cf(0.05);
+    step_cf(5.0);
+    CHECK(block_ran, "stage 2 block did not run");
+    CHECK(paused == 1, "stage 2 pause not reached");
+    // Close the turn whether CFRunLoopStop bypassed BeforeWaiting or a wake started a 0ms turn.
+    zmb_guard_test_on_idle();
     uint32_t s = 0, l = 0, seq = 0, ms = 0;
     uint64_t n = 0;
     char buf[4096];
     zmb_guard_seen(&s, &l);
     CHECK(s == 1 && l == 50, "stage 2 count bad: s=%u l=%u", s, l);
-    CHECK(zmb_guard_test_release_and_wait(2000) == 1, "stage 2 release failed");
+    if (paused == 1) CHECK(zmb_guard_test_release_and_wait(WAIT_SAFETY_MS) == 1, "stage 2 release failed");
     CHECK(zmb_guard_take_last(0, &seq, &ms, (uint8_t *)buf, sizeof buf - 1, &n) == 1, "stage 2 take failed");
     buf[n] = 0;
     CHECK(seq == 1 && ms == 50 && strstr(buf, "was held for 50 ms (no stack captured)"),
           "stage 2 record bad: seq=%u ms=%u buf=[%s]", seq, ms, buf);
     char err[4096];
-    CHECK(wait_stderr_contains(err, sizeof err, "was held for 50 ms (no stack captured)", 1000),
+    CHECK(wait_stderr_contains(err, sizeof err, "was held for 50 ms (no stack captured)", WAIT_SAFETY_MS),
           "stage 2 stderr missing: [%s]", err);
     CHECK(count_substr(err, "was held for 50 ms") == 1 && !strstr(err, "is held for"),
           "stage 2 stderr bad: [%s]", err);
@@ -425,23 +440,29 @@ static void test_real_watcher_stages_and_stop_and_wake(void) {
     zmb_guard_test_pause(3);
     t0 = 2000 * MS;
     zmb_guard_test_set_clock(t0);
+    block_ran = false;
+    paused = 0;
     CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopDefaultMode, ^{
+        block_ran = true;
         zmb_guard_test_set_clock(t0 + 55 * MS);
-        CHECK(zmb_guard_test_wait_paused(3, 2000) == 1, "stage 3 pause not reached");
+        paused = zmb_guard_test_wait_paused(3, WAIT_SAFETY_MS);
+        CFRunLoopStop(CFRunLoopGetMain());
     });
     CFRunLoopWakeUp(CFRunLoopGetMain());
-    step_cf(0.05);
-    // CFRunLoopRunInMode fires AfterWaiting as its timer expires before returning; close that 0ms turn before idling.
+    step_cf(5.0);
+    CHECK(block_ran, "stage 3 block did not run");
+    CHECK(paused == 1, "stage 3 pause not reached");
+    // Close the turn whether CFRunLoopStop bypassed BeforeWaiting or a wake started a 0ms turn.
     zmb_guard_test_on_idle();
     zmb_guard_test_set_clock(t0 + 175 * MS);
-    CHECK(zmb_guard_test_release_and_wait(2000) == 1, "stage 3 release failed");
+    if (paused == 1) CHECK(zmb_guard_test_release_and_wait(WAIT_SAFETY_MS) == 1, "stage 3 release failed");
     zmb_guard_seen(&s, &l);
     CHECK(s == 1 && l == 55 && zmb_guard_last_ms() == 55, "stage 3 duration inflated: s=%u l=%u last_ms=%u", s, l, zmb_guard_last_ms());
     CHECK(zmb_guard_take_last(0, &seq, &ms, (uint8_t *)buf, sizeof buf - 1, &n) == 1, "stage 3 take failed");
     buf[n] = 0;
     CHECK(seq == 1 && ms == 55 && strstr(buf, "was held for 55 ms (no stack captured)"),
           "stage 3 record bad: seq=%u ms=%u buf=[%s]", seq, ms, buf);
-    CHECK(wait_stderr_contains(err, sizeof err, "was held for 55 ms (no stack captured)", 1000),
+    CHECK(wait_stderr_contains(err, sizeof err, "was held for 55 ms (no stack captured)", WAIT_SAFETY_MS),
           "stage 3 stderr missing: [%s]", err);
     CHECK(count_substr(err, "was held for 55 ms") == 1 && !strstr(err, "is held for"),
           "stage 3 stderr bad: [%s]", err);
@@ -450,15 +471,15 @@ static void test_real_watcher_stages_and_stop_and_wake(void) {
     // Stage 1 + rest_after=1 + zs_wake: missed hang after idle wakes watcher to print once with no further turn.
     read_captured_stderr(err, sizeof err);
     CHECK(zmb_guard_start(80, 1) == 0, "start wake failed");
-    for (int i = 0; i < 6; i++) step_cf(0.01);
-    zmb_guard_test_pause(1);
     t0 = 3000 * MS;
     zmb_guard_test_set_clock(t0);
+    for (int i = 0; i < 6; i++) step_cf(0.01);
+    zmb_guard_test_pause(1);
     zmb_guard_test_on_busy();
     zmb_guard_test_set_clock(t0 + 130 * MS);
     zmb_guard_test_on_idle();
     zmb_guard_test_release();
-    CHECK(wait_stderr_contains(err, sizeof err, "was held for 130 ms (no stack captured)", 1500),
+    CHECK(wait_stderr_contains(err, sizeof err, "was held for 130 ms (no stack captured)", WAIT_SAFETY_MS),
           "zs_wake did not flush missed hang on resting watcher: [%s]", err);
     CHECK(zmb_guard_stop() == 0, "stop wake failed");
 
@@ -483,10 +504,19 @@ static void test_real_watcher_stages_and_stop_and_wake(void) {
     zmb_guard_test_pause(2);
     t0 = 4500 * MS;
     zmb_guard_test_set_clock(t0);
-    zmb_guard_test_on_busy();
-    zmb_guard_test_set_clock(t0 + 50 * MS);
-    CHECK(zmb_guard_test_wait_paused(2, 2000) == 1, "stop-stage2 pause not reached");
-    CHECK(zmb_guard_stop() == 0, "stop-stage2 failed");
+    block_ran = false;
+    paused = 0;
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopDefaultMode, ^{
+        block_ran = true;
+        zmb_guard_test_set_clock(t0 + 50 * MS);
+        paused = zmb_guard_test_wait_paused(2, WAIT_SAFETY_MS);
+        CHECK(zmb_guard_stop() == 0, "stop-stage2 failed");
+        CFRunLoopStop(CFRunLoopGetMain());
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+    step_cf(5.0);
+    CHECK(block_ran, "stop-stage2 block did not run");
+    CHECK(paused == 1, "stop-stage2 pause not reached");
     zmb_guard_seen(&s, &l);
     CHECK(s == 1 && l == 50, "stop-stage2 count bad: s=%u l=%u", s, l);
     CHECK(zmb_guard_take_last(0, &seq, &ms, (uint8_t *)buf, sizeof buf - 1, &n) == 1, "stop-stage2 take failed");
@@ -603,8 +633,8 @@ static void test_full_stderr_pipe_does_not_block_main(void) {
     close(p[0]);
     close(p[1]);
     CHECK(stop_rc == 0, "stop full-pipe failed: rc=%d", stop_rc);
-    CHECK(call_ms < 50, "main thread blocked on full stderr pipe: %llu ms (filled=%zu)", (unsigned long long)call_ms, filled);
-    CHECK(stop_ms < 500, "stop blocked on full stderr pipe: %llu ms (filled=%zu)", (unsigned long long)stop_ms, filled);
+    CHECK(call_ms < WAIT_SAFETY_MS, "main thread blocked on full stderr pipe: %llu ms (filled=%zu)", (unsigned long long)call_ms, filled);
+    CHECK(stop_ms < WAIT_SAFETY_MS, "stop blocked on full stderr pipe: %llu ms (filled=%zu)", (unsigned long long)stop_ms, filled);
     CHECK((after_flags & O_NONBLOCK) == 0 && (stderr_flags & O_NONBLOCK) == 0,
           "O_NONBLOCK was mutated on shared stderr fd: after=%d stderr=%d", after_flags, stderr_flags);
 

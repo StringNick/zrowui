@@ -1046,6 +1046,7 @@ int32_t zwb_guard_start(uint32_t threshold_ms, uint32_t say) {
     return ZWB_LOOP_OK;
 }
 
+// With a stderr pipe that stays full, each restart after a timed-out stop leaves one blocked watcher thread behind until something reads the pipe.
 int32_t zwb_guard_stop(void) {
     if (!g_guard_thread) return ZWB_LOOP_OK;
     // Close any running turn before waiting for the watcher so stopping wait time is never counted as a hang.

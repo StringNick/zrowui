@@ -183,6 +183,7 @@ static int walk(uintptr_t *out) {
 
 // Writes directly to STDERR_FILENO in pieces no larger than PIPE_BUF without blocking or mutating O_NONBLOCK.
 // Drops the rest if the descriptor is not writable, errored, or closed. Watcher thread only.
+// Between poll and write another writer can fill the pipe or the reader can close it, so the watcher may block once like any other stderr write in the process.
 static bool write_stderr_nonblock(const char *buf, size_t len) {
     size_t chunk_cap = PIPE_BUF > 0 ? (size_t)PIPE_BUF : 512u;
     size_t off = 0;
