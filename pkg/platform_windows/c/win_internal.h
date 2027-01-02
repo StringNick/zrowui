@@ -178,6 +178,8 @@ uint8_t *zwb_dib_to_png(const void *dib, size_t dib_size, size_t *out_len);
 int zwb_tray_handle_msg(UINT msg, WPARAM wp, LPARAM lp, LRESULT *out);
 int zwb_menu_handle_command(uint32_t cmd_id);
 int zwb_menu_dispatch_accel(const zw_input *in);
+// The icon of the program (`windows: Windows { icon, .. }` in package.blood), or the plain one of Windows. Not to be destroyed.
+HICON zwb_program_icon(void);
 HICON zwb_icon_from_rgba(const uint8_t *rgba, uint32_t w, uint32_t h);
 void zwb_tray_notify_balloon(const wchar_t *title, const wchar_t *body);
 

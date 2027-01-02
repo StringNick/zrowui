@@ -81,6 +81,11 @@ static ITaskbarList3 *g_taskbar = NULL;
 static int g_notify_tray_added = 0;
 static UINT g_notify_uid = 9999;
 
+HICON zwb_program_icon(void) {
+    HICON own = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
+    return own ? own : LoadIconW(NULL, IDI_APPLICATION);
+}
+
 HICON zwb_icon_from_rgba(const uint8_t *rgba, uint32_t w, uint32_t h) {
     if (!rgba || w == 0 || h == 0 || w > 512 || h > 512) return NULL;
     BITMAPV5HEADER bi;
@@ -175,9 +180,9 @@ static void tray_sync_nid(ZwbTray *t, DWORD msg) {
     nid.cbSize = sizeof(nid);
     nid.hWnd = hwnd;
     nid.uID = t->uid;
-    nid.uFlags = NIF_MESSAGE | NIF_TIP | (t->icon ? NIF_ICON : 0);
     nid.uCallbackMessage = ZWB_WM_TRAY_CALLBACK;
-    nid.hIcon = t->icon ? t->icon : LoadIconW(NULL, IDI_APPLICATION);
+    nid.hIcon = t->icon ? t->icon : zwb_program_icon();
+    nid.uFlags = NIF_MESSAGE | NIF_TIP | (nid.hIcon ? NIF_ICON : 0);
     wcsncpy(nid.szTip, t->tip, 127);
     if (Shell_NotifyIconW(msg, &nid) && msg == NIM_ADD) {
         t->added = 1;
@@ -201,7 +206,7 @@ void zwb_tray_notify_balloon(const wchar_t *title, const wchar_t *body) {
     nid.uID = g_notify_uid;
     if (!g_notify_tray_added) {
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-        nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+        nid.hIcon = zwb_program_icon();
         nid.uCallbackMessage = ZWB_WM_TRAY_CALLBACK;
         wcsncpy(nid.szTip, title ? title : L"zrowui", 127);
         Shell_NotifyIconW(NIM_ADD, &nid);

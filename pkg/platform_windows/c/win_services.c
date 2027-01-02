@@ -68,18 +68,10 @@ static uint32_t g_hotkey_count = 0;
 static CRITICAL_SECTION g_panel_cs;
 static INIT_ONCE g_svc_init = INIT_ONCE_STATIC_INIT;
 
-typedef HRESULT (WINAPI *pfn_SetCurrentProcessExplicitAppUserModelID)(PCWSTR);
-
 static BOOL CALLBACK svc_init_cb(PINIT_ONCE once, PVOID p, PVOID *ctx) {
     (void)once; (void)p; (void)ctx;
     InitializeCriticalSection(&g_panel_cs);
-    HMODULE sh32 = GetModuleHandleW(L"shell32.dll");
-    if (sh32) {
-        pfn_SetCurrentProcessExplicitAppUserModelID set_id =
-            (pfn_SetCurrentProcessExplicitAppUserModelID)(void *)GetProcAddress(
-                sh32, "SetCurrentProcessExplicitAppUserModelID");
-        if (set_id) set_id(L"dev.zrowui.app");
-    }
+    // No id of its own for the process: with one id for all, Windows takes every app made with zrowui for the same app, in the taskbar and in notices.
     return TRUE;
 }
 
