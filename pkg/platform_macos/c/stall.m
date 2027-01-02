@@ -20,7 +20,7 @@ static struct {
 } g = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
 
 // The main thread is at work; the timer thread sleeps without a time. Each is written before the other is read, so one side always sees the other.
-static _Atomic bool busy, resting;
+static _Atomic bool busy, resting, wake_once;
 
 static void observe(CFRunLoopObserverRef observer, CFRunLoopActivity activity, void *info) {
     (void)observer;
@@ -52,21 +52,30 @@ static void *watch(void *arg) {
     uint32_t quiet = 0;
     pthread_mutex_lock(&g.mu);
     while (!g.stop) {
+        atomic_store_explicit(&wake_once, false, memory_order_seq_cst);
         pthread_mutex_unlock(&g.mu);
         g.hooks.on_tick(g.hooks.user);
         pthread_mutex_lock(&g.mu);
         if (g.stop) break;
+        if (atomic_load_explicit(&wake_once, memory_order_seq_cst)) continue;
         quiet = atomic_load(&busy) ? 0 : quiet + 1;
         if (g.hooks.rest_after && quiet >= g.hooks.rest_after) {
-            // An app that waits for the person costs nothing: no timer until the next turn of the loop.
+            // An app that waits for the person costs nothing: no timer until the next turn of the loop (or a zs_wake).
             for (;;) {
-                atomic_store(&resting, true);
-                if (atomic_load(&busy)) atomic_store(&resting, false);
-                while (atomic_load(&resting) && !g.stop) pthread_cond_wait(&g.cv, &g.mu);
-                if (g.stop || atomic_load(&busy)) break;
+                atomic_store_explicit(&resting, true, memory_order_seq_cst);
+                if (atomic_load_explicit(&busy, memory_order_seq_cst) ||
+                    atomic_load_explicit(&wake_once, memory_order_seq_cst)) {
+                    atomic_store_explicit(&resting, false, memory_order_seq_cst);
+                }
+                while (atomic_load_explicit(&resting, memory_order_seq_cst) && !g.stop) {
+                    pthread_cond_wait(&g.cv, &g.mu);
+                }
+                if (g.stop || atomic_load_explicit(&busy, memory_order_seq_cst) ||
+                    atomic_load_explicit(&wake_once, memory_order_seq_cst)) break;
             }
             quiet = 0;
             if (g.stop) break;
+            if (atomic_load_explicit(&wake_once, memory_order_seq_cst)) continue;
         }
         struct timespec rel = { .tv_sec = g.hooks.period_ms / 1000, .tv_nsec = (long)(g.hooks.period_ms % 1000) * 1000000L };
         pthread_cond_timedwait_relative_np(&g.cv, &g.mu, &rel); // woken early only by zs_stop; a timeout or a spurious wake just ticks again
@@ -87,6 +96,7 @@ int zs_start(const zs_hooks *hooks) {
     g.stop = false;
     atomic_store(&busy, false);
     atomic_store(&resting, false);
+    atomic_store(&wake_once, false);
     CFRunLoopObserverContext none = { 0, NULL, NULL, NULL, NULL };
     g.after = CFRunLoopObserverCreate(kCFAllocatorDefault, kCFRunLoopAfterWaiting | kCFRunLoopBeforeTimers, true, LONG_MIN, observe, &none);
     g.before = CFRunLoopObserverCreate(kCFAllocatorDefault, kCFRunLoopBeforeWaiting, true, LONG_MAX, observe, &none);
@@ -147,4 +157,14 @@ void zs_signal_stale(void) {
     if (!src) return;
     CFRunLoopSourceSignal(src);
     CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+
+void zs_wake(void) {
+    atomic_store_explicit(&wake_once, true, memory_order_seq_cst);
+    if (atomic_load_explicit(&resting, memory_order_seq_cst)) {
+        pthread_mutex_lock(&g.mu);
+        atomic_store_explicit(&resting, false, memory_order_seq_cst);
+        pthread_cond_signal(&g.cv);
+        pthread_mutex_unlock(&g.mu);
+    }
 }
