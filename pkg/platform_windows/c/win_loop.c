@@ -104,22 +104,30 @@ static uint32_t g_next_quit_token = 1;
 static HANDLE g_single_mutex = NULL;
 static wchar_t g_single_class[128];
 
-// MainGuard watchdog state.
+// MainGuard watchdog state (single owner per fact, matching pkg/platform_macos/c/main_guard.c):
+// - Main thread alone counts finished stalls and writes stalls/longest_ms/last_ms/last_seq/last_text.
+// - Watcher thread alone records live `g_guard_pending_beat` and writes to stderr.
 static HANDLE g_guard_thread = NULL;
 static HANDLE g_guard_wake = NULL;
 static _Atomic int32_t g_guard_run = 0;
 static _Atomic int32_t g_guard_sleeping = 0;
+static _Atomic int32_t g_guard_wake_once = 0;
+static _Atomic int32_t g_guard_has_unprinted = 0;
 static _Atomic uint64_t g_guard_beat_ns = 0;
 static _Atomic uint32_t g_guard_thresh_ms = 0;
 static _Atomic uint32_t g_guard_say = 0;
 static _Atomic uint32_t g_guard_stalls = 0;
 static _Atomic uint32_t g_guard_longest_ms = 0;
 static _Atomic uint32_t g_guard_last_ms = 0;
-static _Atomic int32_t g_guard_in_stall = 0;
 static CRITICAL_SECTION g_guard_cs;
 static int g_guard_cs_init = 0;
+static uint64_t g_guard_pending_beat = 0;
+static uint32_t g_guard_last_seq = 0;
+static uint32_t g_guard_last_ms_val = 0;
 static char g_guard_last_text[4096];
 static size_t g_guard_last_len = 0;
+static char g_guard_missed_text[128];
+static size_t g_guard_missed_len = 0;
 
 static BOOL CALLBACK init_qpc_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
@@ -792,9 +800,7 @@ void zwb_main_wait_ms(uint32_t ms) {
 
 // ---- MainGuard watchdog thread ----
 
-void zwb_guard_beat(void) {
-    atomic_store_explicit(&g_guard_beat_ns, zwb_now_ns(), memory_order_seq_cst);
-    atomic_store_explicit(&g_guard_in_stall, 0, memory_order_release);
+static void guard_wake_watcher(void) {
     if (atomic_load_explicit(&g_guard_sleeping, memory_order_seq_cst) && g_guard_wake) {
         if (atomic_exchange_explicit(&g_guard_sleeping, 0, memory_order_acq_rel) != 0) {
             SetEvent(g_guard_wake);
@@ -802,13 +808,88 @@ void zwb_guard_beat(void) {
     }
 }
 
-void zwb_guard_rest(void) { atomic_store_explicit(&g_guard_beat_ns, 0, memory_order_release); }
+static void guard_record_ended(uint64_t was, uint32_t elapsed_ms, int can_wake) {
+    int wake = 0;
+    uint32_t say = atomic_load_explicit(&g_guard_say, memory_order_relaxed);
+    EnterCriticalSection(&g_guard_cs);
+    int caught = (g_guard_pending_beat == was);
+    if (caught) g_guard_pending_beat = 0;
+    int n = snprintf(g_guard_last_text, sizeof(g_guard_last_text), "stall %u ms\nmain_thread_loop\n", elapsed_ms);
+    if (n < 0) n = 0;
+    if ((size_t)n >= sizeof(g_guard_last_text)) n = (int)(sizeof(g_guard_last_text) - 1);
+    g_guard_last_text[n] = '\0';
+    g_guard_last_len = (size_t)n;
+    if (!caught && say && can_wake) {
+        int mn = snprintf(g_guard_missed_text, sizeof(g_guard_missed_text),
+                          "[zrowui main_guard] %u ms stall on main thread\n", elapsed_ms);
+        if (mn < 0) mn = 0;
+        if ((size_t)mn >= sizeof(g_guard_missed_text)) mn = (int)(sizeof(g_guard_missed_text) - 1);
+        g_guard_missed_text[mn] = '\0';
+        g_guard_missed_len = (size_t)mn;
+        atomic_store_explicit(&g_guard_has_unprinted, 1, memory_order_release);
+        wake = 1;
+    }
+    uint32_t seq = atomic_load_explicit(&g_guard_stalls, memory_order_relaxed) + 1u;
+    g_guard_last_seq = seq;
+    g_guard_last_ms_val = elapsed_ms;
+    atomic_store_explicit(&g_guard_last_ms, elapsed_ms, memory_order_release);
+    atomic_store_explicit(&g_guard_stalls, seq, memory_order_release);
+    LeaveCriticalSection(&g_guard_cs);
+    if (wake) {
+        atomic_store_explicit(&g_guard_wake_once, 1, memory_order_seq_cst);
+        guard_wake_watcher();
+    }
+}
+
+static void guard_ended(uint64_t was, uint64_t now, int can_wake) {
+    uint32_t thresh = atomic_load_explicit(&g_guard_thresh_ms, memory_order_relaxed);
+    if (!was || thresh == 0 || now <= was) return;
+    uint32_t elapsed_ms = (uint32_t)((now - was) / 1000000ULL);
+    if (elapsed_ms > atomic_load_explicit(&g_guard_longest_ms, memory_order_relaxed)) {
+        atomic_store_explicit(&g_guard_longest_ms, elapsed_ms, memory_order_relaxed);
+    }
+    if (elapsed_ms >= thresh) guard_record_ended(was, elapsed_ms, can_wake);
+}
+
+void zwb_guard_beat(void) {
+    if (atomic_load_explicit(&g_guard_thresh_ms, memory_order_relaxed) == 0) return;
+    uint64_t now = zwb_now_ns();
+    uint64_t was = atomic_exchange_explicit(&g_guard_beat_ns, now, memory_order_seq_cst);
+    if (was) guard_ended(was, now, 1);
+    guard_wake_watcher();
+}
+
+void zwb_guard_rest(void) {
+    if (atomic_load_explicit(&g_guard_thresh_ms, memory_order_relaxed) == 0) return;
+    uint64_t was = atomic_exchange_explicit(&g_guard_beat_ns, 0, memory_order_seq_cst);
+    if (was) guard_ended(was, zwb_now_ns(), 1);
+}
+
+static size_t guard_take_missed_locked(char *buf, size_t cap) {
+    if (!atomic_load_explicit(&g_guard_has_unprinted, memory_order_relaxed)) return 0;
+    size_t n = g_guard_missed_len;
+    if (n >= cap) n = cap - 1;
+    memcpy(buf, g_guard_missed_text, n);
+    buf[n] = '\0';
+    atomic_store_explicit(&g_guard_has_unprinted, 0, memory_order_release);
+    return n;
+}
+
+static void guard_flush_missed_stderr(void) {
+    if (!atomic_load_explicit(&g_guard_has_unprinted, memory_order_acquire)) return;
+    char buf[128];
+    EnterCriticalSection(&g_guard_cs);
+    size_t n = guard_take_missed_locked(buf, sizeof(buf));
+    LeaveCriticalSection(&g_guard_cs);
+    if (n > 0 && atomic_load_explicit(&g_guard_say, memory_order_relaxed)) fputs(buf, stderr);
+}
 
 static DWORD WINAPI guard_thread_proc(LPVOID param) {
     (void)param;
     HANDLE wake = g_guard_wake;
     int idle_ticks = 0;
     while (atomic_load_explicit(&g_guard_run, memory_order_acquire)) {
+        guard_flush_missed_stderr();
         uint32_t thresh = atomic_load_explicit(&g_guard_thresh_ms, memory_order_acquire);
         uint64_t beat = atomic_load_explicit(&g_guard_beat_ns, memory_order_acquire);
         if (thresh == 0 || beat == 0) {
@@ -820,13 +901,16 @@ static DWORD WINAPI guard_thread_proc(LPVOID param) {
                     atomic_store_explicit(&g_guard_sleeping, 0, memory_order_relaxed);
                     break;
                 }
-                if (thresh != 0 && atomic_load_explicit(&g_guard_beat_ns, memory_order_seq_cst) != 0) {
+                if ((thresh != 0 && atomic_load_explicit(&g_guard_beat_ns, memory_order_seq_cst) != 0) ||
+                    atomic_load_explicit(&g_guard_wake_once, memory_order_seq_cst) != 0) {
                     atomic_store_explicit(&g_guard_sleeping, 0, memory_order_relaxed);
+                    atomic_store_explicit(&g_guard_wake_once, 0, memory_order_relaxed);
                     idle_ticks = 0;
                     continue;
                 }
                 WaitForSingleObject(wake, INFINITE);
                 atomic_store_explicit(&g_guard_sleeping, 0, memory_order_release);
+                atomic_store_explicit(&g_guard_wake_once, 0, memory_order_relaxed);
                 idle_ticks = 0;
                 continue;
             }
@@ -836,6 +920,7 @@ static DWORD WINAPI guard_thread_proc(LPVOID param) {
         idle_ticks = 0;
         WaitForSingleObject(wake, 16);
         if (!atomic_load_explicit(&g_guard_run, memory_order_acquire)) break;
+        guard_flush_missed_stderr();
         thresh = atomic_load_explicit(&g_guard_thresh_ms, memory_order_acquire);
         if (thresh == 0) continue;
         beat = atomic_load_explicit(&g_guard_beat_ns, memory_order_acquire);
@@ -843,23 +928,22 @@ static DWORD WINAPI guard_thread_proc(LPVOID param) {
         uint64_t now = zwb_now_ns();
         if (now <= beat) continue;
         uint32_t elapsed_ms = (uint32_t)((now - beat) / 1000000ULL);
-        uint32_t longest = atomic_load_explicit(&g_guard_longest_ms, memory_order_relaxed);
-        while (elapsed_ms > longest &&
-               !atomic_compare_exchange_weak(&g_guard_longest_ms, &longest, elapsed_ms)) {}
-        if (elapsed_ms >= thresh &&
-            atomic_exchange_explicit(&g_guard_in_stall, 1, memory_order_acq_rel) == 0) {
-            atomic_fetch_add_explicit(&g_guard_stalls, 1, memory_order_relaxed);
-            atomic_store_explicit(&g_guard_last_ms, elapsed_ms, memory_order_release);
-            char msg[256];
-            int n = snprintf(msg, sizeof(msg), "stall %u ms\nmain_thread_loop\n", elapsed_ms);
-            if (n < 0) n = 0;
-            if ((size_t)n >= sizeof(msg)) n = (int)(sizeof(msg) - 1);
+        if (elapsed_ms >= thresh) {
+            char missed_buf[128];
+            size_t missed_n = 0;
+            int live_print = 0;
             EnterCriticalSection(&g_guard_cs);
-            memcpy(g_guard_last_text, msg, (size_t)n);
-            g_guard_last_text[n] = '\0';
-            g_guard_last_len = (size_t)n;
+            missed_n = guard_take_missed_locked(missed_buf, sizeof(missed_buf));
+            if (atomic_load_explicit(&g_guard_beat_ns, memory_order_acquire) == beat &&
+                g_guard_pending_beat != beat) {
+                g_guard_pending_beat = beat;
+                live_print = atomic_load_explicit(&g_guard_say, memory_order_relaxed) != 0;
+            }
             LeaveCriticalSection(&g_guard_cs);
-            if (atomic_load_explicit(&g_guard_say, memory_order_relaxed)) {
+            if (missed_n > 0 && atomic_load_explicit(&g_guard_say, memory_order_relaxed)) {
+                fputs(missed_buf, stderr);
+            }
+            if (live_print) {
                 fprintf(stderr, "[zrowui main_guard] %u ms stall on main thread\n", elapsed_ms);
             }
         }
@@ -873,22 +957,37 @@ int32_t zwb_guard_start(uint32_t threshold_ms, uint32_t say) {
         g_guard_cs_init = 1;
     }
     if (g_guard_thread) return ZWB_LOOP_OK;
-    atomic_store_explicit(&g_guard_thresh_ms, threshold_ms > 0 ? threshold_ms : 100, memory_order_release);
+    EnterCriticalSection(&g_guard_cs);
+    g_guard_pending_beat = 0;
+    g_guard_last_seq = 0;
+    g_guard_last_ms_val = 0;
+    g_guard_last_text[0] = '\0';
+    g_guard_last_len = 0;
+    g_guard_missed_text[0] = '\0';
+    g_guard_missed_len = 0;
+    LeaveCriticalSection(&g_guard_cs);
+    atomic_store_explicit(&g_guard_beat_ns, 0, memory_order_relaxed);
     atomic_store_explicit(&g_guard_say, say, memory_order_release);
     atomic_store_explicit(&g_guard_stalls, 0, memory_order_relaxed);
     atomic_store_explicit(&g_guard_longest_ms, 0, memory_order_relaxed);
     atomic_store_explicit(&g_guard_last_ms, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_guard_in_stall, 0, memory_order_relaxed);
     atomic_store_explicit(&g_guard_sleeping, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_guard_wake_once, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_guard_has_unprinted, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_guard_thresh_ms, threshold_ms > 0 ? threshold_ms : 100, memory_order_release);
     zwb_guard_beat();
     if (!g_guard_wake) {
         g_guard_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
-        if (!g_guard_wake) return ZWB_LOOP_FAILED;
+        if (!g_guard_wake) {
+            atomic_store_explicit(&g_guard_thresh_ms, 0, memory_order_release);
+            return ZWB_LOOP_FAILED;
+        }
     }
     atomic_store_explicit(&g_guard_run, 1, memory_order_release);
     g_guard_thread = CreateThread(NULL, 0, guard_thread_proc, NULL, 0, NULL);
     if (!g_guard_thread) {
         atomic_store_explicit(&g_guard_run, 0, memory_order_release);
+        atomic_store_explicit(&g_guard_thresh_ms, 0, memory_order_release);
         CloseHandle(g_guard_wake);
         g_guard_wake = NULL;
         return ZWB_LOOP_FAILED;
@@ -907,6 +1006,9 @@ int32_t zwb_guard_stop(void) {
             CloseHandle(g_guard_wake);
             g_guard_wake = NULL;
         }
+        uint64_t was = atomic_exchange_explicit(&g_guard_beat_ns, 0, memory_order_seq_cst);
+        if (was) guard_ended(was, zwb_now_ns(), 0);
+        atomic_store_explicit(&g_guard_thresh_ms, 0, memory_order_release);
     }
     return ZWB_LOOP_OK;
 }
@@ -927,6 +1029,25 @@ uint64_t zwb_guard_last(uint8_t *out, size_t cap) {
     if (n > 0) memcpy(out, g_guard_last_text, n);
     LeaveCriticalSection(&g_guard_cs);
     return (uint64_t)n;
+}
+
+int32_t zwb_guard_take_last(uint32_t after_seq, uint32_t *out_seq, uint32_t *out_ms, uint8_t *out, size_t cap, uint64_t *out_len) {
+    if (!g_guard_cs_init) return 0;
+    if (atomic_load_explicit(&g_guard_stalls, memory_order_acquire) == after_seq) return 0;
+    EnterCriticalSection(&g_guard_cs);
+    if (g_guard_last_seq == after_seq) {
+        LeaveCriticalSection(&g_guard_cs);
+        return 0;
+    }
+    uint32_t seq = g_guard_last_seq;
+    uint32_t ms = g_guard_last_ms_val;
+    size_t n = g_guard_last_len < cap ? g_guard_last_len : cap;
+    if (out && n > 0) memcpy(out, g_guard_last_text, n);
+    LeaveCriticalSection(&g_guard_cs);
+    if (out_seq) *out_seq = seq;
+    if (out_ms) *out_ms = ms;
+    if (out_len) *out_len = (uint64_t)n;
+    return 1;
 }
 
 // ---- App lifecycle & single-instance ----

@@ -51,6 +51,7 @@ void zwb_guard_rest(void);  // it sleeps from now on, or the system has it: no s
 void zwb_guard_seen(uint32_t *stalls, uint32_t *longest_ms);
 uint32_t zwb_guard_last_ms(void);
 uint64_t zwb_guard_last(uint8_t *out, size_t cap);
+int32_t zwb_guard_take_last(uint32_t after_seq, uint32_t *out_seq, uint32_t *out_ms, uint8_t *out, size_t cap, uint64_t *out_len);
 int32_t zwb_app_delegate_install(void);
 void zwb_app_delegate_uninstall(void);
 int32_t zwb_app_lifecycle_poll(uint32_t *out_words, size_t words_len, uint8_t *out_bytes, size_t bytes_cap, uint32_t *out_bytes_len);
