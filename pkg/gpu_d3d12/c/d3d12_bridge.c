@@ -48,7 +48,8 @@ int32_t zr_d3d12_b_prepare(const uint8_t *cache_dir, uint64_t cache_dir_len, int
     *out_prep = 0;
     char dir_stack[1024];
     char *dir_heap = NULL;
-    const char *dir_c = copy_cstr(cache_dir, cache_dir_len, dir_stack, sizeof(dir_stack), &dir_heap);
+    const char *dir_c = (cache_dir_len == 0) ? "" : copy_cstr(cache_dir, cache_dir_len, dir_stack, sizeof(dir_stack), &dir_heap);
+    if (cache_dir_len > 0 && !dir_c) return cache_dir ? ZR_D3D12_NO_MEMORY : ZR_D3D12_INVALID;
     zr_d3d12_prep *prep = NULL;
     int32_t rc = zr_d3d12_prepare(dir_c, held, &prep);
     free(dir_heap);
@@ -103,7 +104,8 @@ uint64_t zr_d3d12_b_bg_prep_start(const uint8_t *cache_dir, uint64_t cache_dir_l
                                   uint32_t max_instances, uint64_t wake_fn) {
     char dir_stack[1024];
     char *dir_heap = NULL;
-    const char *dir_c = copy_cstr(cache_dir, cache_dir_len, dir_stack, sizeof(dir_stack), &dir_heap);
+    const char *dir_c = (cache_dir_len == 0) ? "" : copy_cstr(cache_dir, cache_dir_len, dir_stack, sizeof(dir_stack), &dir_heap);
+    if (cache_dir_len > 0 && !dir_c) return 0u;
     uint64_t job = zr_d3d12_bg_prep_start(dir_c, w, h, stride, max_instances, wake_fn);
     free(dir_heap);
     return job;
@@ -179,6 +181,26 @@ void zr_d3d12_b_pipelines_wait(uint64_t ctx) {
 
 void zr_d3d12_b_pipeline_stats(uint64_t ctx, uint32_t *built, uint32_t *failed, uint32_t *fallbacks) {
     if (ctx) zr_d3d12_pipeline_stats((zr_d3d12 *)(uintptr_t)ctx, built, failed, fallbacks);
+}
+
+void zr_d3d12_b_pso_cache_stats(uint64_t ctx, uint32_t *out_enabled, uint32_t *out_archive,
+                                uint32_t *out_hits, uint32_t *out_misses, uint32_t *out_stores,
+                                uint32_t *out_errors, uint64_t *out_bytes, uint64_t *out_init_ns,
+                                uint64_t *out_load_ns, uint64_t *out_create_ns, uint64_t *out_save_ns) {
+    zr_d3d12_pso_cache_stats st;
+    memset(&st, 0, sizeof(st));
+    if (ctx) zr_d3d12_pso_cache_stats_get((zr_d3d12 *)(uintptr_t)ctx, &st);
+    if (out_enabled) *out_enabled = st.enabled;
+    if (out_archive) *out_archive = st.archive;
+    if (out_hits) *out_hits = st.hits;
+    if (out_misses) *out_misses = st.misses;
+    if (out_stores) *out_stores = st.stores;
+    if (out_errors) *out_errors = st.errors;
+    if (out_bytes) *out_bytes = st.bytes;
+    if (out_init_ns) *out_init_ns = st.init_ns;
+    if (out_load_ns) *out_load_ns = st.load_ns;
+    if (out_create_ns) *out_create_ns = st.create_ns;
+    if (out_save_ns) *out_save_ns = st.save_ns;
 }
 
 // ---- Atlas & images ----

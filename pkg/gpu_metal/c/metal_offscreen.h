@@ -377,6 +377,8 @@ int zr_mtl_effect_prebuilt_async(zr_mtl *ctx, const uint8_t *lib, size_t len, zr
 void zr_mtl_effect_pipeline_retain(void *pipeline);
 // Waits until every compile reported by zr_mtl_effect_compile_async has called its `done` (teardown and tests).
 void zr_mtl_effect_drain(zr_mtl *ctx);
+// Counts custom effect pipeline binary archive lookups on this context: hits, misses (archive present, cold build succeeded), and inserts.
+void zr_mtl_effect_archive_stats(zr_mtl *ctx, uint32_t *hits, uint32_t *misses, uint32_t *inserts);
 #ifdef ZR_TEST_HOOKS
 // Tests: the size and field offsets of the FX6a kernels' argument struct (metal_fx6a.inc FX6aArgs), compared with gpu/shader_layout.zig.
 __attribute__((visibility("hidden"))) void zr_mtl_test_fx6a_args_layout(uint32_t out[11]);

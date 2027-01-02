@@ -1,5 +1,166 @@
-// Background D3D12 HLSL shader compilation & DXBC disk cache preparation.
+// Background D3D12 HLSL shader compilation, DXBC disk cache, and ID3D12PipelineLibrary helpers.
 namespace zrowui_gpu_d3d12
+
+pub const PSO_CACHE_VERSION: u32 = 1u32
+pub const PSO_CACHE_MAX_BYTES: u64 = 67_108_864u64
+
+/// Telemetry for the disk-persisted ID3D12PipelineLibrary cache.
+@derive(Copy, Eq, Show)
+pub struct D3D12PipelineCacheStats {
+    pub enabled: bool
+    pub archive: zrowui_gpu_core.PrepArchive
+    pub hits: u32
+    pub misses: u32
+    pub stores: u32
+    pub errors: u32
+    pub bytes: u64
+    pub init_ns: u64
+    pub load_ns: u64
+    pub create_ns: u64
+    pub save_ns: u64
+}
+
+pub fn D3D12PipelineCacheStats.empty() -> D3D12PipelineCacheStats {
+    D3D12PipelineCacheStats {
+        enabled: false,
+        archive: .None,
+        hits: 0u32,
+        misses: 0u32,
+        stores: 0u32,
+        errors: 0u32,
+        bytes: 0u64,
+        init_ns: 0u64,
+        load_ns: 0u64,
+        create_ns: 0u64,
+        save_ns: 0u64,
+    }
+}
+
+pub fn D3D12PipelineCacheStats.total_lookups(s: D3D12PipelineCacheStats) -> u64 {
+    s.hits.to_u64() + s.misses.to_u64()
+}
+
+pub fn D3D12PipelineCacheStats.hit_rate_permille(s: D3D12PipelineCacheStats) -> u32 {
+    let total = s.total_lookups()
+    if total == 0u64 {
+        return 0u32
+    }
+    ((s.hits.to_u64() * 1000u64) / total).to_u32()
+}
+
+fn push_hex_padded(mut b: std.bytes.Bytes, v: u64, width: u64) {
+    let digits = b"0123456789abcdef"
+    let needed: u64 = 1u64
+    let tmp = v >> 4u64
+    while tmp != 0u64 {
+        needed += 1u64
+        tmp = tmp >> 4u64
+    }
+    let cols = if needed > width { needed } else { width }
+    for i in 0u64..cols {
+        let shift = (cols - 1u64 - i) * 4u64
+        let nib = (v >> shift) & 0xfu64
+        b.push_byte(digits[nib])
+    }
+}
+
+fn push_u64_dec(mut b: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        b.push_byte(48u8)
+        return
+    }
+    let buf: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    let n = v
+    while n != 0u64 {
+        buf[len] = (48u64 + (n % 10u64)).to_u8()
+        len += 1u64
+        n = n / 10u64
+    }
+    for i in 0u64..len {
+        b.push_byte(buf[len - 1u64 - i])
+    }
+}
+
+fn push_i32_dec(mut b: std.bytes.Bytes, v: i32) {
+    if v < 0i32 {
+        b.push_byte(45u8)
+        let mag = (0i64 - v.to_i64()).to_u64()
+        push_u64_dec(mut b, mag)
+        return
+    }
+    push_u64_dec(mut b, v.to_u64())
+}
+
+/// Formats the pipeline library cache filename (mirrors `pso_lib_filename` in `c/d3d12_device.c`).
+pub fn pso_lib_filename(vendor_id: u32, device_id: u32, subsys_id: u32, revision: u32, shader_digest: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(80u64)
+    b.push_str("zrowui-pso-v")
+    push_u64_dec(mut b, PSO_CACHE_VERSION.to_u64())
+    b.push_byte(45u8)
+    push_hex_padded(mut b, vendor_id.to_u64(), 4u64)
+    b.push_byte(45u8)
+    push_hex_padded(mut b, device_id.to_u64(), 4u64)
+    b.push_byte(45u8)
+    push_hex_padded(mut b, subsys_id.to_u64(), 8u64)
+    b.push_byte(45u8)
+    push_hex_padded(mut b, revision.to_u64(), 2u64)
+    b.push_byte(45u8)
+    push_hex_padded(mut b, shader_digest, 16u64)
+    b.push_str(".bin")
+    (try b.to_str()).ok() ?? ""
+}
+
+/// Joins `cache_dir` and the adapter/shader-keyed pipeline library filename (mirrors `pso_lib_path`).
+pub fn pso_lib_path(cache_dir: str, vendor_id: u32, device_id: u32, subsys_id: u32, revision: u32, shader_digest: u64) -> str {
+    if cache_dir.is_empty() {
+        return ""
+    }
+    let last = cache_dir.byte(cache_dir.len() - 1u64)
+    let b = std.bytes.Bytes.with_capacity(cache_dir.len() + 80u64)
+    b.push_str(cache_dir)
+    if last != 92u8 && last != 47u8 {
+        b.push_byte(92u8)
+    }
+    b.push_str(pso_lib_filename(vendor_id, device_id, subsys_id, revision, shader_digest))
+    (try b.to_str()).ok() ?? ""
+}
+
+/// Formats the deterministic graphics PSO library key (mirrors `pso_lib_key_gfx` in `c/d3d12_device.c`).
+pub fn pso_gfx_key(tag: str, rs_id: u32, format: u32, blend_mode: i32, vs_bc: [u8], ps_bc: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("g-")
+    b.push_str(tag)
+    b.push_byte(45u8)
+    push_u64_dec(mut b, rs_id.to_u64())
+    b.push_byte(45u8)
+    push_u64_dec(mut b, format.to_u64())
+    b.push_byte(45u8)
+    push_i32_dec(mut b, blend_mode)
+    b.push_byte(45u8)
+    push_hex_padded(mut b, std.hash.fnv1a(vs_bc), 16u64)
+    b.push_byte(45u8)
+    push_hex_padded(mut b, vs_bc.len(), 1u64)
+    b.push_byte(45u8)
+    push_hex_padded(mut b, std.hash.fnv1a(ps_bc), 16u64)
+    b.push_byte(45u8)
+    push_hex_padded(mut b, ps_bc.len(), 1u64)
+    (try b.to_str()).ok() ?? ""
+}
+
+/// Formats the deterministic compute PSO library key (mirrors `pso_lib_key_cs` in `c/d3d12_device.c`).
+pub fn pso_cs_key(tag: str, rs_id: u32, cs_bc: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(96u64)
+    b.push_str("c-")
+    b.push_str(tag)
+    b.push_byte(45u8)
+    push_u64_dec(mut b, rs_id.to_u64())
+    b.push_byte(45u8)
+    push_hex_padded(mut b, std.hash.fnv1a(cs_bc), 16u64)
+    b.push_byte(45u8)
+    push_hex_padded(mut b, cs_bc.len(), 1u64)
+    (try b.to_str()).ok() ?? ""
+}
 
 @derive(Copy)
 pub struct D3D12Prep {

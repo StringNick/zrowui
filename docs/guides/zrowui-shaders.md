@@ -1,91 +1,81 @@
-A shader is a small program that the graphics card runs for every pixel. zrowui brings 23 of them. This guide adds one of your own: a drop of water that lies over a page and bends what is under it.
+A shader is a small program that the graphics card runs for every pixel. zrowui ships 23 built-in shaders. This guide adds a custom one, a drop of water that lies over a page and bends what is under it.
 
-You write the shader once. The command `zrowui shaders` compiles it for macOS, iOS, Linux, Android and Windows, and the browser takes the text itself.
+You write the shader once in GLSL. The command `zrowui shaders` generates typed Blood parameters, detects backdrop and image usage, and generates bytecode or target shader source for macOS, iOS, Linux, Android and Windows. The browser compiles the GLSL body directly.
 
-## Write the body
+## Write the shader
 
-Put a file into the folder `shaders` of your package. It holds one function, `effect`. It gets a point of the node and answers with the color of that point.
+Put a `.glsl` file inside the `shaders` folder of your package. Declare optional `// @param` inputs at the top, then write `vec4 effect(vec2 p)`.
 
 ```glsl
 // shaders/tint.glsl
+// @param ink color = 0.2, 0.4, 1.0, 0.3
 vec4 effect(vec2 p) {
-    vec4 ink = zr_word(0);
     return vec4(mix(zr_backdrop(p).rgb, ink.rgb, ink.a), 1.0);
 }
 ```
 
-`zr_backdrop(p)` is what the page shows at that point. `zr_word(0)` is the first four of the numbers that your view passes. The drop of water is longer and works the same way: `app/guide_examples/shaders/lens.glsl` in the repository.
+Supported parameter types are `float` (or `f32`), `vec2`, `vec3`, `vec4` and `color` (four RGBA floats from 0 to 1). Each parameter becomes a `#define` mapped to its packed uniform slot, so you reference `ink` directly in the shader body. `zr_backdrop(p)` reads what is drawn under point `p`. The full water-drop shader lives in `app/guide_examples/shaders/lens.glsl`.
 
 ## Compile it
 
-The command needs two free compilers, `glslang` and `spirv-cross`. If they are missing, it prints how to install them on your system. For macOS and iOS it also uses Xcode, so run it on a Mac if you ship there.
+Install `glslang` and `spirv-cross`. If `spirv-opt` is also present in `--tools DIR`, `PATH` or `~/.cache/zrowui/shader-tools/bin`, `zrowui shaders` runs `spirv-opt -O --strip-debug` before packing SPIR-V. If `spirv-opt` is missing, that step is skipped.
 
 ```sh
 zrowui shaders app/my_app
 ```
 
-If the text has a mistake, you see the name of your file and the line. If it has none, the result is in `shaders.gen.blood`, with one function per shader. Commit that file. Whoever builds the app then needs none of the compilers.
+Syntax and parameter errors report your `.glsl` file name and exact line number. On success, `shaders.gen.blood` is written beside your package. Commit both the `.glsl` file and `shaders.gen.blood`. Nobody who builds the app later needs the shader compilers.
 
-Add `zrowui_render` to the dependencies in `package.blood`, from the same place as `zrowui_ui`. The type of the compiled shader comes from there. If your project has a `Grant` for `zrowui_render`, remove it, because a direct dependency cannot have one.
+Add `zrowui_render` to the dependencies in `package.blood`, from the same source as `zrowui_ui`. If your package has a `Grant` for `zrowui_render`, remove it because a direct dependency cannot have both.
 
 ## Draw with it
 
-Give the shader to the session once. `settle` runs before a frame is drawn, so it is a good place.
-
-```blood app/guide_examples/shader.blood#register
-```
-
-Then put it on a node by its name.
+Pass the generated shader and packed parameter words (`LiveEffect.of_shader(lens_shader(), LensParams { ... }.to_words())`) directly. The effect registers the shader automatically before its first draw and enables backdrop capture only when the body references `zr_backdrop` or `zr_tex_backdrop`.
 
 ```blood app/guide_examples/shader.blood#view
 ```
 
-The buttons change one number, and `eased` lets the drop glide to its new place. The view is built once for that, and the shader is not compiled again.
+Your `App` implementation needs no registration flag or manual prewarm step. `settle` can simply read `shader_error()` to observe any compile or budget error.
+
+```blood app/guide_examples/shader.blood#register
+```
+
+The buttons update `s.x` and `eased(LENS_CENTER_WORD, 400.0f32)` glides the drop without recompiling the shader or using magic word indices. If you want eager registration before a view mounts, `sess.register_built_shader(lens_shader())` still works.
 
 ## Test it
 
-A test needs no window. It draws the page and looks at single pixels.
+A headless test needs no window. It renders the page and inspects pixels.
 
 ```blood app/guide_examples/guide_tests.blood#shader-test
 ```
 
-In CI, `zrowui shaders app/my_app --check` fails when somebody changed a `.glsl` file and did not compile it. It needs no compilers.
+In CI, run `zrowui shaders app/my_app --check`. It needs no compilers and fails when a `.glsl` file changed or `shaders.gen.blood` was edited out of sync.
 
-## Two stages, and why the first start is slower
+## How each platform compiles and caches shaders
 
-A shader is compiled twice.
+Every shader compiles in two stages. First, `zrowui shaders` produces portable bytecode or target text. Second, the user's GPU driver compiles that output to machine code for the installed card and driver version. Nobody can ship driver machine code ahead of time.
 
-First its text becomes bytecode. `zrowui shaders` does that on your computer, for every system except the web and Windows. The bytecode for Windows is made on the computer of the user, from a text that the command wrote.
+- Linux and Android receive packed SPIR-V (optimized with `spirv-opt -O --strip-debug` when `spirv-opt` was available). In a window, a background thread compiles it. The first frame waits up to 0.25 s, and later frames leave the node plain until compilation finishes. Drivers cache the machine code on disk, and zrowui keeps its own Vulkan pipeline cache in `zrowui-pipelines`.
+- macOS and iOS receive prebuilt `.metallib` archives when `zrowui shaders` runs on a Mac with Xcode's `xcrun metal` for each SDK (`macosx` and `iphoneos`). Because macOS and iOS apps are built on a Mac anyway, running `zrowui shaders` there prebuilds `.metallib` ahead of time. If `xcrun metal` is absent or `shaders.gen.blood` came from Linux or Windows without re-running `zrowui shaders` on a Mac, Metal falls back to compiling MSL via `newLibraryWithSource`. Compiled custom effect pipelines are cached on disk in the shared `MTLBinaryArchive` alongside core pipelines, so subsequent launches hit the archive instead of recompiling.
+- iOS Simulator loads no prebuilt `.metallib` and compiles MSL at runtime via `newLibraryWithSource` (disk `MTLBinaryArchive` caching is skipped on Simulator). Web compiles the GLSL body on demand.
+- Windows receives HLSL SM 5.1 (without `#line` source directives), compiled once on the user's machine via `d3dcompiler_47.dll` and cached on disk as `.dxbc` under `%LOCALAPPDATA%\zrowui\pipeline-cache` (or `ZROWUI_PIPELINE_CACHE_DIR`), while compiled graphics and compute PSOs persist on disk in a per-adapter `ID3D12PipelineLibrary` (`zrowui-pso-v1-*.bin`).
 
-Then the bytecode becomes machine code. Only the driver on the computer of the user can do this, because the machine code depends on the graphics card and on the version of the driver. There are too many pairs of them, so nobody can ship it, neither you nor we.
+On macOS, iOS and Windows, first-draw compilation waits on that frame. Headless runs (`shot`, tests, film) wait on every platform. On Linux with an RTX 3070 Ti, the lens window opened in 1.15 s with empty caches and 0.33 to 0.39 s with warm caches (two starts each), with most of the cold time spent on built-in shaders (a window without the lens took 1.04 s).
 
-The driver does its part when the shader is first drawn. On macOS, iOS and Windows that frame waits for it. In a window on Linux and Android a thread does the work, and only the first frame waits for it, for at most 0.25 s. In a later one the node is plain until the shader is there, and the rest of the window goes on. The driver then keeps the result on the disk, so the next start is faster. On Linux with an RTX 3070 Ti the example with the drop of water opened after 1.15 s with empty caches, and after 0.33 to 0.39 s with full ones (2 starts each). Most of the first number are the shaders of zrowui itself: a small window without the drop took 1.04 s. After an update of the driver, or with another card, the first start is slow once more.
-
-Three habits keep this small:
-
-- Change numbers, not the text. A new text is compiled again, a new number costs nothing.
-- Register each shader before the first frame that needs it.
-- Look at `shader_error()` a moment after that frame. It says why a shader is missing.
-
-## Measure a first start
-
-Your own computer has every shader in its caches, so you never see what a new user sees. There are two: the driver keeps one, and zrowui keeps another. On Linux one variable gives both an empty folder for one run:
+To measure a cold start on Linux, run with empty cache folders.
 
 ```sh
 XDG_CACHE_HOME=$(mktemp -d) ./my_app
 ```
 
-Run it several times with a new folder each time, and compare it with a run without the variable.
+## Edit shaders at runtime
 
-## Edit it while the app runs
+`register_shader_body` accepts raw GLSL text while the app is running. It works on macOS, iOS and Web, for tools such as the shader lab in the showcase app. Linux, Android and Windows skip it, leave the node plain and report `zrowui shaders` in `shader_error()`.
 
-`register_shader_body` takes the text itself. It works on macOS, on iOS and in the browser, and it is made for editors like the shader page of our gallery. Linux, Android and Windows leave the shader out: the node stays plain, the rest of the page is drawn, and `shader_error()` names `zrowui shaders`.
+## If something goes wrong
 
-## If something is off
-
-- **Nothing is drawn.** Read `shader_error()`. If it is empty, check that the name in `LiveEffect.new` is the name of the file.
-- **A shader disappears in a large window.** Check `shader_error()` after the frame for the layer size and reason. Shaders and glass share eight passes and 64 MiB of temporary textures per frame. A 5120×2880 backdrop takes six tiles and 56.25 MiB. A shader that also asks for blur uses a half-resolution copy to avoid seams. If the shader draws opaque colors without reading the backdrop, use `.without_backdrop()`.
-- **It works on the Mac and not on Linux.** The shader was registered as a text. Compile it and use `register_built_shader`.
-- **The buttons under it are dead.** The node of the shader takes the pointer. Give its style `.pointer_events(.None)`.
-- **Some of many effects are missing.** One frame draws at most eight nodes with glass or a shader of their own. An app can have any number of shaders.
-- **There is a hole in the window.** The answer has an alpha below 1. It replaces what was there, so mix `zr_backdrop(p)` into it.
+- **Nothing is drawn.** Check `shader_error()` after the frame. If you used `LiveEffect.new`, verify the name matches the `.glsl` filename. Prefer `LiveEffect.of_shader` so registration and resource flags stay in sync.
+- **A shader disappears in a large window.** Read `shader_error()` for the layer size and reason. Shaders and glass share eight passes and 64 MiB of temporary textures per frame. A 5120×2880 backdrop takes six tiles and 56.25 MiB, and a blurred backdrop uses a half-resolution copy to avoid seams.
+- **It works on Mac but not on Linux.** The shader was registered with `register_shader_body`. Compile it with `zrowui shaders` and pass it to `LiveEffect.of_shader` or `register_built_shader`.
+- **Buttons under the effect ignore clicks.** The shader node receives pointer events by default. Add `.pointer_events(.None)` to its style.
+- **There is a hole in the window.** Output alpha below 1 replaces what was underneath. Mix `zr_backdrop(p)` into translucent results, or return alpha 1.0 for opaque shaders.

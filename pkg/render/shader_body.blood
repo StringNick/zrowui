@@ -142,11 +142,391 @@ fragment float4 effect_body(ZrIn in [[stage_in]], constant ZrBuiltins& b [[buffe
 }
 """
 
+/// Which built-in texture samplers a shader body actually calls.
+@derive(Copy, Eq, Show, Default)
+pub struct ShaderBodyUses {
+    pub backdrop: bool = false
+    pub image0: bool = false
+    pub image1: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShaderParamKind {
+    Float
+    Vec2
+    Vec3
+    Vec4
+    Color
+}
+
+/// One `// @param <name> <type> = <default>` header parsed from a shader body and packed into `zr_words[0..16]`.
+@derive(Eq, Show)
+pub struct ShaderParam {
+    pub name: str
+    pub kind: ShaderParamKind
+    pub line: u64
+    /// 0..15 `vec4` register slot in `zr_words[16]`.
+    pub slot: u32
+    /// 0..3 starting component inside `zr_words[slot]`.
+    pub lane: u32
+    /// 1..4 scalar component count.
+    pub width: u32
+    /// Normalized Blood `f32` literals (length == `width`).
+    pub default_lits: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct ShaderParamError {
+    pub line: u64
+    pub message: str
+}
+
+pub fn ShaderParam.word_index(p: ShaderParam) -> u32 { p.slot * 4u32 + p.lane }
+
+pub fn ShaderParam.swizzle(p: ShaderParam) -> str {
+    let axes = "xyzw"
+    let start = p.lane.to_u64()
+    axes[start..(start + p.width.to_u64())].clone()
+}
+
+pub fn ShaderParam.blood_type(p: ShaderParam) -> str {
+    match p.width {
+        1u32 => "f32",
+        2u32 => "[f32; 2]",
+        3u32 => "[f32; 3]",
+        _ => "[f32; 4]",
+    }
+}
+
+fn is_glsl_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+fn is_glsl_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+fn is_ascii_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+fn is_valid_param_name(name: str) -> bool {
+    if name.is_empty() || !is_glsl_ident_start(name.byte(0u64)) { return false }
+    for i in 1u64..name.len() {
+        if !is_glsl_ident_byte(name.byte(i)) { return false }
+    }
+    true
+}
+
+fn is_blood_keyword(name: str) -> bool {
+    match name {
+        "fn" | "pub" | "priv" | "let" | "mut" | "move" | "if" | "else" | "for" | "while"
+        | "loop" | "match" | "return" | "struct" | "enum" | "trait" | "impl" | "service" | "layer" | "namespace"
+        | "const" | "type" | "as" | "in" | "is" | "try" | "catch" | "fail" | "defer" | "errdefer"
+        | "provide" | "true" | "false" | "self" | "Self" | "continue" | "break" | "linear" | "view" | "buf"
+        | "use" | "extern" | "needs" | "fails" | "requires" | "ensures" | "from" | "where" | "test" | "mod" => true,
+        _ => false,
+    }
+}
+
+fn all_bytes_in(s: str, allowed: str) -> bool {
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        let ok = false
+        for j in 0u64..allowed.len() {
+            if allowed.byte(j) == c { ok = true; break }
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+fn is_swizzle_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || n > 4u64 { return false }
+    all_bytes_in(name, "xyzw") || all_bytes_in(name, "rgba") || all_bytes_in(name, "stpq")
+}
+
+fn is_reserved_param_name(name: str) -> bool {
+    if name.starts_with("zr_") || is_blood_keyword(name) || is_swizzle_name(name) { return true }
+    match name {
+        "p" | "effect" | "main"
+        | "thread" | "threadgroup" | "device" | "constant"
+        | "kernel" | "vertex" | "fragment" | "char"
+        | "signed" | "new" | "delete" | "private" | "public" | "operator" => true,
+        _ => false,
+    }
+}
+
+fn param_kind_of(text: str) -> Option<(ShaderParamKind, u32)> {
+    match text {
+        "float" | "f32" => .Some((.Float, 1u32)),
+        "vec2" => .Some((.Vec2, 2u32)),
+        "vec3" => .Some((.Vec3, 3u32)),
+        "vec4" => .Some((.Vec4, 4u32)),
+        "color" => .Some((.Color, 4u32)),
+        _ => .None,
+    }
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Validates a plain GLSL float literal (no suffix) and returns a normalized Blood `f32` literal.
+fn normalize_f32_lit(raw: str) -> Option<str> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let i: u64 = 0u64
+    let sign = ""
+    if s.byte(i) == '+' || s.byte(i) == '-' {
+        if s.byte(i) == '-' { sign = "-" }
+        i += 1u64
+    }
+    let int_start = i
+    while i < s.len() && is_digit(s.byte(i)) { i += 1u64 }
+    let int_part = s[int_start..i]
+    let has_dot = false
+    let frac_part = ""
+    if i < s.len() && s.byte(i) == '.' {
+        has_dot = true
+        i += 1u64
+        let frac_start = i
+        while i < s.len() && is_digit(s.byte(i)) { i += 1u64 }
+        frac_part = s[frac_start..i]
+    }
+    if int_part.is_empty() && frac_part.is_empty() { return .None }
+    let exp_part = ""
+    let has_exp = false
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        has_exp = true
+        let exp_start = i
+        i += 1u64
+        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') {
+            i += 1u64
+        }
+        let ed_start = i
+        while i < s.len() && is_digit(s.byte(i)) { i += 1u64 }
+        if i == ed_start { return .None }
+        exp_part = s[exp_start..i].clone()
+    }
+    if i != s.len() { return .None }
+    let whole = if int_part.is_empty() { "0" } else { int_part }
+    let num_text = if has_dot {
+        let frac = if frac_part.is_empty() { "0" } else { frac_part }
+        "${sign}${whole}.${frac}${exp_part}"
+    } else if has_exp {
+        "${sign}${whole}${exp_part}"
+    } else {
+        "${sign}${whole}.0"
+    }
+    let v = std.num.parse_f64(num_text) catch { _ => return .None }
+    if !std.f64.is_finite(v) || !std.f32.is_finite(v.to_f32()) { return .None }
+    .Some("${num_text}f32")
+}
+
+fn split_ws(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < text.len() {
+        while i < text.len() && is_ascii_ws(text.byte(i)) { i += 1u64 }
+        let start = i
+        while i < text.len() && !is_ascii_ws(text.byte(i)) { i += 1u64 }
+        if i > start { out.push(text[start..i].clone()) }
+    }
+    out
+}
+
+/// Parses optional `// @param <name> <type> = <default>` declarations at the top of a shader body.
+/// Stops at the first non-blank, non-`//` line and packs params into `zr_words[0..16]` without splitting a param across `vec4` slots.
+pub fn parse_shader_params(body: str) -> Result<Vec<ShaderParam>, ShaderParamError> {
+    let params: Vec<ShaderParam> = []
+    if !body.contains("@param") { return .Ok(move params) }
+    let slot: u32 = 0u32
+    let lane: u32 = 0u32
+    let line_no: u64 = 0u64
+    for line in body.split("\n") {
+        line_no += 1u64
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if !t.starts_with("//") { break }
+        let comment = t[2u64..t.len()].trim()
+        if comment != "@param" && !comment.starts_with("@param ") && !comment.starts_with("@param\t") { continue }
+        let rest = if comment.len() > 6u64 { comment[6u64..comment.len()].trim() } else { "" }
+        let eq = rest.find("=") ?? {
+            return .Err(ShaderParamError { line: line_no, message: "expected '// @param <name> <type> = <default>'" })
+        }
+        let lhs = rest[0u64..eq].trim()
+        let rhs = rest[(eq + 1u64)..rest.len()].trim()
+        if rhs.contains("=") {
+            return .Err(ShaderParamError { line: line_no, message: "expected a single '=' in @param declaration" })
+        }
+        let head = split_ws(lhs)
+        if head.len() != 2u64 {
+            return .Err(ShaderParamError { line: line_no, message: "expected '<name> <type>' before '=' in @param declaration" })
+        }
+        let name = head[0].clone()
+        let kind_text = head[1].clone()
+        if !is_valid_param_name(name) {
+            return .Err(ShaderParamError { line: line_no, message: "invalid @param name '${name}'" })
+        }
+        if is_reserved_param_name(name) {
+            return .Err(ShaderParamError { line: line_no, message: "reserved @param name '${name}'" })
+        }
+        let upper = name.upper()
+        for existing in params {
+            if existing.name == name {
+                return .Err(ShaderParamError { line: line_no, message: "duplicate @param '${name}'" })
+            }
+            if existing.name.upper() == upper {
+                return .Err(ShaderParamError { line: line_no, message: "duplicate @param constant name '${upper}' for '${existing.name}' and '${name}'" })
+            }
+        }
+        let .Some((kind, width)) = param_kind_of(kind_text) else {
+            return .Err(ShaderParamError { line: line_no, message: "unknown @param type '${kind_text}' (expected float, f32, vec2, vec3, vec4, or color)" })
+        }
+        let parts = rhs.split(",")
+        let lits: Vec<str> = []
+        for raw_part in parts {
+            let trimmed = raw_part.trim()
+            if trimmed.is_empty() {
+                return .Err(ShaderParamError { line: line_no, message: "empty default value in @param '${name}'" })
+            }
+            let .Some(lit) = normalize_f32_lit(trimmed) else {
+                return .Err(ShaderParamError { line: line_no, message: "invalid float literal '${trimmed}' in @param '${name}'" })
+            }
+            lits.push(lit)
+        }
+        if lits.len() != width.to_u64() {
+            return .Err(ShaderParamError { line: line_no, message: "expected ${width} default value(s) for ${kind_text} '${name}', got ${lits.len()}" })
+        }
+        if lane + width > 4u32 {
+            slot += 1u32
+            lane = 0u32
+        }
+        if slot >= 16u32 {
+            return .Err(ShaderParamError { line: line_no, message: "@param '${name}' exceeds 16 vec4 slots (64 floats max)" })
+        }
+        params.push(ShaderParam {
+            name: name,
+            kind: kind,
+            line: line_no,
+            slot: slot,
+            lane: lane,
+            width: width,
+            default_lits: move lits,
+        })
+        lane += width
+    }
+    .Ok(move params)
+}
+
+/// Removes `//` and `/* ... */` comments from GLSL source. Line comments preserve `\n`; block comments become a single space so adjacent tokens never merge.
+fn strip_glsl_comments(body: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let n = body.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = body.byte(i)
+        if c == '/' && i + 1u64 < n && body.byte(i + 1u64) == '/' {
+            i += 2u64
+            while i < n && body.byte(i) != '\n' { i += 1u64 }
+            if i < n {
+                out.push_byte('\n')
+                i += 1u64
+            }
+        } else if c == '/' && i + 1u64 < n && body.byte(i + 1u64) == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(body.byte(i) == '*' && body.byte(i + 1u64) == '/') {
+                i += 1u64
+            }
+            if i + 1u64 < n {
+                i += 2u64
+            } else {
+                i = n
+            }
+            out.push_byte(' ')
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn has_builtin_token(stripped: str, name: str) -> bool {
+    let from: u64 = 0u64
+    while from < stripped.len() {
+        let at = stripped.find_from(name, from) ?? return false
+        let left_ok = at == 0u64 || !is_glsl_ident_byte(stripped.byte(at - 1u64))
+        let after = at + name.len()
+        let right_ok = after == stripped.len() || !is_glsl_ident_byte(stripped.byte(after))
+        if left_ok && right_ok { return true }
+        from = after
+    }
+    false
+}
+
+/// Strips `//` and `/* ... */` comments and reports whether the body references built-in sampler identifiers
+/// (`zr_backdrop`/`zr_tex_backdrop`, `zr_image0`/`zr_tex_image0`, `zr_image1`/`zr_tex_image1`), conservatively matching macro aliases.
+pub fn shader_body_analyze(body: str) -> ShaderBodyUses {
+    let clean = strip_glsl_comments(body)
+    ShaderBodyUses {
+        backdrop: has_builtin_token(clean, "zr_backdrop") || has_builtin_token(clean, "zr_tex_backdrop"),
+        image0: has_builtin_token(clean, "zr_image0") || has_builtin_token(clean, "zr_tex_image0"),
+        image1: has_builtin_token(clean, "zr_image1") || has_builtin_token(clean, "zr_tex_image1"),
+    }
+}
+
+fn param_defines_block(params: [ShaderParam]) -> str {
+    if params.is_empty() { return "" }
+    let out = ""
+    for p in params {
+        out = "${out}#define ${p.name} (zr_word(${p.slot}).${p.swizzle()})\n"
+    }
+    out
+}
+
+fn param_undefs_block(params: [ShaderParam]) -> str {
+    if params.is_empty() { return "" }
+    let out = ""
+    for p in params {
+        out = "${out}#undef ${p.name}\n"
+    }
+    out
+}
+
+fn head_with_defines(head: str, defines: str) -> str {
+    if defines.is_empty() { return head.clone() }
+    let mark = "#line 1"
+    let at = head.find(mark) ?? return head.clone()
+    "${head[0u64..at]}${defines}${head[at..head.len()]}"
+}
+
+fn body_params_unchecked(body: str) -> Vec<ShaderParam> {
+    if !body.contains("@param") { return [] }
+    match parse_shader_params(body) {
+        .Ok(ps) => ps,
+        .Err(_) => [],
+    }
+}
+
 /// The body as a fragment shader of WebGL 2. Nothing may stand before `#version`, so the text starts with it.
-pub fn shader_body_glsl(body: str) -> str { "${GLSL_HEAD}\n${body}\n${GLSL_TAIL}\n" }
+pub fn shader_body_glsl(body: str) -> str {
+    let params = body_params_unchecked(body)
+    let head = head_with_defines(GLSL_HEAD, param_defines_block(params.view_of()))
+    "${head}\n${body}\n${GLSL_TAIL}\n"
+}
 
 /// The body as the fragment shader that glslang makes SPIR-V of, with the bindings of the builtin effects.
-pub fn shader_body_vulkan(body: str) -> str { "${VULKAN_HEAD}\n${body}\n${GLSL_TAIL}\n" }
+pub fn shader_body_vulkan(body: str) -> str {
+    let params = body_params_unchecked(body)
+    let head = head_with_defines(VULKAN_HEAD, param_defines_block(params.view_of()))
+    "${head}\n${body}\n${GLSL_TAIL}\n"
+}
 
 /// The body as a Metal translation unit.
-pub fn shader_body_msl(body: str) -> str { "${MSL_HEAD}\n${body}\n${MSL_TAIL}\n" }
+pub fn shader_body_msl(body: str) -> str {
+    let params = body_params_unchecked(body)
+    let head = head_with_defines(MSL_HEAD, param_defines_block(params.view_of()))
+    let tail = "${param_undefs_block(params.view_of())}${MSL_TAIL}"
+    "${head}\n${body}\n${tail}\n"
+}

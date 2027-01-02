@@ -40,6 +40,7 @@ _Static_assert(sizeof(zr_d3d12_fx6a_stats) == 104, "zr_d3d12_fx6a_stats size mis
 _Static_assert(sizeof(zr_d3d12_surface_fx6a_stats) == 48, "zr_d3d12_surface_fx6a_stats size mismatch");
 _Static_assert(sizeof(zr_d3d12_target_bytes) == 24, "zr_d3d12_target_bytes size mismatch");
 _Static_assert(sizeof(zr_d3d12_stats) == 40, "zr_d3d12_stats size mismatch");
+_Static_assert(sizeof(zr_d3d12_pso_cache_stats) == 64, "zr_d3d12_pso_cache_stats size mismatch");
 
 #define ZR_D3D12_MAX_LEVELS 14u
 #define ZR_D3D12_INSTANCE_STRIDE_DEFAULT 64u
@@ -59,6 +60,9 @@ _Static_assert(ZR_D3D12_GPU_STATIC_ATLAS_BASE + 2u * ZR_D3D12_FRAMES <= ZR_D3D12
 #define ZR_D3D12_EFFECT_BLOCK_RING_BYTES (256u * 1024u)
 #define ZR_D3D12_VARIANT_COUNT 256u
 #define ZR_D3D12_CACHE_MAGIC 0x3143425844525A00ull // "\0ZRDXBC1"
+#define ZR_D3D12_PSO_LIB_MAGIC 0x3142494C4F53505Aull // "ZPSOLIB1"
+#define ZR_D3D12_PSO_LIB_VERSION 1u
+#define ZR_D3D12_PSO_LIB_MAX_BYTES (64ull << 20)
 
 #ifndef DXGI_PRESENT_ALLOW_TEARING
 #define DXGI_PRESENT_ALLOW_TEARING 0x00000200UL
@@ -71,6 +75,12 @@ _Static_assert(ZR_D3D12_GPU_STATIC_ATLAS_BASE + 2u * ZR_D3D12_FRAMES <= ZR_D3D12
 #endif
 #ifndef DXGI_ERROR_DEVICE_RESET
 #define DXGI_ERROR_DEVICE_RESET ((HRESULT)0x887A0007L)
+#endif
+#ifndef D3D12_ERROR_ADAPTER_NOT_FOUND
+#define D3D12_ERROR_ADAPTER_NOT_FOUND ((HRESULT)0x887E0001L)
+#endif
+#ifndef D3D12_ERROR_DRIVER_VERSION_MISMATCH
+#define D3D12_ERROR_DRIVER_VERSION_MISMATCH ((HRESULT)0x887E0002L)
 #endif
 
 // ---- Minimal pure-C11 DirectComposition COM vtables (exact Windows SDK slot order) ----
@@ -137,6 +147,13 @@ static const GUID ZR_IID_IDCompositionDevice = {
 };
 static const GUID ZR_IID_ID3D12ShaderReflection = {
     0x5a58797d, 0xa72c, 0x478d, { 0x8b, 0xa2, 0xef, 0xc6, 0xb0, 0xef, 0xe8, 0x8e }
+};
+// Matches IID_ID3D12Device1 and IID_ID3D12PipelineLibrary in d3d12.h (avoids dxguid dependency on MinGW).
+static const GUID ZR_IID_ID3D12Device1 = {
+    0x77acce80, 0x638e, 0x4e65, { 0x88, 0x95, 0xc1, 0xf2, 0x33, 0x86, 0x86, 0x3e }
+};
+static const GUID ZR_IID_ID3D12PipelineLibrary = {
+    0xc64226a8, 0x9201, 0x46af, { 0xb4, 0xcc, 0x53, 0xfb, 0x9f, 0xf7, 0x41, 0x4f }
 };
 
 // MSVC Windows SDK COBJMACROS returns structs via an out-pointer parameter; MinGW returns by value.
@@ -250,6 +267,7 @@ typedef struct zr_d3d12_prep {
     uint64_t pipeline_ns;
     uint64_t ready_ns;
     uint64_t archive_bytes;
+    bool cache_dir_explicit;
     char cache_dir[1024];
     char err[512];
 } zr_d3d12_prep;
@@ -452,6 +470,7 @@ struct zr_d3d12 {
     // Base PSOs
     CRITICAL_SECTION pipe_lock;
     HANDLE pipe_threads[ZR_D3D12_PIPE_GROUPS];  // the pipelines of a group may be read when its thread has ended, see zr_d3d12_pipes_ready
+    volatile LONG pipe_groups_done;
     _Atomic int pipe_ready[ZR_D3D12_PIPE_GROUPS];
     _Atomic uint64_t pipe_wake_fn;
     bool drew;                               // a frame has gone to a window
@@ -473,6 +492,31 @@ struct zr_d3d12 {
     volatile LONG pipes_built;
     volatile LONG pipes_failed;
     volatile LONG pipes_fallbacks;
+
+    // Disk-persisted ID3D12PipelineLibrary (Windows 10+ / ID3D12Device1).
+    // Lock order: pipe_lock -> pso_lib_lock (never reverse).
+    CRITICAL_SECTION pso_lib_lock;
+    ID3D12PipelineLibrary *pso_lib;
+    uint8_t *pso_lib_blob;       // must stay alive for the lifetime of pso_lib
+    size_t pso_lib_blob_len;
+    char pso_lib_path[1280];
+    uint32_t pso_lib_flags;
+    uint32_t pso_lib_vendor_id;
+    uint32_t pso_lib_device_id;
+    uint32_t pso_lib_subsys_id;
+    uint32_t pso_lib_revision;
+    uint64_t pso_lib_shader_digest;
+    bool pso_lib_dirty;
+    uint32_t pso_lib_archive;
+    uint32_t pso_lib_hits;
+    uint32_t pso_lib_misses;
+    uint32_t pso_lib_stores;
+    uint32_t pso_lib_load_errors;
+    uint64_t pso_lib_bytes;
+    uint64_t pso_lib_init_ns;
+    uint64_t pso_lib_load_ns;
+    uint64_t pso_lib_create_ns;
+    uint64_t pso_lib_save_ns;
 
     // Atlases, staged in-command-list atlas uploads, & empty placeholder texture
     CRITICAL_SECTION atlas_lock;
@@ -699,6 +743,7 @@ void zr_d3d12_destroy(zr_d3d12 *ctx);
 void zr_d3d12_pipelines_configure(zr_d3d12 *ctx, int32_t sync, uint64_t fail_mask);
 void zr_d3d12_pipelines_wait(zr_d3d12 *ctx);
 void zr_d3d12_pipeline_stats(zr_d3d12 *ctx, uint32_t *built, uint32_t *failed, uint32_t *fallbacks);
+void zr_d3d12_pso_cache_stats_get(zr_d3d12 *ctx, zr_d3d12_pso_cache_stats *out);
 
 ID3D12PipelineState *zr_d3d12_effect_pso_for(zr_d3d12 *ctx, ZrEffectPipe *ep, DXGI_FORMAT fmt);
 int32_t zr_d3d12_effect_reflect(zr_d3d12 *ctx, const char *hlsl, size_t len, const char *entry,

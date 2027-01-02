@@ -302,12 +302,12 @@ static void prep_park_now(ZrPrep *p, uint32_t gen) {
 }
 
 // The caller holds `lock`: records a use of the archive and parks it once ZR_MTL_ARCHIVE_PARK_MS pass without another one (saving it first
-// when it holds pipelines the file does not). A prep released meanwhile is left alone (its release drained the writes it owed).
+// when it holds pipelines the file does not). Still runs when `closed` is true: MetalDevice.init releases its prep before returning while
+// the context keeps adding variants and custom effects to the archive; prep_save is atomic and skips work when `!archive_dirty`.
 static void prep_park_later_locked(ZrPrep *p) {
     if (!p->archive || !p->archive_path) return;
     uint32_t gen = ++p->park_gen;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)ZR_MTL_ARCHIVE_PARK_MS * NSEC_PER_MSEC), p->save_queue, ^{
-        if (prep_closed(p)) return;
         [p->lock lock];
         bool idle = p->park_gen == gen && p->archive;
         [p->lock unlock];

@@ -780,9 +780,378 @@ static bool init_root_signatures(zr_d3d12 *ctx, char *err, size_t err_cap) {
     return ctx->rs_effect != NULL;
 }
 
+// ---- ID3D12PipelineLibrary disk cache ----
+
+typedef struct {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t flags; // bit 0: using_warp
+    uint32_t vendor_id;
+    uint32_t device_id;
+    uint32_t subsys_id;
+    uint32_t revision;
+    uint64_t shader_digest;
+    uint64_t len;
+    uint64_t checksum;
+} ZrPsoLibHeader;
+
+_Static_assert(sizeof(ZrPsoLibHeader) == 56, "ZrPsoLibHeader size mismatch");
+
+static void ascii_to_wide(const char *src, WCHAR *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    size_t i = 0;
+    if (src) {
+        for (; i + 1 < cap && src[i] != '\0'; i++) {
+            dst[i] = (WCHAR)(unsigned char)src[i];
+        }
+    }
+    dst[i] = L'\0';
+}
+
+static uint32_t rs_tag_id(const zr_d3d12 *ctx, const ID3D12RootSignature *rs) {
+    if (!ctx || !rs) return 0u;
+    if (rs == ctx->rs_main) return 1u;
+    if (rs == ctx->rs_copy) return 2u;
+    if (rs == ctx->rs_effect) return 3u;
+    if (rs == ctx->rs_compute) return 4u;
+    return 0u;
+}
+
+static uint64_t bc_hash(const ZrBytecode *bc) {
+    static const uint8_t empty = 0;
+    if (!bc || !bc->bytes || bc->len == 0) return zr_d3d12_fnv1a64(&empty, 0, 0);
+    return zr_d3d12_fnv1a64(bc->bytes, bc->len, 0);
+}
+
+static void pso_lib_key_gfx(const char *tag, uint32_t rs_id, DXGI_FORMAT fmt, int blend_mode,
+                            const ZrBytecode *vs, const ZrBytecode *ps,
+                            WCHAR *out_wkey, size_t out_cap) {
+    char ascii[128];
+    snprintf(ascii, sizeof(ascii), "g-%s-%u-%u-%d-%016llx-%llx-%016llx-%llx",
+             tag ? tag : "gfx",
+             (unsigned)rs_id,
+             (unsigned)fmt,
+             blend_mode,
+             (unsigned long long)bc_hash(vs),
+             (unsigned long long)(vs ? vs->len : 0),
+             (unsigned long long)bc_hash(ps),
+             (unsigned long long)(ps ? ps->len : 0));
+    ascii_to_wide(ascii, out_wkey, out_cap);
+}
+
+static void pso_lib_key_cs(const char *tag, uint32_t rs_id, const ZrBytecode *cs,
+                           WCHAR *out_wkey, size_t out_cap) {
+    char ascii[128];
+    snprintf(ascii, sizeof(ascii), "c-%s-%u-%016llx-%llx",
+             tag ? tag : "cs",
+             (unsigned)rs_id,
+             (unsigned long long)bc_hash(cs),
+             (unsigned long long)(cs ? cs->len : 0));
+    ascii_to_wide(ascii, out_wkey, out_cap);
+}
+
+static uint64_t compute_base_shader_digest(const zr_d3d12 *ctx) {
+    uint64_t h = 14695981039346656037ull;
+    for (int i = 0; i < ZR_D3D12_BASE_SHADERS; i++) {
+        const ZrBaseShader *b = &zr_d3d12_base_shaders[i];
+        const ZrBytecode *bc = (const ZrBytecode *)((const uint8_t *)ctx + b->out);
+        uint64_t len = (uint64_t)bc->len;
+        h = zr_d3d12_fnv1a64(b->tag, strlen(b->tag), h);
+        h = zr_d3d12_fnv1a64(&len, sizeof(len), h);
+        if (bc->bytes && bc->len > 0) {
+            h = zr_d3d12_fnv1a64(bc->bytes, bc->len, h);
+        }
+    }
+    return h;
+}
+
+static size_t pso_lib_filename(uint32_t vendor_id, uint32_t device_id, uint32_t subsys_id,
+                               uint32_t revision, uint64_t shader_digest, char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    int n = snprintf(out, cap, "zrowui-pso-v%u-%04x-%04x-%08x-%02x-%016llx.bin",
+                     ZR_D3D12_PSO_LIB_VERSION,
+                     (unsigned)vendor_id,
+                     (unsigned)device_id,
+                     (unsigned)subsys_id,
+                     (unsigned)revision,
+                     (unsigned long long)shader_digest);
+    if (n <= 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return 0;
+    }
+    return (size_t)n;
+}
+
+static bool pso_lib_path(const char *cache_dir, uint32_t vendor_id, uint32_t device_id,
+                         uint32_t subsys_id, uint32_t revision, uint64_t shader_digest,
+                         char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    if (!cache_dir || cache_dir[0] == '\0') {
+        out[0] = '\0';
+        return false;
+    }
+    char fname[96];
+    if (pso_lib_filename(vendor_id, device_id, subsys_id, revision, shader_digest, fname, sizeof(fname)) == 0) {
+        out[0] = '\0';
+        return false;
+    }
+    size_t dlen = strlen(cache_dir);
+    bool has_sep = (dlen > 0 && (cache_dir[dlen - 1] == '\\' || cache_dir[dlen - 1] == '/'));
+    int n = snprintf(out, cap, has_sep ? "%s%s" : "%s\\%s", cache_dir, fname);
+    if (n <= 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+static bool pso_lib_read_file(const char *path, uint32_t flags, uint32_t vendor_id, uint32_t device_id,
+                              uint32_t subsys_id, uint32_t revision, uint64_t shader_digest,
+                              uint8_t **out_blob, size_t *out_len, bool *out_corrupt) {
+    *out_blob = NULL;
+    *out_len = 0;
+    *out_corrupt = false;
+    WCHAR wpath[1280];
+    if (!utf8_to_wide(path, wpath, 1280)) return false;
+    HANDLE f = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION fi;
+    LARGE_INTEGER fsz;
+    if (!GetFileInformationByHandle(f, &fi) || (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        !GetFileSizeEx(f, &fsz) || fsz.QuadPart < (LONGLONG)sizeof(ZrPsoLibHeader) ||
+        fsz.QuadPart > (LONGLONG)(sizeof(ZrPsoLibHeader) + ZR_D3D12_PSO_LIB_MAX_BYTES)) {
+        CloseHandle(f);
+        *out_corrupt = true;
+        return false;
+    }
+    ZrPsoLibHeader hdr;
+    DWORD rd = 0;
+    BOOL ok = ReadFile(f, &hdr, (DWORD)sizeof(hdr), &rd, NULL);
+    if (!ok || rd != sizeof(hdr) || hdr.magic != ZR_D3D12_PSO_LIB_MAGIC ||
+        hdr.version != ZR_D3D12_PSO_LIB_VERSION || hdr.flags != flags ||
+        hdr.vendor_id != vendor_id || hdr.device_id != device_id ||
+        hdr.subsys_id != subsys_id || hdr.revision != revision ||
+        hdr.shader_digest != shader_digest ||
+        hdr.len == 0 || hdr.len > ZR_D3D12_PSO_LIB_MAX_BYTES ||
+        (LONGLONG)(sizeof(hdr) + hdr.len) != fsz.QuadPart) {
+        CloseHandle(f);
+        *out_corrupt = true;
+        return false;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)hdr.len);
+    if (!buf) {
+        CloseHandle(f);
+        return false;
+    }
+    size_t got = 0;
+    while (got < (size_t)hdr.len) {
+        DWORD chunk = (DWORD)((hdr.len - got) > (16ull << 20) ? (16ull << 20) : (hdr.len - got));
+        if (!ReadFile(f, buf + got, chunk, &rd, NULL) || rd == 0) {
+            free(buf);
+            CloseHandle(f);
+            *out_corrupt = true;
+            return false;
+        }
+        got += rd;
+    }
+    CloseHandle(f);
+    if (zr_d3d12_fnv1a64(buf, (size_t)hdr.len, 0) != hdr.checksum) {
+        free(buf);
+        *out_corrupt = true;
+        return false;
+    }
+    *out_blob = buf;
+    *out_len = (size_t)hdr.len;
+    return true;
+}
+
+static void pso_lib_init(zr_d3d12 *ctx) {
+    if (!ctx || !ctx->device || !ctx->adapter || ctx->cache_dir[0] == '\0') return;
+    uint64_t t0 = zr_d3d12_now_ns();
+    ID3D12Device1 *dev1 = NULL;
+    HRESULT hr = IUnknown_QueryInterface((IUnknown *)ctx->device, &ZR_IID_ID3D12Device1, (void **)&dev1);
+    if (FAILED(hr) || !dev1) {
+        ctx->pso_lib_archive = ZR_D3D12_ARCHIVE_NONE;
+        ctx->pso_lib_init_ns = zr_d3d12_now_ns() - t0;
+        return;
+    }
+    DXGI_ADAPTER_DESC1 desc;
+    memset(&desc, 0, sizeof(desc));
+    if (FAILED(IDXGIAdapter1_GetDesc1(ctx->adapter, &desc))) {
+        ZR_RELEASE(dev1);
+        ctx->pso_lib_archive = ZR_D3D12_ARCHIVE_NONE;
+        ctx->pso_lib_init_ns = zr_d3d12_now_ns() - t0;
+        return;
+    }
+    uint32_t flags = ctx->using_warp ? 1u : 0u;
+    uint64_t shader_digest = compute_base_shader_digest(ctx);
+    ctx->pso_lib_flags = flags;
+    ctx->pso_lib_vendor_id = desc.VendorId;
+    ctx->pso_lib_device_id = desc.DeviceId;
+    ctx->pso_lib_subsys_id = desc.SubSysId;
+    ctx->pso_lib_revision = desc.Revision;
+    ctx->pso_lib_shader_digest = shader_digest;
+
+    if (!pso_lib_path(ctx->cache_dir, desc.VendorId, desc.DeviceId, desc.SubSysId,
+                      desc.Revision, shader_digest, ctx->pso_lib_path, sizeof(ctx->pso_lib_path))) {
+        ZR_RELEASE(dev1);
+        ctx->pso_lib_archive = ZR_D3D12_ARCHIVE_NONE;
+        ctx->pso_lib_init_ns = zr_d3d12_now_ns() - t0;
+        return;
+    }
+
+    uint8_t *blob = NULL;
+    size_t blob_len = 0;
+    bool corrupt = false;
+    bool have_blob = pso_lib_read_file(ctx->pso_lib_path, flags, desc.VendorId, desc.DeviceId,
+                                       desc.SubSysId, desc.Revision, shader_digest,
+                                       &blob, &blob_len, &corrupt);
+    ID3D12PipelineLibrary *lib = NULL;
+    uint32_t archive = corrupt ? ZR_D3D12_ARCHIVE_CORRUPT : ZR_D3D12_ARCHIVE_MISS;
+    if (have_blob && blob && blob_len > 0) {
+        hr = ID3D12Device1_CreatePipelineLibrary(dev1, blob, (SIZE_T)blob_len,
+                                                 &ZR_IID_ID3D12PipelineLibrary, (void **)&lib);
+        if (SUCCEEDED(hr) && lib) {
+            ctx->pso_lib = lib;
+            ctx->pso_lib_blob = blob;
+            ctx->pso_lib_blob_len = blob_len;
+            ctx->pso_lib_bytes = (uint64_t)blob_len;
+            archive = ZR_D3D12_ARCHIVE_HIT;
+        } else {
+            free(blob);
+            blob = NULL;
+            blob_len = 0;
+            archive = ZR_D3D12_ARCHIVE_CORRUPT;
+            if (hr != D3D12_ERROR_DRIVER_VERSION_MISMATCH && hr != D3D12_ERROR_ADAPTER_NOT_FOUND) {
+                ctx->pso_lib_load_errors++;
+            }
+        }
+    }
+    if (!ctx->pso_lib) {
+        hr = ID3D12Device1_CreatePipelineLibrary(dev1, NULL, 0,
+                                                 &ZR_IID_ID3D12PipelineLibrary, (void **)&lib);
+        if (SUCCEEDED(hr) && lib) {
+            ctx->pso_lib = lib;
+        } else {
+            ctx->pso_lib_load_errors++;
+        }
+    }
+    ZR_RELEASE(dev1);
+    ctx->pso_lib_archive = archive;
+    ctx->pso_lib_init_ns = zr_d3d12_now_ns() - t0;
+}
+
+static void pso_lib_save(zr_d3d12 *ctx) {
+    if (!ctx || !ctx->pso_lib || ctx->pso_lib_path[0] == '\0') return;
+    EnterCriticalSection(&ctx->pso_lib_lock);
+    if (!ctx->pso_lib_dirty) {
+        LeaveCriticalSection(&ctx->pso_lib_lock);
+        return;
+    }
+    uint64_t t0 = zr_d3d12_now_ns();
+    SIZE_T sz = ID3D12PipelineLibrary_GetSerializedSize(ctx->pso_lib);
+    if (sz == 0 || (uint64_t)sz > ZR_D3D12_PSO_LIB_MAX_BYTES) {
+        ctx->pso_lib_dirty = false;
+        LeaveCriticalSection(&ctx->pso_lib_lock);
+        return;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) {
+        LeaveCriticalSection(&ctx->pso_lib_lock);
+        return;
+    }
+    HRESULT hr = ID3D12PipelineLibrary_Serialize(ctx->pso_lib, buf, sz);
+    if (FAILED(hr)) {
+        free(buf);
+        ctx->pso_lib_load_errors++;
+        LeaveCriticalSection(&ctx->pso_lib_lock);
+        return;
+    }
+    ctx->pso_lib_dirty = false;
+    LeaveCriticalSection(&ctx->pso_lib_lock);
+
+    zr_d3d12_ensure_dir(ctx->cache_dir);
+    char tmp_path[1360];
+    WCHAR wfinal[1280], wtmp[1360];
+    BOOL moved = FALSE;
+    if (utf8_to_wide(ctx->pso_lib_path, wfinal, 1280)) {
+        HANDLE f = INVALID_HANDLE_VALUE;
+        for (int attempt = 0; attempt < 8; attempt++) {
+            LONG seq = InterlockedIncrement(&g_cache_tmp_seq);
+            int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.%lu.%lu.%ld.tmp",
+                              ctx->pso_lib_path,
+                              (unsigned long)GetCurrentProcessId(),
+                              (unsigned long)GetCurrentThreadId(),
+                              (long)seq);
+            if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) break;
+            if (!utf8_to_wide(tmp_path, wtmp, 1360)) break;
+            f = CreateFileW(wtmp, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+            if (f != INVALID_HANDLE_VALUE) break;
+            if (GetLastError() != ERROR_FILE_EXISTS) break;
+        }
+        if (f != INVALID_HANDLE_VALUE) {
+            ZrPsoLibHeader hdr;
+            hdr.magic = ZR_D3D12_PSO_LIB_MAGIC;
+            hdr.version = ZR_D3D12_PSO_LIB_VERSION;
+            hdr.flags = ctx->pso_lib_flags;
+            hdr.vendor_id = ctx->pso_lib_vendor_id;
+            hdr.device_id = ctx->pso_lib_device_id;
+            hdr.subsys_id = ctx->pso_lib_subsys_id;
+            hdr.revision = ctx->pso_lib_revision;
+            hdr.shader_digest = ctx->pso_lib_shader_digest;
+            hdr.len = (uint64_t)sz;
+            hdr.checksum = zr_d3d12_fnv1a64(buf, (size_t)sz, 0);
+            DWORD wr = 0;
+            BOOL ok = WriteFile(f, &hdr, (DWORD)sizeof(hdr), &wr, NULL) && wr == sizeof(hdr);
+            size_t sent = 0;
+            while (ok && sent < (size_t)sz) {
+                DWORD chunk = (DWORD)(((size_t)sz - sent) > (16ull << 20) ? (16ull << 20) : ((size_t)sz - sent));
+                ok = WriteFile(f, buf + sent, chunk, &wr, NULL) && wr == chunk;
+                sent += wr;
+            }
+            CloseHandle(f);
+            if (ok) {
+                moved = MoveFileExW(wtmp, wfinal, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+            }
+            if (!moved) {
+                DeleteFileW(wtmp);
+            }
+        }
+    }
+    free(buf);
+    uint64_t dt = zr_d3d12_now_ns() - t0;
+    EnterCriticalSection(&ctx->pso_lib_lock);
+    if (moved) {
+        ctx->pso_lib_bytes = (uint64_t)sz;
+    } else {
+        ctx->pso_lib_dirty = true;
+        ctx->pso_lib_load_errors++;
+    }
+    ctx->pso_lib_save_ns = dt;
+    LeaveCriticalSection(&ctx->pso_lib_lock);
+}
+
+static void pso_lib_store_locked(zr_d3d12 *ctx, const WCHAR *wkey, ID3D12PipelineState *pso) {
+    HRESULT shr = ID3D12PipelineLibrary_StorePipeline(ctx->pso_lib, wkey, pso);
+    if (SUCCEEDED(shr)) {
+        ctx->pso_lib_stores++;
+        ctx->pso_lib_dirty = true;
+    } else if (shr != E_INVALIDARG) {
+        ctx->pso_lib_load_errors++;
+    }
+}
+
+static void pso_lib_on_warmup_group_done(zr_d3d12 *ctx) {
+    if (InterlockedIncrement(&ctx->pipe_groups_done) == ZR_D3D12_PIPE_GROUPS) {
+        pso_lib_save(ctx);
+    }
+}
+
 // ---- Graphics & Compute PSO builders ----
 
-static ID3D12PipelineState *build_gfx_pso(zr_d3d12 *ctx, ID3D12RootSignature *rs,
+static ID3D12PipelineState *build_gfx_pso(zr_d3d12 *ctx, const char *tag, ID3D12RootSignature *rs,
                                           const ZrBytecode *vs, const ZrBytecode *ps,
                                           DXGI_FORMAT fmt, int blend_mode, char *err, size_t err_cap) {
     // blend_mode: 0 = opaque (disabled), 1 = premul src-over, 2 = dual-source replace
@@ -829,24 +1198,85 @@ static ID3D12PipelineState *build_gfx_pso(zr_d3d12 *ctx, ID3D12RootSignature *rs
     d.RTVFormats[0] = fmt;
     d.SampleDesc.Count = 1;
 
+    WCHAR wkey[128];
     ID3D12PipelineState *pso = NULL;
+    if (ctx->pso_lib) {
+        pso_lib_key_gfx(tag, rs_tag_id(ctx, rs), fmt, blend_mode, vs, ps, wkey, 128);
+        EnterCriticalSection(&ctx->pso_lib_lock);
+        uint64_t t0 = zr_d3d12_now_ns();
+        HRESULT lhr = ID3D12PipelineLibrary_LoadGraphicsPipeline(ctx->pso_lib, wkey, &d,
+                                                                 &IID_ID3D12PipelineState, (void **)&pso);
+        uint64_t load_dt = zr_d3d12_now_ns() - t0;
+        ctx->pso_lib_load_ns += load_dt;
+        if (SUCCEEDED(lhr) && pso) {
+            ctx->pso_lib_hits++;
+            LeaveCriticalSection(&ctx->pso_lib_lock);
+            return pso;
+        }
+        pso = NULL;
+        ctx->pso_lib_misses++;
+        if (lhr != E_INVALIDARG) {
+            ctx->pso_lib_load_errors++;
+        }
+        LeaveCriticalSection(&ctx->pso_lib_lock);
+    }
+
+    uint64_t tc0 = zr_d3d12_now_ns();
     HRESULT hr = ID3D12Device_CreateGraphicsPipelineState(ctx->device, &d, &IID_ID3D12PipelineState, (void **)&pso);
-    if (FAILED(hr)) {
+    uint64_t create_dt = zr_d3d12_now_ns() - tc0;
+    EnterCriticalSection(&ctx->pso_lib_lock);
+    ctx->pso_lib_create_ns += create_dt;
+    if (SUCCEEDED(hr) && pso && ctx->pso_lib) {
+        pso_lib_store_locked(ctx, wkey, pso);
+    }
+    LeaveCriticalSection(&ctx->pso_lib_lock);
+    if (FAILED(hr) || !pso) {
         zr_d3d12_set_err_hr(err, err_cap, "CreateGraphicsPipelineState failed", hr);
         return NULL;
     }
     return pso;
 }
 
-static ID3D12PipelineState *build_cs_pso(zr_d3d12 *ctx, const ZrBytecode *cs, char *err, size_t err_cap) {
+static ID3D12PipelineState *build_cs_pso(zr_d3d12 *ctx, const char *tag, const ZrBytecode *cs, char *err, size_t err_cap) {
     D3D12_COMPUTE_PIPELINE_STATE_DESC d;
     memset(&d, 0, sizeof(d));
     d.pRootSignature = ctx->rs_compute;
     d.CS.pShaderBytecode = cs->bytes;
     d.CS.BytecodeLength = cs->len;
+
+    WCHAR wkey[128];
     ID3D12PipelineState *pso = NULL;
+    if (ctx->pso_lib) {
+        pso_lib_key_cs(tag, rs_tag_id(ctx, ctx->rs_compute), cs, wkey, 128);
+        EnterCriticalSection(&ctx->pso_lib_lock);
+        uint64_t t0 = zr_d3d12_now_ns();
+        HRESULT lhr = ID3D12PipelineLibrary_LoadComputePipeline(ctx->pso_lib, wkey, &d,
+                                                                &IID_ID3D12PipelineState, (void **)&pso);
+        uint64_t load_dt = zr_d3d12_now_ns() - t0;
+        ctx->pso_lib_load_ns += load_dt;
+        if (SUCCEEDED(lhr) && pso) {
+            ctx->pso_lib_hits++;
+            LeaveCriticalSection(&ctx->pso_lib_lock);
+            return pso;
+        }
+        pso = NULL;
+        ctx->pso_lib_misses++;
+        if (lhr != E_INVALIDARG) {
+            ctx->pso_lib_load_errors++;
+        }
+        LeaveCriticalSection(&ctx->pso_lib_lock);
+    }
+
+    uint64_t tc0 = zr_d3d12_now_ns();
     HRESULT hr = ID3D12Device_CreateComputePipelineState(ctx->device, &d, &IID_ID3D12PipelineState, (void **)&pso);
-    if (FAILED(hr)) {
+    uint64_t create_dt = zr_d3d12_now_ns() - tc0;
+    EnterCriticalSection(&ctx->pso_lib_lock);
+    ctx->pso_lib_create_ns += create_dt;
+    if (SUCCEEDED(hr) && pso && ctx->pso_lib) {
+        pso_lib_store_locked(ctx, wkey, pso);
+    }
+    LeaveCriticalSection(&ctx->pso_lib_lock);
+    if (FAILED(hr) || !pso) {
         zr_d3d12_set_err_hr(err, err_cap, "CreateComputePipelineState failed", hr);
         return NULL;
     }
@@ -863,28 +1293,31 @@ static void notify_pipe_wake(zr_d3d12 *ctx) {
 
 static DWORD WINAPI make_general(LPVOID p) {
     zr_d3d12 *ctx = p;
-    ctx->pso_general = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_general, DXGI_FORMAT_B8G8R8A8_UNORM, 1, NULL, 0);
+    ctx->pso_general = build_gfx_pso(ctx, "general", ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_general, DXGI_FORMAT_B8G8R8A8_UNORM, 1, NULL, 0);
     atomic_store_explicit(&ctx->pipe_ready[ZR_D3D12_PIPES_GENERAL], 1, memory_order_seq_cst);
     notify_pipe_wake(ctx);
+    pso_lib_on_warmup_group_done(ctx);
     return 0;
 }
 
 static DWORD WINAPI make_replace(LPVOID p) {
     zr_d3d12 *ctx = p;
-    ctx->pso_replace = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_replace, DXGI_FORMAT_B8G8R8A8_UNORM, 2, NULL, 0);
+    ctx->pso_replace = build_gfx_pso(ctx, "replace", ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_replace, DXGI_FORMAT_B8G8R8A8_UNORM, 2, NULL, 0);
     atomic_store_explicit(&ctx->pipe_ready[ZR_D3D12_PIPES_REPLACE], 1, memory_order_seq_cst);
     notify_pipe_wake(ctx);
+    pso_lib_on_warmup_group_done(ctx);
     return 0;
 }
 
 static DWORD WINAPI make_effects(LPVOID p) {
     zr_d3d12 *ctx = p;
-    ctx->pso_halve = build_cs_pso(ctx, &ctx->bc_halve_cs, NULL, 0);
-    ctx->pso_fx6a_down = build_cs_pso(ctx, &ctx->bc_fx6a_down_cs, NULL, 0);
-    ctx->pso_fx6a_gaussian = build_cs_pso(ctx, &ctx->bc_fx6a_gaussian_cs, NULL, 0);
-    ctx->pso_fx6a_copy = build_gfx_pso(ctx, ctx->rs_copy, &ctx->bc_fx6a_vs, &ctx->bc_fx6a_copy_ps, DXGI_FORMAT_B8G8R8A8_UNORM, 0, NULL, 0);
+    ctx->pso_halve = build_cs_pso(ctx, "halve", &ctx->bc_halve_cs, NULL, 0);
+    ctx->pso_fx6a_down = build_cs_pso(ctx, "fx6a_down", &ctx->bc_fx6a_down_cs, NULL, 0);
+    ctx->pso_fx6a_gaussian = build_cs_pso(ctx, "fx6a_gauss", &ctx->bc_fx6a_gaussian_cs, NULL, 0);
+    ctx->pso_fx6a_copy = build_gfx_pso(ctx, "copy", ctx->rs_copy, &ctx->bc_fx6a_vs, &ctx->bc_fx6a_copy_ps, DXGI_FORMAT_B8G8R8A8_UNORM, 0, NULL, 0);
     atomic_store_explicit(&ctx->pipe_ready[ZR_D3D12_PIPES_EFFECTS], 1, memory_order_seq_cst);
     notify_pipe_wake(ctx);
+    pso_lib_on_warmup_group_done(ctx);
     return 0;
 }
 
@@ -937,7 +1370,7 @@ ID3D12PipelineState *zr_d3d12_ensure_replace_pso(zr_d3d12 *ctx, DXGI_FORMAT fmt)
     cur = wide ? ctx->pso_wide_replace : ctx->pso_replace;
     if (!cur && ctx->bc_render_vs.bytes && ctx->bc_render_ps_replace.bytes) {
         char err[256] = {0};
-        cur = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_replace, fmt, 2, err, sizeof(err));
+        cur = build_gfx_pso(ctx, "replace", ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_replace, fmt, 2, err, sizeof(err));
         if (wide) ctx->pso_wide_replace = cur;
         else ctx->pso_replace = cur;
     }
@@ -954,7 +1387,7 @@ ID3D12PipelineState *zr_d3d12_ensure_copy_pso(zr_d3d12 *ctx, DXGI_FORMAT fmt) {
     cur = wide ? ctx->pso_fx6a_copy_wide : ctx->pso_fx6a_copy;
     if (!cur && ctx->bc_fx6a_vs.bytes && ctx->bc_fx6a_copy_ps.bytes) {
         char err[256] = {0};
-        cur = build_gfx_pso(ctx, ctx->rs_copy, &ctx->bc_fx6a_vs, &ctx->bc_fx6a_copy_ps, fmt, 0, err, sizeof(err));
+        cur = build_gfx_pso(ctx, "copy", ctx->rs_copy, &ctx->bc_fx6a_vs, &ctx->bc_fx6a_copy_ps, fmt, 0, err, sizeof(err));
         if (wide) ctx->pso_fx6a_copy_wide = cur;
         else ctx->pso_fx6a_copy = cur;
     }
@@ -997,7 +1430,7 @@ static ID3D12PipelineState *build_variant_sync(zr_d3d12 *ctx, uint32_t m) {
         return NULL;
     }
     int blend = (m & ZR_D3D12_CLASS_OPAQUE) ? 0 : 1;
-    ID3D12PipelineState *pso = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &bc, DXGI_FORMAT_B8G8R8A8_UNORM, blend, err, sizeof(err));
+    ID3D12PipelineState *pso = build_gfx_pso(ctx, tag, ctx->rs_main, &ctx->bc_render_vs, &bc, DXGI_FORMAT_B8G8R8A8_UNORM, blend, err, sizeof(err));
     bc_free(&bc);
     if (pso) InterlockedIncrement(&ctx->pipes_built);
     else InterlockedIncrement(&ctx->pipes_failed);
@@ -1012,7 +1445,7 @@ ID3D12PipelineState *zr_d3d12_pipeline_for(zr_d3d12 *ctx, uint32_t pclass, DXGI_
             EnterCriticalSection(&ctx->pipe_lock);
             if (!ctx->pso_wide_general) {
                 char err[256] = {0};
-                ctx->pso_wide_general = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_general, fmt, 1, err, sizeof(err));
+                ctx->pso_wide_general = build_gfx_pso(ctx, "general", ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_general, fmt, 1, err, sizeof(err));
             }
             LeaveCriticalSection(&ctx->pipe_lock);
         }
@@ -1066,6 +1499,25 @@ void zr_d3d12_pipeline_stats(zr_d3d12 *ctx, uint32_t *built, uint32_t *failed, u
     if (built) *built = (uint32_t)InterlockedCompareExchange(&ctx->pipes_built, 0, 0);
     if (failed) *failed = (uint32_t)InterlockedCompareExchange(&ctx->pipes_failed, 0, 0);
     if (fallbacks) *fallbacks = (uint32_t)InterlockedCompareExchange(&ctx->pipes_fallbacks, 0, 0);
+}
+
+void zr_d3d12_pso_cache_stats_get(zr_d3d12 *ctx, zr_d3d12_pso_cache_stats *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!ctx) return;
+    EnterCriticalSection(&ctx->pso_lib_lock);
+    out->enabled = ctx->pso_lib ? 1u : 0u;
+    out->archive = ctx->pso_lib_archive;
+    out->hits = ctx->pso_lib_hits;
+    out->misses = ctx->pso_lib_misses;
+    out->stores = ctx->pso_lib_stores;
+    out->errors = ctx->pso_lib_load_errors;
+    out->bytes = ctx->pso_lib_bytes;
+    out->init_ns = ctx->pso_lib_init_ns;
+    out->load_ns = ctx->pso_lib_load_ns;
+    out->create_ns = ctx->pso_lib_create_ns;
+    out->save_ns = ctx->pso_lib_save_ns;
+    LeaveCriticalSection(&ctx->pso_lib_lock);
 }
 
 // ---- DirectComposition lazy init ----
@@ -1168,11 +1620,14 @@ int32_t zr_d3d12_prepare(const char *cache_dir, int32_t held, zr_d3d12_prep **ou
     InitializeCriticalSection(&prep->lock);
     prep->done_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     prep->unhold_event = CreateEventW(NULL, TRUE, held ? FALSE : TRUE, NULL);
-    if (cache_dir && cache_dir[0] != '\0') {
-        size_t n = strlen(cache_dir);
-        if (n >= sizeof(prep->cache_dir)) n = sizeof(prep->cache_dir) - 1;
-        memcpy(prep->cache_dir, cache_dir, n);
-        prep->cache_dir[n] = '\0';
+    if (cache_dir) {
+        prep->cache_dir_explicit = true;
+        if (cache_dir[0] != '\0') {
+            size_t n = strlen(cache_dir);
+            if (n >= sizeof(prep->cache_dir)) n = sizeof(prep->cache_dir) - 1;
+            memcpy(prep->cache_dir, cache_dir, n);
+            prep->cache_dir[n] = '\0';
+        }
     }
     prep->thread = CreateThread(NULL, 0, prep_thread_main, prep, 0, NULL);
     if (!prep->thread) {
@@ -1337,9 +1792,10 @@ static bool load_base_shaders_and_psos(zr_d3d12 *ctx, char *err, size_t err_cap)
             return false;
         }
     }
-    ctx->pso_plain = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_plain, DXGI_FORMAT_B8G8R8A8_UNORM, 1, err, err_cap);
+    pso_lib_init(ctx);
+    ctx->pso_plain = build_gfx_pso(ctx, "plain", ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_plain, DXGI_FORMAT_B8G8R8A8_UNORM, 1, err, err_cap);
     if (!ctx->pso_plain) return false;
-    ctx->pso_core = build_gfx_pso(ctx, ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_core, DXGI_FORMAT_B8G8R8A8_UNORM, 0, err, err_cap);
+    ctx->pso_core = build_gfx_pso(ctx, "core", ctx->rs_main, &ctx->bc_render_vs, &ctx->bc_render_ps_core, DXGI_FORMAT_B8G8R8A8_UNORM, 0, err, err_cap);
     if (!ctx->pso_core) return false;
     // Most first frames need no more than these two, so the window does not wait for the others.
     static const LPTHREAD_START_ROUTINE make[ZR_D3D12_PIPE_GROUPS] = {
@@ -1398,6 +1854,7 @@ int32_t zr_d3d12_create_with_cache(zr_d3d12_prep *prep, const char *cache_dir, u
     }
     InitializeCriticalSection(&ctx->retire_lock);
     InitializeCriticalSection(&ctx->pipe_lock);
+    InitializeCriticalSection(&ctx->pso_lib_lock);
     InitializeCriticalSection(&ctx->pic_lock);
     InitializeCriticalSection(&ctx->fx6a_lock);
     InitializeCriticalSection(&ctx->effect_lock);
@@ -1407,12 +1864,12 @@ int32_t zr_d3d12_create_with_cache(zr_d3d12_prep *prep, const char *cache_dir, u
         InitializeCriticalSection(&ctx->effect_slots[i].lock);
         ctx->effect_slots[i].state = 0;
     }
-    if (prep && prep->cache_dir[0] != '\0') {
+    if (prep && prep->cache_dir_explicit) {
         size_t n = strlen(prep->cache_dir);
         if (n >= sizeof(ctx->cache_dir)) n = sizeof(ctx->cache_dir) - 1;
         memcpy(ctx->cache_dir, prep->cache_dir, n);
         ctx->cache_dir[n] = '\0';
-    } else if (cache_dir && cache_dir[0] != '\0') {
+    } else if (cache_dir) {
         size_t n = strlen(cache_dir);
         if (n >= sizeof(ctx->cache_dir)) n = sizeof(ctx->cache_dir) - 1;
         memcpy(ctx->cache_dir, cache_dir, n);
@@ -1520,6 +1977,7 @@ typedef struct ZrD3D12BgPrepJob {
     uint32_t stride;
     uint32_t max_instances;
     uint64_t wake_fn;
+    bool cache_dir_explicit;
     char cache_dir[1024];
     char err[512];
 } ZrD3D12BgPrepJob;
@@ -1539,7 +1997,7 @@ static DWORD WINAPI d3d12_bg_prep_thread_main(LPVOID arg) {
     zr_d3d12 *ctx = NULL;
     int32_t rc = zr_d3d12_create_with_cache(
         NULL,
-        j->cache_dir[0] != '\0' ? j->cache_dir : NULL,
+        j->cache_dir_explicit ? j->cache_dir : NULL,
         j->w, j->h, j->stride, j->max_instances,
         &ctx, j->err, sizeof(j->err));
     j->status = rc;
@@ -1565,11 +2023,14 @@ uint64_t zr_d3d12_bg_prep_start(const char *cache_dir, uint32_t w, uint32_t h, u
     j->wake_fn = wake_fn;
     j->status = ZR_D3D12_UNAVAILABLE;
     atomic_init(&j->state, 0);
-    if (cache_dir && cache_dir[0] != '\0') {
-        size_t n = strlen(cache_dir);
-        if (n >= sizeof(j->cache_dir)) n = sizeof(j->cache_dir) - 1;
-        memcpy(j->cache_dir, cache_dir, n);
-        j->cache_dir[n] = '\0';
+    if (cache_dir) {
+        j->cache_dir_explicit = true;
+        if (cache_dir[0] != '\0') {
+            size_t n = strlen(cache_dir);
+            if (n >= sizeof(j->cache_dir)) n = sizeof(j->cache_dir) - 1;
+            memcpy(j->cache_dir, cache_dir, n);
+            j->cache_dir[n] = '\0';
+        }
     }
     j->thread = CreateThread(NULL, 0, d3d12_bg_prep_thread_main, j, 0, NULL);
     if (!j->thread) {
@@ -1628,6 +2089,7 @@ void zr_d3d12_destroy(zr_d3d12 *ctx) {
         CloseHandle(ctx->pipe_threads[i]);
     }
     zr_d3d12_effect_drain(ctx);
+    pso_lib_save(ctx);
     for (uint32_t i = 0; i < ZR_D3D12_MAX_EFFECTS; i++) {
         if (ctx->effect_slots[i].pipeline != 0) {
             zr_d3d12_effect_pipeline_release(ctx->effect_slots[i].pipeline);
@@ -1663,6 +2125,10 @@ void zr_d3d12_destroy(zr_d3d12 *ctx) {
     ZR_RELEASE(ctx->pso_fx6a_gaussian);
     ZR_RELEASE(ctx->pso_fx6a_copy);
     ZR_RELEASE(ctx->pso_fx6a_copy_wide);
+    ZR_RELEASE(ctx->pso_lib);
+    free(ctx->pso_lib_blob);
+    ctx->pso_lib_blob = NULL;
+    ctx->pso_lib_blob_len = 0;
 
     bc_free(&ctx->bc_render_vs);
     bc_free(&ctx->bc_render_ps_general);
@@ -1700,6 +2166,7 @@ void zr_d3d12_destroy(zr_d3d12 *ctx) {
     DeleteCriticalSection(&ctx->effect_lock);
     DeleteCriticalSection(&ctx->fx6a_lock);
     DeleteCriticalSection(&ctx->pic_lock);
+    DeleteCriticalSection(&ctx->pso_lib_lock);
     DeleteCriticalSection(&ctx->pipe_lock);
     DeleteCriticalSection(&ctx->retire_lock);
     for (uint32_t i = 0; i < ZR_D3D12_FRAMES; i++) {
@@ -1744,7 +2211,7 @@ static int32_t effect_build_internal(zr_d3d12 *ctx, const char *hlsl, size_t len
     if (count) *count = nbind;
 
     uint64_t t1 = zr_d3d12_now_ns();
-    ID3D12PipelineState *pso = build_gfx_pso(ctx, ctx->rs_effect, &ctx->bc_effect_vs, &bc, DXGI_FORMAT_B8G8R8A8_UNORM, 1, err, err_cap);
+    ID3D12PipelineState *pso = build_gfx_pso(ctx, "fx", ctx->rs_effect, &ctx->bc_effect_vs, &bc, DXGI_FORMAT_B8G8R8A8_UNORM, 1, err, err_cap);
     if (pipe_ns) *pipe_ns = zr_d3d12_now_ns() - t1;
     if (!pso) {
         bc_free(&bc);
@@ -1781,7 +2248,7 @@ ID3D12PipelineState *zr_d3d12_effect_pso_for(zr_d3d12 *ctx, ZrEffectPipe *ep, DX
     EnterCriticalSection(&ctx->pipe_lock);
     if (!ep->pso_wide && ep->ps_bc.bytes) {
         char err[256] = {0};
-        ep->pso_wide = build_gfx_pso(ctx, ctx->rs_effect, &ctx->bc_effect_vs, &ep->ps_bc, fmt, 1, err, sizeof(err));
+        ep->pso_wide = build_gfx_pso(ctx, "fx", ctx->rs_effect, &ctx->bc_effect_vs, &ep->ps_bc, fmt, 1, err, sizeof(err));
     }
     ID3D12PipelineState *res = ep->pso_wide;
     LeaveCriticalSection(&ctx->pipe_lock);
