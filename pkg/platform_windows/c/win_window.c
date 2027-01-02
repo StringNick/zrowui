@@ -710,10 +710,22 @@ static LRESULT CALLBACK win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             float s = w->scale > 0.0f ? w->scale : 1.0f;
             float minw = w->params.min_w > (float)ZW_MIN_SIDE ? w->params.min_w : (float)ZW_MIN_SIDE;
             float minh = w->params.min_h > (float)ZW_MIN_SIDE ? w->params.min_h : (float)ZW_MIN_SIDE;
-            mmi->ptMinTrackSize.x = (LONG)(minw * s);
-            mmi->ptMinTrackSize.y = (LONG)(minh * s);
-            if (w->params.max_w > 0.0f) mmi->ptMaxTrackSize.x = (LONG)(w->params.max_w * s);
-            if (w->params.max_h > 0.0f) mmi->ptMaxTrackSize.y = (LONG)(w->params.max_h * s);
+            DWORD ws = 0, ex = 0;
+            compute_styles(w->style, &ws, &ex);
+            RECT min_r = { 0, 0, (LONG)ceilf(minw * s), (LONG)ceilf(minh * s) };
+            if (!(w->style & ZWB_STYLE_FULLSIZE)) add_frame(&min_r, ws, ex, s);
+            mmi->ptMinTrackSize.x = min_r.right - min_r.left;
+            mmi->ptMinTrackSize.y = min_r.bottom - min_r.top;
+            if (w->params.max_w > 0.0f || w->params.max_h > 0.0f) {
+                RECT max_r = {
+                    0, 0,
+                    w->params.max_w > 0.0f ? (LONG)ceilf(w->params.max_w * s) : 0,
+                    w->params.max_h > 0.0f ? (LONG)ceilf(w->params.max_h * s) : 0,
+                };
+                if (!(w->style & ZWB_STYLE_FULLSIZE)) add_frame(&max_r, ws, ex, s);
+                if (w->params.max_w > 0.0f) mmi->ptMaxTrackSize.x = max_r.right - max_r.left;
+                if (w->params.max_h > 0.0f) mmi->ptMaxTrackSize.y = max_r.bottom - max_r.top;
+            }
             return 0;
         }
         case WM_CLOSE: {

@@ -527,8 +527,9 @@ int32_t zwb_notify(uint32_t op, const uint8_t *title, size_t title_len, const ui
     }
     wchar_t *wt = zwb_utf8_to_wide(title, title_len, NULL);
     wchar_t *wb = zwb_utf8_to_wide(body, body_len, NULL);
-    zwb_tray_notify_balloon(wt, wb);
+    int shown = zwb_tray_notify_balloon(wt, wb);
     free(wt); free(wb);
+    if (!shown) return -1;
     zwb_app_event_push(2u, token, 0u); // shown
     return 0;
 }
