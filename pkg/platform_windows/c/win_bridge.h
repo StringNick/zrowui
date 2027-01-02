@@ -45,12 +45,15 @@ int32_t zwb_run_on_main(uint64_t cb_fn, uint64_t user);
 int32_t zwb_dispatch_async_main(uint64_t cb_fn, uint64_t user);
 void zwb_main_wait_ms(uint32_t ms);
 int32_t zwb_guard_start(uint32_t threshold_ms, uint32_t say);
+// Closes any running turn before waiting up to 2 s for the watcher.
+// Returns ZW_TIMEOUT (-5) if the watcher is stuck writing to stderr, while leaving the guard restartable.
 int32_t zwb_guard_stop(void);
 void zwb_guard_beat(void);
 void zwb_guard_rest(void);  // it sleeps from now on, or the system has it: no stall until the next beat
 void zwb_guard_seen(uint32_t *stalls, uint32_t *longest_ms);
 uint32_t zwb_guard_last_ms(void);
 uint64_t zwb_guard_last(uint8_t *out, size_t cap);
+int32_t zwb_guard_take_last(uint32_t after_seq, uint32_t *out_seq, uint32_t *out_ms, uint8_t *out, size_t cap, uint64_t *out_len);
 int32_t zwb_app_delegate_install(void);
 void zwb_app_delegate_uninstall(void);
 int32_t zwb_app_lifecycle_poll(uint32_t *out_words, size_t words_len, uint8_t *out_bytes, size_t bytes_cap, uint32_t *out_bytes_len);

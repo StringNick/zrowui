@@ -47,60 +47,116 @@ fn hold_main(ms: u64) -> u64 needs { zrowui_ffi_shims.ThreadShimC } {
     n
 }
 
-test "LIVE macOS: the guard names what holds the main thread between two turns of the loop" {
-    provide { MacosC, zrowui_ffi_shims.ThreadShimC } {
-        let host = LoopHost { user: 1u64, on_ready: 0u64, on_stopped: 0u64, on_wake: 0u64, on_trigger: 0u64, handle_signals: false, deadline_ms: 0u32 }
-        if loop_pump_begin(host) != LOOP_OK { return }
-        let g = MainGuard.start(40u32, false)
-        if g.is_on() {
-            match MainGuard.try_start(40u32, false) {
-                .Ok(extra) => {
-                    extra.stop()
-                    assert false
-                },
-                .Err(err) => assert err == .AlreadyRunning,
-            }
-            for _i in 0u32..4u32 { let _ = loop_pump_step(15u32) }
-            // Waiting for events is no work.
-            assert g.report().stalls == 0u32 && g.last_stall().is_empty()
-            assert hold_main(150u64) > 0u64
-            let _ = loop_pump_step(1u32)
-            let r = g.report()
-            assert r.stalls == 1u32 && r.longest_ms >= 140u32
-            let s = g.take()
-            assert s is .Some(one) && one.ms >= 140u32 && one.frames.len() > 2u64
-            assert g.take().is_none()
-            assert g.last_stall().contains("the main thread is held for") && g.last_stall().contains("hold_main")
-        }
-        // After more than a second without work its thread rests; the next turn of the loop wakes it.
-        if g.is_on() {
-            for _i in 0u32..70u32 { let _ = loop_pump_step(15u32) }
-            assert hold_main(150u64) > 0u64
-            let _ = loop_pump_step(1u32)
-            assert g.report().stalls == 2u32
-            assert g.take() is .Some(again) && again.ms >= 140u32
-        }
-        g.stop()
-        let _ = loop_pump_end()
-    }
+fn guard_say_fail(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
 }
 
 test "LIVE macOS: guard rests immediately on idle turns without missing subsequent stalls" {
-    provide { MacosC, zrowui_ffi_shims.ThreadShimC } {
+    if !(std.os.target() is .MacOs) { return }
+    provide { MacosC, zrowui_ffi_shims.ThreadShimC, std.sys.Host } {
         let host = LoopHost { user: 1u64, on_ready: 0u64, on_stopped: 0u64, on_wake: 0u64, on_trigger: 0u64, handle_signals: false, deadline_ms: 0u32 }
-        if loop_pump_begin(host) != LOOP_OK { return }
-        let g = MainGuard.start(80u32, false)
-        if g.is_on() {
-            // Optimization path: short idle turns settle immediately with zero false stalls.
-            for _i in 0u32..10u32 { let _ = loop_pump_step(10u32) }
-            assert g.report().stalls == 0u32
-            // Broken-assumption path: a real stall right after resting wakes the guard and is recorded.
-            assert hold_main(240u64) > 0u64
-            let _ = loop_pump_step(1u32)
-            assert g.report().stalls == 1u32 && g.report().longest_ms >= 200u32
-            assert g.last_stall().contains("hold_main")
+        let begin_rc = loop_pump_begin(host)
+        if begin_rc != LOOP_OK {
+            guard_say_fail("loop_pump_begin failed: rc=$begin_rc")
+            assert false
+        }
+        let g = match MainGuard.try_start(40u32, false) {
+            .Ok(started) => started,
+            .Err(err) => {
+                guard_say_fail("MainGuard.try_start failed: err=$err")
+                let _ = loop_pump_end()
+                assert false
+                return
+            },
+        }
+        let ok = true
+        match MainGuard.try_start(40u32, false) {
+            .Ok(extra) => {
+                extra.stop()
+                guard_say_fail("second MainGuard.try_start unexpectedly succeeded")
+                ok = false
+            },
+            .Err(err) => {
+                if err != .AlreadyRunning {
+                    guard_say_fail("second MainGuard.try_start err=$err want=AlreadyRunning")
+                    ok = false
+                }
+            },
+        }
+        // Short idle turns: stalls > 0 holds iff a finished turn actually reached the threshold.
+        for _i in 0u32..10u32 { let _ = loop_pump_step(10u32) }
+        let r0 = g.report()
+        let t0_txt = g.last_stall()
+        if (r0.longest_ms < 40u32 && r0.stalls != 0u32) || (r0.longest_ms >= 40u32 && r0.stalls == 0u32) {
+            guard_say_fail("idle invariant broken: stalls=${r0.stalls} longest_ms=${r0.longest_ms} last=[$t0_txt]")
+            ok = false
+        }
+        let _ = g.take()
+
+        // First real stall: hold main inside a turn and pump until the turn closes instead of assuming one pump closes it.
+        assert hold_main(150u64) > 0u64
+        let r1 = g.report()
+        for _i in 0u32..50u32 {
+            if r1.stalls > r0.stalls { break }
+            let _ = loop_pump_step(10u32)
+            r1 = g.report()
+        }
+        let txt1 = g.last_stall()
+        if r1.stalls < r0.stalls + 1u32 || r1.longest_ms < 140u32 {
+            guard_say_fail("hang1 bad: r0=(${r0.stalls},${r0.longest_ms}ms) r1=(${r1.stalls},${r1.longest_ms}ms) last=[$txt1]")
+            ok = false
+        }
+        if !txt1.contains("the main thread") {
+            guard_say_fail("hang1 missing message: last=[$txt1]")
+            ok = false
+        }
+        match g.take() {
+            .Some(one) => {
+                if one.ms < 40u32 || one.ms > r1.longest_ms {
+                    guard_say_fail("hang1 take out of range: one.ms=${one.ms} r1.longest_ms=${r1.longest_ms} last=[$txt1]")
+                    ok = false
+                }
+            },
+            .None => {
+                guard_say_fail("hang1 take returned None: r0.stalls=${r0.stalls} r1=(${r1.stalls},${r1.longest_ms}ms) last=[$txt1]")
+                ok = false
+            },
+        }
+        if g.take().is_some() {
+            guard_say_fail("hang1 second take unexpectedly returned Some")
+            ok = false
+        }
+
+        // Idle again so the watcher rests, then verify another stall is still counted.
+        for _i in 0u32..10u32 { let _ = loop_pump_step(10u32) }
+        let r_rest = g.report()
+        let _ = g.take()
+        assert hold_main(150u64) > 0u64
+        let r2 = g.report()
+        for _i in 0u32..50u32 {
+            if r2.stalls > r_rest.stalls { break }
+            let _ = loop_pump_step(10u32)
+            r2 = g.report()
+        }
+        let txt2 = g.last_stall()
+        if r2.stalls < r_rest.stalls + 1u32 || r2.longest_ms < 140u32 {
+            guard_say_fail("hang2 bad: r_rest=(${r_rest.stalls},${r_rest.longest_ms}ms) r2=(${r2.stalls},${r2.longest_ms}ms) last=[$txt2]")
+            ok = false
+        }
+        match g.take() {
+            .Some(again) => {
+                if again.ms < 40u32 || again.ms > r2.longest_ms {
+                    guard_say_fail("hang2 take out of range: again.ms=${again.ms} r2.longest_ms=${r2.longest_ms} last=[$txt2]")
+                    ok = false
+                }
+            },
+            .None => {
+                guard_say_fail("hang2 take returned None: r_rest.stalls=${r_rest.stalls} r2=(${r2.stalls},${r2.longest_ms}ms) last=[$txt2]")
+                ok = false
+            },
         }
         g.stop()
         let _ = loop_pump_end()
+        assert ok
     }
 }

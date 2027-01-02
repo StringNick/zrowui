@@ -27,5 +27,7 @@ __attribute__((visibility("hidden"))) int zs_stop(void);
 // Any thread while the watchdog runs (the timer thread calls it from on_tick): signals the run-loop source that makes the main thread call on_stale,
 // and wakes the main run loop. A no-op without on_stale or after zs_stop began. Never blocks.
 __attribute__((visibility("hidden"))) void zs_signal_stale(void);
+// Main thread while the watchdog runs: wakes the resting timer thread so `on_tick` runs once even when `busy` is false.
+__attribute__((visibility("hidden"))) void zs_wake(void);
 
 #endif
