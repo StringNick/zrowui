@@ -114,4 +114,3 @@ fragment effect_blend_overlay_out effect_blend_overlay(effect_blend_overlay_in i
     out.zr_color = effect(param, zr_backdrop, zr_backdropSmplr, _34, zr_content, zr_contentSmplr);
     return out;
 }
-

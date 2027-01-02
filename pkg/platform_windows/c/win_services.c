@@ -500,10 +500,12 @@ uint32_t zwb_screens_list(void *out_raw_screens, size_t out_len, uint32_t cap) {
     zw_display tmp[16];
     uint32_t max_c = cap < 16 ? cap : 16;
     uint32_t count = zwb_win_displays(tmp, 16, max_c);
-    uint32_t avail = (uint32_t)(out_len / sizeof(ZwbRawScreen));
+    // Blood passes slice element count, matching zmb_screens_list and zwb_win_displays.
+    uint32_t avail = out_len < (size_t)UINT32_MAX ? (uint32_t)out_len : UINT32_MAX;
     if (out_raw_screens) {
         ZwbRawScreen *rs = (ZwbRawScreen *)out_raw_screens;
         uint32_t n = count < avail ? count : avail;
+        if (n > max_c) n = max_c;
         for (uint32_t i = 0; i < n; i++) {
             memset(&rs[i], 0, sizeof(rs[i]));
             rs[i].id = tmp[i].id;

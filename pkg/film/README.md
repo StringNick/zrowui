@@ -5,7 +5,7 @@ and its frames become a picture in another scene. Everything around it (text, sh
 ordinary `zrowui_ui` view, drawn as a function of the second. No window opens and nothing runs in real time: every frame is exact and the
 same each time.
 
-Metal and `ffmpeg` in `PATH` are needed.
+`ffmpeg` in `PATH` is needed. `roll` runs on native desktop backends (macOS Metal, Linux Vulkan, Windows Direct3D 12; not WebGL). All 9 stock shaders bundle SPIR-V (Linux/Android), Metal/metallib (macOS/iOS), HLSL (Windows), and GLSL source (WebGL). Custom text `film_shader` bodies compile at runtime on Metal in `roll` (and WebGL 2 outside `roll`).
 
 ## A film
 
@@ -81,8 +81,10 @@ A `Tune` is music written as notes for eight instruments. All is mixed into one 
 Only the body is written, `film_shader(helpers, body)` puts the interface around it (`shaders.blood` lists the names):
 
 ```blood
-film.shaders.push(FilmShader { name: "curtain", msl: film_shader("", "return uv.x < progress ? TO(uv) : FROM(uv);") })
+film.shaders.push(FilmShader { name: "curtain", glsl: film_shader("", "return uv.x < progress ? TO(uv) : FROM(uv);") })
 ```
+
+For shaders that run on Vulkan and Direct3D 12 as well, compile a `.glsl` file with `zrowui shaders` and pass `FilmShader.of_shader(my_shader())`.
 
 One that does not compile stops the film with what the compiler said.
 

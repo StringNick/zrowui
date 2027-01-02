@@ -139,4 +139,3 @@ fragment effect_blend_hue_out effect_blend_hue(effect_blend_hue_in in [[stage_in
     out.zr_color = effect(param, zr_backdrop, zr_backdropSmplr, _50, zr_content, zr_contentSmplr);
     return out;
 }
-

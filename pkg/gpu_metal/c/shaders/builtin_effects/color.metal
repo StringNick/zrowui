@@ -107,4 +107,3 @@ fragment effect_color_out effect_color(effect_color_in in [[stage_in]], constant
     out.zr_color = effect(param, zr_content, zr_contentSmplr, _35, _103);
     return out;
 }
-

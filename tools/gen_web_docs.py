@@ -1184,17 +1184,8 @@ def build_cues(root: pathlib.Path) -> list[dict[str, Any]]:
 
 def build_shaders(root: pathlib.Path) -> list[dict[str, Any]]:
     path = root / "pkg/film/shaders.blood"
-    rel = "pkg/film/shaders.blood"
     text = path.read_text(encoding="utf-8")
     lines = text.splitlines()
-
-    const_docs: dict[str, tuple[str, int]] = {}
-    for idx, line in enumerate(lines):
-        m_c = re.match(r'^priv const ([A-Z0-9_]+):\s*str\s*=', line)
-        if m_c:
-            cname = m_c.group(1)
-            doc, _ = collect_preceding_doc_and_attrs(lines, idx)
-            const_docs[cname] = (doc, idx + 1)
 
     shaders: list[dict[str, Any]] = []
     in_stock = False
@@ -1205,26 +1196,29 @@ def build_shaders(root: pathlib.Path) -> list[dict[str, Any]]:
         if in_stock:
             if line.startswith("}"):
                 break
-            m_s = re.search(
-                r'FilmShader\s*\{\s*name:\s*"([^"]+)",\s*msl:\s*film_shader\([^,]*,\s*(.+)\)\s*\}',
-                line,
-            )
+            m_s = re.search(r"FilmShader\.of_shader\(([a-z0-9_]+)_shader\(\)\)", line)
             if m_s:
-                sname = m_s.group(1)
-                arg = m_s.group(2).strip()
-                if arg in const_docs:
-                    summary, _ = const_docs[arg]
-                elif "mix(FROM(uv), TO(uv)" in arg:
-                    summary = "Cross-dissolve between shots using smoothstep easing."
-                else:
-                    summary = f"Built-in film shader {sname}."
+                sname = m_s.group(1).replace("_", "-")
+                glsl_rel = f"pkg/film/shaders/{sname}.glsl"
+                glsl_path = root / glsl_rel
+                summary = f"Built-in film shader {sname}."
+                if glsl_path.is_file():
+                    doc_lines: list[str] = []
+                    for gline in glsl_path.read_text(encoding="utf-8").splitlines():
+                        s = gline.strip()
+                        if s.startswith("//"):
+                            doc_lines.append(s[2:].strip())
+                        else:
+                            break
+                    if doc_lines:
+                        summary = " ".join(doc_lines)
                 shaders.append(
                     {
                         "name": sname,
                         "kind": "stock",
                         "summary": summary,
-                        "file": rel,
-                        "line": idx + 1,
+                        "file": glsl_rel,
+                        "line": 1,
                     }
                 )
     return shaders

@@ -6,7 +6,7 @@ description: Make a video in pure Blood with pkg/film, either a plain UI capture
 # Making a film
 
 The app plays its own scenario headless on made-up data. Its frames are a picture in a scene written in Blood.
-No window, no real time: the same input gives the same frames. Needs Metal and `ffmpeg` in `PATH`.
+No window, no real time: the same input gives the same frames. Needs `ffmpeg` in `PATH`. `roll` runs on native desktop backends (macOS Metal, Linux Vulkan, Windows Direct3D 12; not WebGL). All 9 stock shaders and `FilmShader.of_shader(...)` shaders bundle SPIR-V (Linux/Android), Metal/metallib (macOS/iOS), HLSL (Windows), and GLSL source (WebGL), and run natively on macOS, Linux, and Windows; custom text `film_shader` bodies compile at runtime on Metal.
 
 Choose the mode first:
 

@@ -264,6 +264,36 @@ int zwb_tray_handle_msg(UINT msg, WPARAM wp, LPARAM lp, LRESULT *out) {
     return 0;
 }
 
+int32_t zwb_tray_shell_available(void) {
+    return FindWindowW(L"Shell_TrayWnd", NULL) != NULL ? 1 : 0;
+}
+
+void zwb_tray_taskbar_created(void) {
+    HWND hwnd = zwb_msg_window();
+    if (g_notify_tray_added) {
+        if (hwnd) {
+            NOTIFYICONDATAW del;
+            memset(&del, 0, sizeof(del));
+            del.cbSize = sizeof(del);
+            del.hWnd = hwnd;
+            del.uID = g_notify_uid;
+            Shell_NotifyIconW(NIM_DELETE, &del);
+        }
+        g_notify_tray_added = 0;
+    }
+    for (int i = 0; i < ZWB_TRAY_MAX; i++) {
+        ZwbTray *t = &g_trays[i];
+        if (!t->alive) continue;
+        int was_added = t->added;
+        t->added = 0;
+        if (!tray_sync_nid(t, NIM_ADD) && was_added) {
+            if (tray_sync_nid(t, NIM_MODIFY)) {
+                t->added = 1;
+            }
+        }
+    }
+}
+
 int32_t zwb_tray_create(
     const uint8_t *id, size_t id_len,
     const uint8_t *title, size_t title_len,

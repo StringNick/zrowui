@@ -107,4 +107,3 @@ fragment effect_backdrop_color_out effect_backdrop_color(effect_backdrop_color_i
     out.zr_color = effect(param, zr_backdrop, zr_backdropSmplr, _34, _113);
     return out;
 }
-

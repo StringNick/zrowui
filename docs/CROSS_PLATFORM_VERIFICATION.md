@@ -207,8 +207,9 @@ The tests of the packages run there too, without Visual Studio and without insta
 ### Built-in effects on every backend
 
 ```sh
-# Metal is the source. The test compares four colours of every drawn effect with what Metal gives.
-python3 tools/gen_builtin_effects.py --check && python3 tools/gen_hlsl_shaders_c.py --check
+# Canonical GLSL (shaders/core/ and shaders/builtin_effects/*.glsl) is the source.
+# The test compares four colours of every drawn effect with what Metal gives.
+python3 tools/gen_core_shaders.py --check && python3 tools/gen_builtin_effects.py --check && python3 tools/gen_hlsl_shaders_c.py --check
 blood test pkg/zrowui_ui -k "the builtin effects give"   # on macOS, Linux and Windows
 ```
 

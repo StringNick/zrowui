@@ -77,4 +77,3 @@ fragment effect_blend_lighten_out effect_blend_lighten(effect_blend_lighten_in i
     out.zr_color = effect(param, zr_backdrop, zr_backdropSmplr, _27, zr_content, zr_contentSmplr);
     return out;
 }
-

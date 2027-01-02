@@ -77,4 +77,3 @@ fragment effect_blend_exclusion_out effect_blend_exclusion(effect_blend_exclusio
     out.zr_color = effect(param, zr_backdrop, zr_backdropSmplr, _27, zr_content, zr_contentSmplr);
     return out;
 }
-
