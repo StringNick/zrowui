@@ -36,7 +36,7 @@ A place that depends on the offset (where a carried tab lands) is computed from 
 
 ## Pointer
 
-`on_click`, `on_double_click`, `on_context_menu`, `on_press_down`/`on_press_up`, `on_hover`/`on_hover_end`. For drawing and own drags: `on_pointer_down` (`ev.button`), `on_pointer_move` (also outside while pressed), `on_pointer_up` (`ev.cancelled`). A look under the pointer needs no message: `Style.hover_bg`, `.when(.Hovered, style)`, and `.group("row")` with `.when_group("row", .Hovered, style)` for a part of a row.
+`on_click`, `on_double_click`, `on_context_menu`, `on_press_down`/`on_press_up`, `on_hover`/`on_hover_end`. For drawing and own drags: `on_pointer_down` (`ev.button`), `on_pointer_move` (also outside while pressed; `ev.buttons` is 0 for a hover, `ev.buttons & 1u32` says the left button is held), `on_pointer_up` (`ev.cancelled`). A look under the pointer needs no message: `Style.hover_bg`, `.when(.Hovered, style)`, and `.group("row")` with `.when_group("row", .Hovered, style)` for a part of a row.
 
 `on_hover_end` of one row may come after `on_hover` of the next: clear only your own id.
 
