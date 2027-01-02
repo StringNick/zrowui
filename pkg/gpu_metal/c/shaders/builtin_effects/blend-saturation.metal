@@ -139,4 +139,3 @@ fragment effect_blend_saturation_out effect_blend_saturation(effect_blend_satura
     out.zr_color = effect(param, zr_backdrop, zr_backdropSmplr, _50, zr_content, zr_contentSmplr);
     return out;
 }
-

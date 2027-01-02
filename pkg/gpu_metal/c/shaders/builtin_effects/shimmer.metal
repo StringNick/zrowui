@@ -5,9 +5,12 @@
 
 using namespace metal;
 
-// Looping raised-cosine shimmer sweep gradient / glow (port of zrow2 shimmer-model.ts).
-// Buffer 0: EffectBuiltins (48 B). Buffer 1: ShimmerParams (64 B, 16 u32 words).
-// Texture/Sampler 0: zr_backdrop.
+// Implementation of the GLSL mod() function, which is slightly different than Metal fmod()
+template<typename Tx, typename Ty>
+inline Tx mod(Tx x, Ty y)
+{
+    return x - y * floor(x / y);
+}
 
 struct EffectBuiltins
 {
@@ -21,10 +24,10 @@ struct EffectBuiltins
 
 struct ShimmerParams
 {
-    float4 base;   // straight RGBA base fill (used when style.w <= 0.5)
-    float4 peak;   // straight RGBA peak glint color
-    float4 timing; // cycle_s, cross_frac, band_frac, angle_rad
-    float4 style;  // time_override (< 0 uses zr_time), intensity, corner_radius, overlay (> 0.5 overlays backdrop)
+    float4 base;
+    float4 peak;
+    float4 timing;
+    float4 style;
 };
 
 struct effect_shimmer_out
@@ -38,73 +41,82 @@ struct effect_shimmer_in
 };
 
 static inline __attribute__((always_inline))
-float4 zr_backdrop_at(float2 p, texture2d<float> zr_backdrop, sampler zr_backdropSmplr, constant EffectBuiltins& b)
+float4 zr_backdrop_at(thread const float2& p, texture2d<float> zr_backdrop, sampler zr_backdropSmplr, constant EffectBuiltins& _31)
 {
-    float2 uv = (b.zr_origin + ((p - b.zr_layer.xy) * b.zr_scale)) / max(b.zr_target, float2(1.0));
-    return zr_backdrop.sample(zr_backdropSmplr, uv);
+    return zr_backdrop.sample(zr_backdropSmplr, ((_31.zr_origin + ((p - _31.zr_layer.xy) * _31.zr_scale)) / _31.zr_target));
 }
 
 static inline __attribute__((always_inline))
-float rrect_sdf(float2 p, float2 size, float radius)
+float rrect_sdf(thread const float2& p, thread const float2& size, thread const float& radius)
 {
-    float r = clamp(radius, 0.0, min(size.x, size.y) * 0.5);
+    float r = fast::clamp(radius, 0.0, fast::min(size.x, size.y) * 0.5);
     float2 h = size * 0.5;
-    float2 q = fabs(p - h) - (h - float2(r));
-    return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+    float2 q = abs(p - h) - (h - float2(r));
+    return (length(fast::max(q, float2(0.0))) + fast::min(fast::max(q.x, q.y), 0.0)) - r;
 }
 
-fragment effect_shimmer_out effect_shimmer(
-    effect_shimmer_in in [[stage_in]],
-    constant EffectBuiltins& b [[buffer(0)]],
-    constant ShimmerParams& u [[buffer(1)]],
-    texture2d<float> zr_backdrop [[texture(0)]],
-    sampler zr_backdropSmplr [[sampler(0)]])
+static inline __attribute__((always_inline))
+float4 effect(thread const float2& p, texture2d<float> zr_backdrop, sampler zr_backdropSmplr, constant EffectBuiltins& _31, constant ShimmerParams& u)
 {
-    effect_shimmer_out out = {};
-    float2 p = in.zr_local;
-    float scale = max(b.zr_scale, 1e-4);
-    float4 bg = zr_backdrop_at(p, zr_backdrop, zr_backdropSmplr, b);
-
-    float t = u.style.x >= 0.0 ? u.style.x : b.zr_time;
-    float cycle = max(u.timing.x, 0.01);
-    float cross_frac = clamp(u.timing.y, 0.01, 1.0);
-    float band_frac = clamp(u.timing.z, 0.02, 2.0);
+    float scale = fast::max(_31.zr_scale, 9.9999997473787516355514526367188e-05);
+    float2 param = p;
+    float4 bg = zr_backdrop_at(param, zr_backdrop, zr_backdropSmplr, _31);
+    float _117;
+    if (u.style.x >= 0.0)
+    {
+        _117 = u.style.x;
+    }
+    else
+    {
+        _117 = _31.zr_time;
+    }
+    float t = _117;
+    float cycle = fast::max(u.timing.x, 0.00999999977648258209228515625);
+    float cross_frac = fast::clamp(u.timing.y, 0.00999999977648258209228515625, 1.0);
+    float band_frac = fast::clamp(u.timing.z, 0.0199999995529651641845703125, 2.0);
     float angle = u.timing.w;
-
     float2 dir = float2(cos(angle), sin(angle));
-    float2 sz = max(b.zr_size, float2(1.0));
-    float span = fabs(sz.x * dir.x) + fabs(sz.y * dir.y);
-    float bw = max(span * band_frac, 1.0);
-    float u_pos = dot(p - sz * 0.5, dir) + span * 0.5;
-
-    float cyc = fmod(max(t, 0.0), cycle) / cycle;
+    float2 sz = fast::max(_31.zr_size, float2(1.0));
+    float span = abs(sz.x * dir.x) + abs(sz.y * dir.y);
+    float bw = fast::max(span * band_frac, 1.0);
+    float u_pos = dot(p - (sz * 0.5), dir) + (span * 0.5);
+    float cyc = mod(fast::max(t, 0.0), cycle) / cycle;
     float band = 0.0;
     if (cyc < cross_frac)
     {
         float local_t = cyc / cross_frac;
-        float sweep = mix(-bw * 0.5, span + bw * 0.5, local_t);
+        float sweep = mix((-bw) * 0.5, span + (bw * 0.5), local_t);
         float d = (u_pos - sweep) / (bw * 0.5);
-        if (fabs(d) < 1.0)
+        if (abs(d) < 1.0)
         {
-            band = 0.5 + 0.5 * cos(3.14159265 * d);
+            band = 0.5 + (0.5 * cos(3.1415927410125732421875 * d));
         }
     }
-    float k = clamp(band * max(u.style.y, 0.0), 0.0, 1.0);
+    float k = fast::clamp(band * fast::max(u.style.y, 0.0), 0.0, 1.0);
     float aa = 0.5 / scale;
-    float mask = 1.0 - smoothstep(-aa, aa, rrect_sdf(p, sz, u.style.z));
-
+    float2 param_1 = p;
+    float2 param_2 = sz;
+    float param_3 = u.style.z;
+    float mask = 1.0 - smoothstep(-aa, aa, rrect_sdf(param_1, param_2, param_3));
     float4 fx;
     if (u.style.w > 0.5)
     {
-        float pa = clamp(u.peak.w * k, 0.0, 1.0);
-        fx = float4(u.peak.xyz * pa, pa) + bg * (1.0 - pa);
+        float pa = fast::clamp(u.peak.w * k, 0.0, 1.0);
+        fx = float4(u.peak.xyz * pa, pa) + (bg * (1.0 - pa));
     }
     else
     {
-        float4 s = mix(u.base, u.peak, k);
-        float sa = clamp(s.w, 0.0, 1.0);
-        fx = float4(s.xyz * sa, sa) + bg * (1.0 - sa);
+        float4 s = mix(u.base, u.peak, float4(k));
+        float sa = fast::clamp(s.w, 0.0, 1.0);
+        fx = float4(s.xyz * sa, sa) + (bg * (1.0 - sa));
     }
-    out.zr_color = mix(bg, fx, mask);
+    return mix(bg, fx, float4(mask));
+}
+
+fragment effect_shimmer_out effect_shimmer(effect_shimmer_in in [[stage_in]], constant EffectBuiltins& _31 [[buffer(0)]], constant ShimmerParams& u [[buffer(1)]], texture2d<float> zr_backdrop [[texture(0)]], sampler zr_backdropSmplr [[sampler(0)]])
+{
+    effect_shimmer_out out = {};
+    float2 param = in.zr_local;
+    out.zr_color = effect(param, zr_backdrop, zr_backdropSmplr, _31, u);
     return out;
 }

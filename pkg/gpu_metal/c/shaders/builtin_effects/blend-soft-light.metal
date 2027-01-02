@@ -132,4 +132,3 @@ fragment effect_blend_soft_light_out effect_blend_soft_light(effect_blend_soft_l
     out.zr_color = effect(param, zr_backdrop, zr_backdropSmplr, _39, zr_content, zr_contentSmplr);
     return out;
 }
-
