@@ -305,3 +305,344 @@ test "run_shaders rejects invalid @param headers and runs spirv-opt when present
         }
     }
 }
+
+fn file_url_for(path: str) -> str {
+    let slash = path.replace("\\", "/")
+    let encoded = slash.replace("%", "%25").replace(" ", "%20").replace("#", "%23").replace("?", "%3F")
+    if encoded.starts_with("/") { "file://$encoded" } else { "file:///$encoded" }
+}
+
+fn make_fake_tools_archive(dir: str, archive_name: str, include_cross: bool) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { zrowui_mobile.PackError } {
+    let src = std.path.join(dir, "$archive_name-src")
+    let bin = std.path.join(src, "bin")
+    std.sys.Fs.make_dir_all(bin) catch { e => fail zrowui_mobile.io_err("mkdir $bin", e) }
+    let tail = if std.os.target() is .Windows { ".exe" } else { "" }
+    zrowui_mobile.write_file_mode(std.path.join(bin, "glslang$tail"), std.bytes.of_str("#!/bin/sh\necho glslang\n").view_of(), 0o755u32)?
+    if include_cross {
+        zrowui_mobile.write_file_mode(std.path.join(bin, "spirv-cross$tail"), std.bytes.of_str("#!/bin/sh\necho spirv-cross\n").view_of(), 0o755u32)?
+    }
+    let archive = std.path.join(dir, archive_name)
+    let tar = if std.os.target() is .Windows { "tar.exe" } else { "tar" }
+    let r = zrowui_mobile.run_cmd(tar, ["-czf", archive.clone(), "-C", src, "bin"], "")?
+    assert r.exit_code == 0i32
+    let bytes = std.sys.Fs.read(archive) catch { e => fail zrowui_mobile.io_err("read $archive", e) }
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    (archive, digest)
+}
+
+test "file_url_for percent-encodes special URI characters" {
+    assert file_url_for("/tmp/a b%c#d?e.tar.gz") == "file:///tmp/a%20b%25c%23d%3Fe.tar.gz"
+    assert file_url_for("C:\\a b\\x#y?z%1.tar.gz") == "file:///C:/a%20b/x%23y%3Fz%251.tar.gz"
+}
+
+test "shader_tools_platform_for maps supported targets and rejects unsupported ones" {
+    assert shader_tools_platform_for(.MacOs, .Aarch64) == .Some("macos-arm64")
+    assert shader_tools_platform_for(.Linux, .X86_64) == .Some("linux-x86_64")
+    assert shader_tools_platform_for(.Linux, .Aarch64) == .Some("linux-arm64")
+    assert shader_tools_platform_for(.Windows, .X86_64) == .Some("windows-x64")
+    assert shader_tools_platform_for(.MacOs, .X86_64).is_none()
+    assert shader_tools_platform_for(.Windows, .Aarch64).is_none()
+    assert shader_tools_platform_for(.Wasm, .X86_64).is_none()
+    assert shader_tools_platform_for(.Wasm, .Aarch64).is_none()
+    match std.os.host_arch_raw() {
+        .Some(arch) => assert shader_tools_platform() == shader_tools_platform_for(std.os.target(), arch),
+        .None => assert shader_tools_platform().is_none(),
+    }
+}
+
+test "ensure_downloaded_tools verifies SHA-256, extracts atomically, reuses cache, and cleans up errors" {
+    provide { std.sys.Host } {
+        let dir = zrowui_mobile.create_private_temp_dir("zrowui-shader-dl")?
+        defer { std.sys.Fs.remove_tree(dir) catch { _ => {} } }
+        let (archive, sha) = make_fake_tools_archive(dir, "tools-ok.tar.gz", true)?
+        assert sha256_file_hex(archive)? == sha
+        let url = file_url_for(archive)
+
+        // Happy path: download, verify SHA-256, extract atomically to <cache_root>/<tag>/bin, no leftovers.
+        let cache_ok = std.path.join(dir, "cache-ok")
+        let installed = ensure_downloaded_tools(cache_ok, "shader-tools-test", url, sha)?
+        let tail = if std.os.target() is .Windows { ".exe" } else { "" }
+        let want_bin = std.path.join(std.path.join(cache_ok, "shader-tools-test"), "bin")
+        assert installed.glslang == std.path.join(want_bin, "glslang$tail")
+        assert installed.cross == std.path.join(want_bin, "spirv-cross$tail")
+        assert std.sys.Fs.exists(installed.glslang) ?? false
+        assert std.sys.Fs.exists(installed.cross) ?? false
+        let ok_entries = std.sys.Fs.list(cache_ok)?
+        assert ok_entries.len() == 1u64 && ok_entries[0].name == "shader-tools-test"
+
+        // Idempotent cache hit: succeeds even with an invalid URL and bogus SHA-256.
+        let cached = ensure_downloaded_tools(
+            cache_ok,
+            "shader-tools-test",
+            "file:///nonexistent/must-not-download.tar.gz",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )?
+        assert cached.glslang == installed.glslang && cached.cross == installed.cross
+
+        // Empty pinned SHA-256 is refused before creating cache dirs or downloading.
+        let cache_empty_sha = std.path.join(dir, "cache-empty-sha")
+        let empty_err = try {
+            let _ = ensure_downloaded_tools(cache_empty_sha, "shader-tools-test", url, "")?
+            ""
+        } catch {
+            e => e.message
+        }
+        assert empty_err.contains("unverified")
+        assert !(std.sys.Fs.exists(cache_empty_sha) ?? false)
+
+        // SHA-256 mismatch: refuses corrupt archive, reports expected vs got, leaves cache clean.
+        let cache_bad_sha = std.path.join(dir, "cache-bad-sha")
+        let bad_sha = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        let sha_err = try {
+            let _ = ensure_downloaded_tools(cache_bad_sha, "shader-tools-test", url, bad_sha)?
+            ""
+        } catch {
+            e => e.message
+        }
+        assert sha_err.contains(bad_sha) && sha_err.contains(sha)
+        assert (std.sys.Fs.list(cache_bad_sha)?).is_empty()
+
+        // Missing spirv-cross inside archive: fails cleanly and leaves cache clean.
+        let (incomplete, incomplete_sha) = make_fake_tools_archive(dir, "tools-incomplete.tar.gz", false)?
+        let cache_incomplete = std.path.join(dir, "cache-incomplete")
+        let inc_err = try {
+            let _ = ensure_downloaded_tools(cache_incomplete, "shader-tools-test", file_url_for(incomplete), incomplete_sha)?
+            ""
+        } catch {
+            e => e.message
+        }
+        assert inc_err.contains("spirv-cross")
+        assert (std.sys.Fs.list(cache_incomplete)?).is_empty()
+    }
+}
+
+test "find_tools search order, opt-outs, and --check never trigger downloads" {
+    provide { std.sys.Host } {
+        let dir = zrowui_mobile.create_private_temp_dir("zrowui-shader-resolve")?
+        defer { std.sys.Fs.remove_tree(dir) catch { _ => {} } }
+        let tail = if std.os.target() is .Windows { ".exe" } else { "" }
+
+        let empty_home = std.path.join(dir, "empty-home")
+        std.sys.Fs.make_dir_all(empty_home)?
+        let own_dir = std.path.join(dir, "own-tools")
+        std.sys.Fs.make_dir_all(own_dir)?
+
+        // Explicit --tools DIR and ZROWUI_NO_DOWNLOAD=1 skip auto-download and return .None.
+        let env_nodl = std.sys.EnvMap.from([("HOME", empty_home.clone()), ("USERPROFILE", empty_home.clone()), ("PATH", ""), ("ZROWUI_NO_DOWNLOAD", "1")])?
+        provide { std.sys.Env.Fixed(env_nodl) } {
+            assert !can_auto_download(own_dir)
+            assert !can_auto_download("")
+            assert resolve_tools(own_dir)?.is_none()
+            assert resolve_tools("")?.is_none()
+            assert (std.sys.Fs.list(empty_home)?).is_empty()
+        }
+
+        // Even with ZROWUI_NO_DOWNLOAD unset, explicit --tools DIR never falls back to download.
+        let env_clean = std.sys.EnvMap.from([("HOME", empty_home.clone()), ("USERPROFILE", empty_home.clone()), ("PATH", "")])?
+        provide { std.sys.Env.Fixed(env_clean) } {
+            assert !can_auto_download(own_dir)
+            assert can_auto_download("")
+            assert resolve_tools(own_dir)?.is_none()
+            assert (std.sys.Fs.list(empty_home)?).is_empty()
+        }
+
+        // Legacy ~/.cache/zrowui/shader-tools/bin is found, and versioned <tag>/bin takes precedence.
+        let cache_root = shader_tools_cache_root(empty_home)
+        let legacy_bin = std.path.join(cache_root, "bin")
+        let tagged_bin = std.path.join(std.path.join(cache_root, SHADER_TOOLS_TAG), "bin")
+        std.sys.Fs.make_dir_all(legacy_bin)?
+        zrowui_mobile.write_file_mode(std.path.join(legacy_bin, "glslang$tail"), std.bytes.of_str("").view_of(), 0o755u32)?
+        zrowui_mobile.write_file_mode(std.path.join(legacy_bin, "spirv-cross$tail"), std.bytes.of_str("").view_of(), 0o755u32)?
+        let env_cache = std.sys.EnvMap.from([("HOME", empty_home.clone()), ("USERPROFILE", empty_home.clone()), ("PATH", "")])?
+        provide { std.sys.Env.Fixed(env_cache) } {
+            let .Some(legacy) = find_tools("") else { assert false; return }
+            assert legacy.glslang == std.path.join(legacy_bin, "glslang$tail")
+        }
+        std.sys.Fs.make_dir_all(tagged_bin)?
+        zrowui_mobile.write_file_mode(std.path.join(tagged_bin, "glslang$tail"), std.bytes.of_str("").view_of(), 0o755u32)?
+        zrowui_mobile.write_file_mode(std.path.join(tagged_bin, "spirv-cross$tail"), std.bytes.of_str("").view_of(), 0o755u32)?
+        let env_cache2 = std.sys.EnvMap.from([("HOME", empty_home.clone()), ("USERPROFILE", empty_home.clone()), ("PATH", "")])?
+        provide { std.sys.Env.Fixed(env_cache2) } {
+            let .Some(tagged) = find_tools("") else { assert false; return }
+            assert tagged.glslang == std.path.join(tagged_bin, "glslang$tail")
+        }
+
+        // --check never invokes tools or creates a shader-tools cache directory.
+        let fresh_home = std.path.join(dir, "fresh-home")
+        std.sys.Fs.make_dir_all(fresh_home)?
+        let env_check = std.sys.EnvMap.from([("HOME", fresh_home.clone()), ("USERPROFILE", fresh_home.clone()), ("PATH", "")])?
+        provide { std.sys.Env.Fixed(env_check) } {
+            assert run_shaders(["shaders", "app/guide_examples", "--check"]) == 0u8
+            assert (std.sys.Fs.list(fresh_home)?).is_empty()
+        }
+    }
+}
+
+test "ensure_downloaded_tools cleans up staging on rename collision and rejects broken cache dirs" {
+    provide { std.sys.Host } {
+        let dir = zrowui_mobile.create_private_temp_dir("zrowui-shader-race")?
+        defer { std.sys.Fs.remove_tree(dir) catch { _ => {} } }
+        let tail = if std.os.target() is .Windows { ".exe" } else { "" }
+        let (archive, sha) = make_fake_tools_archive(dir, "tools-ok.tar.gz", true)?
+        let url = file_url_for(archive)
+
+        // Broken existing <cache_root>/<tag> fails before downloading and names the directory to remove.
+        let cache_broken = std.path.join(dir, "cache-broken")
+        let broken_dir = std.path.join(cache_broken, "shader-tools-test")
+        let broken_bin = std.path.join(broken_dir, "bin")
+        std.sys.Fs.make_dir_all(broken_bin)?
+        zrowui_mobile.write_file_mode(std.path.join(broken_bin, "glslang$tail"), std.bytes.of_str("#!/bin/sh\n").view_of(), 0o755u32)?
+        let broken_err = try {
+            let _ = ensure_downloaded_tools(cache_broken, "shader-tools-test", "file:///nonexistent/must-not-download.tar.gz", sha)?
+            ""
+        } catch {
+            e => e.message
+        }
+        assert broken_err.contains("remove $broken_dir and retry")
+        assert !broken_err.contains("failed to download")
+        let broken_entries = std.sys.Fs.list(cache_broken)?
+        assert broken_entries.len() == 1u64 && broken_entries[0].name == "shader-tools-test"
+
+        // Concurrent-loser rename collision: target/bin is populated before rename, loser returns existing
+        // tools and defer still removes both tmp archive and staging directory.
+        let cache_race = std.path.join(dir, "cache-race")
+        let race_dir = std.path.join(cache_race, "shader-tools-test")
+        let race_bin = std.path.join(race_dir, "bin")
+        let won = ensure_downloaded_tools_with<zrowui_mobile.PackError>(cache_race, "shader-tools-test", url, sha, || {
+            std.sys.Fs.make_dir_all(race_bin) catch { e => fail zrowui_mobile.io_err("mkdir $race_bin", e) }
+            zrowui_mobile.write_file_mode(std.path.join(race_bin, "glslang$tail"), std.bytes.of_str("#!/bin/sh\n").view_of(), 0o755u32)?
+            zrowui_mobile.write_file_mode(std.path.join(race_bin, "spirv-cross$tail"), std.bytes.of_str("#!/bin/sh\n").view_of(), 0o755u32)?
+        })?
+        assert won.glslang == std.path.join(race_bin, "glslang$tail")
+        assert won.cross == std.path.join(race_bin, "spirv-cross$tail")
+        let race_entries = std.sys.Fs.list(cache_race)?
+        assert race_entries.len() == 1u64 && race_entries[0].name == "shader-tools-test"
+    }
+}
+
+test "tools_in_bin and find_tools validate file kind, executable bit, and symlinks" {
+    provide { std.sys.Host } {
+        let dir = zrowui_mobile.create_private_temp_dir("zrowui-shader-stat")?
+        defer { std.sys.Fs.remove_tree(dir) catch { _ => {} } }
+        let tail = if std.os.target() is .Windows { ".exe" } else { "" }
+
+        // Directory in place of bin/glslang must be rejected everywhere (including downloaded archives).
+        let dir_bin = std.path.join(dir, "dir-bin")
+        std.sys.Fs.make_dir_all(std.path.join(dir_bin, "glslang$tail"))?
+        zrowui_mobile.write_file_mode(std.path.join(dir_bin, "spirv-cross$tail"), std.bytes.of_str("#!/bin/sh\n").view_of(), 0o755u32)?
+        assert tools_in_bin(dir_bin).is_none()
+        assert find_tool([dir_bin.clone()], ["glslang"]).is_none()
+
+        let bad_src = std.path.join(dir, "bad-archive-src")
+        let bad_bin = std.path.join(bad_src, "bin")
+        std.sys.Fs.make_dir_all(std.path.join(bad_bin, "glslang$tail"))?
+        zrowui_mobile.write_file_mode(std.path.join(bad_bin, "spirv-cross$tail"), std.bytes.of_str("#!/bin/sh\n").view_of(), 0o755u32)?
+        let bad_archive = std.path.join(dir, "tools-dir-glslang.tar.gz")
+        let tar = if std.os.target() is .Windows { "tar.exe" } else { "tar" }
+        let tr = zrowui_mobile.run_cmd(tar, ["-czf", bad_archive.clone(), "-C", bad_src, "bin"], "")?
+        assert tr.exit_code == 0i32
+        let bad_sha = std.enc.hex_32(std.crypto.sha256((std.sys.Fs.read(bad_archive)?).view_of()))
+        let cache_bad = std.path.join(dir, "cache-dir-glslang")
+        let bad_err = try {
+            let _ = ensure_downloaded_tools(cache_bad, "shader-tools-test", file_url_for(bad_archive), bad_sha)?
+            ""
+        } catch {
+            e => e.message
+        }
+        assert bad_err.contains("executable regular files")
+        assert (std.sys.Fs.list(cache_bad)?).is_empty()
+
+        if !(std.os.target() is .Windows) {
+            // Non-executable regular file (0644) is rejected on Unix.
+            let noexec_bin = std.path.join(dir, "noexec-bin")
+            std.sys.Fs.make_dir_all(noexec_bin)?
+            zrowui_mobile.write_file_mode(std.path.join(noexec_bin, "glslang"), std.bytes.of_str("#!/bin/sh\n").view_of(), 0o644u32)?
+            zrowui_mobile.write_file_mode(std.path.join(noexec_bin, "spirv-cross"), std.bytes.of_str("#!/bin/sh\n").view_of(), 0o755u32)?
+            assert tools_in_bin(noexec_bin).is_none()
+            assert find_tool([noexec_bin.clone()], ["glslang"]).is_none()
+
+            // Mode 0655 (owner lacks execute bit even though group/other have it) is rejected for non-root owners.
+            let owner_noexec_bin = std.path.join(dir, "owner-noexec-bin")
+            std.sys.Fs.make_dir_all(owner_noexec_bin)?
+            zrowui_mobile.write_file_mode(std.path.join(owner_noexec_bin, "glslang"), std.bytes.of_str("#!/bin/sh\n").view_of(), 0o655u32)?
+            zrowui_mobile.write_file_mode(std.path.join(owner_noexec_bin, "spirv-cross"), std.bytes.of_str("#!/bin/sh\n").view_of(), 0o755u32)?
+            if (std.os.current_euid() ?? 1u32) != 0u32 {
+                assert tools_in_bin(owner_noexec_bin).is_none()
+                assert find_tool([owner_noexec_bin.clone()], ["glslang"]).is_none()
+            }
+
+            // Valid symlink is preserved by find_tool (PATH / --tools) but rejected by tools_in_bin;
+            // dangling symlink is rejected by both.
+            let real_bin = std.path.join(dir, "real-bin")
+            std.sys.Fs.make_dir_all(real_bin)?
+            let real_glslang = std.path.join(real_bin, "glslang")
+            let real_cross = std.path.join(real_bin, "spirv-cross")
+            zrowui_mobile.write_file_mode(real_glslang, std.bytes.of_str("#!/bin/sh\n").view_of(), 0o755u32)?
+            zrowui_mobile.write_file_mode(real_cross, std.bytes.of_str("#!/bin/sh\n").view_of(), 0o755u32)?
+
+            let link_bin = std.path.join(dir, "link-bin")
+            std.sys.Fs.make_dir_all(link_bin)?
+            let link_glslang = std.path.join(link_bin, "glslang")
+            std.sys.Fs.symlink(real_glslang, link_glslang)?
+            zrowui_mobile.write_file_mode(std.path.join(link_bin, "spirv-cross"), std.bytes.of_str("#!/bin/sh\n").view_of(), 0o755u32)?
+            assert find_tool([link_bin.clone()], ["glslang"]) == .Some(link_glslang)
+            assert tools_in_bin(link_bin).is_none()
+
+            // Tagged cache in find_tools must also reject a symlinked glslang (strict tools_in_bin validation).
+            let sym_home = std.path.join(dir, "sym-home")
+            let sym_tagged_bin = std.path.join(std.path.join(shader_tools_cache_root(sym_home), SHADER_TOOLS_TAG), "bin")
+            std.sys.Fs.make_dir_all(sym_tagged_bin)?
+            std.sys.Fs.symlink(real_glslang, std.path.join(sym_tagged_bin, "glslang"))?
+            zrowui_mobile.write_file_mode(std.path.join(sym_tagged_bin, "spirv-cross"), std.bytes.of_str("#!/bin/sh\n").view_of(), 0o755u32)?
+            let sym_env = std.sys.EnvMap.from([("HOME", sym_home.clone()), ("USERPROFILE", sym_home.clone()), ("PATH", "")])?
+            let found_sym = provide { std.sys.Env.Fixed(sym_env) } {
+                find_tools("")
+            }
+            assert found_sym.is_none()
+
+            let dangle_bin = std.path.join(dir, "dangle-bin")
+            std.sys.Fs.make_dir_all(dangle_bin)?
+            std.sys.Fs.symlink(std.path.join(dir, "missing-target"), std.path.join(dangle_bin, "glslang"))?
+            zrowui_mobile.write_file_mode(std.path.join(dangle_bin, "spirv-cross"), std.bytes.of_str("#!/bin/sh\n").view_of(), 0o755u32)?
+            assert find_tool([dangle_bin.clone()], ["glslang"]).is_none()
+            assert tools_in_bin(dangle_bin).is_none()
+        }
+    }
+}
+
+test "resolve_tools_with cold and warm runs pick up spirv-opt on PATH identically" {
+    provide { std.sys.Host } {
+        let dir = zrowui_mobile.create_private_temp_dir("zrowui-shader-opt-parity")?
+        defer { std.sys.Fs.remove_tree(dir) catch { _ => {} } }
+        let tail = if std.os.target() is .Windows { ".exe" } else { "" }
+        let (archive, sha) = make_fake_tools_archive(dir, "tools-ok.tar.gz", true)?
+        let url = file_url_for(archive)
+
+        let fake_home = std.path.join(dir, "home")
+        let opt_dir = std.path.join(dir, "opt-bin")
+        std.sys.Fs.make_dir_all(fake_home)?
+        std.sys.Fs.make_dir_all(opt_dir)?
+        let stub_opt = std.path.join(opt_dir, "spirv-opt$tail")
+        zrowui_mobile.write_file_mode(stub_opt, std.bytes.of_str("#!/bin/sh\n").view_of(), 0o755u32)?
+
+        let env_cold = std.sys.EnvMap.from([("HOME", fake_home.clone()), ("USERPROFILE", fake_home.clone()), ("PATH", opt_dir.clone())])?
+        let cold_opt = provide { std.sys.Env.Fixed(env_cold) } {
+            resolve_tools_with("", SHADER_TOOLS_TAG, "test", url, sha)?
+        }
+        let .Some(cold) = cold_opt else { assert false; return }
+
+        let env_warm = std.sys.EnvMap.from([("HOME", fake_home.clone()), ("USERPROFILE", fake_home.clone()), ("PATH", opt_dir.clone())])?
+        let warm_opt = provide { std.sys.Env.Fixed(env_warm) } {
+            resolve_tools_with("", SHADER_TOOLS_TAG, "test", "file:///nonexistent/must-not-download.tar.gz", "0000000000000000000000000000000000000000000000000000000000000000")?
+        }
+        let .Some(warm) = warm_opt else { assert false; return }
+
+        let want_bin = std.path.join(std.path.join(shader_tools_cache_root(fake_home), SHADER_TOOLS_TAG), "bin")
+        assert cold.glslang == std.path.join(want_bin, "glslang$tail")
+        assert cold.cross == std.path.join(want_bin, "spirv-cross$tail")
+        assert cold.spirv_opt == stub_opt
+        assert warm.glslang == cold.glslang
+        assert warm.cross == cold.cross
+        assert warm.spirv_opt == cold.spirv_opt
+    }
+}

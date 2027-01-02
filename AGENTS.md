@@ -65,6 +65,16 @@ zrowui is a native UI library in Blood, for macOS, Windows, Linux, iOS, Android 
 - `docs/guides/<skill>.md` is the same topic for a person, shown on the site: what it is for, one example, what goes wrong. Plain words, short sentences, no lists of calls. Its code is a part of `app/guide_examples` (```` ```blood path#part ````), which is compiled and tested. Fix it in the same commit too.
 - After editing `skills/`, `llms.txt`, `llms-full.txt` or a `pub fn` of `View`, `AppSession` or `UiDriver` run `python3 tools/gen_skills_docs.py`; `--check` says whether that was forgotten.
 
+## Shader tools
+
+- Core shaders live in `shaders/core/` (`python3 tools/gen_core_shaders.py --check`), builtin effects in `shaders/builtin_effects/` (`python3 tools/gen_builtin_effects.py --check`).
+- Never overwrite an existing `shader-tools-*` release tag (rebuilds change archive timestamps and break pinned SHA-256 digests in shipped CLIs); bump the tag with a new suffix such as `-r2` instead.
+- When upgrading the pinned Vulkan SDK / `glslang` / `SPIRV-Cross` version:
+  1. Update `GLSLANG_TAG` and `SPIRV_CROSS_TAG` in `.github/workflows/shader-tools.yml`.
+  2. Run `.github/workflows/shader-tools.yml` with `tag=shader-tools-<version>` and `dry_run=false` to build and publish the 4 platform archives (`--latest=false`, leaving the `v*` Latest release untouched).
+  3. Update `SHADER_TOOLS_TAG` and the 4 `SHADER_TOOLS_SHA256_*` constants in `app/zrowui_cli/shaders_cmd.blood` with the snippet printed in the workflow summary.
+  4. Regenerate affected shaders with `tools/gen_core_shaders.py` / `tools/gen_builtin_effects.py` (and `zrowui shaders` for `.glsl` packages) if outputs change, and verify `--check`.
+
 ## AGENTS.md files
 
 - `AGENTS.md` is the only source. Next to every one, at any depth, `CLAUDE.md` is a symlink to it: `ln -s AGENTS.md CLAUDE.md`. Never a copy.

@@ -5,11 +5,21 @@ namespace zrowui_cli
 // `GpuState.add_built_effect`.
 
 const SHADERS_USAGE: str = "usage: zrowui shaders [DIR] [--out FILE] [--check] [--tools DIR]"
+const SHADER_TOOLS_TAG: str = "shader-tools-1.4.370.0"
+const SHADER_TOOLS_BASE_URL: str = "https://github.com/StringNick/zrowui/releases/download"
+// Pinned SHA-256 digests (64 lowercase hex chars) of shader-tools-<platform>.tar.gz.
+// Left empty during bootstrap until `.github/workflows/shader-tools.yml` publishes the
+// 4 platform archives on `main`; see `AGENTS.md` ("Shader tools") for the update checklist.
+const SHADER_TOOLS_SHA256_MACOS_ARM64: str = ""
+const SHADER_TOOLS_SHA256_LINUX_X86_64: str = ""
+const SHADER_TOOLS_SHA256_LINUX_ARM64: str = ""
+const SHADER_TOOLS_SHA256_WINDOWS_X64: str = ""
 const TOOLS_HELP: str = """
 Get glslang and spirv-cross, and put them in PATH, in ~/.cache/zrowui/shader-tools/bin or in a folder for --tools:
   macOS    brew install glslang spirv-cross
   Linux    apt install glslang-tools spirv-cross, or pacman -S glslang spirv-cross
   Windows  the Vulkan SDK from vulkan.lunarg.com has both
+When a pinned SHA-256 is bundled for your platform, `zrowui shaders` downloads them automatically into ~/.cache/zrowui/shader-tools/<tag>/bin (disable with ZROWUI_NO_DOWNLOAD=1).
 """
 
 /// One `.glsl` file. `path` is how the person names it.
@@ -196,28 +206,281 @@ fn stale_shaders(text: str, sources: [ShaderSource]) -> Vec<str> {
 
 // ---- The compilers ----
 
-/// The first of `names` in `dirs`.
-fn find_tool(dirs: [str], names: [str]) -> Option<str> needs { std.sys.Fs } {
+/// Checks whether the running process has execute access to `path` on Unix (`access(path, X_OK)`).
+fn unix_can_exec(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let test_bin = if (std.sys.Fs.exists("/bin/test") ?? false) {
+        "/bin/test"
+    } else if (std.sys.Fs.exists("/usr/bin/test") ?? false) {
+        "/usr/bin/test"
+    } else {
+        "test"
+    }
+    match (try zrowui_mobile.run_cmd(test_bin, ["-x", path.clone()], "")) {
+        .Ok(r) => r.exit_code == 0i32,
+        .Err(_) => false,
+    }
+}
+
+/// Returns true when `path` is a regular file (following symlinks when `follow_symlinks` is set)
+/// and, on Unix, the current user has execute access to it.
+fn is_executable_file(path: str, follow_symlinks: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let st = try {
+        if follow_symlinks {
+            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        } else {
+            std.sys.Fs.stat(path)?
+        }
+    } catch {
+        _ => { return false }
+    }
+    if !(st.kind is .File) { return false }
+    if !(std.os.target() is .Windows) {
+        if (st.mode & 0o111u16) == 0u16 { return false }
+        if !unix_can_exec(path) { return false }
+    }
+    true
+}
+
+/// The first executable of `names` in `dirs` (follows symlinks for manual `PATH` / `--tools` entries).
+fn find_tool(dirs: [str], names: [str]) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     let tail = if std.os.target() is .Windows { ".exe" } else { "" }
     for d in dirs {
         for n in names {
             let at = std.path.join(d, "$n$tail")
-            if std.sys.Fs.exists(at) ?? false { return .Some(at) }
+            if is_executable_file(at, true) { return .Some(at) }
         }
     }
     .None
 }
 
-fn find_tools(own: str) -> Option<ShaderTools> needs { std.sys.Fs, std.sys.Env } {
-    let dirs: Vec<str> = []
-    if !own.is_empty() { dirs.push(own.clone()) }
-    for d in (std.sys.Env.var("PATH") ?? "").split(if std.os.target() is .Windows { ";" } else { ":" }) { if !d.is_empty() { dirs.push(d.clone()) } }
-    let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
-    if !home.is_empty() { dirs.push("$home/.cache/zrowui/shader-tools/bin") }
-    let glslang = find_tool(dirs.view_of(), ["glslang", "glslangValidator"])?
-    let cross = find_tool(dirs.view_of(), ["spirv-cross"])?
-    let spirv_opt = find_tool(dirs.view_of(), ["spirv-opt"]) ?? ""
+/// Pure release archive platform mapping for an OS and CPU architecture, or `.None` if unsupported.
+fn shader_tools_platform_for(os: std.os.Os, arch: std.os.CpuArch) -> Option<str> {
+    match os {
+        .MacOs => if arch is .Aarch64 { .Some("macos-arm64") } else { .None },
+        .Linux => match arch {
+            .X86_64 => .Some("linux-x86_64"),
+            .Aarch64 => .Some("linux-arm64"),
+        },
+        .Windows => if arch is .X86_64 { .Some("windows-x64") } else { .None },
+        .Wasm => .None,
+    }
+}
+
+/// Release archive platform identifier for the running host, or `.None` if unsupported.
+fn shader_tools_platform() -> Option<str> {
+    let arch = std.os.host_arch_raw()?
+    shader_tools_platform_for(std.os.target(), arch)
+}
+
+fn shader_tools_sha256(platform: str) -> str {
+    if platform == "macos-arm64" {
+        SHADER_TOOLS_SHA256_MACOS_ARM64
+    } else if platform == "linux-x86_64" {
+        SHADER_TOOLS_SHA256_LINUX_X86_64
+    } else if platform == "linux-arm64" {
+        SHADER_TOOLS_SHA256_LINUX_ARM64
+    } else if platform == "windows-x64" {
+        SHADER_TOOLS_SHA256_WINDOWS_X64
+    } else {
+        ""
+    }
+}
+
+fn shader_tools_url(tag: str, platform: str) -> str {
+    "$SHADER_TOOLS_BASE_URL/$tag/shader-tools-$platform.tar.gz"
+}
+
+fn user_home() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+}
+
+fn shader_tools_cache_root(home: str) -> str {
+    std.path.join(home, ".cache/zrowui/shader-tools")
+}
+
+fn tools_in_bin(bin_dir: str) -> Option<ShaderTools> needs { std.sys.Fs, std.sys.Process } {
+    let tail = if std.os.target() is .Windows { ".exe" } else { "" }
+    let glslang = std.path.join(bin_dir, "glslang$tail")
+    let cross = std.path.join(bin_dir, "spirv-cross$tail")
+    if !is_executable_file(glslang, false) || !is_executable_file(cross, false) {
+        return .None
+    }
+    let spirv_opt = std.path.join(bin_dir, "spirv-opt$tail")
+    let opt = if is_executable_file(spirv_opt, false) { spirv_opt } else { "" }
+    .Some(ShaderTools { glslang: glslang, cross: cross, spirv_opt: opt })
+}
+
+fn find_tools(own: str) -> Option<ShaderTools> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    // Manual directories (--tools DIR, PATH) follow symlinks.
+    let manual_dirs: Vec<str> = []
+    if !own.is_empty() { manual_dirs.push(own.clone()) }
+    for d in (std.sys.Env.var("PATH") ?? "").split(if std.os.target() is .Windows { ";" } else { ":" }) { if !d.is_empty() { manual_dirs.push(d.clone()) } }
+    // Tagged auto-downloaded cache must pass strict tools_in_bin validation (no symlinks).
+    let legacy_dirs: Vec<str> = []
+    let home = user_home()
+    let tagged: Option<ShaderTools> = if !home.is_empty() {
+        let root = shader_tools_cache_root(home)
+        legacy_dirs.push(std.path.join(root, "bin"))
+        tools_in_bin(std.path.join(std.path.join(root, SHADER_TOOLS_TAG), "bin"))
+    } else {
+        .None
+    }
+    let glslang = match find_tool(manual_dirs.view_of(), ["glslang", "glslangValidator"]) {
+        .Some(p) => p,
+        .None => match tagged {
+            .Some(t) => t.glslang.clone(),
+            .None => find_tool(legacy_dirs.view_of(), ["glslang", "glslangValidator"])?,
+        },
+    }
+    let cross = match find_tool(manual_dirs.view_of(), ["spirv-cross"]) {
+        .Some(p) => p,
+        .None => match tagged {
+            .Some(t) => t.cross.clone(),
+            .None => find_tool(legacy_dirs.view_of(), ["spirv-cross"])?,
+        },
+    }
+    let spirv_opt = match find_tool(manual_dirs.view_of(), ["spirv-opt"]) {
+        .Some(p) => p,
+        .None => match tagged {
+            .Some(t) => if !t.spirv_opt.is_empty() { t.spirv_opt.clone() } else { find_tool(legacy_dirs.view_of(), ["spirv-opt"]) ?? "" },
+            .None => find_tool(legacy_dirs.view_of(), ["spirv-opt"]) ?? "",
+        },
+    }
     .Some(ShaderTools { glslang: glslang, cross: cross, spirv_opt: spirv_opt })
+}
+
+fn sha256_file_hex(path: str) -> str needs { std.sys.Fs } fails { zrowui_mobile.PackError } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail zrowui_mobile.io_err("open $path", e) }
+    let res: Result<str, zrowui_mobile.PackError> = try {
+        let h = std.crypto.Sha256.new()
+        let buf = std.bytes.Bytes.with_capacity(65536u64)
+        let offset: u64 = 0u64
+        loop {
+            buf.clear()
+            let n = std.sys.Fs.read_at(fd, offset, 65536u64, mut buf) catch {
+                e => fail zrowui_mobile.io_err("read $path", e)
+            }
+            if n == 0u64 { break }
+            h.update(buf.view_of())
+            offset += n
+        }
+        std.enc.hex_32(h.finish())
+    }
+    std.sys.Fs.close(move fd) catch { _ => {} }
+    res?
+}
+
+fn claim_stage_paths(cache_root: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { zrowui_mobile.PackError } {
+    let pid = std.sys.Process.pid()
+    let base_ns = std.time.wall_ns()
+    for attempt in 0u64..64u64 {
+        let stamp = base_ns + attempt.to_i64()
+        let stage_dir = std.path.join(cache_root, "stage-$pid-$stamp")
+        let tmp_archive = std.path.join(cache_root, "tmp-$pid-$stamp.tar.gz")
+        let created = try {
+            std.sys.Fs.create_dir(stage_dir)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false
+            e => fail zrowui_mobile.io_err("create staging dir $stage_dir", e)
+        }
+        if created { return (tmp_archive, stage_dir) }
+    }
+    fail zrowui_mobile.pack_err(.Io, "failed to create unique staging dir under $cache_root")
+}
+
+fn ensure_downloaded_tools_with<E>(
+    cache_root: str,
+    tag: str,
+    url: str,
+    want_sha256: str,
+    before_rename: || -> () fails E,
+) -> ShaderTools needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { zrowui_mobile.PackError, E } {
+    if want_sha256.is_empty() {
+        fail zrowui_mobile.pack_err(.Validation, "refusing to download unverified shader tools for $tag (missing pinned SHA-256)")
+    }
+    let target_dir = std.path.join(cache_root, tag)
+    let target_bin = std.path.join(target_dir, "bin")
+    if tools_in_bin(target_bin) is .Some(existing) { return existing }
+    let target_exists = try {
+        let _ = std.sys.Fs.stat(target_dir)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        e => fail zrowui_mobile.io_err("inspect shader tools cache $target_dir", e)
+    }
+    if target_exists {
+        fail zrowui_mobile.pack_err(.Validation, "shader tools cache at $target_dir already exists but is incomplete or invalid; remove $target_dir and retry")
+    }
+    std.sys.Fs.make_dir_all(cache_root) catch { e => fail zrowui_mobile.io_err("create shader tools cache $cache_root", e) }
+    let (tmp_archive, stage_dir) = claim_stage_paths(cache_root)?
+    defer {
+        std.sys.Fs.remove(tmp_archive) catch { _ => {} }
+        std.sys.Fs.remove_tree(stage_dir) catch { _ => {} }
+    }
+    let curl = if std.os.target() is .Windows { "curl.exe" } else { "curl" }
+    let dl = zrowui_mobile.run_cmd(curl, ["-fsSL", "--retry", "2", "--connect-timeout", "15", "-o", tmp_archive.clone(), url.clone()], "")?
+    if dl.exit_code != 0i32 {
+        let detail = if !dl.stderr.trim().is_empty() { dl.stderr.trim() } else { dl.stdout.trim() }
+        fail zrowui_mobile.pack_err(.Process, "failed to download shader tools from $url (exit ${dl.exit_code}): $detail")
+    }
+    let got_sha256 = sha256_file_hex(tmp_archive)?
+    if got_sha256 != want_sha256 {
+        fail zrowui_mobile.pack_err(.Validation, "shader tools SHA-256 mismatch for $url: expected $want_sha256, got $got_sha256")
+    }
+    let tar = if std.os.target() is .Windows { "tar.exe" } else { "tar" }
+    let ex = zrowui_mobile.run_cmd(tar, ["-xzf", tmp_archive.clone(), "-C", stage_dir.clone()], "")?
+    if ex.exit_code != 0i32 {
+        let detail = if !ex.stderr.trim().is_empty() { ex.stderr.trim() } else { ex.stdout.trim() }
+        fail zrowui_mobile.pack_err(.Process, "failed to extract shader tools archive (exit ${ex.exit_code}): $detail")
+    }
+    if tools_in_bin(std.path.join(stage_dir, "bin")).is_none() {
+        fail zrowui_mobile.pack_err(.Validation, "downloaded shader tools archive is missing executable regular files bin/glslang or bin/spirv-cross")
+    }
+    before_rename()?
+    let move_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename(stage_dir, target_dir)?
+    }
+    if move_res is .Err(e) {
+        // A concurrent invocation may have won the rename race.
+        if tools_in_bin(target_bin) is .Some(existing) { return existing }
+        fail zrowui_mobile.io_err("install shader tools into $target_dir", e)
+    }
+    let .Some(installed) = tools_in_bin(target_bin) else {
+        fail zrowui_mobile.pack_err(.Io, "installed shader tools missing under $target_bin")
+    }
+    installed
+}
+
+/// Downloads `url` into `cache_root`, verifies its exact lowercase SHA-256 digest,
+/// extracts it into a staging dir, checks both binaries exist, and moves it atomically
+/// to `<cache_root>/<tag>`. Reuses an already-populated `<cache_root>/<tag>/bin`.
+fn ensure_downloaded_tools(cache_root: str, tag: str, url: str, want_sha256: str) -> ShaderTools needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { zrowui_mobile.PackError } {
+    ensure_downloaded_tools_with<zrowui_mobile.PackError>(cache_root, tag, url, want_sha256, || {})?
+}
+
+fn can_auto_download(own: str) -> bool needs { std.sys.Env } {
+    if !own.is_empty() { return false }
+    if (std.sys.Env.var("ZROWUI_NO_DOWNLOAD") ?? "") == "1" { return false }
+    true
+}
+
+fn resolve_tools_with(own: str, tag: str, platform: str, url: str, want_sha256: str) -> Option<ShaderTools> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { zrowui_mobile.PackError } {
+    if find_tools(own) is .Some(t) { return .Some(t) }
+    if !can_auto_download(own) || want_sha256.is_empty() { return .None }
+    let home = user_home()
+    if home.is_empty() { return .None }
+    let cache_root = shader_tools_cache_root(home)
+    print_err("downloading zrowui shader tools ($tag, $platform)...")
+    let _ = ensure_downloaded_tools(cache_root, tag, url, want_sha256)?
+    find_tools(own)
+}
+
+fn resolve_tools(own: str) -> Option<ShaderTools> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { zrowui_mobile.PackError } {
+    let platform = shader_tools_platform() ?? ""
+    let want_sha256 = shader_tools_sha256(platform)
+    let url = if platform.is_empty() { "" } else { shader_tools_url(SHADER_TOOLS_TAG, platform) }
+    resolve_tools_with(own, SHADER_TOOLS_TAG, platform, url, want_sha256)?
 }
 
 /// What a compiler said, with the name of the file of the person instead of ours (`shader.frag`, `shader.metal`). The compilers count lines from
@@ -436,7 +699,7 @@ fn shaders_ask(args: [str]) -> Option<ShadersAsk> {
 }
 
 fn build_shaders(ask: ShadersAsk, sources: [ShaderSource], old: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { zrowui_mobile.PackError } {
-    let .Some(tools) = find_tools(ask.tools) else { print_err("glslang or spirv-cross is not here.\n$TOOLS_HELP"); return 1u8 }
+    let .Some(tools) = resolve_tools(ask.tools)? else { print_err("glslang or spirv-cross is not here.\n$TOOLS_HELP"); return 1u8 }
     let namespace_name = namespace_for(ask.out)?
     let work = zrowui_mobile.create_private_temp_dir("zrowui-shaders")?
     let built: Result<Vec<zrowui_render.BuiltShader>, zrowui_mobile.PackError> = try {
