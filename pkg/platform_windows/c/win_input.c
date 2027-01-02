@@ -246,9 +246,28 @@ void zwb_input_discard_marked(ZwbWin *w) {
     w->in_ime_comp = 0;
 }
 
+static void emit_cancel(ZwbWin *w) {
+    zw_input in;
+    memset(&in, 0, sizeof(in));
+    in.kind = ZW_IN_CANCEL;
+    in.timestamp_ns = zwb_now_ns();
+    emit_input(w, &in);
+}
+
+static void emit_pointer_cancel(ZwbWin *w) {
+    zw_input in;
+    memset(&in, 0, sizeof(in));
+    in.kind = ZW_IN_POINTER_CANCEL;
+    in.x = w->last_x;
+    in.y = w->last_y;
+    in.timestamp_ns = zwb_now_ns();
+    emit_input(w, &in);
+}
+
 void zwb_input_pointer_cancel(ZwbWin *w) {
     if (!w || !w->alive) return;
-    ReleaseCapture();
+    w->mouse_buttons_down = 0u;
+    if (GetCapture() == w->hwnd) ReleaseCapture();
     zw_input in;
     memset(&in, 0, sizeof(in));
     in.kind = ZW_IN_POINTER_INTERRUPT;
@@ -310,8 +329,15 @@ static void handle_mouse_btn(ZwbWin *w, UINT msg, WPARAM wp, LPARAM lp, uint32_t
     w->last_x = x;
     w->last_y = y;
     (void)msg; (void)wp;
-    if (is_down) SetCapture(w->hwnd);
-    else if (GetCapture() == w->hwnd) ReleaseCapture();
+    if (is_down) {
+        if (btn < 32u) w->mouse_buttons_down |= (1u << btn);
+        SetCapture(w->hwnd);
+    } else {
+        if (btn < 32u) w->mouse_buttons_down &= ~(1u << btn);
+        if (w->mouse_buttons_down == 0u && GetCapture() == w->hwnd) {
+            ReleaseCapture();
+        }
+    }
     zw_input in;
     memset(&in, 0, sizeof(in));
     in.kind = is_down ? ZW_IN_DOWN : ZW_IN_UP;
@@ -532,13 +558,25 @@ int zwb_input_handle_msg(ZwbWin *w, UINT msg, WPARAM wp, LPARAM lp, LRESULT *out
         case WM_SETFOCUS:
             zwb_input_set_caret(w, w->caret_x, w->caret_y, w->caret_w, w->caret_h);
             return 0;
+        case WM_CANCELMODE: {
+            int had_buttons = w->mouse_buttons_down != 0u;
+            w->mouse_buttons_down = 0u;
+            if (GetCapture() == w->hwnd) ReleaseCapture();
+            if (had_buttons) emit_pointer_cancel(w);
+            return 0;
+        }
+        case WM_CAPTURECHANGED: {
+            if ((HWND)lp != w->hwnd && w->mouse_buttons_down != 0u) {
+                w->mouse_buttons_down = 0u;
+                emit_pointer_cancel(w);
+            }
+            return 0;
+        }
         case WM_KILLFOCUS: {
             if (w->in_ime_comp) zwb_input_discard_marked(w);
-            zw_input in;
-            memset(&in, 0, sizeof(in));
-            in.kind = ZW_IN_CANCEL;
-            in.timestamp_ns = zwb_now_ns();
-            emit_input(w, &in);
+            w->mouse_buttons_down = 0u;
+            if (GetCapture() == w->hwnd) ReleaseCapture();
+            emit_cancel(w);
             return 0;
         }
         default:
