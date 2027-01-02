@@ -73,6 +73,11 @@ static INIT_ONCE g_qpc_once = INIT_ONCE_STATIC_INIT;
 
 static HWND g_msg_hwnd = NULL;
 static int g_msg_class_registered = 0;
+static HWND g_bcast_hwnd = NULL;
+static int g_bcast_class_registered = 0;
+static UINT g_wm_taskbar_created = 0;
+
+typedef BOOL (WINAPI *pfn_ChangeWindowMessageFilterEx)(HWND, UINT, DWORD, PVOID);
 
 static int g_loop_running = 0;
 static int g_loop_stopping = 0;
@@ -395,11 +400,54 @@ static int format_single_class(const uint8_t *name, size_t len, wchar_t out_cls[
     return 1;
 }
 
+static LRESULT CALLBACK bcast_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_wm_taskbar_created != 0 && msg == g_wm_taskbar_created) {
+        zwb_tray_taskbar_created();
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// HWND_MESSAGE windows never receive HWND_BROADCAST messages like TaskbarCreated.
+// Keep a hidden unowned top-level window on the main thread for Shell broadcasts.
+static void ensure_bcast_window(void) {
+    if (g_bcast_hwnd && IsWindow(g_bcast_hwnd)) return;
+    if (g_wm_taskbar_created == 0) {
+        g_wm_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+    }
+    if (g_wm_taskbar_created == 0) return;
+    HINSTANCE hinst = GetModuleHandleW(NULL);
+    if (!g_bcast_class_registered) {
+        WNDCLASSEXW wc;
+        memset(&wc, 0, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = bcast_wndproc;
+        wc.hInstance = hinst;
+        wc.lpszClassName = L"ZrowuiBroadcastWindow";
+        if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            return;
+        }
+        g_bcast_class_registered = 1;
+    }
+    g_bcast_hwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW, L"ZrowuiBroadcastWindow", L"", WS_POPUP,
+        0, 0, 0, 0, NULL, NULL, hinst, NULL);
+    if (g_bcast_hwnd) {
+        HMODULE user32 = GetModuleHandleW(L"user32.dll");
+        if (user32) {
+            pfn_ChangeWindowMessageFilterEx allow_msg =
+                (pfn_ChangeWindowMessageFilterEx)(void *)GetProcAddress(user32, "ChangeWindowMessageFilterEx");
+            if (allow_msg) allow_msg(g_bcast_hwnd, g_wm_taskbar_created, 1 /* MSGFLT_ALLOW */, NULL);
+        }
+    }
+}
+
 static int ensure_msg_window(void) {
     const wchar_t *cls = g_single_class[0] ? g_single_class : L"ZrowuiMsgWindow";
     if (g_msg_hwnd && IsWindow(g_msg_hwnd)) {
         wchar_t cur_cls[128] = {0};
         if (GetClassNameW(g_msg_hwnd, cur_cls, 128) > 0 && wcscmp(cur_cls, cls) == 0) {
+            ensure_bcast_window();
             return 1;
         }
         DestroyWindow(g_msg_hwnd);
@@ -420,7 +468,9 @@ static int ensure_msg_window(void) {
     g_msg_hwnd = CreateWindowExW(
         0, cls, L"", 0, 0, 0, 0, 0,
         HWND_MESSAGE, NULL, hinst, NULL);
-    return g_msg_hwnd != NULL;
+    if (!g_msg_hwnd) return 0;
+    ensure_bcast_window();
+    return 1;
 }
 
 static BOOL WINAPI ctrl_handler(DWORD ctrl_type) {
