@@ -107,11 +107,19 @@ static wchar_t g_single_class[128];
 // MainGuard watchdog state (single owner per fact, matching pkg/platform_macos/c/main_guard.c):
 // - Main thread alone counts finished stalls and writes stalls/longest_ms/last_ms/last_seq/last_text.
 // - Watcher thread alone records live `g_guard_pending_beat` and writes to stderr.
+typedef struct ZwbGuardCtx {
+    HANDLE wake;
+    _Atomic int32_t run;
+    _Atomic int32_t sleeping;
+    _Atomic int32_t wake_once;
+    _Atomic int32_t refs;
+    uint64_t gen;
+    uint32_t say;
+} ZwbGuardCtx;
+
 static HANDLE g_guard_thread = NULL;
-static HANDLE g_guard_wake = NULL;
-static _Atomic int32_t g_guard_run = 0;
-static _Atomic int32_t g_guard_sleeping = 0;
-static _Atomic int32_t g_guard_wake_once = 0;
+static ZwbGuardCtx *g_guard_ctx = NULL;
+static uint64_t g_guard_gen = 0;
 static _Atomic int32_t g_guard_has_unprinted = 0;
 static _Atomic uint64_t g_guard_beat_ns = 0;
 static _Atomic uint32_t g_guard_thresh_ms = 0;
@@ -126,8 +134,8 @@ static uint32_t g_guard_last_seq = 0;
 static uint32_t g_guard_last_ms_val = 0;
 static char g_guard_last_text[4096];
 static size_t g_guard_last_len = 0;
-static char g_guard_missed_text[128];
-static size_t g_guard_missed_len = 0;
+static uint32_t g_guard_missed_ms = 0;
+static uint32_t g_guard_missed_count = 0;
 
 static BOOL CALLBACK init_qpc_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
@@ -800,10 +808,19 @@ void zwb_main_wait_ms(uint32_t ms) {
 
 // ---- MainGuard watchdog thread ----
 
-static void guard_wake_watcher(void) {
-    if (atomic_load_explicit(&g_guard_sleeping, memory_order_seq_cst) && g_guard_wake) {
-        if (atomic_exchange_explicit(&g_guard_sleeping, 0, memory_order_acq_rel) != 0) {
-            SetEvent(g_guard_wake);
+static void guard_ctx_release(ZwbGuardCtx *ctx) {
+    if (!ctx) return;
+    if (atomic_fetch_sub_explicit(&ctx->refs, 1, memory_order_acq_rel) == 1) {
+        if (ctx->wake) CloseHandle(ctx->wake);
+        free(ctx);
+    }
+}
+
+static void guard_wake_watcher(ZwbGuardCtx *ctx) {
+    if (!ctx) return;
+    if (atomic_load_explicit(&ctx->sleeping, memory_order_seq_cst) && ctx->wake) {
+        if (atomic_exchange_explicit(&ctx->sleeping, 0, memory_order_acq_rel) != 0) {
+            SetEvent(ctx->wake);
         }
     }
 }
@@ -820,12 +837,8 @@ static void guard_record_ended(uint64_t was, uint32_t elapsed_ms, int can_wake) 
     g_guard_last_text[n] = '\0';
     g_guard_last_len = (size_t)n;
     if (!caught && say && can_wake) {
-        int mn = snprintf(g_guard_missed_text, sizeof(g_guard_missed_text),
-                          "[zrowui main_guard] %u ms stall on main thread\n", elapsed_ms);
-        if (mn < 0) mn = 0;
-        if ((size_t)mn >= sizeof(g_guard_missed_text)) mn = (int)(sizeof(g_guard_missed_text) - 1);
-        g_guard_missed_text[mn] = '\0';
-        g_guard_missed_len = (size_t)mn;
+        g_guard_missed_ms = elapsed_ms;
+        if (g_guard_missed_count < UINT32_MAX) g_guard_missed_count += 1u;
         atomic_store_explicit(&g_guard_has_unprinted, 1, memory_order_release);
         wake = 1;
     }
@@ -835,9 +848,9 @@ static void guard_record_ended(uint64_t was, uint32_t elapsed_ms, int can_wake) 
     atomic_store_explicit(&g_guard_last_ms, elapsed_ms, memory_order_release);
     atomic_store_explicit(&g_guard_stalls, seq, memory_order_release);
     LeaveCriticalSection(&g_guard_cs);
-    if (wake) {
-        atomic_store_explicit(&g_guard_wake_once, 1, memory_order_seq_cst);
-        guard_wake_watcher();
+    if (wake && g_guard_ctx) {
+        atomic_store_explicit(&g_guard_ctx->wake_once, 1, memory_order_seq_cst);
+        guard_wake_watcher(g_guard_ctx);
     }
 }
 
@@ -853,10 +866,13 @@ static void guard_ended(uint64_t was, uint64_t now, int can_wake) {
 
 void zwb_guard_beat(void) {
     if (atomic_load_explicit(&g_guard_thresh_ms, memory_order_relaxed) == 0) return;
+    // Retire the previous stretch before reading the clock so a preemption cannot let the watcher report
+    // a turn that main later records as short, nor count the same pause again inside the next turn.
+    uint64_t was = atomic_exchange_explicit(&g_guard_beat_ns, 0, memory_order_seq_cst);
     uint64_t now = zwb_now_ns();
-    uint64_t was = atomic_exchange_explicit(&g_guard_beat_ns, now, memory_order_seq_cst);
+    atomic_store_explicit(&g_guard_beat_ns, now, memory_order_seq_cst);
     if (was) guard_ended(was, now, 1);
-    guard_wake_watcher();
+    guard_wake_watcher(g_guard_ctx);
 }
 
 void zwb_guard_rest(void) {
@@ -865,52 +881,74 @@ void zwb_guard_rest(void) {
     if (was) guard_ended(was, zwb_now_ns(), 1);
 }
 
-static size_t guard_take_missed_locked(char *buf, size_t cap) {
-    if (!atomic_load_explicit(&g_guard_has_unprinted, memory_order_relaxed)) return 0;
-    size_t n = g_guard_missed_len;
-    if (n >= cap) n = cap - 1;
-    memcpy(buf, g_guard_missed_text, n);
-    buf[n] = '\0';
-    atomic_store_explicit(&g_guard_has_unprinted, 0, memory_order_release);
-    return n;
+static size_t guard_format_missed(char *buf, size_t cap, uint32_t ms, uint32_t count) {
+    int n;
+    if (count > 1u) {
+        n = snprintf(buf, cap, "[zrowui main_guard] %u ms stall on main thread, and %u more before it\n",
+                     ms, count - 1u);
+    } else {
+        n = snprintf(buf, cap, "[zrowui main_guard] %u ms stall on main thread\n", ms);
+    }
+    if (n < 0) return 0;
+    if ((size_t)n >= cap) n = (int)(cap - 1);
+    return (size_t)n;
 }
 
-static void guard_flush_missed_stderr(void) {
+static int guard_take_missed_locked(uint64_t gen, uint32_t *out_ms, uint32_t *out_count) {
+    if (gen != g_guard_gen || g_guard_missed_count == 0u) return 0;
+    *out_ms = g_guard_missed_ms;
+    *out_count = g_guard_missed_count;
+    g_guard_missed_ms = 0;
+    g_guard_missed_count = 0;
+    atomic_store_explicit(&g_guard_has_unprinted, 0, memory_order_release);
+    return 1;
+}
+
+static void guard_flush_missed_stderr(ZwbGuardCtx *ctx) {
     if (!atomic_load_explicit(&g_guard_has_unprinted, memory_order_acquire)) return;
-    char buf[128];
+    uint32_t missed_ms = 0;
+    uint32_t missed_count = 0;
+    int got = 0;
     EnterCriticalSection(&g_guard_cs);
-    size_t n = guard_take_missed_locked(buf, sizeof(buf));
+    if (atomic_load_explicit(&ctx->run, memory_order_acquire)) {
+        got = guard_take_missed_locked(ctx->gen, &missed_ms, &missed_count);
+    }
     LeaveCriticalSection(&g_guard_cs);
-    if (n > 0 && atomic_load_explicit(&g_guard_say, memory_order_relaxed)) fputs(buf, stderr);
+    if (got && ctx->say) {
+        char buf[128];
+        size_t n = guard_format_missed(buf, sizeof(buf), missed_ms, missed_count);
+        if (n > 0) fputs(buf, stderr);
+    }
 }
 
 static DWORD WINAPI guard_thread_proc(LPVOID param) {
-    (void)param;
-    HANDLE wake = g_guard_wake;
+    ZwbGuardCtx *ctx = (ZwbGuardCtx *)param;
+    HANDLE wake = ctx->wake;
     int idle_ticks = 0;
-    while (atomic_load_explicit(&g_guard_run, memory_order_acquire)) {
-        guard_flush_missed_stderr();
+    while (atomic_load_explicit(&ctx->run, memory_order_acquire)) {
+        guard_flush_missed_stderr(ctx);
+        if (!atomic_load_explicit(&ctx->run, memory_order_acquire)) break;
         uint32_t thresh = atomic_load_explicit(&g_guard_thresh_ms, memory_order_acquire);
         uint64_t beat = atomic_load_explicit(&g_guard_beat_ns, memory_order_acquire);
         if (thresh == 0 || beat == 0) {
             // Require two consecutive idle polls (~32ms) before entering deep INFINITE sleep
             // so 60-240Hz animated frames never trigger SetEvent syscalls on every frame wake.
             if (thresh == 0 || ++idle_ticks >= 2) {
-                atomic_store_explicit(&g_guard_sleeping, 1, memory_order_seq_cst);
-                if (!atomic_load_explicit(&g_guard_run, memory_order_acquire)) {
-                    atomic_store_explicit(&g_guard_sleeping, 0, memory_order_relaxed);
+                atomic_store_explicit(&ctx->sleeping, 1, memory_order_seq_cst);
+                if (!atomic_load_explicit(&ctx->run, memory_order_acquire)) {
+                    atomic_store_explicit(&ctx->sleeping, 0, memory_order_relaxed);
                     break;
                 }
                 if ((thresh != 0 && atomic_load_explicit(&g_guard_beat_ns, memory_order_seq_cst) != 0) ||
-                    atomic_load_explicit(&g_guard_wake_once, memory_order_seq_cst) != 0) {
-                    atomic_store_explicit(&g_guard_sleeping, 0, memory_order_relaxed);
-                    atomic_store_explicit(&g_guard_wake_once, 0, memory_order_relaxed);
+                    atomic_load_explicit(&ctx->wake_once, memory_order_seq_cst) != 0) {
+                    atomic_store_explicit(&ctx->sleeping, 0, memory_order_relaxed);
+                    atomic_store_explicit(&ctx->wake_once, 0, memory_order_relaxed);
                     idle_ticks = 0;
                     continue;
                 }
                 WaitForSingleObject(wake, INFINITE);
-                atomic_store_explicit(&g_guard_sleeping, 0, memory_order_release);
-                atomic_store_explicit(&g_guard_wake_once, 0, memory_order_relaxed);
+                atomic_store_explicit(&ctx->sleeping, 0, memory_order_release);
+                atomic_store_explicit(&ctx->wake_once, 0, memory_order_relaxed);
                 idle_ticks = 0;
                 continue;
             }
@@ -919,8 +957,9 @@ static DWORD WINAPI guard_thread_proc(LPVOID param) {
         }
         idle_ticks = 0;
         WaitForSingleObject(wake, 16);
-        if (!atomic_load_explicit(&g_guard_run, memory_order_acquire)) break;
-        guard_flush_missed_stderr();
+        if (!atomic_load_explicit(&ctx->run, memory_order_acquire)) break;
+        guard_flush_missed_stderr(ctx);
+        if (!atomic_load_explicit(&ctx->run, memory_order_acquire)) break;
         thresh = atomic_load_explicit(&g_guard_thresh_ms, memory_order_acquire);
         if (thresh == 0) continue;
         beat = atomic_load_explicit(&g_guard_beat_ns, memory_order_acquire);
@@ -929,25 +968,31 @@ static DWORD WINAPI guard_thread_proc(LPVOID param) {
         if (now <= beat) continue;
         uint32_t elapsed_ms = (uint32_t)((now - beat) / 1000000ULL);
         if (elapsed_ms >= thresh) {
-            char missed_buf[128];
-            size_t missed_n = 0;
+            uint32_t missed_ms = 0;
+            uint32_t missed_count = 0;
+            int got_missed = 0;
             int live_print = 0;
             EnterCriticalSection(&g_guard_cs);
-            missed_n = guard_take_missed_locked(missed_buf, sizeof(missed_buf));
-            if (atomic_load_explicit(&g_guard_beat_ns, memory_order_acquire) == beat &&
-                g_guard_pending_beat != beat) {
-                g_guard_pending_beat = beat;
-                live_print = atomic_load_explicit(&g_guard_say, memory_order_relaxed) != 0;
+            if (ctx->gen == g_guard_gen && atomic_load_explicit(&ctx->run, memory_order_acquire)) {
+                got_missed = guard_take_missed_locked(ctx->gen, &missed_ms, &missed_count);
+                if (atomic_load_explicit(&g_guard_beat_ns, memory_order_acquire) == beat &&
+                    g_guard_pending_beat != beat) {
+                    g_guard_pending_beat = beat;
+                    live_print = ctx->say != 0;
+                }
             }
             LeaveCriticalSection(&g_guard_cs);
-            if (missed_n > 0 && atomic_load_explicit(&g_guard_say, memory_order_relaxed)) {
-                fputs(missed_buf, stderr);
+            if (got_missed && ctx->say) {
+                char missed_buf[128];
+                size_t missed_n = guard_format_missed(missed_buf, sizeof(missed_buf), missed_ms, missed_count);
+                if (missed_n > 0 && fputs(missed_buf, stderr) == EOF) live_print = 0;
             }
-            if (live_print) {
+            if (live_print && atomic_load_explicit(&ctx->run, memory_order_acquire)) {
                 fprintf(stderr, "[zrowui main_guard] %u ms stall on main thread\n", elapsed_ms);
             }
         }
     }
+    guard_ctx_release(ctx);
     return 0;
 }
 
@@ -957,39 +1002,45 @@ int32_t zwb_guard_start(uint32_t threshold_ms, uint32_t say) {
         g_guard_cs_init = 1;
     }
     if (g_guard_thread) return ZWB_LOOP_OK;
+    ZwbGuardCtx *ctx = (ZwbGuardCtx *)calloc(1, sizeof(*ctx));
+    if (!ctx) return ZWB_LOOP_FAILED;
+    ctx->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!ctx->wake) {
+        free(ctx);
+        return ZWB_LOOP_FAILED;
+    }
+    ctx->say = say;
+    atomic_store_explicit(&ctx->run, 1, memory_order_relaxed);
+    atomic_store_explicit(&ctx->sleeping, 0, memory_order_relaxed);
+    atomic_store_explicit(&ctx->wake_once, 0, memory_order_relaxed);
+    atomic_store_explicit(&ctx->refs, 2, memory_order_relaxed);
     EnterCriticalSection(&g_guard_cs);
+    g_guard_gen += 1;
+    ctx->gen = g_guard_gen;
     g_guard_pending_beat = 0;
     g_guard_last_seq = 0;
     g_guard_last_ms_val = 0;
     g_guard_last_text[0] = '\0';
     g_guard_last_len = 0;
-    g_guard_missed_text[0] = '\0';
-    g_guard_missed_len = 0;
+    g_guard_missed_ms = 0;
+    g_guard_missed_count = 0;
     LeaveCriticalSection(&g_guard_cs);
+    g_guard_ctx = ctx;
     atomic_store_explicit(&g_guard_beat_ns, 0, memory_order_relaxed);
     atomic_store_explicit(&g_guard_say, say, memory_order_release);
     atomic_store_explicit(&g_guard_stalls, 0, memory_order_relaxed);
     atomic_store_explicit(&g_guard_longest_ms, 0, memory_order_relaxed);
     atomic_store_explicit(&g_guard_last_ms, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_guard_sleeping, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_guard_wake_once, 0, memory_order_relaxed);
     atomic_store_explicit(&g_guard_has_unprinted, 0, memory_order_relaxed);
     atomic_store_explicit(&g_guard_thresh_ms, threshold_ms > 0 ? threshold_ms : 100, memory_order_release);
     zwb_guard_beat();
-    if (!g_guard_wake) {
-        g_guard_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
-        if (!g_guard_wake) {
-            atomic_store_explicit(&g_guard_thresh_ms, 0, memory_order_release);
-            return ZWB_LOOP_FAILED;
-        }
-    }
-    atomic_store_explicit(&g_guard_run, 1, memory_order_release);
-    g_guard_thread = CreateThread(NULL, 0, guard_thread_proc, NULL, 0, NULL);
+    g_guard_thread = CreateThread(NULL, 0, guard_thread_proc, ctx, 0, NULL);
     if (!g_guard_thread) {
-        atomic_store_explicit(&g_guard_run, 0, memory_order_release);
+        g_guard_ctx = NULL;
+        atomic_store_explicit(&g_guard_beat_ns, 0, memory_order_relaxed);
         atomic_store_explicit(&g_guard_thresh_ms, 0, memory_order_release);
-        CloseHandle(g_guard_wake);
-        g_guard_wake = NULL;
+        CloseHandle(ctx->wake);
+        free(ctx);
         return ZWB_LOOP_FAILED;
     }
     return ZWB_LOOP_OK;
@@ -997,20 +1048,20 @@ int32_t zwb_guard_start(uint32_t threshold_ms, uint32_t say) {
 
 int32_t zwb_guard_stop(void) {
     if (!g_guard_thread) return ZWB_LOOP_OK;
-    atomic_store_explicit(&g_guard_run, 0, memory_order_release);
-    if (g_guard_wake) SetEvent(g_guard_wake);
-    if (WaitForSingleObject(g_guard_thread, 2000) == WAIT_OBJECT_0) {
-        CloseHandle(g_guard_thread);
-        g_guard_thread = NULL;
-        if (g_guard_wake) {
-            CloseHandle(g_guard_wake);
-            g_guard_wake = NULL;
-        }
-        uint64_t was = atomic_exchange_explicit(&g_guard_beat_ns, 0, memory_order_seq_cst);
-        if (was) guard_ended(was, zwb_now_ns(), 0);
-        atomic_store_explicit(&g_guard_thresh_ms, 0, memory_order_release);
-    }
-    return ZWB_LOOP_OK;
+    // Close any running turn before waiting for the watcher so stopping wait time is never counted as a hang.
+    uint64_t was = atomic_exchange_explicit(&g_guard_beat_ns, 0, memory_order_seq_cst);
+    if (was) guard_ended(was, zwb_now_ns(), 0);
+    atomic_store_explicit(&g_guard_thresh_ms, 0, memory_order_release);
+    HANDLE th = g_guard_thread;
+    ZwbGuardCtx *ctx = g_guard_ctx;
+    g_guard_thread = NULL;
+    g_guard_ctx = NULL;
+    atomic_store_explicit(&ctx->run, 0, memory_order_release);
+    if (ctx->wake) SetEvent(ctx->wake);
+    DWORD wr = WaitForSingleObject(th, 2000);
+    CloseHandle(th);
+    guard_ctx_release(ctx);
+    return wr == WAIT_OBJECT_0 ? ZWB_LOOP_OK : ZW_TIMEOUT;
 }
 
 void zwb_guard_seen(uint32_t *stalls, uint32_t *longest_ms) {
