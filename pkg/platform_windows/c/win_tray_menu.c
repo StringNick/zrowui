@@ -172,9 +172,9 @@ static void tray_push_ev(ZwbTray *t, uint32_t kind, uint32_t arg, uint32_t dark_
     zwb_loop_wake();
 }
 
-static void tray_sync_nid(ZwbTray *t, DWORD msg) {
+static int tray_sync_nid(ZwbTray *t, DWORD msg) {
     HWND hwnd = zwb_msg_window();
-    if (!hwnd || !t) return;
+    if (!hwnd || !t) return 0;
     NOTIFYICONDATAW nid;
     memset(&nid, 0, sizeof(nid));
     nid.cbSize = sizeof(nid);
@@ -184,9 +184,15 @@ static void tray_sync_nid(ZwbTray *t, DWORD msg) {
     nid.hIcon = t->icon ? t->icon : zwb_program_icon();
     nid.uFlags = NIF_MESSAGE | NIF_TIP | (nid.hIcon ? NIF_ICON : 0);
     wcsncpy(nid.szTip, t->tip, 127);
-    if (Shell_NotifyIconW(msg, &nid) && msg == NIM_ADD) {
-        t->added = 1;
+    if (Shell_NotifyIconW(msg, &nid)) {
+        if (msg == NIM_ADD) t->added = 1;
+        return 1;
     }
+    if (msg == NIM_MODIFY) {
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        t->added = 0;
+    }
+    return 0;
 }
 
 static ZwbTray *tray_by_uid(UINT uid) {
@@ -196,9 +202,9 @@ static ZwbTray *tray_by_uid(UINT uid) {
     return NULL;
 }
 
-void zwb_tray_notify_balloon(const wchar_t *title, const wchar_t *body) {
+int zwb_tray_notify_balloon(const wchar_t *title, const wchar_t *body) {
     HWND hwnd = zwb_msg_window();
-    if (!hwnd) return;
+    if (!hwnd) return 0;
     NOTIFYICONDATAW nid;
     memset(&nid, 0, sizeof(nid));
     nid.cbSize = sizeof(nid);
@@ -209,14 +215,24 @@ void zwb_tray_notify_balloon(const wchar_t *title, const wchar_t *body) {
         nid.hIcon = zwb_program_icon();
         nid.uCallbackMessage = ZWB_WM_TRAY_CALLBACK;
         wcsncpy(nid.szTip, title ? title : L"zrowui", 127);
-        Shell_NotifyIconW(NIM_ADD, &nid);
+        if (!Shell_NotifyIconW(NIM_ADD, &nid)) return 0;
         g_notify_tray_added = 1;
     }
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO;
     if (title) wcsncpy(nid.szInfoTitle, title, 63);
     if (body) wcsncpy(nid.szInfo, body, 255);
-    Shell_NotifyIconW(NIM_MODIFY, &nid);
+    if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+        NOTIFYICONDATAW del;
+        memset(&del, 0, sizeof(del));
+        del.cbSize = sizeof(del);
+        del.hWnd = hwnd;
+        del.uID = g_notify_uid;
+        Shell_NotifyIconW(NIM_DELETE, &del);
+        g_notify_tray_added = 0;
+        return 0;
+    }
+    return 1;
 }
 
 int zwb_tray_handle_msg(UINT msg, WPARAM wp, LPARAM lp, LRESULT *out) {
@@ -254,6 +270,7 @@ int32_t zwb_tray_create(
     const uint8_t *tip, size_t tip_len,
     uint64_t *out_raw, uint64_t *out_tray_id) {
     (void)id; (void)id_len;
+    if (!zwb_msg_window()) return -1;
     ZwbTray *slot = NULL;
     for (int i = 0; i < ZWB_TRAY_MAX; i++) {
         if (!g_trays[i].alive) { slot = &g_trays[i]; break; }
@@ -269,7 +286,10 @@ int32_t zwb_tray_create(
         wchar_t *wt = zwb_utf8_to_wide(tstr, tlen, NULL);
         if (wt) { wcsncpy(slot->tip, wt, 127); free(wt); }
     }
-    tray_sync_nid(slot, NIM_ADD);
+    if (!tray_sync_nid(slot, NIM_ADD)) {
+        memset(slot, 0, sizeof(*slot));
+        return -1;
+    }
     if (out_raw) *out_raw = (uint64_t)(uintptr_t)slot;
     if (out_tray_id) *out_tray_id = slot->tray_id;
     return 0;
@@ -307,11 +327,19 @@ int32_t zwb_tray_icon(uint64_t handle, const uint8_t *png, size_t len, uint32_t 
     (void)templ;
     ZwbTray *t = (ZwbTray *)(uintptr_t)handle;
     if (!t || !t->alive) return -1;
-    if (t->icon) { DestroyIcon(t->icon); t->icon = NULL; }
+    HICON next = NULL;
     if (png && len > 0) {
-        t->icon = CreateIconFromResourceEx((PBYTE)png, (DWORD)len, TRUE, 0x00030000u, 0, 0, LR_DEFAULTCOLOR);
+        next = CreateIconFromResourceEx((PBYTE)png, (DWORD)len, TRUE, 0x00030000u, 0, 0, LR_DEFAULTCOLOR);
+        if (!next) return -1;
     }
-    tray_sync_nid(t, t->added ? NIM_MODIFY : NIM_ADD);
+    HICON prev = t->icon;
+    t->icon = next;
+    if (!tray_sync_nid(t, t->added ? NIM_MODIFY : NIM_ADD)) {
+        t->icon = prev;
+        if (next) DestroyIcon(next);
+        return -1;
+    }
+    if (prev) DestroyIcon(prev);
     return 0;
 }
 
@@ -319,10 +347,17 @@ int32_t zwb_tray_icon_rgba(uint64_t handle, const uint8_t *rgba, size_t len, uin
     ZwbTray *t = (ZwbTray *)(uintptr_t)handle;
     if (!t || !t->alive) return -1;
     if (len < (size_t)w * h * 4) return -1;
-    if (t->icon) { DestroyIcon(t->icon); t->icon = NULL; }
-    t->icon = zwb_icon_from_rgba(rgba, w, h);
-    tray_sync_nid(t, t->added ? NIM_MODIFY : NIM_ADD);
-    return t->icon ? 0 : -1;
+    HICON next = zwb_icon_from_rgba(rgba, w, h);
+    if (!next) return -1;
+    HICON prev = t->icon;
+    t->icon = next;
+    if (!tray_sync_nid(t, t->added ? NIM_MODIFY : NIM_ADD)) {
+        t->icon = prev;
+        DestroyIcon(next);
+        return -1;
+    }
+    if (prev) DestroyIcon(prev);
+    return 0;
 }
 
 int32_t zwb_tray_text(uint64_t handle, const uint8_t *text, size_t len, uint32_t tooltip) {
@@ -334,8 +369,7 @@ int32_t zwb_tray_text(uint64_t handle, const uint8_t *text, size_t len, uint32_t
         wchar_t *wt = zwb_utf8_to_wide(text, len, NULL);
         if (wt) { wcsncpy(t->tip, wt, 127); free(wt); }
     }
-    tray_sync_nid(t, t->added ? NIM_MODIFY : NIM_ADD);
-    return 0;
+    return tray_sync_nid(t, t->added ? NIM_MODIFY : NIM_ADD) ? 0 : -1;
 }
 
 typedef struct ZwbPackReader {
