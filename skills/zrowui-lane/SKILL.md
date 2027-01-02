@@ -161,25 +161,27 @@ pub fn close_words_lane(handle: u64) {
 }
 
 pub fn run_words_app(path: str) -> i32 needs {
-    zrowui_ui.Native, zrowui_host.HostWakeC, zrowui_host.HostWake, std.sys.Fs, std.tasks.Tasks,
+    zrowui_ui.Native, zrowui_host.HostWakeC, std.sys.Fs, std.tasks.Tasks,
 } {
-    let jobs: zrowui_lane.Lane<Job, WordsMsg> = zrowui_lane.Lane.new()
-    let port = jobs.port
-    let lane_box = box_words_lane(jobs.desk())
-    let rc = 0i32
-    scope {
-        let worker = fork { beside(port) }
-        // `run_of` does not own the lane: stop it before joining the worker.
-        rc = zrowui_ui.run_of<WordsApp, WordsMsg>(
-            zrowui_ui.AppConfig.default_with("Words", 480u32, 320u32),
-            WordsApp { lane_box: lane_box, path: path, line: "" },
-        )
-        jobs.stop()
-        worker.join_ok()
+    provide { zrowui_host.HostWake } {
+        let jobs: zrowui_lane.Lane<Job, WordsMsg> = zrowui_lane.Lane.new()
+        let port = jobs.port
+        let lane_box = box_words_lane(jobs.desk())
+        let rc = 0i32
+        scope {
+            let worker = fork { beside(port) }
+            // `run_of` does not own the lane: stop it before joining the worker.
+            rc = zrowui_ui.run_of<WordsApp, WordsMsg>(
+                zrowui_ui.AppConfig.default_with("Words", 480u32, 320u32),
+                WordsApp { lane_box: lane_box, path: path.clone(), line: "" },
+            )
+            jobs.stop()
+            worker.join_ok()
+        }
+        close_words_lane(lane_box)
+        jobs.close()
+        rc
     }
-    close_words_lane(lane_box)
-    jobs.close()
-    rc
 }
 ```
 
