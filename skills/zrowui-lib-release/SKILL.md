@@ -68,7 +68,7 @@ git tag -a vX.Y.Z -m "zrowui vX.Y.Z"
 git push origin vX.Y.Z
 ```
 
-`.github/workflows/release.yml` validates the tag against `workspace.blood`, all `package.blood` files, `app/zrowui_cli/new_cmd.blood`, generator checks, and `upgrades/vX.Y.Z.txt`; builds `zrowui` CLI and `libzrowui` (`macos-arm64`, `linux-x86_64`, `linux-arm64`, `windows-x86_64`), `zrowui-harfbuzz-windows-x64.zip`, and `zrowui_demo.wasm` with SHA-256 files; optionally signs and notarizes macOS artifacts when Apple Developer ID secrets are set in the `release` GitHub Environment; renders release notes from `upgrades/vX.Y.Z.txt` plus categorized commits (`.github/release.yml`); publishes from a draft only after all 20 assets verify; and CAS-moves the `latest` git tag only for a newer stable release.
+`.github/workflows/release.yml` validates the tag against `workspace.blood`, all `package.blood` files, `app/zrowui_cli/new_cmd.blood`, generator checks, and `upgrades/vX.Y.Z.txt`; builds `zrowui` CLI and `libzrowui` (`macos-arm64`, `linux-x86_64`, `linux-arm64`, `windows-x86_64`), and `zrowui_demo.wasm` with SHA-256 files; optionally signs and notarizes macOS artifacts when Apple Developer ID secrets are set in the `release` GitHub Environment; renders release notes from `upgrades/vX.Y.Z.txt` plus categorized commits (`.github/release.yml`); publishes from a draft only after all 18 assets verify; and CAS-moves the `latest` git tag only for a newer stable release.
 
 ### 5. The site
 
