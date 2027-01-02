@@ -61,4 +61,3 @@ fragment effect_drop_shadow_out effect_drop_shadow(effect_drop_shadow_in in [[st
     out.zr_color = effect(param, zr_content, zr_contentSmplr, _28, zr_contentBlur, zr_contentBlurSmplr, _66);
     return out;
 }
-

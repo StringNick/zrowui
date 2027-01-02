@@ -113,4 +113,3 @@ fragment effect_blend_color_out effect_blend_color(effect_blend_color_in in [[st
     out.zr_color = effect(param, zr_backdrop, zr_backdropSmplr, _43, zr_content, zr_contentSmplr);
     return out;
 }
-

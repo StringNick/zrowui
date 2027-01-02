@@ -3,10 +3,10 @@
 // Excludes continuous corners, extended fill/glyph paints/opacity, shadows, images, and
 // projected transforms (WORLD_FLAG); frames using any of those use render.frag.spv.
 //
-// Compile:
-//   glslc --target-env=vulkan1.1 -O -fshader-stage=frag render_plain.frag -o render_plain.frag.spv
-//   spirv-opt --strip-debug render_plain.frag.spv -o render_plain.frag.spv
-//   spirv-val render_plain.frag.spv
+// Compile (from repo root):
+//   glslc --target-env=vulkan1.1 -O -fshader-stage=frag shaders/core/render_plain.frag -o pkg/gpu_vulkan/c/shaders/render_plain.frag.spv
+//   spirv-opt --strip-debug pkg/gpu_vulkan/c/shaders/render_plain.frag.spv -o pkg/gpu_vulkan/c/shaders/render_plain.frag.spv
+//   spirv-val pkg/gpu_vulkan/c/shaders/render_plain.frag.spv
 #version 450
 #extension GL_EXT_samplerless_texture_functions : require
 

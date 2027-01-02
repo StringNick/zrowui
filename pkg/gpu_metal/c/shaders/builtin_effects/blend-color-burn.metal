@@ -131,4 +131,3 @@ fragment effect_blend_color_burn_out effect_blend_color_burn(effect_blend_color_
     out.zr_color = effect(param, zr_backdrop, zr_backdropSmplr, _27, zr_content, zr_contentSmplr);
     return out;
 }
-

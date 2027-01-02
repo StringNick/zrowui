@@ -77,4 +77,3 @@ fragment effect_blend_multiply_out effect_blend_multiply(effect_blend_multiply_i
     out.zr_color = effect(param, zr_backdrop, zr_backdropSmplr, _27, zr_content, zr_contentSmplr);
     return out;
 }
-

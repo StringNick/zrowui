@@ -113,4 +113,3 @@ fragment effect_blend_luminosity_out effect_blend_luminosity(effect_blend_lumino
     out.zr_color = effect(param, zr_backdrop, zr_backdropSmplr, _43, zr_content, zr_contentSmplr);
     return out;
 }
-

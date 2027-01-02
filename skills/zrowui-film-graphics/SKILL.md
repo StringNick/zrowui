@@ -1,6 +1,6 @@
 ---
 name: zrowui-film-graphics
-description: Titles, captions, transitions, backgrounds and custom Metal shaders of a video made with pkg/film. Use to pick or write a transition (tiles, iris, dissolve, ripple), write a film_shader, animate text, or fix words that cannot be read over a background.
+description: Titles, captions, transitions, backgrounds and custom GLSL shaders of a video made with pkg/film. Use to pick or write a transition (tiles, iris, dissolve, ripple), write a film_shader, animate text, or fix words that cannot be read over a background.
 ---
 
 # Graphics of a film
@@ -23,11 +23,13 @@ description: Titles, captions, transitions, backgrounds and custom Metal shaders
 
 ## A shader
 
-Write only the body. `film_shader(helpers, body)` puts the interface around it:
+Write only the GLSL body. `film_shader(helpers, body)` puts the interface around it:
 
 ```blood
-film.shaders.push(FilmShader { name: "curtain", msl: film_shader("", "return uv.x < progress ? TO(uv) : FROM(uv);") })
+film.shaders.push(FilmShader { name: "curtain", glsl: film_shader("", "return uv.x < progress ? TO(uv) : FROM(uv);") })
 ```
+
+For shaders that must also run on Vulkan and Direct3D 12, compile a `.glsl` file with `zrowui shaders` and pass `FilmShader.of_shader(my_shader())`.
 
 - `FROM(uv)`, `TO(uv)`: the two pictures. `progress`: 0 to 1. `uv`, `size`, `time`, and the numbers and colours of `ShaderLook`: names are in `pkg/film/shaders.blood`.
 - As a transition it must give the old picture at 0 and the new one at 1, exactly.

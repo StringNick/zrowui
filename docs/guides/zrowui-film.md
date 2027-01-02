@@ -1,6 +1,6 @@
 A film here is a program. It plays your app with made-up data, puts titles and a pointer over it, and writes a video. Nothing is recorded from the screen, so every frame is exact, and you can make the film again after the interface changed.
 
-You need a Mac and `ffmpeg`.
+You need `ffmpeg` on macOS, Linux, or Windows (`roll` runs on native desktop backends: Metal, Vulkan, and Direct3D 12; not WebGL). All 9 stock shaders and `FilmShader.of_shader(...)` shaders bundle SPIR-V (Linux/Android), Metal/metallib (macOS/iOS), HLSL (Windows), and GLSL source (WebGL). Custom text `film_shader` shaders compile at runtime on Metal only.
 
 ## What a film is made of
 
