@@ -47,60 +47,340 @@ fn hold_main(ms: u64) -> u64 needs { zrowui_ffi_shims.ThreadShimC } {
     n
 }
 
+fn wait_tick_paused(stage: u32, max_ms: u64) -> bool needs { MacosC, zrowui_ffi_shims.ThreadShimC } {
+    let end: u64 = clock_monotonic_ns() + max_ms * 1_000_000u64
+    while clock_monotonic_ns() < end {
+        if MacosC.guard_test_is_paused(stage) != 0i32 { return true }
+    }
+    false
+}
+
+fn wait_tick_stall(g: MainGuard, base: u32, max_ms: u64) -> bool needs { MacosC, zrowui_ffi_shims.ThreadShimC } {
+    let end: u64 = clock_monotonic_ns() + max_ms * 1_000_000u64
+    while clock_monotonic_ns() < end {
+        if g.report().stalls > base { return true }
+    }
+    false
+}
+
+fn guard_say_fail(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
 test "LIVE macOS: the guard names what holds the main thread between two turns of the loop" {
-    provide { MacosC, zrowui_ffi_shims.ThreadShimC } {
+    provide { MacosC, zrowui_ffi_shims.ThreadShimC, std.sys.Host } {
         let host = LoopHost { user: 1u64, on_ready: 0u64, on_stopped: 0u64, on_wake: 0u64, on_trigger: 0u64, handle_signals: false, deadline_ms: 0u32 }
         if loop_pump_begin(host) != LOOP_OK { return }
         let g = MainGuard.start(40u32, false)
+        let ok = true
         if g.is_on() {
             match MainGuard.try_start(40u32, false) {
                 .Ok(extra) => {
                     extra.stop()
-                    assert false
+                    guard_say_fail("try_start unexpectedly succeeded while guard already active")
+                    ok = false
                 },
-                .Err(err) => assert err == .AlreadyRunning,
+                .Err(err) => {
+                    if err != .AlreadyRunning {
+                        guard_say_fail("try_start err=$err want=AlreadyRunning")
+                        ok = false
+                    }
+                },
             }
             for _i in 0u32..4u32 { let _ = loop_pump_step(15u32) }
-            // Waiting for events is no work.
-            assert g.report().stalls == 0u32 && g.last_stall().is_empty()
+            // Waiting for events is no work; under CPU load a real >40ms preemption is still a valid stall.
+            let r0 = g.report()
+            let t0_txt = g.last_stall()
+            if r0.longest_ms < 40u32 {
+                if r0.stalls != 0u32 || !t0_txt.is_empty() {
+                    guard_say_fail("idle1 false stall: stalls=${r0.stalls} longest_ms=${r0.longest_ms} last=[$t0_txt]")
+                    ok = false
+                }
+            } else if r0.stalls == 0u32 {
+                guard_say_fail("idle1 missed stall: stalls=${r0.stalls} longest_ms=${r0.longest_ms} last=[$t0_txt]")
+                ok = false
+            }
+            let _ = g.take()
             assert hold_main(150u64) > 0u64
+            let t1_step = clock_monotonic_ns()
             let _ = loop_pump_step(1u32)
-            let r = g.report()
-            assert r.stalls == 1u32 && r.longest_ms >= 140u32
+            let step1_ms = (clock_monotonic_ns() - t1_step) / 1_000_000u64
+            let r1 = g.report()
+            let txt1 = g.last_stall()
+            let count1_ok = r1.stalls >= r0.stalls + 1u32 && (step1_ms >= 40u64 || r1.stalls == r0.stalls + 1u32)
+            if !count1_ok || r1.longest_ms < 140u32 {
+                guard_say_fail("hang1 bad: r0=(${r0.stalls},${r0.longest_ms}ms) r1=(${r1.stalls},${r1.longest_ms}ms) step1_ms=$step1_ms last=[$txt1]")
+                ok = false
+            }
             let s = g.take()
-            assert s is .Some(one) && one.ms >= 140u32 && one.frames.len() > 2u64
-            assert g.take().is_none()
-            assert g.last_stall().contains("the main thread is held for") && g.last_stall().contains("hold_main")
-        }
-        // After more than a second without work its thread rests; the next turn of the loop wakes it.
-        if g.is_on() {
+            let s1_ok = match s {
+                .Some(one) => {
+                    let min_ms = if r1.stalls == r0.stalls + 1u32 { 140u32 } else { 40u32 }
+                    if one.ms < min_ms {
+                        guard_say_fail("hang1 take short: one.ms=${one.ms} min_ms=$min_ms r1=(${r1.stalls},${r1.longest_ms}ms) step1_ms=$step1_ms")
+                        false
+                    } else if !txt1.contains("(no stack captured)") && (one.frames.len() <= 2u64 || !txt1.contains("the main thread is held for") || !txt1.contains("hold_main")) {
+                        guard_say_fail("hang1 bad stack: frames=${one.frames.len()} last=[$txt1]")
+                        false
+                    } else {
+                        true
+                    }
+                },
+                .None => {
+                    guard_say_fail("hang1 take returned None: r1=(${r1.stalls},${r1.longest_ms}ms) last=[$txt1]")
+                    false
+                },
+            }
+            if !s1_ok { ok = false }
+            if g.take().is_some() {
+                guard_say_fail("hang1 second take unexpectedly returned Some")
+                ok = false
+            }
+            // After resting between idle turns, the next hang is still counted.
             for _i in 0u32..70u32 { let _ = loop_pump_step(15u32) }
+            let r_rest = g.report()
+            let _ = g.take()
             assert hold_main(150u64) > 0u64
+            let t2_step = clock_monotonic_ns()
             let _ = loop_pump_step(1u32)
-            assert g.report().stalls == 2u32
-            assert g.take() is .Some(again) && again.ms >= 140u32
+            let step2_ms = (clock_monotonic_ns() - t2_step) / 1_000_000u64
+            let r2 = g.report()
+            let txt2 = g.last_stall()
+            let count2_ok = r2.stalls >= r_rest.stalls + 1u32 && (step2_ms >= 40u64 || r2.stalls == r_rest.stalls + 1u32)
+            if !count2_ok {
+                guard_say_fail("hang2 bad: r_rest=(${r_rest.stalls},${r_rest.longest_ms}ms) r2=(${r2.stalls},${r2.longest_ms}ms) step2_ms=$step2_ms last=[$txt2]")
+                ok = false
+            }
+            let min2_ms = if r2.stalls == r_rest.stalls + 1u32 { 140u32 } else { 40u32 }
+            match g.take() {
+                .Some(again) => {
+                    if again.ms < min2_ms {
+                        guard_say_fail("hang2 take short: again.ms=${again.ms} min_ms=$min2_ms r2=(${r2.stalls},${r2.longest_ms}ms) step2_ms=$step2_ms")
+                        ok = false
+                    }
+                },
+                .None => {
+                    guard_say_fail("hang2 take returned None: r2=(${r2.stalls},${r2.longest_ms}ms) last=[$txt2]")
+                    ok = false
+                },
+            }
         }
         g.stop()
         let _ = loop_pump_end()
+        assert ok
     }
 }
 
 test "LIVE macOS: guard rests immediately on idle turns without missing subsequent stalls" {
-    provide { MacosC, zrowui_ffi_shims.ThreadShimC } {
+    provide { MacosC, zrowui_ffi_shims.ThreadShimC, std.sys.Host } {
         let host = LoopHost { user: 1u64, on_ready: 0u64, on_stopped: 0u64, on_wake: 0u64, on_trigger: 0u64, handle_signals: false, deadline_ms: 0u32 }
         if loop_pump_begin(host) != LOOP_OK { return }
         let g = MainGuard.start(80u32, false)
+        let ok = true
         if g.is_on() {
             // Optimization path: short idle turns settle immediately with zero false stalls.
             for _i in 0u32..10u32 { let _ = loop_pump_step(10u32) }
-            assert g.report().stalls == 0u32
-            // Broken-assumption path: a real stall right after resting wakes the guard and is recorded.
+            let r0 = g.report()
+            let txt0 = g.last_stall()
+            if r0.longest_ms < 80u32 {
+                if r0.stalls != 0u32 {
+                    guard_say_fail("idle false stall: stalls=${r0.stalls} longest_ms=${r0.longest_ms} last=[$txt0]")
+                    ok = false
+                }
+            } else if r0.stalls == 0u32 {
+                guard_say_fail("idle missed stall: stalls=${r0.stalls} longest_ms=${r0.longest_ms} last=[$txt0]")
+                ok = false
+            }
+            // Broken-assumption path: a real stall right after resting is always counted (with stack if watcher ran).
             assert hold_main(240u64) > 0u64
+            let t_step = clock_monotonic_ns()
             let _ = loop_pump_step(1u32)
-            assert g.report().stalls == 1u32 && g.report().longest_ms >= 200u32
-            assert g.last_stall().contains("hold_main")
+            let step_ms = (clock_monotonic_ns() - t_step) / 1_000_000u64
+            let r1 = g.report()
+            let txt1 = g.last_stall()
+            let count_ok = r1.stalls >= r0.stalls + 1u32 && (step_ms >= 80u64 || r1.stalls == r0.stalls + 1u32)
+            if !count_ok || r1.longest_ms < 200u32 {
+                guard_say_fail("rest stall bad: r0=(${r0.stalls},${r0.longest_ms}ms) r1=(${r1.stalls},${r1.longest_ms}ms) step_ms=$step_ms last=[$txt1]")
+                ok = false
+            }
+            if !txt1.contains("(no stack captured)") && !txt1.contains("hold_main") {
+                guard_say_fail("rest stall bad stack: r1=(${r1.stalls},${r1.longest_ms}ms) last=[$txt1]")
+                ok = false
+            }
         }
         g.stop()
         let _ = loop_pump_end()
+        assert ok
+    }
+}
+
+test "LIVE macOS: guard counts stalls that end before the watcher commits and keeps exact duration" {
+    provide { MacosC, zrowui_ffi_shims.ThreadShimC, std.sys.Host } {
+        let host = LoopHost { user: 1u64, on_ready: 0u64, on_stopped: 0u64, on_wake: 0u64, on_trigger: 0u64, handle_signals: false, deadline_ms: 0u32 }
+        if loop_pump_begin(host) != LOOP_OK { return }
+        let ok = true
+
+        // 1. Watcher paused before reading busy_since: ended() counts the hang without waiting for the watcher.
+        let g1 = MainGuard.start(80u32, false)
+        if g1.is_on() {
+            MacosC.guard_test_pause(1u32)
+            let _ = loop_pump_step(1u32)
+            if !wait_tick_paused(1u32, 2000u64) {
+                guard_say_fail("stage 1 pause not reached")
+                ok = false
+            } else {
+                let _ = loop_pump_step(1u32)
+                let r0 = g1.report()
+                let _ = g1.take()
+                assert hold_main(120u64) > 0u64
+                let t1 = clock_monotonic_ns()
+                let _ = loop_pump_step(1u32)
+                let step_ms = (clock_monotonic_ns() - t1) / 1_000_000u64
+                let r1 = g1.report()
+                let txt1 = g1.last_stall()
+                if r1.stalls < r0.stalls + 1u32 || (step_ms < 80u64 && r1.stalls != r0.stalls + 1u32) || r1.longest_ms < 100u32 {
+                    guard_say_fail("stage 1 bad count: r0=(${r0.stalls},${r0.longest_ms}ms) r1=(${r1.stalls},${r1.longest_ms}ms) step_ms=$step_ms last=[$txt1]")
+                    ok = false
+                }
+                if !txt1.contains("(no stack captured)") {
+                    guard_say_fail("stage 1 expected no-stack text: last=[$txt1]")
+                    ok = false
+                }
+                match g1.take() {
+                    .Some(s) => {
+                        let min_ms = if r1.stalls == r0.stalls + 1u32 { 100u32 } else { 80u32 }
+                        if s.ms < min_ms || !s.frames.is_empty() {
+                            guard_say_fail("stage 1 bad take: ms=${s.ms} min_ms=$min_ms frames=${s.frames.len()}")
+                            ok = false
+                        }
+                    },
+                    .None => {
+                        guard_say_fail("stage 1 take returned None: r1=(${r1.stalls},${r1.longest_ms}ms)")
+                        ok = false
+                    },
+                }
+                let done = MacosC.guard_test_release_and_wait(2000u32)
+                let r_after = g1.report()
+                if done != 1i32 || r_after.stalls != r1.stalls {
+                    guard_say_fail("stage 1 after release: done=$done r1.stalls=${r1.stalls} r_after.stalls=${r_after.stalls}")
+                    ok = false
+                }
+            }
+        }
+        g1.stop()
+
+        // 2. Watcher paused after walk() before checking busy_since: drops stale frames without losing or doubling count.
+        let g2 = MainGuard.start(40u32, false)
+        if g2.is_on() {
+            MacosC.guard_test_pause(2u32)
+            let _ = loop_pump_step(1u32)
+            if !wait_tick_paused(2u32, 2000u64) {
+                guard_say_fail("stage 2 pause not reached")
+                ok = false
+            } else {
+                let t2 = clock_monotonic_ns()
+                let _ = loop_pump_step(1u32)
+                let step_ms = (clock_monotonic_ns() - t2) / 1_000_000u64
+                let r1 = g2.report()
+                let txt1 = g2.last_stall()
+                if r1.stalls < 1u32 || (step_ms < 40u64 && r1.stalls != 1u32) || r1.longest_ms < 40u32 {
+                    guard_say_fail("stage 2 bad count: r1=(${r1.stalls},${r1.longest_ms}ms) step_ms=$step_ms last=[$txt1]")
+                    ok = false
+                }
+                let done = MacosC.guard_test_release_and_wait(2000u32)
+                let r_after = g2.report()
+                let txt_after = g2.last_stall()
+                if done != 1i32 || r_after.stalls != r1.stalls || !txt_after.contains("(no stack captured)") {
+                    guard_say_fail("stage 2 after release: done=$done r1=${r1.stalls} r_after=${r_after.stalls} last=[$txt_after]")
+                    ok = false
+                }
+            }
+        }
+        g2.stop()
+
+        // 3. Watcher paused after confirming busy_since == since, turn ends and idles 120ms:
+        //    count is immediate, stack upgrades on commit, and last_ms is NOT inflated by idle wait.
+        let g3 = MainGuard.start(40u32, false)
+        if g3.is_on() {
+            MacosC.guard_test_pause(3u32)
+            let _ = loop_pump_step(1u32)
+            if !wait_tick_paused(3u32, 2000u64) {
+                guard_say_fail("stage 3 pause not reached")
+                ok = false
+            } else {
+                let t3 = clock_monotonic_ns()
+                let _ = loop_pump_step(1u32)
+                let step_ms = (clock_monotonic_ns() - t3) / 1_000_000u64
+                let r1 = g3.report()
+                if r1.stalls < 1u32 || (step_ms < 40u64 && r1.stalls != 1u32) || r1.longest_ms < 40u32 {
+                    guard_say_fail("stage 3 bad count: r1=(${r1.stalls},${r1.longest_ms}ms) step_ms=$step_ms")
+                    ok = false
+                }
+                // Wait idle so a buggy `now_ns() - since` duration would inflate by ~120ms.
+                let _ = loop_pump_step(120u32)
+                let done = MacosC.guard_test_release_and_wait(2000u32)
+                let r2 = g3.report()
+                let txt2 = g3.last_stall()
+                if done != 1i32 || r2.stalls != r1.stalls {
+                    guard_say_fail("stage 3 after release: done=$done r1=(${r1.stalls},${r1.longest_ms}ms) r2=(${r2.stalls},${r2.longest_ms}ms) last=[$txt2]")
+                    ok = false
+                }
+                if !txt2.contains("the main thread is held for") || !txt2.contains("wait_tick_paused") {
+                    guard_say_fail("stage 3 stack did not upgrade: last=[$txt2]")
+                    ok = false
+                }
+                match g3.take() {
+                    .Some(s) => {
+                        if s.ms < 40u32 || s.ms > r1.longest_ms {
+                            guard_say_fail("stage 3 bad duration: take.ms=${s.ms} r1.longest_ms=${r1.longest_ms} r2.longest_ms=${r2.longest_ms}")
+                            ok = false
+                        }
+                    },
+                    .None => {
+                        guard_say_fail("stage 3 take returned None: r2=(${r2.stalls},${r2.longest_ms}ms)")
+                        ok = false
+                    },
+                }
+            }
+        }
+        g3.stop()
+
+        // 4. Normal live stack capture: hold until the watcher commits, never guessing how long it takes.
+        let g4 = MainGuard.start(40u32, false)
+        if g4.is_on() {
+            let _ = loop_pump_step(1u32)
+            let r0 = g4.report()
+            let _ = g4.take()
+            let caught = wait_tick_stall(g4, r0.stalls, 2000u64)
+            let t4 = clock_monotonic_ns()
+            let _ = loop_pump_step(1u32)
+            let step_ms = (clock_monotonic_ns() - t4) / 1_000_000u64
+            let r1 = g4.report()
+            let txt = g4.last_stall()
+            if !caught || r1.stalls < r0.stalls + 1u32 || (step_ms < 40u64 && r1.stalls != r0.stalls + 1u32) {
+                guard_say_fail("stage 4 bad live capture: caught=$caught r0=(${r0.stalls},${r0.longest_ms}ms) r1=(${r1.stalls},${r1.longest_ms}ms) step_ms=$step_ms last=[$txt]")
+                ok = false
+            }
+            if !txt.contains("the main thread is held for") || !txt.contains("wait_tick_stall") {
+                guard_say_fail("stage 4 bad stack: last=[$txt]")
+                ok = false
+            }
+            match g4.take() {
+                .Some(one) => {
+                    if one.ms < 40u32 || one.frames.len() <= 2u64 {
+                        guard_say_fail("stage 4 bad take: ms=${one.ms} frames=${one.frames.len()} last=[$txt]")
+                        ok = false
+                    }
+                },
+                .None => {
+                    guard_say_fail("stage 4 take returned None: r1=(${r1.stalls},${r1.longest_ms}ms)")
+                    ok = false
+                },
+            }
+        }
+        g4.stop()
+
+        let _ = loop_pump_end()
+        assert ok
     }
 }
