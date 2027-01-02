@@ -18,7 +18,7 @@ Supported parameter types are `float` (or `f32`), `vec2`, `vec3`, `vec4` and `co
 
 ## Compile it
 
-Install `glslang` and `spirv-cross`. If `spirv-opt` is also present in `--tools DIR`, `PATH` or `~/.cache/zrowui/shader-tools/bin`, `zrowui shaders` runs `spirv-opt -O --strip-debug` before packing SPIR-V. If `spirv-opt` is missing, that step is skipped.
+When a pinned SHA-256 is bundled for your platform, `zrowui shaders` downloads `glslang` and `spirv-cross` automatically into `~/.cache/zrowui/shader-tools/<tag>/bin` and verifies the archive digest before extracting. Set `ZROWUI_NO_DOWNLOAD=1` or pass `--tools DIR` to opt out or override; manual installation in `PATH` or `~/.cache/zrowui/shader-tools/bin` still works as a fallback. If `spirv-opt` is also present in `--tools DIR`, `PATH` or `~/.cache/zrowui/shader-tools/bin`, `zrowui shaders` runs `spirv-opt -O --strip-debug` before packing SPIR-V. If `spirv-opt` is missing, that step is skipped.
 
 ```sh
 zrowui shaders app/my_app
