@@ -7,13 +7,17 @@
 // - If a hang finishes before the watcher commits a stack for that `since`, main records "(no stack captured)" and wakes the watcher to print it once.
 #include "stall.h"
 #include <dlfcn.h>
+#include <errno.h>
+#include <limits.h>
 #include <mach/mach.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 enum { FRAMES = 48, SHOWN = 14, TEXT = 4096, MISSED_TEXT = 128 };
 
@@ -21,7 +25,7 @@ static _Atomic uint64_t busy_since;    // 0 while it waits
 static _Atomic uint32_t stalls;        // finished stalls counted by main (matches last_seq under mu)
 static _Atomic uint32_t longest_ms;    // longest finished turn seen by main
 static _Atomic uint32_t last_ms;       // duration of the last finished stall (0 before any stall finished)
-static _Atomic bool has_unprinted;     // true while `missed_text` has not yet been written to stderr
+static _Atomic bool has_unprinted;     // true while `missed_count` > 0 has not yet been flushed to stderr
 static uint32_t limit_ms;
 static bool to_stderr;
 static thread_t main_thread;
@@ -36,14 +40,14 @@ static uint32_t last_seq;              // guarded by mu: sequence number (= stal
 static uint32_t last_ms_val;           // guarded by mu: exact duration of `last`
 static size_t last_len;                // guarded by mu
 static char last[TEXT];                // guarded by mu: last finished stall record
-static size_t missed_len;              // guarded by mu
-static char missed_text[MISSED_TEXT];  // guarded by mu: latest unprinted missed-stall line
+static uint32_t missed_ms;             // guarded by mu: exact duration of latest unprinted missed stall
+static uint32_t missed_count;          // guarded by mu: number of missed stalls waiting for stderr flush
 
 #ifdef ZR_TEST_HOOKS
 static pthread_mutex_t test_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t test_cv = PTHREAD_COND_INITIALIZER;
 static _Atomic uint64_t test_clock_ns;    // 0 = real clock
-static _Atomic uint32_t test_pause_stage; // 0 = off, 1..3 = on_tick, 4 = on_busy before exchange, 5 = on_busy after exchange
+static _Atomic uint32_t test_pause_stage; // 0 = off, 1..3 = on_tick, 4 = on_busy after retiring A before clock, 5 = on_busy after publishing B before ended(A)
 static uint32_t test_paused_stage;
 static uint32_t test_release_seq;
 static uint32_t test_done_seq;
@@ -105,11 +109,9 @@ static void record_ended(uint64_t was, uint32_t ms, bool can_wake) {
         last[n] = 0;
         last_len = (size_t)n;
         if (to_stderr && can_wake) {
-            // Keep the missed line separate from `last` so a later caught stall neither drops it nor prints twice.
-            size_t mn = last_len < sizeof missed_text - 1 ? last_len : sizeof missed_text - 1;
-            memcpy(missed_text, last, mn);
-            missed_text[mn] = 0;
-            missed_len = mn;
+            // Keep missed count separate from `last` so a later caught stall neither drops misses nor prints twice.
+            missed_ms = ms;
+            if (missed_count < UINT32_MAX) missed_count += 1u;
             atomic_store_explicit(&has_unprinted, true, memory_order_release);
             wake = true;
         }
@@ -134,12 +136,14 @@ static void ended(uint64_t was, uint64_t now, bool can_wake) {
 
 static void on_busy(void *u) {
     (void)u;
-    // The loop goes round again without having waited: the stretch before ends here.
-    uint64_t now = now_ns();
+    // Retire the previous stretch before reading the clock so a preemption cannot let the watcher report
+    // a turn that main later records as short, nor count the same pause again inside the next turn.
+    uint64_t was = atomic_exchange(&busy_since, 0);
 #ifdef ZR_TEST_HOOKS
     if (atomic_load_explicit(&test_pause_stage, memory_order_relaxed) == 4u) test_pause_here(4u);
 #endif
-    uint64_t was = atomic_exchange(&busy_since, now);
+    uint64_t now = now_ns();
+    atomic_store(&busy_since, now);
 #ifdef ZR_TEST_HOOKS
     if (atomic_load_explicit(&test_pause_stage, memory_order_relaxed) == 5u) test_pause_here(5u);
 #endif
@@ -177,23 +181,59 @@ static int walk(uintptr_t *out) {
     return n;
 }
 
-static size_t take_missed_locked(char *buf, size_t cap) {
-    if (!atomic_load_explicit(&has_unprinted, memory_order_relaxed)) return 0;
-    size_t n = missed_len;
-    if (n >= cap) n = cap - 1;
-    memcpy(buf, missed_text, n);
-    buf[n] = 0;
+// Writes directly to STDERR_FILENO in pieces no larger than PIPE_BUF without blocking or mutating O_NONBLOCK.
+// Drops the rest if the descriptor is not writable, errored, or closed. Watcher thread only.
+static bool write_stderr_nonblock(const char *buf, size_t len) {
+    size_t chunk_cap = PIPE_BUF > 0 ? (size_t)PIPE_BUF : 512u;
+    size_t off = 0;
+    while (off < len) {
+        struct pollfd pfd = { .fd = STDERR_FILENO, .events = POLLOUT, .revents = 0 };
+        int pr = poll(&pfd, 1, 0);
+        if (pr <= 0) return false;
+        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) || !(pfd.revents & POLLOUT)) return false;
+        size_t chunk = len - off;
+        if (chunk > chunk_cap) chunk = chunk_cap;
+        ssize_t w = write(STDERR_FILENO, buf + off, chunk);
+        if (w <= 0) return false;
+        off += (size_t)w;
+    }
+    return true;
+}
+
+static size_t format_missed(char *buf, size_t cap, uint32_t ms, uint32_t count) {
+    int n;
+    if (count > 1u) {
+        n = snprintf(buf, cap, "zrowui: the main thread was held for %u ms (no stack captured), and %u more before it\n",
+                     ms, count - 1u);
+    } else {
+        n = snprintf(buf, cap, "zrowui: the main thread was held for %u ms (no stack captured)\n", ms);
+    }
+    if (n < 0) return 0;
+    if ((size_t)n >= cap) n = (int)(cap - 1);
+    return (size_t)n;
+}
+
+static bool take_missed_locked(uint32_t *out_ms, uint32_t *out_count) {
+    if (!missed_count) return false;
+    *out_ms = missed_ms;
+    *out_count = missed_count;
+    missed_ms = 0;
+    missed_count = 0;
     atomic_store_explicit(&has_unprinted, false, memory_order_release);
-    return n;
+    return true;
 }
 
 static void flush_missed_stderr(void) {
     if (!atomic_load_explicit(&has_unprinted, memory_order_acquire)) return;
-    char buf[MISSED_TEXT];
+    uint32_t m_ms = 0, m_count = 0;
     pthread_mutex_lock(&mu);
-    size_t n = take_missed_locked(buf, sizeof buf);
+    bool got = take_missed_locked(&m_ms, &m_count);
     pthread_mutex_unlock(&mu);
-    if (n && to_stderr) fputs(buf, stderr);
+    if (got && to_stderr) {
+        char buf[MISSED_TEXT];
+        size_t n = format_missed(buf, sizeof buf, m_ms, m_count);
+        if (n) (void)write_stderr_nonblock(buf, n);
+    }
 }
 
 static void on_tick(void *u) {
@@ -243,11 +283,11 @@ static void on_tick(void *u) {
         len += (size_t)w;
     }
     text[len] = 0;
-    char missed_buf[MISSED_TEXT];
-    size_t missed_n = 0;
+    uint32_t m_ms = 0, m_count = 0;
+    bool got_missed = false;
     bool live_print = false;
     pthread_mutex_lock(&mu);
-    missed_n = take_missed_locked(missed_buf, sizeof missed_buf);
+    got_missed = take_missed_locked(&m_ms, &m_count);
     if (atomic_load(&busy_since) == since && pending_since != since) {
         memcpy(pending_text, text, len + 1);
         pending_since = since;
@@ -256,8 +296,12 @@ static void on_tick(void *u) {
         live_print = to_stderr;
     }
     pthread_mutex_unlock(&mu);
-    if (missed_n && to_stderr) fputs(missed_buf, stderr);
-    if (live_print) fputs(text, stderr);
+    if (got_missed && to_stderr) {
+        char missed_buf[MISSED_TEXT];
+        size_t missed_n = format_missed(missed_buf, sizeof missed_buf, m_ms, m_count);
+        if (missed_n && !write_stderr_nonblock(missed_buf, missed_n)) live_print = false;
+    }
+    if (live_print) (void)write_stderr_nonblock(text, len);
 #ifdef ZR_TEST_HOOKS
     if (did_pause) test_mark_done();
 #endif
@@ -291,8 +335,8 @@ static void guard_reset_state(uint32_t threshold_ms, uint32_t say) {
     last_ms_val = 0;
     last_len = 0;
     last[0] = 0;
-    missed_len = 0;
-    missed_text[0] = 0;
+    missed_ms = 0;
+    missed_count = 0;
     pthread_mutex_unlock(&mu);
 }
 
@@ -308,13 +352,16 @@ int32_t zmb_guard_start(uint32_t threshold_ms, uint32_t say) {
     return zs_start(&h);
 }
 
-// Stops the watcher thread, then counts any turn still running with its exact duration and any pending stack.
-// Because the watcher has already exited, a stall first discovered at stop is not written to stderr on the main thread.
+// Closes any running turn before joining the watcher so stopping wait time is never counted as a hang.
+// Because the watcher does not wait for output, stopping returns even if nobody reads stderr.
+// A stall first discovered at stop is not written to stderr on the main thread.
 int32_t zmb_guard_stop(void) {
     if (!pthread_main_np()) return ZSTALL_NOT_MAIN;
     if (!zs_is_running()) return ZSTALL_OK;
+    uint64_t was = atomic_exchange(&busy_since, 0);
+    if (was) ended(was, now_ns(), false);
 #ifdef ZR_TEST_HOOKS
-    // Unblock a paused watcher before joining it, while keeping any fake clock active for the final ended() call.
+    // Unblock a paused watcher before joining it.
     pthread_mutex_lock(&test_mu);
     atomic_store_explicit(&test_pause_stage, 0u, memory_order_relaxed);
     test_release_seq += 1;
@@ -322,10 +369,6 @@ int32_t zmb_guard_stop(void) {
     pthread_mutex_unlock(&test_mu);
 #endif
     int32_t rc = zs_stop();
-    if (rc == ZSTALL_OK) {
-        uint64_t was = atomic_exchange(&busy_since, 0);
-        if (was) ended(was, now_ns(), false);
-    }
 #ifdef ZR_TEST_HOOKS
     guard_test_reset();
 #endif

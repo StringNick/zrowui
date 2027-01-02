@@ -217,10 +217,22 @@ static void test_b_published_before_a_recorded(void) {
     end_stderr_capture();
 }
 
+static void *run_tick_thread(void *arg) {
+    (void)arg;
+    zmb_guard_test_run_tick();
+    return NULL;
+}
+
+static void run_tick_from_watcher(void) {
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, run_tick_thread, NULL) == 0, "pthread_create tick failed");
+    pthread_join(th, NULL);
+}
+
 static void *helper_tick_at_stage4(void *arg) {
     (void)arg;
     if (!zmb_guard_test_wait_paused(4, 2000)) return (void *)1;
-    // Main read now=120ms (20ms into A=100ms), then lost CPU until 270ms before exchanging busy_since.
+    // Main retired A (100ms) to 0, then lost CPU until 270ms before reading now_ns() and publishing B.
     zmb_guard_test_set_clock(270 * MS);
     zmb_guard_test_run_tick();
     zmb_guard_test_release();
@@ -236,41 +248,41 @@ static void test_preempt_between_now_and_exchange(void) {
     zmb_guard_test_pause(4);
     pthread_t th;
     CHECK(pthread_create(&th, NULL, helper_tick_at_stage4, NULL) == 0, "pthread_create failed");
-    zmb_guard_test_set_clock(120 * MS);
-    zmb_guard_test_on_busy(); // reads 120ms, pauses before exchange; after resume ended(100,120)=20ms < 80ms
+    zmb_guard_test_on_busy(); // retires A to 0, pauses before reading clock; resumes at 270ms
     void *ret = NULL;
     pthread_join(th, &ret);
     CHECK(ret == NULL, "stage 4 helper failed");
+
+    // During the preemption the watcher saw busy_since == 0, so it must NOT have printed A as held.
+    char err[4096];
+    read_captured_stderr(err, sizeof err);
+    CHECK(err[0] == 0, "watcher printed during retired A preemption: [%s]", err);
 
     uint32_t s = 0, l = 0, seq = 0, ms = 0;
     uint64_t n = 0;
     char buf[4096];
     zmb_guard_seen(&s, &l);
-    CHECK(s == 0 && l == 20 && zmb_guard_last_ms() == 0, "short A must not count: s=%u l=%u last_ms=%u", s, l, zmb_guard_last_ms());
-    CHECK(zmb_guard_take_last(0, &seq, &ms, (uint8_t *)buf, sizeof buf, &n) == 0, "take after short A must be 0");
+    CHECK(s == 1 && l == 170 && zmb_guard_last_ms() == 170, "A bad after stage 4: s=%u l=%u last_ms=%u", s, l, zmb_guard_last_ms());
+    CHECK(zmb_guard_take_last(0, &seq, &ms, (uint8_t *)buf, sizeof buf - 1, &n) == 1, "take A failed");
+    buf[n] = 0;
+    CHECK(seq == 1 && ms == 170 && strstr(buf, "was held for 170 ms (no stack captured)"),
+          "A record bad: seq=%u ms=%u buf=[%s]", seq, ms, buf);
 
-    // B spans 120..271ms (151ms including the preemption): counted once with exact duration 151ms.
+    run_tick_from_watcher();
+    read_captured_stderr(err, sizeof err);
+    CHECK(count_substr(err, "was held for 170 ms (no stack captured)") == 1 && !strstr(err, "is held for"),
+          "stage 4 stderr bad: [%s]", err);
+
+    // B started at 270ms and ends at 271ms (1ms): must NOT be counted or printed again.
     zmb_guard_test_set_clock(271 * MS);
     zmb_guard_test_on_idle();
     zmb_guard_seen(&s, &l);
-    CHECK(s == 1 && l == 151 && zmb_guard_last_ms() == 151, "B bad: s=%u l=%u last_ms=%u", s, l, zmb_guard_last_ms());
-    CHECK(zmb_guard_take_last(0, &seq, &ms, (uint8_t *)buf, sizeof buf - 1, &n) == 1, "take B failed");
-    buf[n] = 0;
-    CHECK(seq == 1 && ms == 151 && strstr(buf, "was held for 151 ms (no stack captured)"),
-          "B record bad: seq=%u ms=%u buf=[%s]", seq, ms, buf);
+    CHECK(s == 1 && l == 170 && zmb_guard_last_ms() == 170, "short B counted: s=%u l=%u last_ms=%u", s, l, zmb_guard_last_ms());
+    CHECK(zmb_guard_take_last(1, &seq, &ms, (uint8_t *)buf, sizeof buf, &n) == 0, "take after short B must be 0");
+    run_tick_from_watcher();
+    read_captured_stderr(err, sizeof err);
+    CHECK(err[0] == 0, "short B printed to stderr: [%s]", err);
     end_stderr_capture();
-}
-
-static void *run_tick_thread(void *arg) {
-    (void)arg;
-    zmb_guard_test_run_tick();
-    return NULL;
-}
-
-static void run_tick_from_watcher(void) {
-    pthread_t th;
-    CHECK(pthread_create(&th, NULL, run_tick_thread, NULL) == 0, "pthread_create tick failed");
-    pthread_join(th, NULL);
 }
 
 static void test_caught_hang_single_owner_and_multiple_between_polls(void) {
@@ -465,6 +477,83 @@ static void test_real_watcher_stages_and_stop_and_wake(void) {
     CHECK(seq == 1 && ms == 165 && strstr(buf, "was held for 165 ms (no stack captured)"),
           "stop record bad: seq=%u ms=%u buf=[%s]", seq, ms, buf);
 
+    // Stop while watcher is paused at stage 2: busy_since is closed to 0 before joining so stale stack is dropped.
+    read_captured_stderr(err, sizeof err);
+    CHECK(zmb_guard_start(40, 1) == 0, "start stop-stage2 failed");
+    zmb_guard_test_pause(2);
+    t0 = 4500 * MS;
+    zmb_guard_test_set_clock(t0);
+    zmb_guard_test_on_busy();
+    zmb_guard_test_set_clock(t0 + 50 * MS);
+    CHECK(zmb_guard_test_wait_paused(2, 2000) == 1, "stop-stage2 pause not reached");
+    CHECK(zmb_guard_stop() == 0, "stop-stage2 failed");
+    zmb_guard_seen(&s, &l);
+    CHECK(s == 1 && l == 50, "stop-stage2 count bad: s=%u l=%u", s, l);
+    CHECK(zmb_guard_take_last(0, &seq, &ms, (uint8_t *)buf, sizeof buf - 1, &n) == 1, "stop-stage2 take failed");
+    buf[n] = 0;
+    CHECK(seq == 1 && ms == 50 && strstr(buf, "was held for 50 ms (no stack captured)"),
+          "stop-stage2 record bad: seq=%u ms=%u buf=[%s]", seq, ms, buf);
+    read_captured_stderr(err, sizeof err);
+    CHECK(err[0] == 0, "stop-stage2 printed stale stack or missed line on stop: [%s]", err);
+
+    end_stderr_capture();
+}
+
+static void test_multiple_missed_hangs_before_flush(void) {
+    begin_stderr_capture();
+    zmb_guard_test_init(80, 1);
+    uint64_t t = 100 * MS;
+    uint32_t durs[3] = { 120, 180, 240 };
+    for (int i = 0; i < 3; i++) {
+        zmb_guard_test_set_clock(t);
+        zmb_guard_test_on_busy();
+        t += (uint64_t)durs[i] * MS;
+        zmb_guard_test_set_clock(t);
+        zmb_guard_test_on_idle();
+        t += 10 * MS;
+    }
+    uint32_t s = 0, l = 0, seq = 0, ms = 0;
+    uint64_t n = 0;
+    char buf[4096];
+    zmb_guard_seen(&s, &l);
+    CHECK(s == 3 && l == 240, "multi missed count bad: s=%u l=%u", s, l);
+    CHECK(zmb_guard_take_last(0, &seq, &ms, (uint8_t *)buf, sizeof buf - 1, &n) == 1, "multi missed take failed");
+    buf[n] = 0;
+    CHECK(seq == 3 && ms == 240 && strstr(buf, "was held for 240 ms (no stack captured)"),
+          "multi missed record bad: seq=%u ms=%u buf=[%s]", seq, ms, buf);
+
+    char err[4096];
+    read_captured_stderr(err, sizeof err);
+    CHECK(err[0] == 0, "main printed missed batch to stderr: [%s]", err);
+
+    run_tick_from_watcher();
+    read_captured_stderr(err, sizeof err);
+    CHECK(strcmp(err, "zrowui: the main thread was held for 240 ms (no stack captured), and 2 more before it\n") == 0,
+          "multi missed stderr mismatch: [%s]", err);
+    run_tick_from_watcher();
+    read_captured_stderr(err, sizeof err);
+    CHECK(err[0] == 0, "multi missed stderr reprinted: [%s]", err);
+
+    // Two missed hangs followed by a caught hang before one tick: both missed summary and caught stack print once.
+    uint32_t durs2[2] = { 90, 150 };
+    for (int i = 0; i < 2; i++) {
+        zmb_guard_test_set_clock(t);
+        zmb_guard_test_on_busy();
+        t += (uint64_t)durs2[i] * MS;
+        zmb_guard_test_set_clock(t);
+        zmb_guard_test_on_idle();
+        t += 10 * MS;
+    }
+    zmb_guard_test_set_clock(t);
+    zmb_guard_test_on_busy();
+    zmb_guard_test_set_clock(t + 110 * MS);
+    run_tick_from_watcher();
+    read_captured_stderr(err, sizeof err);
+    CHECK(count_substr(err, "was held for 150 ms (no stack captured), and 1 more before it\n") == 1,
+          "missed+caught missing missed summary: [%s]", err);
+    CHECK(count_substr(err, "is held for 110 ms at") == 1,
+          "missed+caught missing caught stack: [%s]", err);
+    zmb_guard_test_on_idle();
     end_stderr_capture();
 }
 
@@ -477,8 +566,8 @@ static void test_full_stderr_pipe_does_not_block_main(void) {
     memset(filler, 'x', sizeof filler);
     size_t filled = 0;
     while (write(p[1], filler, sizeof filler) > 0) filled += sizeof filler;
-    // Switch write end back to blocking so a main-thread fputs() would deadlock immediately.
-    fcntl(p[1], F_SETFL, wflags);
+    // Switch write end back to blocking and confirm main_guard never sets O_NONBLOCK on the shared fd.
+    fcntl(p[1], F_SETFL, wflags & ~O_NONBLOCK);
     int saved = dup(STDERR_FILENO);
     dup2(p[1], STDERR_FILENO);
 
@@ -491,41 +580,66 @@ static void test_full_stderr_pipe_does_not_block_main(void) {
     zmb_guard_test_on_idle();
     uint64_t call_ms = (mono_ns() - call0) / MS;
 
-    // Drain the full pipe so the watcher thread can finish writing and stop cleanly.
-    int rflags = fcntl(p[0], F_GETFL, 0);
-    fcntl(p[0], F_SETFL, rflags | O_NONBLOCK);
-    char tail[256] = {0};
-    size_t tail_len = 0;
-    char drain[8192];
-    size_t skipped = 0;
-    uint64_t drain_end = mono_ns() + 1500 * MS;
-    bool saw = false;
-    while (mono_ns() < drain_end) {
-        ssize_t rn = read(p[0], drain, sizeof drain);
-        if (rn > 0) {
-            skipped += (size_t)rn;
-            char window[sizeof tail + sizeof drain + 1];
-            memcpy(window, tail, tail_len);
-            memcpy(window + tail_len, drain, (size_t)rn);
-            window[tail_len + (size_t)rn] = 0;
-            if (strstr(window, "was held for 145 ms (no stack captured)")) {
-                saw = true;
-                break;
-            }
-            size_t total = tail_len + (size_t)rn;
-            tail_len = total < sizeof tail ? total : sizeof tail;
-            memcpy(tail, window + total - tail_len, tail_len);
-        } else {
-            usleep(2000);
-        }
-    }
+    // Give the real watcher a chance to wake and attempt the stderr write while the pipe is STILL full.
+    usleep(50000);
+    uint64_t stop0 = mono_ns();
+    int32_t stop_rc = zmb_guard_stop();
+    uint64_t stop_ms = (mono_ns() - stop0) / MS;
+    int after_flags = fcntl(p[1], F_GETFL, 0);
+    int stderr_flags = fcntl(STDERR_FILENO, F_GETFL, 0);
+
+    uint32_t s = 0, l = 0, seq = 0, ms = 0;
+    uint64_t n = 0;
+    char buf[4096];
+    zmb_guard_seen(&s, &l);
+    CHECK(s == 1 && l == 145, "full-pipe count lost: s=%u l=%u", s, l);
+    CHECK(zmb_guard_take_last(0, &seq, &ms, (uint8_t *)buf, sizeof buf - 1, &n) == 1, "full-pipe take failed");
+    buf[n] = 0;
+    CHECK(seq == 1 && ms == 145 && strstr(buf, "was held for 145 ms (no stack captured)"),
+          "full-pipe record bad: seq=%u ms=%u buf=[%s]", seq, ms, buf);
+
     dup2(saved, STDERR_FILENO);
     close(saved);
     close(p[0]);
     close(p[1]);
-    CHECK(zmb_guard_stop() == 0, "stop full-pipe failed");
+    CHECK(stop_rc == 0, "stop full-pipe failed: rc=%d", stop_rc);
     CHECK(call_ms < 50, "main thread blocked on full stderr pipe: %llu ms (filled=%zu)", (unsigned long long)call_ms, filled);
-    CHECK(saw, "missed hang never arrived after draining pipe (skipped=%zu)", skipped);
+    CHECK(stop_ms < 500, "stop blocked on full stderr pipe: %llu ms (filled=%zu)", (unsigned long long)stop_ms, filled);
+    CHECK((after_flags & O_NONBLOCK) == 0 && (stderr_flags & O_NONBLOCK) == 0,
+          "O_NONBLOCK was mutated on shared stderr fd: after=%d stderr=%d", after_flags, stderr_flags);
+
+    // Closed read end must drop cleanly without raising SIGPIPE or blocking.
+    int cp[2];
+    CHECK(pipe(cp) == 0, "closed-pipe failed");
+    close(cp[0]);
+    saved = dup(STDERR_FILENO);
+    dup2(cp[1], STDERR_FILENO);
+    CHECK(zmb_guard_start(80, 1) == 0, "start closed-pipe failed");
+    t0 = 6000 * MS;
+    zmb_guard_test_set_clock(t0);
+    zmb_guard_test_on_busy();
+    zmb_guard_test_set_clock(t0 + 135 * MS);
+    zmb_guard_test_on_idle();
+    run_tick_from_watcher();
+    CHECK(zmb_guard_stop() == 0, "stop closed-pipe failed");
+    zmb_guard_seen(&s, &l);
+    CHECK(s == 1 && l == 135, "closed-pipe count bad: s=%u l=%u", s, l);
+    dup2(saved, STDERR_FILENO);
+    close(saved);
+    close(cp[1]);
+
+    // Empty pipe: captured stack writes cleanly in <= PIPE_BUF chunks.
+    begin_stderr_capture();
+    zmb_guard_test_init(80, 1);
+    t0 = 7000 * MS;
+    zmb_guard_test_set_clock(t0);
+    zmb_guard_test_on_busy();
+    zmb_guard_test_set_clock(t0 + 125 * MS);
+    run_tick_from_watcher();
+    char err[4096];
+    size_t got = read_captured_stderr(err, sizeof err);
+    CHECK(got > 0 && strstr(err, "is held for 125 ms at"), "empty-pipe caught stack missing: [%s]", err);
+    end_stderr_capture();
 }
 
 int main(void) {
@@ -534,6 +648,7 @@ int main(void) {
     test_b_published_before_a_recorded();
     test_preempt_between_now_and_exchange();
     test_caught_hang_single_owner_and_multiple_between_polls();
+    test_multiple_missed_hangs_before_flush();
     test_take_during_publishing();
     test_real_watcher_stages_and_stop_and_wake();
     test_full_stderr_pipe_does_not_block_main();
