@@ -72,7 +72,12 @@ git push origin vX.Y.Z
 
 ### 5. The site
 
-The site is another repository, `zrowdev/index`, and a push to its `main` goes live.
+The site is another repository, `StringNick/index`, and a push to its `main` goes live. After a stable `vX.Y.Z` release publishes, `.github/workflows/sync-release.yml` in `StringNick/index` downloads `zrowui_demo.wasm` (SHA-256 verified), regenerates docs from the release tag, runs `gen:releases`, `measure:wasm`, and `bun run ci`, and opens (or auto-merges) a `sync/vX.Y.Z` PR:
+
+- Automatically via `repository_dispatch` (`event_type: zrowui-release`) when `ZROWUI_WEB_DISPATCH_TOKEN` is configured in the `release` GitHub Environment.
+- Or manually: `gh workflow run sync-release.yml --repo StringNick/index -f tag=vX.Y.Z`.
+
+For local verification only:
 
 ```sh
 WEB=../zrowui-web
@@ -81,9 +86,7 @@ python3 tools/gen_web_docs.py --root . --out "$WEB/public/docs/docs.json" --sync
 (cd "$WEB" && bun run gen:releases && bun run measure:wasm && bun run ci)
 ```
 
-`gen:releases` reads the releases from GitHub: the changelog and the version in every example come from there. Empty `src/changelog/next.md` if it holds notes of this version. Then commit and push the site.
-
-`gen_web_docs.py` takes the commit from `git log -n 1 --format=%h -- workspace.blood pkg app skills docs UPGRADE.txt upgrades`, so run it after the commit of the release.
+`gen:releases` reads the releases from GitHub: the changelog and the version in every example come from there. `gen_web_docs.py` takes the commit from `git log -n 1 --format=%h -- workspace.blood pkg app skills docs UPGRADE.txt upgrades`, so run it against the release tag.
 
 ## Concrete Example (`upgrades/v0.2.0.txt`)
 
